@@ -5,6 +5,7 @@
 #include "transform/split_static_array.hpp"
 #include "transform/verify.hpp"
 #include "slang/numeric/SVInt.h"
+#include "grhsim_oracle.hpp"
 
 #include <algorithm>
 #include <array>
@@ -320,9 +321,191 @@ void namedDynamicPayloadCanSplit() {
             "payload memberization corrupted the retained indexed update");
 }
 
-void namedDynamicBaseReportsConsumer() {
+void namedDynamicBaseIsSnapshot(bool unknownEnable) {
     Design design;
     auto& graph = design.createGraph("DynamicBaseConsumer");
+    const auto low = constant(graph, "low", "8'b1x010010");
+    const auto high = constant(graph, "high", "8'h34");
+    const auto base = graph.createArray(std::array{low, high});
+    const auto source = own(graph, "source", base);
+    const auto index = graph.createValue(graph.internSymbol("index"), {ValueType::Logic, 2, false});
+    graph.bindInputPort("index", index);
+    const auto enable = unknownEnable ? constant(graph, "enable", "1'bx") :
+        graph.createValue(graph.internSymbol("enable"), {ValueType::Logic, 1, false});
+    if (!unknownEnable) graph.bindInputPort("enable", enable);
+    const auto payload = constant(graph, "payload", "8'b01z00101");
+    const auto updated = graph.createArrayUpdate(base, std::array{
+        ArrayUpdateEntry{enable, std::array{index}, payload}});
+    const auto target = own(graph, "target", updated);
+    const auto zero = constant(graph, "zero", "1'b0");
+    const auto one = constant(graph, "one", "1'b1");
+    read(graph, "sourceOut", base, std::array{zero});
+    read(graph, "targetOut", updated, std::array{zero});
+    read(graph, "targetOut1", updated, std::array{one});
+    std::vector<std::map<std::string, std::string>> expected;
+    grhsim_test::Oracle before(graph, {}, nullptr, true);
+    for (unsigned indexValue = 0; indexValue < 4; ++indexValue)
+        for (unsigned enabled = 0; enabled < 2; ++enabled)
+            expected.push_back(before.eval({{"index", indexValue}, {"enable", enabled}}).outputs);
+    SemanticExchangeOptions options;
+    options.directory = std::filesystem::path(WOLVRIX_ARRAY_UPDATE_ARTIFACT_DIR) /
+        (unknownEnable ? "unknown-enable-base-snapshot" : "dynamic-base-snapshot");
+    options.pass = "split-static-array";
+    SemanticNodeExchange exchange(graph, options);
+    split(graph);
+    exchange.finish("split-static-array");
+    const auto* tree = graph.semanticTree();
+    require(!tree->contains(source) && tree->contains(target) &&
+            tree->findNode(tree->root(), "source_0") && tree->findNode(tree->root(), "source_1"),
+            "a different Node's dynamic update blocked source snapshot splitting");
+    require(graph.opKind(graph.valueDef(updated)) == OperationKind::kArrayUpdate &&
+            graph.opOperands(graph.valueDef(updated))[0] == base,
+            "source memberization rewrote the retained update's old-value snapshot");
+    grhsim_test::Oracle after(graph, {}, nullptr, true);
+    std::size_t sample = 0;
+    for (unsigned indexValue = 0; indexValue < 4; ++indexValue)
+        for (unsigned enabled = 0; enabled < 2; ++enabled)
+            require(after.eval({{"index", indexValue}, {"enable", enabled}}).outputs == expected[sample++],
+                    "source snapshot memberization changed dynamic update, OOB or four-state results");
+    const auto evolution = contents(options.directory / "evolution.tsv");
+    require(evolution.find("\tstatic_array_split\tnode\tbefore\t" + std::to_string(source) + "\t") != std::string::npos &&
+            evolution.find("\tdynamic_update_index\tnode\tbefore\t" + std::to_string(target) + "\t") != std::string::npos,
+            "source snapshot or retained dynamic target omitted its native decision");
+}
+
+ValueId arrayProjection(Graph& graph, const char* name, ValueId base, std::span<const ValueId> indices) {
+    auto type = graph.valueLogicalType(base);
+    for (std::size_t axis = 0; axis < indices.size(); ++axis) type.width /= type.shape[axis];
+    type.shape.erase(type.shape.begin(), type.shape.begin() + indices.size());
+    const auto result = graph.createValue(graph.internSymbol(name), type);
+    const auto operation = graph.createTemporaryOperation(OperationKind::kSliceArray);
+    graph.addOperand(operation, base);
+    for (const auto index : indices) graph.addOperand(operation, index);
+    graph.addResult(operation, result);
+    return result;
+}
+
+ValueId bitProjection(Graph& graph, const char* name, ValueId base, int64_t offset,
+                      const LogicalType& type) {
+    const auto result = graph.createValue(graph.internSymbol(name), type);
+    const auto operation = graph.createTemporaryOperation(OperationKind::kSliceStatic);
+    graph.addOperand(operation, base);
+    graph.addResult(operation, result);
+    graph.setAttr(operation, "sliceStart", offset);
+    graph.setAttr(operation, "sliceEnd", offset + type.width - 1);
+    return result;
+}
+
+void namedStaticProjectionChain() {
+    Design design;
+    auto& graph = design.createGraph("StaticProjectionChain");
+    const auto a = constant(graph, "a", "8'h10");
+    const auto b = constant(graph, "b", "8'h21");
+    const auto c = constant(graph, "c", "8'h32");
+    const auto d = constant(graph, "d", "8'h43");
+    const auto e = constant(graph, "e", "8'h54");
+    const auto f = constant(graph, "f", "8'h65");
+    const auto row0 = graph.createArray(std::array{a, b, c});
+    const auto row1 = graph.createArray(std::array{d, e, f});
+    const auto plane0 = graph.createArray(std::array{row0});
+    const auto plane1 = graph.createArray(std::array{row1});
+    const auto source = graph.createArray(std::array{plane0, plane1});
+    const auto zero = constant(graph, "zero", "1'b0");
+    const auto one = constant(graph, "one", "1'b1");
+    const auto prefix = arrayProjection(graph, "prefix", source, std::array{one, zero});
+    const auto bits = bitProjection(graph, "bits", prefix, 8,
+        {ValueType::Logic, 16, false, LogicDomain::FourState, {2}});
+    const auto alias = graph.createValue(graph.internSymbol("alias"), graph.valueLogicalType(bits));
+    const auto assign = graph.createTemporaryOperation(OperationKind::kAssign);
+    graph.addOperand(assign, bits);
+    graph.addResult(assign, alias);
+    // Reverse public order exercises recursive upstream decisions through views.
+    const auto aliasNode = own(graph, "alias", alias);
+    const auto bitsNode = own(graph, "bits", bits);
+    const auto prefixNode = own(graph, "prefix", prefix);
+    const auto sourceNode = own(graph, "source", source);
+    const auto out0 = read(graph, "out0", alias, std::array{zero});
+    const auto out1 = read(graph, "out1", alias, std::array{one});
+    split(graph);
+    const auto* tree = graph.semanticTree();
+    for (const auto parent : {aliasNode, bitsNode, prefixNode, sourceNode})
+        require(!tree->contains(parent), "a static array view retained a named parent after upstream splitting");
+    for (const auto* name : {"alias_0", "alias_1", "bits_0", "bits_1", "prefix_0", "prefix_1", "prefix_2"})
+        require(tree->findNode(tree->root(), name), "static projected member is missing");
+    ProjectedValues values(graph);
+    require(exactlyEqual(values.get(out0), SVInt::fromString("8'h54")) &&
+            exactlyEqual(values.get(out1), SVInt::fromString("8'h65")),
+            "three-dimensional prefix/singleton/static-bit-view coordinates differ");
+}
+
+void staticBitProjectionCrossesElements() {
+    Design design;
+    auto& graph = design.createGraph("CrossElementBitProjection");
+    const auto low = constant(graph, "low", "16'h3210");
+    const auto high = constant(graph, "high", "16'h7654");
+    const auto source = graph.createArray(std::array{low, high});
+    const auto sourceNode = own(graph, "source", source);
+    const auto projected = bitProjection(graph, "projected", source, 4,
+        {ValueType::Logic, 16, false, LogicDomain::FourState, {2}});
+    const auto parent = own(graph, "projected", projected);
+    const auto zero = constant(graph, "zero", "1'b0");
+    const auto one = constant(graph, "one", "1'b1");
+    const auto out0 = read(graph, "out0", projected, std::array{zero});
+    const auto out1 = read(graph, "out1", projected, std::array{one});
+    split(graph);
+    require(!graph.semanticTree()->contains(parent) && !graph.semanticTree()->contains(sourceNode),
+            "static bit projection could not split across source element boundaries");
+    ProjectedValues values(graph);
+    require(exactlyEqual(values.get(out0), SVInt::fromString("8'h21")) &&
+            exactlyEqual(values.get(out1), SVInt::fromString("8'h43")),
+            "static bit projection selected incorrect source bit intervals");
+}
+
+void unnamedStaticViewPreservesDynamicRead() {
+    Design design;
+    auto& graph = design.createGraph("DynamicReadThroughView");
+    const auto low = constant(graph, "low", "8'h12");
+    const auto high = constant(graph, "high", "8'h34");
+    const auto row = graph.createArray(std::array{low, high});
+    const auto source = graph.createArray(std::array{row, row});
+    const auto sourceNode = own(graph, "source", source);
+    const auto zero = constant(graph, "zero", "1'b0");
+    const auto view = arrayProjection(graph, "view", source, std::array{zero});
+    graph.setOpSemanticIds(graph.valueDef(view), std::span<const SemanticId>(&sourceNode, 1));
+    const auto index = graph.createValue(graph.internSymbol("index"), {ValueType::Logic, 1, false});
+    graph.bindInputPort("index", index);
+    read(graph, "out", view, std::array{index});
+    split(graph);
+    require(graph.semanticTree()->contains(sourceNode) &&
+            !graph.semanticTree()->findNode(graph.semanticTree()->root(), "source_0_0"),
+            "an unnamed static view hid a real dynamic source read");
+}
+
+void sameNodeDynamicBaseRemainsBlocked() {
+    Design design;
+    auto& graph = design.createGraph("LocalDynamicUpdate");
+    const auto low = constant(graph, "low", "8'h12");
+    const auto high = constant(graph, "high", "8'h34");
+    const auto base = graph.createArray(std::array{low, high});
+    const auto parent = own(graph, "a", base);
+    const auto index = graph.createValue(graph.internSymbol("index"), {ValueType::Logic, 1, false});
+    graph.bindInputPort("index", index);
+    const auto yes = constant(graph, "yes", "1'b1");
+    const auto updated = graph.createArrayUpdate(base, std::array{
+        ArrayUpdateEntry{yes, std::array{index}, low}});
+    graph.setOpSemanticIds(graph.valueDef(updated), std::span<const SemanticId>(&parent, 1));
+    graph.setValueSemanticIds(updated, std::span<const SemanticId>(&parent, 1));
+    const auto zero = constant(graph, "zero", "1'b0");
+    read(graph, "out", updated, std::array{zero});
+    split(graph);
+    require(graph.semanticTree()->contains(parent) &&
+            !graph.semanticTree()->findNode(graph.semanticTree()->root(), "a_0"),
+            "a dynamic update inside the source Node was treated as an independent snapshot consumer");
+}
+
+void mixedDynamicBaseRemainsBlocked(bool sharedResult) {
+    Design design;
+    auto& graph = design.createGraph(sharedResult ? "MixedResultDynamicUpdate" : "MixedOperationDynamicUpdate");
     const auto low = constant(graph, "low", "8'h12");
     const auto high = constant(graph, "high", "8'h34");
     const auto base = graph.createArray(std::array{low, high});
@@ -330,28 +513,69 @@ void namedDynamicBaseReportsConsumer() {
     const auto index = graph.createValue(graph.internSymbol("index"), {ValueType::Logic, 2, false});
     graph.bindInputPort("index", index);
     const auto yes = constant(graph, "yes", "1'b1");
+    const auto payload = constant(graph, "payload", "8'haa");
     const auto updated = graph.createArrayUpdate(base, std::array{
-        ArrayUpdateEntry{yes, std::array{index}, low}});
+        ArrayUpdateEntry{yes, std::array{index}, payload}});
     const auto target = own(graph, "target", updated);
+    graph.addOpSemanticIds(graph.valueDef(updated), std::span<const SemanticId>(&source, 1));
+    if (sharedResult) {
+        graph.addValueSemanticIds(updated, std::span<const SemanticId>(&source, 1));
+        // Keep the old array as the primary anchor so the consumer check,
+        // rather than the updated anchor's producer, must detect mixed owners.
+        graph.setValueSemanticIds(base, {});
+        graph.setValueSemanticIds(base, std::span<const SemanticId>(&source, 1));
+    }
     const auto zero = constant(graph, "zero", "1'b0");
     read(graph, "sourceOut", base, std::array{zero});
     read(graph, "targetOut", updated, std::array{zero});
+    read(graph, "targetOut1", updated, std::array{yes});
+    std::vector<std::map<std::string, std::string>> expected;
+    grhsim_test::Oracle before(graph, {}, nullptr, true);
+    for (unsigned value = 0; value < 4; ++value)
+        expected.push_back(before.eval({{"index", value}}).outputs);
     SemanticExchangeOptions options;
-    options.directory = std::filesystem::path(WOLVRIX_ARRAY_UPDATE_ARTIFACT_DIR) / "dynamic-base-consumer";
+    options.directory = std::filesystem::path(WOLVRIX_ARRAY_UPDATE_ARTIFACT_DIR) /
+        (sharedResult ? "mixed-result-dynamic-base" : "mixed-operation-dynamic-base");
     options.pass = "split-static-array";
     SemanticNodeExchange exchange(graph, options);
     split(graph);
     exchange.finish("split-static-array");
-    require(graph.semanticTree()->contains(source) && graph.semanticTree()->contains(target),
-            "dynamic base consumer did not retain both named array boundaries");
+    const auto* tree = graph.semanticTree();
+    require(tree->contains(source) && tree->contains(target) &&
+            !tree->findNode(tree->root(), "source_0") && !tree->findNode(tree->root(), "source_1"),
+            "a mixed-owner dynamic update was treated as an independent snapshot consumer");
+    const auto owners = graph.opSemanticIds(graph.valueDef(updated));
+    require(std::find(owners.begin(), owners.end(), source) != owners.end() &&
+            std::find(owners.begin(), owners.end(), target) != owners.end() &&
+            graph.opKind(graph.valueDef(updated)) == OperationKind::kArrayUpdate &&
+            graph.opOperands(graph.valueDef(updated))[0] == base,
+            "retained mixed-owner update lost an owner or changed its old-value snapshot");
+    grhsim_test::Oracle after(graph, {}, nullptr, true);
+    for (unsigned value = 0; value < 4; ++value)
+        require(after.eval({{"index", value}}).outputs == expected[value],
+                "retaining mixed-owner dynamic update changed indexed writes or OOB results");
     const auto evolution = contents(options.directory / "evolution.tsv");
-    const auto record = "\tdynamic_consumer_index\tnode\tbefore\t" + std::to_string(source) + "\t";
-    const auto position = evolution.find(record);
-    require(position != std::string::npos, "source Node omitted its dynamic-consumer retention decision");
-    const auto end = evolution.find('\n', position);
-    const auto decision = evolution.substr(position, end - position);
-    require(decision.find("\"blocker_node_ids\":[" + std::to_string(target) + "]") != std::string::npos,
-            "source Node omitted the named dynamic update consumer blocker");
+    require(evolution.find("\tdynamic_consumer_index\tnode\tbefore\t" + std::to_string(source) + "\t") != std::string::npos &&
+            evolution.find("\tdynamic_update_index\tnode\tbefore\t" + std::to_string(target) + "\t") != std::string::npos,
+            "mixed-owner source and target omitted their native retention decisions");
+}
+
+void outOfBoundsProjectionRemainsBlocked() {
+    Design design;
+    auto& graph = design.createGraph("InvalidStaticProjection");
+    const auto low = constant(graph, "low", "8'h12");
+    const auto high = constant(graph, "high", "8'h34");
+    const auto row = graph.createArray(std::array{low, high});
+    const auto source = graph.createArray(std::array{row, row});
+    const auto sourceNode = own(graph, "source", source);
+    const auto outside = constant(graph, "outside", "2'd2");
+    const auto view = arrayProjection(graph, "view", source, std::array{outside});
+    const auto viewNode = own(graph, "view", view);
+    const auto zero = constant(graph, "zero", "1'b0");
+    read(graph, "out", view, std::array{zero});
+    split(graph);
+    require(graph.semanticTree()->contains(sourceNode) && graph.semanticTree()->contains(viewNode),
+            "an out-of-bounds static view was accepted as a valid array projection");
 }
 
 void dynamicConsumerIgnoresNewMemberOwner() {
@@ -399,7 +623,7 @@ void dynamicConsumerIgnoresNewMemberOwner() {
             "dynamic-consumer decision used a new member outside the before inventory");
 }
 
-void shapedStateMaskBoundary() {
+void shapedStateMaskSnapshot() {
     Design design;
     auto& graph = design.createGraph("StateMaskBoundary");
     const LogicalType type{ValueType::Logic, 16, false, LogicDomain::FourState, {2}};
@@ -417,7 +641,7 @@ void shapedStateMaskBoundary() {
     const auto data = constant(graph, "data", "16'h1234", {2});
     const auto declaration = graph.createOperation(OperationKind::kRegister, graph.internSymbol("r"));
     setStateLogicalType(graph, declaration, type);
-    setStateInitSpec(graph, declaration, {InitStep{InitKind::Constant, "16'h0000"}});
+    setStateInitSpec(graph, declaration, {InitStep{InitKind::Constant, "16'h5aa5"}});
     const auto current = graph.createValue(graph.internSymbol("current"), type);
     const auto reader = graph.createTemporaryOperation(OperationKind::kRegisterReadPort);
     graph.setAttr(reader, "regSymbol", std::string("r"));
@@ -430,20 +654,60 @@ void shapedStateMaskBoundary() {
     graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge"});
     graph.setAttr(writer, "writerOrder", int64_t{0});
     const auto nextNode = graph.addSemanticNode({0, tree.root(), "next", {writer}, {}});
+    graph.addSemanticBoundaryUse({maskNode, nextNode, mask, writer, 2, "data"});
     read(graph, "out", current, std::array{zero});
+    read(graph, "out1", current, std::array{yes});
+    const std::array<std::map<std::string, uint64_t>, 8> samples{{
+        {{"clock", 0}, {"index", 0}}, {{"clock", 1}, {"index", 0}},
+        {{"clock", 0}, {"index", 1}}, {{"clock", 1}, {"index", 1}},
+        {{"clock", 0}, {"index", 2}}, {{"clock", 1}, {"index", 2}},
+        {{"clock", 0}, {"index", 3}}, {{"clock", 1}, {"index", 3}}}};
+    std::vector<std::map<std::string, std::string>> expected;
+    grhsim_test::Oracle before(graph, {}, nullptr, true);
+    for (const auto& sample : samples) expected.push_back(before.eval(sample).outputs);
+    require(expected[0] != expected[1] && expected[2] != expected[3] &&
+            expected[3] == expected[4] && expected[4] == expected[5] &&
+            expected[5] == expected[6] && expected[6] == expected[7],
+            "mask snapshot fixture did not observe distinct byte writes and OOB holds");
     SemanticExchangeOptions options;
     options.directory = std::filesystem::path(WOLVRIX_ARRAY_UPDATE_ARTIFACT_DIR) / "state-mask";
     options.pass = "split-static-array";
     SemanticNodeExchange exchange(graph, options);
     split(graph);
     exchange.finish("split-static-array");
-    require(tree.contains(currentNode) && tree.contains(nextNode) && tree.contains(maskNode) &&
-            graph.findOperation("r") == declaration && !graph.findOperation("r_0"),
-            "state split bypassed an unsplit named shaped mask");
+    require(!tree.contains(currentNode) && !tree.contains(nextNode) && tree.contains(maskNode) &&
+            !graph.findOperation("r") && graph.findOperation("r_0") && graph.findOperation("r_1") &&
+            graph.opKind(graph.valueDef(mask)) == OperationKind::kArrayUpdate,
+            "state members did not retain the dynamic mask's independent aggregate snapshot");
+    std::size_t scalarWriters = 0;
+    for (const auto operation : graph.operations()) {
+        if (graph.opKind(operation) != OperationKind::kRegisterWriteMaskPort) continue;
+        ++scalarWriters;
+        const auto operands = graph.opOperands(operation);
+        const auto maskSlice = graph.valueDef(operands[2]);
+        require(graph.valueWidth(operands[2]) == 8 && graph.valueShape(operands[2]).empty() &&
+                graph.opKind(maskSlice) == OperationKind::kSliceStatic &&
+                graph.opOperands(maskSlice)[0] == mask,
+                "state mask member expanded or lost the original dynamic snapshot");
+    }
+    require(scalarWriters == 2, "state mask snapshot did not produce exactly two scalar writers");
+    const auto connections = semanticConnections(graph).connections;
+    for (const auto* name : {"next_0", "next_1"}) {
+        const auto member = tree.findNode(tree.root(), name);
+        require(member && std::any_of(connections.begin(), connections.end(), [&](const auto& use) {
+                    return use.source == maskNode && use.target == member;
+                }), "state member lost its connection to the retained mask snapshot Node");
+    }
+    grhsim_test::Oracle after(graph, {}, nullptr, true);
+    for (std::size_t sample = 0; sample < samples.size(); ++sample)
+        require(after.eval(samples[sample]).outputs == expected[sample],
+                "state mask memberization changed sampled writes, retained bytes or OOB holds");
     const auto evolution = contents(options.directory / "evolution.tsv");
-    require(evolution.find("unsplit_state_payload") != std::string::npos &&
-            evolution.find("\"blocker_node_ids\":[" + std::to_string(maskNode) + "]") != std::string::npos,
-            "retained state omitted the precise shaped-mask blocker");
+    require(evolution.find("\tdynamic_update_index\tnode\tbefore\t" + std::to_string(maskNode) + "\t") != std::string::npos &&
+            evolution.find("\tstate_array_split\tnode\tbefore\t" + std::to_string(currentNode) + "\t") != std::string::npos &&
+            evolution.find("\tstate_array_split\tnode\tbefore\t" + std::to_string(nextNode) + "\t") != std::string::npos &&
+            evolution.find("unsplit_state_payload") == std::string::npos,
+            "mask snapshot and scalarized current/next Nodes omitted their native decisions");
 }
 } // namespace
 
@@ -455,9 +719,17 @@ int main() {
         decisionRollback();
         overwrittenDynamicHistory();
         namedDynamicPayloadCanSplit();
-        namedDynamicBaseReportsConsumer();
+        namedDynamicBaseIsSnapshot(false);
+        namedDynamicBaseIsSnapshot(true);
+        namedStaticProjectionChain();
+        staticBitProjectionCrossesElements();
+        unnamedStaticViewPreservesDynamicRead();
+        sameNodeDynamicBaseRemainsBlocked();
+        mixedDynamicBaseRemainsBlocked(true);
+        mixedDynamicBaseRemainsBlocked(false);
+        outOfBoundsProjectionRemainsBlocked();
         dynamicConsumerIgnoresNewMemberOwner();
-        shapedStateMaskBoundary();
+        shapedStateMaskSnapshot();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "[split-array-update] " << error.what() << '\n';

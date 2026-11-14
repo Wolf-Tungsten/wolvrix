@@ -1005,6 +1005,21 @@ namespace wolvrix::lib::transform
             return SliceGeometry{*start, width};
         }
 
+        struct StaticArrayProjection
+        {
+            ValueId source;
+            SliceGeometry geometry;
+        };
+
+        std::optional<StaticArrayProjection> staticArrayProjection(const Graph &graph, OperationId operation)
+        {
+            const auto kind = graph.opKind(operation);
+            const auto geometry = kind == OperationKind::kSliceArray ? sliceGeometry(graph, operation) :
+                kind == OperationKind::kSliceStatic ? staticSliceGeometry(graph, operation) : std::nullopt;
+            if (!geometry) return std::nullopt;
+            return StaticArrayProjection{graph.opOperands(operation)[0], *geometry};
+        }
+
         void copyOperationMetadata(Graph &graph, OperationId target,
                                    const wolvrix::lib::grh::Operation &source,
                                    std::span<const SemanticId> semantics)
@@ -1299,6 +1314,26 @@ namespace wolvrix::lib::transform
                 if (hasSplitConsumer) *hasSplitConsumer = false;
                 if (blocker) *blocker = 0;
                 const auto baseOwners = nodes_.arrayOwners(base);
+                const auto separateBoundary = [&](OperationId operation) {
+                    if (baseOwners.empty()) return false;
+                    bool separate = false;
+                    const auto disjoint = [&](std::span<const SemanticId> owners) {
+                        for (const auto owner : owners) {
+                            if (!nodes_.originalNode(owner)) continue;
+                            if (std::find(baseOwners.begin(), baseOwners.end(), owner) != baseOwners.end())
+                                return false;
+                            separate = true;
+                        }
+                        return true;
+                    };
+                    for (const auto result : graph_.opResults(operation)) {
+                        if (!graph_.valueShape(result).empty() && !disjoint(graph_.valueSemanticIds(result)))
+                            return false;
+                    }
+                    // Shared implementation still belongs to the source Node;
+                    // another owner alone does not establish a separate snapshot.
+                    return disjoint(graph_.opSemanticIds(operation)) && separate;
+                };
                 const auto blocked = [&](OperationId operation) {
                     if (!blocker) return true;
                     for (const auto result : graph_.opResults(operation))
@@ -1325,10 +1360,19 @@ namespace wolvrix::lib::transform
                     for (const auto &use : graph_.valueUsers(value)) {
                         const auto operation = use.operation;
                         const auto kind = graph_.opKind(operation);
+                        const auto projection = use.operandIndex == 0 &&
+                            (kind == OperationKind::kSliceArray || kind == OperationKind::kSliceStatic) ?
+                            staticArrayProjection(graph_, operation) : std::nullopt;
                         if (kind == OperationKind::kArrayUpdate) {
                             // Dynamic target coordinates do not dynamically read
                             // a data payload; that operand is an entry snapshot.
                             if (use.operandIndex != 0) {
+                                if (hasSplitConsumer) *hasSplitConsumer = true;
+                                continue;
+                            }
+                            // A different named Node reads this entire old value.
+                            // Its own indexed write does not index the source snapshot.
+                            if (separateBoundary(operation)) {
                                 if (hasSplitConsumer) *hasSplitConsumer = true;
                                 continue;
                             }
@@ -1339,13 +1383,13 @@ namespace wolvrix::lib::transform
                             if (std::find(live.begin(), live.end(), value) == live.end()) continue;
                         }
                         if (kind == OperationKind::kSliceArray && use.operandIndex == 0) {
-                            if (!sliceGeometry(graph_, operation)) {
+                            if (!projection) {
                                 return blocked(operation);
                             }
                             if (hasSplitConsumer) *hasSplitConsumer = true;
                         }
                         if (kind == OperationKind::kSliceStatic && use.operandIndex == 0 &&
-                            requestedStaticSlices_.contains(operation) && staticSliceGeometry(graph_, operation)) {
+                            requestedStaticSlices_.contains(operation) && projection) {
                             if (hasSplitConsumer) *hasSplitConsumer = true;
                         }
                         if (use.operandIndex == 1 && !graph_.valueShape(value).empty() &&
@@ -1355,7 +1399,7 @@ namespace wolvrix::lib::transform
                         }
                         if (kind == OperationKind::kAssign || kind == OperationKind::kArrayCreate ||
                             kind == OperationKind::kConcat || kind == OperationKind::kMux ||
-                            kind == OperationKind::kArrayUpdate) {
+                            kind == OperationKind::kArrayUpdate || projection) {
                             for (const auto result : graph_.opResults(operation))
                                 if (!graph_.valueShape(result).empty()) {
                                     const auto owners = nodes_.arrayOwners(result);
@@ -1411,6 +1455,12 @@ namespace wolvrix::lib::transform
                         appendLiveUpdateInputs(graph_, producer, *updates, pending);
                         break;
                     }
+                    case OperationKind::kSliceArray:
+                    case OperationKind::kSliceStatic:
+                        if (const auto projection = staticArrayProjection(graph_, producer))
+                            pending.push_back(projection->source);
+                        else return finish(true);
+                        break;
                     case OperationKind::kAssign:
                     case OperationKind::kArrayCreate:
                     case OperationKind::kConcat:
@@ -1617,6 +1667,12 @@ namespace wolvrix::lib::transform
                     if (boundary) continue;
                     const auto producer = graph_.valueDef(value);
                     if (producer) {
+                        if (graph_.opKind(producer) == OperationKind::kSliceArray ||
+                            graph_.opKind(producer) == OperationKind::kSliceStatic) {
+                            if (const auto projection = staticArrayProjection(graph_, producer))
+                                pending.push_back(projection->source);
+                            continue;
+                        }
                         if (graph_.opKind(producer) == OperationKind::kArrayUpdate)
                             if (const auto& updates = updatePlan(producer).statics; updates) {
                                 appendLiveUpdateInputs(graph_, producer, *updates, pending);
@@ -1641,6 +1697,9 @@ namespace wolvrix::lib::transform
                 switch (graph_.opKind(producer)) {
                 case OperationKind::kArrayUpdate:
                     return updatePlan(producer).statics.has_value();
+                case OperationKind::kSliceArray:
+                case OperationKind::kSliceStatic:
+                    return staticArrayProjection(graph_, producer).has_value();
                 case OperationKind::kAssign:
                 case OperationKind::kArrayCreate:
                 case OperationKind::kConcat:
@@ -1864,10 +1923,11 @@ namespace wolvrix::lib::transform
                     if (graph_.opKind(producer) == OperationKind::kAssign && operands.size() == 1 &&
                         graph_.valueWidth(operands[0]) == graph_.valueWidth(key.base))
                         push(operands[0], key.offset);
-                    else if (graph_.opKind(producer) == OperationKind::kSliceStatic && operands.size() == 1)
+                    else if (graph_.opKind(producer) == OperationKind::kSliceArray ||
+                             graph_.opKind(producer) == OperationKind::kSliceStatic)
                     {
-                        if (const auto slice = staticSliceGeometry(graph_, producer))
-                            push(operands[0], slice->offset + key.offset);
+                        if (const auto projection = staticArrayProjection(graph_, producer))
+                            push(projection->source, projection->geometry.offset + key.offset);
                     }
                     else if (graph_.opKind(producer) == OperationKind::kArrayCreate ||
                              graph_.opKind(producer) == OperationKind::kConcat)
@@ -2134,25 +2194,12 @@ namespace wolvrix::lib::transform
                         }
                         break;
                     }
+                    case OperationKind::kSliceArray:
                     case OperationKind::kSliceStatic:
                     {
-                        if (operands.size() != 1)
-                        {
-                            break;
-                        }
-                        std::optional<int64_t> start;
-                        std::optional<int64_t> end;
-                        for (const auto &attribute : graph_.opAttrRange(producer))
-                        {
-                            if (attribute.key() == "sliceStart") start = attribute.value().get<int64_t>();
-                            if (attribute.key() == "sliceEnd") end = attribute.value().get<int64_t>();
-                        }
-                        if (start && end && *start >= 0 && *end >= *start &&
-                            *end - *start + 1 == baseWidth &&
-                            key.offset <= baseWidth - key.width &&
-                            *start <= std::numeric_limits<int64_t>::max() - key.offset)
-                        {
-                            SelectionKey nested{operands[0], *start + key.offset, key.width, key.type};
+                        if (const auto projection = staticArrayProjection(graph_, producer)) {
+                            SelectionKey nested{projection->source, projection->geometry.offset + key.offset,
+                                                key.width, key.type};
                             return finish(select(nested, sourceOp, depth + 1));
                         }
                         break;
@@ -2309,6 +2356,8 @@ namespace wolvrix::lib::transform
         {
             OperationId op;
             int64_t element = 0;
+            int64_t count = 1;
+            std::size_t prefixAxes = 0;
         };
 
         struct StateFamily
@@ -2325,6 +2374,8 @@ namespace wolvrix::lib::transform
             std::vector<OperationId> wholeWrites;
             std::vector<IndexedStatePort> indexedReads;
             std::vector<IndexedStatePort> indexedWrites;
+            std::vector<OperationId> allReads;
+            std::vector<OperationId> allWrites;
             std::vector<std::string> memberNames;
             std::vector<std::string> memberInitValues;
             std::vector<SemanticId> currentNodes;
@@ -2360,61 +2411,49 @@ namespace wolvrix::lib::transform
                 std::vector<StateFamily *> eligible;
                 for (StateFamily &family : families_)
                 {
+                    prepareSemanticNodes(family);
                     ++stats_.stateArraysVisited;
-                    SemanticId payloadBlocker = 0;
                     SemanticId dynamicBlocker = 0;
-                    bool blockedPayload = false;
-                    if (graph_.semanticTree() && !graph_.opSemanticIds(family.declaration).empty()) {
-                        for (const auto read : family.wholeReads)
+                    if (graph_.semanticTree() && !family.currentNodes.empty()) {
+                        for (const auto read : family.allReads)
                             for (const auto value : graph_.opResults(read)) {
+                                if (graph_.opKind(read) == OperationKind::kRegisterReadArrayPort &&
+                                    graph_.valueShape(value).empty()) continue;
                                 SemanticId blocker = 0;
                                 family.dynamic = splitter_.hasDynamicConsumer(value, nullptr,
                                     graph_.semanticExchangeObserver() ? &blocker : nullptr) || family.dynamic;
                                 if (!dynamicBlocker) dynamicBlocker = blocker;
                             }
-                        for (const auto writer : family.wholeWrites) {
-                            const auto operands = graph_.opOperands(writer);
-                            const std::size_t end = graph_.opKind(writer) == OperationKind::kRegisterWriteMaskPort ? 3 : 2;
-                            for (std::size_t index = 1; index < std::min(end, operands.size()); ++index) {
-                                SemanticId blocker = 0;
-                                if (splitter_.hasUnsplitArrayInput(operands[index], family.wholeReads, &blocker)) {
-                                    blockedPayload = family.unsupported = true;
-                                    if (!payloadBlocker) payloadBlocker = blocker;
-                                }
-                            }
-                        }
                     }
                     if (keepDeclared_ && family.declared)
                     {
                         ++stats_.stateArraysDeclaredSkipped;
-                        traceRetain(family.declaration, "declared_symbol_retained");
+                        traceRetain(family, "declared_symbol_retained");
                         continue;
                     }
                     if (family.dynamic)
                     {
                         ++stats_.stateArraysDynamicSkipped;
-                        traceRetain(family.declaration, "dynamic_state_index", dynamicBlocker);
+                        traceRetain(family, "dynamic_state_index", dynamicBlocker);
                         continue;
                     }
                     if (family.unsupported || (family.wholeReads.empty() && family.indexedReads.empty()) ||
                         !prepareMembers(family) || !supportsFamilyGeometry(family) || !supportsBindings(family))
                     {
                         ++stats_.stateArraysUnsupportedSkipped;
-                        traceRetain(family.declaration,
-                                    blockedPayload ? "unsplit_state_payload" : "unsupported_state_family", payloadBlocker);
+                        traceRetain(family, "unsupported_state_family");
                         continue;
                     }
                     eligible.push_back(&family);
                 }
                 for (StateFamily *family : eligible)
                 {
-                    prepareSemanticNodes(*family);
                     std::vector<SemanticId> allOwners = family->currentNodes;
                     allOwners.insert(allOwners.end(), family->nextNodes.begin(), family->nextNodes.end());
                     if (!canPrepareMemberNames(*family) || !nodes_.prepareMany(allOwners, family->type.shape))
                     {
                         ++stats_.stateArraysUnsupportedSkipped;
-                        traceRetain(family->declaration, "member_symbol_collision");
+                        traceRetain(*family, "member_symbol_collision");
                         continue;
                     }
                     if (!prepareMemberNames(*family))
@@ -2431,14 +2470,19 @@ namespace wolvrix::lib::transform
             }
 
         private:
-            void traceRetain(OperationId op, const char *reason, SemanticId blocker = 0)
+            void traceRetain(const StateFamily &family, const char *reason, SemanticId blocker = 0)
             {
+                const auto op = family.declaration;
                 if (trace_) trace_->step("retain", reason,
                     {GraphEvolutionTrace::ref(op)}, {GraphEvolutionTrace::ref(op)});
-                if (auto* observer = graph_.semanticExchangeObserver())
-                    for (const auto id : graph_.opSemanticIds(op))
+                if (auto* observer = graph_.semanticExchangeObserver()) {
+                    std::vector<SemanticId> owners = family.currentNodes;
+                    for (const auto id : family.nextNodes)
+                        if (std::find(owners.begin(), owners.end(), id) == owners.end()) owners.push_back(id);
+                    for (const auto id : owners)
                         observer->decision(id, "retain", reason,
                             blocker ? std::span<const SemanticId>(&blocker, 1) : std::span<const SemanticId>{});
+                }
             }
 
             using SemanticBinding = wolvrix::lib::grh::SemanticBinding;
@@ -2452,22 +2496,32 @@ namespace wolvrix::lib::transform
                 }
                 for (const auto &read : family.indexedReads) {
                     const auto results = graph_.opResults(read.op);
-                    if (results.size() != 1 || graph_.valueWidth(results[0]) != family.leafWidth ||
-                        !graph_.valueShape(results[0]).empty()) return false;
+                    if (results.size() != 1 || graph_.valueWidth(results[0]) != read.count * family.leafWidth)
+                        return false;
+                    const auto shape = graph_.valueShape(results[0]);
+                    if (shape.size() != family.type.shape.size() - read.prefixAxes ||
+                        !std::equal(shape.begin(), shape.end(), family.type.shape.begin() + read.prefixAxes))
+                        return false;
                 }
-                const auto validWriter = [&](OperationId writer, bool indexed) {
+                const auto validWriter = [&](OperationId writer, const IndexedStatePort *selected) {
                     const auto source = graph_.getOperation(writer);
                     const auto event = wolvrix::lib::grh::firstEventOperandIndex(source);
-                    const auto indices = indexed ? wolvrix::lib::grh::arrayPortIndexCount(source)
+                    const auto indices = selected ? wolvrix::lib::grh::arrayPortIndexCount(source)
                                                  : std::optional<std::size_t>{0};
                     if (!event || !indices || *event > source.operands().size() ||
                         *event <= 1 + *indices) return false;
                     const auto data = source.operands()[1 + *indices];
                     const bool fill = source.kind() == OperationKind::kRegisterFillPort;
-                    return graph_.valueWidth(data) == (indexed || fill ? family.leafWidth : family.type.width);
+                    const auto width = selected ? selected->count * family.leafWidth
+                                                : fill ? family.leafWidth : family.type.width;
+                    if (graph_.valueWidth(data) != width) return false;
+                    const bool masked = source.kind() == OperationKind::kRegisterWriteMaskPort ||
+                                        source.kind() == OperationKind::kRegisterWriteArrayMaskPort;
+                    return !masked || (*event > 2 + *indices &&
+                        graph_.valueWidth(source.operands()[2 + *indices]) == width);
                 };
-                for (const auto writer : family.wholeWrites) if (!validWriter(writer, false)) return false;
-                for (const auto &writer : family.indexedWrites) if (!validWriter(writer.op, true)) return false;
+                for (const auto writer : family.wholeWrites) if (!validWriter(writer, nullptr)) return false;
+                for (const auto &writer : family.indexedWrites) if (!validWriter(writer.op, &writer)) return false;
                 return true;
             }
 
@@ -2477,7 +2531,7 @@ namespace wolvrix::lib::transform
                 std::unordered_set<OperationId, wolvrix::lib::grh::OperationIdHash> writes;
                 for (const StateFamily &family : families_)
                 {
-                    for (const OperationId op : family.wholeReads)
+                    for (const OperationId op : family.allReads)
                     {
                         const auto results = graph_.opResults(op);
                         if (results.size() == 1) reads.insert(results[0]);
@@ -2517,9 +2571,12 @@ namespace wolvrix::lib::transform
                 }
                 for (const int64_t extent : family.type.shape)
                     if (extent != 1) physicalDimensions.push_back(extent);
-                const bool selected = alreadySelected && sourceDimensions.empty();
+                const bool selected = alreadySelected && sourceDimensions != physicalDimensions;
+                if (selected && (sourceDimensions.size() > physicalDimensions.size() ||
+                    !std::equal(sourceDimensions.rbegin(), sourceDimensions.rend(), physicalDimensions.rbegin())))
+                    return std::nullopt;
                 if (!selected && sourceDimensions != physicalDimensions) return std::nullopt;
-                if (selected && binding.shape == family.type.shape)
+                if (alreadySelected && binding.shape == family.type.shape)
                 {
                     int64_t remaining = element;
                     for (std::size_t axis = binding.shape.size(); axis-- > 0;)
@@ -2530,7 +2587,12 @@ namespace wolvrix::lib::transform
                             return std::nullopt;
                     }
                 }
-                int64_t remaining = selected ? 0 : element;
+                int64_t selectedElements = 1;
+                for (const auto extent : sourceDimensions) {
+                    if (selectedElements > std::numeric_limits<int64_t>::max() / extent) return std::nullopt;
+                    selectedElements *= extent;
+                }
+                int64_t remaining = selected ? element % selectedElements : element;
                 for (std::size_t axis = binding.shape.size(); axis-- > 0;)
                 {
                     if (binding.projection[axis] == -1)
@@ -2540,6 +2602,12 @@ namespace wolvrix::lib::transform
                     }
                 }
                 if (remaining != 0) return std::nullopt;
+                const auto &owners = source.role == SemanticBindingRole::RegisterNext ? family.nextNodes : family.currentNodes;
+                if ((source.role == SemanticBindingRole::RegisterCurrent || source.role == SemanticBindingRole::RegisterNext) &&
+                    std::find(owners.begin(), owners.end(), source.semantic) != owners.end()) {
+                    const auto members = nodes_.elementIds(std::span<const SemanticId>(&source.semantic, 1), element);
+                    binding.semantic = members.front();
+                }
                 return binding;
             }
 
@@ -2554,6 +2622,15 @@ namespace wolvrix::lib::transform
                     for (const auto &binding : found->second)
                         if (binding.role == SemanticBindingRole::RegisterCurrent &&
                             !memberBinding(binding, family, 0)) return false;
+                }
+                for (const auto &port : family.indexedReads) {
+                    const auto results = graph_.opResults(port.op);
+                    const auto found = readBindings_.find(results[0]);
+                    if (found == readBindings_.end()) continue;
+                    for (const auto &binding : found->second)
+                        if (binding.role == SemanticBindingRole::RegisterCurrent &&
+                            (!memberBinding(binding, family, port.element, true) ||
+                             !memberBinding(binding, family, port.element + port.count - 1, true))) return false;
                 }
                 const auto supportedWriter = [&](OperationId op, int64_t element, bool indexed) {
                     const auto found = writerBindings_.find(op);
@@ -2571,18 +2648,19 @@ namespace wolvrix::lib::transform
                 for (const OperationId op : family.wholeWrites)
                     if (!supportedWriter(op, 0, false)) return false;
                 for (const auto &port : family.indexedWrites)
-                    if (!supportedWriter(port.op, port.element, true)) return false;
+                    if (!supportedWriter(port.op, port.element, true) ||
+                        !supportedWriter(port.op, port.element + port.count - 1, true)) return false;
                 return true;
             }
 
             void bindMemberRead(const StateFamily &family, OperationId sourceOp, ValueId source,
-                                OperationId read, ValueId value, int64_t element)
+                                OperationId read, ValueId value, int64_t element, bool indexed = false)
             {
                 const auto found = readBindings_.find(source);
                 if (found == readBindings_.end()) return;
                 for (const auto &binding : found->second)
                 {
-                    auto projected = memberBinding(binding, family, element);
+                    auto projected = memberBinding(binding, family, element, indexed);
                     if (!projected) continue;
                     projected->value = value;
                     if (projected->operation == sourceOp) projected->operation = read;
@@ -2624,10 +2702,10 @@ namespace wolvrix::lib::transform
                 }
             }
 
-            std::optional<int64_t> staticElementIndex(const StateFamily &family,
-                                                       std::span<const ValueId> indices) const
+            std::optional<IndexedStatePort> staticElementRange(const StateFamily &family, OperationId op,
+                                                              std::span<const ValueId> indices) const
             {
-                if (indices.size() != family.type.shape.size())
+                if (indices.size() > family.type.shape.size())
                 {
                     return std::nullopt;
                 }
@@ -2635,13 +2713,23 @@ namespace wolvrix::lib::transform
                 for (std::size_t i = 0; i < indices.size(); ++i)
                 {
                     const auto index = detail::constantIndex(graph_, indices[i]);
-                    if (!index || *index >= static_cast<uint64_t>(family.type.shape[i]))
+                    if (family.type.shape[i] <= 0 || !index ||
+                        *index >= static_cast<uint64_t>(family.type.shape[i]) ||
+                        linear > std::numeric_limits<int64_t>::max() / family.type.shape[i])
                     {
                         return std::nullopt;
                     }
                     linear = linear * family.type.shape[i] + static_cast<int64_t>(*index);
                 }
-                return linear;
+                int64_t count = 1;
+                for (std::size_t axis = indices.size(); axis < family.type.shape.size(); ++axis) {
+                    const auto extent = family.type.shape[axis];
+                    if (extent <= 0 || count > std::numeric_limits<int64_t>::max() / extent)
+                        return std::nullopt;
+                    count *= extent;
+                }
+                if (linear > std::numeric_limits<int64_t>::max() / count) return std::nullopt;
+                return IndexedStatePort{op, linear * count, count, indices.size()};
             }
 
             void collectFamilies()
@@ -2712,29 +2800,33 @@ namespace wolvrix::lib::transform
                     switch (graph_.opKind(op))
                     {
                     case OperationKind::kRegisterReadPort:
+                        family.allReads.push_back(op);
                         family.wholeReads.push_back(op);
                         break;
                     case OperationKind::kRegisterReadArrayPort:
                     {
-                        const auto element = staticElementIndex(family, graph_.opOperands(op));
-                        if (!element)
+                        family.allReads.push_back(op);
+                        const auto selected = staticElementRange(family, op, graph_.opOperands(op));
+                        if (!selected)
                         {
                             family.dynamic = true;
                         }
                         else
                         {
-                            family.indexedReads.push_back({op, *element});
+                            family.indexedReads.push_back(*selected);
                         }
                         break;
                     }
                     case OperationKind::kRegisterWritePort:
                     case OperationKind::kRegisterWriteMaskPort:
                     case OperationKind::kRegisterFillPort:
+                        family.allWrites.push_back(op);
                         family.wholeWrites.push_back(op);
                         break;
                     case OperationKind::kRegisterWriteArrayPort:
                     case OperationKind::kRegisterWriteArrayMaskPort:
                     {
+                        family.allWrites.push_back(op);
                         const auto indexCount = wolvrix::lib::grh::arrayPortIndexCount(graph_, op);
                         if (!indexCount)
                         {
@@ -2747,15 +2839,15 @@ namespace wolvrix::lib::transform
                             family.unsupported = true;
                             break;
                         }
-                        const auto element = staticElementIndex(
-                            family, std::span<const ValueId>(operands).subspan(1, *indexCount));
-                        if (!element)
+                        const auto selected = staticElementRange(
+                            family, op, std::span<const ValueId>(operands).subspan(1, *indexCount));
+                        if (!selected)
                         {
                             family.dynamic = true;
                         }
                         else
                         {
-                            family.indexedWrites.push_back({op, *element});
+                            family.indexedWrites.push_back(*selected);
                         }
                         break;
                     }
@@ -2966,8 +3058,7 @@ namespace wolvrix::lib::transform
                         if (std::find(family.nextNodes.begin(), family.nextNodes.end(), owner) == family.nextNodes.end())
                             family.nextNodes.push_back(owner);
                 };
-                for (const auto writer : family.wholeWrites) appendWriters(writer);
-                for (const auto &writer : family.indexedWrites) appendWriters(writer.op);
+                for (const auto writer : family.allWrites) appendWriters(writer);
             }
 
             LogicalType memberType(const StateFamily &family) const
@@ -2976,6 +3067,21 @@ namespace wolvrix::lib::transform
                 type.width = family.leafWidth;
                 type.shape.clear();
                 return type;
+            }
+
+            std::vector<SemanticId> readMemberOwners(const StateFamily &family,
+                                                     std::span<const SemanticId> owners,
+                                                     int64_t element, int64_t local) const
+            {
+                std::vector<SemanticId> result;
+                result.reserve(owners.size());
+                for (const auto owner : owners) {
+                    const bool state = std::find(family.currentNodes.begin(), family.currentNodes.end(), owner) !=
+                                       family.currentNodes.end();
+                    const auto projected = nodes_.elementIds(std::span<const SemanticId>(&owner, 1), state ? element : local);
+                    result.insert(result.end(), projected.begin(), projected.end());
+                }
+                return result;
             }
 
             void splitFamily(StateFamily &family)
@@ -3016,6 +3122,10 @@ namespace wolvrix::lib::transform
 
                 for (const IndexedStatePort &port : family.indexedReads)
                 {
+                    if (port.prefixAxes != family.type.shape.size()) {
+                        rewriteWholeRead(family, port.op, scalarType, port.element, port.count, port.prefixAxes);
+                        continue;
+                    }
                     nodes_.touch(port.op);
                     replaceOperationOperands(graph_, port.op, {});
                     graph_.setOpKind(port.op, OperationKind::kRegisterReadPort);
@@ -3023,11 +3133,12 @@ namespace wolvrix::lib::transform
                     registerPortsBySymbol_[family.memberNames[static_cast<std::size_t>(port.element)]].push_back(port.op);
                     const auto results = graph_.opResults(port.op);
                     const std::vector<SemanticId> oldOwners(graph_.opSemanticIds(port.op).begin(), graph_.opSemanticIds(port.op).end());
-                    nodes_.operation(port.op, oldOwners, port.element);
+                    graph_.setOpSemanticIds(port.op, readMemberOwners(family, oldOwners, port.element, 0));
                     graph_.addOpSemanticIds(port.op, nodes_.elementIds(family.currentNodes, port.element));
                     if (results.size() == 1)
                     {
                         nodes_.anchor(results[0], family.currentNodes, port.element);
+                        bindMemberRead(family, port.op, results[0], port.op, results[0], port.element, true);
                         for (const OperationId originalRead : family.wholeReads)
                         {
                             const auto originalResults = graph_.opResults(originalRead);
@@ -3073,8 +3184,14 @@ namespace wolvrix::lib::transform
                 ++stats_.stateArraysSplit;
             }
 
-            void rewriteWholeRead(const StateFamily &family, OperationId op, const LogicalType &scalarType)
+            void rewriteWholeRead(const StateFamily &family, OperationId op, const LogicalType &scalarType,
+                                  int64_t first = 0, int64_t count = 0, std::size_t prefixAxes = 0)
             {
+                const bool indexed = prefixAxes != 0;
+                if (count == 0) count = family.elements;
+                LogicalType aggregateType = family.type;
+                aggregateType.width = static_cast<int32_t>(count * family.leafWidth);
+                aggregateType.shape.erase(aggregateType.shape.begin(), aggregateType.shape.begin() + prefixAxes);
                 nodes_.touch(op);
                 const ValueId originalResult = graph_.opResults(op)[0];
                 const auto source = graph_.getOperation(op);
@@ -3083,23 +3200,24 @@ namespace wolvrix::lib::transform
                     graph_.valueSemanticIds(originalResult).begin(), graph_.valueSemanticIds(originalResult).end());
                 const auto valueLocation = graph_.valueSrcLoc(originalResult);
                 std::vector<ValueId> members;
-                members.reserve(static_cast<std::size_t>(family.elements));
-                for (int64_t i = 0; i < family.elements; ++i)
+                members.reserve(static_cast<std::size_t>(count));
+                for (int64_t offset = 0; offset < count; ++offset)
                 {
+                    const int64_t i = first + offset;
                     const ValueId value = graph_.createTemporaryValue(scalarType);
                     const OperationId read = graph_.createTemporaryOperation(OperationKind::kRegisterReadPort);
                     graph_.addResult(read, value);
                     copyOperationMetadata(graph_, read, source, opSemantics);
-                    nodes_.operation(read, opSemantics, i);
+                    graph_.setOpSemanticIds(read, readMemberOwners(family, opSemantics, i, offset));
                     graph_.setAttr(read, "regSymbol", family.memberNames[static_cast<std::size_t>(i)]);
                     registerPortsBySymbol_[family.memberNames[static_cast<std::size_t>(i)]].push_back(read);
-                    graph_.setValueSemanticIds(value, nodes_.elementIds(valueSemantics, i));
+                    graph_.setValueSemanticIds(value, readMemberOwners(family, valueSemantics, i, offset));
                     nodes_.anchor(value, family.currentNodes, i);
                     if (valueLocation)
                     {
                         graph_.setValueSrcLoc(value, *valueLocation);
                     }
-                    bindMemberRead(family, op, originalResult, read, value, i);
+                    bindMemberRead(family, op, originalResult, read, value, i, indexed);
                     members.push_back(value);
                     ++stats_.opsCreated;
                     if (trace_) trace_->step("split", "state_current_member_read",
@@ -3110,16 +3228,16 @@ namespace wolvrix::lib::transform
                 }
 
                 std::vector<ValueId> level = std::move(members);
-                for (std::size_t dimension = family.type.shape.size(); dimension-- > 1;)
+                for (std::size_t dimension = aggregateType.shape.size(); dimension-- > 1;)
                 {
                     LogicalType rowType = scalarType;
-                    rowType.shape.assign(family.type.shape.begin() + dimension, family.type.shape.end());
+                    rowType.shape.assign(aggregateType.shape.begin() + dimension, aggregateType.shape.end());
                     rowType.width = family.leafWidth;
                     for (const int64_t dim : rowType.shape)
                     {
                         rowType.width *= static_cast<int32_t>(dim);
                     }
-                    const std::size_t dim = static_cast<std::size_t>(family.type.shape[dimension]);
+                    const std::size_t dim = static_cast<std::size_t>(aggregateType.shape[dimension]);
                     std::vector<ValueId> rows;
                     rows.reserve(level.size() / dim);
                     for (std::size_t offset = 0; offset < level.size(); offset += dim)
@@ -3147,14 +3265,14 @@ namespace wolvrix::lib::transform
                     level = std::move(rows);
                 }
 
-                if (graph_.valueLogicalType(originalResult) == family.type)
+                if (graph_.valueLogicalType(originalResult) == aggregateType)
                 {
                     replaceOperationOperands(graph_, op, level);
                     graph_.setOpKind(op, OperationKind::kArrayCreate);
                 }
                 else
                 {
-                    const ValueId packed = graph_.createTemporaryValue(family.type);
+                    const ValueId packed = graph_.createTemporaryValue(aggregateType);
                     const OperationId create = graph_.createTemporaryOperation(OperationKind::kArrayCreate);
                     for (const ValueId member : level)
                     {
@@ -3177,7 +3295,7 @@ namespace wolvrix::lib::transform
                 }
                 graph_.eraseAttr(op, "regSymbol");
                 requestWholeReadViews(originalResult);
-                ++stats_.stateWholeReadsRebuilt;
+                if (!indexed) ++stats_.stateWholeReadsRebuilt;
                 ++stats_.stateReadsRewritten;
             }
 
@@ -3241,27 +3359,50 @@ namespace wolvrix::lib::transform
                     throw std::invalid_argument("validated array write lost its operand geometry");
                 }
                 const bool masked = source.kind() == OperationKind::kRegisterWriteArrayMaskPort;
-                const std::size_t data = 1 + *indexCount;
-                std::vector<ValueId> operands{source.operands()[0], source.operands()[data]};
-                if (masked)
-                {
-                    operands.push_back(source.operands()[data + 1]);
-                }
-                operands.insert(operands.end(), source.operands().begin() + *eventStart, source.operands().end());
-                replaceOperationOperands(graph_, port.op, operands);
-                graph_.setOpKind(port.op, masked ? OperationKind::kRegisterWriteMaskPort
-                                                 : OperationKind::kRegisterWritePort);
-                graph_.setAttr(port.op, "regSymbol", family.memberNames[static_cast<std::size_t>(port.element)]);
-                registerPortsBySymbol_[family.memberNames[static_cast<std::size_t>(port.element)]].push_back(port.op);
-                bindMemberWriter(family, port.op, port.op, operands[1], port.element, true);
                 const std::vector<SemanticId> ownerIds(graph_.opSemanticIds(port.op).begin(), graph_.opSemanticIds(port.op).end());
-                nodes_.operation(port.op, ownerIds, port.element);
-                nodes_.anchor(operands[1], ownerIds, port.element);
-                if (trace_) trace_->step("rewrite", "static_state_write_selected",
-                    {GraphEvolutionTrace::ref(port.op), GraphEvolutionTrace::ref(family.declaration),
-                     GraphEvolutionTrace::ref(operands[1])},
-                    {GraphEvolutionTrace::ref(port.op), GraphEvolutionTrace::ref(operands[1])},
-                    memberTraceGeometry(family, port.element));
+                const auto targetKind = masked ? OperationKind::kRegisterWriteMaskPort
+                                               : OperationKind::kRegisterWritePort;
+                const std::size_t dataIndex = 1 + *indexCount;
+                const auto dataBase = source.operands()[dataIndex];
+                const auto scalarType = memberType(family);
+                auto maskType = scalarType;
+                if (masked) {
+                    maskType = graph_.valueLogicalType(source.operands()[dataIndex + 1]);
+                    maskType.width = family.leafWidth;
+                    maskType.shape.clear();
+                }
+                for (int64_t offset = 0; offset < port.count; ++offset) {
+                    const int64_t element = port.element + offset;
+                    splitter_.setSemanticProjection(ownerIds, element);
+                    const auto data = port.prefixAxes == family.type.shape.size() ? dataBase :
+                        splitter_.selectStateValue(dataBase, offset * family.leafWidth, scalarType, port.op);
+                    std::vector<ValueId> operands{source.operands()[0], data};
+                    if (masked) {
+                        const auto maskBase = source.operands()[dataIndex + 1];
+                        operands.push_back(port.prefixAxes == family.type.shape.size() ? maskBase :
+                            splitter_.selectStateValue(maskBase, offset * family.leafWidth, maskType, port.op));
+                    }
+                    splitter_.clearSemanticProjection();
+                    operands.insert(operands.end(), source.operands().begin() + *eventStart, source.operands().end());
+                    const auto target = offset == 0 ? port.op : graph_.createTemporaryOperation(targetKind);
+                    if (offset != 0) {
+                        copyOperationMetadata(graph_, target, source, ownerIds);
+                        ++stats_.opsCreated;
+                    }
+                    replaceOperationOperands(graph_, target, operands);
+                    graph_.setOpKind(target, targetKind);
+                    const auto &name = family.memberNames[static_cast<std::size_t>(element)];
+                    graph_.setAttr(target, "regSymbol", name);
+                    registerPortsBySymbol_[name].push_back(target);
+                    bindMemberWriter(family, port.op, target, data, element, true);
+                    nodes_.operation(target, ownerIds, element);
+                    nodes_.anchor(data, ownerIds, element);
+                    if (trace_) trace_->step("rewrite", "static_state_write_selected",
+                        {GraphEvolutionTrace::ref(port.op), GraphEvolutionTrace::ref(family.declaration),
+                         GraphEvolutionTrace::ref(dataBase)},
+                        {GraphEvolutionTrace::ref(target), GraphEvolutionTrace::ref(data)},
+                        memberTraceGeometry(family, element));
+                }
                 ++stats_.stateWritesRewritten;
             }
 

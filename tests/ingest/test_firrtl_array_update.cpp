@@ -1,5 +1,6 @@
 #include "firrtl_test_fixture.hpp"
 #include "../transform/grhsim_oracle.hpp"
+#include "core/semantic_exchange.hpp"
 #include "emit/grhsim/cpu-st-cpp.hpp"
 #include "emit/system_verilog.hpp"
 
@@ -267,6 +268,115 @@ void sharedOraclePreservesKnownLanesWithUnknownWrites() {
         }
     }
 }
+
+grh::SemanticId semanticNode(const grh::Graph& graph, std::string_view suffix) {
+    const auto* tree = graph.semanticTree();
+    require(tree != nullptr, "split projection lost its SemanticTree");
+    grh::SemanticId found = 0;
+    for (const auto id : tree->nodeIds()) {
+        const auto name = tree->name(id);
+        if (name != suffix && !name.ends_with("." + std::string(suffix))) continue;
+        require(found == 0, "split projection name is ambiguous");
+        found = id;
+    }
+    return found;
+}
+
+void runPrefixPass(grh::Design& design, std::string_view name, bool keepDeclared = false) {
+    tx::PassManager manager;
+    manager.options().keepDeclaredSymbols = keepDeclared;
+    std::string error;
+    auto pass = tx::makePass(name, {}, error);
+    require(bool(pass), error);
+    manager.addPass(std::move(pass));
+    tx::PassDiagnostics diagnostics;
+    const auto result = manager.run(design, diagnostics);
+    std::string messages;
+    for (const auto& diagnostic : diagnostics.messages()) messages += diagnostic.message + '\n';
+    require(result.success && !diagnostics.hasError(), messages);
+}
+
+void rawIngestStaticProjectionsAndStateRanges() {
+    const auto fixture = std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "f30-split-projections.fir";
+    std::optional<std::string> plain;
+    for (const bool traced : {false, true}) {
+        auto result = read(fixture);
+        require(result.success(), diagnostics(result));
+        auto& design = *result.design;
+        runPrefixPass(design, "xmr-resolve", true);
+        runPrefixPass(design, "hier-flatten", true);
+        runPrefixPass(design, "comb-loop-elim");
+        auto before = roundTrip(design);
+        auto& graph = *design.findGraph("F30SplitProjections");
+        const auto source = semanticNode(graph, "source");
+        const auto alias = semanticNode(graph, "alias");
+        const auto current = semanticNode(graph, "r");
+        const auto next = semanticNode(graph, "r$NEXT");
+        const auto wholeCurrent = semanticNode(graph, "q");
+        const auto wholeNext = semanticNode(graph, "q$NEXT");
+        const auto target = semanticNode(graph, "target");
+        require(source && alias && current && next && wholeCurrent && wholeNext && target,
+                "raw projection fixture lacks original Nodes");
+        std::unique_ptr<grh::SemanticNodeExchange> exchange;
+        if (traced) {
+            grh::SemanticExchangeOptions options;
+            options.directory = artifact("firrtl-array-update") / "split-projections";
+            options.pass = "split-static-array";
+            exchange = std::make_unique<grh::SemanticNodeExchange>(graph, options);
+        }
+        runPrefixPass(design, "split-static-array");
+        if (exchange) exchange->finish();
+        run(design, std::make_unique<tx::GrhVerifyPass>());
+        require(graph.validateSemanticTree().empty() && graph.validateUseLists().empty(),
+                "raw projection split corrupted ownership or users");
+        for (const auto parent : {source, alias, current, next, wholeCurrent, wholeNext})
+            require(!graph.semanticTree()->contains(parent), "static view or prefix register parent was retained");
+        require(graph.semanticTree()->contains(target), "true dynamic target was incorrectly split");
+        for (unsigned row = 0; row < 2; ++row) for (unsigned column = 0; column < 3; ++column) {
+            const auto coordinate = std::to_string(row) + "_" + std::to_string(column);
+            require(semanticNode(graph, "source_" + coordinate) && semanticNode(graph, "r_" + coordinate) &&
+                    semanticNode(graph, "r$NEXT_" + coordinate) && semanticNode(graph, "q_" + coordinate) &&
+                    semanticNode(graph, "q$NEXT_" + coordinate), "raw multidimensional member was not published");
+        }
+        for (unsigned column = 0; column < 3; ++column)
+            require(semanticNode(graph, "alias_" + std::to_string(column)), "static row view did not split");
+        grhsim_test::Oracle reference(*before.findGraph("F30SplitProjections"));
+        grhsim_test::Oracle projected(graph);
+        for (unsigned cycle = 0; cycle < 16; ++cycle) {
+            const uint64_t row = (0x123 + 0x135 * cycle) & 0xfff;
+            const uint64_t whole = (0x123456 + 0x13579 * cycle) & 0xffffff;
+            const uint64_t data = cycle & 15;
+            const uint64_t index = cycle % 4;
+            const uint64_t patch = (cycle / 4) % 2;
+            for (const uint64_t clock : {0, 1}) {
+                const std::map<std::string, uint64_t> inputs{{"clk", clock}, {"rowData", row},
+                    {"wholeData", whole}, {"data", data}, {"index", index}, {"patch", patch}};
+                const auto expected = reference.eval(inputs);
+                const auto actual = projected.eval(inputs);
+                require(actual.outputs == expected.outputs, "raw prefix split changed observable simulation results");
+                if (clock) {
+                    const auto expectedRow = patch ? ((row & 0xff) | (data << 8)) : row;
+                    require(slang::SVInt::fromString(actual.outputs.at("stateRow")).as<uint64_t>() == expectedRow &&
+                            slang::SVInt::fromString(actual.outputs.at("state")).as<uint64_t>() == (0x876000 | expectedRow),
+                            "static prefix/scalar writer priority or row assembly changed");
+                    const auto highRow = (row & 0xf0f) | (data << 4);
+                    const auto expectedWhole = patch ? ((whole & 0xfff) | (highRow << 12)) : whole;
+                    require(slang::SVInt::fromString(actual.outputs.at("wholeState")).as<uint64_t>() == expectedWhole,
+                            "aggregate input snapshot or whole/prefix/scalar write priority changed");
+                }
+                uint64_t updated = 0x654;
+                if (index < 3) updated = (updated & ~(uint64_t{15} << (index * 4))) | (data << (index * 4));
+                require(slang::SVInt::fromString(actual.outputs.at("updated")).as<uint64_t>() == updated &&
+                        slang::SVInt::fromString(actual.outputs.at("fixed")).as<uint64_t>() == 5,
+                        "static source snapshot or dynamic target update changed");
+            }
+        }
+        const auto stored = wolvrix::lib::store::StoreJson{}.storeToString(design);
+        require(stored.has_value(), "raw split projection serialization failed");
+        if (plain) require(stored == plain, "semantic trace changed the raw split projection IR");
+        else plain = stored;
+    }
+}
 }
 
 int main() {
@@ -276,6 +386,7 @@ int main() {
         chirrtlMaskAndData();
         unsupportedConsumersRejectBeforeMutation();
         sharedOraclePreservesKnownLanesWithUnknownWrites();
+        rawIngestStaticProjectionsAndStateRanges();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

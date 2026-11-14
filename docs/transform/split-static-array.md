@@ -24,7 +24,7 @@ Node 的实现。旧 packed／重组 helper 只按真实依赖归属：在成员
 共享关系、成员子图和物理 op 数分别统计。
 
 动态或无效数组读、输入／输出端口数组、memory 及不支持的数组 producer
-保留原 Node；静态成员化所需的上游 whole-array 边界尚未拆分时也保留。
+保留原 Node；组合数组静态成员化所需的上游 whole-array 边界尚未拆分时也保留。
 普通状态数组的动态索引、复杂初始化和声明保留策略仍按下述完整 family 门槛
 执行。单元素数组不建立新的成员 Node。公开 SemanticNode 的名称分配不改名
 任何既有 Node，包括较早拆分创建的成员和端口 Node；碰撞处理保持它们的
@@ -38,8 +38,9 @@ ID、name 和 op 归属。只有新成员避让：从上述索引名开始，反
 整个状态 family 的 current／next／别名 owner 一次预演并立即预留全部新名字
 后发布，不能第一个 owner 拆到一半才发现第二个 owner 的新名字冲突。
 成员分配意外异常时，局部 journal 撤销已发布的空成员，无需恢复既有 Node
-的名字。若仍有无法归属的非 scaffold
-实现，则保留明确的原 Node residual 并单列计数，不把它算作已完整消除的父对象。
+的名字。若仍有无法归属的存活实现（包括作为输出存活、又没有独立 consumer
+Node 的聚合重组视图），则保留明确的原 Node residual 并单列计数，不把它
+算作已完整消除的父对象。
 已知不支持条件及内部状态符号无法安全改名的冲突在变更前跳过；递归 selection
 失败撤销本次临时视图。内部 op／value 的符号处理独立于公开 Node 名称，见下述
 状态数组规则，不能反向改名公开 SemanticNode。
@@ -91,7 +92,7 @@ F29 新树支持范围先截止 split，后续 DCE 另行迁移。本 pass 不�
 
 ## 组合数组重写
 
-- 穿过等宽 `kAssign` 和静态位切片；
+- 穿过等宽 `kAssign`、常量前缀索引的 `kSliceArray` 和合法区间的 `kSliceStatic`；
 - 从 `kArrayCreate` 选择单个或连续多个元素，支持多维行主序索引；连续成员组重新生成 `kArrayCreate`，与原切片结果类型不同则增加显式 `kAssign` 视图；
 - 从 `kConcat` 选择单个操作数或跨多个操作数的连续位段，并按原高低位顺序重建 `kConcat`；跨段选择目前要求扁平结果类型；
 - 将 shaped `kMux` 的静态选择分配到两个分支，并复用相同选择结果。
@@ -104,6 +105,17 @@ F29 新树支持范围先截止 split，后续 DCE 另行迁移。本 pass 不�
 只有一种 Node 结构。
 
 动态或越界索引、端口数组、非扁平结果类型的跨 concat 操作数选择以及不满足 node 共享约束的情况保持原样。MUX 分支选择失败会回滚该次新建成员，不留下临时节点。
+
+具名静态数组视图也可成为完整拆分的对象。资格检查、上游输入检查、成员
+selection 和来源绑定共用静态切片几何：`kSliceArray` 的常量前缀选择保留
+剩余数组轴，`kSliceStatic` 使用实际起始位和宽度，嵌套选择累加位偏移。
+例如 shape `[2,1,3]` 的 `a[1][0]` 产生 shape `[3]` 的视图，随后选择
+其中 `[1]` 对应原数组 `[1,0,1]`；大小为 1 的轴保留在几何中，仅从生成名
+中省略。静态位切片可以跨原成员边界，selection 按实际位序重组。
+
+具名上游数组仍须先满足拆分条件；本次支持静态视图不等于绕过保留的
+whole-array 边界。沿无独立具名边界的静态视图继续检查 consumer，真实
+动态 `kSliceArray` 仍阻止源 Node 的 optional split。
 
 ## 状态数组重写
 
@@ -122,31 +134,59 @@ F29 新树支持范围先截止 split，后续 DCE 另行迁移。本 pass 不�
 不会广播 scalar data。未知 enable 按四态 Mux 合并，确定写入保留 data 的 Z。
 
 仍存活的动态目标索引使目标数组保持聚合，作为 optional split 的边界。
-data 是输入快照，其来源 Node 不因目标索引动态而自动保留。具名上游数组
-尚未拆分时保留该边界，不能越过它偷换投影。状态 whole-write 的 data 和
-shaped mask 使用相同的上游边界预检与选择规则。分类结果在 pass 内缓存，
-避免逐成员重复读取属性和解析索引字面量。
+data 是输入快照，其来源 Node 不因目标索引动态而自动保留。base 作为另一
+具名目标 Node 的整个旧值输入时也属于快照：`target = ArrayUpdate(source,
+enable, dynamicIndex, data)` 可保留 target，同时拆分静态 source。动态写的
+目标坐标不等于对 source 的动态索引读取。若更新仍属于 source 自身的
+实现，或 source 还有真正的动态数组读，仍保持原动态边界。
+组合数组的具名上游尚未拆分时，仍保留该边界，不能越过它偷换投影。
+状态 whole-write 的 data 和 shaped mask 则是写入快照：目标状态族满足
+静态端口几何时，不要求这些快照的来源 Node 先拆分。不能递归展开的来源
+保留聚合值，由目标成员的 `kSliceStatic` 静态选择对应区间；动态
+`kArrayUpdate` 及其具名 Node 保留，不能复制其更新或把动态索引改成
+shift/mask。快照来源仍通过实际 value 和连接指向原边界，目标状态的动态
+读写、复杂初始化及声明保护检查继续执行。分类结果在 pass 内缓存，避免
+逐成员重复读取属性和解析索引字面量。
 
 公开五文件 trace 增加可选 `decision` 行，`seq=0`，位于 mutation events
 之前；`subject=node, side=before, object_id=<原 Node ID>`。reason 描述
 `static_array_split`、`dynamic_update_index`、`unsplit_upstream_array`、
-`unsplit_state_payload` 等实际决定，detail 记录 pass、retain/replace outcome、
+`unsupported_state_family` 等实际决定，detail 记录 pass、retain/replace outcome、
 `blocker_node_ids`，动态写必要时附 `update_ordinal/axis`。decision 是 pass
 运行时记录的解释，库存变化仍由 add/delete/replace events 和 lineage 表达。
 回滚的事务不发布 decision，footer 的 `decisionCount` 只计已提交记录。
-未开启 trace 时不构建这些解释记录。
+未开启 trace 时不构建这些解释记录。状态族在资格判断前收集 current
+owners 及全部 writer 的 next owners；失败时对两侧都记录 retain 理由，
+包括导致失败的动态 indexed writer。不得把某个写口的 data 当作完整
+next-state anchor 来补齐该解释。decision 反映实际各次尝试，不保证同一父
+在整个 pass 中只出现一次。
 
 pass 先按 `regSymbol` 收集完整状态族，只有整族满足条件才改写：
 
-- 至少存在一个读口；所有数组读写都必须是完整维度的常量索引，且在界内。动态、越界或部分维度索引会使整个状态族保持原样。`arrayEntryNum<=1` 的状态族不拆，带 `firrtl.memory` 属性的存储也不进入普通状态数组拆分。
-- 静态 `kRegisterReadArrayPort` 和静态数组写口直接改接对应标量成员的 `kRegisterReadPort`、`kRegisterWritePort` 或 `kRegisterWriteMaskPort`。
+- 至少存在一个读口；数组读写支持在界内的完整常量索引和常量前缀索引。后者选择剩余轴构成的连续子数组，读结果及写入 data/mask 必须符合该范围的几何。真正动态、越界或不支持的几何会使整个状态族保持原样。`arrayEntryNum<=1` 的状态族不拆，带 `firrtl.memory` 属性的存储也不进入普通状态数组拆分。
+- 完整静态索引的 `kRegisterReadArrayPort` 和数组写口直接改接对应标量成员的 `kRegisterReadPort`、`kRegisterWritePort` 或 `kRegisterWriteMaskPort`。静态前缀读由范围内成员读重建原剩余 shape；静态前缀写为范围内每个成员生成标量写口，从局部 data/mask 选择对应叶元素。
 - whole read 用成员读逐层重建 `kArrayCreate`，保持原多维形状；原结果是扁平或其他 tiling view 时，通过 `kAssign` 保留原 result value。沿等宽 `kAssign`、`kConcat`、`kArrayCreate`、数据分支等宽的 `kMux`、`kSliceArray` 和嵌套 `kSliceStatic` 找到的静态位切片也会继续按成员重写。
-- whole write 按成员选择 next-value 和 mask。选择可穿过 `kAssign`、`kArrayCreate`、`kConcat`、`kSliceStatic` 和 `kMux`，递归上限为 256；不能展开时保留普通 `kSliceStatic` 视图，并登记到本次 pass 末尾统一重写，使后拆分的来源状态族也能继续成员化。切片遍历使用增量工作队列，重写期间新建的 fallback 也会入队；选择失败回滚时取消对应登记。缓存命中当前切片自身 result 时先失效重算，不得形成自赋值。
+- whole write 按成员选择 next-value 和 mask。选择可穿过 `kAssign`、`kArrayCreate`、`kConcat`、静态 `kSliceArray`、`kSliceStatic` 和 `kMux`，递归上限为 256；不能展开时保留普通 `kSliceStatic` 视图，并登记到本次 pass 末尾统一重写，使后拆分的来源状态族也能继续成员化。data/mask 来自输入端口、动态组合更新或保留的另一状态族，不单独阻止目标状态拆分；fallback 只读取原快照，不内联其具名实现。切片遍历使用增量工作队列，重写期间新建的 fallback 也会入队；选择失败回滚时取消对应登记。缓存命中当前切片自身 result 时先失效重算，不得形成自赋值。
 - `kRegisterFillPort` 复制为各成员的普通写口。enable、事件操作数、`eventEdge` 和原 `writerOrder` 均保留；不同成员状态各自维持原写口优先级。
 - 声明的 `Constant` 初始化按行主序切片；覆盖全数组且非随机的 `Fill` 初始化转换为成员 `Constant`。Readmem、随机或复杂多段初始化使整族跳过。
 - 内部状态 op／value 的成员 symbol 按行主序索引生成，忽略大小为 1 的维度，例如 `[1,3]` 使用 `_0/_1/_2` 而非 `_0_0/_0_1/_0_2`。这一内部符号分配仍沿用既有 alpha-renaming：与既有实体冲突时，非端口 value 或寄存器声明先加 `_0` 后缀，并同步更新 `regSymbol`、声明标记及受影响状态族的候选成员 symbol。端口、其他 op 类型或后缀仍冲突的对象使当前状态族保守跳过。该处理不改变公开 SemanticNode 的 ID／name；公开成员名按前述只给新 Node 加后缀的规则独立分配。
 
 原数组声明在全部读写改接完成后删除。成员声明和写口只在可拆状态族中物化，未读成员及其写口、自保持逻辑和独占输入锥由后续独立 DCE 删除。拆分不能提高删除能力时仍保持等价的状态行为。
+
+以 shape `[2,3]`、8 位叶状态 `r` 为例，`r[1]` 是三个叶元素组成的
+子数组，覆盖全局线性成员 **3、4、5**，对应 `r_1_0/r_1_1/r_1_2`。
+若原写口为 `kRegisterWriteArrayPort(enable, 1, rowData, clock)`，
+`rowData` 的 shape 为 `[3]`、宽度为 24，则三个标量写口分别选择
+`rowData` 的局部成员 **0、1、2**，位偏移为 **0、8、16**。掩码口同样从
+局部 mask 选择对应区间，不能使用全局成员 3、4、5 作为 payload 偏移。
+全局坐标用于状态目标、current/next 成员和 lineage；前缀读表达式自身的
+owner 使用局部坐标。原读 result value 与剩余 shape 保持不变。
+
+拆出的范围写口完整保留 enable、事件操作数、`eventEdge` 和原
+`writerOrder`，mask 的逻辑域也随实际 scalar 选择保留。例如后续更高顺序
+的 `r[1][2]` 写仍只覆盖 `r_1_2`，不改变同一前缀内其他成员的优先级；
+初值仍由整个声明按相同的全局行主序拆分。前缀写支持不放开真正的动态
+索引，不改变复杂初始化、memory、声明保护及组合数组的具名上游门槛。
 
 默认不保护声明符号，原声明标记会转移到各成员声明。显式 `keep_declared_symbols=True` 时，声明状态族不做替换，以保留原聚合声明；组合数组仍按上述规则拆分，其原声明 value 和驱动锥继续受保护。
 
@@ -163,9 +203,9 @@ pass 先按 `regSymbol` 收集完整状态族，只有整族满足条件才改�
 关系替换为对应坐标的新叶 ID；父 Node 在本 pass 中删除。后续 DCE 的迁移
 独立推进，本 pass 不借助 DCE 完成 Node 拆分。
 
-`semanticBindings` 同时跟随真实端点迁移。成员 current 绑定到实际成员读结果，包含保留 ID 的 indexed read；成员 next 绑定到实际 scalar data 和对应 writer operation。原 writer 被复用为成员 0 时，其旧 next/clock/reset 上下文原子替换，其他成员 writer 克隆相应上下文。原 source shape、shapeFieldDepths 和已固定 projection 保持不变，只将本次选中的开放轴固定为成员坐标。例如源 `[2,1]` 的第二个 scalar 成员仍记录 `shape=[2,1], projection=[1,0]`，不会变成无数组轴的新源对象。
+`semanticBindings` 同时跟随真实端点迁移。成员 current 绑定到实际成员读结果，包含保留 ID 的 indexed read；成员 next 绑定到实际 scalar data 和对应 writer operation。原 writer 被复用为所选范围的第一个成员时，其旧 next/clock/reset 上下文原子替换，其他成员 writer 克隆相应上下文；whole write 的首成员为 0，前缀写的首成员可大于 0。属于本状态族的 current/next 绑定同步改接相应的新成员 Node，避免父退休时丢失实际 scalar 端点。原 source shape、shapeFieldDepths 和已固定 projection 保持不变，只将本次选中的开放轴固定为成员坐标。例如源 `[2,1]` 的第二个 scalar 成员仍记录 `shape=[2,1], projection=[1,0]`，不会变成无数组轴的新源对象。
 
-组合静态读从 base 的原生 binding 投影到实际 read result；位序保持的 `kAssign`、`kArrayCreate`、`kConcat` 和 `kSliceStatic` 连接可以继续追溯到上游 source。端口数组保留 `kSliceArray` 时也维护该读关系。成功选择已有 scalar operand 时，selected value 同样获得对应 source projection。无法解释的几何不补造来源；递归选择失败回滚时不污染已有 value 的绑定。
+组合静态读从 base 的原生 binding 投影到实际 read result；位序保持的 `kAssign`、`kArrayCreate`、`kConcat`、静态 `kSliceArray` 和 `kSliceStatic` 连接可以继续追溯到上游 source。端口数组保留 `kSliceArray` 时也维护该读关系。成功选择已有 scalar operand 时，selected value 同样获得对应 source projection。状态前缀读写的 binding 保留原固定前缀，仅把剩余开放轴投影为所选局部成员，最终端点绑定到实际 scalar value/port。无法解释的几何不补造来源；递归选择失败回滚时不污染已有 value 的绑定。
 
 ## 可选原生演化记录
 

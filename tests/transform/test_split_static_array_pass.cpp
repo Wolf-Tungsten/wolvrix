@@ -165,7 +165,10 @@ namespace
         manager.addPass(std::make_unique<GrhVerifyPass>());
         PassDiagnostics diagnostics;
         const PassManagerResult result = manager.run(design, diagnostics);
-        if (!result.success || diagnostics.hasError() || !result.changed) return false;
+        if (!result.success || diagnostics.hasError() || !result.changed) {
+            for (const auto &message : diagnostics.messages()) std::cerr << message.message << '\n';
+            return false;
+        }
         if (!options.traceNodeEvolution.empty())
         {
             std::ifstream trace(options.traceNodeEvolution);
@@ -1406,6 +1409,299 @@ int main()
         if (!graph.findOperation("v_0").valid() || !graph.findValue("v_0_0").valid() ||
             graph.findValue("v_0").valid() || graph.valueDef(existing) != graph.valueDef(graph.findValue("v_0_0")))
             return fail("value symbol collision was not renamed without changing its definition");
+    }
+
+    {
+        Design design;
+        Graph &graph = design.createGraph("state_prefix_ranges");
+        const LogicalType type{ValueType::Logic, 48, false, LogicDomain::FourState, {2, 2, 3}};
+        const LogicalType rowType{ValueType::Logic, 24, false, LogicDomain::FourState, {2, 3}};
+        const LogicalType scalarType{ValueType::Logic, 4, false, LogicDomain::FourState, {}};
+        makeState(graph, "r", type, {InitKind::Fill, "4'h0"});
+        const auto enable = constant(graph, "enable", 1, "1'b1");
+        const auto clock = constant(graph, "clock", 1, "1'b0");
+        const auto reset = constant(graph, "reset", 1, "1'b0");
+        const auto one = constant(graph, "one", 32, "32'd1");
+        const auto two = constant(graph, "two", 32, "32'd2");
+        const auto data = graph.createValue(graph.internSymbol("data"), rowType);
+        const auto mask = graph.createValue(graph.internSymbol("mask"), rowType);
+        graph.bindInputPort("data", data);
+        graph.bindInputPort("mask", mask);
+        const auto prefix = writeState(graph, "prefix", "r", OperationKind::kRegisterWriteArrayMaskPort,
+            std::array{enable, one, data, mask, clock, reset}, 3);
+        graph.setAttr(prefix, "eventEdge", std::vector<std::string>{"posedge", "negedge"});
+        const auto overrideData = constant(graph, "override_data", 4, "4'ha");
+        const auto override = writeState(graph, "override", "r", OperationKind::kRegisterWriteArrayPort,
+            std::array{enable, one, one, two, overrideData, clock}, 9);
+        const auto row = readState(graph, "row", "r", rowType, std::span<const ValueId>(&one, 1));
+        const auto last = readState(graph, "last", "r", scalarType, std::array{one, one, two});
+        if (!split(graph, design)) return fail("static multidimensional prefix ports were not split");
+        if (graph.findOperation("r") || graph.valueLogicalType(row) != rowType ||
+            graph.opKind(graph.valueDef(last)) != OperationKind::kRegisterReadPort ||
+            graph.opAttrRange(override).find("regSymbol")->value().asString() != "r_1_1_2")
+            return fail("prefix ports changed result shape or global member coordinates");
+        std::map<std::string, int> targets;
+        std::size_t memberReads = 0;
+        for (const auto op : graph.operations()) {
+            const auto kind = graph.opKind(op);
+            if (kind == OperationKind::kRegisterReadArrayPort ||
+                kind == OperationKind::kRegisterWriteArrayPort ||
+                kind == OperationKind::kRegisterWriteArrayMaskPort)
+                return fail("a static prefix array port survived state memberization");
+            if (kind == OperationKind::kRegisterReadPort) {
+                const std::string target(graph.opAttrRange(op).find("regSymbol")->value().asString());
+                if (!target.starts_with("r_1_")) return fail("prefix read selected another row");
+                ++memberReads;
+            }
+            if (kind != OperationKind::kRegisterWriteMaskPort) continue;
+            const auto operands = graph.opOperands(op);
+            const auto edges = graph.opAttrRange(op).find("eventEdge")->value().get<std::vector<std::string>>();
+            if (operands.size() != 5 || operands[0] != enable || operands[3] != clock || operands[4] != reset ||
+                graph.valueWidth(operands[1]) != 4 || graph.valueWidth(operands[2]) != 4 ||
+                graph.opAttrRange(op).find("writerOrder")->value().get<int64_t>() != 3 ||
+                !edges || edges->size() != 2 || (*edges)[0] != "posedge" || (*edges)[1] != "negedge")
+                return fail("prefix mask projection lost enable, event, order, or scalar geometry");
+            ++targets[std::string(graph.opAttrRange(op).find("regSymbol")->value().asString())];
+        }
+        if (memberReads != 7 || targets.size() != 6 ||
+            graph.opAttrRange(override).find("writerOrder")->value().get<int64_t>() != 9)
+            return fail("prefix range did not create each member read/write exactly once");
+        for (int rowIndex = 0; rowIndex < 2; ++rowIndex)
+            for (int column = 0; column < 3; ++column)
+                if (targets["r_1_" + std::to_string(rowIndex) + "_" + std::to_string(column)] != 1)
+                    return fail("prefix writer range contains missing or duplicate members");
+    }
+
+    {
+        Design design;
+        auto &graph = design.createGraph("state_prefix_bindings");
+        const LogicalType type{ValueType::Logic, 12, false, LogicDomain::FourState, {2, 1, 3}};
+        const LogicalType rowType{ValueType::Logic, 6, false, LogicDomain::FourState, {1, 3}};
+        const auto declaration = makeState(graph, "r", type, {InitKind::Fill, "2'h0"});
+        const auto one = constant(graph, "one", 1, "1'b1");
+        const auto clock = constant(graph, "clock", 1, "1'b0");
+        const auto current = readState(graph, "current", "r", type, {}, false);
+        const auto row = readState(graph, "row", "r", rowType, std::span<const ValueId>(&one, 1));
+        const auto data = graph.createValue(graph.internSymbol("data"), rowType);
+        graph.bindInputPort("data", data);
+        const auto writer = writeState(graph, "writer", "r", OperationKind::kRegisterWriteArrayPort,
+            std::array{one, one, data, clock}, 5);
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", "state_prefix_bindings");
+        const auto currentOwner = tree.addNode(tree.root(), "r");
+        const auto nextOwner = tree.addNode(tree.root(), "r$NEXT");
+        const auto rowOwner = tree.addNode(tree.root(), "row");
+        for (const auto op : {declaration, graph.valueDef(current)})
+            graph.setOpSemanticIds(op, std::span<const SemanticId>(&currentOwner, 1));
+        graph.setValueSemanticIds(current, std::span<const SemanticId>(&currentOwner, 1));
+        graph.setOpSemanticIds(graph.valueDef(row), std::span<const SemanticId>(&rowOwner, 1));
+        graph.setValueSemanticIds(row, std::span<const SemanticId>(&rowOwner, 1));
+        graph.setOpSemanticIds(writer, std::span<const SemanticId>(&nextOwner, 1));
+        SemanticBinding binding;
+        binding.semantic = currentOwner;
+        binding.role = SemanticBindingRole::RegisterCurrent;
+        binding.value = row;
+        binding.operation = graph.valueDef(row);
+        binding.projection = {1, -1, -1};
+        binding.shape = {2, 1, 3};
+        binding.shapeFieldDepths = {0, 0, 0};
+        binding.sourceWidth = 2;
+        graph.addSemanticBinding(binding);
+        binding.semantic = nextOwner;
+        binding.role = SemanticBindingRole::RegisterNext;
+        binding.value = data;
+        binding.operation = writer;
+        graph.addSemanticBinding(binding);
+        if (!split(graph, design) || tree.contains(currentOwner) || tree.contains(nextOwner)) {
+            std::cerr << "[split-static-array-tests] prefix binding state=" << bool(graph.findOperation("r"))
+                      << " current=" << tree.contains(currentOwner) << " next=" << tree.contains(nextOwner) << '\n';
+            return fail("prefix bindings prevented current/next memberization");
+        }
+        std::map<std::string, int> currentBindings, nextBindings;
+        for (const auto &member : graph.semanticBindings()) {
+            if (member.role != SemanticBindingRole::RegisterCurrent && member.role != SemanticBindingRole::RegisterNext)
+                continue;
+            if (!tree.contains(member.semantic) || graph.valueWidth(member.value) != 2 ||
+                member.projection.size() != 3 || member.projection[0] != 1 || member.projection[1] != 0 ||
+                member.projection[2] < 0 || member.projection[2] > 2)
+                return fail("prefix binding lost fixed axes, singleton geometry, or scalar member identity");
+            auto &seen = member.role == SemanticBindingRole::RegisterCurrent ? currentBindings : nextBindings;
+            ++seen[std::string(tree.name(member.semantic))];
+        }
+        if (currentBindings.size() != 3 || nextBindings.size() != 3)
+            return fail("prefix scalar bindings disappeared when the original Node retired");
+        for (int column = 0; column < 3; ++column)
+            if (currentBindings["r_1_" + std::to_string(column)] != 1 ||
+                nextBindings["r$NEXT_1_" + std::to_string(column)] != 1)
+                return fail("prefix bindings were attached to a different state member");
+    }
+
+    for (const bool statePayload : {false, true}) {
+        Design design;
+        auto &graph = design.createGraph(statePayload ? "state_retained_payload" : "state_dynamic_payload");
+        const LogicalType type{ValueType::Logic, 16, false, LogicDomain::FourState, {2, 2}};
+        const LogicalType rowType{ValueType::Logic, 8, false, LogicDomain::FourState, {2}};
+        const LogicalType scalarType{ValueType::Logic, 4, false, LogicDomain::FourState, {}};
+        const auto input = [&](const std::string &name, const LogicalType &inputType) {
+            const auto value = graph.createValue(graph.internSymbol(name), inputType);
+            graph.bindInputPort(name, value);
+            return value;
+        };
+        const auto data = input("data", type);
+        const auto mask = input("mask", type);
+        const auto row = input("row", rowType);
+        const auto enable = input("enable", {ValueType::Logic, 1, false, LogicDomain::FourState, {}});
+        const auto index = input("index", {ValueType::Logic, 2, false, LogicDomain::FourState, {}});
+        const auto clock = input("clock", {ValueType::Logic, 1, false, LogicDomain::FourState, {}});
+        const auto reset = input("reset", {ValueType::Logic, 1, false, LogicDomain::FourState, {}});
+        const auto overrideEnable = input("override_enable", {ValueType::Logic, 1, false, LogicDomain::FourState, {}});
+        const auto overrideData = input("override_data", scalarType);
+        const auto zero = constant(graph, "zero", 2, "2'd0");
+        const auto one = constant(graph, "one", 2, "2'd1");
+        const auto always = constant(graph, "always", 1, "1'b1");
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
+        const auto own = [&](OperationId operation, ValueId value, SemanticId owner) {
+            if (operation) graph.setOpSemanticIds(operation, std::span<const SemanticId>(&owner, 1));
+            if (value) graph.setValueSemanticIds(value, std::span<const SemanticId>(&owner, 1));
+        };
+        const auto declaration = makeState(graph, "r", type, {InitKind::Constant, "16'h1234"});
+        const auto current = readState(graph, "current", "r", type, {}, false);
+        const auto currentOwner = tree.addNode(tree.root(), "r");
+        const auto nextOwner = tree.addNode(tree.root(), "r$NEXT");
+        own(declaration, {}, currentOwner);
+        own(graph.valueDef(current), current, currentOwner);
+        ValueId payload;
+        SemanticId sourceOwner = 0;
+        if (statePayload) {
+            const auto source = makeState(graph, "source", type, {InitKind::Constant, "16'h6789"});
+            const auto sourceValue = readState(graph, "source_current", "source", type, {}, false);
+            sourceOwner = tree.addNode(tree.root(), "source");
+            const auto sourceNext = tree.addNode(tree.root(), "source$NEXT");
+            own(source, {}, sourceOwner);
+            own(graph.valueDef(sourceValue), sourceValue, sourceOwner);
+            const auto dynamicRead = readState(graph, "source_dynamic", "source", scalarType,
+                std::array{index, zero});
+            own(graph.valueDef(dynamicRead), dynamicRead, tree.addNode(tree.root(), "source_dynamic"));
+            const auto sourceWriter = writeState(graph, "source_writer", "source", OperationKind::kRegisterWritePort,
+                std::array{enable, data, clock}, 0);
+            own(sourceWriter, {}, sourceNext);
+            payload = unary(graph, OperationKind::kAssign, "payload", sourceValue, type.shape);
+        } else {
+            payload = graph.createValue(graph.internSymbol("payload"), type);
+            const auto update = graph.createOperation(OperationKind::kArrayUpdate, graph.internSymbol("payload_op"));
+            for (const auto operand : {data, enable, index, row}) graph.addOperand(update, operand);
+            graph.addResult(update, payload);
+            graph.setAttr(update, "indexCounts", std::vector<int64_t>{1});
+        }
+        const auto payloadOwner = tree.addNode(tree.root(), "payload");
+        const auto maskOwner = tree.addNode(tree.root(), "mask");
+        own(graph.valueDef(payload), payload, payloadOwner);
+        own({}, mask, maskOwner);
+        const auto hold = writeState(graph, "hold", "r", OperationKind::kRegisterWritePort,
+            std::array{always, current, clock}, 0);
+        const auto writer = writeState(graph, "writer", "r", OperationKind::kRegisterWriteMaskPort,
+            std::array{enable, payload, mask, clock, reset}, 3);
+        graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge", "negedge"});
+        const auto override = writeState(graph, "override", "r", OperationKind::kRegisterWriteArrayPort,
+            std::array{overrideEnable, one, zero, overrideData, clock}, 9);
+        for (const auto op : {hold, writer, override}) own(op, {}, nextOwner);
+        for (int rowIndex = 0; rowIndex < 2; ++rowIndex)
+            for (int column = 0; column < 2; ++column) {
+                const auto name = "out_" + std::to_string(rowIndex) + "_" + std::to_string(column);
+                const auto value = readState(graph, name, "r", scalarType,
+                    std::array{rowIndex ? one : zero, column ? one : zero});
+                own(graph.valueDef(value), value, tree.addNode(tree.root(), name));
+            }
+        auto reference = design.clone();
+        SemanticExchangeOptions options;
+        options.directory = std::filesystem::path("artifacts") / graph.symbol();
+        options.pass = "split-static-array";
+        SemanticNodeExchange exchange(graph, options);
+        if (!split(graph, design) || graph.findOperation("r") || tree.contains(currentOwner) ||
+            tree.contains(nextOwner) || !tree.contains(payloadOwner) || !tree.contains(maskOwner) ||
+            (statePayload && (!graph.findOperation("source") || !tree.contains(sourceOwner))) ||
+            (!statePayload && graph.opKind(graph.valueDef(payload)) != OperationKind::kArrayUpdate))
+            return fail("retained whole payload prevented state splitting or lost its source boundary");
+        std::size_t projectedWriters = 0;
+        std::size_t updates = 0;
+        for (const auto op : graph.operations()) {
+            if (graph.opKind(op) == OperationKind::kArrayUpdate) ++updates;
+            if (graph.opKind(op) != OperationKind::kRegisterWriteMaskPort) continue;
+            ++projectedWriters;
+            const auto operands = graph.opOperands(op);
+            const auto target = graph.opAttrRange(op).find("regSymbol")->value().asString();
+            const int64_t element = (target[target.size() - 3] - '0') * 2 + target.back() - '0';
+            for (const auto &[selected, base] : {std::pair{operands[1], payload}, std::pair{operands[2], mask}}) {
+                const auto slice = graph.valueDef(selected);
+                if (graph.opKind(slice) != OperationKind::kSliceStatic || graph.opOperands(slice)[0] != base ||
+                    graph.valueWidth(selected) != 4 ||
+                    graph.opAttrRange(slice).find("sliceStart")->value().get<int64_t>() != element * 4)
+                    return fail("state writer bypassed a retained payload/mask or selected the wrong member");
+            }
+            if (operands.size() != 5 || operands[0] != enable || operands[3] != clock || operands[4] != reset ||
+                graph.opAttrRange(op).find("writerOrder")->value().get<int64_t>() != 3)
+                return fail("retained whole payload projection lost event or writer metadata");
+        }
+        if (projectedWriters != 4 || updates != (statePayload ? 0 : 1))
+            return fail("whole payload projection duplicated an update or omitted a scalar writer");
+        exchange.finish("after-split");
+        if (contents(options.directory / "evolution.tsv").find("unsplit_state_payload") != std::string::npos)
+            return fail("static state projection still emitted the retired payload eligibility restriction");
+        grhsim_test::Oracle original(*reference.findGraph(graph.symbol()), {}, nullptr, true);
+        grhsim_test::Oracle rewritten(graph, {}, nullptr, true);
+        std::mt19937_64 random(417);
+        for (int sample = 0; sample < 128; ++sample) {
+            const std::map<std::string, uint64_t> inputs{
+                {"data", random() & 0xffff}, {"mask", sample < 4 ? 0xffff : random() & 0xffff},
+                {"row", random() & 0xff}, {"enable", sample % 5 != 0}, {"index", sample % 4},
+                {"clock", sample % 2}, {"reset", (sample / 3) % 2},
+                {"override_enable", sample % 3 != 0}, {"override_data", random() & 0xf}};
+            if (original.eval(inputs) != rewritten.eval(inputs))
+                return fail("whole payload projection changed state snapshots, masks, or write priority");
+        }
+    }
+
+    for (const bool dynamicRead : {false, true}) {
+        Design design;
+        Graph &graph = design.createGraph(dynamicRead ? "state_dynamic_prefix_read" : "state_dynamic_prefix_write");
+        const LogicalType type{ValueType::Logic, 12, false, LogicDomain::FourState, {2, 3}};
+        const LogicalType rowType{ValueType::Logic, 6, false, LogicDomain::FourState, {3}};
+        const auto declaration = makeState(graph, "d", type, {InitKind::Fill, "2'h0"});
+        const auto index = graph.createValue(graph.internSymbol("index"), 1, false);
+        graph.bindInputPort("index", index);
+        const auto zero = constant(graph, "zero", 1, "1'b0");
+        const auto enable = constant(graph, "enable", 1, "1'b1");
+        const auto clock = constant(graph, "clock", 1, "1'b0");
+        const auto data = graph.createValue(graph.internSymbol("data"), rowType);
+        graph.bindInputPort("data", data);
+        const auto selected = dynamicRead ? index : zero;
+        readState(graph, "row", "d", rowType, std::span<const ValueId>(&selected, 1));
+        const auto current = readState(graph, "current", "d", type, {}, false);
+        const auto writer = writeState(graph, "writer", "d", OperationKind::kRegisterWriteArrayPort,
+            std::array{enable, dynamicRead ? zero : index, data, clock}, 4);
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
+        const auto currentOwner = tree.addNode(tree.root(), "d");
+        const auto nextOwner = tree.addNode(tree.root(), "d$NEXT");
+        graph.setOpSemanticIds(declaration, std::span<const SemanticId>(&currentOwner, 1));
+        graph.setOpSemanticIds(graph.valueDef(current), std::span<const SemanticId>(&currentOwner, 1));
+        graph.setValueSemanticIds(current, std::span<const SemanticId>(&currentOwner, 1));
+        graph.setOpSemanticIds(writer, std::span<const SemanticId>(&nextOwner, 1));
+        SemanticExchangeOptions options;
+        options.directory = std::filesystem::path("artifacts") / graph.symbol();
+        options.pass = "split-static-array";
+        SemanticNodeExchange exchange(graph, options);
+        PassManager manager;
+        manager.addPass(std::make_unique<SplitStaticArrayPass>());
+        manager.addPass(std::make_unique<GrhVerifyPass>());
+        PassDiagnostics diagnostics;
+        const auto result = manager.run(design, diagnostics);
+        if (!result.success || diagnostics.hasError() || !graph.findOperation("d") ||
+            !tree.contains(currentOwner) || !tree.contains(nextOwner) || !graph.valueSemanticIds(data).empty())
+            return fail("dynamic prefix port changed state identities or invented a complete next-value anchor");
+        exchange.finish("after-split");
+        const auto journal = contents(options.directory / "evolution.tsv");
+        for (const auto owner : {currentOwner, nextOwner})
+            if (journal.find("\tdynamic_state_index\tnode\tbefore\t" + std::to_string(owner) + "\t") == std::string::npos)
+                return fail("dynamic prefix failure must record both current and next Node decisions");
     }
 
     {

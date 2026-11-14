@@ -54,6 +54,8 @@ grh::Design fixture() {
     top.setValueSemanticIds(input, inputAliases);
     top.setValueSemanticIds(intermediate, shared);
     top.setValueSemanticIds(output, secondOwner);
+    top.addSemanticBoundaryUse({29, 5, input, first, 0, "data"});
+    top.addSemanticBoundaryUse({5, 13, intermediate, second, 0, "data"});
     require(top.eraseOp(discardedOp) && top.eraseValue(discardedValue), "failed to make entity ID holes");
     require(top.validateSemanticTree().empty(), "fixture violates SemanticTree invariants");
 
@@ -110,6 +112,11 @@ void compareDesign(const grh::Design &expected, const grh::Design &actual) {
         require(sortedIds(before.opSemanticIds(before.operations()[i])) == sortedIds(after.opSemanticIds(after.operations()[i])),
                 "actual operation membership changed");
     require(after.validateSemanticTree().empty(), "loaded memberships are not bidirectionally consistent");
+    const auto references = after.semanticBoundaryUsesForNode(5);
+    require(references.size() == 1 && references.front().source == 29 &&
+            references.front().target == 5 && references.front().kind == "data" &&
+            after.opOperands(references.front().user)[references.front().operandIndex] == references.front().value,
+            "named alias reference changed during JSON roundtrip");
     require(after.semanticNodeOperations(5).size() == 1 && after.semanticNodeOperations(13).size() == 2 &&
             after.semanticNodeOperations(2).empty() && after.semanticNodeAnchors(2).size() == 1,
             "shared implementation or empty input Node was lost");
@@ -225,12 +232,38 @@ void testSemanticPortMaps() {
     expectReject(stored(noTree, mode), "formal semantic port map without a tree");
 }
 
+void testRetiredNodeIdentityRoundtrip() {
+    grh::Design design;
+    auto& graph = design.createGraph("watermark");
+    design.markAsTop("watermark");
+    auto& tree = graph.getOrCreateSemanticTree("unit", "watermark", "watermark");
+    graph.addSemanticNode({0, tree.root(), "keep", {}, {}});
+    const auto retired = graph.addSemanticNode({0, tree.root(), "retired", {}, {}});
+    graph.eraseSemanticNode(retired);
+    require(tree.nextNodeId() == 3, "retiring highest Node lowered the ID watermark");
+    for (const auto mode : {store::JsonPrintMode::PrettyCompact, store::JsonPrintMode::Compact,
+                            store::JsonPrintMode::Pretty}) {
+        const auto json = stored(design, mode);
+        auto restored = load::LoadJson().load(json);
+        auto& live = *restored.findGraph("watermark");
+        require(live.semanticTree()->nextNodeId() == 3, "store/load lost retired Node identity watermark");
+        const auto added = live.addSemanticNode({0, live.semanticTree()->root(), "new", {}, {}});
+        require(added > retired, "new Node reused retired ID after JSON roundtrip");
+    }
+    const auto json = stored(design, store::JsonPrintMode::PrettyCompact);
+    expectReject(replaceOnce(json, "\"nextNodeId\": 3", "\"nextNodeId\": 1"), "ID watermark below live objects");
+    auto legacy = load::LoadJson().load(replaceOnce(json, "\"nextNodeId\": 3,", ""));
+    require(legacy.findGraph("watermark")->semanticTree()->nextNodeId() == 2,
+            "legacy v5 without watermark did not use maximum live ID plus one");
+}
+
 } // namespace
 
 int main() {
     try {
         testSharedFanoutRoundtrip();
         testSemanticPortMaps();
+        testRetiredNodeIdentityRoundtrip();
         const auto design = fixture();
         auto cloned = design.clone();
         compareDesign(design, cloned);

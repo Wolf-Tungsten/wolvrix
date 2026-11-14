@@ -181,6 +181,41 @@ int main()
     wolvrix::lib::grh::Design design;
     design.createGraph("top");
 
+    // Final compaction remains an explicit API choice. The legacy flatten
+    // receipt option alone must not compact a graph or renumber sparse IDs.
+    for (const bool compactAtEnd : {false, true}) for (const bool prepare : {false, true}) {
+        namespace grh = wolvrix::lib::grh;
+        grh::Design fixture;
+        auto& graph = fixture.createGraph("source");
+        const auto hole = graph.createValue(graph.internSymbol("hole"), 8, false);
+        const auto z = graph.createValue(graph.internSymbol("z"), 8, false);
+        const auto a = graph.createValue(graph.internSymbol("a"), 8, false);
+        const auto y = graph.createValue(graph.internSymbol("y"), 8, false);
+        const auto dead = graph.createOperation(grh::OperationKind::kConstant, graph.internSymbol("dead"));
+        const auto op = graph.createOperation(grh::OperationKind::kNot, graph.internSymbol("not"));
+        graph.addOperand(op, z); graph.addResult(op, y);
+        graph.bindInputPort("z", z); graph.bindInputPort("a", a); graph.bindOutputPort("y", y);
+        if (!graph.eraseValue(hole) || !graph.eraseOp(dead)) return fail("explicit compaction fixture lost holes");
+        PassManager manager;
+        manager.options().graphThreads = 2;
+        manager.options().prepareFlattenSources = prepare;
+        manager.addPass(std::make_unique<LocalSequence>("noop"));
+        PassDiagnostics diagnostics;
+        if (!manager.runGraphPipeline(fixture, diagnostics, compactAtEnd).success)
+            return fail("explicit compaction fixture failed its unchanged kernel");
+        if (graph.frozen() != compactAtEnd ||
+            graph.consumePreparedFlattenFreeze() != (compactAtEnd && prepare) || graph.consumePreparedFlattenFreeze())
+            return fail("explicit final compaction/one-shot receipt contract changed");
+        if (compactAtEnd) {
+            if (graph.findValue("z").index != 1 || graph.findOperation("not").index != 1 ||
+                graph.inputPorts().front().name != "a")
+                return fail("explicit final compaction did not preserve its remap/port-sort behavior");
+        } else if (graph.findValue("z") != z || graph.findValue("a") != a || graph.findValue("y") != y ||
+                   graph.findOperation("not") != op || graph.inputPorts().front().name != "z") {
+            return fail("receipt opt-in compacted a graph without compactAtEnd");
+        }
+    }
+
     // A change in one graph refreshes the census of every graph. An entirely
     // unchanged stage must leave missing/stale census metadata untouched.
     for (const auto stage : {"only-a", "noop"}) {

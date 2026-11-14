@@ -954,6 +954,68 @@ res[0] = oper[0] ? oper[1] : oper[2]
 - **性质**：纯 SSA 组合构造，不分配状态，不重新执行输入的生产者。
   数组消费者可逐元素处理；真正的扁平消费者才需要打包。SV 发射使用反序位拼接表达相同位图。
 
+**kArrayUpdate**（多维、有序组合数组更新，`grh:3` 引入）
+
+```text
+result = kArrayUpdate(base,
+    enable0, index00, ..., index0(k0-1), data0,
+    enable1, index10, ..., index1(k1-1), data1, ...)
+    { indexCounts = [k0,k1,...] }
+```
+
+- `oper[0]` 是初始数组 `base`，必须为非空 shape 的 Logic。
+- 必需属性 `indexCounts: int64[]` 按执行顺序记录各次更新的下标数；更新次数
+  `M=indexCounts.size()` 必须至少为 1。不存在额外 updateCount、offsets 或顺序属性。
+- 每组为 `[enable, index0, ..., index(k-1), data]`，占 `k+2` 个 operand。
+  第 J 组从 `1+Σ(L<J)(kL+2)` 开始，总 operand 数必须恰好 `1+Σ(kJ+2)`。
+- `enable` 为无符号一位标量 Logic；index 为正位宽、无符号标量 Logic。
+  常量下标也使用 operand，不能藏入属性或强制截成 32 位。
+- 唯一结果的完整 LogicalType 与 base 相同。操作是 Pure，允许 CSE/clone，
+  不修改 base，不访问状态，也不带 regSymbol、事件或 writerOrder。
+
+令 base 的 shape 为 `[D0,...,D(R-1)]`、叶宽为 E。各组独立满足 `0<=k<=R`：
+`k=R` 更新一个叶元素；`0<k<R` 消费外层 k 维，更新 shape 为 `base.shape[k:]`
+的后缀子数组；`k=0` 更新整个数组，不表示标量广播。每组 data 的 shape 必须
+与该后缀完全相同，总宽为 `E*product(base.shape[k:])`，kind、signedness 与
+logic domain 均与 base 一致。TwoState base 只接受 TwoState enable/index；
+FourState base 可以接受两态控制。不同组可有不同的 k，内层 shape 和 size-one
+维不省略。任意步长、非前缀选轴、位掩码不属于本操作。
+
+**顺序与快照语义**：以 `A0=base` 为初始值，按列表顺序执行更新，得到唯一
+结果 `AM`。相交范围后写覆盖前写；某组使能为零或任一下标确定越界，仅跳过
+该组。全部 enable/index/data 是进入本 op 前的不可变输入，不读取内部累积
+数组；若后组 RHS 需要前次更新结果，应使用另一个 op 并保留显式依赖。
+后端复用输入存储时也必须保持该快照语义。
+
+**四态语义**：对完整叶坐标 t，第 J 组的定义为：
+
+```text
+matchJ(t) = enableJ & AND(L<kJ)(indexJL == tL)
+A(J+1)[t] = mux4(matchJ(t), dataJ[t[kJ:]], AJ[t])
+```
+
+`==`、`&` 和 mux4 使用已有 GRH 四态规则，空 AND 为真。比较前对 index 与
+目标坐标零扩展到共同的足够宽度，不能截断大坐标而误匹配窄 index。未知控制
+不是 false；Mux 逐位融合相同值，确定写入 data 的 X/Z 原样保留。该式定义
+结果，不要求后端实际生成逐槽相等比较或宽 shift/mask。
+
+**例子**：base 为 8 位叶、shape `[2,3]`，byte 为 8 位标量，row 为 24 位、
+shape `[3]`：
+
+```text
+r = kArrayUpdate(base, e0,i,j,byte, e1,k,row) {indexCounts=[2,1]}
+```
+
+其行为是先在合法 `(i,j)` 写 byte，再在合法 k 写整行 row；若 k==i，后面的
+整行覆盖前面的 byte。base 位图为 `48'h050403020100`，第一次写 `[1][2]=aa`，
+第二次写 `[1]=24'hccbbdd`，结果为 `48'hccbbdd020100`。零元素仍在低位。
+
+core 的 `Graph::createArrayUpdate` 及 `ArrayUpdateView` 共用分组契约，verifier
+独立检查布局、完整类型、逻辑域与累加溢出；loader 同样拒绝非法布局/类型。
+编译期参考求值 `evaluateArrayUpdate` 使用上述四态定义，不是生成仿真器的
+运行时返回数组 helper。已知静态组可按覆盖范围投影，动态组保留寻址语义；
+尚未迁移此 op 的后续转换/发射路径应明确拒绝。
+
 **kReplicate**（位复制）
 
 - **operands**: `oper[0]`（被复制信号，位宽 `W`）

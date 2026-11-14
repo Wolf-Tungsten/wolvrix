@@ -6,6 +6,12 @@
 
 namespace wolvrix::lib::grh {
 
+namespace {
+uint64_t memberKey(SemanticEntityRef entity) {
+    return (uint64_t{entity.generation} << 32) | entity.index;
+}
+}
+
 SemanticTree::SemanticTree(std::string sourceUnit, std::string circuit, std::string module)
     : sourceUnit_(std::move(sourceUnit)), circuit_(std::move(circuit)) {
     importPath(root(), 0, module);
@@ -71,13 +77,27 @@ SemanticPathId SemanticTree::importPath(SemanticPathId id, SemanticPathId parent
     return id;
 }
 SemanticId SemanticTree::importNode(SemanticId id, SemanticPathId parent, std::string_view name) {
-    if (!id || contains(id)) throw std::invalid_argument("duplicate or invalid Semantic Node ID");
+    if (!id || id < sealedNodeIds_ || (id < nodes_.size() && nodes_[id].parent))
+        throw std::invalid_argument("duplicate or retired Semantic Node ID");
     if (!pathContains(parent)) throw std::invalid_argument("Semantic Node parent is invalid");
+    const auto hash = pathHash(parent, name);
     const auto offset = storeName(name);
     if (id >= nodes_.size()) nodes_.resize(static_cast<std::size_t>(id) + 1);
+    if (nodeNameIndexValid_) {
+        if (nodeNameNext_.size() < nodes_.size()) nodeNameNext_.resize(nodes_.size());
+        auto& first = nodeNameIndex_[hash];
+        nodeNameNext_[id] = first;
+        first = id;
+    }
     nodes_[id] = {parent, offset, static_cast<uint32_t>(name.size())};
     ++nodeCount_;
     return id;
+}
+void SemanticTree::setNextNodeId(SemanticId next) {
+    if (!next || next < nodes_.size())
+        throw std::invalid_argument("Semantic Node ID watermark precedes allocated identities");
+    nodes_.resize(next);
+    sealedNodeIds_ = next;
 }
 SemanticPathId SemanticTree::addPath(SemanticPathId parent, std::string_view name) {
     if (!pathContains(parent)) throw std::invalid_argument("Semantic Path parent is invalid");
@@ -93,6 +113,60 @@ SemanticId SemanticTree::addNode(SemanticPathId parent, std::string_view name) {
     if (nodes_.size() >= std::numeric_limits<SemanticId>::max())
         throw std::length_error("too many Semantic Nodes");
     return importNode(static_cast<SemanticId>(nodes_.size()), parent, name);
+}
+SemanticId SemanticTree::findNode(SemanticPathId parent, std::string_view name) const {
+    if (!nodeNameIndexValid_) {
+        nodeNameIndex_.clear();
+        nodeNameIndex_.reserve(nodeCount_);
+        nodeNameNext_.assign(nodes_.size(), 0);
+        for (SemanticId id = 1; id < nodes_.size(); ++id) if (contains(id)) {
+            auto& first = nodeNameIndex_[pathHash(nodes_[id].parent, this->name(id))];
+            nodeNameNext_[id] = first;
+            first = id;
+        }
+        nodeNameIndexValid_ = true;
+    }
+    const auto entry = nodeNameIndex_.find(pathHash(parent, name));
+    if (entry != nodeNameIndex_.end()) for (auto id = entry->second; id; id = nodeNameNext_[id])
+        if (nodes_[id].parent == parent && this->name(id) == name) return id;
+    return 0;
+}
+SemanticPathId SemanticTree::findPath(SemanticPathId parent, std::string_view name) const {
+    const auto entry = pathIndex_.find(pathHash(parent, name));
+    if (entry != pathIndex_.end()) for (auto id = entry->second; id; id = paths_[id].hashNext)
+        if (paths_[id].parent == parent && pathName(id) == name) return id;
+    return 0;
+}
+void SemanticTree::renameNode(SemanticId id, SemanticPathId parent, std::string_view name) {
+    node(id);
+    if (!pathContains(parent)) throw std::invalid_argument("Semantic Node parent is invalid");
+    if (flattened_ && (parent != root() || !validQualifiedName(name)))
+        throw std::invalid_argument("invalid flattened Semantic Node name or parent");
+    if (nodes_[id].parent == parent && this->name(id) == name) return;
+    const auto oldHash = pathHash(nodes_[id].parent, this->name(id));
+    const auto hash = pathHash(parent, name);
+    const auto offset = storeName(name);
+    if (nodeNameIndexValid_) {
+        nodeNameIndex_.try_emplace(hash, 0);
+        unlinkNodeNameIndex(id, oldHash, hash == oldHash);
+        auto& first = nodeNameIndex_.find(hash)->second;
+        nodeNameNext_[id] = first;
+        first = id;
+    }
+    nodes_[id].parent = parent;
+    nodes_[id].nameOffset = offset;
+    nodes_[id].nameSize = static_cast<uint32_t>(name.size());
+}
+void SemanticTree::eraseNode(SemanticId id) {
+    const auto& item = node(id);
+    if (item.operationCount || item.anchorCount)
+        throw std::invalid_argument("cannot retire a Semantic Node with live members");
+    if (nodeNameIndexValid_) unlinkNodeNameIndex(id, pathHash(item.parent, name(id)));
+    // Keep parent as the allocation tombstone. importNode may fill sparse holes,
+    // but a retired object identity can never be used for a different Node.
+    operationMemberIndexes_.erase(id);
+    nodes_[id].nameSize = 0;
+    --nodeCount_;
 }
 SemanticPathId SemanticTree::addFieldPath(SemanticPathId parent, std::span<const std::string> fields) {
     for (const auto& field : fields) parent = addPath(parent, field);
@@ -246,6 +320,9 @@ void SemanticTree::flatten() {
         nextNames.insert(nextNames.end(), qualified.begin(), qualified.end());
     }
     names_.swap(nextNames);
+    nodeNameIndex_.clear();
+    nodeNameNext_.clear();
+    nodeNameIndexValid_ = false;
     paths_.assign(2, {});
     paths_[root()] = {0, 0, static_cast<uint32_t>(rootName.size())};
     pathCount_ = 1;
@@ -273,6 +350,20 @@ SemanticTreePruneStats SemanticTree::pruneEmptyPaths() {
 std::size_t SemanticTree::pathHash(SemanticPathId parent, std::string_view name) {
     return std::hash<std::string_view>{}(name) ^ (std::size_t(parent) * 0x9e3779b9u);
 }
+void SemanticTree::unlinkNodeNameIndex(SemanticId id, std::size_t hash, bool keepBucket) {
+    const auto entry = nodeNameIndex_.find(hash);
+    if (entry == nodeNameIndex_.end()) return;
+    auto* link = &entry->second;
+    while (*link) {
+        if (*link == id) {
+            *link = nodeNameNext_[id];
+            nodeNameNext_[id] = 0;
+            if (!entry->second && !keepBucket) nodeNameIndex_.erase(entry);
+            return;
+        }
+        link = &nodeNameNext_[*link];
+    }
+}
 void SemanticTree::rebuildPathIndex() {
     pathIndex_.clear();
     for (SemanticPathId id = 1; id < paths_.size(); ++id) {
@@ -296,6 +387,7 @@ SemanticTree::MemberRange SemanticTree::anchors(SemanticId id) const {
     return {&members_, item.anchorHead, item.anchorCount};
 }
 void SemanticTree::clearMembers() {
+    operationMemberIndexes_.clear();
     members_.assign(1, {});
     freeMember_ = 0;
     for (auto& item : nodes_) item.operationHead = item.operationCount = item.anchorHead = item.anchorCount = 0;
@@ -338,10 +430,73 @@ void SemanticTree::removeMember(uint32_t& head, uint32_t& count, SemanticEntityR
     throw std::logic_error("Semantic Node reverse membership is missing");
 }
 void SemanticTree::addOperation(SemanticId id, SemanticEntityRef entity) {
-    node(id); auto& item = nodes_[id]; appendMember(item.operationHead, item.operationCount, entity);
+    node(id);
+    auto& item = nodes_[id];
+    const auto found = operationMemberIndexes_.find(id);
+    if (found == operationMemberIndexes_.end() || found->second.duplicates) {
+        appendMember(item.operationHead, item.operationCount, entity);
+        return;
+    }
+    auto& index = found->second;
+    const auto key = memberKey(entity);
+    const auto previousHead = item.operationHead;
+    const auto [entry, inserted] = index.links.emplace(key, OperationMemberLink{});
+    if (!inserted) {
+        appendMember(item.operationHead, item.operationCount, entity);
+        index.links.clear();
+        index.duplicates = true;
+        return;
+    }
+    try {
+        appendMember(item.operationHead, item.operationCount, entity);
+    } catch (...) {
+        index.links.erase(entry);
+        throw;
+    }
+    entry->second = {item.operationHead, 0};
+    if (previousHead) index.links.at(memberKey(members_[previousHead].entity)).previous = item.operationHead;
 }
 void SemanticTree::removeOperation(SemanticId id, SemanticEntityRef entity) {
-    node(id); auto& item = nodes_[id]; removeMember(item.operationHead, item.operationCount, entity);
+    node(id);
+    auto& item = nodes_[id];
+    auto found = operationMemberIndexes_.find(id);
+    if (found == operationMemberIndexes_.end()) {
+        if (item.operationCount < 64 ||
+            (item.operationHead && members_[item.operationHead].entity == entity)) {
+            removeMember(item.operationHead, item.operationCount, entity);
+            return;
+        }
+        OperationMemberIndex index;
+        index.links.reserve(item.operationCount);
+        uint32_t previous = 0;
+        for (auto slot = item.operationHead; slot; slot = members_[slot].next) {
+            if (!index.links.emplace(memberKey(members_[slot].entity), OperationMemberLink{slot, previous}).second) {
+                index.links.clear();
+                index.duplicates = true;
+                break;
+            }
+            previous = slot;
+        }
+        found = operationMemberIndexes_.emplace(id, std::move(index)).first;
+    }
+    auto& index = found->second;
+    if (index.duplicates) {
+        removeMember(item.operationHead, item.operationCount, entity);
+        if (!item.operationCount) operationMemberIndexes_.erase(found);
+        return;
+    }
+    const auto entry = index.links.find(memberKey(entity));
+    if (entry == index.links.end()) throw std::logic_error("Semantic Node reverse membership is missing");
+    const auto [slot, previous] = entry->second;
+    const auto next = members_[slot].next;
+    if (previous) members_[previous].next = next;
+    else item.operationHead = next;
+    if (next) index.links.at(memberKey(members_[next].entity)).previous = previous;
+    members_[slot].next = freeMember_;
+    freeMember_ = slot;
+    --item.operationCount;
+    index.links.erase(entry);
+    if (!item.operationCount) operationMemberIndexes_.erase(found);
 }
 void SemanticTree::addAnchor(SemanticId id, SemanticEntityRef entity) {
     node(id); auto& item = nodes_[id]; appendMember(item.anchorHead, item.anchorCount, entity);

@@ -322,7 +322,7 @@ int main()
   "graphs": [
     {
       "symbol": "empty",
-      "dialects": {"grh": 2},
+      "dialects": {"grh": 3},
       "metadata": {},
       "declaredSymbols": [],
       "vals": [],

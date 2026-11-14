@@ -1,6 +1,8 @@
 #ifndef WOLVRIX_SEMANTIC_TREE_HPP
 #define WOLVRIX_SEMANTIC_TREE_HPP
 
+#include "slang/util/FlatMap.h"
+
 #include <cstdint>
 #include <iterator>
 #include <span>
@@ -57,6 +59,14 @@ class SemanticTree {
         SemanticEntityRef entity;
         uint32_t next = 0;
     };
+    struct OperationMemberLink {
+        uint32_t slot = 0;
+        uint32_t previous = 0;
+    };
+    struct OperationMemberIndex {
+        std::unordered_map<uint64_t, OperationMemberLink> links;
+        bool duplicates = false;
+    };
 public:
     class MemberRange {
     public:
@@ -98,6 +108,8 @@ public:
     std::size_t size() const noexcept { return nodeCount_; }
     std::size_t pathCount() const noexcept { return pathCount_; }
     std::size_t nodeCapacity() const noexcept { return nodes_.size(); }
+    SemanticId nextNodeId() const noexcept { return static_cast<SemanticId>(nodes_.size()); }
+    void setNextNodeId(SemanticId next);
     std::size_t pathCapacity() const noexcept { return paths_.size(); }
     std::size_t nameBytes() const noexcept { return names_.size(); }
     bool contains(SemanticId id) const noexcept { return id && id < nodes_.size() && nodes_[id].nameSize; }
@@ -110,6 +122,10 @@ public:
     std::vector<SemanticPathId> pathIds() const;
     SemanticPathId addPath(SemanticPathId parent, std::string_view name);
     SemanticId addNode(SemanticPathId parent, std::string_view name);
+    SemanticId findNode(SemanticPathId parent, std::string_view name) const;
+    SemanticPathId findPath(SemanticPathId parent, std::string_view name) const;
+    void renameNode(SemanticId id, SemanticPathId parent, std::string_view name);
+    void eraseNode(SemanticId id);
     SemanticPathId importPath(SemanticPathId id, SemanticPathId parent, std::string_view name);
     SemanticId importNode(SemanticId id, SemanticPathId parent, std::string_view name);
     SemanticPathId addFieldPath(SemanticPathId parent, std::span<const std::string> fields);
@@ -142,6 +158,7 @@ private:
     uint32_t storeName(std::string_view name);
     static std::size_t pathHash(SemanticPathId parent, std::string_view name);
     void rebuildPathIndex();
+    void unlinkNodeNameIndex(SemanticId id, std::size_t hash, bool keepBucket = false);
     void appendMember(uint32_t& head, uint32_t& count, SemanticEntityRef entity);
     void removeMember(uint32_t& head, uint32_t& count, SemanticEntityRef entity);
     std::string sourceUnit_, circuit_;
@@ -149,10 +166,17 @@ private:
     std::vector<SemanticPath> paths_{1};
     std::vector<char> names_;
     std::unordered_map<std::size_t, SemanticPathId> pathIndex_;
+    // Built only by editing clients; ingest does not pay for a second name map.
+    mutable slang::flat_hash_map<std::size_t, SemanticId, std::hash<std::size_t>> nodeNameIndex_;
+    mutable std::vector<SemanticId> nodeNameNext_;
+    mutable bool nodeNameIndexValid_ = false;
     std::vector<Member> members_{1};
+    // Slot numbers copy with members_; duplicates retain linear first-match removal.
+    std::unordered_map<SemanticId, OperationMemberIndex> operationMemberIndexes_;
     uint32_t freeMember_ = 0;
     std::size_t nodeCount_ = 0, pathCount_ = 0;
     bool flattened_ = false;
+    SemanticId sealedNodeIds_ = 0;
 };
 
 } // namespace wolvrix::lib::grh

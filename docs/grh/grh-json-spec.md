@@ -26,6 +26,14 @@ Graph metadata 只排序属性指针，不复制属性负载。图名/别名排�
 例如两个 8 位标量按 operands `[a,b]` 构造的结果为 `w=16, shape=[2]`，低字节来自 a。
 载入后由 `grh.verify` 独立复核完整类型；容器布局不变。
 
+组合数组更新以 `kArrayUpdate` 持久化。唯一必需语义属性 `indexCounts` 使用
+已有 `int[]` 负载 `{ "t":"int[]", "vs":[k0,k1,...] }`。`in` 依次为 base
+及多组 `[enable, indices..., data]`；每组有 `k+2` 项，允许 `0<=k<=rank`。
+`out` 只有一个与 base 完整类型相同的数组 value。列表顺序与全部下标 value
+都是语义，加载时不排序、截断或按名称重建。详见 [GRH IR](grh-ir.md#629-赋值与数据重组)。
+加载器独立校验新 op 的分组和完整类型，非法属性、尾部操作数和错误子数组
+形状直接拒绝。
+
 - `formatVersion`: 必需且只能为 5，版本属于整个 Design；旧版本和无版本输入直接拒绝，并提示从源重新 ingest。
 - `graphs`: 按图名升序排列的数组，每个元素为单个 Graph 描述。
 - `aliases`: 可选，别名对象。键为 alias，值为目标 Graph 名称（symbol）。
@@ -34,12 +42,16 @@ Graph metadata 只排序属性指针，不复制属性负载。图名/别名排�
 
 ## Graph 结构（按字段顺序输出）
 - `symbol`: 图名称（必需，缺失视为错误）。
-- `dialects`: 方言名到整数版本的对象；基础 `grh:2` 必需，使用扩展 op 时声明对应版本，
-  如 `grhsim:1`、`grhsim.cpu:1`。未知方言、kind 或不支持的版本拒绝读取。
+- `dialects`: 方言名到整数版本的对象；当前 writer 写基础 `grh:3`，容器仍为 v5。
+  loader 也接受合法的基础 `grh:2` 旧图，但不允许其包含 `kArrayUpdate`（该操作
+  在 grh:3 引入）。重新写出旧图时升级声明为 grh:3。扩展方言按自身版本声明，
+  如 `grhsim:2`、`grhsim.cpu:1`。未知方言、kind 或不支持的版本拒绝读取；旧
+  loader 通过 grh:3/未知 kind 拒绝新图，不静默把新操作降为旧位运算。
 - `semanticTree`: 可选，Graph 自包含的计算 Node 组织；没有此结构时省略，不写 null，也不引用其他 Graph。
   - `sourceUnit` / `circuit`: 来源单元和电路名。
   - `rootPath`: 根 Path 的显式 ID，固定为 1；根不是 Node。
   - `namesFlattened`: 必需的布尔值，区分原始叶名和已经编码的限定名，避免重复 flatten 时再次转义。
+  - `nextNodeId`: 分配高水位，严格大于所有已分配的 Node ID（包括已删除对象）。写出时始终保存；旧 v5 文件缺少该字段时按最大存活 ID 加一读取。加载后不会重新分配低于该值的 ID。
   - `paths`: 内部路径数组，每项 `{id,parent,name}`。根的 parent 为 0；其他 parent 必须指向实际 Path。名字非空，同级名字唯一，不能有环。
   - `nodes`: 唯一一种 Node 的数组，每项 `{id,parent,name,ops,anchors}`。Node 永远是叶子，parent 必须指向 Path；名字非空，同级名字唯一。没有 kind、index 或角色分类。
   - Path ID 与 Node ID 属于两个独立的正 uint32 域。ID 显式保存，允许空洞，不依赖数组次序；读入时按 parent 关系构建。普通存储和 clone/compact 不重编号 Node。
@@ -99,11 +111,14 @@ Node ID 必须为本 Graph 实际存在的正 uint32；instance 或 blackbox 端
 零宽等没有 runtime value 的端点仍引用正常 Node，不用零或负数充当占位。加载时严格检查这些关系，
 不会将溢出整数截断为有效 Node ID。它们记录实际端口对应关系，不增加 Node 类型。
 
-F28 首阶段支持正常 ingest-firrtl→xmr-resolve→hier-flatten，以及 grh.verify、stats、
-memory-init-check 和 multidriven-guard 只读检查。带 SemanticTree 的 Graph 进入尚未迁移的
-split-static-array、DCE、comb-loop-elim 或 GrhSIM 转换/优化/分区时，PassManager 在该 pass
-修改图之前明确拒绝；不自动删除 SemanticTree。旧 source-endpoint NodeEvolution trace 也明确拒绝新树。
-没有 SemanticTree 的 Graph 继续执行原有变换流程。
+唯一叶 Node 的正常转换边界已扩展至
+ingest-firrtl→xmr-resolve→hier-flatten→comb-loop-elim→split-static-array，
+也支持 grh.verify、stats、memory-init-check 和 multidriven-guard 只读检查。
+带 SemanticTree 的 Graph 进入尚未迁移的 DCE 或 GrhSIM 转换/优化/分区时，
+PassManager 在该 pass 修改图之前明确拒绝，不自动删除 SemanticTree。
+`kArrayUpdate` 同样只支持上述前序边界；即使没有 SemanticTree，尚未迁移的
+后续 pass 和 emitter 也应明确拒绝，不把它默认为已有位运算。
+没有 SemanticTree 且没有新操作的 Graph 继续执行原有变换流程。
 
 生产环境默认省略全部 `def/users` 和 `loc`。加载后以 operation 的 `in/out` 边重建拓扑；`def/users`
 存在时仍校验与 operation 边一致。省略 `loc` 不影响电路或 SemanticTree，但被省略的源码位置在重新加载后不可恢复。
@@ -249,6 +264,7 @@ Python `Session.semantic_stats` 直接遍历已加载 Graph，返回 `trees/root
       "circuit": "sample",
       "rootPath": 1,
       "namesFlattened": false,
+      "nextNodeId": 3,
       "paths": [{"id": 1, "parent": 0, "name": "sample"}],
       "nodes": [
         {"id": 1, "parent": 1, "name": "in", "ops": [], "anchors": [1]},

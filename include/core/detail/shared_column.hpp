@@ -48,7 +48,6 @@ public:
             return;
         }
         const auto old = size_;
-        pages_.reserve((count + PageSize - 1) / PageSize);
         while (pages_.size() < (count + PageSize - 1) / PageSize)
             pages_.push_back({std::make_shared<std::vector<T>>(PageSize), 0, true});
         size_ = count;
@@ -64,7 +63,11 @@ public:
             return item;
         }
         const auto index = size_;
-        resize(size_ + 1);
+        // Let the directory grow geometrically instead of reserving one page
+        // at every page boundary. Page slots are already constructed.
+        if (index / PageSize == pages_.size())
+            pages_.push_back({std::make_shared<std::vector<T>>(PageSize), 0, true});
+        ++size_;
         return writableAt(index) = std::move(saved);
     }
     void push_back(const T& value) { emplace_back(value); }

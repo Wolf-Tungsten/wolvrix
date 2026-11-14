@@ -34,6 +34,9 @@ namespace wolvrix::app::pybind
     PyObject *py_session_graph_metadata(PyObject *self, PyObject *args, PyObject *kwargs);
     PyObject *py_session_semantic_stats(PyObject *self, PyObject *args, PyObject *kwargs);
     PyObject *py_session_semantic_validate(PyObject *self, PyObject *args, PyObject *kwargs);
+    PyObject *py_session_semantic_snapshot(PyObject *self, PyObject *args, PyObject *kwargs);
+    PyObject *py_session_semantic_exchange_start(PyObject *self, PyObject *args, PyObject *kwargs);
+    PyObject *py_session_semantic_exchange_finish(PyObject *self, PyObject *args, PyObject *kwargs);
     PyObject *py_session_emit_sv(PyObject *self, PyObject *args, PyObject *kwargs);
     PyObject *py_session_emit_grhsim_cpu_st_cpp(PyObject *self, PyObject *args, PyObject *kwargs);
     PyObject *py_session_emit_verilator_repcut_package(PyObject *self, PyObject *args, PyObject *kwargs);

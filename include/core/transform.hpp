@@ -488,6 +488,9 @@ namespace wolvrix::lib::transform
         std::size_t graphThreads = 1;
         // Optional eligibility gate for final compaction (e.g. positional ABI).
         std::function<bool(const wolvrix::lib::grh::Graph&)> compactGraph;
+        // Explicit compactAtEnd callers may request the legacy one-shot
+        // flatten receipt. This does not enable compaction itself; the normal
+        // ingest/pre-flatten endpoint leaves this preparation disabled.
         bool prepareFlattenSources = false;
     };
 

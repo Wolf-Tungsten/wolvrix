@@ -8,6 +8,7 @@
 #include "core/detail/shared_column.hpp"
 #include "core/semantic_tree.hpp"
 #include "slang/util/FlatMap.h"
+#include "slang/util/SmallVector.h"
 
 #include <array>
 #include <cctype>
@@ -15,6 +16,7 @@
 #include <deque>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -93,7 +95,8 @@ enum class OperationKind {
     kDpicImport,
     kDpicCall,
     kXMRRead,
-    kXMRWrite
+    kXMRWrite,
+    kArrayUpdate
 };
 
 std::string_view toString(OperationKind kind) noexcept;
@@ -128,6 +131,8 @@ struct LogicalType {
     LogicalType normalized() const;
     friend bool operator==(const LogicalType&, const LogicalType&) = default;
 };
+
+struct ArrayUpdateEntry;
 
 using AttributeValue = std::variant<
     bool,
@@ -297,6 +302,53 @@ struct OperationId {
         return lhs.index == rhs.index && lhs.generation == rhs.generation && lhs.graph == rhs.graph;
     }
     friend constexpr bool operator!=(OperationId lhs, OperationId rhs) noexcept { return !(lhs == rhs); }
+};
+
+struct SemanticNodeState {
+    SemanticId id = 0;
+    SemanticPathId parent = 0;
+    std::string name;
+    std::vector<OperationId> operations;
+    std::vector<ValueId> anchors;
+    friend bool operator==(const SemanticNodeState&, const SemanticNodeState&) = default;
+};
+
+// A named reference recorded at its production site.  It is evidence for a
+// boundary, not a Cartesian product of physical value/op ownership lists.
+struct SemanticBoundaryUse {
+    SemanticId source = 0;
+    SemanticId target = 0;
+    ValueId value;
+    OperationId user;
+    uint32_t operandIndex = std::numeric_limits<uint32_t>::max();
+    std::string kind = "data";
+    friend bool operator==(const SemanticBoundaryUse&, const SemanticBoundaryUse&) = default;
+};
+
+// A transient pass observer. Graph copies, storage and mutation checkpoints do
+// not copy this pointer or its pending transaction.
+class SemanticNodeMutationObserver {
+public:
+    virtual ~SemanticNodeMutationObserver() = default;
+    virtual void beforeNodeChange(SemanticId id) = 0;
+    virtual void afterNodeAdded(SemanticId id) = 0;
+};
+
+class SemanticExchangeObserver {
+public:
+    virtual ~SemanticExchangeObserver() = default;
+    virtual void begin(std::string_view pass, std::string_view reason) = 0;
+    virtual void touch(SemanticId id, bool forced = false) = 0;
+    virtual void valueDependenciesChanged(ValueId) {}
+    virtual void added(SemanticId id) = 0;
+    virtual void commit() = 0;
+    virtual void commitFinal() { commit(); }
+    virtual void abort() noexcept = 0;
+    virtual void boundary(std::string_view stage, std::string_view pass) = 0;
+    virtual void lineage(SemanticId before, SemanticId after, std::span<const int64_t> coordinates = {}) = 0;
+    virtual void decision(SemanticId, std::string_view, std::string_view,
+                          std::span<const SemanticId> = {}, std::optional<uint64_t> = {},
+                          std::optional<uint64_t> = {}) {}
 };
 
 // Exact source endpoints, independent of the many-to-many semantic owner lists.
@@ -791,6 +843,7 @@ public:
     void insertOperand(OperationId op, std::size_t index, ValueId value);
     void insertResult(OperationId op, std::size_t index, ValueId value);
     void replaceOperand(OperationId op, std::size_t index, ValueId value);
+    void replaceOperands(OperationId op, std::span<const ValueId> values);
     void replaceResult(OperationId op, std::size_t index, ValueId value);
     void replaceAllUses(ValueId from, ValueId to);
     bool eraseOperand(OperationId op, std::size_t index);
@@ -901,6 +954,13 @@ private:
         std::vector<Range> semanticLists{{0, 0}};
         slang::flat_hash_map<std::size_t, uint32_t, std::hash<std::size_t>> semanticListIds;
         std::vector<uint32_t> semanticHashNext{0};
+        struct MutableOpSemanticBlock {
+            // count records capacity, not live size.
+            Range storage;
+            slang::flat_hash_map<SemanticId, std::size_t, std::hash<SemanticId>> slots;
+            bool slotsValid = false;
+        };
+        slang::flat_hash_map<std::size_t, MutableOpSemanticBlock, std::hash<std::size_t>> mutableOpSemanticBlocks;
     };
     struct ValueRow {
         SymbolId& symbol;
@@ -1037,6 +1097,7 @@ private:
     std::size_t opIndex(OperationId op) const;
     void reserveSemanticIds(std::size_t additional);
     Range storeSemanticIds(std::span<const SemanticId> ids);
+    Range storeMutableOpSemanticIds(std::size_t row, std::span<const SemanticId> ids);
     void setAttrRecord(std::size_t opIndex, std::string_view key, RecordId record);
     bool valueAlive(ValueId value) const;
     bool opAlive(OperationId op) const;
@@ -1193,18 +1254,37 @@ public:
 
     // Per-definition payload relocation, shared by all instances in one
     // flatten. Attribute records remain private to each destination op, while
-    // immutable list buffers retain source ownership. String IDs are remapped
-    // lazily so only text referenced by imported payloads is interned.
+    // fully referenced list buffers retain source ownership; raw builders copy
+    // only live slices. String IDs and source locations migrate only when live
+    // attributes or copied entities reference them.
     class BlockImportContext {
     public:
         BlockImportContext() = default;
+        struct Stats {
+            std::size_t historicalAttributes = 0;
+            std::size_t liveAttributes = 0;
+            std::size_t indexEntries = 0;
+        };
+        [[nodiscard]] Stats stats() const noexcept {
+            const auto live = attributes_.empty() ? 0 : attributes_.size() - 1;
+            return {attributeIndices_.empty() ? live : attributeIndices_.size() - 1,
+                live, attributeIndices_.size()};
+        }
     private:
         friend class Graph;
         std::weak_ptr<GraphStore> source_, target_;
         uint64_t sourceEpoch_ = 0, targetEpoch_ = 0, sourceMutation_ = 0;
         bool prepared_ = false;
+        // Clean sources use identity indexes. Raw builders retain only a
+        // four-byte old-ID index for dead records, not full record copies.
+        std::vector<GraphPayload::RecordId> attributeIndices_;
         std::vector<GraphPayload::AttributeRecord> attributes_;
         std::shared_ptr<std::vector<GraphPayload::StringId>> strings_;
+        const GraphPayload::AttributeRecord& attribute(GraphPayload::RecordId id) const {
+            if (!attributeIndices_.empty()) id = attributeIndices_.at(id);
+            if (!id) throw std::invalid_argument("attribute is not live in block import source");
+            return attributes_.at(id);
+        }
     };
     struct OperationBlockImport {
         const Graph* source = nullptr;
@@ -1303,6 +1383,7 @@ public:
     bool removeDeclaredSymbol(SymbolId sym);
     void clearDeclaredSymbols();
     bool isDeclaredSymbol(SymbolId sym) const noexcept;
+    // Declaration membership is unordered; removing one may reorder this span.
     std::span<const SymbolId> declaredSymbols() const noexcept;
     std::size_t addGenerateGroup(SymbolId scope, SymbolId name);
     void addGenerateGroupSymbol(std::size_t group, SymbolId symbol);
@@ -1341,7 +1422,28 @@ public:
     SemanticTreePruneStats pruneSemanticTree();
     std::vector<OperationId> semanticNodeOperations(SemanticId id) const;
     std::vector<ValueId> semanticNodeAnchors(SemanticId id) const;
+    SemanticNodeState semanticNodeState(SemanticId id) const;
+    std::span<const SemanticBoundaryUse> semanticBoundaryUses() const noexcept { return semanticBoundaryUses_; }
+    std::span<const std::size_t> semanticBoundaryUseIndicesForNode(SemanticId target) const;
+    std::vector<SemanticBoundaryUse> semanticBoundaryUsesForNode(SemanticId target) const;
+    std::vector<SemanticBoundaryUse> semanticBoundaryUsesForOperation(OperationId operation) const;
+    std::vector<SemanticBoundaryUse> semanticBoundaryUsesForValue(ValueId value) const;
+    void reserveSemanticBoundaryUses(std::size_t count);
+    void addSemanticBoundaryUse(SemanticBoundaryUse use);
+    void replaceSemanticBoundaryUsesForNode(SemanticId target, std::span<const SemanticBoundaryUse> uses);
+    void replaceSemanticBoundarySource(SemanticId source, SemanticId replacement, ValueId value,
+                                       std::span<const SemanticId> targets);
+    std::vector<SemanticId> replaceSemanticNodes(std::span<const SemanticId> before,
+                                                std::span<const SemanticNodeState> after);
+    SemanticId addSemanticNode(const SemanticNodeState& state);
+    void eraseSemanticNode(SemanticId id);
+    void renameSemanticNode(SemanticId id, std::string_view name);
+    void setSemanticNodeMutationObserver(SemanticNodeMutationObserver* observer);
+    SemanticExchangeObserver* semanticExchangeObserver() const noexcept { return semanticExchangeObserver_; }
+    void setSemanticExchangeObserver(SemanticExchangeObserver* observer);
     std::vector<std::string> validateSemanticTree() const;
+    // Read-only, linear validation of operand/use-list links. Empty means valid.
+    std::string validateUseLists() const;
     // Source endpoints, distinct from implementation owner SemanticIds.
     std::span<const SemanticBinding> semanticBindings() const noexcept { return semanticBindings_; }
     void addSemanticBinding(SemanticBinding binding);
@@ -1402,6 +1504,7 @@ public:
     void materializeInternalSymbols();
     // result[i] = elements[i]; adds an outer dimension, including N=1.
     ValueId createArray(std::span<const ValueId> elements);
+    ValueId createArrayUpdate(ValueId base, std::span<const ArrayUpdateEntry> updates);
 
     ValueId findValue(SymbolId symbol) const noexcept;
     OperationId findOperation(SymbolId symbol) const noexcept;
@@ -1433,6 +1536,11 @@ public:
     std::span<const ValueId> opResults(OperationId op) const;
     std::span<const SemanticId> opSemanticIds(OperationId op) const;
     void setOpSemanticIds(OperationId op, std::span<const SemanticId> ids);
+    // Update only named owners; additions win over removals. By default owners
+    // retain their order; false permits swap-pop removal in mutable blocks.
+    // New owners append in first-seen order in either mode.
+    void updateOpSemanticIds(OperationId op, std::span<const SemanticId> removed,
+                             std::span<const SemanticId> added, bool preserveOrder = true);
     void addOpSemanticIds(OperationId op, std::span<const SemanticId> ids);
     void mergeOpSemanticIds(OperationId target, OperationId source);
     AttrRange opAttrs(OperationId op) const;
@@ -1465,8 +1573,13 @@ public:
     void insertOperand(OperationId op, std::size_t index, ValueId value);
     void insertResult(OperationId op, std::size_t index, ValueId value);
     void replaceOperand(OperationId op, std::size_t index, ValueId value);
+    void replaceOperands(OperationId op, std::span<const ValueId> values);
     void replaceResult(OperationId op, std::size_t index, ValueId value);
     void replaceAllUses(ValueId from, ValueId to);
+
+    // Change only the defining-op/result edge. Physical decomposition must
+    // transfer complete Node anchors and bindings explicitly after reassembly.
+    void replaceImplementationResult(OperationId op, std::size_t index, ValueId value);
 
     // Aliases `from`'s uses to `to` with type honesty: identical types alias
     // directly; otherwise a kAssign view typed like `from` is inserted so the
@@ -1585,7 +1698,21 @@ private:
     void eraseSemanticBinding(std::size_t index);
     void eraseSemanticBindings(ValueId value);
     void eraseSemanticBindings(OperationId operation);
+    void observeSemanticErase(OperationId operation, std::span<const ValueId> replacements = {});
+    void observeSemanticErase(ValueId value);
     void validateSemanticBinding(const SemanticBinding& binding) const;
+    enum SemanticBoundaryIndexMask : uint8_t {
+        BoundaryTargetIndex = 1u << 0,
+        BoundarySourceIndex = 1u << 1,
+        BoundaryValueIndex = 1u << 2,
+        BoundaryOperationIndex = 1u << 3,
+    };
+    void indexSemanticBoundaryUses(uint8_t mask) const;
+    void eraseSemanticBoundaryUse(std::size_t index);
+    void eraseSemanticBoundaryUses(SemanticId node);
+    void eraseSemanticBoundaryUses(ValueId value);
+    void eraseSemanticBoundaryUses(OperationId operation);
+    void redirectSemanticBoundaryValues(ValueId from, ValueId to);
     void removeSymbolFromGenerateGroups(SymbolId sym) noexcept;
     // Alias replacement requires the complete value type to be identical.
     void guardShapeAlias(ValueId from, ValueId to, std::string_view api);
@@ -1600,9 +1727,23 @@ private:
     GraphSymbolTable symbols_;
     std::shared_ptr<GraphStore> store_;
     std::optional<SemanticTree> semanticTree_;
+    SemanticNodeMutationObserver* semanticNodeObserver_ = nullptr;
+    SemanticExchangeObserver* semanticExchangeObserver_ = nullptr;
     std::vector<SemanticBinding> semanticBindings_;
+    std::vector<SemanticBoundaryUse> semanticBoundaryUses_;
+    using SemanticBoundaryRows = slang::SmallVector<std::size_t, 2>;
+    mutable std::vector<SemanticBoundaryRows> semanticBoundaryTargets_;
+    mutable std::vector<SemanticBoundaryRows> semanticBoundarySources_;
+    mutable slang::flat_hash_map<uint32_t, SemanticBoundaryRows, std::hash<uint32_t>> semanticBoundaryValues_;
+    mutable slang::flat_hash_map<uint32_t, SemanticBoundaryRows, std::hash<uint32_t>> semanticBoundaryOperations_;
+    mutable std::vector<std::size_t> semanticBoundaryTargetSlots_;
+    mutable std::vector<std::size_t> semanticBoundarySourceSlots_;
+    mutable std::vector<std::size_t> semanticBoundaryValueSlots_;
+    mutable std::vector<std::size_t> semanticBoundaryOperationSlots_;
+    mutable uint8_t semanticBoundaryIndexMask_ = 0;
     std::unordered_map<uint32_t, std::vector<std::size_t>> semanticBindingValues_;
     std::unordered_map<uint32_t, std::vector<std::size_t>> semanticBindingOps_;
+    std::unordered_map<SemanticId, std::vector<std::size_t>> semanticBindingNodes_;
     bool semanticBindingIndexValid_ = false;
     bool compacted_ = true;
     uint64_t srcLocEpoch_ = 0;
@@ -1610,7 +1751,7 @@ private:
     std::optional<uint64_t> localCycleProof_;
     std::optional<uint64_t> preparedFlattenFreeze_;
     std::vector<SymbolId> declaredSymbols_;
-    std::unordered_set<uint32_t> declaredSymbolSet_;
+    std::unordered_map<uint32_t, std::size_t> declaredSymbolSlots_;
     std::vector<GenerateGroup> generateGroups_;
     std::unordered_map<uint32_t, std::vector<std::size_t>> generateGroupsBySymbol_;
     std::unordered_map<std::string, int64_t> nextWriterOrders_;

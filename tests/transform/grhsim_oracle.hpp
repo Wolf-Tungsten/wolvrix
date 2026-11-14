@@ -370,6 +370,49 @@ private:
             else if (name == "time") result = SVInt(64, evaluations_, false);
             else throw std::runtime_error("Unsupported oracle system function: " + name);
             if (!pure) { samples_.emplace(sample, normalize(id, result)); heldSamples_.insert_or_assign(sample, normalize(id, result)); log(op, args); }
+        } else if (kind == OperationKind::kArrayUpdate) {
+            // Interpret the normative leaf-wise mux directly, without the
+            // production ArrayUpdate accessor/evaluator or packed-shift route.
+            result = a(0);
+            const auto shape = graph_.valueShape(args[0]);
+            const auto width = graph_.valueLogicalType(args[0]).leafWidth();
+            const auto leaves = graph_.valueWidth(args[0]) / width;
+            const auto counts = sim::attribute<std::vector<int64_t>>(graph_, op, "indexCounts").value();
+            std::size_t operand = 1;
+            for (const auto rank : counts) {
+                const auto enable = a(operand);
+                std::vector<SVInt> indices;
+                for (int64_t axis = 0; axis < rank; ++axis) indices.push_back(a(operand + 1 + axis));
+                const auto payload = a(operand + 1 + rank);
+                int64_t suffix = leaves;
+                for (int64_t axis = 0; axis < rank; ++axis) suffix /= shape[axis];
+                for (int64_t leaf = 0; leaf < leaves; ++leaf) {
+                    auto match = enable;
+                    int64_t stride = leaves;
+                    for (int64_t axis = 0; axis < rank; ++axis) {
+                        stride /= shape[axis];
+                        const auto coordinate = static_cast<uint64_t>((leaf / stride) % shape[axis]);
+                        auto index = indices[axis];
+                        index.setSigned(false);
+                        const auto compareWidth = std::max<uint32_t>(index.getBitWidth(), 64u);
+                        match &= SVInt(index.resize(compareWidth) == SVInt(compareWidth, coordinate, false));
+                    }
+                    const auto low = leaf * width;
+                    const auto source = (leaf % suffix) * width;
+                    const auto high = low + width - 1;
+                    const auto selected = SVInt::conditional(match, payload.slice(source + width - 1, source),
+                                                            result.slice(high, low));
+                    // Vendored SVInt::set loses prior known bytes when this
+                    // first replacement introduces X/Z. Assemble slices so
+                    // unrelated known lanes remain independent oracle data.
+                    std::vector<SVInt> pieces;
+                    if (high + 1 < result.getBitWidth()) pieces.push_back(result.slice(result.getBitWidth() - 1, high + 1));
+                    pieces.push_back(selected);
+                    if (low) pieces.push_back(result.slice(low - 1, 0));
+                    result = SVInt::concat(pieces);
+                }
+                operand += static_cast<std::size_t>(rank) + 2;
+            }
         } else if (kind == OperationKind::kAssign) result = a(0);
         else if (kind == OperationKind::kAdd) result = a(0) + a(1);
         else if (kind == OperationKind::kSub) result = a(0) - a(1);

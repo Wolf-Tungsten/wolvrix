@@ -1,9 +1,13 @@
 #include "transform/comb_loop_elim.hpp"
 
+#include "core/array_update.hpp"
 #include "core/grh.hpp"
 #include "core/transform.hpp"
+#include "constant_index.hpp"
+#include "transform/node_evolution.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -69,6 +73,126 @@ namespace wolvrix::lib::transform
             bool wasFalseLoopCandidate = false;
             bool analysisIncomplete = false;
             bool hasDynamicArrayRead = false;
+        };
+
+        // Repair is local to one SCC. Keep its preimage and new entities rather
+        // than copying the complete flattened graph for every false loop.
+        class FragmentTransaction
+        {
+        public:
+            FragmentTransaction(Graph& graph, const LoopInfo& loop) : graph_(graph)
+            {
+                originals_.reserve(loop.loopOps.size());
+                for (const auto operation : loop.loopOps) {
+                    originals_.push_back(graph.getOperation(operation));
+                    for (const auto& use : graph.semanticBoundaryUsesForOperation(operation)) preserveReferences(use.target);
+                }
+                for (const auto value : loop.loopValues)
+                {
+                    const auto ids = graph.valueSemanticIds(value);
+                    anchors_.emplace_back(value, std::vector<wolvrix::lib::grh::SemanticId>(ids.begin(), ids.end()));
+                    for (const auto& use : graph.semanticBoundaryUsesForValue(value)) preserveReferences(use.target);
+                }
+            }
+
+            ~FragmentTransaction()
+            {
+                if (committed_) return;
+                if (bindingsRemapped_) graph_.remapSemanticBindingValues(bindingTargets_, bindingSources_);
+                for (const auto& port : inputPorts_) graph_.bindInputPort(port.name, port.value);
+                for (const auto& port : outputPorts_) graph_.bindOutputPort(port.name, port.value);
+                for (const auto& port : inoutPorts_) graph_.bindInoutPort(port.name, port.in, port.out, port.oe);
+                for (const auto& [user, value] : externalUsers_)
+                    graph_.replaceOperand(user.operation, user.operandIndex, value);
+                for (const auto& operation : originals_)
+                {
+                    while (!graph_.opOperands(operation.id()).empty()) graph_.eraseOperand(operation.id(), 0);
+                }
+                for (auto it = operations_.rbegin(); it != operations_.rend(); ++it) graph_.eraseOpUnchecked(*it);
+                for (const auto& operation : originals_)
+                {
+                    graph_.setOpKind(operation.id(), operation.kind());
+                    const auto current = graph_.getOperation(operation.id());
+                    for (const auto& attr : current.attrs()) graph_.eraseAttr(operation.id(), attr.key);
+                    for (const auto& attr : operation.attrs()) graph_.setAttr(operation.id(), attr.key, attr.value);
+                    for (const auto operand : operation.operands()) graph_.addOperand(operation.id(), operand);
+                    for (std::size_t index = 0; index < operation.results().size(); ++index)
+                        graph_.replaceImplementationResult(operation.id(), index, operation.results()[index]);
+                }
+                for (const auto& [value, ids] : anchors_) graph_.setValueSemanticIds(value, ids);
+                for (auto it = values_.rbegin(); it != values_.rend(); ++it) graph_.eraseValueUnchecked(*it);
+                for (const auto& [target, references] : references_)
+                    graph_.replaceSemanticBoundaryUsesForNode(target, references);
+            }
+
+            OperationId createOperation(OperationKind kind)
+            {
+                const auto operation = graph_.createOperation(kind);
+                operations_.push_back(operation);
+                return operation;
+            }
+
+            ValueId createValue(int32_t width, bool isSigned, wolvrix::lib::grh::ValueType type,
+                                std::span<const int64_t> shape, wolvrix::lib::grh::LogicDomain domain)
+            {
+                const auto value = graph_.createValue(width, isSigned, type, shape, domain);
+                values_.push_back(value);
+                return value;
+            }
+
+            void externalUse(wolvrix::lib::grh::ValueUser user, ValueId original)
+            {
+                externalUsers_.emplace_back(user, original);
+            }
+
+            void ports()
+            {
+                inputPorts_.assign(graph_.inputPorts().begin(), graph_.inputPorts().end());
+                outputPorts_.assign(graph_.outputPorts().begin(), graph_.outputPorts().end());
+                inoutPorts_.assign(graph_.inoutPorts().begin(), graph_.inoutPorts().end());
+            }
+
+            void remapBindings(std::span<const ValueId> sources, std::span<const ValueId> targets)
+            {
+                bindingSources_.assign(sources.begin(), sources.end());
+                bindingTargets_.assign(targets.begin(), targets.end());
+                graph_.remapSemanticBindingValues(sources, targets);
+                bindingsRemapped_ = true;
+            }
+
+            void detachRewrittenReferences()
+            {
+                std::unordered_set<uint32_t> users;
+                for (const auto& operation : originals_) users.insert(operation.id().index);
+                for (const auto& [target, original] : references_) {
+                    (void)original;
+                    auto references = graph_.semanticBoundaryUsesForNode(target);
+                    const auto removed = std::erase_if(references, [&](const auto& use) {
+                        return use.value && use.user && users.contains(use.user.index);
+                    });
+                    if (removed) graph_.replaceSemanticBoundaryUsesForNode(target, references);
+                }
+            }
+
+            void commit() noexcept { committed_ = true; }
+            std::span<const ValueId> createdValues() const { return values_; }
+
+        private:
+            void preserveReferences(wolvrix::lib::grh::SemanticId target)
+            {
+                if (!references_.contains(target)) references_.emplace(target, graph_.semanticBoundaryUsesForNode(target));
+            }
+            Graph& graph_;
+            std::vector<Operation> originals_;
+            std::vector<OperationId> operations_;
+            std::vector<ValueId> values_, bindingSources_, bindingTargets_;
+            std::vector<std::pair<ValueId, std::vector<wolvrix::lib::grh::SemanticId>>> anchors_;
+            std::vector<std::pair<wolvrix::lib::grh::ValueUser, ValueId>> externalUsers_;
+            std::vector<wolvrix::lib::grh::Port> inputPorts_, outputPorts_;
+            std::vector<wolvrix::lib::grh::InoutPort> inoutPorts_;
+            std::unordered_map<wolvrix::lib::grh::SemanticId,
+                std::vector<wolvrix::lib::grh::SemanticBoundaryUse>> references_;
+            bool committed_ = false, bindingsRemapped_ = false;
         };
 
         struct Scc
@@ -210,6 +334,17 @@ namespace wolvrix::lib::transform
 
             if (state.lowlink[slot] == state.index[slot])
             {
+                if (state.stack.back() == v)
+                {
+                    state.stack.pop_back();
+                    state.onStack[slot] = 0;
+                    const auto edges = state.succ.edges(v);
+                    if (std::find(edges.begin(), edges.end(), v) == edges.end()) return;
+                    Scc scc;
+                    scc.nodes.push_back(v);
+                    state.sccs.push_back(std::move(scc));
+                    return;
+                }
                 Scc scc;
                 while (!state.stack.empty())
                 {
@@ -769,6 +904,150 @@ namespace wolvrix::lib::transform
             return true;
         }
 
+        struct ArrayUpdateWrite
+        {
+            ValueId enable;
+            std::vector<ValueId> indices;
+            std::vector<std::optional<uint64_t>> fixedIndices;
+            ValueId data;
+            BitRange target;
+            int64_t width = 0;
+            bool staticAddress = true;
+            bool unconditional = false;
+            bool ignored = false;
+        };
+
+        struct ArrayUpdatePlan
+        {
+            ValueId base;
+            int64_t width = 0;
+            int64_t leafWidth = 0;
+            std::vector<int64_t> shape;
+            std::vector<ArrayUpdateWrite> writes;
+        };
+
+        std::optional<ArrayUpdatePlan> planArrayUpdate(const Graph& graph, OperationId operation)
+        {
+            try
+            {
+                const wolvrix::lib::grh::ArrayUpdateView view(graph, operation);
+                ArrayUpdatePlan plan;
+                plan.base = view.base();
+                const auto type = graph.valueLogicalType(plan.base);
+                plan.width = type.width;
+                plan.leafWidth = type.leafWidth();
+                plan.shape = type.shape;
+                if (plan.shape.empty() || plan.width <= 0 || plan.leafWidth <= 0) return std::nullopt;
+                for (const auto entry : view)
+                {
+                    ArrayUpdateWrite write;
+                    write.enable = entry.enable;
+                    write.indices.assign(entry.indices.begin(), entry.indices.end());
+                    write.data = entry.data;
+                    const auto enabled = detail::constantIndex(graph, write.enable);
+                    write.unconditional = enabled && *enabled == 1;
+                    write.ignored = enabled && *enabled == 0;
+                    if (write.indices.size() > plan.shape.size()) return std::nullopt;
+                    int64_t stride = plan.width, low = 0, high = 0;
+                    for (std::size_t axis = 0; axis < write.indices.size(); ++axis)
+                    {
+                        const auto extent = plan.shape[axis];
+                        if (extent <= 0 || stride % extent != 0) return std::nullopt;
+                        stride /= extent;
+                        const auto index = detail::boundedConstantIndex(graph, write.indices[axis]);
+                        write.fixedIndices.push_back(index);
+                        if (index)
+                        {
+                            if (*index >= static_cast<uint64_t>(extent)) write.ignored = true;
+                            else low += static_cast<int64_t>(*index) * stride;
+                            if (*index < static_cast<uint64_t>(extent)) high += static_cast<int64_t>(*index) * stride;
+                        }
+                        else
+                        {
+                            write.staticAddress = false;
+                            high += (extent - 1) * stride;
+                        }
+                    }
+                    write.width = stride;
+                    write.target = {low, high + stride - 1};
+                    if (graph.valueWidth(write.data) != stride) return std::nullopt;
+                    plan.writes.push_back(std::move(write));
+                }
+                return plan;
+            }
+            catch (const std::exception&)
+            {
+                return std::nullopt;
+            }
+        }
+
+        struct ArrayUpdateDependency
+        {
+            ValueId source;
+            BitRange sourceRange;
+            BitRange targetRange;
+            bool exact = false;
+        };
+
+        int64_t arrayUpdatePieceEnd(const ArrayUpdatePlan& plan, int64_t low, int64_t high)
+        {
+            for (const auto& write : plan.writes)
+            {
+                if (write.ignored || write.target.high < low) continue;
+                if (write.target.low > low)
+                {
+                    high = std::min(high, write.target.low - 1);
+                    continue;
+                }
+                high = std::min(high, write.target.high);
+                if (!write.staticAddress)
+                    high = std::min(high, (low / write.width + 1) * write.width - 1);
+            }
+            return high;
+        }
+
+        // Walk backwards so a definite later overwrite kills the corresponding
+        // base/earlier-write dependency. Dynamic addresses retain only the
+        // possible destination interval; all of their data bits remain live.
+        std::vector<ArrayUpdateDependency> arrayUpdateDependencies(const Graph& graph, const ArrayUpdatePlan& plan)
+        {
+            std::vector<ArrayUpdateDependency> dependencies;
+            std::vector<BitRange> remaining{{0, plan.width - 1}};
+            for (auto at = plan.writes.rbegin(); at != plan.writes.rend() && !remaining.empty(); ++at)
+            {
+                const auto& write = *at;
+                if (write.ignored) continue;
+                std::vector<BitRange> retained;
+                for (const auto& range : remaining)
+                {
+                    const BitRange overlap{std::max(range.low, write.target.low), std::min(range.high, write.target.high)};
+                    if (overlap.low > overlap.high) { retained.push_back(range); continue; }
+                    const BitRange source = write.staticAddress ?
+                        BitRange{overlap.low - write.target.low, overlap.high - write.target.low} :
+                        BitRange{0, write.width - 1};
+                    dependencies.push_back({write.data, source, overlap, write.staticAddress});
+                    if (!write.unconditional)
+                        dependencies.push_back({write.enable, {0, 0}, overlap, false});
+                    if (!write.staticAddress)
+                        for (std::size_t axis = 0; axis < write.indices.size(); ++axis)
+                            if (!write.fixedIndices[axis])
+                            {
+                                const auto index = write.indices[axis];
+                                dependencies.push_back({index, {0, graph.valueWidth(index) - 1}, overlap, false});
+                            }
+                    if (write.staticAddress && write.unconditional)
+                    {
+                        if (range.low < overlap.low) retained.push_back({range.low, overlap.low - 1});
+                        if (overlap.high < range.high) retained.push_back({overlap.high + 1, range.high});
+                    }
+                    else retained.push_back(range);
+                }
+                remaining = std::move(retained);
+            }
+            for (const auto& range : remaining) dependencies.push_back({plan.base, range, range, true});
+            return dependencies;
+        }
+
         bool opTouchesScc(const Graph &graph, OperationId opId, const std::unordered_set<ValueId, ValueIdHash> &sccSet)
         {
             bool hasOperand = false;
@@ -1011,6 +1290,18 @@ namespace wolvrix::lib::transform
 
                 switch (op.kind())
                 {
+                case OperationKind::kArrayUpdate:
+                {
+                    const auto plan = planArrayUpdate(graph, opId);
+                    if (!plan || results.size() != 1) { uncertain = true; return false; }
+                    const auto result = results.front();
+                    if (!loopSet.contains(result)) break;
+                    for (const auto& dependency : arrayUpdateDependencies(graph, *plan))
+                        if (loopSet.contains(dependency.source))
+                            addRangeEdge(succ, nodeSet, {dependency.source, dependency.sourceRange},
+                                         {result, dependency.targetRange});
+                    break;
+                }
                 case OperationKind::kRegisterReadArrayPort:
                 {
                     if (operands.size() != 1 || results.size() != 1)
@@ -1715,7 +2006,8 @@ namespace wolvrix::lib::transform
                              const std::unordered_set<ValueId, ValueIdHash> &loopSet,
                              std::size_t &retargeted,
                              const std::function<void(const Operation &, std::string)> &onError,
-                             TransitiveDepScratch &depScratch)
+                             TransitiveDepScratch &depScratch,
+                             SemanticNodeEvolution* nodeTrace)
         {
             const OperationKind opKind = graph.opKind(opId);
             if (opKind != OperationKind::kSliceStatic &&
@@ -1822,6 +2114,7 @@ namespace wolvrix::lib::transform
                 }
                 try
                 {
+                    if (nodeTrace) nodeTrace->touchOperation(opId, false);
                     while (graph.opOperands(opId).size() > 1)
                     {
                         graph.eraseOperand(opId, graph.opOperands(opId).size() - 1);
@@ -1878,6 +2171,7 @@ namespace wolvrix::lib::transform
                 }
                 try
                 {
+                    if (nodeTrace) nodeTrace->touchOperation(opId, false);
                     graph.replaceOperand(opId, 0, newBase);
                 }
                 catch (const std::exception &ex)
@@ -1932,6 +2226,8 @@ namespace wolvrix::lib::transform
                 bool changed = false;
                 try
                 {
+                    if (nodeTrace && (newBase != base || opKind == OperationKind::kSliceDynamic ||
+                                      newLow != low || newHigh != high)) nodeTrace->touchOperation(opId, false);
                     if (newBase != base)
                     {
                         graph.replaceOperand(opId, 0, newBase);
@@ -2047,6 +2343,7 @@ namespace wolvrix::lib::transform
                     bool changed = false;
                     try
                     {
+                        if (nodeTrace) nodeTrace->touchOperation(opId, false);
                         if (newBase != base)
                         {
                             graph.replaceOperand(opId, 0, newBase);
@@ -2110,7 +2407,8 @@ namespace wolvrix::lib::transform
         bool retargetLoopSliceEntrances(Graph &graph,
                                         const LoopInfo &loop,
                                         std::size_t &retargeted,
-                                        const std::function<void(const Operation &, std::string)> &onError)
+                                        const std::function<void(const Operation &, std::string)> &onError,
+                                        SemanticNodeEvolution* nodeTrace)
         {
             std::unordered_set<ValueId, ValueIdHash> loopSet(loop.loopValues.begin(), loop.loopValues.end());
             TransitiveDepScratch depScratch;
@@ -2125,7 +2423,7 @@ namespace wolvrix::lib::transform
                     {
                         continue;
                     }
-                    if (retargetSliceOp(graph, opId, loopSet, retargeted, onError, depScratch))
+                    if (retargetSliceOp(graph, opId, loopSet, retargeted, onError, depScratch, nodeTrace))
                     {
                         changed = true;
                         localChanged = true;
@@ -2194,6 +2492,17 @@ namespace wolvrix::lib::transform
                 }
                 switch (op.kind())
                 {
+                case OperationKind::kArrayUpdate:
+                {
+                    const auto plan = planArrayUpdate(graph, opId);
+                    if (!plan) return false;
+                    for (const auto& dependency : arrayUpdateDependencies(graph, *plan))
+                        if (dependency.exact)
+                            edges.push_back({dependency.source, resultId, dependency.sourceRange.low,
+                                             dependency.targetRange.low,
+                                             dependency.targetRange.high - dependency.targetRange.low + 1});
+                    break;
+                }
                 case OperationKind::kAssign:
                 {
                     if (operands.size() != 1 || !operands[0].valid())
@@ -2552,27 +2861,26 @@ namespace wolvrix::lib::transform
                             std::size_t &opsRewritten,
                             bool &hitFragmentCap,
                             std::vector<FragmentRecord> &fragmentRecords,
-                            const std::function<void(const Operation &, std::string)> &onError)
+                            const std::function<void(const Operation &, std::string)> &onError,
+                            SemanticNodeEvolution* nodeTrace)
         {
             struct ValueOrigin
             {
                 OperationId sourceOperation = OperationId::invalid();
                 std::vector<wolvrix::lib::grh::SemanticId> semantics;
+                std::vector<wolvrix::lib::grh::SemanticId> anchors;
                 std::vector<std::string> origins;
             };
             std::unordered_map<ValueId, ValueOrigin, ValueIdHash> loopValueOrigins;
             auto computeValueOrigin = [&](ValueId valueId) {
                 ValueOrigin origin;
-                const auto semantics = graph.valueSemanticIds(valueId);
-                origin.semantics.assign(semantics.begin(), semantics.end());
+                const auto anchors = graph.valueSemanticIds(valueId);
+                origin.anchors.assign(anchors.begin(), anchors.end());
                 origin.sourceOperation = graph.valueDef(valueId);
                 if (origin.sourceOperation.valid())
                 {
-                    if (origin.semantics.empty())
-                    {
-                        const auto opSemantics = graph.opSemanticIds(origin.sourceOperation);
-                        origin.semantics.assign(opSemantics.begin(), opSemantics.end());
-                    }
+                    const auto opSemantics = graph.opSemanticIds(origin.sourceOperation);
+                    origin.semantics.assign(opSemantics.begin(), opSemantics.end());
                     if (const auto origins = getOriginModules(graph, origin.sourceOperation))
                     {
                         origin.origins = *origins;
@@ -2590,6 +2898,10 @@ namespace wolvrix::lib::transform
                 return it == loopValueOrigins.end() ? computeValueOrigin(valueId) : it->second;
             };
             OperationId currentSourceOp = OperationId::invalid();
+            std::unordered_map<OperationId, std::vector<wolvrix::lib::grh::SemanticBoundaryUse>, OperationIdHash>
+                originalReferences;
+            for (const auto operation : loop.loopOps)
+                originalReferences.emplace(operation, graph.semanticBoundaryUsesForOperation(operation));
 
             std::vector<MappingEdge> edges;
             if (!collectCopyEdges(graph, loop.loopOps, edges))
@@ -2659,9 +2971,42 @@ namespace wolvrix::lib::transform
                 }
             }
 
+            std::unordered_map<OperationId, ArrayUpdatePlan, OperationIdHash> arrayUpdatePlans;
+            for (const auto operation : loop.loopOps)
+            {
+                if (graph.opKind(operation) != OperationKind::kArrayUpdate) continue;
+                const auto results = graph.opResults(operation);
+                if (results.size() != 1 || !loopSet.contains(results.front())) continue;
+                auto plan = planArrayUpdate(graph, operation);
+                if (!plan) return false;
+                // Projection is limited to address regions, not every scalar
+                // leaf. Check its bound before the journal creates any entity.
+                if (options.maxFragmentsPerValue > 0)
+                {
+                    std::size_t pieces = 0;
+                    for (const auto& segment : segments.at(results.front()))
+                        for (int64_t low = segment.low; low <= segment.high;)
+                        {
+                            if (++pieces > options.maxFragmentsPerValue)
+                            {
+                                hitFragmentCap = true;
+                                return false;
+                            }
+                            low = arrayUpdatePieceEnd(*plan, low, segment.high) + 1;
+                        }
+                }
+                arrayUpdatePlans.emplace(operation, std::move(*plan));
+            }
+
             std::unordered_map<RangeNode, ValueId, RangeNodeHash> fragmentMap;
+            std::unordered_map<ValueId, ValueId, ValueIdHash> fragmentSources;
             fragmentMap.reserve(loop.loopValues.size() * 2);
             std::vector<FragmentRecord> loopFragmentRecords;
+            FragmentTransaction transaction(graph, loop);
+            // Operand slots are reordered and reused by fragmentation. Their
+            // old named sources must be projected from the preimage, rather
+            // than inherited solely because a slot number survived.
+            transaction.detachRewrittenReferences();
 
             valuesSplit = 0;
             for (ValueId valueId : loop.loopValues)
@@ -2692,19 +3037,19 @@ namespace wolvrix::lib::transform
                     ValueId frag = ValueId::invalid();
                     if (coversWholeValue && !baseValue.shape().empty())
                     {
-                        frag = graph.createValue(static_cast<int32_t>(width),
+                        frag = transaction.createValue(static_cast<int32_t>(width),
                                                  baseValue.isSigned(),
                                                  baseValue.type(),
                                                  baseValue.shape(), baseValue.domain());
                     }
                     else
                     {
-                        frag = graph.createValue(static_cast<int32_t>(width),
+                        frag = transaction.createValue(static_cast<int32_t>(width),
                                                  baseValue.isSigned(),
                                                  baseValue.type(), {}, baseValue.domain());
                     }
-                    graph.setValueSemanticIds(frag, baseOrigin.semantics);
                     fragmentMap.emplace(RangeNode{valueId, range}, frag);
+                    fragmentSources.emplace(frag, valueId);
                     loopFragmentRecords.push_back(FragmentRecord{graph.symbol(), valueId,
                         baseOrigin.sourceOperation, baseOrigin.semantics, frag, range});
                 }
@@ -2741,21 +3086,43 @@ namespace wolvrix::lib::transform
                 const std::vector<wolvrix::lib::grh::SemanticId> copied(
                     semantics.begin(), semantics.end());
                 graph.setOpSemanticIds(opId, copied);
+                if (const auto found = originalReferences.find(sourceOp); found != originalReferences.end())
+                    for (const auto& reference : found->second) {
+                        const auto matches = [&](ValueId value) {
+                            const auto source = fragmentSources.find(value);
+                            return (source == fragmentSources.end() ? value : source->second) == reference.value;
+                        };
+                        if (reference.operandIndex == std::numeric_limits<uint32_t>::max()) {
+                            for (const auto result : graph.opResults(opId)) if (matches(result)) {
+                                auto copiedReference = reference;
+                                copiedReference.value = result; copiedReference.user = opId;
+                                graph.addSemanticBoundaryUse(std::move(copiedReference));
+                            }
+                        } else {
+                            const auto operands = graph.opOperands(opId);
+                            for (std::size_t index = 0; index < operands.size(); ++index) if (matches(operands[index])) {
+                                auto copiedReference = reference;
+                                copiedReference.value = operands[index]; copiedReference.user = opId;
+                                copiedReference.operandIndex = static_cast<uint32_t>(index);
+                                graph.addSemanticBoundaryUse(std::move(copiedReference));
+                            }
+                        }
+                    }
                 if (const auto origins = getOriginModules(graph, sourceOp))
                 {
                     graph.setAttr(opId, kOriginModulesKey, *origins);
                 }
             };
-            auto stampViewOrigins = [&](OperationId opId, ValueId sourceValue, ValueId viewValue)
+            auto stampViewOrigins = [&](OperationId opId, ValueId sourceValue, bool completeView = false)
             {
                 ValueOrigin origin = getValueOrigin(sourceValue);
-                if ((origin.semantics.empty() || origin.origins.empty()) && currentSourceOp.valid())
+                // Partial reads are internal to the consuming computation;
+                // they must not turn an input anchor into an implementation
+                // owner. Complete reassembly implements the original value.
+                if (currentSourceOp.valid() && (!completeView || origin.semantics.empty()))
                 {
-                    if (origin.semantics.empty())
-                    {
-                        const auto semantics = graph.opSemanticIds(currentSourceOp);
-                        origin.semantics.assign(semantics.begin(), semantics.end());
-                    }
+                    const auto semantics = graph.opSemanticIds(currentSourceOp);
+                    origin.semantics.assign(semantics.begin(), semantics.end());
                     if (origin.origins.empty())
                     {
                         if (const auto origins = getOriginModules(graph, currentSourceOp))
@@ -2765,14 +3132,17 @@ namespace wolvrix::lib::transform
                     }
                 }
                 graph.setOpSemanticIds(opId, origin.semantics);
-                if (viewValue.valid())
-                {
-                    graph.setValueSemanticIds(viewValue, origin.semantics);
-                }
                 if (!origin.origins.empty())
                 {
                     graph.setAttr(opId, kOriginModulesKey, origin.origins);
                 }
+            };
+            std::unordered_set<ValueId, ValueIdHash> partialViews;
+            auto claimPartialView = [&](ValueId value)
+            {
+                if (currentSourceOp.valid() && partialViews.contains(value))
+                    graph.addOpSemanticIds(graph.valueDef(value), graph.opSemanticIds(currentSourceOp));
+                return value;
             };
 
             auto getFragment = [&](ValueId valueId, const BitRange &range) -> std::optional<ValueId>
@@ -2801,7 +3171,7 @@ namespace wolvrix::lib::transform
                             }
                             if (range.low == seg.low && range.high == seg.high)
                             {
-                                return segFragIt->second;
+                                return claimPartialView(segFragIt->second);
                             }
                             const int64_t width = range.high - range.low + 1;
                             if (width <= 0)
@@ -2810,22 +3180,24 @@ namespace wolvrix::lib::transform
                             }
                             const int64_t localLow = range.low - seg.low;
                             const int64_t localHigh = range.high - seg.low;
-                            OperationId sliceOp = graph.createOperation(OperationKind::kSliceStatic);
+                            OperationId sliceOp = transaction.createOperation(OperationKind::kSliceStatic);
                             graph.addOperand(sliceOp, segFragIt->second);
                             graph.setAttr(sliceOp, "sliceStart", localLow);
                             graph.setAttr(sliceOp, "sliceEnd", localHigh);
-                            ValueId frag = graph.createValue(static_cast<int32_t>(width),
+                            ValueId frag = transaction.createValue(static_cast<int32_t>(width),
                                                              graph.getValue(valueId).isSigned(),
                                                              graph.getValue(valueId).type(), {},
                                                              graph.getValue(valueId).domain());
                             graph.addResult(sliceOp, frag);
-                            stampViewOrigins(sliceOp, valueId, frag);
+                            stampViewOrigins(sliceOp, valueId);
+                            partialViews.insert(frag);
                             fragmentMap.emplace(RangeNode{valueId, range}, frag);
+                            fragmentSources.emplace(frag, valueId);
                             return frag;
                         }
                         return std::nullopt;
                     }
-                    return it->second;
+                    return claimPartialView(it->second);
                 }
                 if (range.low == full.low && range.high == full.high)
                 {
@@ -2838,24 +3210,26 @@ namespace wolvrix::lib::transform
                 auto it = fragmentMap.find(RangeNode{valueId, range});
                 if (it != fragmentMap.end())
                 {
-                    return it->second;
+                    return claimPartialView(it->second);
                 }
                 const int64_t width = range.high - range.low + 1;
                 if (width <= 0)
                 {
                     return std::nullopt;
                 }
-                OperationId sliceOp = graph.createOperation(OperationKind::kSliceStatic);
+                OperationId sliceOp = transaction.createOperation(OperationKind::kSliceStatic);
                 graph.addOperand(sliceOp, valueId);
                 graph.setAttr(sliceOp, "sliceStart", range.low);
                 graph.setAttr(sliceOp, "sliceEnd", range.high);
-                ValueId frag = graph.createValue(static_cast<int32_t>(width),
+                ValueId frag = transaction.createValue(static_cast<int32_t>(width),
                                                  graph.getValue(valueId).isSigned(),
                                                  graph.getValue(valueId).type(), {},
                                                  graph.getValue(valueId).domain());
                 graph.addResult(sliceOp, frag);
-                stampViewOrigins(sliceOp, valueId, frag);
+                stampViewOrigins(sliceOp, valueId);
+                partialViews.insert(frag);
                 fragmentMap.emplace(RangeNode{valueId, range}, frag);
+                fragmentSources.emplace(frag, valueId);
                 return frag;
             };
 
@@ -2900,16 +3274,16 @@ namespace wolvrix::lib::transform
                     fullViewCache.emplace(valueId, ordered.front().second);
                     return ordered.front().second;
                 }
-                OperationId concatOp = graph.createOperation(OperationKind::kConcat);
+                OperationId concatOp = transaction.createOperation(OperationKind::kConcat);
                 for (const auto &entry : ordered)
                 {
                     graph.addOperand(concatOp, entry.second);
                 }
                 const Value value = graph.getValue(valueId);
-                ValueId fullView = graph.createValue(value.width(), value.isSigned(), value.type(),
+                ValueId fullView = transaction.createValue(value.width(), value.isSigned(), value.type(),
                                                      value.shape(), value.domain());
                 graph.addResult(concatOp, fullView);
-                stampViewOrigins(concatOp, valueId, fullView);
+                stampViewOrigins(concatOp, valueId, true);
                 fullViewCache.emplace(valueId, fullView);
                 return fullView;
             };
@@ -2926,6 +3300,15 @@ namespace wolvrix::lib::transform
                 }
                 opPairs[opId].push_back(std::make_pair(srcFrag, dstFrag));
                 return true;
+            };
+
+            auto replaceFragmentResult = [&](OperationId operation, ValueId result)
+            {
+                // This replaces an implementation result, not a complete
+                // endpoint alias. Graph::replaceResult would copy the old
+                // anchor to the first narrow fragment (and redirect bindings
+                // for whole fragments) before reassembly is available.
+                graph.replaceImplementationResult(operation, 0, result);
             };
 
             auto rewriteOp = [&](OperationId opId,
@@ -2958,12 +3341,10 @@ namespace wolvrix::lib::transform
                     }
                     else
                     {
-                        graph.replaceResult(opId, 0, result);
+                        replaceFragmentResult(opId, result);
                     }
-                    while (graph.getOperation(opId).results().size() > 1)
-                    {
-                        graph.eraseResult(opId, graph.getOperation(opId).results().size() - 1);
-                    }
+                    if (graph.opResults(opId).size() != 1) return false;
+                    stampOrigins(opId, opId);
                     graph.eraseAttr(opId, "sliceStart");
                     graph.eraseAttr(opId, "sliceEnd");
                     graph.eraseAttr(opId, "sliceWidth");
@@ -2986,7 +3367,7 @@ namespace wolvrix::lib::transform
             {
                 try
                 {
-                    OperationId opId = graph.createOperation(kind);
+                    OperationId opId = transaction.createOperation(kind);
                     for (ValueId operand : operands)
                     {
                         graph.addOperand(opId, operand);
@@ -3038,6 +3419,138 @@ namespace wolvrix::lib::transform
                 const auto &resultSegments = segIt->second;
                 switch (op.kind())
                 {
+                case OperationKind::kArrayUpdate:
+                {
+                    const auto foundPlan = arrayUpdatePlans.find(opId);
+                    if (foundPlan == arrayUpdatePlans.end()) return false;
+                    const auto* plan = &foundPlan->second;
+                    const auto resultType = graph.valueLogicalType(resultId);
+                    const auto makeConstant = [&](int32_t width, uint64_t number,
+                                                  wolvrix::lib::grh::LogicDomain domain) {
+                        const auto value = transaction.createValue(width, false,
+                            wolvrix::lib::grh::ValueType::Logic, {}, domain);
+                        const auto constant = transaction.createOperation(OperationKind::kConstant);
+                        graph.addResult(constant, value);
+                        graph.setAttr(constant, "constValue", std::to_string(width) + "'d" + std::to_string(number));
+                        stampOrigins(constant, opId);
+                        if (op.srcLoc()) graph.setOpSrcLoc(constant, *op.srcLoc());
+                        ++opsRewritten;
+                        return value;
+                    };
+                    const auto emit = [&](OperationKind kind, const std::vector<ValueId>& args,
+                                          int32_t width, wolvrix::lib::grh::LogicDomain domain) -> std::optional<ValueId> {
+                        const auto value = transaction.createValue(width, false,
+                            wolvrix::lib::grh::ValueType::Logic, {}, domain);
+                        if (!createOp(kind, args, value, op.srcLoc(), opId)) return std::nullopt;
+                        return value;
+                    };
+                    const auto selectRange = [&](ValueId source, const BitRange& range) -> std::optional<ValueId> {
+                        if (const auto found = getFragment(source, range)) return found;
+                        const auto sourceSegments = segments.find(source);
+                        if (sourceSegments == segments.end()) return std::nullopt;
+                        std::vector<ValueId> pieces;
+                        int64_t covered = 0;
+                        for (auto at = sourceSegments->second.rbegin(); at != sourceSegments->second.rend(); ++at)
+                        {
+                            const BitRange overlap{std::max(range.low, at->low), std::min(range.high, at->high)};
+                            if (overlap.low > overlap.high) continue;
+                            const auto piece = getFragment(source, overlap);
+                            if (!piece) return std::nullopt;
+                            pieces.push_back(*piece);
+                            covered += overlap.high - overlap.low + 1;
+                        }
+                        if (covered != range.high - range.low + 1 || pieces.empty()) return std::nullopt;
+                        if (pieces.size() == 1) return pieces.front();
+                        return emit(OperationKind::kConcat, pieces, static_cast<int32_t>(covered),
+                                    graph.valueDomain(source));
+                    };
+                    for (const auto& segment : resultSegments)
+                    {
+                        // Only the SCC repair is projected. Normal acyclic
+                        // dynamic updates keep the single ordered update op.
+                        std::vector<ValueId> pieces;
+                        for (int64_t low = segment.low; low <= segment.high;)
+                        {
+                            const BitRange piece{low, arrayUpdatePieceEnd(*plan, low, segment.high)};
+                            struct PendingWrite { const ArrayUpdateWrite* write; ValueId data; };
+                            std::vector<PendingWrite> pending;
+                            std::optional<ValueId> selected;
+                            for (auto at = plan->writes.rbegin(); at != plan->writes.rend(); ++at)
+                            {
+                                if (at->ignored || !rangesOverlap(piece, at->target)) continue;
+                                bool possible = true;
+                                int64_t stride = plan->width;
+                                for (std::size_t axis = 0; axis < at->indices.size(); ++axis)
+                                {
+                                    stride /= plan->shape[axis];
+                                    const auto coordinate = (piece.low / stride) % plan->shape[axis];
+                                    if (const auto index = at->fixedIndices[axis];
+                                        index && *index != static_cast<uint64_t>(coordinate))
+                                        possible = false;
+                                }
+                                if (!possible) continue;
+                                // Copy edges seed static destination cuts.
+                                if (!rangeWithin(piece, at->target)) return false;
+                                const auto offset = at->staticAddress ? piece.low - at->target.low : piece.low % at->width;
+                                const auto data = selectRange(at->data, {offset, offset + piece.high - piece.low});
+                                if (!data) return false;
+                                if (at->staticAddress && at->unconditional)
+                                {
+                                    selected = *data;
+                                    break;
+                                }
+                                pending.push_back({&*at, *data});
+                            }
+                            if (!selected) selected = selectRange(plan->base, piece);
+                            if (!selected) return false;
+                            for (auto at = pending.rbegin(); at != pending.rend(); ++at)
+                            {
+                                const auto& write = *at->write;
+                                std::optional<ValueId> match;
+                                if (!write.unconditional) match = getFullView(write.enable);
+                                int64_t stride = plan->width;
+                                for (std::size_t axis = 0; axis < write.indices.size(); ++axis)
+                                {
+                                    stride /= plan->shape[axis];
+                                    const auto coordinate = (piece.low / stride) % plan->shape[axis];
+                                    if (const auto index = write.fixedIndices[axis])
+                                    {
+                                        if (*index != static_cast<uint64_t>(coordinate)) { match.reset(); break; }
+                                        continue;
+                                    }
+                                    auto index = getFullView(write.indices[axis]);
+                                    if (!index) return false;
+                                    const auto width = std::max(graph.valueWidth(*index),
+                                        static_cast<int32_t>(std::max<uint64_t>(1, std::bit_width(static_cast<uint64_t>(plan->shape[axis] - 1)))));
+                                    if (graph.valueWidth(*index) != width)
+                                        index = emit(OperationKind::kAssign, {*index}, width, graph.valueDomain(*index));
+                                    if (!index) return false;
+                                    const auto coordinateValue = makeConstant(width, static_cast<uint64_t>(coordinate),
+                                                                             graph.valueDomain(*index));
+                                    auto equal = emit(OperationKind::kEq, {*index, coordinateValue}, 1, resultType.domain);
+                                    if (!equal) return false;
+                                    match = match ? emit(OperationKind::kAnd, {*match, *equal}, 1, resultType.domain) : equal;
+                                    if (!match) return false;
+                                }
+                                if (!match) continue;
+                                selected = emit(OperationKind::kMux, {*match, at->data, *selected},
+                                                static_cast<int32_t>(piece.high - piece.low + 1), resultType.domain);
+                                if (!selected) return false;
+                            }
+                            pieces.push_back(*selected);
+                            low = piece.high + 1;
+                        }
+                        if (pieces.empty()) return false;
+                        std::reverse(pieces.begin(), pieces.end());
+                        std::optional<ValueId> selected = pieces.size() == 1 ?
+                            std::optional<ValueId>(pieces.front()) :
+                            emit(OperationKind::kConcat, pieces, static_cast<int32_t>(segment.high - segment.low + 1),
+                                 resultType.domain);
+                        const auto destination = getFragment(resultId, segment);
+                        if (!selected || !destination || !addPair(opId, *selected, *destination)) return false;
+                    }
+                    break;
+                }
                 case OperationKind::kAssign:
                 {
                     if (operands.size() != 1 || !operands[0].valid())
@@ -3715,16 +4228,18 @@ namespace wolvrix::lib::transform
                     }
                     else
                     {
-                        graph.replaceResult(opId, 0, firstDst);
+                        replaceFragmentResult(opId, firstDst);
                     }
                     if (graph.getOperation(opId).results().size() > 1)
                     {
                         return false;
                     }
+                    stampOrigins(opId, opId);
                     graph.eraseAttr(opId, "sliceStart");
                     graph.eraseAttr(opId, "sliceEnd");
                     graph.eraseAttr(opId, "sliceWidth");
                     graph.eraseAttr(opId, "rep");
+                    graph.eraseAttr(opId, "indexCounts");
                 }
                 catch (const std::exception &ex)
                 {
@@ -3735,7 +4250,7 @@ namespace wolvrix::lib::transform
                 for (std::size_t i = 1; i < pairs.size(); ++i)
                 {
                     const auto &pair = pairs[i];
-                    OperationId newOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign);
+                    OperationId newOp = transaction.createOperation(wolvrix::lib::grh::OperationKind::kAssign);
                     graph.addOperand(newOp, pair.first);
                     graph.addResult(newOp, pair.second);
                     stampOrigins(newOp, opId);
@@ -3782,12 +4297,10 @@ namespace wolvrix::lib::transform
                     }
                     else
                     {
-                        graph.replaceResult(opId, 0, first.result);
+                        replaceFragmentResult(opId, first.result);
                     }
-                    while (graph.getOperation(opId).results().size() > 1)
-                    {
-                        graph.eraseResult(opId, graph.getOperation(opId).results().size() - 1);
-                    }
+                    if (graph.opResults(opId).size() != 1) return false;
+                    stampOrigins(opId, opId);
                 }
                 catch (const std::exception &ex)
                 {
@@ -3798,7 +4311,7 @@ namespace wolvrix::lib::transform
                 for (std::size_t i = 1; i < segments.size(); ++i)
                 {
                     const auto &seg = segments[i];
-                    OperationId newOp = graph.createOperation(seg.kind);
+                    OperationId newOp = transaction.createOperation(seg.kind);
                     for (ValueId operand : seg.operands)
                     {
                         graph.addOperand(newOp, operand);
@@ -3852,7 +4365,7 @@ namespace wolvrix::lib::transform
 
                 auto emitNewBinary = [&](OperationKind kind, ValueId lhs, ValueId rhs) -> std::optional<ValueId>
                 {
-                    ValueId out = graph.createValue(1, false, resultValue.type(), {}, resultValue.domain());
+                    ValueId out = transaction.createValue(1, false, resultValue.type(), {}, resultValue.domain());
                     if (!createOp(kind, std::vector<ValueId>{lhs, rhs}, out, custom.srcLoc, opId))
                     {
                         return std::nullopt;
@@ -3951,6 +4464,42 @@ namespace wolvrix::lib::transform
                 }
             }
 
+            if (!arrayUpdatePlans.empty())
+            {
+                // Address intervals can conservatively overlap without being
+                // identical range nodes. Confirm that the physical repair
+                // actually removes the SCC before publishing any endpoint.
+                std::unordered_map<ValueId, std::size_t, ValueIdHash> local;
+                std::vector<ValueId> values(loop.loopValues.begin(), loop.loopValues.end());
+                const auto created = transaction.createdValues();
+                values.insert(values.end(), created.begin(), created.end());
+                local.reserve(values.size());
+                for (std::size_t index = 0; index < values.size(); ++index) local.emplace(values[index], index);
+                std::vector<std::vector<std::size_t>> successors(values.size());
+                std::vector<std::size_t> incoming(values.size());
+                for (std::size_t index = 0; index < values.size(); ++index)
+                {
+                    const auto producer = graph.valueDef(values[index]);
+                    if (!producer) continue;
+                    const auto kind = graph.opKind(producer);
+                    if (isBoundaryOp(kind) && kind != OperationKind::kRegisterReadArrayPort) continue;
+                    for (const auto operand : graph.opOperands(producer))
+                        if (const auto found = local.find(operand); found != local.end())
+                        {
+                            successors[found->second].push_back(index);
+                            ++incoming[index];
+                        }
+                }
+                std::vector<std::size_t> ready;
+                ready.reserve(values.size());
+                for (std::size_t index = 0; index < values.size(); ++index)
+                    if (!incoming[index]) ready.push_back(index);
+                for (std::size_t next = 0; next < ready.size(); ++next)
+                    for (const auto target : successors[ready[next]])
+                        if (--incoming[target] == 0) ready.push_back(target);
+                if (ready.size() != values.size()) return false;
+            }
+
             currentSourceOp = OperationId::invalid();
             std::unordered_map<ValueId, ValueId, ValueIdHash> viewMap;
             viewMap.reserve(loop.loopValues.size());
@@ -3989,7 +4538,7 @@ namespace wolvrix::lib::transform
                 }
                 else
                 {
-                    OperationId concatOp = graph.createOperation(OperationKind::kConcat);
+                    OperationId concatOp = transaction.createOperation(OperationKind::kConcat);
                     for (const auto &entry : ordered)
                     {
                         graph.addOperand(concatOp, entry.second);
@@ -3997,10 +4546,10 @@ namespace wolvrix::lib::transform
                     // Keep the original array shape on the reassembled view so
                     // downstream shape-aware users (kSliceArray, ports) stay
                     // verifier-legal.
-                    viewValue = graph.createValue(value.width(), value.isSigned(), value.type(),
+                    viewValue = transaction.createValue(value.width(), value.isSigned(), value.type(),
                                                   value.shape(), value.domain());
                     graph.addResult(concatOp, viewValue);
-                    stampViewOrigins(concatOp, valueId, viewValue);
+                    stampViewOrigins(concatOp, valueId, true);
                 }
                 viewMap.emplace(valueId, viewValue);
             }
@@ -4017,7 +4566,17 @@ namespace wolvrix::lib::transform
                 bindingSources.push_back(source);
                 bindingTargets.push_back(target);
             }
-            graph.remapSemanticBindingValues(bindingSources, bindingTargets);
+            transaction.remapBindings(bindingSources, bindingTargets);
+
+            // A Node's anchor denotes its complete endpoint, never each of
+            // the implementation fragments. Keep the Node ID and move only
+            // that endpoint to the reconstructed value.
+            for (const auto& [source, target] : viewMap)
+            {
+                const auto& anchors = loopValueOrigins.at(source).anchors;
+                graph.addValueSemanticIds(target, anchors);
+                graph.setValueSemanticIds(source, {});
+            }
 
             for (ValueId valueId : loop.loopValues)
             {
@@ -4041,6 +4600,8 @@ namespace wolvrix::lib::transform
                     }
                     try
                     {
+                        if (nodeTrace) nodeTrace->touchOperation(user.operation, false);
+                        transaction.externalUse(user, valueId);
                         graph.replaceOperand(user.operation, user.operandIndex, viewValue);
                     }
                     catch (const std::exception &ex)
@@ -4052,6 +4613,7 @@ namespace wolvrix::lib::transform
                 }
             }
 
+            transaction.ports();
             const auto inputPorts = std::vector<wolvrix::lib::grh::Port>(graph.inputPorts().begin(),
                                                                          graph.inputPorts().end());
             for (const auto &port : inputPorts)
@@ -4097,13 +4659,14 @@ namespace wolvrix::lib::transform
                 }
             }
 
-            if (valuesSplit > 0)
+            if (valuesSplit > 0 || opsRewritten > 0)
             {
                 fragmentRecords.insert(fragmentRecords.end(),
                     std::make_move_iterator(loopFragmentRecords.begin()),
                     std::make_move_iterator(loopFragmentRecords.end()));
+                transaction.commit();
             }
-            return valuesSplit > 0;
+            return valuesSplit > 0 || opsRewritten > 0;
         }
 
     } // namespace
@@ -4258,14 +4821,36 @@ namespace wolvrix::lib::transform
         std::vector<FragmentRecord> fragmentRecords;
         std::vector<CombLoopReport> sessionReports;
 
-        for (Graph* selected : graphs())
+        const auto selectedGraphs = graphs();
+        if (!options_.traceSemanticNodes.empty() && selectedGraphs.size() != 1 &&
+            options_.traceSemanticNodes.find("{graph}") == std::string::npos)
+        {
+            error("multi-graph semantic Node trace requires {graph} in path");
+            result.failed = true;
+            return result;
+        }
+        for (Graph* selected : selectedGraphs)
         {
             Graph &graph = *selected;
             if (options_.graphSelection && !options_.graphSelection->contains(graph.symbol())) continue;
+            std::unique_ptr<SemanticNodeEvolution> nodeTrace;
+            if (!options_.traceSemanticNodes.empty() || graph.semanticExchangeObserver())
+            {
+                auto path = options_.traceSemanticNodes;
+                if (const auto marker = path.find("{graph}"); marker != std::string::npos)
+                {
+                    auto name = graph.symbol();
+                    for (auto& c : name) if (c == '/' || c == '\\') c = '_';
+                    path.replace(marker, 7, name);
+                }
+                nodeTrace = std::make_unique<SemanticNodeEvolution>(graph, path, id(), options_.traceInputSha256);
+                if (!path.empty()) result.artifacts.push_back(path);
+            }
             const std::size_t initialValueCount = graph.values().size();
             if (options_.maxAnalysisNodes > 0 && initialValueCount > options_.maxAnalysisNodes)
             {
                 warning(graph, "comb-loop-elim skipped graph (node limit exceeded)");
+                if (nodeTrace) nodeTrace->finish();
                 continue;
             }
 
@@ -4275,6 +4860,8 @@ namespace wolvrix::lib::transform
                 {
                     maxSlot = std::max<std::size_t>(maxSlot, value.index);
                 }
+                DenseSucc succ;
+                succ.offsets.assign(maxSlot + 2, 0);
                 auto trackEndpoints = [&](std::span<const ValueId> operands, std::span<const ValueId> results) {
                     for (const ValueId operand : operands)
                     {
@@ -4284,16 +4871,15 @@ namespace wolvrix::lib::transform
                     {
                         maxSlot = std::max<std::size_t>(maxSlot, result.index);
                     }
+                    // Include every endpoint before filtering edges, even a
+                    // boundary or a dangling endpoint beyond the live slots.
+                    if (succ.offsets.size() < maxSlot + 2) succ.offsets.resize(maxSlot + 2, 0);
                 };
                 for (const auto opId : graph.operations())
                 {
-                    trackEndpoints(graph.opOperands(opId), graph.opResults(opId));
-                }
-
-                DenseSucc succ;
-                succ.offsets.assign(maxSlot + 2, 0);
-                for (const auto opId : graph.operations())
-                {
+                    const auto operands = graph.opOperands(opId);
+                    const auto results = graph.opResults(opId);
+                    trackEndpoints(operands, results);
                     const OperationKind opKind = graph.opKind(opId);
                     if ((isBoundaryOp(opKind) &&
                          opKind != OperationKind::kRegisterReadArrayPort) ||
@@ -4302,8 +4888,6 @@ namespace wolvrix::lib::transform
                         continue;
                     }
 
-                    const auto operands = graph.opOperands(opId);
-                    const auto results = graph.opResults(opId);
                     if (operands.empty() || results.empty())
                     {
                         continue;
@@ -4319,7 +4903,6 @@ namespace wolvrix::lib::transform
                     succ.offsets[i] += succ.offsets[i - 1];
                 }
                 succ.targets.resize(succ.offsets[maxSlot + 1]);
-                std::vector<uint64_t> cursor(succ.offsets.begin(), succ.offsets.end() - 1);
                 for (const auto opId : graph.operations())
                 {
                     const OperationKind opKind = graph.opKind(opId);
@@ -4339,13 +4922,18 @@ namespace wolvrix::lib::transform
 
                     for (ValueId operand : operands)
                     {
-                        uint64_t &cur = cursor[operand.index];
+                        uint64_t &cur = succ.offsets[operand.index];
                         for (ValueId resultValue : results)
                         {
                             succ.targets[cur++] = resultValue;
                         }
                     }
                 }
+                // Filling advances row starts to row ends. Restore starts
+                // in place, including empty rows, slot zero and the sentinel.
+                for (std::size_t slot = maxSlot + 1; slot > 0; --slot)
+                    succ.offsets[slot] = succ.offsets[slot - 1];
+                succ.offsets[0] = 0;
                 return succ;
             };
 
@@ -4494,32 +5082,31 @@ namespace wolvrix::lib::transform
             std::size_t initialFalseLoops = 0;
             std::size_t initialDynArrayLoops = 0;
             bool graphChanged = false;
-
-            {
+            std::vector<LoopInfo> loops;
+            std::size_t falseLoops = 0;
+            std::size_t trueLoops = 0;
+            bool analysisDirty = true;
+            const auto analyzeCurrentGraph = [&]() {
                 const auto valueSpan = graph.values();
                 DenseSucc succ = buildSucc();
-                std::vector<LoopInfo> initialLoops = collectLoopInfos(graph, valueSpan, succ);
-                if (!initialLoops.empty())
+                loops = collectLoopInfos(graph, valueSpan, succ);
+                classifyLoops(loops, falseLoops, trueLoops, true);
+                analysisDirty = false;
+            };
+            analyzeCurrentGraph();
+            if (loops.empty())
+            {
+                if (nodeTrace) nodeTrace->finish();
+                continue;
+            }
+            initialLoopsDetected = loops.size();
+            initialTrueLoops = trueLoops;
+            initialFalseLoops = falseLoops;
+            for (const auto &loop : loops)
+            {
+                if (loop.hasDynamicArrayRead)
                 {
-                    std::size_t falseLoops = 0;
-                    std::size_t trueLoops = 0;
-                    classifyLoops(initialLoops, falseLoops, trueLoops, true);
-                    initialLoopsDetected = initialLoops.size();
-                    initialTrueLoops = trueLoops;
-                    initialFalseLoops = falseLoops;
-                    for (const auto &loop : initialLoops)
-                    {
-                        if (loop.hasDynamicArrayRead)
-                        {
-                            ++initialDynArrayLoops;
-                        }
-                    }
-                }
-                else
-                {
-                    // No repair can run, so the unchanged graph would yield
-                    // the same empty loop set in every subsequent analysis.
-                    continue;
+                    ++initialDynArrayLoops;
                 }
             }
 
@@ -4527,18 +5114,8 @@ namespace wolvrix::lib::transform
             {
                 for (std::size_t iter = 0; iter < options_.maxFixIterations; ++iter)
                 {
-                    const auto valueSpan = graph.values();
-                    DenseSucc succ = buildSucc();
-                    std::vector<LoopInfo> loops = collectLoopInfos(graph, valueSpan, succ);
-                    if (loops.empty())
-                    {
-                        break;
-                    }
-
-                    std::size_t falseLoops = 0;
-                    std::size_t trueLoops = 0;
-                    classifyLoops(loops, falseLoops, trueLoops, true);
-                    if (falseLoops == 0)
+                    if (analysisDirty) analyzeCurrentGraph();
+                    if (loops.empty() || falseLoops == 0)
                     {
                         break;
                     }
@@ -4551,23 +5128,39 @@ namespace wolvrix::lib::transform
                             continue;
                         }
                         auto onError = [&](const Operation &op, std::string msg) {
+                            // A retarget can fail after an in-place edit.
+                            analysisDirty = true;
                             error(graph, op, std::move(msg));
                             result.failed = true;
                         };
                         std::size_t loopSliceRetargeted = 0;
-                        if (retargetLoopSliceEntrances(graph, loop, loopSliceRetargeted, onError))
+                        if (nodeTrace)
                         {
+                            nodeTrace->begin("false_loop_slice_retarget");
+                        }
+                        if (retargetLoopSliceEntrances(graph, loop, loopSliceRetargeted, onError, nodeTrace.get()))
+                        {
+                            analysisDirty = true;
+                            if (nodeTrace) nodeTrace->commit();
                             changedThisIter = true;
                             totalSliceRetargeted += loopSliceRetargeted;
                             continue;
                         }
+                        if (nodeTrace) nodeTrace->abort();
                         std::size_t loopValuesSplit = 0;
                         std::size_t loopOpsRewritten = 0;
                         bool hitFragmentCap = false;
                         std::optional<SrcLoc> loopLoc = findLoopSrcLoc(graph, loop.loopValues, loop.loopOps);
-                        if (splitFalseLoop(graph, loop, options_, loopValuesSplit, loopOpsRewritten,
-                                           hitFragmentCap, fragmentRecords, onError))
+                        if (nodeTrace)
                         {
+                            nodeTrace->begin("false_loop_internal_fragmentation");
+                            for (const auto operation : loop.loopOps) nodeTrace->touchOperation(operation, false);
+                        }
+                        if (splitFalseLoop(graph, loop, options_, loopValuesSplit, loopOpsRewritten,
+                                           hitFragmentCap, fragmentRecords, onError, nodeTrace.get()))
+                        {
+                            analysisDirty = true;
+                            if (nodeTrace) nodeTrace->commit();
                             changedThisIter = true;
                             totalValuesSplit += loopValuesSplit;
                             totalOpsRewritten += loopOpsRewritten;
@@ -4586,6 +5179,7 @@ namespace wolvrix::lib::transform
                         }
                         else if (hitFragmentCap)
                         {
+                            if (nodeTrace) nodeTrace->abort();
                             ++totalFragCappedLoops;
                             std::string detail = "comb-loop-elim skipped split (fragment cap exceeded) graph=";
                             detail.append(graph.symbol());
@@ -4593,6 +5187,7 @@ namespace wolvrix::lib::transform
                             detail.append(std::to_string(options_.maxFragmentsPerValue));
                             logDebug(std::move(detail));
                         }
+                        else if (nodeTrace) nodeTrace->abort();
                     }
 
                     if (!changedThisIter)
@@ -4604,12 +5199,12 @@ namespace wolvrix::lib::transform
                 }
             }
 
-            const auto finalValues = graph.values();
-            DenseSucc finalSucc = buildSucc();
-            std::vector<LoopInfo> finalLoops = collectLoopInfos(graph, finalValues, finalSucc);
-            std::size_t falseLoops = 0;
-            std::size_t trueLoops = 0;
-            classifyLoops(finalLoops, falseLoops, trueLoops, options_.fixFalseLoops);
+            // The last allowed iteration may have changed the graph. Its
+            // final diagnosis must use an analysis of those actual results.
+            if (analysisDirty) analyzeCurrentGraph();
+            std::vector<LoopInfo> finalLoops = std::move(loops);
+            if (!options_.fixFalseLoops)
+                classifyLoops(finalLoops, falseLoops, trueLoops, false);
             std::size_t unresolvedFalseLoops = 0;
             if (options_.fixFalseLoops && falseLoops > 0)
             {
@@ -4703,6 +5298,7 @@ namespace wolvrix::lib::transform
             totalFalseLoopsFixed += falseLoopsFixed;
             totalDynArrayLoops += initialDynArrayLoops;
             totalFragCapped += totalFragCappedLoops;
+            if (nodeTrace && !result.failed) nodeTrace->finish();
         }
 
         result.graphData = GraphLoopResult{totalLoopsDetected, totalTrueLoops, totalFalseLoops,

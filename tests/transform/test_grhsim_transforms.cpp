@@ -420,7 +420,7 @@ void testF24UsedBitsPreservesFourStateArithmetic() {
 void testGrhToGrhsimSemanticTree() {
     for (const std::string name : {"expr-opt", "used-bits", "split-nodes", "constant-analysis",
             "alias-analysis", "pattern-detect", "common-expr", "grh-to-grhsim",
-            "comb-loop-elim", "split-static-array", "dead-code-elim", "simplify"}) {
+            "dead-code-elim", "simplify"}) {
         Builder b;
         const auto input = b.input("input", 8);
         const auto value = b.compute(OperationKind::kNot, b.type(8), {input});

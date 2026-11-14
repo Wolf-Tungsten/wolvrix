@@ -93,6 +93,38 @@ private:
                 if (bits[at] != 'x' && bits[at] != 'z') result = std::stoull(bits.substr(at), nullptr, radix == 'b' ? 2 : radix == 'h' ? 16 : 10);
             }
         } else if (kind == OperationKind::kMux) result = eval(args[eval(args[0]) ? 1 : 2]);
+        else if (kind == OperationKind::kArrayUpdate) {
+            result = eval(args[0]);
+            const auto shape = graph_.valueShape(args[0]);
+            const auto counts = std::get<std::vector<int64_t>>(*graph_.getOperation(op).attr("indexCounts"));
+            const auto elementWidth = graph_.valueLogicalType(args[0]).leafWidth();
+            const auto elements = graph_.valueWidth(args[0]) / elementWidth;
+            std::size_t operand = 1;
+            for (const auto rank : counts) {
+                const auto data = operand + static_cast<std::size_t>(rank) + 1;
+                if (eval(args[operand])) {
+                    const auto payload = eval(args[data]);
+                    int64_t suffixElements = elements;
+                    for (int64_t axis = 0; axis < rank; ++axis) suffixElements /= shape[axis];
+                    for (int64_t target = 0; target < elements; ++target) {
+                        bool matches = true;
+                        int64_t stride = elements;
+                        for (int64_t axis = 0; axis < rank; ++axis) {
+                            stride /= shape[axis];
+                            const auto coordinate = static_cast<uint64_t>((target / stride) % shape[axis]);
+                            matches = matches && eval(args[operand + 1 + axis]) == coordinate;
+                        }
+                        if (!matches) continue;
+                        const auto targetBit = target * elementWidth;
+                        const auto sourceBit = (target % suffixElements) * elementWidth;
+                        const auto bits = mask(elementWidth);
+                        result = (result & ~(bits << targetBit)) |
+                            (((payload >> sourceBit) & bits) << targetBit);
+                    }
+                }
+                operand = data + 1;
+            }
+        }
         else if (kind == OperationKind::kConcat || kind == OperationKind::kArrayCreate) {
             unsigned offset = 0;
             for (std::size_t i = 0; i < args.size(); ++i) {

@@ -10,6 +10,7 @@ namespace wolvrix::lib::transform
     {
         // Empty disables diagnostics. Multi-graph runs require {graph} in path.
         std::string traceNodeEvolution;
+        std::string traceSemanticNodes;
         std::string traceInputSha256;
         bool traceSourceEndpoints = false;
     };
@@ -40,6 +41,13 @@ namespace wolvrix::lib::transform
             std::size_t stateWholeReadsRebuilt = 0;
             std::size_t stateWholeWritesSplit = 0;
             std::size_t stateSymbolsRenamed = 0;
+            std::size_t semanticNodesReplaced = 0;
+            std::size_t semanticMembersCreated = 0;
+            std::size_t semanticResidualNodes = 0;
+            std::size_t semanticArrayDynamicSkipped = 0;
+            std::size_t semanticArrayBoundarySkipped = 0;
+            std::size_t semanticArrayUnsupportedSkipped = 0;
+            std::size_t semanticArrayNameCollisionSkipped = 0;
         };
 
         SplitStaticArrayPass();
@@ -51,7 +59,7 @@ namespace wolvrix::lib::transform
         {
             // A traced run writes graph files in the coordinator, preventing
             // collisions when selecting more than one graph.
-            return options_.traceNodeEvolution.empty() ?
+            return options_.traceNodeEvolution.empty() && options_.traceSemanticNodes.empty() ?
                 std::make_unique<SplitStaticArrayPass>(options_) : nullptr;
         }
 

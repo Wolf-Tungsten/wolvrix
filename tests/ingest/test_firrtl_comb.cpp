@@ -1,4 +1,5 @@
 #include "firrtl_emit_fixture.hpp"
+#include "../transform/grhsim_oracle.hpp"
 
 #include <tuple>
 
@@ -20,42 +21,40 @@ int main() {
     }
 }
 )CPP";
-constexpr std::string_view aggregateDriver = R"CPP(#include "model/grhsim_top.hpp"
-#include <cassert>
-#include <cstdint>
-int main() {
-    GrhSIM_top model;
+void checkAggregate(const grh::Graph& graph) {
     for (unsigned epoch=0; epoch<3; ++epoch) {
-        model.init();
+        Oracle oracle(graph);
+        grhsim_test::Oracle sharedOracle(graph);
         for (unsigned n=0; n<64; ++n) for (unsigned i=0;i<4;++i) for (unsigned j=0;j<4;++j) {
             const uint64_t data=(n*149+0x3579)&65535, small=(n*17+0x53)&255;
             const unsigned sel=n&1, sel2=(n>>1)&1;
-            for (unsigned row=0;row<2;++row) {
-                model.packet__DOT__valid[row]=(n>>row)&1;
-                model.packet__DOT__meta__DOT__flag[row]=(n>>(2+row))&1;
-                model.other__DOT__valid[row]=(n>>(1+row))&1;
-                model.other__DOT__meta__DOT__flag[row]=(n>>(3+row))&1;
-                for (unsigned col=0;col<2;++col) {
-                    model.packet__DOT__data[row][col]=(data>>((row*2+col)*4))&15;
-                    model.other__DOT__data[row][col]=(small>>((row*2+col)*2))&3;
-                }
-            }
-            model.one[0][0]=n&1; model.sel=sel; model.sel2=sel2; model.i=i; model.j=j; model.data=n&15;
-            model.eval();
+            const std::map<std::string,uint64_t> inputs{{"packet__DOT__valid",n&3},{"packet__DOT__data",data},
+                {"packet__DOT__meta__DOT__flag",(n>>2)&3},{"other__DOT__valid",(n>>1)&3},
+                {"other__DOT__data",small},{"other__DOT__meta__DOT__flag",(n>>3)&3},
+                {"one",n&1},{"sel",sel},{"sel2",sel2},{"i",i},{"j",j},{"data",n&15}};
             uint64_t table=data;
             const auto write=[&](unsigned row,unsigned col,unsigned value) { const auto off=(row*2+col)*4; table=(table&~(UINT64_C(15)<<off))|(uint64_t(value)<<off); };
             if(i<2 && j<2) { if(sel) write(i,j,n&15); if(sel2) write(j,i,15); }
-            assert(model.packed==table && model.equal==1 && model.single[0][0]==(n&1));
-            assert(model.readOut==(i<2 && j<2 ? (table>>((i*2+j)*4))&15 : 0));
+            uint64_t selected = 0;
             for(unsigned row=0;row<2;++row) for(unsigned col=0;col<2;++col) {
                 const auto cell=row*2+col;
-                assert(model.tableOut[row][col]==((table>>(cell*4))&15));
-                assert(model.result__DOT__data[row][col]==(sel ? (data>>(cell*4))&15 : (small>>(cell*2))&3));
+                selected |= (sel ? (data>>(cell*4))&15 : (small>>(cell*2))&3) << (cell*5);
+            }
+            const auto shared = sharedOracle.eval(inputs);
+            const std::map<std::string,uint64_t> expected{{"packed",table},{"equal",1},{"single",n&1},
+                {"readOut",i<2 && j<2 ? (table>>((i*2+j)*4))&15 : 0},
+                {"tableOut",table},{"result__DOT__data",selected},
+                {"result__DOT__valid",sel?(n&3):((n>>1)&3)},
+                {"result__DOT__meta__DOT__flag",sel?((n>>2)&3):((n>>3)&3)},
+                {"sub",i<2 ? (table>>(i*8))&255 : 0},{"lastOut",data&255}};
+            for (const auto& [name, value] : expected) {
+                require(oracle.output(name, inputs) == value, "aggregate array-update scoreboard mismatch: " + name);
+                require(slang::SVInt::fromString(shared.outputs.at(name)).as<uint64_t>() == value,
+                        "shared aggregate array-update scoreboard mismatch: " + name);
             }
         }
     }
 }
-)CPP";
 constexpr std::string_view signedDriver = R"CPP(#include "model/grhsim_top.hpp"
 #include <cassert>
 #include <cstdint>
@@ -310,10 +309,15 @@ void test() {
     const auto output = artifact("firrtl-comb");
     generate(stored, output, basicDriver);
     auto aggregate = design(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR)/"comb/aggregate.fir", false);
-    generate(aggregate, output/"aggregate", aggregateDriver);
+    run(aggregate, std::make_unique<tx::GrhVerifyPass>());
+    checkAggregate(*aggregate.findGraph("top"));
+    auto aggregateRestored = roundTrip(aggregate);
+    valid(aggregateRestored);
+    checkAggregate(*aggregateRestored.findGraph("top"));
+    requireArrayUpdateConversionRejected(aggregateRestored, "aggregate");
     auto signedArithmetic = design(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR)/"comb/signed.fir", false);
     generate(signedArithmetic, output/"signed", signedDriver);
-    std::ofstream(output/"run.mk", std::ios::app) << "\n.PHONY: aggregate signed\nrun: aggregate signed\naggregate signed:\n\t$(MAKE) -C $@ -f run.mk run\n";
+    std::ofstream(output/"run.mk", std::ios::app) << "\n.PHONY: signed\nrun: signed\nsigned:\n\t$(MAKE) -C $@ -f run.mk run\n";
 }
 }
 int main() {

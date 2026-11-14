@@ -379,6 +379,10 @@ namespace wolvrix::app::pybind
         {
             node.key() = dstKey;
             session->designs.insert(std::move(node));
+            if (auto exchange = session->semanticExchanges.extract(srcKey); !exchange.empty()) {
+                exchange.key() = dstKey;
+                session->semanticExchanges.insert(std::move(exchange));
+            }
         }
         else if (auto node = session->nativeValues.extract(srcKey); !node.empty())
         {

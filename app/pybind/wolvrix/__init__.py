@@ -382,6 +382,27 @@ class Session:
         self._ensure_open()
         return _native.session_semantic_validate(self._capsule, design=design)
 
+    def semantic_snapshot(self, *, design: str, output: str, top: str | None = None,
+                          stage: str = "snapshot") -> dict:
+        """Export two native static TSV inventories without enabling evolution recording."""
+        self._ensure_open()
+        return _native.session_semantic_snapshot(self._capsule, design=design, output=output, top=top, stage=stage)
+
+    def semantic_exchange_start(self, *, design: str, output: str, top: str | None = None,
+                                stage: str = "flatten", pass_name: str = "comb-loop-elim,split-static-array",
+                                input_sha256: str = "", validate_at_finish: bool = True) -> dict:
+        """Capture native before inventory and record actual pass edits until finish."""
+        self._ensure_open()
+        return _native.session_semantic_exchange_start(self._capsule, design=design, output=output,
+            top=top, stage=stage, pass_name=pass_name, input_sha256=input_sha256,
+            validate_at_finish=validate_at_finish)
+
+    def semantic_exchange_finish(self, *, design: str, top: str | None = None,
+                                 stage: str = "split-static-array") -> dict:
+        """Write native after inventory and the independently replayable evolution TSV."""
+        self._ensure_open()
+        return _native.session_semantic_exchange_finish(self._capsule, design=design, top=top, stage=stage)
+
     def emit_grhsim_cpu_st_cpp(
         self,
         *,
@@ -488,7 +509,7 @@ def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tupl
         compiled.extend(_compile_comb_loop_elim_kwargs(named))
     elif canonical_name == "split-static-array":
         local = dict(named)
-        for key in ("trace_node_evolution", "trace_input_sha256", "trace_source_endpoints"):
+        for key in ("trace_semantic_nodes", "trace_node_evolution", "trace_input_sha256", "trace_source_endpoints"):
             value = local.pop(key, None)
             if value is not None:
                 compiled.extend(["-" + key.replace("_", "-"),
@@ -611,6 +632,10 @@ def _compile_comb_loop_elim_kwargs(named: dict[str, Any]) -> list[str]:
     fragment_map_path = _pop_named(local, "fragment_map_path", None)
     if fragment_map_path is not None:
         out.extend(["-fragment-map-path", str(fragment_map_path)])
+    for key in ("trace_semantic_nodes", "trace_input_sha256"):
+        value = _pop_named(local, key, None)
+        if value is not None:
+            out.extend(["-" + key.replace("_", "-"), str(value)])
     _ensure_no_extra_named("comb-loop-elim", local)
     return out
 

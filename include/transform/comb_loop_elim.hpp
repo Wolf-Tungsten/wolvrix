@@ -62,6 +62,10 @@ namespace wolvrix::lib::transform
         std::string outputKey;
         // Optional JSON export of original values to their rewritten fragments.
         std::string fragmentMapPath;
+        // Optional native Node add/delete/replace evidence, independent of
+        // physical fragment mappings. Multi-graph paths require {graph}.
+        std::string traceSemanticNodes;
+        std::string traceInputSha256;
         // Optional immutable coordinator selection. A null set checks all
         // graphs; an empty set checks none. This is never serialized.
         std::shared_ptr<const std::unordered_set<std::string>> graphSelection;
@@ -76,6 +80,7 @@ namespace wolvrix::lib::transform
         PassResult run() override;
         bool preservesDialects() const noexcept override { return true; }
         std::unique_ptr<Pass> cloneGraphKernel() const override {
+            if (!options_.traceSemanticNodes.empty()) return nullptr;
             return std::make_unique<CombLoopElimPass>(options_);
         }
         void finishGraphKernels(std::span<const PassResult> results) override;

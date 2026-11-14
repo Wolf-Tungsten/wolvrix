@@ -91,31 +91,57 @@ void explicitPrefix(ingest::IngestRequest request) {
         require(oldMessages == newMessages, "explicit prefix changed serial diagnostic order or text");
     }
 }
-void compactionEligibility() {
-    grh::Design design;
+void prefixPreservesSourceStorage() {
+    ingest::IngestResult input;
+    input.design.emplace();
+    auto& design = *input.design;
     auto& top = design.createGraph("top"); design.markAsTop("top");
-    auto& child = design.createGraph("child"); design.createGraph("unreferenced");
-    for (const auto name : {"z", "a"}) {
-        const auto value = child.createValue(child.internSymbol(name), 1, false);
-        child.bindInputPort(name, value);
-    }
-    const auto instance = top.createOperation(OperationKind::kInstance);
+    auto& child = design.createGraph("child");
+    const auto holeValue = child.createValue(child.internSymbol("hole"), 8, false);
+    const auto z = child.createValue(child.internSymbol("z"), 8, false);
+    const auto a = child.createValue(child.internSymbol("a"), 8, false);
+    const auto y = child.createValue(child.internSymbol("y"), 8, false);
+    const auto holeOp = child.createOperation(OperationKind::kConstant, child.internSymbol("hole_op"));
+    const auto operation = child.createOperation(OperationKind::kNot, child.internSymbol("not"));
+    child.addOperand(operation, z); child.addResult(operation, y);
+    child.bindInputPort("z", z); child.bindInputPort("a", a); child.bindOutputPort("y", y);
+    require(child.eraseValue(holeValue) && child.eraseOp(holeOp), "prefix fixture did not create source holes");
+    const auto topZ = top.createValue(top.internSymbol("z"), 8, false);
+    const auto topA = top.createValue(top.internSymbol("a"), 8, false);
+    const auto topY = top.createValue(top.internSymbol("y"), 8, false);
+    top.bindInputPort("z", topZ); top.bindInputPort("a", topA); top.bindOutputPort("y", topY);
+    const auto instance = top.createOperation(OperationKind::kInstance, top.internSymbol("u"));
+    top.addOperand(instance, topZ); top.addOperand(instance, topA); top.addResult(instance, topY);
     top.setAttr(instance, "moduleName", std::string("child"));
     top.setAttr(instance, "inputPortName", std::vector<std::string>{"z", "a"});
-    auto eligible = ingest::detail::compactablePrefixSources(design);
-    require(eligible.size() == 1 && eligible.contains(&child), "named source was not eligible for worker compaction");
-    require(!eligible.contains(&top), "top graph entered source compaction");
-    top.eraseAttr(instance, "inputPortName");
-    require(ingest::detail::compactablePrefixSources(design).empty(), "positional source would have reordered its port ABI");
-    top.setAttr(instance, "inputPortName", std::vector<std::string>{"a", "a"});
-    require(ingest::detail::compactablePrefixSources(design).empty(), "incomplete named map entered source compaction");
-    top.setAttr(instance, "inputPortName", std::vector<std::string>{"z", "a"});
-    const auto blackbox = top.createOperation(OperationKind::kBlackbox);
-    top.setAttr(blackbox, "moduleName", std::string("child"));
-    require(ingest::detail::compactablePrefixSources(design).empty(), "positional blackbox reference was ignored");
-    top.setAttr(blackbox, "inputPortName", std::vector<std::string>{"a", "z"});
-    require(ingest::detail::compactablePrefixSources(design).contains(&child), "all-named source failed compaction eligibility");
-    require(child.inputPorts().front().name == "z", "compaction eligibility mutated source port order");
+    top.setAttr(instance, "outputPortName", std::vector<std::string>{"y"});
+    const auto beforeValues = std::vector<grh::ValueId>(child.values().begin(), child.values().end());
+    const auto beforeOps = std::vector<grh::OperationId>(child.operations().begin(), child.operations().end());
+    require(z.index > 1 && operation.index > 1 && !child.frozen(), "prefix source fixture was already dense/frozen");
+    for (const std::size_t threads : {1, 4}) {
+        // A move retains the original source IDs; cloning would compact the
+        // fixture and hide an unwanted production-prefix remap.
+        ingest::IngestRequest request;
+        request.pipeline = ingest::IngestPipeline::GrhPreFlatten;
+        request.firrtl.lowerThreads = threads;
+        request.logLevel = wolvrix::lib::LogLevel::Off;
+        input.prefixStages.clear();
+        input = ingest::detail::completePipeline(std::move(input), request);
+        require(input.success(), diagnostics(input));
+        require(input.prefixStages.size() == 8, "production prefix did not run all stages");
+        auto& source = *input.design->findGraph("child");
+        require(!source.frozen() && !source.consumePreparedFlattenFreeze(), "production prefix compacted/prepared a raw source");
+        require(std::vector<grh::ValueId>(source.values().begin(), source.values().end()) == beforeValues &&
+                std::vector<grh::OperationId>(source.operations().begin(), source.operations().end()) == beforeOps,
+                "production prefix remapped sparse source IDs");
+        require(source.findValue("z") == z && source.findValue("a") == a && source.findValue("y") == y &&
+                source.findOperation("not") == operation,
+                "production prefix changed full source identities");
+        require(source.inputPorts()[0].name == "z" && source.inputPorts()[1].name == "a" &&
+                input.design->findGraph("top")->inputPorts()[0].name == "z",
+                "production prefix sorted source/top port order");
+        require(source.validateUseLists().empty(), "production prefix invalidated sparse source edges");
+    }
 }
 void negativeTests(const std::filesystem::path& output, ingest::IngestRequest good) {
     const auto reject = [&](const ingest::IngestRequest& request, std::string_view message) {
@@ -831,7 +857,7 @@ void parallelSvPublication(const std::filesystem::path& output) {
     }
 }
 void test() {
-    compactionEligibility();
+    prefixPreservesSourceStorage();
     hierarchicalReset();
     externalReset();
     hierarchicalWidths();
@@ -1175,6 +1201,7 @@ int main(){GrhSIM_top m;m.init();for(unsigned a=0;a<100;++a){m.clk=0;m.a=a;m.eva
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--f28-abi") semanticAbi();
+        else if (argc == 2 && std::string_view(argv[1]) == "--f30-prefix") prefixPreservesSourceStorage();
         else test();
         return 0;
     } catch (const std::exception& error) {

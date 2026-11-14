@@ -10,6 +10,7 @@
 #include <array>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -647,93 +648,127 @@ int testSharedScalarIndexShape()
 
 int testDpiImportOriginMerge()
 {
-    // Two child graphs declare the same DPI import (shared declaration file,
-    // XiangShan assert.v pattern) and the top graph has its own copy. The
-    // flatten-time merge compares only the signature and does not reintroduce
-    // the retired originModules annotation.
-    wolvrix::lib::grh::Design design;
-    wolvrix::lib::grh::Graph &childA = design.createGraph("childA");
-    wolvrix::lib::grh::Graph &childB = design.createGraph("childB");
-    wolvrix::lib::grh::Graph &top = design.createGraph("top");
-    design.markAsTop("top");
-
-    auto setupChild = [](wolvrix::lib::grh::Graph &child) {
-        const auto sig = child.createValue(child.internSymbol("x"), 1, false);
-        child.bindInputPort("x", sig);
-        child.addDeclaredSymbol(child.getValue(sig).symbol());
-        const auto dpiSym = child.internSymbol("xs_assert_v2");
-        const auto dpiImport =
-            child.createOperation(wolvrix::lib::grh::OperationKind::kDpicImport, dpiSym);
-        child.setAttr(dpiImport, "argsDirection",
-                      std::vector<std::string>{"input", "input"});
-        child.setAttr(dpiImport, "argsWidth", std::vector<int64_t>{1, 64});
-        child.setAttr(dpiImport, "argsName",
-                      std::vector<std::string>{"filename", "line"});
-        child.setAttr(dpiImport, "argsSigned", std::vector<bool>{false, true});
-        child.setAttr(dpiImport, "argsType",
-                      std::vector<std::string>{"string", "longint"});
-        child.setAttr(dpiImport, "hasReturn", false);
-    };
-    setupChild(childA);
-    setupChild(childB);
-
-    const auto topX = top.createValue(top.internSymbol("x"), 1, false);
-    top.bindInputPort("x", topX);
-    top.addDeclaredSymbol(top.getValue(topX).symbol());
-    const auto topDpiSym = top.internSymbol("xs_assert_v2");
-    const auto topDpi =
-        top.createOperation(wolvrix::lib::grh::OperationKind::kDpicImport, topDpiSym);
-    top.setAttr(topDpi, "argsDirection", std::vector<std::string>{"input", "input"});
-    top.setAttr(topDpi, "argsWidth", std::vector<int64_t>{1, 64});
-    top.setAttr(topDpi, "argsName", std::vector<std::string>{"filename", "line"});
-    top.setAttr(topDpi, "argsSigned", std::vector<bool>{false, true});
-    top.setAttr(topDpi, "argsType", std::vector<std::string>{"string", "longint"});
-    top.setAttr(topDpi, "hasReturn", false);
-
-    for (const char *module : {"childA", "childB"})
+    namespace grh = wolvrix::lib::grh;
+    for (const bool global : {false, true})
+    for (const std::size_t threads : {std::size_t{1}, std::size_t{4}})
     {
-        const auto instOp = top.createOperation(wolvrix::lib::grh::OperationKind::kInstance,
-                                                top.makeInternalOpSym());
-        top.addOperand(instOp, topX);
-        top.setAttr(instOp, "moduleName", std::string(module));
-        top.setAttr(instOp, "instanceName", std::string("u_") + module);
-        top.setAttr(instOp, "inputPortName", std::vector<std::string>{"x"});
-        top.setAttr(instOp, "outputPortName", std::vector<std::string>{});
-    }
+        // Two child graphs declare the same DPI import (shared declaration file,
+        // XiangShan assert.v pattern) and the top graph has its own copy. The
+        // flatten-time merge compares only the signature and does not reintroduce
+        // the retired originModules annotation.
+        wolvrix::lib::grh::Design design;
+        wolvrix::lib::grh::Graph &childA = design.createGraph("childA");
+        wolvrix::lib::grh::Graph &childB = design.createGraph("childB");
+        wolvrix::lib::grh::Graph &top = design.createGraph("top");
+        design.markAsTop("top");
 
-    PassManager manager;
-    manager.addPass(std::make_unique<HierFlattenPass>());
-    PassDiagnostics diags;
-    const PassManagerResult result = manager.run(design, diags);
-    if (!result.success || diags.hasError())
-    {
-        return fail("hier-flatten failed on duplicate DPI imports with origin attrs");
-    }
+        auto setupChild = [](wolvrix::lib::grh::Graph &child) {
+            const auto sig = child.createValue(child.internSymbol("x"), 1, false);
+            child.bindInputPort("x", sig);
+            child.addDeclaredSymbol(child.getValue(sig).symbol());
+            const auto dpiSym = child.internSymbol("xs_assert_v2");
+            const auto dpiImport =
+                child.createOperation(wolvrix::lib::grh::OperationKind::kDpicImport, dpiSym);
+            child.setAttr(dpiImport, "argsDirection",
+                          std::vector<std::string>{"input", "input"});
+            child.setAttr(dpiImport, "argsWidth", std::vector<int64_t>{1, 64});
+            child.setAttr(dpiImport, "argsName",
+                          std::vector<std::string>{"filename", "line"});
+            child.setAttr(dpiImport, "argsSigned", std::vector<bool>{false, true});
+            child.setAttr(dpiImport, "argsType",
+                          std::vector<std::string>{"string", "longint"});
+            child.setAttr(dpiImport, "hasReturn", false);
+            auto& tree = child.getOrCreateSemanticTree("fixture", "top", child.symbol());
+            const auto input = tree.addNode(tree.root(), "x");
+            const auto declaration = tree.addNode(tree.root(), "declaration");
+            child.setValueSemanticIds(sig, std::span<const grh::SemanticId>(&input, 1));
+            child.setOpSemanticIds(dpiImport, std::span<const grh::SemanticId>(&declaration, 1));
+            // A declaration reference records its user without claiming that the
+            // import has an IR data operand. Dedup must keep this operation proof.
+            child.addSemanticBoundaryUse({input, declaration, sig, dpiImport,
+                std::numeric_limits<uint32_t>::max(), "dpi-declaration"});
+        };
+        setupChild(childA);
+        setupChild(childB);
 
-    wolvrix::lib::grh::OperationId found = wolvrix::lib::grh::OperationId::invalid();
-    unsigned count = 0;
-    for (const auto opId : top.operations())
-    {
-        const wolvrix::lib::grh::Operation op = top.getOperation(opId);
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kDpicImport &&
-            op.symbolText() == std::string_view("xs_assert_v2"))
+        const auto topX = top.createValue(top.internSymbol("x"), 1, false);
+        top.bindInputPort("x", topX);
+        top.addDeclaredSymbol(top.getValue(topX).symbol());
+        const auto topDpiSym = top.internSymbol("xs_assert_v2");
+        const auto topDpi =
+            top.createOperation(wolvrix::lib::grh::OperationKind::kDpicImport, topDpiSym);
+        top.setAttr(topDpi, "argsDirection", std::vector<std::string>{"input", "input"});
+        top.setAttr(topDpi, "argsWidth", std::vector<int64_t>{1, 64});
+        top.setAttr(topDpi, "argsName", std::vector<std::string>{"filename", "line"});
+        top.setAttr(topDpi, "argsSigned", std::vector<bool>{false, true});
+        top.setAttr(topDpi, "argsType", std::vector<std::string>{"string", "longint"});
+        top.setAttr(topDpi, "hasReturn", false);
+
+        for (const char *module : {"childA", "childB"})
         {
-            found = opId;
-            ++count;
+            const auto instOp = top.createOperation(wolvrix::lib::grh::OperationKind::kInstance,
+                                                    top.makeInternalOpSym());
+            top.addOperand(instOp, topX);
+            top.setAttr(instOp, "moduleName", std::string(module));
+            top.setAttr(instOp, "instanceName", std::string("u_") + module);
+            top.setAttr(instOp, "inputPortName", std::vector<std::string>{"x"});
+            top.setAttr(instOp, "outputPortName", std::vector<std::string>{});
+        }
+
+        PassManager manager;
+        HierFlattenOptions options;
+        options.useGlobalPlan = global;
+        options.numThreads = threads;
+        manager.addPass(std::make_unique<HierFlattenPass>(options));
+        PassDiagnostics diags;
+        const PassManagerResult result = manager.run(design, diags);
+        if (!result.success || diags.hasError())
+        {
+            return fail("hier-flatten failed on duplicate DPI imports with origin attrs");
+        }
+
+        wolvrix::lib::grh::OperationId found = wolvrix::lib::grh::OperationId::invalid();
+        unsigned count = 0;
+        for (const auto opId : top.operations())
+        {
+            const wolvrix::lib::grh::Operation op = top.getOperation(opId);
+            if (op.kind() == wolvrix::lib::grh::OperationKind::kDpicImport &&
+                op.symbolText() == std::string_view("xs_assert_v2"))
+            {
+                found = opId;
+                ++count;
+            }
+        }
+        if (count != 1 || !found.valid())
+        {
+            return fail("Duplicate DPI imports must merge into a single op");
+        }
+        const auto origins = getOriginModules(top, found);
+        if (origins && !origins->empty())
+            return fail("Merged DPI import reintroduced retired originModules");
+        const auto* tree = top.semanticTree();
+        const auto users = top.semanticBoundaryUsesForOperation(found);
+        if (!tree || !top.validateSemanticTree().empty() || users.size() != 2 ||
+            top.opSemanticIds(found).size() != 2)
+            return fail("Merged DPI import lost semantic membership or declaration user evidence");
+        for (const char* module : {"childA", "childB"})
+        {
+            const auto prefix = std::string("u_") + module;
+            const auto input = tree->findNode(tree->root(), prefix + ".x");
+            const auto declaration = tree->findNode(tree->root(), prefix + ".declaration");
+            if (!input || !declaration || std::count_if(users.begin(), users.end(), [&](const auto& use) {
+                    return use.source == input && use.target == declaration && use.value == topX &&
+                        use.user == found && use.operandIndex == std::numeric_limits<uint32_t>::max() &&
+                        use.kind == "dpi-declaration";
+                }) != 1)
+                return fail("Merged DPI import did not relocate each child declaration reference to the surviving import");
         }
     }
-    if (count != 1 || !found.valid())
-    {
-        return fail("Duplicate DPI imports must merge into a single op");
-    }
-    const auto origins = getOriginModules(top, found);
-    if (origins && !origins->empty())
-        return fail("Merged DPI import reintroduced retired originModules");
     return 0;
 }
 
-// Reverse port order and dead slots expose both positional-map changes and
-// stale IDs when definitions are compacted before inlining shared instances.
+// Reverse port order, erased slots and dead payload records exercise importing
+// the original source columns into multiple instances without repacking them.
 void buildSourceFreezeDesign(wolvrix::lib::grh::Design &design, int namedInstances)
 {
     namespace grh = wolvrix::lib::grh;
@@ -745,6 +780,11 @@ void buildSourceFreezeDesign(wolvrix::lib::grh::Design &design, int namedInstanc
     const auto dead = child.createOperation(grh::OperationKind::kNot);
     const auto deadValue = child.createValue(8, false);
     child.addResult(dead, deadValue);
+    child.setAttr(dead, "dead-list", std::vector<std::string>{"unused", "payload"});
+    grh::SrcLoc location;
+    location.file = "dead-source.fir";
+    location.line = 7;
+    child.setOpSrcLoc(dead, location);
     child.eraseOp(dead);
     child.eraseValue(deadValue);
 
@@ -759,19 +799,36 @@ void buildSourceFreezeDesign(wolvrix::lib::grh::Design &design, int namedInstanc
     child.addOperand(difference, z);
     child.addOperand(difference, a);
     child.addResult(difference, y);
+    child.setAttr(difference, "fixture", std::string("obsolete-payload"));
     child.setAttr(difference, "fixture", std::string("source-freeze"));
-    grh::SrcLoc location;
     location.file = "source-freeze.fir";
     location.line = 41;
     child.setOpSrcLoc(difference, location);
     location.line = 42;
     child.setValueSrcLoc(y, location);
+    const auto middle = child.createOperation(grh::OperationKind::kNot);
+    const auto middleValue = child.createValue(8, false);
+    child.addResult(middle, middleValue);
+    child.setAttr(middle, "items", std::vector<std::string>{"discarded", "list"});
+    child.eraseOp(middle);
+    child.eraseValue(middleValue);
+    const auto tail = child.createOperation(grh::OperationKind::kNot, child.internSymbol("tail"));
+    child.addDeclaredSymbol(child.operationSymbol(tail));
+    child.addOperand(tail, z);
+    child.addResult(tail, child.createValue(8, false));
+    child.setAttr(tail, "items", std::vector<std::string>{"kept", "list"});
+    location.line = 43;
+    child.setOpSrcLoc(tail, location);
     child.setMetadata("fixture.source", std::string("preserved"));
     const auto group = child.addGenerateGroup(child.internSymbol("gen"), child.lookupSymbol("difference"));
     child.addGenerateGroupSymbol(group, child.operationSymbol(difference));
     const auto identity = node::key({"source-freeze.fir", "Circuit", "child", {"local"}, "difference", {}});
     node::write(child, difference, {{identity}, {{identity, 0}}, {identity}});
     node::establishPolicy(child);
+    // PassManager publishes this census after any changed pass. Initialize it
+    // before the source snapshot so the strict comparison covers flatten's
+    // complete source payload, including the already-current derived census.
+    node::recordRetention(child);
 
     const auto topZ = top.createValue(top.internSymbol("z"), 8, false);
     const auto topA = top.createValue(top.internSymbol("a"), 8, false);
@@ -799,6 +856,21 @@ void buildSourceFreezeDesign(wolvrix::lib::grh::Design &design, int namedInstanc
     }
 }
 
+std::optional<std::string> sourceColumnsSnapshot(const wolvrix::lib::grh::Design& design,
+                                                std::string_view source)
+{
+    const auto* graph = design.findGraph(source);
+    if (!graph) return {};
+    // Isolate this source without cloning siblings: negative cases retain an
+    // intentionally invalid peer whose operands a general clone must reject.
+    wolvrix::lib::grh::Design snapshot;
+    snapshot.importGraph(*graph, std::string(source));
+    wolvrix::lib::store::StoreOptions options;
+    options.topOverrides.emplace_back(source);
+    options.emitSourceLocations = true;
+    return wolvrix::lib::store::StoreJson().storeToString(snapshot, options);
+}
+
 int checkSourceFreezeWiring(const wolvrix::lib::grh::Design &design)
 {
     namespace node = wolvrix::lib::ingest::node;
@@ -818,6 +890,13 @@ int checkSourceFreezeWiring(const wolvrix::lib::grh::Design &design)
         const auto *group = findGenerateGroup(top, "u" + std::to_string(i) + "$gen", "difference");
         if (group->symbols.size() != 1 || group->symbols.front() != top.operationSymbol(op))
             return fail("source freeze generated group did not retain its instance's target operation symbol");
+        const auto tail = top.findOperation("u" + std::to_string(i) + "$tail");
+        if (!tail.valid()) return fail("original-column import lost the operation after an erased slot");
+        const auto items = top.getOperation(tail).attr("items");
+        if (top.opOperands(tail).size() != 1 || top.opOperands(tail).front() != top.findValue("z") ||
+            !items || *items != wolvrix::lib::grh::AttributeValue(std::vector<std::string>{"kept", "list"}) ||
+            !top.opSrcLoc(tail) || top.opSrcLoc(tail)->line != 43)
+            return fail("original-column import lost the live row after an erased operation and value");
     }
     const auto inspection = node::inspect(top);
     if (!inspection.errors.empty() || !inspection.nodes.empty())
@@ -829,12 +908,21 @@ int testSourceFreezeEquivalence()
 {
     std::optional<std::string> baseline;
     for (const int namedInstances : {0, 2})
+    for (const bool frozen : {false, true})
     {
+        // Explicit public freeze sorts ports, so only named references permit
+        // it as a reference implementation for original-column import.
+        if (frozen && namedInstances == 0) continue;
         wolvrix::lib::grh::Design design;
         buildSourceFreezeDesign(design, namedInstances);
         auto *const source = design.findGraph("child");
         auto *const top = design.findGraph("top");
-        const auto oldIndex = source->findOperation("difference").index;
+        if (frozen) source->freeze();
+        const auto originalOperations = std::vector(source->operations().begin(), source->operations().end());
+        const auto originalValues = std::vector(source->values().begin(), source->values().end());
+        const auto firstInput = source->inputPorts().front().name;
+        const auto sourceBefore = sourceColumnsSnapshot(design, "child");
+        if (!sourceBefore) return fail("source column snapshot failed before flatten");
         const auto inventory = source->metadata(wolvrix::lib::ingest::node::kInventory);
         HierFlattenOptions options;
         options.preserveFlattenedModules = true;
@@ -844,15 +932,31 @@ int testSourceFreezeEquivalence()
         if (!manager.run(design, diags).success || diags.hasError())
             return fail("source freeze equivalence flatten failed");
         if (design.findGraph("top") != top || design.findGraph("child") != source ||
-            source->frozen() || !source->metadata("firrtl.nodeRetention") ||
+            source->frozen() != frozen || !source->metadata("firrtl.nodeRetention") ||
             source->metadata("fixture.source") != wolvrix::lib::grh::AttributeValue(std::string("preserved")) ||
             source->metadata(wolvrix::lib::ingest::node::kInventory) != inventory ||
             !findGenerateGroup(*source, "gen", "difference") ||
             !source->valueSrcLoc(source->findValue("y")) ||
             source->valueSrcLoc(source->findValue("y"))->line != 42)
             return fail("source freeze changed preserved graph identity or metadata");
-        if (namedInstances == 2 && source->findOperation("difference").index >= oldIndex)
-            return fail("named source definition was not compacted before flatten");
+        if (std::vector(source->operations().begin(), source->operations().end()) != originalOperations ||
+            std::vector(source->values().begin(), source->values().end()) != originalValues ||
+            source->inputPorts().front().name != firstInput)
+            return fail("flatten repacked the preserved source columns or sorted its ports");
+        const auto sourceAfter = sourceColumnsSnapshot(design, "child");
+        if (sourceAfter != sourceBefore)
+        {
+            if (sourceAfter)
+            {
+                const auto mismatch = std::mismatch(sourceBefore->begin(), sourceBefore->end(),
+                    sourceAfter->begin(), sourceAfter->end());
+                const auto position = static_cast<std::size_t>(mismatch.first - sourceBefore->begin());
+                std::cerr << "source snapshot mismatch named=" << namedInstances << " frozen=" << frozen
+                          << " offset=" << position << " before=" << sourceBefore->substr(position, 400)
+                          << " after=" << sourceAfter->substr(position, 400) << '\n';
+            }
+            return fail("flatten changed the preserved source graph payloads");
+        }
         if (const int result = checkSourceFreezeWiring(design)) return result;
         design.deleteGraph("child");
         wolvrix::lib::store::StoreDiagnostics storeDiags;
@@ -860,7 +964,7 @@ int testSourceFreezeEquivalence()
         const auto json = store.storeToString(design);
         if (!json || storeDiags.hasError()) return fail("source freeze equivalence JSON store failed");
         if (baseline && *baseline != *json)
-            return fail("frozen and positional source flatten results differ");
+            return fail("original, explicitly frozen and positional source flatten results differ");
         baseline = json;
     }
     return 0;
@@ -898,7 +1002,7 @@ int testSourceFreezeFallbackAndFailure()
     manager.addPass(std::make_unique<HierFlattenPass>());
     PassDiagnostics diags;
     if (manager.run(design, diags).success || !diags.hasError() || design.graphs().size() != 3 ||
-        design.findGraph("child") != source || design.findGraph("top") != top || !source->frozen())
+        design.findGraph("child") != source || design.findGraph("top") != top || source->frozen())
         return fail("source freeze changed the failed flatten source graph set");
     if (diags.messages().back().message != "Instance module not found: missing")
         return fail("source freeze changed missing-module diagnostics");
@@ -936,9 +1040,9 @@ int testSourceFreezeBlackboxRetention()
         if (!manager.run(design, diags).success || design.graphs().size() != 2 ||
             design.findGraph("child") != source || source->frozen() ||
             !source->metadata("firrtl.nodeRetention") ||
-            (namedBlackbox && source->findOperation("difference").index >= oldIndex) ||
+            source->findOperation("difference").index != oldIndex ||
             top.opKind(blackbox) != grh::OperationKind::kBlackbox ||
-            (!namedBlackbox && source->inputPorts().front().name != "z"))
+            source->inputPorts().front().name != "z")
             return fail("source freeze changed blackbox definition retention or positional ports");
         const auto operands = top.opOperands(blackbox);
         if (operands.size() != 2 || operands[0] != top.findValue("z") || operands[1] != top.findValue("a"))
@@ -981,10 +1085,105 @@ int testSourceFreezeDiagnosticFallback()
     if (manager.run(design, diags).success || !diags.hasError() || source.frozen() ||
         design.graphs().size() != 2 || diags.messages().back().message != "Flatten missing operand mapping")
         return fail("failed source freeze replaced existing invalid-graph diagnostics");
-    const auto summary = std::find_if(diags.messages().begin(), diags.messages().end(), [](const auto &diagnostic) {
-        return diagnostic.message == "source freeze eligible=1 frozen=0 already-frozen=0 skipped-positional=0 failed-freeze=1";
-    });
-    return summary != diags.messages().end() ? 0 : fail("failed source freeze summary missing");
+    return 0;
+}
+
+int testParallelSourceFreeze()
+{
+    namespace grh = wolvrix::lib::grh;
+    for (const int invalidSource : {0, 1, 2, 3})
+    {
+        std::optional<std::string> referenceJson;
+        std::vector<std::string> referenceDiagnostics;
+        for (const bool global : {false, true})
+        for (const std::size_t threads : {std::size_t{1}, std::size_t{4}})
+        {
+            grh::Design design;
+            buildSourceFreezeDesign(design, 2);
+            auto& source = *design.findGraph("child");
+            auto& tree = source.getOrCreateSemanticTree("fixture", "top", "child");
+            const auto inputNode = tree.addNode(tree.root(), "input");
+            const auto outputNode = tree.addNode(tree.root(), "output");
+            const auto input = source.findValue("z");
+            const auto output = source.findValue("y");
+            const auto operation = source.findOperation("difference");
+            source.setValueSemanticIds(input, std::span<const grh::SemanticId>(&inputNode, 1));
+            source.setValueSemanticIds(output, std::span<const grh::SemanticId>(&outputNode, 1));
+            source.setOpSemanticIds(operation, std::span<const grh::SemanticId>(&outputNode, 1));
+            source.addSemanticBoundaryUse({inputNode, outputNode, input, operation, 0, "data"});
+            auto& peer = design.cloneGraph("child", "peer");
+            auto& top = *design.findGraph("top");
+            top.setAttr(top.findOperation("instance1"), "moduleName", std::string("peer"));
+            const auto sourceOperationIndex = operation.index;
+            const auto peerOperationIndex = peer.findOperation("difference").index;
+            const auto originalInstances = std::vector<grh::OperationId>(top.operations().begin(), top.operations().end());
+            const auto sourceBefore = sourceColumnsSnapshot(design, "child");
+            const auto peerBefore = sourceColumnsSnapshot(design, "peer");
+            if (!sourceBefore || !peerBefore) return fail("semantic source column snapshot failed");
+            if (invalidSource)
+            {
+                auto invalid = peer.findValue("z");
+                if (invalidSource == 1 || invalidSource == 3)
+                {
+                    invalid = peer.createValue(8, false);
+                    // Keep a later live row so this erased reference is inside
+                    // the source range, rather than only beyond its last row.
+                    if (invalidSource == 3) peer.createValue(8, false);
+                    peer.replaceOperand(peer.findOperation("difference"), 0, invalid);
+                    peer.eraseValueUnchecked(invalid);
+                }
+                else
+                {
+                    ++invalid.generation;
+                    peer.replaceOperand(peer.findOperation("difference"), 0, invalid);
+                }
+            }
+            HierFlattenOptions options;
+            options.numThreads = threads;
+            options.useGlobalPlan = global;
+            options.preserveFlattenedModules = true;
+            PassManager manager;
+            manager.addPass(std::make_unique<HierFlattenPass>(options));
+            PassDiagnostics diagnostics;
+            const auto outcome = manager.run(design, diagnostics);
+            if (outcome.success == bool(invalidSource) || diagnostics.hasError() != bool(invalidSource) ||
+                design.graphs().size() != 3 || design.findGraph("child") != &source ||
+                design.findGraph("peer") != &peer || source.frozen() || peer.frozen() ||
+                source.findOperation("difference").index != sourceOperationIndex ||
+                peer.findOperation("difference").index != peerOperationIndex ||
+                source.inputPorts().front().name != "z" || peer.inputPorts().front().name != "z" ||
+                !source.validateSemanticTree().empty() || sourceColumnsSnapshot(design, "child") != sourceBefore)
+                return fail("original-column import changed source identity, IDs, ports or diagnostics");
+            if (invalidSource)
+            {
+                if (top.semanticTree() ||
+                    std::vector<grh::OperationId>(top.operations().begin(), top.operations().end()) != originalInstances ||
+                    diagnostics.messages().back().message != "Flatten missing operand mapping")
+                    return fail("parallel source freeze failed to preserve invalid source and root rollback");
+                for (const auto instance : originalInstances)
+                    if (top.opKind(instance) != grh::OperationKind::kInstance)
+                        return fail("failed parallel source freeze published an expanded root");
+            }
+            else
+            {
+                if (!peer.validateSemanticTree().empty() || !top.validateSemanticTree().empty())
+                    return fail("parallel source freeze lost Node membership or boundary relocation");
+                if (sourceColumnsSnapshot(design, "peer") != peerBefore)
+                    return fail("original-column import changed source Node bindings or boundary records");
+                if (const auto result = checkSourceFreezeWiring(design)) return result;
+                const auto json = wolvrix::lib::store::StoreJson().storeToString(design);
+                if (!json || (referenceJson && *json != *referenceJson))
+                    return fail("parallel source freeze changed deterministic flattened JSON");
+                referenceJson = json;
+            }
+            std::vector<std::string> messages;
+            for (const auto& diagnostic : diagnostics.messages()) messages.push_back(diagnostic.message);
+            if (!referenceDiagnostics.empty() && messages != referenceDiagnostics)
+                return fail("original-column import changed diagnostic order between execution modes");
+            referenceDiagnostics = std::move(messages);
+        }
+    }
+    return 0;
 }
 
 // Different port names may share a child input ValueId. Preserve the
@@ -992,6 +1191,7 @@ int testSourceFreezeDiagnosticFallback()
 int testSharedPortInputFirstMapping()
 {
     namespace grh = wolvrix::lib::grh;
+    for (const bool global : {false, true})
     for (const bool inout : {false, true})
     {
         for (const unsigned portCase : {0U, 1U, 2U, 3U})
@@ -1059,6 +1259,7 @@ int testSharedPortInputFirstMapping()
                     top.setAttr(instance, "outputPortName", std::vector<std::string>{"y0", "y1"});
             }
             HierFlattenOptions options;
+            options.useGlobalPlan = global;
             options.symProtect = HierFlattenOptions::SymProtectMode::None;
             PassManager manager;
             manager.addPass(std::make_unique<HierFlattenPass>(options));
@@ -1513,7 +1714,7 @@ int testFrozenNestedDefinitionsAndPassReuse()
     if (!manager.run(design, first).success || first.hasError())
         return fail("frozen nested-definition flatten failed");
     for (const auto *module : modules)
-        if (!module->frozen()) return fail("nested definition did not exercise frozen-source caching");
+        if (module->frozen()) return fail("flatten froze a retained nested definition");
     const auto checkReads = [&](int ordinal, bool updated) {
         std::string prefix = "u" + std::to_string(ordinal);
         for (int i = 0; i < depth; ++i)
@@ -1531,15 +1732,15 @@ int testFrozenNestedDefinitionsAndPassReuse()
     if (!checkReads(0, false) || !checkReads(1, false))
         return fail("nested cache growth or sibling reuse changed symbol-reference remapping");
 
-    // Thaw and change the preserved source, then reuse the same pass object.
+    // Change the preserved source, then reuse the same pass object.
     // A stale per-pass symbol set would omit the new forward reference target.
     auto &source = *modules.front();
     source.setAttr(source.findOperation("read"), "regSymbol", std::string("fresh_state"));
     state(source, "fresh_state");
-    if (source.frozen()) return fail("source edit did not exercise a thawed definition");
+    if (source.frozen()) return fail("source edit unexpectedly froze a retained definition");
     addTopInstance(2);
     PassDiagnostics second;
-    if (!manager.run(design, second).success || second.hasError() || !source.frozen())
+    if (!manager.run(design, second).success || second.hasError() || source.frozen())
         return fail("same-pass flatten failed after modifying a retained definition");
     if (!checkReads(0, false) || !checkReads(1, false) || !checkReads(2, true))
         return fail("same-pass source mutation reused stale mappings or changed earlier instances");
@@ -2139,6 +2340,7 @@ int testExternalImplementationBindings()
     namespace grh = wolvrix::lib::grh;
     std::string reference;
     for (const bool global : {false, true})
+    for (const bool prefreeze : {false, true})
     {
         grh::Design design;
         auto& leaf = design.createGraph("SvImplementation");
@@ -2150,6 +2352,8 @@ int testExternalImplementationBindings()
         design.markAsTop("top");
         const auto leafInput = leaf.createValue(leaf.internSymbol("data"), 8, false);
         const auto leafOutput = leaf.createValue(leaf.internSymbol("out"), 8, false);
+        const auto leafAuxiliary = leaf.createValue(leaf.internSymbol("z"), 8, false);
+        leaf.bindInputPort("z", leafAuxiliary);
         leaf.bindInputPort("data", leafInput);
         leaf.bindOutputPort("out", leafOutput);
         const auto drive = leaf.createOperation(grh::OperationKind::kAssign, leaf.internSymbol("drive"));
@@ -2168,11 +2372,12 @@ int testExternalImplementationBindings()
         middle.setValueSemanticIds(middleOutput, std::span<const grh::SemanticId>(&outputSemantic, 1));
         const auto external = middle.createOperation(grh::OperationKind::kInstance);
         middle.addOperand(external, middleInput);
+        middle.addOperand(external, middleInput);
         middle.addResult(external, middleOutput);
         middle.setAttr(external, "moduleName", std::string("SvImplementation"));
         middle.setAttr(external, "instanceName", std::string("external"));
         middle.setAttr(external, "firrtl.line", int64_t{57});
-        middle.setAttr(external, "inputPortName", std::vector<std::string>{"data"});
+        middle.setAttr(external, "inputPortName", std::vector<std::string>{"data", "z"});
         middle.setAttr(external, "outputPortName", std::vector<std::string>{"out"});
         const std::vector<grh::SemanticId> externalSemantics{inputSemantic, outputSemantic};
         middle.setOpSemanticIds(external, externalSemantics);
@@ -2192,6 +2397,7 @@ int testExternalImplementationBindings()
             top.setAttr(instance, "firrtl.line", int64_t{100});
         }
 
+        if (prefreeze) leaf.freeze();
         HierFlattenOptions options;
         options.useGlobalPlan = global;
         PassManager manager;
@@ -2206,10 +2412,11 @@ int testExternalImplementationBindings()
             !expect("firrtl.externalInstanceModules", std::vector<std::string>{"FirrtlExternal", "FirrtlExternal"}) ||
             !expect("firrtl.externalInstanceImplementations", std::vector<std::string>{"ResolvedImplementation", "ResolvedImplementation"}) ||
             !expect("firrtl.externalInstanceLines", std::vector<int64_t>{57, 57}) ||
-            !expect("firrtl.externalInstanceInputOffsets", std::vector<int64_t>{0, 1, 2}) ||
+            !expect("firrtl.externalInstanceInputOffsets", std::vector<int64_t>{0, 2, 4}) ||
             !expect("firrtl.externalInstanceOutputOffsets", std::vector<int64_t>{0, 1, 2}) ||
             !expect("firrtl.externalInstanceInoutOffsets", std::vector<int64_t>{0, 0, 0}) ||
-            !expect("firrtl.externalInstanceInputPorts", std::vector<std::string>{"m0$external$data", "m1$external$data"}) ||
+            !expect("firrtl.externalInstanceInputPorts", std::vector<std::string>{"m0$external$data", "m0$external$z",
+                                                                                 "m1$external$data", "m1$external$z"}) ||
             !expect("firrtl.externalInstanceOutputPorts", std::vector<std::string>{"m0$external$out", "m1$external$out"}) ||
             !expect("firrtl.externalInstanceInoutPorts", std::vector<std::string>{}))
             return fail("external implementation binding did not preserve complete per-instance boundaries");
@@ -2396,8 +2603,51 @@ int testSemanticQualifierAndInvalidPort()
     return 0;
 }
 
+int testSemanticNameCollisionRollback()
+{
+    namespace grh = wolvrix::lib::grh;
+    for (const bool global : {false, true})
+    for (const bool duplicateTop : {false, true})
+    {
+        grh::Design design;
+        auto& child = design.createGraph("child");
+        auto& source = child.getOrCreateSemanticTree("fixture", "top", "child");
+        source.addNode(source.root(), "x");
+        auto& top = design.createGraph("top");
+        design.markAsTop("top");
+        auto& tree = top.getOrCreateSemanticTree("fixture", "top", "top");
+        const auto path = tree.addPath(tree.root(), "u");
+        const auto node = tree.addNode(path, "x");
+        if (duplicateTop) tree.addNode(path, "x");
+        const auto originalIds = tree.nodeIds();
+        const auto instance = top.createOperation(grh::OperationKind::kInstance);
+        top.setAttr(instance, "moduleName", std::string("child"));
+        top.setAttr(instance, "instanceName", std::string("u"));
+        HierFlattenOptions options;
+        options.useGlobalPlan = global;
+        PassManager manager;
+        manager.addPass(std::make_unique<HierFlattenPass>(options));
+        PassDiagnostics diagnostics;
+        bool rejected = false;
+        try { (void)manager.run(design, diagnostics); }
+        catch (const std::invalid_argument& error)
+        {
+            rejected = std::string_view(error.what()) == (duplicateTop ?
+                "Flatten encountered duplicate top semantic Node names" :
+                "Flatten semantic Node name collision: u.x");
+        }
+        if (!rejected || !design.findGraph("child") || !top.semanticTree() ||
+            top.semanticTree()->nodeIds() != originalIds || top.semanticTree()->namesFlattened() ||
+            top.semanticTree()->pathCount() != 2 || top.semanticTree()->node(node).parent != path ||
+            top.opKind(instance) != grh::OperationKind::kInstance)
+            return fail("semantic name collision lost its diagnostic or failed to roll back");
+    }
+    return 0;
+}
+
 int main()
 {
+    if (const int result = testSemanticNameCollisionRollback()) return result;
     if (const int result = testSemanticQualifierAndInvalidPort()) return result;
     if (const int result = testSemanticPortNodeRelocation()) return result;
     if (const int result = testSemanticTreeBelowUnannotatedTop()) return result;
@@ -2417,6 +2667,7 @@ int main()
     if (const int result = testSourceFreezeFallbackAndFailure()) return result;
     if (const int result = testSourceFreezeBlackboxRetention()) return result;
     if (const int result = testSourceFreezeDiagnosticFallback()) return result;
+    if (const int result = testParallelSourceFreeze()) return result;
     if (const int result = testSharedScalarIndexShape(); result != 0)
         return result;
     if (const int result = testDpiImportOriginMerge(); result != 0)

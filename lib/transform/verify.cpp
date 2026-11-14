@@ -242,6 +242,8 @@ namespace wolvrix::lib::transform
 
             try
             {
+                if (const std::string problem = graph->validateUseLists(); !problem.empty())
+                    error(*graph, "grh.verify: " + problem);
                 for (const auto& problem : graph->validateSemanticTree())
                     error(*graph, "grh.verify: " + problem);
                 for (const auto& problem : ingest::node::inspect(*graph).errors)

@@ -142,6 +142,14 @@ namespace wolvrix::lib::emit
             return result;
         }
 
+        for (const auto& [name, graph] : design.graphs())
+            for (const auto operation : graph->operations())
+                if (graph->opKind(operation) == grh::OperationKind::kArrayUpdate) {
+                    reportError("F30 kArrayUpdate emission is not implemented; supported pipeline ends at split-static-array", name);
+                    result.success = false;
+                    return result;
+                }
+
         result = emitImpl(design, topGraphs, options);
         if (diagnostics_ && diagnostics_->hasError())
         {

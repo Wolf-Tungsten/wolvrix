@@ -15,46 +15,10 @@
 #include <algorithm>
 #include <chrono>
 #include <tuple>
-#include <unordered_map>
-#include <unordered_set>
 
 namespace wolvrix::lib::ingest {
 
 namespace detail {
-std::unordered_set<const grh::Graph*> compactablePrefixSources(const grh::Design& design) {
-    struct References { bool candidate = false, named = true; };
-    std::unordered_map<const grh::Graph*, References> references;
-    const std::unordered_set<std::string> tops(design.topGraphs().begin(), design.topGraphs().end());
-    for (const auto& [name, parent] : design.graphs()) for (const auto op : parent->operations()) {
-        const auto kind = parent->opKind(op);
-        if (kind != grh::OperationKind::kInstance && kind != grh::OperationKind::kBlackbox) continue;
-        const auto attrs = parent->opAttrRange(op);
-        const auto module = attrs.find("moduleName");
-        const auto target = module ? module->value().get<std::string>() : std::nullopt;
-        const auto* source = target ? design.findGraph(*target) : nullptr;
-        if (!source || tops.contains(source->symbol())) continue;
-        auto& entry = references[source];
-        entry.candidate |= kind == grh::OperationKind::kInstance;
-        const auto named = [&](std::string_view key, const auto& ports) {
-            const auto attr = attrs.find(key);
-            const auto names = attr ? attr->value().get<std::vector<std::string>>() : std::nullopt;
-            if (!names) return ports.empty();
-            if (names->size() != ports.size()) return false;
-            std::unordered_set<std::string_view> unique;
-            for (const auto& port : *names) unique.insert(port);
-            return unique.size() == ports.size() && std::all_of(ports.begin(), ports.end(),
-                [&](const auto& port) { return unique.contains(port.name); });
-        };
-        entry.named &= named("inputPortName", source->inputPorts()) &&
-            named("outputPortName", source->outputPorts()) && named("inoutPortName", source->inoutPorts());
-    }
-    std::unordered_set<const grh::Graph*> eligible;
-    for (const auto& [graph, entry] : references) if (entry.candidate && entry.named) eligible.insert(graph);
-    return eligible;
-}
-} // namespace detail
-
-namespace {
 IngestResult completePipeline(IngestResult result, const IngestRequest& request) {
     if (request.pipeline == IngestPipeline::Ingest || !result.success()) return result;
     namespace transform = wolvrix::lib::transform;
@@ -110,14 +74,11 @@ IngestResult completePipeline(IngestResult result, const IngestRequest& request)
         append(guards.run(*result.design, diagnostics));
     }
     if (success) {
-        auto tailOptions = options;
-        const auto eligible = std::make_shared<const std::unordered_set<const grh::Graph*>>(
-            detail::compactablePrefixSources(*result.design));
-        tailOptions.compactGraph = [eligible](const auto& graph) { return eligible->contains(&graph); };
-        tailOptions.prepareFlattenSources = true;
-        transform::PassManager tail(tailOptions);
+        // Flatten imports source columns directly; its callers do not need a
+        // source-ID remap or a separate catalog scan before the final kernel.
+        transform::PassManager tail(options);
         tail.addPass(std::make_unique<transform::LatchTransparentReadPass>());
-        append(tail.runGraphPipeline(*result.design, diagnostics, true));
+        append(tail.runGraphPipeline(*result.design, diagnostics));
     }
     } catch (const std::exception& failure) {
         result.diagnostics.push_back({IngestSeverity::Error, failure.what(), {}, "ingest-prefix"});
@@ -127,7 +88,7 @@ IngestResult completePipeline(IngestResult result, const IngestRequest& request)
     if (!success) result.design.reset();
     return result;
 }
-} // namespace
+} // namespace detail
 
 bool IngestResult::success() const noexcept {
     return design.has_value() &&
@@ -164,7 +125,7 @@ IngestResult readSources(const IngestRequest& request) {
                                           return source.language == SourceLanguage::Firrtl;
                                       });
     if (hasFirrtl) {
-        return completePipeline(readMixedSources(request), request);
+        return detail::completePipeline(readMixedSources(request), request);
     }
     if (!request.externalBindings.empty()) {
         IngestResult result;
@@ -201,12 +162,12 @@ IngestResult readSources(const IngestRequest& request) {
             return diagnosticKey(left) < diagnosticKey(right);
         });
     }
-    return completePipeline(std::move(result), request);
+    return detail::completePipeline(std::move(result), request);
 }
 
 IngestResult specializeModule(const IngestRequest& request,
                              const ModuleSpecialization& specialization) {
-    return completePipeline(readSpecializedSources(request, specialization), request);
+    return detail::completePipeline(readSpecializedSources(request, specialization), request);
 }
 
 IngestResult linkModules(const IngestRequest& request, std::vector<IngestResult> modules) {

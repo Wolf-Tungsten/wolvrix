@@ -6,13 +6,15 @@
 
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <optional>
 
 namespace wolvrix::lib::transform::detail {
 
 // Recover an index only when its producer bits and equal-width assign views
 // establish a known, nonnegative integer. Uncertain indices remain dynamic.
-inline std::optional<uint64_t> constantIndex(const grh::Graph &graph, grh::ValueId value) {
+inline std::optional<uint64_t> constantIndexImpl(const grh::Graph &graph, grh::ValueId value,
+                                               bool saturateWide) {
     if (!value.valid() || graph.valueType(value) != grh::ValueType::Logic) return std::nullopt;
     const auto width = graph.valueWidth(value);
     const bool isSigned = graph.valueSigned(value);
@@ -44,11 +46,22 @@ inline std::optional<uint64_t> constantIndex(const grh::Graph &graph, grh::Value
             bits = bits.resize(width);
             bits.setSigned(isSigned);
             if (bits.hasUnknown() || (bits.isSigned() && bits.isNegative())) return std::nullopt;
+            if (saturateWide && bits.getActiveBits() > 64) return std::numeric_limits<uint64_t>::max();
             return bits.as<uint64_t>();
         }
         catch (const std::exception &) { return std::nullopt; }
     }
     return std::nullopt;
+}
+
+inline std::optional<uint64_t> constantIndex(const grh::Graph &graph, grh::ValueId value) {
+    return constantIndexImpl(graph, value, false);
+}
+
+// Array extents fit int64_t. Saturation preserves every in-bounds index while
+// allowing known wider constants to be classified as out of bounds, not dynamic.
+inline std::optional<uint64_t> boundedConstantIndex(const grh::Graph &graph, grh::ValueId value) {
+    return constantIndexImpl(graph, value, true);
 }
 
 } // namespace wolvrix::lib::transform::detail

@@ -140,6 +140,13 @@ namespace wolvrix::app::pybind
                                  bool replace,
                                  std::string &error)
     {
+        if (replace) {
+            const auto exchange = session.semanticExchanges.find(std::string(key));
+            if (exchange != session.semanticExchanges.end() && !exchange->second.empty()) {
+                error = "finish the active SemanticNode exchange before replacing its design";
+                return false;
+            }
+        }
         if (key.empty())
         {
             error = "key must be non-empty";
@@ -156,6 +163,7 @@ namespace wolvrix::app::pybind
     void sessionEraseKey(SessionHandle &session, std::string_view key)
     {
         const std::string ownedKey(key);
+        session.semanticExchanges.erase(ownedKey);
         session.designs.erase(ownedKey);
         session.nativeValues.erase(ownedKey);
         session.pythonValues.erase(ownedKey);

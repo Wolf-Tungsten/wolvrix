@@ -51,8 +51,11 @@ namespace wolvrix::lib::transform
             std::size_t generateGroups = 0;
             std::size_t semanticNodesCopied = 0;
             std::size_t semanticNameBytesCopied = 0;
+            std::size_t globalValueSlots = 0;
+            std::size_t globalLiveValues = 0;
+            std::size_t globalHoleSlots = 0;
             std::chrono::nanoseconds semanticCopy{};
-            std::chrono::nanoseconds freeze{};
+            std::chrono::nanoseconds sourcePreparation{};
             std::chrono::nanoseconds capacity{};
             std::chrono::nanoseconds topStamp{};
             std::chrono::nanoseconds inventory{};
@@ -126,10 +129,11 @@ namespace wolvrix::lib::transform
         // hashing the full ValueId for each of those accesses dominates large
         // clones. Keep a dense index by ValueId::index instead. Holes are
         // represented by invalid IDs, so this remains safe for graphs that had
-        // erased values before they were frozen.
+        // erased values in the original source columns.
         struct DenseValueMap
         {
             wolvrix::lib::grh::GraphId graph;
+            std::size_t sourceSlots = 0;
             std::vector<wolvrix::lib::grh::ValueId> values;
             // Only port equivalences participate in this directed union-find.
             // Allocate its dense parent array lazily when two distinct source
@@ -142,14 +146,18 @@ namespace wolvrix::lib::transform
 
             DenseValueMap() = default;
 
-            explicit DenseValueMap(const wolvrix::lib::grh::Graph &source) : graph(source.id())
+            explicit DenseValueMap(const wolvrix::lib::grh::Graph &source,
+                                   GlobalPortUnionFind *ports = nullptr)
+                : graph(source.id()), globalPorts(ports)
             {
-                std::size_t maxIndex = 0;
+                sourceSlots = 1;
                 for (const auto value : source.values())
                 {
-                    maxIndex = std::max(maxIndex, static_cast<std::size_t>(value.index));
+                    sourceSlots = std::max(sourceSlots, static_cast<std::size_t>(value.index) + 1);
                 }
-                values.resize(maxIndex + 1);
+                // The global plan already owns each slot's target mapping.
+                // Keep only the source range bound instead of a second copy.
+                if (!globalPorts) values.resize(sourceSlots);
             }
 
             bool contains(wolvrix::lib::grh::ValueId source) const noexcept
@@ -160,7 +168,7 @@ namespace wolvrix::lib::transform
             wolvrix::lib::grh::ValueId get(wolvrix::lib::grh::ValueId source) const noexcept
             {
                 if (!source.valid() || source.graph != graph || source.generation != 0 ||
-                    source.index >= values.size())
+                    source.index >= sourceSlots)
                 {
                     return wolvrix::lib::grh::ValueId::invalid();
                 }
@@ -181,18 +189,25 @@ namespace wolvrix::lib::transform
                 {
                     throw std::invalid_argument("Flatten mapping requires a value from its source graph");
                 }
-                if (source.index >= values.size())
+                if (globalPorts)
+                {
+                    if (source.index >= sourceSlots)
+                        throw std::invalid_argument("Flatten global value mapping is outside its source range");
+                    globalPorts->bind(globalBase + source.index, target);
+                    return;
+                }
+                if (source.index >= sourceSlots)
                 {
                     values.resize(static_cast<std::size_t>(source.index) + 1);
+                    sourceSlots = values.size();
                 }
                 values[source.index] = target;
-                if (globalPorts) globalPorts->bind(globalBase + source.index, target);
             }
 
             std::size_t node(wolvrix::lib::grh::ValueId source) const noexcept
             {
                 return globalPorts && source.valid() && source.graph == graph &&
-                    source.generation == 0 && source.index < values.size() ?
+                    source.generation == 0 && source.index < sourceSlots ?
                     globalBase + source.index : GlobalPortUnionFind::invalid;
             }
 
@@ -325,6 +340,7 @@ namespace wolvrix::lib::transform
             std::vector<OperandBlock> operands;
             std::unordered_map<const wolvrix::lib::grh::Graph *, std::size_t> definitionUses;
             GlobalPortUnionFind ports;
+            std::size_t liveValues = 0;
             std::size_t nextInstance = 0;
             std::size_t nextEvent = 0;
             std::size_t currentBoundary = GlobalPortUnionFind::invalid;
@@ -385,11 +401,51 @@ namespace wolvrix::lib::transform
             }
         };
 
+        struct SourcePortView
+        {
+            std::vector<wolvrix::lib::grh::Port> sortedInputs, sortedOutputs;
+            std::vector<wolvrix::lib::grh::InoutPort> sortedInouts;
+            std::span<const wolvrix::lib::grh::Port> inputs, outputs;
+            std::span<const wolvrix::lib::grh::InoutPort> inouts;
+
+            template<typename Port>
+            static std::span<const Port> ordered(std::span<const Port> ports, std::vector<Port>& storage)
+            {
+                const auto less = [](const auto& left, const auto& right) { return left.name < right.name; };
+                if (std::is_sorted(ports.begin(), ports.end(), less)) return ports;
+                storage.assign(ports.begin(), ports.end());
+                std::sort(storage.begin(), storage.end(), less);
+                return storage;
+            }
+
+            explicit SourcePortView(const wolvrix::lib::grh::Graph& source)
+                : inputs(ordered(source.inputPorts(), sortedInputs)),
+                  outputs(ordered(source.outputPorts(), sortedOutputs)),
+                  inouts(ordered(source.inoutPorts(), sortedInouts)) {}
+        };
+        using SourcePortViews = std::unordered_map<const wolvrix::lib::grh::Graph*, SourcePortView>;
+
         struct InlineState
         {
             wolvrix::lib::grh::Design &design;
             wolvrix::lib::ingest::node::InventoryImportBatch &nodeInventory;
             FlattenMetrics &metrics;
+            SourcePortViews sourcePorts;
+            std::span<const wolvrix::lib::grh::Port> inputPorts(const wolvrix::lib::grh::Graph& source) const
+            {
+                const auto found = sourcePorts.find(&source);
+                return found == sourcePorts.end() ? source.inputPorts() : found->second.inputs;
+            }
+            std::span<const wolvrix::lib::grh::Port> outputPorts(const wolvrix::lib::grh::Graph& source) const
+            {
+                const auto found = sourcePorts.find(&source);
+                return found == sourcePorts.end() ? source.outputPorts() : found->second.outputs;
+            }
+            std::span<const wolvrix::lib::grh::InoutPort> inoutPorts(const wolvrix::lib::grh::Graph& source) const
+            {
+                const auto found = sourcePorts.find(&source);
+                return found == sourcePorts.end() ? source.inoutPorts() : found->second.inouts;
+            }
             std::unordered_set<const wolvrix::lib::grh::Graph *> stack;
             std::unordered_map<std::string, int> instanceCounts;
             std::unordered_map<wolvrix::lib::grh::ValueId, std::string,
@@ -409,7 +465,6 @@ namespace wolvrix::lib::transform
                                std::string)> opError;
             HierFlattenOptions::SymProtectMode symProtect = HierFlattenOptions::SymProtectMode::All;
             std::vector<std::string> nodeInstancePath;
-            std::unordered_map<std::string, wolvrix::lib::grh::SemanticId> semanticNames;
             ExternalInstanceBindings externalInstances;
             struct PendingSemanticAnchor
             {
@@ -418,6 +473,12 @@ namespace wolvrix::lib::transform
                 std::size_t valueNode = GlobalPortUnionFind::invalid;
             };
             std::vector<PendingSemanticAnchor> semanticAnchors;
+            struct PendingSemanticBoundary
+            {
+                wolvrix::lib::grh::SemanticBoundaryUse use;
+                std::size_t valueNode = GlobalPortUnionFind::invalid;
+            };
+            std::vector<PendingSemanticBoundary> semanticBoundaries;
             std::unordered_multimap<wolvrix::lib::grh::SemanticId, wolvrix::lib::grh::ValueId> deferredAnchorValues;
             std::vector<wolvrix::lib::grh::OperationId> semanticBridges;
             std::vector<std::pair<wolvrix::lib::grh::OperationId, std::vector<int64_t>>> semanticPortAttributes;
@@ -529,38 +590,6 @@ namespace wolvrix::lib::transform
             return symbols;
         }
 
-        bool hasNamedPortMaps(const wolvrix::lib::grh::Operation &instance,
-                              const wolvrix::lib::grh::Graph &source)
-        {
-            const auto named = [&](std::string_view key, const auto &ports) {
-                const auto names = getAttrStrings(instance, key);
-                if (!names)
-                {
-                    return ports.empty();
-                }
-                if (names->size() != ports.size())
-                {
-                    return false;
-                }
-                std::unordered_set<std::string_view> unique;
-                unique.reserve(names->size());
-                for (const auto &name : *names)
-                {
-                    unique.insert(name);
-                }
-                if (unique.size() != ports.size())
-                {
-                    return false;
-                }
-                return std::all_of(ports.begin(), ports.end(), [&](const auto &port) {
-                    return unique.contains(port.name);
-                });
-            };
-            return named("inputPortName", source.inputPorts()) &&
-                   named("outputPortName", source.outputPorts()) &&
-                   named("inoutPortName", source.inoutPorts());
-        }
-
         bool hasNamedPortMaps(wolvrix::lib::grh::AttrRange attrs,
                               const wolvrix::lib::grh::Graph &source)
         {
@@ -593,17 +622,8 @@ namespace wolvrix::lib::transform
                    named("inoutPortName", source.inoutPorts());
         }
 
-        struct SourceFreezeStats
-        {
-            std::size_t eligible = 0;
-            std::size_t frozen = 0;
-            std::size_t alreadyFrozen = 0;
-            std::size_t skippedPositional = 0;
-            std::size_t failedFreeze = 0;
-        };
-
-        SourceFreezeStats freezeInlineSources(wolvrix::lib::grh::Design &design,
-                                               const wolvrix::lib::grh::Graph &top)
+        SourcePortViews prepareSourcePorts(wolvrix::lib::grh::Design &design,
+                                          const wolvrix::lib::grh::Graph &top)
         {
             struct References
             {
@@ -629,41 +649,16 @@ namespace wolvrix::lib::transform
                     references.named = references.named && hasNamedPortMaps(attrs, *source);
                 }
             }
-            // Compact each read-only definition before retaining flatten IDs
-            // or spans. Compact sorts ports, so every reference must use
-            // complete named maps.
-            SourceFreezeStats stats;
+            // Keep the legacy canonical interface traversal for definitions
+            // whose references all name their ports. Positional references
+            // keep source order. The source columns and IDs remain untouched.
+            SourcePortViews ports;
+            ports.reserve(sources.size());
             for (const auto &[source, references] : sources)
             {
-                if (!references.inlineCandidate) continue;
-                if (!references.named)
-                {
-                    ++stats.skippedPositional;
-                    continue;
-                }
-                ++stats.eligible;
-                if (source->frozen())
-                {
-                    // Prefix workers can perform this same compact earlier.
-                    // Consume its transient receipt so the legacy diagnostic
-                    // still accounts for the work at this boundary once.
-                    if (source->consumePreparedFlattenFreeze()) ++stats.frozen;
-                    else ++stats.alreadyFrozen;
-                    continue;
-                }
-                try
-                {
-                    source->freeze();
-                    ++stats.frozen;
-                }
-                catch (const std::runtime_error &)
-                {
-                    // Invalid source structure must reach the existing inline
-                    // diagnostics; a failed freeze leaves its builder intact.
-                    ++stats.failedFreeze;
-                }
+                if (references.inlineCandidate && references.named) ports.try_emplace(source, *source);
             }
-            return stats;
+            return ports;
         }
 
         struct FlattenCapacityEstimate
@@ -866,21 +861,21 @@ namespace wolvrix::lib::transform
                 {
                     return std::string();
                 }
-                for (const auto &port : graph.inputPorts())
+                for (const auto &port : state.inputPorts(graph))
                 {
                     if (port.value == valueId)
                     {
                         return "input:" + port.name;
                     }
                 }
-                for (const auto &port : graph.outputPorts())
+                for (const auto &port : state.outputPorts(graph))
                 {
                     if (port.value == valueId)
                     {
                         return "output:" + port.name;
                     }
                 }
-                for (const auto &port : graph.inoutPorts())
+                for (const auto &port : state.inoutPorts(graph))
                 {
                     if (port.in == valueId)
                     {
@@ -1177,18 +1172,17 @@ namespace wolvrix::lib::transform
                 state.changed = true;
             };
 
-            DenseValueMap childPortMap(*child);
+            DenseValueMap childPortMap(*child, state.plan.enabled ? &state.plan.ports : nullptr);
             if (state.plan.enabled)
             {
                 const auto instance = state.plan.nextInstance++;
                 if (instance >= state.plan.instances.size() || state.plan.instances[instance].source != child)
                     throw std::logic_error("Flatten global instance order differs from legacy traversal");
-                childPortMap.globalPorts = &state.plan.ports;
                 childPortMap.globalBase = state.plan.instances[instance].nodeBase;
                 childPortMap.plannedInstance = instance;
             }
 
-            const auto childInputs = child->inputPorts();
+            const auto childInputs = state.inputPorts(*child);
             std::unordered_map<std::string_view, wolvrix::lib::grh::ValueId> childInputByName;
             if (info.inputPortNames)
             {
@@ -1234,7 +1228,7 @@ namespace wolvrix::lib::transform
                 }
             }
 
-            const auto childOutputs = child->outputPorts();
+            const auto childOutputs = state.outputPorts(*child);
             std::unordered_map<std::string_view, wolvrix::lib::grh::ValueId> childOutputByName;
             if (info.outputPortNames)
             {
@@ -1275,7 +1269,7 @@ namespace wolvrix::lib::transform
                     return false;
             }
 
-            const auto childInouts = child->inoutPorts();
+            const auto childInouts = state.inoutPorts(*child);
             std::unordered_map<std::string_view, std::size_t> childInoutByName;
             if (info.inoutPortNames)
             {
@@ -1351,11 +1345,11 @@ namespace wolvrix::lib::transform
                     if (const auto name = std::get_if<std::string>(&*linked)) implementation = *name;
                 bindings.implementations.push_back(std::move(implementation));
                 bindings.lines.push_back(info.firrtlLine);
-                for (const auto& port : child->inputPorts())
+                for (const auto& port : state.inputPorts(*child))
                     bindings.inputs.push_back(makeHierName(childPrefix, port.name));
-                for (const auto& port : child->outputPorts())
+                for (const auto& port : state.outputPorts(*child))
                     bindings.outputs.push_back(makeHierName(childPrefix, port.name));
-                for (const auto& port : child->inoutPorts())
+                for (const auto& port : state.inoutPorts(*child))
                     bindings.inouts.push_back(makeHierName(childPrefix, port.name));
                 bindings.inputOffsets.push_back(static_cast<int64_t>(bindings.inputs.size()));
                 bindings.outputOffsets.push_back(static_cast<int64_t>(bindings.outputs.size()));
@@ -1477,6 +1471,7 @@ namespace wolvrix::lib::transform
                 return count;
             };
             std::size_t nodes = rowCount(top);
+            plan.liveValues = top.values().size();
             std::unordered_set<const wolvrix::lib::grh::Graph *> stack{&top};
             std::unordered_set<const wolvrix::lib::grh::Graph *> validated;
             std::function<bool(const wolvrix::lib::grh::Graph &)> expand;
@@ -1514,6 +1509,7 @@ namespace wolvrix::lib::transform
                 plan.instances.push_back({&source, nodes, planOperationRuns(source)});
                 ++plan.definitionUses[&source];
                 nodes += count;
+                plan.liveValues += source.values().size();
                 plan.events.push_back({GlobalInlinePlan::EventKind::EnterValues, instance, 0});
                 // Copy the small run descriptors: recursive expansion grows
                 // instances and must not invalidate the parent's iterator.
@@ -1674,9 +1670,9 @@ namespace wolvrix::lib::transform
                 const std::unordered_set<wolvrix::lib::grh::SemanticId> placeholders(
                     instanceSemantics.begin(), instanceSemantics.end());
                 std::unordered_set<uint32_t> portValues;
-                for (const auto& port : source.inputPorts()) portValues.insert(port.value.index);
-                for (const auto& port : source.outputPorts()) portValues.insert(port.value.index);
-                for (const auto& port : source.inoutPorts())
+                for (const auto& port : state.inputPorts(source)) portValues.insert(port.value.index);
+                for (const auto& port : state.outputPorts(source)) portValues.insert(port.value.index);
+                for (const auto& port : state.inoutPorts(source))
                 {
                     portValues.insert(port.in.index);
                     portValues.insert(port.out.index);
@@ -1685,26 +1681,25 @@ namespace wolvrix::lib::transform
                 for (const auto id : sourceTree.nodeIds())
                 {
                     const auto name = sourceTree.qualifiedName(id, state.nodeInstancePath);
-                    const auto existing = state.semanticNames.find(name);
-                    if (existing == state.semanticNames.end())
+                    const auto existing = targetTree.findNode(targetTree.root(), name);
+                    if (!existing)
                     {
                         const auto copied = targetTree.addNode(targetTree.root(), name);
                         semanticMap[id] = copied;
-                        state.semanticNames.emplace(name, copied);
                         continue;
                     }
                     // Reuse only a known instance-port placeholder with an
                     // actual port relocation. Sharing an arbitrary value or
                     // display name does not merge distinct named endpoints.
-                    if (!placeholders.contains(existing->second))
+                    if (!placeholders.contains(existing))
                         throw std::invalid_argument("Flatten semantic Node name collision: " + name);
                     const auto formal = portNodeMap.find(id);
-                    if (!portNodeMap.empty() && (formal == portNodeMap.end() || formal->second != existing->second))
+                    if (!portNodeMap.empty() && (formal == portNodeMap.end() || formal->second != existing))
                         throw std::invalid_argument("Flatten semantic formal/actual Node correspondence differs: " + name);
-                    if (sourceTree.anchors(id).empty() && targetTree.anchors(existing->second).empty() &&
+                    if (sourceTree.anchors(id).empty() && targetTree.anchors(existing).empty() &&
                         formal != portNodeMap.end() && sourceTree.operations(id).empty())
                     {
-                        semanticMap[id] = existing->second;
+                        semanticMap[id] = existing;
                         continue;
                     }
                     bool boundary = false;
@@ -1727,19 +1722,19 @@ namespace wolvrix::lib::transform
                         const wolvrix::lib::grh::ValueId value{anchor.index, anchor.generation, source.id()};
                         const auto relocated = valueMap.get(value);
                         if (!relocated.valid()) continue;
-                        for (const auto targetAnchor : targetTree.anchors(existing->second))
+                        for (const auto targetAnchor : targetTree.anchors(existing))
                         {
                             const wolvrix::lib::grh::ValueId expected{
                                 targetAnchor.index, targetAnchor.generation, target.id()};
                             boundary |= equivalentBoundary(relocated, expected);
                         }
-                        const auto [first, last] = state.deferredAnchorValues.equal_range(existing->second);
+                        const auto [first, last] = state.deferredAnchorValues.equal_range(existing);
                         for (auto prior = first; prior != last; ++prior)
                             boundary |= equivalentBoundary(relocated, prior->second);
                     }
                     if (!boundary)
                         throw std::invalid_argument("Flatten semantic placeholder has no port mapping: " + name);
-                    semanticMap[id] = existing->second;
+                    semanticMap[id] = existing;
                 }
                 if (state.profile)
                 {
@@ -1777,6 +1772,9 @@ namespace wolvrix::lib::transform
                 }
             };
             slang::SmallVector<wolvrix::lib::grh::SemanticId, 4> mappedSemantics;
+            std::unordered_map<uint32_t, wolvrix::lib::grh::OperationId> boundaryUsers;
+            for (const auto& use : source.semanticBoundaryUses())
+                if (use.source && use.target && use.user) boundaryUsers.try_emplace(use.user.index);
             const auto relocateSemanticPortAttributes = [&](wolvrix::lib::grh::OperationId sourceOp,
                                                             wolvrix::lib::grh::OperationId targetOp) {
                 if (!source.semanticTree() || source.opKind(sourceOp) != wolvrix::lib::grh::OperationKind::kBlackbox)
@@ -1799,6 +1797,8 @@ namespace wolvrix::lib::transform
             };
             const auto copyOperationSemantics = [&](wolvrix::lib::grh::OperationId sourceOp,
                                                     wolvrix::lib::grh::OperationId targetOp) {
+                if (const auto found = boundaryUsers.find(sourceOp.index); found != boundaryUsers.end())
+                    found->second = targetOp;
                 relocateSemanticPortAttributes(sourceOp, targetOp);
                 const auto sourceIds = source.opSemanticIds(sourceOp);
                 if (sourceIds.empty()) return;
@@ -1846,7 +1846,7 @@ namespace wolvrix::lib::transform
                 }
                 return true;
             };
-            for (const auto &port : source.inputPorts())
+            for (const auto &port : state.inputPorts(source))
             {
                 if (!requireMappedPort(port.value, "input"))
                 {
@@ -1855,7 +1855,7 @@ namespace wolvrix::lib::transform
                     return false;
                 }
             }
-            for (const auto &port : source.outputPorts())
+            for (const auto &port : state.outputPorts(source))
             {
                 if (!requireMappedPort(port.value, "output"))
                 {
@@ -1864,7 +1864,7 @@ namespace wolvrix::lib::transform
                     return false;
                 }
             }
-            for (const auto &port : source.inoutPorts())
+            for (const auto &port : state.inoutPorts(source))
             {
                 if (!requireMappedPort(port.in, "inout.in") ||
                     !requireMappedPort(port.out, "inout.out") ||
@@ -1959,17 +1959,11 @@ namespace wolvrix::lib::transform
             // references still enter pendingAttrs and resolve exactly as before.
             // Use source SymbolIds for the filter; unbound/unknown names remain
             // unresolved and retain the existing pending-reference diagnostic.
-            std::unordered_set<uint32_t> uncachedOpSymbols;
             const auto symbolsStarted = state.profile ? FlattenClock::now() : FlattenClock::time_point{};
             const auto &neededOpSymbols = [&]() -> const std::unordered_set<uint32_t> & {
-                if (!source.frozen())
-                {
-                    uncachedOpSymbols = collectNeededOpSymbols(source);
-                    return uncachedOpSymbols;
-                }
-                // Frozen definitions cannot change while their instances are
-                // cloned. The reference-name discovery is independent of the
-                // instance path; retain it once per definition, not per clone.
+                // Definitions stay unchanged until this pass commits. Cache
+                // reference discovery once per definition; the state is fresh
+                // on every run, including when retained sources were edited.
                 auto [it, inserted] = state.neededOpSymbols.try_emplace(&source);
                 if (inserted)
                 {
@@ -2182,6 +2176,8 @@ namespace wolvrix::lib::transform
                             remapSemantics(source.opSemanticIds(opId), mappedSemantics);
                             merged.insert(merged.end(), mappedSemantics.begin(), mappedSemantics.end());
                             if (!merged.empty()) target.setOpSemanticIds(existing, merged);
+                            if (const auto found = boundaryUsers.find(opId.index); found != boundaryUsers.end())
+                                found->second = existing;
                             if (neededOpSymbols.contains(op.symbol().value))
                             {
                                 opRename.emplace(op.symbol().value, existingOp.symbol());
@@ -2240,6 +2236,8 @@ namespace wolvrix::lib::transform
                     wolvrix::lib::grh::OperationId newOp = bulk ? runOutput[runIndex] :
                         (newSym.valid() ? target.createOperation(kind, newSym) :
                                           target.createTemporaryOperation(kind));
+                    if (const auto found = boundaryUsers.find(opId.index); found != boundaryUsers.end())
+                        found->second = newOp;
                     ++state.metrics.operationsCloned;
                     if (!bulk) copyOperationSemantics(opId, newOp);
                     const auto sourceAttrs = source.opAttrRange(opId);
@@ -2357,6 +2355,29 @@ namespace wolvrix::lib::transform
             }
             if (state.plan.enabled) state.plan.instances[plannedInstance].opRename = std::move(opRename);
 
+            if (!state.failed) for (auto use : source.semanticBoundaryUses())
+            {
+                if (!use.source || !use.target) continue;
+                if (use.source >= semanticMap.size() || use.target >= semanticMap.size() ||
+                    !semanticMap[use.source] || !semanticMap[use.target])
+                    throw std::logic_error("Flatten semantic boundary has no Node relocation");
+                use.source = semanticMap[use.source];
+                use.target = semanticMap[use.target];
+                auto valueNode = GlobalPortUnionFind::invalid;
+                if (use.value)
+                {
+                    valueNode = valueMap.node(use.value);
+                    use.value = valueMap.get(use.value);
+                }
+                if (use.user)
+                {
+                    const auto found = boundaryUsers.find(use.user.index);
+                    use.user = found == boundaryUsers.end() ? wolvrix::lib::grh::OperationId{} : found->second;
+                    if (!use.user) use.operandIndex = std::numeric_limits<uint32_t>::max();
+                }
+                state.semanticBoundaries.push_back({std::move(use), valueNode});
+            }
+
             state.stack.erase(&source);
             if (!state.failed) state.plan.consume(GlobalInlinePlan::EventKind::Exit, plannedInstance);
             return !state.failed;
@@ -2455,6 +2476,13 @@ namespace wolvrix::lib::transform
                 if (!members.empty()) target.setOpSemanticIds(operation, members);
             }
             state.semanticBridges.clear();
+            for (auto& pending : state.semanticBoundaries)
+            {
+                if (pending.valueNode != GlobalPortUnionFind::invalid)
+                    pending.use.value = state.plan.ports.get(pending.valueNode);
+                target.addSemanticBoundaryUse(std::move(pending.use));
+            }
+            state.semanticBoundaries.clear();
         }
 
         void consumeSingleUseTopology(InlineState &state, wolvrix::lib::grh::Graph &target)
@@ -2623,8 +2651,11 @@ namespace wolvrix::lib::transform
                  " generate-groups=" + std::to_string(metrics.generateGroups) +
                  " semantic-nodes-copied=" + std::to_string(metrics.semanticNodesCopied) +
                  " semantic-name-bytes-copied=" + std::to_string(metrics.semanticNameBytesCopied) +
+                 " global-value-slots=" + std::to_string(metrics.globalValueSlots) +
+                 " global-live-values=" + std::to_string(metrics.globalLiveValues) +
+                 " global-hole-slots=" + std::to_string(metrics.globalHoleSlots) +
                  " semantic-copy-ms=" + std::to_string(millis(metrics.semanticCopy)) +
-                 " freeze-ms=" + std::to_string(millis(metrics.freeze)) +
+                 " source-preparation-ms=" + std::to_string(millis(metrics.sourcePreparation)) +
                  " capacity-ms=" + std::to_string(millis(metrics.capacity)) +
                  " top-stamp-ms=" + std::to_string(millis(metrics.topStamp)) +
                  " inventory-ms=" + std::to_string(millis(metrics.inventory)) +
@@ -2689,28 +2720,19 @@ namespace wolvrix::lib::transform
         // expansion or path edits. Source definitions stay alive until commit.
         auto checkpoint = top->checkpointMutation(editsSemantics);
 
-        SourceFreezeStats sourceFreeze;
-        if (profile)
-        {
-            const auto started = FlattenClock::now();
-            sourceFreeze = freezeInlineSources(design(), *top);
-            metrics.freeze = FlattenClock::now() - started;
-        }
-        else
-        {
-            sourceFreeze = freezeInlineSources(design(), *top);
-        }
-        info("source freeze eligible=" + std::to_string(sourceFreeze.eligible) +
-             " frozen=" + std::to_string(sourceFreeze.frozen) +
-             " already-frozen=" + std::to_string(sourceFreeze.alreadyFrozen) +
-             " skipped-positional=" + std::to_string(sourceFreeze.skippedPositional) +
-             " failed-freeze=" + std::to_string(sourceFreeze.failedFreeze));
-
+        const std::size_t numThreads = options_.numThreads ? options_.numThreads :
+            std::max<std::size_t>(1, std::min<std::size_t>(10, std::thread::hardware_concurrency()));
         wolvrix::lib::ingest::node::InventoryImportBatch nodeInventory(*top);
         InlineState state{design(), nodeInventory, metrics};
+        const auto preparationStarted = profile ? FlattenClock::now() : FlattenClock::time_point{};
+        state.sourcePorts = prepareSourcePorts(design(), *top);
+        if (profile)
+        {
+            metrics.sourcePreparation = FlattenClock::now() - preparationStarted;
+        }
+        info("source import canonical-interfaces=" + std::to_string(state.sourcePorts.size()));
         state.profile = profile;
-        state.numThreads = options_.numThreads ? options_.numThreads :
-            std::max<std::size_t>(1, std::min<std::size_t>(10, std::thread::hardware_concurrency()));
+        state.numThreads = numThreads;
         state.symProtect = options_.symProtect;
         state.graphError = [this](const wolvrix::lib::grh::Graph &graph, std::string message) {
             error(graph, std::move(message));
@@ -2731,18 +2753,8 @@ namespace wolvrix::lib::transform
             state.changed |= !tree->namesFlattened() || !tree->isFlat();
             tree->flatten();
             for (const auto id : tree->nodeIds())
-                if (!state.semanticNames.emplace(std::string(tree->name(id)), id).second)
+                if (tree->findNode(tree->root(), tree->name(id)) != id)
                     throw std::invalid_argument("Flatten encountered duplicate top semantic Node names");
-        }
-
-        DenseValueMap identity(*top);
-        for (const auto valueId : top->values())
-        {
-            if (!valueId.valid())
-            {
-                continue;
-            }
-            identity.set(valueId, valueId);
         }
 
         // Prefixing happens only while inlining a kInstance op, and the op is
@@ -2766,9 +2778,13 @@ namespace wolvrix::lib::transform
         if (state.plan.enabled)
         {
             state.executor = std::make_unique<wolvrix::lib::grh::detail::BlockExecutor>(state.numThreads);
-            identity.globalPorts = &state.plan.ports;
-            for (const auto value : top->values()) identity.set(value, value);
+            metrics.globalValueSlots = state.plan.ports.nodes.size();
+            metrics.globalLiveValues = state.plan.liveValues;
+            metrics.globalHoleSlots = metrics.globalValueSlots - metrics.globalLiveValues -
+                state.plan.instances.size() - 1;
         }
+        DenseValueMap identity(*top, state.plan.enabled ? &state.plan.ports : nullptr);
+        for (const auto value : top->values()) identity.set(value, value);
 
         // Flattening appends every reachable child value/operation to the top
         // builder. Reserve the recursively expanded shape once so the large

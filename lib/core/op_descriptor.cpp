@@ -1,4 +1,5 @@
 #include "core/op_descriptor.hpp"
+#include "core/array_update.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,7 +22,7 @@ namespace {
     const auto& builtinDescriptors()
     {
         static const auto table = [] {
-            std::array<OpDescriptor, static_cast<std::size_t>(OperationKind::kXMRWrite) + 1> result{};
+            std::array<OpDescriptor, static_cast<std::size_t>(OperationKind::kArrayUpdate) + 1> result{};
             for (std::size_t i = 0; i < result.size(); ++i)
             {
                 const auto kind = static_cast<OperationKind>(i);
@@ -49,10 +50,17 @@ namespace {
                 case OperationKind::kXMRWrite: effect = OpEffect::External; break;
                 default: break;
                 }
-                result[i] = {kind, toString(kind), "grh", 2, effect,
+                result[i] = {kind, toString(kind), "grh", kind == OperationKind::kArrayUpdate ? 3u : 2u, effect,
                              effect == OpEffect::Pure || effect == OpEffect::ReadState,
                              effect == OpEffect::Pure || effect == OpEffect::ReadState};
             }
+            static const std::array<AttrSchema, 1> arrayUpdateAttrs{{
+                {"indexCounts", static_cast<std::size_t>(AttrValueKind::IntList), true}}};
+            auto& update = result[static_cast<std::size_t>(OperationKind::kArrayUpdate)];
+            update.minOperands = 3;
+            update.minResults = update.maxResults = 1;
+            update.attributes = arrayUpdateAttrs;
+            update.verify = verifyArrayUpdate;
             return result;
         }();
         return table;
@@ -64,7 +72,7 @@ void registerOpDescriptors(std::span<const OpDescriptor> descriptors)
     auto& entries = registry();
     for (const OpDescriptor& descriptor : descriptors)
     {
-        if (static_cast<unsigned>(descriptor.kind) <= static_cast<unsigned>(OperationKind::kXMRWrite) ||
+        if (static_cast<unsigned>(descriptor.kind) <= static_cast<unsigned>(OperationKind::kArrayUpdate) ||
             descriptor.name.empty() || descriptor.dialect.empty() || descriptor.dialect == "grh" ||
             descriptor.version == 0 || entries.byKind.contains(descriptor.kind) ||
             entries.byName.contains(descriptor.name))
@@ -80,7 +88,7 @@ void registerOpDescriptors(std::span<const OpDescriptor> descriptors)
 const OpDescriptor* findOpDescriptor(OperationKind kind) noexcept
 {
     const auto index = static_cast<std::size_t>(kind);
-    if (index <= static_cast<std::size_t>(OperationKind::kXMRWrite))
+    if (index <= static_cast<std::size_t>(OperationKind::kArrayUpdate))
         return &builtinDescriptors()[index];
     const auto& entries = registry().byKind;
     const auto it = entries.find(kind);
@@ -97,7 +105,7 @@ std::optional<OperationKind> findDialectOperation(std::string_view name) noexcep
 
 std::optional<uint32_t> dialectVersion(std::string_view dialect) noexcept
 {
-    if (dialect == "grh") return 2;
+    if (dialect == "grh") return 3;
     const auto& versions = registry().versions;
     const auto it = versions.find(dialect);
     if (it == versions.end()) return std::nullopt;
@@ -106,7 +114,7 @@ std::optional<uint32_t> dialectVersion(std::string_view dialect) noexcept
 
 std::map<std::string, uint32_t> requiredDialects(const Graph& graph)
 {
-    std::map<std::string, uint32_t> result{{"grh", 2}};
+    std::map<std::string, uint32_t> result{{"grh", 3}};
     for (const OperationId operation : graph.operations())
     {
         const auto* descriptor = findOpDescriptor(graph.opKind(operation));

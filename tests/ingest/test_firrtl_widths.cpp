@@ -58,8 +58,8 @@ void primitives(bool sign) {
         const auto value = graph.findValue("n_"+entry.name);
         require(graph.valueWidth(value) == entry.width && graph.valueSigned(value) == entry.sign, "primitive result type differs: "+entry.name);
     }
-    const auto check = [&] {
-        Oracle oracle(graph);
+    const auto check = [&](const grh::Graph& candidate) {
+        Oracle oracle(candidate);
         for (int64_t a=sign?-16:0; a<(sign?16:32); ++a) for (int64_t b=sign?-4:0; b<(sign?4:8); ++b) for (unsigned sh=0; sh<4; ++sh) {
             const std::map<std::string,uint64_t> inputs{{"a",uint64_t(a)&31},{"b",uint64_t(b)&7},{"sh",sh},{"sel",sh&1}};
             for (const auto& entry : cases) {
@@ -69,7 +69,16 @@ void primitives(bool sign) {
             }
         }
     };
-    check(); run(*result.design, std::make_unique<tx::SimplifyPass>()); valid(*result.design); check();
+    check(graph);
+    // Preserve the annotated ingest type/semantic checks above. Later passes
+    // use the explicit F28 opt-out until they maintain SemanticTree evolution.
+    auto executable = unannotatedText(sign ? "signed-primitives-optimized" : "unsigned-primitives-optimized", body);
+    require(executable.success(), diagnostics(executable));
+    require(!executable.design->findGraph("top")->semanticTree(), "primitive simplify fixture still has a SemanticTree");
+    check(*executable.design->findGraph("top"));
+    run(*executable.design, std::make_unique<tx::SimplifyPass>());
+    valid(*executable.design);
+    check(*executable.design->findGraph("top"));
 }
 void zeroAndConstants() {
     auto result = text("zero-widths", R"FIR(    input z : UInt<0>

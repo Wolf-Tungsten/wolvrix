@@ -15,11 +15,13 @@
 #include <functional>
 #include <limits>
 #include <numeric>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
@@ -30,6 +32,65 @@ namespace wolvrix::lib::grh
 {
 
     namespace {
+        constexpr std::size_t InvalidBoundarySlot = std::numeric_limits<std::size_t>::max();
+
+        template <typename Index, typename Key>
+        void appendIndexedRow(Index& index, std::vector<std::size_t>& slots,
+                              const Key& key, std::size_t row)
+        {
+            if (slots.size() <= row) slots.resize(row + 1, InvalidBoundarySlot);
+            auto& rows = index[key];
+            slots[row] = rows.size();
+            rows.push_back(row);
+        }
+
+        template <typename Rows, typename Key>
+        void appendIndexedRow(std::vector<Rows>& index, std::vector<std::size_t>& slots,
+                              const Key& key, std::size_t row)
+        {
+            if (slots.size() <= row) slots.resize(row + 1, InvalidBoundarySlot);
+            if (index.size() <= key) index.resize(static_cast<std::size_t>(key) + 1);
+            auto& rows = index[key];
+            slots[row] = rows.size();
+            rows.push_back(row);
+        }
+
+        template <typename Index, typename Key>
+        void eraseIndexedRow(Index& index, std::vector<std::size_t>& slots,
+                             const Key& key, std::size_t row)
+        {
+            if (row >= slots.size() || slots[row] == InvalidBoundarySlot) return;
+            const auto found = index.find(key);
+            if (found == index.end()) throw std::logic_error("missing Semantic boundary index bucket");
+            auto& rows = found->second;
+            const auto slot = slots[row];
+            if (slot >= rows.size() || rows[slot] != row)
+                throw std::logic_error("stale Semantic boundary index slot");
+            const auto moved = rows.back();
+            rows[slot] = moved;
+            slots[moved] = slot;
+            rows.pop_back();
+            slots[row] = InvalidBoundarySlot;
+            if (rows.empty()) index.erase(found);
+        }
+
+        template <typename Rows, typename Key>
+        void eraseIndexedRow(std::vector<Rows>& index, std::vector<std::size_t>& slots,
+                             const Key& key, std::size_t row)
+        {
+            if (row >= slots.size() || slots[row] == InvalidBoundarySlot) return;
+            if (key >= index.size()) throw std::logic_error("missing Semantic boundary index bucket");
+            auto& rows = index[key];
+            const auto slot = slots[row];
+            if (slot >= rows.size() || rows[slot] != row)
+                throw std::logic_error("stale Semantic boundary index slot");
+            const auto moved = rows.back();
+            rows[slot] = moved;
+            slots[moved] = slot;
+            rows.pop_back();
+            slots[row] = InvalidBoundarySlot;
+        }
+
         template <typename Function>
         void fillBlockRows(std::size_t count, std::size_t threads, Function&& fill) {
             // Preparation reserves all vectors and imports payload IDs. Workers
@@ -679,6 +740,8 @@ namespace wolvrix::lib::grh
         std::unordered_map<uint32_t, OperationId> operationMap;
         for (const auto& binding : source.semanticBindings_)
             if (binding.operation) operationMap.emplace(binding.operation.index, OperationId{});
+        for (const auto& use : source.semanticBoundaryUses_)
+            if (use.source && use.target && use.user) operationMap.emplace(use.user.index, OperationId{});
         const auto mapValue = [&](ValueId id, const char* error) {
             if (id.graph != source.graphId_ || id.generation || id.index >= valueMap.size() ||
                 !valueMap[id.index].valid()) throw std::runtime_error(error);
@@ -719,6 +782,12 @@ namespace wolvrix::lib::grh
                 binding.operation = operationMap.at(binding.operation.index);
             }
             clone.addSemanticBinding(std::move(binding));
+        }
+        for (auto use : source.semanticBoundaryUses_) {
+            if (!use.source || !use.target) continue;
+            if (use.value) use.value = mapValue(use.value, "Missing semantic boundary value during graph clone");
+            if (use.user) use.user = operationMap.at(use.user.index);
+            clone.addSemanticBoundaryUse(std::move(use));
         }
         for (const Port& port : source.inputPorts())
             clone.bindInputPort(port.name, mapValue(port.value, "Missing input port value during graph clone"));
@@ -1133,6 +1202,31 @@ namespace wolvrix::lib::grh
         topology_->semanticListIds.insert_or_assign(hash,
             static_cast<uint32_t>(topology_->semanticLists.size() - 1));
         return result;
+    }
+
+    Range GraphStore::storeMutableOpSemanticIds(std::size_t row, std::span<const SemanticId> ids)
+    {
+        auto& payload = topology_->semantics;
+        auto [entry, inserted] = topology_->mutableOpSemanticBlocks.try_emplace(row);
+        auto& record = entry->second;
+        auto& block = record.storage;
+        record.slots.clear();
+        record.slotsValid = false;
+        const auto current = operations_.semantics_[row];
+        if (inserted || current.offset != block.offset || current.count > block.count || ids.size() > block.count) {
+            const auto available = std::numeric_limits<uint32_t>::max() - payload.size();
+            if (ids.size() > available) throw std::length_error("SemanticId pool capacity");
+            const auto requested = std::max<std::size_t>(128, ids.size());
+            const auto capacity = std::min<std::size_t>(available, requested + requested / 2);
+            reserveSemanticIds(capacity);
+            const auto offset = payload.size();
+            payload.resize(offset + capacity);
+            block = {offset, capacity};
+        }
+        // These blocks never enter the immutable-list cache or alias another
+        // entity's range. The caller owns ids independently of this payload.
+        std::copy(ids.begin(), ids.end(), payload.begin() + block.offset);
+        return {block.offset, ids.size()};
     }
 
     GraphStore::Stats GraphStore::stats() const noexcept
@@ -1640,6 +1734,27 @@ namespace wolvrix::lib::grh
         addValueUser(value, op, index);
     }
 
+    void GraphStore::replaceOperands(OperationId op, std::span<const ValueId> values)
+    {
+        slang::SmallVector<ValueId, 4> replacements;
+        replacements.append(values.begin(), values.end());
+        const std::size_t opIdx = opIndex(op);
+        if (!operations_[opIdx].alive)
+            throw std::runtime_error("OperationId refers to erased operation");
+        for (const auto value : replacements)
+            if (!values_[valueIndex(value)].alive)
+                throw std::runtime_error("ValueId refers to erased value");
+        auto& operands = operations_[opIdx].operands;
+        operands.reserve(replacements.size());
+        operations_[opIdx].operandUseIndices.reserve(replacements.size());
+        removeOpUses(op, operands);
+        operands.clear();
+        for (const auto value : replacements) {
+            operands.push_back(value);
+            addValueUser(value, op, operands.size() - 1);
+        }
+    }
+
     void GraphStore::replaceResult(OperationId op, std::size_t index, ValueId value)
     {
         const std::size_t opIdx = opIndex(op);
@@ -1776,10 +1891,21 @@ namespace wolvrix::lib::grh
         {
             return false;
         }
-        const std::vector<ValueId> oldOperands = operands;
+        auto& indices = operations_[opIdx].operandUseIndices;
+        if (indices.size() != operands.size())
+            throw std::runtime_error("Value use-list out of sync with operands");
+        removeValueUser(operands[index], op, index);
+        // The removal may move another occurrence of this value, including a
+        // later operand of this same op. Read its repaired slot before shifting.
+        for (std::size_t previous = index + 1; previous < operands.size(); ++previous) {
+            auto& users = valueUsers_[valueIndex(operands[previous])];
+            const auto slot = indices[previous];
+            if (slot >= users.size() || users[slot].operation != op || users[slot].operandIndex != previous)
+                throw std::runtime_error("Value use-list out of sync with operands");
+            users[slot].operandIndex = static_cast<uint32_t>(previous - 1);
+        }
         operands.erase(operands.begin() + static_cast<std::ptrdiff_t>(index));
-        removeOpUses(op, oldOperands);
-        addOpUses(op, operands);
+        indices.erase(indices.begin() + static_cast<std::ptrdiff_t>(index));
         return true;
     }
 
@@ -2560,11 +2686,11 @@ namespace wolvrix::lib::grh
     {
         const std::size_t valIdx = valueIndex(value);
         op.assertGraph(graphId_);
-        if (!values_[valIdx].alive)
+        if (!values_.alive_[valIdx])
         {
             throw std::runtime_error("ValueId refers to erased value");
         }
-        auto& indices = operations_[opIndex(op)].operandUseIndices;
+        auto& indices = operations_.operandUseIndices_[opIndex(op)];
         if (indices.size() <= operandIndex) indices.resize(operandIndex + 1);
         indices[operandIndex] = valueUsers_[valIdx].size();
         valueUsers_[valIdx].push_back(ValueUser{op, static_cast<uint32_t>(operandIndex)});
@@ -2575,15 +2701,19 @@ namespace wolvrix::lib::grh
         const std::size_t valIdx = valueIndex(value);
         op.assertGraph(graphId_);
         auto &users = valueUsers_[valIdx];
-        const auto& indices = operations_[opIndex(op)].operandUseIndices;
+        const auto& indices = operations_.operandUseIndices_[opIndex(op)];
         if (operandIndex < indices.size())
         {
             const std::size_t i = indices[operandIndex];
             if (i < users.size() && users[i].operation == op && users[i].operandIndex == operandIndex)
             {
+                if (i + 1 == users.size()) {
+                    users.pop_back();
+                    return;
+                }
                 const ValueUser moved = users.back();
                 users[i] = moved;
-                operations_[opIndex(moved.operation)].operandUseIndices[moved.operandIndex] = i;
+                operations_.operandUseIndices_[opIndex(moved.operation)][moved.operandIndex] = i;
                 users.pop_back();
                 return;
             }
@@ -2597,7 +2727,7 @@ namespace wolvrix::lib::grh
         {
             removeValueUser(operands[operandIndex], op, operandIndex);
         }
-        operations_[opIndex(op)].operandUseIndices.clear();
+        operations_.operandUseIndices_[opIndex(op)].clear();
     }
 
     void GraphStore::addOpUses(OperationId op, std::span<const ValueId> operands)
@@ -2908,7 +3038,8 @@ namespace wolvrix::lib::grh
             "kDpicImport",
             "kDpicCall",
             "kXMRRead",
-            "kXMRWrite"};
+            "kXMRWrite",
+            "kArrayUpdate"};
 
         void writeAttributeValue(slang::JsonWriter &writer, const AttributeValue &value)
         {
@@ -3307,16 +3438,20 @@ namespace wolvrix::lib::grh
 
     LogicDomain Graph::valueDomain(ValueId id) const
     {
-        const auto data = store_->values_.at(store_->valueIndex(id));
-        if (!data.alive) throw std::runtime_error("ValueId refers to erased value");
-        return data.domain;
+        const auto row = store_->valueIndex(id);
+        const auto& values = store_->values_;
+        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
+        return values.domain_[row];
     }
 
 
     LogicalType Graph::valueLogicalType(ValueId value) const
     {
-        const auto shape = valueShape(value);
-        return {valueType(value), valueWidth(value), valueSigned(value), valueDomain(value),
+        const auto row = store_->valueIndex(value);
+        const auto& values = store_->values_;
+        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
+        const auto shape = values.pools_->shapes.shape(values.shape_[row]);
+        return {values.type_[row], values.width_[row], values.isSigned_[row] != 0, values.domain_[row],
                 {shape.begin(), shape.end()}};
     }
 
@@ -3472,6 +3607,7 @@ namespace wolvrix::lib::grh
         toPools.semanticLists = fromPools.semanticLists;
         toPools.semanticListIds = fromPools.semanticListIds;
         toPools.semanticHashNext = fromPools.semanticHashNext;
+        toPools.mutableOpSemanticBlocks = fromPools.mutableOpSemanticBlocks;
         std::unordered_map<const std::vector<ValueId>*, std::vector<ValueId>*> edgePools{
             {&fromPools.operands, &toPools.operands}, {&fromPools.results, &toPools.results}};
         toPools.retainedEdges.reserve(fromPools.retainedEdges.size());
@@ -3547,8 +3683,11 @@ namespace wolvrix::lib::grh
         clone.metadata_ = metadata_;
         clone.semanticTree_ = semanticTree_;
         clone.semanticBindings_ = semanticBindings_;
+        clone.semanticBoundaryUses_ = semanticBoundaryUses_;
+        clone.semanticBoundaryIndexMask_ = 0;
         clone.semanticBindingValues_ = semanticBindingValues_;
         clone.semanticBindingOps_ = semanticBindingOps_;
+        clone.semanticBindingNodes_ = semanticBindingNodes_;
         clone.semanticBindingIndexValid_ = semanticBindingIndexValid_;
         clone.compacted_ = compacted_;
         clone.srcLocEpoch_ = srcLocEpoch_;
@@ -3556,7 +3695,7 @@ namespace wolvrix::lib::grh
         clone.localCycleProof_ = localCycleProof_;
         clone.preparedFlattenFreeze_ = preparedFlattenFreeze_;
         clone.declaredSymbols_ = declaredSymbols_;
-        clone.declaredSymbolSet_ = declaredSymbolSet_;
+        clone.declaredSymbolSlots_ = declaredSymbolSlots_;
         clone.generateGroups_ = generateGroups_;
         clone.generateGroupsBySymbol_ = generateGroupsBySymbol_;
         clone.nextWriterOrders_ = nextWriterOrders_;
@@ -3574,8 +3713,20 @@ namespace wolvrix::lib::grh
         store_.swap(other.store_);
         semanticTree_.swap(other.semanticTree_);
         semanticBindings_.swap(other.semanticBindings_);
+        semanticBoundaryUses_.swap(other.semanticBoundaryUses_);
+        semanticBoundaryTargets_.clear();
+        semanticBoundarySources_.clear();
+        semanticBoundaryValues_.clear();
+        semanticBoundaryOperations_.clear();
+        semanticBoundaryTargetSlots_.clear();
+        semanticBoundarySourceSlots_.clear();
+        semanticBoundaryValueSlots_.clear();
+        semanticBoundaryOperationSlots_.clear();
+        semanticBoundaryIndexMask_ = 0;
+        other.semanticBoundaryIndexMask_ = 0;
         semanticBindingValues_.swap(other.semanticBindingValues_);
         semanticBindingOps_.swap(other.semanticBindingOps_);
+        semanticBindingNodes_.swap(other.semanticBindingNodes_);
         swap(semanticBindingIndexValid_, other.semanticBindingIndexValid_);
         swap(compacted_, other.compacted_);
         swap(srcLocEpoch_, other.srcLocEpoch_);
@@ -3583,7 +3734,7 @@ namespace wolvrix::lib::grh
         swap(localCycleProof_, other.localCycleProof_);
         swap(preparedFlattenFreeze_, other.preparedFlattenFreeze_);
         declaredSymbols_.swap(other.declaredSymbols_);
-        declaredSymbolSet_.swap(other.declaredSymbolSet_);
+        declaredSymbolSlots_.swap(other.declaredSymbolSlots_);
         generateGroups_.swap(other.generateGroups_);
         generateGroupsBySymbol_.swap(other.generateGroupsBySymbol_);
         nextWriterOrders_.swap(other.nextWriterOrders_);
@@ -3606,6 +3757,213 @@ namespace wolvrix::lib::grh
         mutableStore();
         semanticTree_.emplace(std::move(sourceUnit), std::move(circuit), std::move(module));
         return *semanticTree_;
+    }
+
+    void Graph::indexSemanticBoundaryUses(uint8_t mask) const
+    {
+        const auto missing = static_cast<uint8_t>(mask & ~semanticBoundaryIndexMask_);
+        if (!missing) return;
+        const auto nodeCapacity = semanticTree_ ? semanticTree_->nodeCapacity() : 0;
+        if (missing & BoundaryTargetIndex) {
+            semanticBoundaryTargets_.clear();
+            semanticBoundaryTargets_.resize(nodeCapacity);
+        }
+        if (missing & BoundarySourceIndex) {
+            semanticBoundarySources_.clear();
+            semanticBoundarySources_.resize(nodeCapacity);
+        }
+        if (missing & BoundaryValueIndex) semanticBoundaryValues_.clear();
+        if (missing & BoundaryOperationIndex) semanticBoundaryOperations_.clear();
+        if (missing & BoundaryTargetIndex)
+            semanticBoundaryTargetSlots_.assign(semanticBoundaryUses_.size(), InvalidBoundarySlot);
+        if (missing & BoundarySourceIndex)
+            semanticBoundarySourceSlots_.assign(semanticBoundaryUses_.size(), InvalidBoundarySlot);
+        if (missing & BoundaryValueIndex)
+            semanticBoundaryValueSlots_.assign(semanticBoundaryUses_.size(), InvalidBoundarySlot);
+        if (missing & BoundaryOperationIndex)
+            semanticBoundaryOperationSlots_.assign(semanticBoundaryUses_.size(), InvalidBoundarySlot);
+        for (std::size_t index = 0; index < semanticBoundaryUses_.size(); ++index) {
+            const auto &use = semanticBoundaryUses_[index];
+            if (!use.source || !use.target) continue;
+            if (missing & BoundaryTargetIndex)
+                appendIndexedRow(semanticBoundaryTargets_, semanticBoundaryTargetSlots_, use.target, index);
+            if (missing & BoundarySourceIndex)
+                appendIndexedRow(semanticBoundarySources_, semanticBoundarySourceSlots_, use.source, index);
+            if ((missing & BoundaryValueIndex) && use.value)
+                appendIndexedRow(semanticBoundaryValues_, semanticBoundaryValueSlots_, use.value.index, index);
+            if ((missing & BoundaryOperationIndex) && use.user)
+                appendIndexedRow(semanticBoundaryOperations_, semanticBoundaryOperationSlots_, use.user.index, index);
+        }
+        semanticBoundaryIndexMask_ |= missing;
+    }
+
+    std::vector<SemanticBoundaryUse> Graph::semanticBoundaryUsesForNode(SemanticId target) const
+    {
+        indexSemanticBoundaryUses(BoundaryTargetIndex);
+        std::vector<SemanticBoundaryUse> result;
+        if (target < semanticBoundaryTargets_.size())
+            for (const auto index : semanticBoundaryTargets_[target])
+                if (semanticBoundaryUses_[index].source && semanticBoundaryUses_[index].target)
+                    result.push_back(semanticBoundaryUses_[index]);
+        return result;
+    }
+
+    std::span<const std::size_t> Graph::semanticBoundaryUseIndicesForNode(SemanticId target) const
+    {
+        indexSemanticBoundaryUses(BoundaryTargetIndex);
+        if (target >= semanticBoundaryTargets_.size()) return {};
+        const auto& rows = semanticBoundaryTargets_[target];
+        return {rows.data(), rows.size()};
+    }
+
+    void Graph::reserveSemanticBoundaryUses(std::size_t count)
+    {
+        semanticBoundaryUses_.reserve(count);
+        if (semanticBoundaryIndexMask_ & BoundaryTargetIndex) semanticBoundaryTargetSlots_.reserve(count);
+        if (semanticBoundaryIndexMask_ & BoundarySourceIndex) semanticBoundarySourceSlots_.reserve(count);
+        if (semanticBoundaryIndexMask_ & BoundaryValueIndex) semanticBoundaryValueSlots_.reserve(count);
+        if (semanticBoundaryIndexMask_ & BoundaryOperationIndex) semanticBoundaryOperationSlots_.reserve(count);
+    }
+
+    void Graph::addSemanticBoundaryUse(SemanticBoundaryUse use)
+    {
+        if (!semanticTree_ || !semanticTree_->contains(use.source) || !semanticTree_->contains(use.target) ||
+            use.kind.empty()) throw std::invalid_argument("Semantic boundary refers to an invalid Node");
+        if (use.value) { use.value.assertGraph(id()); if (!store_->valueAlive(use.value))
+            throw std::invalid_argument("Semantic boundary value is not live"); }
+        if (use.user) { use.user.assertGraph(id()); if (!store_->opAlive(use.user))
+            throw std::invalid_argument("Semantic boundary user is not live"); }
+        indexSemanticBoundaryUses(BoundaryTargetIndex);
+        if (use.target < semanticBoundaryTargets_.size())
+            for (const auto row : semanticBoundaryTargets_[use.target])
+                if (semanticBoundaryUses_[row] == use) return;
+        if (semanticExchangeObserver_) semanticExchangeObserver_->touch(use.target, false);
+        const auto index = semanticBoundaryUses_.size();
+        appendIndexedRow(semanticBoundaryTargets_, semanticBoundaryTargetSlots_, use.target, index);
+        if ((semanticBoundaryIndexMask_ & BoundarySourceIndex) != 0)
+            appendIndexedRow(semanticBoundarySources_, semanticBoundarySourceSlots_, use.source, index);
+        if ((semanticBoundaryIndexMask_ & BoundaryValueIndex) != 0 && use.value)
+            appendIndexedRow(semanticBoundaryValues_, semanticBoundaryValueSlots_, use.value.index, index);
+        if ((semanticBoundaryIndexMask_ & BoundaryOperationIndex) != 0 && use.user)
+            appendIndexedRow(semanticBoundaryOperations_, semanticBoundaryOperationSlots_, use.user.index, index);
+        semanticBoundaryUses_.push_back(std::move(use));
+    }
+
+    std::vector<SemanticBoundaryUse> Graph::semanticBoundaryUsesForOperation(OperationId operation) const
+    {
+        operation.assertGraph(id());
+        indexSemanticBoundaryUses(BoundaryOperationIndex);
+        std::vector<SemanticBoundaryUse> result;
+        if (const auto found = semanticBoundaryOperations_.find(operation.index); found != semanticBoundaryOperations_.end())
+            for (const auto index : found->second) {
+                const auto& use = semanticBoundaryUses_[index];
+                if (use.source && use.target && use.user == operation) result.push_back(use);
+            }
+        return result;
+    }
+
+    std::vector<SemanticBoundaryUse> Graph::semanticBoundaryUsesForValue(ValueId value) const
+    {
+        value.assertGraph(id());
+        indexSemanticBoundaryUses(BoundaryValueIndex);
+        std::vector<SemanticBoundaryUse> result;
+        if (const auto found = semanticBoundaryValues_.find(value.index); found != semanticBoundaryValues_.end())
+            for (const auto index : found->second) {
+                const auto& use = semanticBoundaryUses_[index];
+                if (use.source && use.target && use.value == value) result.push_back(use);
+            }
+        return result;
+    }
+
+    void Graph::eraseSemanticBoundaryUse(std::size_t index)
+    {
+        auto &use = semanticBoundaryUses_.at(index);
+        if (!use.source || !use.target) return;
+        if (semanticExchangeObserver_) semanticExchangeObserver_->touch(use.target, false);
+        if (semanticBoundaryIndexMask_ & BoundaryTargetIndex)
+            eraseIndexedRow(semanticBoundaryTargets_, semanticBoundaryTargetSlots_, use.target, index);
+        if (semanticBoundaryIndexMask_ & BoundarySourceIndex)
+            eraseIndexedRow(semanticBoundarySources_, semanticBoundarySourceSlots_, use.source, index);
+        if ((semanticBoundaryIndexMask_ & BoundaryValueIndex) && use.value)
+            eraseIndexedRow(semanticBoundaryValues_, semanticBoundaryValueSlots_, use.value.index, index);
+        if ((semanticBoundaryIndexMask_ & BoundaryOperationIndex) && use.user)
+            eraseIndexedRow(semanticBoundaryOperations_, semanticBoundaryOperationSlots_, use.user.index, index);
+        use.source = use.target = 0;
+    }
+
+    void Graph::replaceSemanticBoundaryUsesForNode(SemanticId target, std::span<const SemanticBoundaryUse> uses)
+    {
+        const std::vector<SemanticBoundaryUse> owned(uses.begin(), uses.end());
+        indexSemanticBoundaryUses(BoundaryTargetIndex);
+        if (target < semanticBoundaryTargets_.size()) {
+            const auto indices = semanticBoundaryTargets_[target];
+            for (const auto index : indices) eraseSemanticBoundaryUse(index);
+        }
+        for (auto use : owned) { use.target = target; addSemanticBoundaryUse(std::move(use)); }
+    }
+
+    void Graph::replaceSemanticBoundarySource(SemanticId source, SemanticId replacement, ValueId value,
+                                             std::span<const SemanticId> targets)
+    {
+        indexSemanticBoundaryUses(BoundarySourceIndex);
+        if (source >= semanticBoundarySources_.size()) return;
+        std::vector<SemanticBoundaryUse> replacements;
+        const auto indices = semanticBoundarySources_[source];
+        for (const auto index : indices) {
+            const auto use = semanticBoundaryUses_[index];
+            if (!use.source || std::find(targets.begin(), targets.end(), use.target) == targets.end()) continue;
+            auto changed = use; changed.source = replacement; changed.value = value;
+            changed.user = {}; changed.operandIndex = std::numeric_limits<uint32_t>::max();
+            replacements.push_back(std::move(changed));
+            eraseSemanticBoundaryUse(index);
+        }
+        for (auto &use : replacements) addSemanticBoundaryUse(std::move(use));
+    }
+
+    void Graph::eraseSemanticBoundaryUses(SemanticId node)
+    {
+        indexSemanticBoundaryUses(BoundaryTargetIndex | BoundarySourceIndex);
+        std::vector<std::size_t> indices;
+        if (node < semanticBoundaryTargets_.size())
+            indices.insert(indices.end(), semanticBoundaryTargets_[node].begin(), semanticBoundaryTargets_[node].end());
+        if (node < semanticBoundarySources_.size())
+            indices.insert(indices.end(), semanticBoundarySources_[node].begin(), semanticBoundarySources_[node].end());
+        for (const auto index : indices) eraseSemanticBoundaryUse(index);
+    }
+
+    void Graph::eraseSemanticBoundaryUses(ValueId value)
+    {
+        indexSemanticBoundaryUses(BoundaryValueIndex);
+        if (const auto found = semanticBoundaryValues_.find(value.index); found != semanticBoundaryValues_.end()) {
+            const auto indices = found->second;
+            for (const auto index : indices) eraseSemanticBoundaryUse(index);
+        }
+    }
+
+    void Graph::eraseSemanticBoundaryUses(OperationId operation)
+    {
+        indexSemanticBoundaryUses(BoundaryOperationIndex);
+        if (const auto found = semanticBoundaryOperations_.find(operation.index); found != semanticBoundaryOperations_.end()) {
+            const auto indices = found->second;
+            for (const auto index : indices) eraseSemanticBoundaryUse(index);
+        }
+    }
+
+    void Graph::redirectSemanticBoundaryValues(ValueId from, ValueId to)
+    {
+        if (from == to || semanticBoundaryUses_.empty()) return;
+        indexSemanticBoundaryUses(BoundaryValueIndex);
+        const auto found = semanticBoundaryValues_.find(from.index);
+        if (found == semanticBoundaryValues_.end()) return;
+        const auto indices = found->second;
+        for (const auto index : indices) {
+            auto &use = semanticBoundaryUses_[index];
+            if (!use.source || use.value != from) continue;
+            if (semanticExchangeObserver_) semanticExchangeObserver_->touch(use.target, false);
+            eraseIndexedRow(semanticBoundaryValues_, semanticBoundaryValueSlots_, from.index, index);
+            use.value = to;
+            appendIndexedRow(semanticBoundaryValues_, semanticBoundaryValueSlots_, to.index, index);
+        }
     }
 
     std::string_view toString(SemanticBindingRole role) noexcept
@@ -3689,6 +4047,7 @@ namespace wolvrix::lib::grh
         if (semanticBindingIndexValid_) {
             if (binding.value) semanticBindingValues_[binding.value.index].push_back(index);
             if (binding.operation) semanticBindingOps_[binding.operation.index].push_back(index);
+            semanticBindingNodes_[binding.semantic].push_back(index);
         }
         semanticBindings_.push_back(std::move(binding));
     }
@@ -3715,16 +4074,19 @@ namespace wolvrix::lib::grh
         if (semanticBindingIndexValid_) return;
         semanticBindingValues_.clear();
         semanticBindingOps_.clear();
+        semanticBindingNodes_.clear();
         for (std::size_t i = 0; i < semanticBindings_.size(); ++i) {
             const auto& binding = semanticBindings_[i];
             if (binding.value) semanticBindingValues_[binding.value.index].push_back(i);
             if (binding.operation) semanticBindingOps_[binding.operation.index].push_back(i);
+            semanticBindingNodes_[binding.semantic].push_back(i);
         }
         semanticBindingIndexValid_ = true;
     }
 
     void Graph::redirectSemanticBindings(ValueId from, ValueId to)
     {
+        redirectSemanticBoundaryValues(from, to);
         if (from == to || semanticBindings_.empty()) return;
         indexSemanticBindings();
         auto found = semanticBindingValues_.find(from.index);
@@ -3741,17 +4103,37 @@ namespace wolvrix::lib::grh
     {
         if (sourceValues.size() != targetValues.size())
             throw std::invalid_argument("semantic binding value relocation lengths differ");
+        std::unordered_set<uint32_t> seen;
         for (std::size_t i = 0; i < sourceValues.size(); ++i) {
             if (!sameValueType(sourceValues[i], targetValues[i]))
                 throw std::invalid_argument("semantic binding relocation changes the value type");
+            if (!seen.insert(sourceValues[i].index).second)
+                throw std::invalid_argument("duplicate semantic binding relocation source");
+        }
+        indexSemanticBoundaryUses(BoundaryValueIndex);
+        std::vector<std::pair<std::size_t, ValueId>> referenceUpdates;
+        for (std::size_t i = 0; i < sourceValues.size(); ++i)
+            if (const auto found = semanticBoundaryValues_.find(sourceValues[i].index); found != semanticBoundaryValues_.end())
+                for (const auto row : found->second) {
+                    const auto& use = semanticBoundaryUses_[row];
+                    if (use.source && use.target && use.value == sourceValues[i]) referenceUpdates.emplace_back(row, targetValues[i]);
+                }
+        for (const auto& [row, target] : referenceUpdates) {
+            auto& use = semanticBoundaryUses_[row];
+            if (semanticExchangeObserver_) semanticExchangeObserver_->touch(use.target, false);
+            if (use.value) eraseIndexedRow(semanticBoundaryValues_, semanticBoundaryValueSlots_, use.value.index, row);
+            use.value = target;
+            if (use.value) appendIndexedRow(semanticBoundaryValues_, semanticBoundaryValueSlots_, use.value.index, row);
+            if (use.operandIndex == std::numeric_limits<uint32_t>::max() && use.user) {
+                if (semanticBoundaryIndexMask_ & BoundaryOperationIndex)
+                    eraseIndexedRow(semanticBoundaryOperations_, semanticBoundaryOperationSlots_, use.user.index, row);
+                use.user = {};
+            }
         }
         if (semanticBindings_.empty()) return;
         indexSemanticBindings();
         std::vector<std::pair<std::size_t, ValueId>> updates;
-        std::unordered_set<uint32_t> seen;
         for (std::size_t i = 0; i < sourceValues.size(); ++i) {
-            if (!seen.insert(sourceValues[i].index).second)
-                throw std::invalid_argument("duplicate semantic binding relocation source");
             if (const auto found = semanticBindingValues_.find(sourceValues[i].index);
                 found != semanticBindingValues_.end())
                 for (const auto row : found->second) updates.emplace_back(row, targetValues[i]);
@@ -3777,6 +4159,7 @@ namespace wolvrix::lib::grh
         const auto removed = semanticBindings_[index];
         unlink(semanticBindingValues_, removed.value.index, index);
         unlink(semanticBindingOps_, removed.operation.index, index);
+        unlink(semanticBindingNodes_, removed.semantic, index);
         const auto last = semanticBindings_.size() - 1;
         if (index != last) {
             semanticBindings_[index] = std::move(semanticBindings_[last]);
@@ -3789,12 +4172,15 @@ namespace wolvrix::lib::grh
                 auto& rows = semanticBindingOps_.at(moved.operation.index);
                 *std::find(rows.begin(), rows.end(), last) = index;
             }
+            auto& rows = semanticBindingNodes_.at(moved.semantic);
+            *std::find(rows.begin(), rows.end(), last) = index;
         }
         semanticBindings_.pop_back();
     }
 
     void Graph::eraseSemanticBindings(ValueId value)
     {
+        eraseSemanticBoundaryUses(value);
         if (semanticBindings_.empty()) return;
         indexSemanticBindings();
         while (true) {
@@ -3806,6 +4192,7 @@ namespace wolvrix::lib::grh
 
     void Graph::eraseSemanticBindings(OperationId operation)
     {
+        eraseSemanticBoundaryUses(operation);
         if (semanticBindings_.empty()) return;
         indexSemanticBindings();
         while (true) {
@@ -3820,7 +4207,7 @@ namespace wolvrix::lib::grh
         std::span<const OperationId> sourceOps, std::span<const OperationId> targetOps,
         std::span<const SemanticId> nodeMap)
     {
-        if (source.semanticBindings_.empty()) return;
+        if (source.semanticBindings_.empty() && source.semanticBoundaryUses_.empty()) return;
         if (this == &source || sourceValues.size() != targetValues.size() || sourceOps.size() != targetOps.size() ||
             nodeMap.empty() || !semanticTree_ || !source.semanticTree_)
             throw std::invalid_argument("invalid semantic binding relocation");
@@ -3829,6 +4216,10 @@ namespace wolvrix::lib::grh
         for (const auto& binding : source.semanticBindings_) {
             if (binding.value) values.emplace(binding.value.index, ValueId{});
             if (binding.operation) operations.emplace(binding.operation.index, OperationId{});
+        }
+        for (const auto& use : source.semanticBoundaryUses_) if (use.source && use.target) {
+            if (use.value) values.emplace(use.value.index, ValueId{});
+            if (use.user) operations.emplace(use.user.index, OperationId{});
         }
         for (std::size_t i = 0; i < sourceValues.size(); ++i) {
             sourceValues[i].assertGraph(source.id());
@@ -3861,6 +4252,22 @@ namespace wolvrix::lib::grh
                 if (!binding.operation) throw std::invalid_argument("missing semantic binding operation relocation");
             }
             addSemanticBinding(std::move(binding));
+        }
+        for (auto use : source.semanticBoundaryUses_) {
+            if (!use.source || !use.target) continue;
+            if (use.source >= nodeMap.size() || use.target >= nodeMap.size() ||
+                !semanticTree_->contains(nodeMap[use.source]) || !semanticTree_->contains(nodeMap[use.target]))
+                throw std::invalid_argument("missing semantic boundary Node relocation");
+            use.source = nodeMap[use.source]; use.target = nodeMap[use.target];
+            if (use.value) {
+                use.value = values.at(use.value.index);
+                if (!use.value) throw std::invalid_argument("missing semantic boundary value relocation");
+            }
+            if (use.user) {
+                use.user = operations.at(use.user.index);
+                if (!use.user) throw std::invalid_argument("missing semantic boundary user relocation");
+            }
+            addSemanticBoundaryUse(std::move(use));
         }
     }
 
@@ -3899,6 +4306,253 @@ namespace wolvrix::lib::grh
         for (const auto ref : semanticTree_->anchors(id))
             result.push_back(ValueId{ref.index, ref.generation, graphId_});
         return result;
+    }
+
+    SemanticNodeState Graph::semanticNodeState(SemanticId id) const
+    {
+        if (!semanticTree_) throw std::invalid_argument("Graph has no SemanticTree");
+        SemanticNodeState result{id, semanticTree_->node(id).parent,
+                                 std::string(semanticTree_->name(id)),
+                                 semanticNodeOperations(id), semanticNodeAnchors(id)};
+        const auto order = [](const auto& lhs, const auto& rhs) {
+            return std::tie(lhs.index, lhs.generation) < std::tie(rhs.index, rhs.generation);
+        };
+        std::sort(result.operations.begin(), result.operations.end(), order);
+        std::sort(result.anchors.begin(), result.anchors.end(), order);
+        return result;
+    }
+
+    void Graph::setSemanticNodeMutationObserver(SemanticNodeMutationObserver* observer)
+    {
+        if (observer && semanticNodeObserver_ && observer != semanticNodeObserver_)
+            throw std::logic_error("Graph already has a Semantic Node mutation observer");
+        semanticNodeObserver_ = observer;
+    }
+
+    void Graph::setSemanticExchangeObserver(SemanticExchangeObserver* observer)
+    {
+        if (observer && semanticExchangeObserver_ && observer != semanticExchangeObserver_)
+            throw std::logic_error("Graph already has a semantic exchange observer");
+        semanticExchangeObserver_ = observer;
+    }
+
+    std::vector<SemanticId> Graph::replaceSemanticNodes(std::span<const SemanticId> before,
+                                                       std::span<const SemanticNodeState> after)
+    {
+        if (!semanticTree_) throw std::invalid_argument("Graph has no SemanticTree");
+        std::unordered_set<SemanticId> removed, retained;
+        for (const auto id : before) {
+            if (!semanticTree_->contains(id) || !removed.insert(id).second)
+                throw std::invalid_argument("invalid or duplicate replacement Semantic Node");
+        }
+        std::set<std::pair<SemanticPathId, std::string>> names;
+        for (const auto& state : after) {
+            if (state.id && (!removed.contains(state.id) || !retained.insert(state.id).second))
+                throw std::invalid_argument("replacement cannot overwrite an unrelated Semantic Node");
+            if (!semanticTree_->pathContains(state.parent) || state.name.empty() ||
+                (semanticTree_->namesFlattened() &&
+                 (state.parent != semanticTree_->root() || !SemanticTree::validQualifiedName(state.name))))
+                throw std::invalid_argument("replacement Semantic Node name or parent is invalid");
+            if (!names.emplace(state.parent, state.name).second)
+                throw std::invalid_argument("duplicate names in Semantic Node replacement");
+            if (const auto collision = semanticTree_->findNode(state.parent, state.name);
+                collision && !removed.contains(collision))
+                throw std::invalid_argument("replacement Semantic Node name already exists");
+            const bool flatRoot = semanticTree_->namesFlattened() && state.parent == semanticTree_->root();
+            if (!flatRoot && semanticTree_->findPath(state.parent, state.name))
+                throw std::invalid_argument("replacement Semantic Node name collides with a Path");
+            for (const auto operation : state.operations) {
+                operation.assertGraph(graphId_);
+                if (operation.generation || !store_->opAlive(operation))
+                    throw std::invalid_argument("replacement Semantic Node operation is not live");
+            }
+            for (const auto value : state.anchors) {
+                value.assertGraph(graphId_);
+                if (value.generation || !store_->valueAlive(value))
+                    throw std::invalid_argument("replacement Semantic Node anchor is not live");
+            }
+        }
+        if (semanticNodeObserver_) {
+            // Zero validates an add-only transaction before allocating its IDs.
+            semanticNodeObserver_->beforeNodeChange(0);
+            for (const auto id : before) semanticNodeObserver_->beforeNodeChange(id);
+        }
+        if (semanticExchangeObserver_) {
+            semanticExchangeObserver_->touch(0, false);
+            for (const auto id : before) semanticExchangeObserver_->touch(id, false);
+        }
+        mutableStore(false);
+        std::vector<SemanticId> result;
+        result.reserve(after.size());
+        for (const auto& state : after) {
+            const auto id = state.id ? state.id : semanticTree_->addNode(state.parent, state.name);
+            if (!state.id && semanticNodeObserver_) semanticNodeObserver_->afterNodeAdded(id);
+            if (!state.id && semanticExchangeObserver_) semanticExchangeObserver_->added(id);
+            result.push_back(id);
+        }
+        // Collect each physical entity once. Shared implementation may have many
+        // owners; removing them one Node at a time would be quadratic.
+        std::unordered_map<OperationId, std::vector<SemanticId>, OperationIdHash> operations;
+        std::unordered_map<ValueId, std::vector<SemanticId>, ValueIdHash> anchors;
+        const auto current = [&](auto& updates, auto entity, auto owners) -> std::vector<SemanticId>& {
+            auto [entry, inserted] = updates.try_emplace(entity);
+            if (inserted) for (const auto owner : owners)
+                if (!removed.contains(owner)) entry->second.push_back(owner);
+            return entry->second;
+        };
+        for (const auto id : before) {
+            for (const auto operation : semanticNodeOperations(id))
+                current(operations, operation, opSemanticIds(operation));
+            for (const auto value : semanticNodeAnchors(id))
+                current(anchors, value, valueSemanticIds(value));
+        }
+        for (std::size_t index = 0; index < after.size(); ++index) {
+            for (const auto operation : after[index].operations)
+                current(operations, operation, opSemanticIds(operation)).push_back(result[index]);
+            for (const auto value : after[index].anchors)
+                current(anchors, value, valueSemanticIds(value)).push_back(result[index]);
+        }
+        for (const auto& [operation, owners] : operations) setOpSemanticIds(operation, owners);
+        for (const auto& [value, owners] : anchors) setValueSemanticIds(value, owners);
+        for (std::size_t index = 0; index < after.size(); ++index)
+            if (after[index].id)
+                semanticTree_->renameNode(result[index], after[index].parent, after[index].name);
+        for (const auto id : before) if (!retained.contains(id)) {
+            eraseSemanticBoundaryUses(id);
+            semanticTree_->eraseNode(id);
+        }
+        if (removed.size() != retained.size() && !semanticBindings_.empty()) {
+            indexSemanticBindings();
+            for (const auto id : before) if (!retained.contains(id)) {
+                while (true) {
+                    const auto found = semanticBindingNodes_.find(id);
+                    if (found == semanticBindingNodes_.end()) break;
+                    eraseSemanticBinding(found->second.back());
+                }
+            }
+        }
+        return result;
+    }
+
+    SemanticId Graph::addSemanticNode(const SemanticNodeState& state)
+    {
+        if (state.id) throw std::invalid_argument("new Semantic Node must request a fresh ID");
+        if (state.operations.empty() && state.anchors.empty()) {
+            if (!semanticTree_) throw std::invalid_argument("Graph has no SemanticTree");
+            if (!semanticTree_->pathContains(state.parent) || state.name.empty() ||
+                (semanticTree_->namesFlattened() &&
+                 (state.parent != semanticTree_->root() || !SemanticTree::validQualifiedName(state.name))))
+                throw std::invalid_argument("replacement Semantic Node name or parent is invalid");
+            if (semanticTree_->findNode(state.parent, state.name))
+                throw std::invalid_argument("replacement Semantic Node name already exists");
+            const bool flatRoot = semanticTree_->namesFlattened() && state.parent == semanticTree_->root();
+            if (!flatRoot && semanticTree_->findPath(state.parent, state.name))
+                throw std::invalid_argument("replacement Semantic Node name collides with a Path");
+            // Empty leaves need no membership replacement or temporary name set.
+            // Refuse an inactive observer transaction before allocating an ID.
+            if (semanticNodeObserver_) semanticNodeObserver_->beforeNodeChange(0);
+            if (semanticExchangeObserver_) semanticExchangeObserver_->touch(0, false);
+            mutableStore(false);
+            const auto id = semanticTree_->addNode(state.parent, state.name);
+            if (semanticNodeObserver_) semanticNodeObserver_->afterNodeAdded(id);
+            if (semanticExchangeObserver_) semanticExchangeObserver_->added(id);
+            return id;
+        }
+        return replaceSemanticNodes({}, std::span<const SemanticNodeState>(&state, 1)).front();
+    }
+
+    void Graph::eraseSemanticNode(SemanticId id)
+    {
+        replaceSemanticNodes(std::span<const SemanticId>(&id, 1), {});
+    }
+
+    void Graph::renameSemanticNode(SemanticId id, std::string_view name)
+    {
+        if (!semanticTree_) throw std::invalid_argument("Graph has no SemanticTree");
+        const auto parent = semanticTree_->node(id).parent;
+        if (const auto collision = semanticTree_->findNode(parent, name); collision && collision != id)
+            throw std::invalid_argument("Semantic Node rename collides with another Node");
+        const bool flatRoot = semanticTree_->namesFlattened() && parent == semanticTree_->root();
+        if (!flatRoot && semanticTree_->findPath(parent, name))
+            throw std::invalid_argument("Semantic Node rename collides with a Path");
+        if (name.empty() || (semanticTree_->namesFlattened() && !SemanticTree::validQualifiedName(name)))
+            throw std::invalid_argument("invalid Semantic Node rename");
+        if (semanticNodeObserver_) semanticNodeObserver_->beforeNodeChange(id);
+        if (semanticExchangeObserver_) semanticExchangeObserver_->touch(id, false);
+        mutableStore(false);
+        semanticTree_->renameNode(id, parent, name);
+    }
+
+    std::string Graph::validateUseLists() const
+    {
+        const auto& operations = store_->operations_;
+        const auto& values = store_->values_;
+        const auto& valueUsers = store_->valueUsers_;
+        const auto fail = [](std::size_t op, std::size_t value, std::size_t index,
+                             std::string_view reason) {
+            return "use-list mismatch: op=" + std::to_string(op) + " value=" + std::to_string(value) +
+                " index=" + std::to_string(index) + ": " + std::string(reason);
+        };
+        const auto validStorage = [](const auto& range) {
+            const auto* pool = range.backingPool();
+            if (!pool) return range.empty();
+            return range.offset() <= pool->size() && range.size() <= pool->size() - range.offset();
+        };
+        if (operations.operands_.size() != operations.size() ||
+            operations.operandUseIndices_.size() != operations.size() ||
+            operations.alive_.size() != operations.size())
+            return fail(0, 0, 0, "operation columns have different lengths");
+        if (valueUsers.size() != values.size() || values.alive_.size() != values.size())
+            return fail(0, 0, 0, "value columns have different lengths");
+        for (std::size_t row = 0; row < operations.size(); ++row) {
+            const auto& operands = operations.operands_[row];
+            const auto& indices = operations.operandUseIndices_[row];
+            if (!operations.alive_[row]) {
+                if (!indices.empty()) return fail(row + 1, 0, 0, "dead operation retains operand use indices");
+                continue;
+            }
+            if (!validStorage(operands) || !validStorage(indices))
+                return fail(row + 1, 0, 0, "operand or use-index storage is out of range");
+            if (operands.size() != indices.size())
+                return fail(row + 1, 0, 0, "operand and use-index counts differ");
+            const OperationId operation{static_cast<uint32_t>(row + 1), 0, graphId_};
+            for (std::size_t index = 0; index < operands.size(); ++index) {
+                const auto value = operands[index];
+                if (value.graph != graphId_ || value.generation || !value.index || value.index > values.size())
+                    return fail(row + 1, value.index, index, "operand has an invalid ValueId");
+                if (!values.alive_[value.index - 1])
+                    return fail(row + 1, value.index, index, "operand refers to a dead value");
+                const auto& users = valueUsers[value.index - 1];
+                if (!validStorage(users)) return fail(row + 1, value.index, index, "user storage is out of range");
+                const auto slot = indices[index];
+                if (slot >= users.size()) return fail(row + 1, value.index, index, "operand use slot is out of range");
+                if (users[slot].operation != operation || users[slot].operandIndex != index)
+                    return fail(row + 1, value.index, index, "operand use slot points to a different use");
+            }
+        }
+        for (std::size_t row = 0; row < values.size(); ++row) {
+            const auto& users = valueUsers[row];
+            if (!validStorage(users)) return fail(0, row + 1, 0, "user storage is out of range");
+            if (!values.alive_[row] && !users.empty())
+                return fail(users[0].operation.index, row + 1, users[0].operandIndex, "dead value retains uses");
+            const ValueId value{static_cast<uint32_t>(row + 1), 0, graphId_};
+            for (std::size_t slot = 0; slot < users.size(); ++slot) {
+                const auto& user = users[slot];
+                const auto operation = user.operation;
+                const auto index = user.operandIndex;
+                if (operation.graph != graphId_ || operation.generation || !operation.index ||
+                    operation.index > operations.size())
+                    return fail(operation.index, row + 1, index, "use has an invalid OperationId");
+                const auto opRow = operation.index - 1;
+                if (!operations.alive_[opRow]) return fail(operation.index, row + 1, index, "use refers to a dead operation");
+                const auto& operands = operations.operands_[opRow];
+                if (index >= operands.size() || operands[index] != value)
+                    return fail(operation.index, row + 1, index, "use does not refer back to this value");
+                if (operations.operandUseIndices_[opRow][index] != slot)
+                    return fail(operation.index, row + 1, index, "use does not refer back to its slot");
+            }
+        }
+        return {};
     }
 
     std::vector<std::string> Graph::validateSemanticTree() const
@@ -4026,6 +4680,21 @@ namespace wolvrix::lib::grh
         if (forwardOps != reverseOps) errors.push_back("Node operation membership counts differ");
         if (forwardAnchors != reverseAnchors) errors.push_back("Node anchor membership counts differ");
         if (tree.namesFlattened() && !tree.isFlat()) errors.push_back("flattened tree contains internal Paths");
+        for (const auto& use : semanticBoundaryUses_) {
+            if (!use.source && !use.target) continue;
+            if (!tree.contains(use.source) || !tree.contains(use.target))
+                errors.push_back("semantic boundary refers to an invalid Node");
+            if (use.kind.empty()) errors.push_back("semantic boundary has an empty kind");
+            if (use.value && (use.value.graph != id() || !store_->valueAlive(use.value)))
+                errors.push_back("semantic boundary value is not live");
+            if (use.user && (use.user.graph != id() || !store_->opAlive(use.user)))
+                errors.push_back("semantic boundary user is not live");
+            else if (use.user && use.operandIndex != std::numeric_limits<uint32_t>::max()) {
+                const auto operands = opOperands(use.user);
+                if (use.operandIndex >= operands.size() || operands[use.operandIndex] != use.value)
+                    errors.push_back("semantic boundary operand evidence differs");
+            }
+        }
         return errors;
     }
 
@@ -4055,7 +4724,7 @@ namespace wolvrix::lib::grh
                     if (std::find(unique.begin(), unique.end(), id) == unique.end()) unique.push_back(id);
                 }
             } else {
-                std::unordered_set<SemanticId> seen;
+                slang::flat_hash_set<SemanticId, std::hash<SemanticId>> seen;
                 seen.reserve(newIds.size());
                 for (const auto id : newIds) {
                     if (!tree || !tree->contains(id)) throw std::invalid_argument("invalid Semantic Node ID");
@@ -4068,8 +4737,8 @@ namespace wolvrix::lib::grh
                 for (const auto id : unique)
                     if (std::find(oldIds.begin(), oldIds.end(), id) == oldIds.end()) result.added.push_back(id);
             } else {
-                std::unordered_set<SemanticId> oldSet(oldIds.begin(), oldIds.end());
-                std::unordered_set<SemanticId> newSet(unique.begin(), unique.end());
+                slang::flat_hash_set<SemanticId, std::hash<SemanticId>> oldSet(oldIds.begin(), oldIds.end());
+                slang::flat_hash_set<SemanticId, std::hash<SemanticId>> newSet(unique.begin(), unique.end());
                 for (const auto id : oldIds) if (!newSet.contains(id)) result.removed.push_back(id);
                 for (const auto id : unique) if (!oldSet.contains(id)) result.added.push_back(id);
             }
@@ -4084,6 +4753,20 @@ namespace wolvrix::lib::grh
         if (!ids.empty() && !builder.valueAlive(value))
             throw std::invalid_argument("Semantic Node anchor is not live");
         const auto update = prepareSemanticMembers(semanticTree(), valueSemanticIds(value), ids);
+        if (semanticNodeObserver_) {
+            for (const auto id : update.removed) semanticNodeObserver_->beforeNodeChange(id);
+            for (const auto id : update.added) semanticNodeObserver_->beforeNodeChange(id);
+        }
+        if (semanticExchangeObserver_) {
+            for (const auto id : update.removed) semanticExchangeObserver_->touch(id, false);
+            for (const auto id : update.added) semanticExchangeObserver_->touch(id, false);
+            if (!update.removed.empty() || !update.added.empty()) {
+                semanticExchangeObserver_->valueDependenciesChanged(value);
+                for (const auto& user : valueUsersSpan(value))
+                    for (const auto id : opSemanticIds(user.operation))
+                        semanticExchangeObserver_->touch(id, false);
+            }
+        }
         // Allocate before publishing either direction of the relation.
         const auto range = builder.storeSemanticIds({update.unique.data(), update.unique.size()});
         if (semanticTree_) {
@@ -4147,11 +4830,172 @@ namespace wolvrix::lib::grh
         if (!ids.empty() && !builder.opAlive(op))
             throw std::invalid_argument("Semantic Node operation is not live");
         const auto update = prepareSemanticMembers(semanticTree(), opSemanticIds(op), ids);
+        if (semanticNodeObserver_) {
+            for (const auto id : update.removed) semanticNodeObserver_->beforeNodeChange(id);
+            for (const auto id : update.added) semanticNodeObserver_->beforeNodeChange(id);
+        }
+        // Public connections read op membership only for resultless effects.
+        // Anchors and physical dependency edits notify the exchange separately.
+        if (semanticExchangeObserver_ && builder.operations_.results_[row].empty()) {
+            for (const auto id : update.removed) semanticExchangeObserver_->touch(id, false);
+            for (const auto id : update.added) semanticExchangeObserver_->touch(id, false);
+        }
         const auto range = builder.storeSemanticIds({update.unique.data(), update.unique.size()});
         if (semanticTree_) {
             semanticTree_->reserveMembers(update.added.size());
             for (const auto id : update.removed) semanticTree_->removeOperation(id, {op.index, op.generation});
             for (const auto id : update.added) semanticTree_->addOperation(id, {op.index, op.generation});
+        }
+        builder.operations_.semantics_[row] = range;
+    }
+
+    void Graph::updateOpSemanticIds(OperationId op, std::span<const SemanticId> removed,
+                                    std::span<const SemanticId> added, bool preserveOrder)
+    {
+        const std::size_t row = store_->opIndex(op);
+        if (op.generation || !store_->opAlive(op))
+            throw std::invalid_argument("Semantic Node operation is not live");
+        if (removed.empty() && added.empty()) return;
+        constexpr uint8_t Remove = 1, Add = 2, Present = 4;
+        const bool useHash = removed.size() + added.size() >= 16;
+        slang::SmallVector<std::pair<SemanticId, uint8_t>, 8> small;
+        slang::flat_hash_map<SemanticId, uint8_t, std::hash<SemanticId>> hashed;
+        if (useHash) hashed.reserve(removed.size() + added.size());
+        const auto findFlags = [&](SemanticId id) -> uint8_t* {
+            if (useHash) {
+                const auto found = hashed.find(id);
+                return found == hashed.end() ? nullptr : &found->second;
+            }
+            for (auto& entry : small) if (entry.first == id) return &entry.second;
+            return nullptr;
+        };
+        const auto flagsFor = [&](SemanticId id) -> uint8_t& {
+            if (useHash) return hashed[id];
+            if (auto* flags = findFlags(id)) return *flags;
+            small.emplace_back(id, 0);
+            return small.back().second;
+        };
+        slang::SmallVector<SemanticId, 4> uniqueRemoved, uniqueAdded, actualRemoved, actualAdded;
+        for (const auto id : removed) {
+            auto& flags = flagsFor(id);
+            if (!(flags & Remove)) uniqueRemoved.push_back(id);
+            flags |= Remove;
+        }
+        for (const auto id : added) {
+            if (!semanticTree_ || !semanticTree_->contains(id))
+                throw std::invalid_argument("invalid Semantic Node ID");
+            auto& flags = flagsFor(id);
+            if (!(flags & Add)) uniqueAdded.push_back(id);
+            flags |= Add;
+        }
+        const auto oldIds = opSemanticIds(op);
+        const auto observeChanges = [&] {
+            if (semanticNodeObserver_) {
+                for (const auto id : actualRemoved) semanticNodeObserver_->beforeNodeChange(id);
+                for (const auto id : actualAdded) semanticNodeObserver_->beforeNodeChange(id);
+            }
+            if (semanticExchangeObserver_ && store_->operations_.results_[row].empty()) {
+                for (const auto id : actualRemoved) semanticExchangeObserver_->touch(id, false);
+                for (const auto id : actualAdded) semanticExchangeObserver_->touch(id, false);
+            }
+        };
+        auto& blocks = store_->topology_->mutableOpSemanticBlocks;
+        if (!preserveOrder && (oldIds.size() >= 64 || blocks.contains(row))) {
+            auto [entry, inserted] = blocks.try_emplace(row);
+            auto& record = entry->second;
+            auto& block = record.storage;
+            const auto current = store_->operations_.semantics_[row];
+            const bool exclusive = !inserted && current.offset == block.offset && current.count <= block.count;
+            if (!exclusive || !record.slotsValid || record.slots.size() != current.count) {
+                record.slotsValid = false;
+                record.slots.clear();
+                record.slots.reserve(oldIds.size() + uniqueAdded.size());
+                for (std::size_t index = 0; index < oldIds.size(); ++index)
+                    record.slots.emplace(oldIds[index], index);
+                record.slotsValid = exclusive;
+            }
+            for (const auto id : uniqueRemoved)
+                if (!(*findFlags(id) & Add) && record.slots.contains(id)) actualRemoved.push_back(id);
+            for (const auto id : uniqueAdded)
+                if (!record.slots.contains(id)) actualAdded.push_back(id);
+            if (actualRemoved.empty() && actualAdded.empty()) return;
+            observeChanges();
+            GraphStore& builder = mutableStore();
+            if (semanticTree_) semanticTree_->reserveMembers(actualAdded.size());
+            const auto indexedSize = current.count + actualAdded.size();
+            if (indexedSize > record.slots.max_load()) {
+                record.slots.reserve(indexedSize);
+                if (indexedSize > record.slots.max_load())
+                    record.slots.rehash(record.slots.bucket_count() + 1);
+            }
+            const auto required = current.count - actualRemoved.size() + actualAdded.size();
+            auto& payload = builder.topology_->semantics;
+            if (!exclusive || required > block.count) {
+                const auto available = std::numeric_limits<uint32_t>::max() - payload.size();
+                if (std::max(required, current.count) > available)
+                    throw std::length_error("SemanticId pool capacity");
+                const auto requested = std::max<std::size_t>(128, std::max(required, current.count));
+                const auto capacity = std::min<std::size_t>(available, requested + requested / 2);
+                builder.reserveSemanticIds(capacity);
+                const auto offset = payload.size();
+                payload.resize(offset + capacity);
+                std::copy_n(payload.begin() + current.offset, current.count, payload.begin() + offset);
+                block = {offset, capacity};
+            }
+            auto count = current.count;
+            for (const auto id : actualRemoved) {
+                const auto found = record.slots.find(id);
+                const auto slot = found->second;
+                record.slots.erase(found);
+                --count;
+                if (slot != count) {
+                    const auto moved = payload[block.offset + count];
+                    payload[block.offset + slot] = moved;
+                    record.slots.find(moved)->second = slot;
+                }
+            }
+            for (const auto id : actualAdded) {
+                record.slots.emplace(id, count);
+                payload[block.offset + count++] = id;
+            }
+            record.slotsValid = true;
+            if (semanticTree_) {
+                for (const auto id : actualRemoved) semanticTree_->removeOperation(id, {op.index, op.generation});
+                for (const auto id : actualAdded) semanticTree_->addOperation(id, {op.index, op.generation});
+            }
+            builder.operations_.semantics_[row] = {block.offset, count};
+            return;
+        }
+        slang::SmallVector<SemanticId, 4> updated;
+        updated.reserve(oldIds.size() + uniqueAdded.size());
+        for (const auto id : oldIds) {
+            if (auto* flags = findFlags(id)) {
+                *flags |= Present;
+                if ((*flags & Remove) && !(*flags & Add)) {
+                    actualRemoved.push_back(id);
+                    continue;
+                }
+            }
+            updated.push_back(id);
+        }
+        for (const auto id : uniqueAdded) if (!(*findFlags(id) & Present)) {
+            updated.push_back(id);
+            actualAdded.push_back(id);
+        }
+        if (actualRemoved.empty() && actualAdded.empty()) return;
+        observeChanges();
+        GraphStore& builder = mutableStore();
+        if (semanticTree_) semanticTree_->reserveMembers(actualAdded.size());
+        if (const auto found = blocks.find(row); found != blocks.end()) {
+            found->second.slots.clear();
+            found->second.slotsValid = false;
+        }
+        const auto owners = std::span<const SemanticId>(updated.data(), updated.size());
+        const auto range = updated.size() >= 64 ? builder.storeMutableOpSemanticIds(row, owners) :
+                                                builder.storeSemanticIds(owners);
+        if (semanticTree_) {
+            for (const auto id : actualRemoved) semanticTree_->removeOperation(id, {op.index, op.generation});
+            for (const auto id : actualAdded) semanticTree_->addOperation(id, {op.index, op.generation});
         }
         builder.operations_.semantics_[row] = range;
     }
@@ -4322,9 +5166,13 @@ namespace wolvrix::lib::grh
         {
             throw std::runtime_error("Declared symbol is not in the graph symbol table");
         }
-        if (declaredSymbolSet_.insert(sym.value).second)
-        {
+        const auto [entry, inserted] = declaredSymbolSlots_.try_emplace(sym.value, declaredSymbols_.size());
+        if (!inserted) return;
+        try {
             declaredSymbols_.push_back(sym);
+        } catch (...) {
+            declaredSymbolSlots_.erase(entry);
+            throw;
         }
     }
 
@@ -4340,16 +5188,14 @@ namespace wolvrix::lib::grh
         {
             throw std::runtime_error("Declared symbol is not in the graph symbol table");
         }
-        if (declaredSymbolSet_.erase(sym.value) == 0)
-        {
-            return false;
-        }
-        auto it = std::remove_if(declaredSymbols_.begin(), declaredSymbols_.end(),
-                                 [&](SymbolId entry) { return entry == sym; });
-        if (it != declaredSymbols_.end())
-        {
-            declaredSymbols_.erase(it, declaredSymbols_.end());
-        }
+        const auto found = declaredSymbolSlots_.find(sym.value);
+        if (found == declaredSymbolSlots_.end()) return false;
+        const auto slot = found->second;
+        const auto moved = declaredSymbols_.back();
+        declaredSymbols_[slot] = moved;
+        declaredSymbols_.pop_back();
+        if (slot < declaredSymbols_.size()) declaredSymbolSlots_.at(moved.value) = slot;
+        declaredSymbolSlots_.erase(found);
         return true;
     }
 
@@ -4358,7 +5204,7 @@ namespace wolvrix::lib::grh
         owner_->touch();
         compacted_ = false;
         declaredSymbols_.clear();
-        declaredSymbolSet_.clear();
+        declaredSymbolSlots_.clear();
     }
 
     bool Graph::isDeclaredSymbol(SymbolId sym) const noexcept
@@ -4367,7 +5213,7 @@ namespace wolvrix::lib::grh
         {
             return false;
         }
-        return declaredSymbolSet_.find(sym.value) != declaredSymbolSet_.end();
+        return declaredSymbolSlots_.contains(sym.value);
     }
 
     std::span<const SymbolId> Graph::declaredSymbols() const noexcept
@@ -4482,12 +5328,17 @@ namespace wolvrix::lib::grh
         if (compacted_) return;
         owner_->touch();
         compacted_ = false;
-        if (!semanticBindings_.empty()) {
+        if (!semanticBindings_.empty() || !semanticBoundaryUses_.empty()) {
             std::unordered_map<uint32_t, uint32_t> values;
             std::unordered_map<uint32_t, uint32_t> operations;
             for (const auto& binding : semanticBindings_) {
                 if (binding.value) values.emplace(binding.value.index, 0);
                 if (binding.operation) operations.emplace(binding.operation.index, 0);
+            }
+            for (const auto &use : semanticBoundaryUses_) {
+                if (!use.source || !use.target) continue;
+                if (use.value) values.emplace(use.value.index, 0);
+                if (use.user) operations.emplace(use.user.index, 0);
             }
             uint32_t next = 0;
             for (const auto value : this->values()) {
@@ -4503,9 +5354,16 @@ namespace wolvrix::lib::grh
                 if (binding.value) binding.value.index = values.at(binding.value.index);
                 if (binding.operation) binding.operation.index = operations.at(binding.operation.index);
             }
+            for (auto &use : semanticBoundaryUses_) {
+                if (!use.source || !use.target) continue;
+                if (use.value) use.value.index = values.at(use.value.index);
+                if (use.user) use.user.index = operations.at(use.user.index);
+            }
+            semanticBoundaryIndexMask_ = 0;
             semanticBindingIndexValid_ = false;
             semanticBindingValues_.clear();
             semanticBindingOps_.clear();
+            semanticBindingNodes_.clear();
         }
         store_->compact();
         if (semanticTree_) {
@@ -5158,36 +6016,122 @@ namespace wolvrix::lib::grh
                 count > std::numeric_limits<uint32_t>::max() - base)
                 throw std::length_error("block payload pool capacity");
         };
-        capacity(target.int64Payload_.size(), input.int64Payload_.size());
-        capacity(target.doublePayload_.size(), input.doublePayload_.size());
-        capacity(target.bitPayload_.size(), input.bitPayload_.size());
-        capacity(target.stringListPayload_.size(), input.stringListPayload_.size());
-        const auto ints = target.int64Payload_.share(input.int64Payload_);
-        const auto doubles = target.doublePayload_.share(input.doublePayload_);
-        const auto bits = target.bitPayload_.share(input.bitPayload_);
-        const auto strings = target.stringListPayload_.size();
-        input.stringListPayload_.forEachSegment([&](std::size_t, std::span<const uint32_t> ids) {
-            target.stringListPayload_.appendGenerated(ids.size(), [&](std::size_t i) { return remapString(ids[i]); });
-        });
-        context.attributes_.resize(input.attrKeys_.size());
-        for (std::size_t i = 1; i < context.attributes_.size(); ++i) {
+        const bool compactSource = source.frozen();
+        std::size_t liveAttributes = input.attrKeys_.size() - 1;
+        if (compactSource) {
+            std::vector<GraphPayload::RecordId>().swap(context.attributeIndices_);
+        } else {
+            context.attributeIndices_.assign(input.attrKeys_.size(), 0);
+            liveAttributes = 0;
+            for (const auto operation : source.operations()) {
+                for (const auto id : input.operations_.attrs_[operation.index - 1]) {
+                    auto& index = context.attributeIndices_.at(id);
+                    if (!id) throw std::invalid_argument("invalid source attribute record");
+                    if (!index) { index = 1; ++liveAttributes; }
+                }
+            }
+        }
+        context.attributes_.resize(liveAttributes + 1);
+        struct Coverage {
+            std::size_t end = 0;
+            bool complete = true;
+            void include(GraphPayload::Slice slice, std::size_t size) {
+                if (slice.offset > size || slice.count > size - slice.offset)
+                    throw std::out_of_range("block payload slice is out of range");
+                if (!slice.count) return;
+                if (slice.offset > end) complete = false;
+                end = std::max(end, static_cast<std::size_t>(slice.offset) + slice.count);
+            }
+            bool covers(std::size_t size) const noexcept { return complete && end == size; }
+        };
+        Coverage intCoverage, doubleCoverage, bitCoverage, stringCoverage;
+        std::size_t dense = 0;
+        for (std::size_t i = 1; i < input.attrKeys_.size(); ++i) {
+            if (!compactSource && !context.attributeIndices_[i]) continue;
+            ++dense;
+            if (!compactSource) context.attributeIndices_[i] = static_cast<uint32_t>(dense);
             auto record = input.attribute(static_cast<GraphPayload::RecordId>(i));
             record.key = remapString(record.key);
-            std::size_t base = 0;
             switch (record.kind) {
             case AttrValueKind::String: record.payload = remapString(static_cast<uint32_t>(record.payload)); break;
-            case AttrValueKind::BoolList: base = bits; break;
-            case AttrValueKind::IntList: base = ints; break;
-            case AttrValueKind::DoubleList: base = doubles; break;
-            case AttrValueKind::StringList: base = strings; break;
+            case AttrValueKind::BoolList:
+                bitCoverage.include({record.slice.offset, static_cast<uint32_t>((static_cast<uint64_t>(record.slice.count) + 63) / 64)},
+                    input.bitPayload_.size());
+                break;
+            case AttrValueKind::IntList: intCoverage.include(record.slice, input.int64Payload_.size()); break;
+            case AttrValueKind::DoubleList: doubleCoverage.include(record.slice, input.doublePayload_.size()); break;
+            case AttrValueKind::StringList: stringCoverage.include(record.slice, input.stringListPayload_.size()); break;
             default: break;
             }
-            if (record.kind == AttrValueKind::BoolList || record.kind == AttrValueKind::IntList ||
-                record.kind == AttrValueKind::DoubleList || record.kind == AttrValueKind::StringList) {
-                record.slice.offset += static_cast<uint32_t>(base);
-                record.payload = record.slice.offset | (static_cast<uint64_t>(record.slice.count) << 32);
+            context.attributes_[dense] = record;
+        }
+        if (liveAttributes + 1 == input.attrKeys_.size())
+            std::vector<GraphPayload::RecordId>().swap(context.attributeIndices_);
+
+        // A compact or otherwise fully referenced pool keeps the existing
+        // shared-buffer fast path. Raw builders import only referenced slices;
+        // equal source slices share one relocation, including across instances.
+        const bool allInts = intCoverage.covers(input.int64Payload_.size());
+        const bool allDoubles = doubleCoverage.covers(input.doublePayload_.size());
+        const bool allBits = bitCoverage.covers(input.bitPayload_.size());
+        const bool allStrings = stringCoverage.covers(input.stringListPayload_.size());
+        if (allInts) capacity(target.int64Payload_.size(), input.int64Payload_.size());
+        if (allDoubles) capacity(target.doublePayload_.size(), input.doublePayload_.size());
+        if (allBits) capacity(target.bitPayload_.size(), input.bitPayload_.size());
+        if (allStrings) capacity(target.stringListPayload_.size(), input.stringListPayload_.size());
+        const auto ints = allInts ? target.int64Payload_.share(input.int64Payload_) : 0;
+        const auto doubles = allDoubles ? target.doublePayload_.share(input.doublePayload_) : 0;
+        const auto bits = allBits ? target.bitPayload_.share(input.bitPayload_) : 0;
+        const auto strings = target.stringListPayload_.size();
+        if (allStrings) input.stringListPayload_.forEachSegment([&](std::size_t, std::span<const uint32_t> ids) {
+            target.stringListPayload_.appendGenerated(ids.size(), [&](std::size_t i) { return remapString(ids[i]); });
+        });
+        std::unordered_map<uint64_t, uint32_t> intSlices, doubleSlices, bitSlices, stringSlices;
+        const auto relocateSlice = [&](const auto& from, auto& to, auto& slices, GraphPayload::Slice slice) {
+            if (!slice.count) return uint32_t{0};
+            const uint64_t key = slice.offset | (static_cast<uint64_t>(slice.count) << 32);
+            const auto [found, inserted] = slices.try_emplace(key);
+            if (inserted) {
+                capacity(to.size(), slice.count);
+                found->second = static_cast<uint32_t>(to.append(from.slice(slice.offset, slice.count)));
             }
-            context.attributes_[i] = record;
+            return found->second;
+        };
+        for (std::size_t i = 1; i < context.attributes_.size(); ++i) {
+            auto& record = context.attributes_[i];
+            uint32_t offset = 0;
+            switch (record.kind) {
+            case AttrValueKind::BoolList:
+                offset = allBits ? static_cast<uint32_t>(bits + record.slice.offset) :
+                    relocateSlice(input.bitPayload_, target.bitPayload_, bitSlices,
+                        GraphPayload::Slice{record.slice.offset, static_cast<uint32_t>((static_cast<uint64_t>(record.slice.count) + 63) / 64)});
+                break;
+            case AttrValueKind::IntList:
+                offset = allInts ? static_cast<uint32_t>(ints + record.slice.offset) :
+                    relocateSlice(input.int64Payload_, target.int64Payload_, intSlices, record.slice);
+                break;
+            case AttrValueKind::DoubleList:
+                offset = allDoubles ? static_cast<uint32_t>(doubles + record.slice.offset) :
+                    relocateSlice(input.doublePayload_, target.doublePayload_, doubleSlices, record.slice);
+                break;
+            case AttrValueKind::StringList:
+                if (allStrings) offset = static_cast<uint32_t>(strings + record.slice.offset);
+                else if (record.slice.count) {
+                    const auto key = record.slice.offset | (static_cast<uint64_t>(record.slice.count) << 32);
+                    const auto [found, inserted] = stringSlices.try_emplace(key);
+                    if (inserted) {
+                        const auto ids = input.stringListPayload_.slice(record.slice.offset, record.slice.count);
+                        capacity(target.stringListPayload_.size(), ids.size());
+                        found->second = static_cast<uint32_t>(target.stringListPayload_.appendGenerated(ids.size(),
+                            [&](std::size_t index) { return remapString(ids[index]); }));
+                    }
+                    offset = found->second;
+                }
+                break;
+            default: continue;
+            }
+            record.slice.offset = offset;
+            record.payload = offset | (static_cast<uint64_t>(record.slice.count) << 32);
         }
         context.source_ = source.store_;
         context.target_ = store_;
@@ -5196,22 +6140,9 @@ namespace wolvrix::lib::grh
         context.sourceMutation_ = source.mutationEpoch_;
         context.prepared_ = true;
 
-        locations.records_.resize(input.srcLocs_.size());
-        for (GraphPayload::RecordId id = 1; id < input.srcLocs_.size(); ++id) {
-            auto record = input.srcLoc(id);
-            record.file = remapString(record.file);
-            record.origin = remapString(record.origin);
-            record.pass = remapString(record.pass);
-            record.note = remapString(record.note);
-            if (const auto found = target.srcLocIds_.find(record); found != target.srcLocIds_.end()) {
-                locations.records_[id] = found->second;
-                continue;
-            }
-            const auto mapped = static_cast<GraphPayload::RecordId>(target.srcLocs_.size());
-            target.srcLocs_.push_back(record);
-            target.srcLocIds_.emplace(record, mapped);
-            locations.records_[id] = mapped;
-        }
+        // Source locations are imported on the actual live value/op copy.
+        // Records belonging only to erased or overwritten rows never migrate.
+        locations.records_.clear();
         locations.source_ = source.store_;
         locations.target_ = store_;
         locations.sourceEpoch_ = source.srcLocEpoch_;
@@ -5262,7 +6193,7 @@ namespace wolvrix::lib::grh
             auto to = target.operations_[targetOps[i].index - 1];
             to.attrs.bindSlice(ids, sliceBase + position, from.attrs.size());
             for (auto id : from.attrs) {
-                const auto& record = context.attributes_.at(id);
+                const auto& record = context.attribute(id);
                 target.attrKeys_[base + position] = record.key;
                 target.attrTags_[base + position] = record.kind;
                 target.attrPayloads_[base + position] = record.payload;
@@ -5342,7 +6273,6 @@ namespace wolvrix::lib::grh
             executor.submit([&, range] {
                 const auto& block = *range.block;
                 const auto& input = *block.source->store_;
-                const auto& prototypes = block.context->attributes_;
                 std::size_t position = 0;
                 auto& ids = target.topology_->attrs;
                 for (std::size_t i = 0; i < block.sourceOps.size(); ++i) {
@@ -5350,7 +6280,7 @@ namespace wolvrix::lib::grh
                     auto to = target.operations_[block.targetOps[i].index - 1];
                     to.attrs.bindSlice(ids, range.sliceBase + position, from.attrs.size());
                     for (auto id : from.attrs) {
-                        const auto& record = prototypes.at(id);
+                        const auto& record = block.context->attribute(id);
                         const auto destination = range.recordBase + position;
                         target.attrKeys_[destination] = record.key;
                         target.attrTags_[destination] = record.kind;
@@ -5497,48 +6427,54 @@ namespace wolvrix::lib::grh
     SymbolId Graph::valueSymbol(ValueId id) const noexcept
     {
         if (id.graph != graphId_ || !id.index || id.index > store_->values_.size()) return SymbolId::invalid();
-        const auto data = store_->values_[id.index - 1];
-        return data.alive ? data.symbol : SymbolId::invalid();
+        const auto& values = store_->values_;
+        const auto row = id.index - 1;
+        return values.alive_[row] ? values.symbol_[row] : SymbolId::invalid();
     }
 
 
     SymbolId Graph::operationSymbol(OperationId id) const noexcept
     {
         if (id.graph != graphId_ || !id.index || id.index > store_->operations_.size()) return SymbolId::invalid();
-        const auto data = store_->operations_[id.index - 1];
-        return data.alive ? data.symbol : SymbolId::invalid();
+        const auto& operations = store_->operations_;
+        const auto row = id.index - 1;
+        return operations.alive_[row] ? operations.symbol_[row] : SymbolId::invalid();
     }
 
 
     int32_t Graph::valueWidth(ValueId id) const
     {
-        const auto data = store_->values_.at(store_->valueIndex(id));
-        if (!data.alive) throw std::runtime_error("ValueId refers to erased value");
-        return data.width;
+        const auto row = store_->valueIndex(id);
+        const auto& values = store_->values_;
+        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
+        return values.width_[row];
     }
 
 
     bool Graph::valueSigned(ValueId id) const
     {
-        const auto data = store_->values_.at(store_->valueIndex(id));
-        if (!data.alive) throw std::runtime_error("ValueId refers to erased value");
-        return data.isSigned;
+        const auto row = store_->valueIndex(id);
+        const auto& values = store_->values_;
+        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
+        return values.isSigned_[row];
     }
 
 
     ValueType Graph::valueType(ValueId id) const
     {
-        const auto data = store_->values_.at(store_->valueIndex(id));
-        if (!data.alive) throw std::runtime_error("ValueId refers to erased value");
-        return data.type;
+        const auto row = store_->valueIndex(id);
+        const auto& values = store_->values_;
+        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
+        return values.type_[row];
     }
 
 
     std::span<const int64_t> Graph::valueShape(ValueId id) const
     {
-        const auto data = store_->values_.at(store_->valueIndex(id));
-        if (!data.alive) throw std::runtime_error("ValueId refers to erased value");
-        return data.shape;
+        const auto row = store_->valueIndex(id);
+        const auto& values = store_->values_;
+        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
+        return values.pools_->shapes.shape(values.shape_[row]);
     }
 
 
@@ -5553,65 +6489,73 @@ namespace wolvrix::lib::grh
 
     bool Graph::valueIsInput(ValueId id) const
     {
-        const auto data = store_->values_.at(store_->valueIndex(id));
-        if (!data.alive) throw std::runtime_error("ValueId refers to erased value");
-        return data.isInput;
+        const auto row = store_->valueIndex(id);
+        const auto& values = store_->values_;
+        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
+        return values.isInput_[row];
     }
 
 
     bool Graph::valueIsOutput(ValueId id) const
     {
-        const auto data = store_->values_.at(store_->valueIndex(id));
-        if (!data.alive) throw std::runtime_error("ValueId refers to erased value");
-        return data.isOutput;
+        const auto row = store_->valueIndex(id);
+        const auto& values = store_->values_;
+        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
+        return values.isOutput_[row];
     }
 
 
     bool Graph::valueIsInout(ValueId id) const
     {
-        const auto data = store_->values_.at(store_->valueIndex(id));
-        if (!data.alive) throw std::runtime_error("ValueId refers to erased value");
-        return data.isInout;
+        const auto row = store_->valueIndex(id);
+        const auto& values = store_->values_;
+        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
+        return values.isInout_[row];
     }
 
 
     OperationId Graph::valueDef(ValueId id) const
     {
-        const auto data = store_->values_.at(store_->valueIndex(id));
-        if (!data.alive) throw std::runtime_error("ValueId refers to erased value");
-        return data.definingOp;
+        const auto row = store_->valueIndex(id);
+        const auto& values = store_->values_;
+        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
+        return values.definingOp_[row];
     }
 
 
     std::optional<SrcLoc> Graph::valueSrcLoc(ValueId id) const
     {
-        const auto data = store_->values_.at(store_->valueIndex(id));
-        if (!data.alive) throw std::runtime_error("ValueId refers to erased value");
-        return store_->srcLocValue(data.srcLoc);
+        const auto row = store_->valueIndex(id);
+        const auto& values = store_->values_;
+        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
+        return store_->srcLocValue(values.srcLoc_[row]);
     }
 
 
     OperationKind Graph::opKind(OperationId id) const
     {
-        const auto data = store_->operations_.at(store_->opIndex(id));
-        if (!data.alive) throw std::runtime_error("OperationId refers to erased operation");
-        return data.kind;
+        const auto row = store_->opIndex(id);
+        const auto& operations = store_->operations_;
+        if (!operations.alive_[row]) throw std::runtime_error("OperationId refers to erased operation");
+        return operations.kind_[row];
     }
 
 
     std::span<const ValueId> Graph::opOperands(OperationId id) const
     {
-        const auto data = store_->operations_.at(store_->opIndex(id));
-        if (!data.alive) throw std::runtime_error("OperationId refers to erased operation");
-        return data.operands;
+        const auto row = store_->opIndex(id);
+        const auto& operations = store_->operations_;
+        if (!operations.alive_[row]) throw std::runtime_error("OperationId refers to erased operation");
+        return operations.operands_[row];
     }
 
 
     std::span<const ValueId> Graph::opResults(OperationId id) const
     {
-        const auto data = store_->operations_.at(store_->opIndex(id));
-        if (!data.alive) throw std::runtime_error("OperationId refers to erased operation");
-        return data.results;
+        const auto row = store_->opIndex(id);
+        const auto& operations = store_->operations_;
+        if (!operations.alive_[row]) throw std::runtime_error("OperationId refers to erased operation");
+        return operations.results_[row];
     }
 
 
@@ -5619,16 +6563,18 @@ namespace wolvrix::lib::grh
 
     AttrRange Graph::opAttrRange(OperationId id) const
     {
-        const auto data = store_->operations_.at(store_->opIndex(id));
-        if (!data.alive) throw std::runtime_error("OperationId refers to erased operation");
-        return AttrRange(store_.get(), data.attrs);
+        const auto row = store_->opIndex(id);
+        const auto& operations = store_->operations_;
+        if (!operations.alive_[row]) throw std::runtime_error("OperationId refers to erased operation");
+        return AttrRange(store_.get(), operations.attrs_[row]);
     }
 
     std::optional<SrcLoc> Graph::opSrcLoc(OperationId id) const
     {
-        const auto data = store_->operations_.at(store_->opIndex(id));
-        if (!data.alive) throw std::runtime_error("OperationId refers to erased operation");
-        return store_->srcLocValue(data.srcLoc);
+        const auto row = store_->opIndex(id);
+        const auto& operations = store_->operations_;
+        if (!operations.alive_[row]) throw std::runtime_error("OperationId refers to erased operation");
+        return store_->srcLocValue(operations.srcLoc_[row]);
     }
 
 
@@ -5728,8 +6674,16 @@ namespace wolvrix::lib::grh
 
     void Graph::insertOperand(OperationId op, std::size_t index, ValueId value)
     {
+        observeSemanticErase(op);
         GraphStore &builder = mutableStore();
         builder.insertOperand(op, index, value);
+        indexSemanticBoundaryUses(BoundaryOperationIndex);
+        if (const auto found = semanticBoundaryOperations_.find(op.index); found != semanticBoundaryOperations_.end())
+            for (const auto position : found->second) {
+                auto& use = semanticBoundaryUses_[position];
+                if (use.source && use.user == op && use.operandIndex != std::numeric_limits<uint32_t>::max() &&
+                    use.operandIndex >= index) ++use.operandIndex;
+            }
     }
 
     void Graph::insertResult(OperationId op, std::size_t index, ValueId value)
@@ -5740,8 +6694,42 @@ namespace wolvrix::lib::grh
 
     void Graph::replaceOperand(OperationId op, std::size_t index, ValueId value)
     {
+        observeSemanticErase(op);
+        const auto operands = opOperands(op);
+        if (index >= operands.size()) throw std::runtime_error("Operand index out of range");
         GraphStore &builder = mutableStore();
         builder.replaceOperand(op, index, value);
+        indexSemanticBoundaryUses(BoundaryOperationIndex);
+        if (const auto found = semanticBoundaryOperations_.find(op.index); found != semanticBoundaryOperations_.end())
+            for (const auto position : found->second) {
+                auto& use = semanticBoundaryUses_[position];
+                if (!use.source || use.user != op || use.operandIndex != index || use.value == value) continue;
+                if ((semanticBoundaryIndexMask_ & BoundaryValueIndex) && use.value)
+                    eraseIndexedRow(semanticBoundaryValues_, semanticBoundaryValueSlots_, use.value.index, position);
+                use.value = value;
+                if ((semanticBoundaryIndexMask_ & BoundaryValueIndex) && use.value)
+                    appendIndexedRow(semanticBoundaryValues_, semanticBoundaryValueSlots_, use.value.index, position);
+            }
+    }
+
+    void Graph::replaceOperands(OperationId op, std::span<const ValueId> values)
+    {
+        slang::SmallVector<ValueId, 4> replacements;
+        replacements.append(values.begin(), values.end());
+        const auto oldCount = opOperands(op).size();
+        observeSemanticErase(op);
+        GraphStore& builder = mutableStore();
+        builder.replaceOperands(op, std::span<const ValueId>{replacements.data(), replacements.size()});
+        indexSemanticBoundaryUses(BoundaryOperationIndex);
+        if (const auto found = semanticBoundaryOperations_.find(op.index); found != semanticBoundaryOperations_.end()) {
+            const auto positions = found->second;
+            for (const auto position : positions) {
+                auto& use = semanticBoundaryUses_[position];
+                if (!use.source || use.user != op || use.operandIndex == std::numeric_limits<uint32_t>::max()) continue;
+                if (use.operandIndex < oldCount) eraseSemanticBoundaryUse(position);
+                else use.operandIndex -= static_cast<uint32_t>(oldCount);
+            }
+        }
     }
 
     void Graph::guardShapeAlias(ValueId from, ValueId to, std::string_view api)
@@ -5771,9 +6759,15 @@ namespace wolvrix::lib::grh
         if (sameValueType(current, value)) redirectSemanticBindings(current, value);
     }
 
+    void Graph::replaceImplementationResult(OperationId op, std::size_t index, ValueId value)
+    {
+        mutableStore().replaceResult(op, index, value);
+    }
+
     void Graph::replaceAllUses(ValueId from, ValueId to)
     {
         guardShapeAlias(from, to, "replaceAllUses");
+        observeSemanticErase(from);
         GraphStore &builder = mutableStore();
         builder.replaceAllUses(from, to);
         mergeValueSemanticIds(to, from);
@@ -5814,8 +6808,21 @@ namespace wolvrix::lib::grh
 
     bool Graph::eraseOperand(OperationId op, std::size_t index)
     {
+        observeSemanticErase(op);
         GraphStore &builder = mutableStore();
-        return builder.eraseOperand(op, index);
+        const bool erased = builder.eraseOperand(op, index);
+        if (!erased) return false;
+        indexSemanticBoundaryUses(BoundaryOperationIndex);
+        if (const auto found = semanticBoundaryOperations_.find(op.index); found != semanticBoundaryOperations_.end()) {
+            const auto positions = found->second;
+            for (const auto position : positions) {
+                auto& use = semanticBoundaryUses_[position];
+                if (!use.source || use.user != op || use.operandIndex == std::numeric_limits<uint32_t>::max()) continue;
+                if (use.operandIndex == index) eraseSemanticBoundaryUse(position);
+                else if (use.operandIndex > index) --use.operandIndex;
+            }
+        }
+        return true;
     }
 
     bool Graph::eraseResult(OperationId op, std::size_t index)
@@ -5824,8 +6831,52 @@ namespace wolvrix::lib::grh
         return builder.eraseResult(op, index);
     }
 
+    void Graph::observeSemanticErase(OperationId operation, std::span<const ValueId> replacements)
+    {
+        if ((!semanticNodeObserver_ && !semanticExchangeObserver_) || !store_->opAlive(operation)) return;
+        const auto observe = [&](SemanticId id) {
+            if (semanticNodeObserver_) semanticNodeObserver_->beforeNodeChange(id);
+            if (semanticExchangeObserver_) semanticExchangeObserver_->touch(id, false);
+        };
+        // Observer refusal must precede physical deletion and use redirection.
+        // Result/consumer owners can differ from the deleted operation's owners.
+        for (const auto id : opSemanticIds(operation)) observe(id);
+        if (semanticExchangeObserver_) {
+            indexSemanticBoundaryUses(BoundaryOperationIndex);
+            if (const auto found = semanticBoundaryOperations_.find(operation.index); found != semanticBoundaryOperations_.end())
+                for (const auto index : found->second) {
+                    const auto& use = semanticBoundaryUses_[index];
+                    if (use.source && use.target && use.user == operation) observe(use.target);
+                }
+        }
+        for (const auto value : opResults(operation)) {
+            if (semanticExchangeObserver_) semanticExchangeObserver_->valueDependenciesChanged(value);
+            for (const auto id : valueSemanticIds(value)) observe(id);
+            if (!replacements.empty()) {
+                for (const auto& user : valueUsersSpan(value))
+                    for (const auto id : opSemanticIds(user.operation)) observe(id);
+            }
+        }
+        for (const auto value : replacements)
+            for (const auto id : valueSemanticIds(value)) observe(id);
+    }
+
+    void Graph::observeSemanticErase(ValueId value)
+    {
+        if ((!semanticNodeObserver_ && !semanticExchangeObserver_) || !store_->valueAlive(value)) return;
+        const auto observe = [&](SemanticId id) {
+            if (semanticNodeObserver_) semanticNodeObserver_->beforeNodeChange(id);
+            if (semanticExchangeObserver_) semanticExchangeObserver_->touch(id, false);
+        };
+        if (semanticExchangeObserver_) semanticExchangeObserver_->valueDependenciesChanged(value);
+        for (const auto id : valueSemanticIds(value)) observe(id);
+        for (const auto& user : valueUsersSpan(value))
+            for (const auto id : opSemanticIds(user.operation)) observe(id);
+    }
+
     bool Graph::eraseOp(OperationId op)
     {
+        observeSemanticErase(op);
         GraphStore &builder = mutableStore();
         SymbolId declaredSymbol;
         if (builder.opAlive(op))
@@ -5858,6 +6909,7 @@ namespace wolvrix::lib::grh
         {
             guardShapeAlias(results[i], replacementResults[i], "eraseOp");
         }
+        observeSemanticErase(op, replacementResults);
         GraphStore &builder = mutableStore();
         SymbolId declaredSymbol;
         if (builder.opAlive(op))
@@ -5886,6 +6938,7 @@ namespace wolvrix::lib::grh
 
     bool Graph::eraseOpUnchecked(OperationId op)
     {
+        observeSemanticErase(op);
         GraphStore &builder = mutableStore();
         SymbolId declaredSymbol;
         if (builder.opAlive(op))
@@ -5910,6 +6963,7 @@ namespace wolvrix::lib::grh
 
     bool Graph::eraseValue(ValueId value)
     {
+        observeSemanticErase(value);
         GraphStore &builder = mutableStore();
         SymbolId declaredSymbol;
         if (builder.valueAlive(value))
@@ -5934,6 +6988,7 @@ namespace wolvrix::lib::grh
 
     bool Graph::eraseValueUnchecked(ValueId value)
     {
+        observeSemanticErase(value);
         GraphStore &builder = mutableStore();
         SymbolId declaredSymbol;
         if (builder.valueAlive(value))
@@ -6020,7 +7075,7 @@ namespace wolvrix::lib::grh
         const auto importString = [&](GraphPayload::StringId sourceId) {
             if (!sourceId) return GraphPayload::StringId{0};
             if (context.blockStrings_ && sourceId < context.blockStrings_->size())
-                return (*context.blockStrings_)[sourceId];
+                if (const auto mapped = (*context.blockStrings_)[sourceId]) return mapped;
             if (const auto found = context.strings_.find(sourceId); found != context.strings_.end())
                 return found->second;
             const auto targetId = store_->internString(source.store_->string(sourceId));
@@ -6244,6 +7299,8 @@ namespace wolvrix::lib::grh
             writer.writeValue(static_cast<int64_t>(tree.root()));
             writer.writeProperty("namesFlattened");
             writer.writeValue(tree.namesFlattened());
+            writer.writeProperty("nextNodeId");
+            writer.writeValue(static_cast<int64_t>(tree.nextNodeId()));
             writer.writeProperty("paths");
             writer.startArray();
             for (const auto id : tree.pathIds()) {
@@ -6285,6 +7342,20 @@ namespace wolvrix::lib::grh
                 writer.startArray();
                 for (const auto ref : refs) writer.writeValue(static_cast<int64_t>(ref));
                 writer.endArray();
+                writer.endObject();
+            }
+            writer.endArray();
+            writer.writeProperty("boundaryUses");
+            writer.startArray();
+            for (const auto &use : semanticBoundaryUses_) {
+                if (!use.source || !use.target) continue;
+                writer.startObject();
+                writer.writeProperty("source"); writer.writeValue(static_cast<int64_t>(use.source));
+                writer.writeProperty("target"); writer.writeValue(static_cast<int64_t>(use.target));
+                writer.writeProperty("value"); writer.writeValue(static_cast<int64_t>(use.value ? valueLocalId(use.value) : 0));
+                writer.writeProperty("user"); writer.writeValue(static_cast<int64_t>(use.user ? operationLocalId(use.user) : 0));
+                writer.writeProperty("operandIndex"); writer.writeValue(static_cast<int64_t>(use.operandIndex));
+                writer.writeProperty("kind"); writer.writeValue(use.kind);
                 writer.endObject();
             }
             writer.endArray();
@@ -6525,7 +7596,7 @@ namespace wolvrix::lib::grh
     void Graph::reserveDeclaredSymbolCapacity(std::size_t count)
     {
         declaredSymbols_.reserve(count);
-        declaredSymbolSet_.reserve(count);
+        declaredSymbolSlots_.reserve(count);
     }
 
     void Graph::reserveValueCapacity(std::size_t count)
@@ -6622,7 +7693,7 @@ namespace wolvrix::lib::grh
     std::span<const ValueUser> Graph::valueUsersSpan(ValueId id) const noexcept
     {
         if (id.graph != graphId_ || !id.index || id.index > store_->valueUsers_.size()) return {};
-        if (!store_->values_[id.index - 1].alive) return {};
+        if (!store_->values_.alive_[id.index - 1]) return {};
         return store_->valueUsers_[id.index - 1];
     }
 

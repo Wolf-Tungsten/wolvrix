@@ -1056,6 +1056,140 @@ namespace
         return 0;
     }
 
+    int liveBlockImportPayload()
+    {
+        for (const bool compactSource : {false, true})
+        for (const bool parallel : {false, true}) {
+            Design sources, targets;
+            auto& source = sources.createGraph("source");
+            const auto deadValue = source.createValue(8, false);
+            const auto dead = source.createOperation(OperationKind::kConstant);
+            source.addResult(dead, deadValue);
+            source.setAttr(dead, "discarded-ints", std::vector<int64_t>(256, 31));
+            source.setAttr(dead, "discarded-doubles", std::vector<double>(256, 3.5));
+            source.setAttr(dead, "discarded-bits", std::vector<bool>(256, true));
+            source.setAttr(dead, "discarded-strings", std::vector<std::string>(256, "discarded-dead-list"));
+            source.setOpAndValueSrcLocView(dead, deadValue,
+                SrcLocView(SrcLoc{"discarded-dead-location.fir", 1, 1, 1, 2}));
+            if (!source.eraseOp(dead) || !source.eraseValue(deadValue))
+                return fail("live payload fixture did not create erased source slots");
+            const auto a = source.createValue(source.internSymbol("a"), 8, false);
+            const auto b = source.createValue(source.internSymbol("b"), 8, false);
+            const auto c = source.createValue(source.internSymbol("c"), 8, false);
+            const auto first = source.createOperation(OperationKind::kNot, source.internSymbol("first"));
+            const auto second = source.createOperation(OperationKind::kNot, source.internSymbol("second"));
+            source.addOperand(first, a); source.addResult(first, b);
+            source.addOperand(second, b); source.addResult(second, c);
+            for (int i = 0; i < 32; ++i) {
+                source.setAttr(first, "strings", std::vector<std::string>(32, "discarded-overwrite-" + std::to_string(i)));
+                source.setOpSrcLoc(first, SrcLoc{"discarded-overwrite-location.fir", static_cast<uint32_t>(i + 1), 1});
+            }
+            source.setAttr(first, "bool", true);
+            source.setAttr(first, "int", int64_t{-3});
+            source.setAttr(first, "double", 2.5);
+            source.setAttr(first, "string", std::string("kept-string"));
+            source.setAttr(first, "bits", std::vector<bool>(65, true));
+            source.setAttr(first, "ints", std::vector<int64_t>{1, 2, 3});
+            source.setAttr(first, "doubles", std::vector<double>{1.5, -2.5});
+            source.setAttr(first, "strings", std::vector<std::string>{"kept-list", "", "kept-list"});
+            source.setAttr(first, "empty-bits", std::vector<bool>{});
+            source.setAttr(first, "empty-ints", std::vector<int64_t>{});
+            source.setAttr(first, "empty-doubles", std::vector<double>{});
+            source.setAttr(first, "empty-strings", std::vector<std::string>{});
+            for (const auto key : {"bits", "ints", "doubles", "strings"}) {
+                const auto value = source.opAttrRange(first).find(key)->value();
+                source.setAttrView(first, std::string(key) + "-alias", value);
+            }
+            std::vector<std::pair<std::string, AttrValueView>> aliases;
+            for (const auto attr : source.opAttrRange(first)) aliases.emplace_back(attr.key(), attr.value());
+            for (const auto& [key, value] : aliases) source.setAttrView(second, key, value);
+            const SrcLoc firstLoc{"kept-location.fir", 41, 2, 41, 8, "firrtl", "ingest", "first"};
+            const SrcLoc secondLoc{"kept-location.fir", 42, 2, 42, 8, "firrtl", "ingest", "second"};
+            source.setOpAndValueSrcLocView(first, b, SrcLocView(firstLoc));
+            source.setOpAndValueSrcLocView(second, c, SrcLocView(secondLoc));
+            if (compactSource) source.compact();
+            const auto sourceStats = source.payloadStats();
+            const std::vector<ValueId> sourceValues(source.values().begin(), source.values().end());
+            const std::vector<OperationId> sourceOps(source.operations().begin(), source.operations().end());
+            auto& target = targets.createGraph("target");
+            Graph::BlockImportContext payload;
+            Graph::SrcLocImportContext provenance;
+            target.prepareBlockImport(source, payload, provenance);
+            const auto prepared = payload.stats();
+            const auto liveAttributes = source.opAttrRange(sourceOps[0]).size() + source.opAttrRange(sourceOps[1]).size();
+            if (prepared.liveAttributes != liveAttributes || prepared.historicalAttributes != sourceStats.attributes ||
+                (compactSource ? prepared.indexEntries != 0 : prepared.indexEntries != sourceStats.attributes + 1))
+                return fail("block import retained historical full attribute records or lost its compact identity fast path");
+            const auto beforeReuse = target.payloadStats();
+            target.prepareBlockImport(source, payload, provenance);
+            const auto reused = target.payloadStats();
+            if (beforeReuse.strings != reused.strings || beforeReuse.stringListPayload != reused.stringListPayload ||
+                beforeReuse.int64Payload != reused.int64Payload || reused.srcLocs != 0)
+                return fail("reused payload import repeated preparation or eagerly copied source locations");
+            std::array<std::array<OperationId, 2>, 2> copies;
+            for (std::size_t instance = 0; instance < copies.size(); ++instance) {
+                std::vector<SymbolId> valueSymbols, opSymbols;
+                for (const auto value : sourceValues)
+                    valueSymbols.push_back(target.internSymbol("u" + std::to_string(instance) + "$" +
+                        std::string(source.symbolText(source.valueSymbol(value)))));
+                for (const auto operation : sourceOps)
+                    opSymbols.push_back(target.internSymbol("u" + std::to_string(instance) + "$" +
+                        std::string(source.symbolText(source.operationSymbol(operation)))));
+                std::array<ValueId, 3> values;
+                target.appendValueBlock(source, sourceValues, valueSymbols, values, provenance);
+                target.appendOperationBlock(source, sourceOps, opSymbols, copies[instance], provenance);
+                const std::array<uint32_t, 3> offsets{0, 1, 2};
+                const std::array<ValueId, 2> operands{values[0], values[1]}, results{values[1], values[2]};
+                target.setOperationBlockEdges(copies[instance], offsets, operands, offsets, results);
+                if (parallel) {
+                    detail::BlockExecutor executor(4);
+                    const std::array<Graph::OperationBlockImport, 1> blocks{{
+                        {&source, sourceOps, copies[instance], &payload}}};
+                    target.appendOperationBlocksAttributes(blocks, executor);
+                } else target.appendOperationBlockAttributes(source, sourceOps, copies[instance], payload);
+                for (std::size_t i = 0; i < sourceOps.size(); ++i) {
+                    const auto expected = source.opAttrRange(sourceOps[i]);
+                    const auto actual = target.opAttrRange(copies[instance][i]);
+                    if (expected.size() != actual.size()) return fail("live block import changed attribute count");
+                    auto found = actual.begin();
+                    for (const auto attr : expected) {
+                        if ((*found).key() != attr.key() || !((*found).value() == attr.value()))
+                            return fail("live block import changed attribute order, variant or list contents");
+                        ++found;
+                    }
+                }
+                if (!sameSrcLoc(target.opSrcLoc(copies[instance][0]), firstLoc) ||
+                    !sameSrcLoc(target.valueSrcLoc(values[1]), firstLoc) ||
+                    !sameSrcLoc(target.opSrcLoc(copies[instance][1]), secondLoc))
+                    return fail("lazy live location import changed shared value/op provenance");
+            }
+            target.rebuildUseLists();
+            const auto after = target.payloadStats();
+            if (after.srcLocs != 2 || after.attributes != 2 * liveAttributes ||
+                (!compactSource && (after.int64Payload != 3 || after.doublePayload != 2 ||
+                    after.bitWords != 2 || after.stringListPayload != 3)))
+                return fail("raw block import copied dead, overwritten or duplicate list/source-location payload");
+            for (uint32_t id = 1; id <= after.strings; ++id)
+                if (target.payloadStore().string(id).starts_with("discarded-"))
+                    return fail("raw block import interned text reachable only from historical payload");
+            if (source.values().size() != sourceValues.size() || source.operations().size() != sourceOps.size() ||
+                source.values().front() != sourceValues.front() || source.operations().front() != sourceOps.front() ||
+                source.payloadStats().attributes != sourceStats.attributes || source.frozen() != compactSource)
+                return fail("live block import changed source slots or payload records");
+            if (!compactSource) {
+                const auto firstInts = target.opAttrRange(copies[0][0]).find("ints")->value().asIntList();
+                const auto aliasInts = target.opAttrRange(copies[1][1]).find("ints-alias")->value().asIntList();
+                if (firstInts.data() != aliasInts.data())
+                    return fail("live slice relocation lost alias ownership across attributes and instances");
+            }
+            sources.deleteGraph("source");
+            if (target.opAttrRange(copies[1][1]).find("strings")->value().asStringList()[0] != "kept-list" ||
+                !sameSrcLoc(target.opSrcLoc(copies[1][0]), firstLoc) || !target.validateUseLists().empty())
+                return fail("destroyed raw source invalidated live payload or location ownership");
+        }
+        return 0;
+    }
+
     int blockImportOwnership()
     {
         Design sourceDesign, expectedDesign, actualDesign;
@@ -1582,6 +1716,7 @@ int main()
         if (sharedSymbolPayloadStrings() != 0) return 1;
         if (symbolPayloadStateTransitions() != 0) return 1;
         if (cachedSourceLocationImports() != 0) return 1;
+        if (liveBlockImportPayload() != 0) return 1;
         if (blockImportOwnership() != 0) return 1;
         if (compactPackedRanges() != 0) return 1;
         if (shapeSubspanImport() != 0) return 1;

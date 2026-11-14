@@ -1181,4 +1181,331 @@ namespace wolvrix::lib::transform
         if (impl_) impl_->finish();
     }
 
+    namespace
+    {
+        std::string semanticNodeBody(const grh::SemanticNodeState& state)
+        {
+            std::ostringstream out;
+            out << "{\"id\":" << state.id << ",\"parent\":" << state.parent << ",\"name\":";
+            quoted(out, state.name);
+            const auto members = [&](const auto& values) {
+                out << '[';
+                bool first = true;
+                for (const auto value : values) {
+                    if (!first) out << ',';
+                    first = false;
+                    out << "{\"id\":" << value.index << ",\"generation\":" << value.generation << '}';
+                }
+                out << ']';
+            };
+            out << ",\"operations\":";
+            members(state.operations);
+            out << ",\"anchors\":";
+            members(state.anchors);
+            out << '}';
+            return out.str();
+        }
+
+        std::string semanticTreeBody(const grh::SemanticTree* tree)
+        {
+            if (!tree) return "null";
+            std::ostringstream out;
+            out << "{\"sourceUnit\":";
+            quoted(out, tree->sourceUnit());
+            out << ",\"circuit\":";
+            quoted(out, tree->circuit());
+            out << ",\"namesFlattened\":" << (tree->namesFlattened() ? "true" : "false")
+                << ",\"paths\":[";
+            bool first = true;
+            for (const auto id : tree->pathIds()) {
+                if (!first) out << ',';
+                first = false;
+                out << "{\"id\":" << id << ",\"parent\":" << tree->pathEntry(id).parent << ",\"name\":";
+                quoted(out, tree->pathName(id));
+                out << '}';
+            }
+            out << "]}";
+            return out.str();
+        }
+    }
+
+    struct SemanticNodeEvolution::Impl final : grh::SemanticNodeMutationObserver
+    {
+        struct Snapshot {
+            uint64_t offset = 0, length = 0;
+        };
+        grh::Graph& graph;
+        std::ofstream out;
+        std::fstream spool;
+        std::filesystem::path spoolPath;
+        std::vector<Snapshot> expected;
+        std::map<grh::SemanticId, std::optional<grh::SemanticNodeState>> pending;
+        std::unordered_set<grh::SemanticId> forced;
+        std::string reason, treeContext;
+        uint64_t spoolBytes = 0, beforeCount = 0, liveCount = 0, eventCount = 0;
+        bool active = false, finished = false, observing = false;
+
+        Impl(grh::Graph& source, const std::string& path, const std::string& pass,
+             const std::string& inputSha256) : graph(source)
+        {
+            if (!inputSha256.empty() && (inputSha256.size() != 64 ||
+                !std::all_of(inputSha256.begin(), inputSha256.end(), [](unsigned char ch) {
+                    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+                }))) throw std::invalid_argument("Semantic Node trace input SHA256 must have 64 hex digits");
+            const std::filesystem::path target(path);
+            if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
+            out.open(target, std::ios::trunc);
+            if (!out) throw std::runtime_error("cannot open Semantic Node evolution trace");
+            spoolPath = path + ".node-cache";
+            spool.open(spoolPath, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
+            if (!spool) throw std::runtime_error("cannot open Semantic Node replay cache");
+            treeContext = semanticTreeBody(graph.semanticTree());
+            out << "{\"record\":\"header\",\"schema\":\"wolvrix.semantic-node-evolution.v1\","
+                   "\"engine\":\"grh\",\"pass\":";
+            quoted(out, pass);
+            out << ",\"graph\":";
+            quoted(out, graph.symbol());
+            out << ",\"inventoryScope\":\"semantic-nodes\",\"implicitIdentity\":true,"
+                   "\"replayContract\":\"semantic-node-replace.v1\","
+                   "\"replayScope\":\"node-identity-name-membership\","
+                   "\"replayExcluded\":[\"operation-and-value-payloads\"],\"tree\":" << treeContext;
+            if (!inputSha256.empty()) {
+                out << ",\"inputIdentity\":{\"sha256\":";
+                quoted(out, inputSha256);
+                out << ",\"authority\":\"caller\"}";
+            }
+            out << "}\n";
+            if (const auto* tree = graph.semanticTree()) {
+                expected.resize(tree->nodeCapacity());
+                for (const auto id : tree->nodeIds()) {
+                    const auto body = semanticNodeBody(graph.semanticNodeState(id));
+                    out << "{\"record\":\"node\",\"stage\":\"before\",\"state\":" << body << "}\n";
+                    save(id, body);
+                    ++beforeCount;
+                }
+            }
+            liveCount = beforeCount;
+            check();
+            graph.setSemanticNodeMutationObserver(this);
+            observing = true;
+        }
+
+        ~Impl() override
+        {
+            if (observing) graph.setSemanticNodeMutationObserver(nullptr);
+            spool.close();
+            std::error_code ignored;
+            if (!spoolPath.empty()) std::filesystem::remove(spoolPath, ignored);
+        }
+
+        void check()
+        {
+            if (!out || !spool) throw std::runtime_error("cannot write Semantic Node evolution evidence");
+        }
+
+        std::string saved(grh::SemanticId id)
+        {
+            if (id >= expected.size() || !expected[id].length) return {};
+            const auto snapshot = expected[id];
+            std::string body(static_cast<std::size_t>(snapshot.length), '\0');
+            spool.clear();
+            spool.seekg(static_cast<std::streamoff>(snapshot.offset));
+            spool.read(body.data(), static_cast<std::streamsize>(body.size()));
+            if (!spool) throw std::runtime_error("cannot read Semantic Node replay cache");
+            return body;
+        }
+
+        void save(grh::SemanticId id, const std::string& body)
+        {
+            if (id >= expected.size()) expected.resize(static_cast<std::size_t>(id) + 1);
+            spool.clear();
+            spool.seekp(static_cast<std::streamoff>(spoolBytes));
+            spool.write(body.data(), static_cast<std::streamsize>(body.size()));
+            if (!spool) throw std::runtime_error("cannot write Semantic Node replay cache");
+            expected[id] = {spoolBytes, body.size()};
+            spoolBytes += body.size();
+        }
+
+        void begin(std::string why)
+        {
+            if (finished || active) throw std::logic_error("Semantic Node edit transaction is already active or finished");
+            if (why.empty()) throw std::invalid_argument("Semantic Node edit reason is empty");
+            reason = std::move(why);
+            active = true;
+        }
+
+        void beforeNodeChange(grh::SemanticId id) override
+        {
+            if (!active || finished) throw std::logic_error("Semantic Node change requires an active edit transaction");
+            if (!id || pending.contains(id)) return;
+            const auto state = graph.semanticNodeState(id);
+            if (semanticNodeBody(state) != saved(id))
+                throw std::logic_error("Semantic Node changed without an edit transaction");
+            pending.emplace(id, state);
+        }
+
+        void afterNodeAdded(grh::SemanticId id) override
+        {
+            if (!active || finished) throw std::logic_error("Semantic Node add requires an active edit transaction");
+            if (pending.contains(id) || !saved(id).empty())
+                throw std::logic_error("Semantic Node add reused an existing identity");
+            pending.emplace(id, std::nullopt);
+        }
+
+        void touch(grh::SemanticId id)
+        {
+            beforeNodeChange(id);
+            if (id) forced.insert(id);
+        }
+
+        void commit()
+        {
+            if (!active || finished) throw std::logic_error("Semantic Node commit requires an active edit transaction");
+            std::vector<std::pair<grh::SemanticId, std::string>> before, after;
+            const auto* tree = graph.semanticTree();
+            for (const auto& [id, state] : pending) {
+                const auto oldBody = state ? semanticNodeBody(*state) : std::string{};
+                const auto newBody = tree && tree->contains(id) ? semanticNodeBody(graph.semanticNodeState(id)) : std::string{};
+                if (oldBody == newBody && !forced.contains(id)) continue;
+                if (saved(id) != oldBody) throw std::logic_error("Semantic Node replacement precondition differs");
+                if (!oldBody.empty()) before.emplace_back(id, oldBody);
+                if (!newBody.empty()) after.emplace_back(id, newBody);
+            }
+            if (!before.empty() || !after.empty()) {
+                out << "{\"record\":\"event\",\"seq\":" << ++eventCount << ",\"action\":";
+                quoted(out, before.empty() ? "add" : after.empty() ? "delete" : "replace");
+                out << ",\"reason\":";
+                quoted(out, reason);
+                const auto bodies = [&](const auto& rows) {
+                    out << '[';
+                    for (std::size_t index = 0; index < rows.size(); ++index) {
+                        if (index) out << ',';
+                        out << rows[index].second;
+                    }
+                    out << ']';
+                };
+                out << ",\"before\":";
+                bodies(before);
+                out << ",\"after\":";
+                bodies(after);
+                out << "}\n";
+                for (const auto& [id, body] : before) expected[id] = {};
+                for (const auto& [id, body] : after) save(id, body);
+                liveCount = liveCount - before.size() + after.size();
+                check();
+            }
+            abort();
+        }
+
+        void abort() noexcept
+        {
+            pending.clear();
+            forced.clear();
+            reason.clear();
+            active = false;
+        }
+
+        void finish()
+        {
+            if (finished || active) throw std::logic_error("Semantic Node trace completion requires no active transaction");
+            if (semanticTreeBody(graph.semanticTree()) != treeContext)
+                throw std::logic_error("Semantic Node trace does not support unrecorded Path edits");
+            uint64_t afterCount = 0;
+            if (const auto* tree = graph.semanticTree()) for (const auto id : tree->nodeIds()) {
+                const auto body = semanticNodeBody(graph.semanticNodeState(id));
+                if (saved(id) != body) throw std::logic_error("Semantic Node after inventory is not explained by native edits");
+                out << "{\"record\":\"node\",\"stage\":\"after\",\"state\":" << body << "}\n";
+                ++afterCount;
+            }
+            if (afterCount != liveCount)
+                throw std::logic_error("Semantic Node deletion is not explained by native edits");
+            out << "{\"record\":\"footer\",\"complete\":true,\"replayComplete\":true,\"beforeCount\":"
+                << beforeCount << ",\"afterCount\":" << afterCount << ",\"eventCount\":" << eventCount << "}\n";
+            out.flush();
+            check();
+            graph.setSemanticNodeMutationObserver(nullptr);
+            observing = false;
+            finished = true;
+        }
+    };
+
+    SemanticNodeEvolution::SemanticNodeEvolution(grh::Graph& graph, const std::string& path,
+                                                 const std::string& pass, const std::string& inputSha256,
+                                                 bool publicPassScope)
+        : graph_(&graph), pass_(pass), publicPassScope_(publicPassScope)
+    {
+        if (!path.empty()) impl_ = std::make_unique<Impl>(graph, path, pass, inputSha256);
+    }
+
+    SemanticNodeEvolution::~SemanticNodeEvolution() { abortPublicPass(); }
+    void SemanticNodeEvolution::abortPublicPass() noexcept
+    {
+        if (publicPassObserver_ && graph_->semanticExchangeObserver() == publicPassObserver_)
+            publicPassObserver_->abort();
+        publicPassObserver_ = nullptr;
+    }
+    void SemanticNodeEvolution::begin(std::string reason)
+    {
+        auto* exchange = graph_->semanticExchangeObserver();
+        if (publicPassObserver_ && exchange != publicPassObserver_)
+            throw std::logic_error("public SemanticNode pass observer changed during a transaction");
+        if (exchange && (!publicPassScope_ || !publicPassObserver_)) {
+            exchange->begin(pass_, publicPassScope_ ? "complete-pass:" + pass_ : reason);
+            if (publicPassScope_) publicPassObserver_ = exchange;
+        }
+        try { if (impl_) impl_->begin(std::move(reason)); }
+        catch (...) {
+            if (publicPassScope_) abortPublicPass();
+            else if (exchange) exchange->abort();
+            throw;
+        }
+    }
+    void SemanticNodeEvolution::touch(grh::SemanticId id)
+    {
+        if (auto* exchange = graph_->semanticExchangeObserver()) exchange->touch(id, true);
+        if (impl_) impl_->touch(id);
+    }
+    void SemanticNodeEvolution::touchOperation(grh::OperationId operation, bool forcePublicTouch)
+    {
+        if (!impl_ && !graph_->semanticExchangeObserver()) return;
+        const auto ids = graph_->opSemanticIds(operation);
+        for (const auto id : ids) {
+            if (auto* exchange = graph_->semanticExchangeObserver()) exchange->touch(id, forcePublicTouch);
+            // Preserve the legacy JSONL recorder's explicit implementation-touch semantics.
+            if (impl_) impl_->touch(id);
+        }
+    }
+    void SemanticNodeEvolution::lineage(grh::SemanticId before, grh::SemanticId after,
+                                        std::span<const int64_t> coordinates)
+    {
+        if (auto* exchange = graph_->semanticExchangeObserver()) exchange->lineage(before, after, coordinates);
+    }
+    void SemanticNodeEvolution::commit()
+    {
+        if (impl_) impl_->commit();
+        if (!publicPassScope_)
+            if (auto* exchange = graph_->semanticExchangeObserver()) exchange->commit();
+    }
+    void SemanticNodeEvolution::abort() noexcept
+    {
+        if (impl_) impl_->abort();
+        if (publicPassScope_) abortPublicPass();
+        else if (auto* exchange = graph_->semanticExchangeObserver()) exchange->abort();
+    }
+    void SemanticNodeEvolution::finish()
+    {
+        if (impl_) impl_->finish();
+        if (publicPassScope_) {
+            if (!publicPassObserver_) return;
+            auto* exchange = graph_->semanticExchangeObserver();
+            if (exchange != publicPassObserver_)
+                throw std::logic_error("public SemanticNode pass observer changed during a transaction");
+            exchange->commitFinal();
+            publicPassObserver_ = nullptr;
+            exchange->boundary(pass_, pass_);
+            return;
+        }
+        if (auto* exchange = graph_->semanticExchangeObserver()) exchange->boundary(pass_, pass_);
+    }
+
 } // namespace wolvrix::lib::transform

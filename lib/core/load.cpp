@@ -1079,7 +1079,8 @@ namespace wolvrix::lib::load
             for (const auto &[key, ignored] : object) {
                 (void)ignored;
                 if (key != "sourceUnit" && key != "circuit" && key != "rootPath" &&
-                    key != "namesFlattened" && key != "paths" && key != "nodes")
+                    key != "namesFlattened" && key != "nextNodeId" && key != "paths" && key != "nodes" &&
+                    key != "boundaryUses")
                     throw std::runtime_error("Unknown SemanticTree v5 field: " + key);
             }
             const auto parseId = [](const JsonValue &entry, std::string_view context, bool allowZero = false) {
@@ -1143,7 +1144,11 @@ namespace wolvrix::lib::load
                 if (const auto anchors = node.find("anchors"); anchors != node.end())
                     (void)anchors->second.asArray("semanticTree.node.anchors");
             }
-            graph.semanticTree()->setNamesFlattened(object.at("namesFlattened").asBool("semanticTree.namesFlattened"));
+            auto& tree = *graph.semanticTree();
+            const auto next = object.find("nextNodeId");
+            tree.setNextNodeId(next == object.end() ? tree.nextNodeId() :
+                              parseId(next->second, "semanticTree.nextNodeId"));
+            tree.setNamesFlattened(object.at("namesFlattened").asBool("semanticTree.namesFlattened"));
         }
 
     } // namespace
@@ -1218,9 +1223,10 @@ namespace wolvrix::lib::load
                 for (const auto& [name, entry] : declared->second.asObject("graph.dialects"))
                 {
                     const auto supported = wolvrix::lib::grh::dialectVersion(name);
-                    if (!supported || entry.asInt("dialect version") != *supported)
+                    const auto version = entry.asInt("dialect version");
+                    if (!supported || (version != *supported && !(name == "grh" && version == 2)))
                         throw std::runtime_error("Unsupported GRH dialect/version: " + name);
-                    dialects.emplace(name, *supported);
+                    dialects.emplace(name, static_cast<uint32_t>(version));
                 }
             }
             if (!dialects.contains("grh"))
@@ -1850,6 +1856,9 @@ namespace wolvrix::lib::load
                     }
 
                     const auto* descriptor = wolvrix::lib::grh::findOpDescriptor(*kind);
+                    if (descriptor->dialect == "grh" && descriptor->version > dialects.at("grh"))
+                        throw std::runtime_error("Operation requires newer GRH dialect version: " +
+                                                 std::string(descriptor->name));
                     if (descriptor->dialect != "grh" && !dialects.contains(std::string(descriptor->dialect)))
                         throw std::runtime_error("Dialect operation requires an explicit format/dialect version");
 
@@ -1996,6 +2005,10 @@ namespace wolvrix::lib::load
                             opsLocMs += toMillis(now - opLocStart);
                         }
                     }
+                    if (*kind == OperationKind::kArrayUpdate) {
+                        const auto problem = wolvrix::lib::grh::verifyOpDescriptor(graph, opId);
+                        if (!problem.empty()) throw std::runtime_error("Invalid kArrayUpdate: " + problem);
+                    }
                     ++opsCount;
                     if (progressStep > 0 && (opsCount % progressStep) == 0)
                     {
@@ -2059,6 +2072,25 @@ namespace wolvrix::lib::load
                 for (const auto value : graph.values()) {
                     collect(valueHeads, value.index);
                     if (!ids.empty()) graph.setValueSemanticIds(value, ids);
+                }
+                const auto &treeObject = tree->second.asObject("semanticTree");
+                if (const auto references = treeObject.find("boundaryUses"); references != treeObject.end()) {
+                    for (const auto &entry : references->second.asArray("semanticTree.boundaryUses")) {
+                        const auto &reference = entry.asObject("semanticTree.boundaryUses[]");
+                        wolvrix::lib::grh::SemanticBoundaryUse use;
+                        use.source = parseLocalId(reference.at("source"), "boundaryUse.source");
+                        use.target = parseLocalId(reference.at("target"), "boundaryUse.target");
+                        if (reference.at("value").asInt("boundaryUse.value") != 0)
+                            use.value = parseValueRef(reference.at("value"), "boundaryUse.value");
+                        if (reference.at("user").asInt("boundaryUse.user") != 0)
+                            use.user = parseOperationRef(reference.at("user"), "boundaryUse.user");
+                        const auto operand = reference.at("operandIndex").asInt("boundaryUse.operandIndex");
+                        if (operand < 0 || static_cast<uint64_t>(operand) > std::numeric_limits<uint32_t>::max())
+                            throw std::runtime_error("boundaryUse.operandIndex is outside uint32");
+                        use.operandIndex = static_cast<uint32_t>(operand);
+                        use.kind = reference.at("kind").asString("boundaryUse.kind");
+                        graph.addSemanticBoundaryUse(std::move(use));
+                    }
                 }
                 const auto errors = graph.validateSemanticTree();
                 if (!errors.empty()) throw std::runtime_error("Invalid SemanticTree: " + errors.front());

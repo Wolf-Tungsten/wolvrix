@@ -28,8 +28,12 @@ void aggregateAndClocks(const std::string& name) {
     if (name == "masked") firrtl_memory_test::maskTrace(check);
     else if (name == "chirrtl") firrtl_memory_test::chirrtlTrace(check);
     else firrtl_memory_test::multiClockTrace(check);
+    if (name == "chirrtl") {
+        requireArrayUpdateConversionRejected(restored, name);
+        return;
+    }
     const auto workload = std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "memory/workload.hpp";
-    std::string driver = "#include \"model/grhsim_top.hpp\"\n#include \"" + workload.string() + "\"\nint main(){for(int epoch=0;epoch<3;++epoch){GrhSIM_top m;m.init();firrtl_memory_test::" + (name == "masked" ? "maskTrace" : name == "chirrtl" ? "chirrtlTrace" : "multiClockTrace") + "([&](const auto& inputs,const auto& expected){\n";
+    std::string driver = "#include \"model/grhsim_top.hpp\"\n#include \"" + workload.string() + "\"\nint main(){for(int epoch=0;epoch<3;++epoch){GrhSIM_top m;m.init();firrtl_memory_test::" + (name == "masked" ? "maskTrace" : "multiClockTrace") + "([&](const auto& inputs,const auto& expected){\n";
     for (const auto& port : restored.findGraph("top")->inputPorts()) {
         driver += "if(const auto v=inputs.find(\"" + port.name + "\");v!=inputs.end()) {";
         if (port.name == "data__DOT__a" || port.name == "mask__DOT__a") {

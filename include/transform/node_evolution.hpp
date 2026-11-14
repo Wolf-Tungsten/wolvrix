@@ -11,6 +11,41 @@
 namespace wolvrix::lib::transform
 {
 
+    // Native add/delete/replace evidence for the real SemanticTree leaf Nodes.
+    // Callers open a reasoned transaction around an actual IR rewrite. Graph's
+    // membership setters and Node edits capture its affected Nodes automatically.
+    class SemanticNodeEvolution
+    {
+    public:
+        // A public pass scope defers its connection commit until finish();
+        // legacy Node evidence still records each reasoned transaction.
+        SemanticNodeEvolution(grh::Graph& graph, const std::string& path,
+                              const std::string& pass, const std::string& inputSha256 = {},
+                              bool publicPassScope = false);
+        ~SemanticNodeEvolution();
+        SemanticNodeEvolution(const SemanticNodeEvolution&) = delete;
+        SemanticNodeEvolution& operator=(const SemanticNodeEvolution&) = delete;
+        bool enabled() const noexcept { return static_cast<bool>(impl_); }
+        void begin(std::string reason);
+        void touch(grh::SemanticId id);
+        void touchOperation(grh::OperationId operation, bool forcePublicTouch = true);
+        void lineage(grh::SemanticId before, grh::SemanticId after,
+                     std::span<const int64_t> coordinates = {});
+        void commit();
+        // The caller restores the actual IR and membership before aborting.
+        void abort() noexcept;
+        void cancel() noexcept { abort(); }
+        void finish();
+    private:
+        struct Impl;
+        void abortPublicPass() noexcept;
+        std::unique_ptr<Impl> impl_;
+        grh::Graph* graph_ = nullptr;
+        std::string pass_;
+        bool publicPassScope_ = false;
+        grh::SemanticExchangeObserver* publicPassObserver_ = nullptr;
+    };
+
     // Optional native evidence. The recorder does not infer rewrite reasons.
     class GraphEvolutionTrace
     {

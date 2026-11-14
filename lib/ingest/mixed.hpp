@@ -3,11 +3,9 @@
 
 #include "ingest/ingest.hpp"
 
-#include <unordered_set>
-
 namespace wolvrix::lib::ingest {
 namespace detail {
-std::unordered_set<const grh::Graph*> compactablePrefixSources(const grh::Design& design);
+IngestResult completePipeline(IngestResult result, const IngestRequest& request);
 }
 IngestResult readMixedSources(const IngestRequest& request);
 IngestResult readSpecializedSources(const IngestRequest& request, const ModuleSpecialization& specialization);

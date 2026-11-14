@@ -1,0 +1,284 @@
+#include "firrtl_test_fixture.hpp"
+#include "../transform/grhsim_oracle.hpp"
+#include "emit/grhsim/cpu-st-cpp.hpp"
+#include "emit/system_verilog.hpp"
+
+#include <array>
+
+namespace {
+using namespace firrtl_test;
+
+std::vector<grh::OperationId> updates(const grh::Graph& graph) {
+    std::vector<grh::OperationId> result;
+    for (const auto operation : graph.operations())
+        if (graph.opKind(operation) == OperationKind::kArrayUpdate) result.push_back(operation);
+    return result;
+}
+
+std::vector<int64_t> indexCounts(const grh::Graph& graph, grh::OperationId operation) {
+    return std::get<std::vector<int64_t>>(*graph.getOperation(operation).attr("indexCounts"));
+}
+
+void mixedRanksAndFinalConnectivity() {
+    auto result = text("array-update-mixed-ranks", R"FIR(    input base : UInt<4>[3][2]
+    input other : UInt<4>[3][2]
+    input rowData : UInt<4>[3]
+    input i : UInt<3>
+    input j : UInt<3>
+    input en : UInt<1>
+    input whole : UInt<1>
+    input data : UInt<4>
+    output out : UInt<4>[3][2]
+    output first : UInt<4>
+    wire w : UInt<4>[3][2]
+    node observed = w[0][0]
+    connect w, base
+    connect w[i][j], data
+    when en : connect w[i], rowData
+    when whole : connect w, other
+    connect w[1][2], UInt<4>(9)
+    connect out, w
+    connect first, observed
+)FIR");
+    require(result.success(), diagnostics(result));
+    auto& graph = *result.design->findGraph("top");
+    const auto operations = updates(graph);
+    require(operations.size() == 1, "one driver did not publish one multi-update operation");
+    require(indexCounts(graph, operations[0]) == std::vector<int64_t>({2, 1, 0, 2}),
+            "mixed-rank update order or whole-array group was lost");
+    require(count(graph, OperationKind::kShl) == 0 && count(graph, OperationKind::kMul) == 0,
+            "dynamic array write still lowered to packed offset/shift operations");
+    const auto owners = graph.opSemanticIds(operations[0]);
+    require(owners.size() == 1 && graph.semanticTree()->path(owners[0]) ==
+            std::vector<std::string>({"top", "w"}), "batched update has the wrong Node owner");
+    require(graph.validateSemanticTree().empty(), "batched update invalidated Node membership");
+    run(*result.design, std::make_unique<tx::GrhVerifyPass>());
+    auto restored = roundTrip(*result.design);
+    for (const auto* candidate : {&graph, restored.findGraph("top")}) {
+        Oracle oracle(*candidate);
+        grhsim_test::Oracle sharedOracle(*candidate);
+        for (unsigned i = 0; i < 4; ++i) for (unsigned j = 0; j < 5; ++j)
+            for (unsigned en = 0; en < 2; ++en) for (unsigned whole = 0; whole < 2; ++whole) {
+                constexpr uint64_t base = 0x654321, other = 0x987654, row = 0xfed;
+                std::array<unsigned, 6> elements;
+                for (unsigned cell = 0; cell < elements.size(); ++cell)
+                    elements[cell] = (base >> (4 * cell)) & 15;
+                if (i < 2 && j < 3) elements[3 * i + j] = 11;
+                if (en && i < 2) for (unsigned cell = 0; cell < 3; ++cell)
+                    elements[3 * i + cell] = (row >> (4 * cell)) & 15;
+                if (whole) for (unsigned cell = 0; cell < elements.size(); ++cell)
+                    elements[cell] = (other >> (4 * cell)) & 15;
+                elements[5] = 9;
+                uint64_t expected = 0;
+                for (unsigned cell = 0; cell < elements.size(); ++cell)
+                    expected |= uint64_t(elements[cell]) << (4 * cell);
+                const std::map<std::string, uint64_t> inputs{{"base", base}, {"other", other},
+                    {"rowData", row}, {"i", i}, {"j", j}, {"en", en}, {"whole", whole}, {"data", 11}};
+                require(oracle.output("out", inputs) == expected, "ordered multidimensional updates differ");
+                require(oracle.output("first", inputs) == elements[0],
+                        "a textual early wire read observed an intermediate update snapshot");
+                const auto shared = sharedOracle.eval(inputs);
+                require(slang::SVInt::fromString(shared.outputs.at("out")).as<uint64_t>() == expected &&
+                        slang::SVInt::fromString(shared.outputs.at("first")).as<uint64_t>() == elements[0],
+                        "independent shared oracle disagrees on ordered multidimensional updates");
+            }
+    }
+}
+
+void wideIndexAndSingleBatch() {
+    auto wide = text("array-update-wide-index", R"FIR(    input a : UInt<4>[2]
+    input i : UInt<80>
+    input d : UInt<4>
+    output y : UInt<4>[2]
+    connect y, a
+    connect y[i], d
+)FIR");
+    require(wide.success(), diagnostics(wide));
+    auto& graph = *wide.design->findGraph("top");
+    const auto operations = updates(graph);
+    require(operations.size() == 1, "a single update did not use the common operation");
+    const auto operands = graph.opOperands(operations[0]);
+    require(graph.valueWidth(operands[2]) == 80 && !graph.valueSigned(operands[2]),
+            "dynamic update truncated or signed its index");
+    run(*wide.design, std::make_unique<tx::GrhVerifyPass>());
+
+    std::string body = "    input a : UInt<4>[2]\n    input i : UInt<1>\n"
+        "    input d : UInt<4>\n    output y : UInt<4>[2]\n    connect y, a\n";
+    for (unsigned update = 0; update < 128; ++update) body += "    connect y[i], d\n";
+    auto many = text("array-update-one-batch", body);
+    require(many.success(), diagnostics(many));
+    const auto& batched = *many.design->findGraph("top");
+    const auto batches = updates(batched);
+    require(batches.size() == 1 && indexCounts(batched, batches[0]).size() == 128,
+            "consecutive updates materialized intermediate array values");
+    require(batched.opOperands(batches[0]).size() == 1 + 128 * 3,
+            "batched operands contain copied update prefixes");
+
+    auto overwritten = text("array-update-whole-overwrite", R"FIR(    input a : UInt<4>[2]
+    input b : UInt<4>[2]
+    input i : UInt<2>
+    input d : UInt<4>
+    output y : UInt<4>[2]
+    connect y, a
+    connect y[i], d
+    connect y, b
+)FIR");
+    require(overwritten.success(), diagnostics(overwritten));
+    const auto& replaced = *overwritten.design->findGraph("top");
+    require(updates(replaced).empty(), "whole overwrite retained an obsolete dynamic-write boundary");
+    Oracle replacement(replaced);
+    require(replacement.output("y", {{"a", 0x21}, {"b", 0x43}, {"i", 0}, {"d", 15}}) == 0x43,
+            "whole overwrite failed to retire earlier pending updates");
+}
+
+void chirrtlMaskAndData() {
+    auto result = text("array-update-mport-mask", R"FIR(    input clk : Clock
+    input addr : UInt<1>
+    input lane : UInt<3>
+    input en : UInt<1>
+    input fixed : UInt<1>
+    input data : UInt<4>
+    cmem m : UInt<4>[3][2]
+    write mport w = m[addr], clk
+    when en : connect w[lane], data
+    when fixed : connect w[1], UInt<4>(7)
+)FIR");
+    require(result.success(), diagnostics(result));
+    auto& graph = *result.design->findGraph("top");
+    require(updates(graph).size() == 2, "mport data and coverage mask were not updated independently");
+    grh::OperationId writer;
+    for (const auto operation : graph.operations())
+        if (graph.opKind(operation) == OperationKind::kRegisterWriteArrayMaskPort) writer = operation;
+    require(bool(writer), "mport update replaced the real indexed memory write port");
+    const auto operands = graph.opOperands(writer);
+    require(operands.size() == 5, "unexpected memory write port layout");
+    graph.bindOutputPort("dataProbe", operands[2]);
+    graph.bindOutputPort("maskProbe", operands[3]);
+    run(*result.design, std::make_unique<tx::GrhVerifyPass>());
+    Oracle oracle(graph);
+    for (unsigned lane = 0; lane < 5; ++lane) for (unsigned en = 0; en < 2; ++en)
+        for (unsigned fixed = 0; fixed < 2; ++fixed) {
+            std::array<unsigned, 3> expectedData{}, expectedMask{};
+            if (en && lane < 3) { expectedData[lane] = 11; expectedMask[lane] = 15; }
+            if (fixed) { expectedData[1] = 7; expectedMask[1] = 15; }
+            uint64_t data = 0, mask = 0;
+            for (unsigned cell = 0; cell < 3; ++cell) {
+                data |= uint64_t(expectedData[cell]) << (4 * cell);
+                mask |= uint64_t(expectedMask[cell]) << (4 * cell);
+            }
+            const std::map<std::string, uint64_t> inputs{{"clk", 0}, {"addr", 0},
+                {"lane", lane}, {"en", en}, {"fixed", fixed}, {"data", 11}};
+            require(oracle.output("dataProbe", inputs) == data && oracle.output("maskProbe", inputs) == mask,
+                    "mport dynamic/static overlap, OOB suppression or coverage mask differs");
+        }
+}
+
+void unsupportedConsumersRejectBeforeMutation() {
+    namespace emit = wolvrix::lib::emit;
+    for (const bool annotations : {false, true}) {
+        const auto name = std::string("array-update-unsupported-") + (annotations ? "tree" : "plain");
+        auto result = text(name, R"FIR(    input a : UInt<4>[2]
+    input i : UInt<2>
+    input d : UInt<4>
+    output y : UInt<4>[2]
+    connect y, a
+    connect y[i], d
+)FIR", ingest::FirrtlInvalidPolicy::Zero, annotations);
+        require(result.success(), diagnostics(result));
+        auto& design = *result.design;
+        const auto& graph = *design.findGraph("top");
+        require(bool(graph.semanticTree()) == annotations && updates(graph).size() == 1,
+                "unsupported-consumer fixture has the wrong tree/operation boundary");
+        run(design, std::make_unique<tx::GrhVerifyPass>());
+        const auto before = wolvrix::lib::store::StoreJson{}.storeToString(design);
+        require(before.has_value(), "unsupported-consumer snapshot failed");
+        tx::PassManager manager;
+        std::string error;
+        auto conversion = tx::makePass("grh-to-grhsim", {}, error);
+        require(bool(conversion), error);
+        manager.addPass(std::move(conversion));
+        tx::PassDiagnostics rejected;
+        const auto outcome = manager.run(design, rejected);
+        require(!outcome.success && !outcome.changed && outcome.stages.empty(),
+                "unsupported conversion executed before preflight rejection");
+        const auto expected = annotations ? "F28 SemanticTree Node membership" : "F30 kArrayUpdate";
+        require(std::any_of(rejected.messages().begin(), rejected.messages().end(), [&](const auto& entry) {
+            return entry.message.find(expected) != std::string::npos &&
+                entry.message.find("grh-to-grhsim") != std::string::npos;
+        }), "unsupported conversion lacks its preflight diagnostic");
+        require(wolvrix::lib::store::StoreJson{}.storeToString(design) == before,
+                "unsupported conversion mutated the source graph");
+
+        const auto rejectEmitter = [&](auto& emitter, auto& diagnostics, std::string_view backend) {
+            const auto output = artifact("firrtl-array-update") / name / backend;
+            std::filesystem::remove_all(output);
+            emit::EmitOptions options;
+            options.outputDir = output.string();
+            const auto emitted = emitter.emit(design, options);
+            require(!emitted.success && emitted.artifacts.empty() && !std::filesystem::exists(output),
+                    "unsupported emitter wrote an artifact before rejecting kArrayUpdate");
+            require(std::any_of(diagnostics.messages().begin(), diagnostics.messages().end(), [](const auto& entry) {
+                return entry.message.find("F30 kArrayUpdate emission is not implemented") != std::string::npos;
+            }), "unsupported emitter lacks the shared F30 preflight diagnostic");
+            require(wolvrix::lib::store::StoreJson{}.storeToString(design) == before,
+                    "unsupported emitter changed the source graph");
+        };
+        emit::EmitDiagnostics svDiagnostics;
+        emit::EmitSystemVerilog sv(&svDiagnostics);
+        rejectEmitter(sv, svDiagnostics, "sv");
+        emit::EmitDiagnostics simDiagnostics;
+        emit::GrhSimCpuStCpp sim(&simDiagnostics);
+        rejectEmitter(sim, simDiagnostics, "grhsim");
+    }
+}
+
+void sharedOraclePreservesKnownLanesWithUnknownWrites() {
+    auto result = text("array-update-unknown-neighbors", R"FIR(    input i : UInt<2>
+    output y : UInt<24>[3]
+    connect y[0], UInt<24>(1193046)
+    connect y[1], UInt<24>(11259375)
+    connect y[2], UInt<24>(6636321)
+    invalidate y[i]
+)FIR", ingest::FirrtlInvalidPolicy::Unknown);
+    require(result.success(), diagnostics(result));
+    run(*result.design, std::make_unique<tx::GrhVerifyPass>());
+    auto restored = roundTrip(*result.design);
+    const auto base = slang::SVInt::fromString("72'h654321abcdef123456");
+    for (auto* graph : {result.design->findGraph("top"), restored.findGraph("top")}) {
+        require(updates(*graph).size() == 1, "unknown-write oracle fixture lost its update operation");
+        const auto operation = updates(*graph)[0];
+        const auto payload = graph->valueDef(graph->opOperands(operation).back());
+        require(graph->opKind(payload) == OperationKind::kConstant, "invalid write payload is not an explicit constant");
+        for (const bool highImpedance : {false, true}) {
+            // FIRRTL invalidate supplies X; an exact Z literal exercises the
+            // same public GRH operation independently of frontend policy.
+            graph->setAttr(payload, "constValue", std::string(highImpedance ? "24'bz" : "24'bx"));
+            grhsim_test::Oracle oracle(*graph, {}, nullptr, true);
+            for (unsigned lane = 0; lane < 4; ++lane) {
+                const auto observation = oracle.eval({{"i", lane}});
+                const auto actual = slang::SVInt::fromString(observation.outputs.at("y"));
+                for (unsigned cell = 0; cell < 3; ++cell) {
+                    const auto expected = lane == cell ? (highImpedance ? slang::SVInt::createFillZ(24, false) :
+                        slang::SVInt::createFillX(24, false)) : base.slice(24 * cell + 23, 24 * cell);
+                    require(exactlyEqual(actual.slice(24 * cell + 23, 24 * cell), expected),
+                            "independent oracle damaged known neighbors when a write introduced X/Z");
+                }
+            }
+        }
+    }
+}
+}
+
+int main() {
+    try {
+        mixedRanksAndFinalConnectivity();
+        wideIndexAndSingleBatch();
+        chirrtlMaskAndData();
+        unsupportedConsumersRejectBeforeMutation();
+        sharedOraclePreservesKnownLanesWithUnknownWrites();
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

@@ -4,6 +4,7 @@
 #include <Python.h>
 
 #include "core/grh.hpp"
+#include "core/semantic_exchange.hpp"
 #include "core/transform.hpp"
 #include "ingest/ingest.hpp"
 
@@ -74,9 +75,12 @@ namespace wolvrix::app::pybind
         std::unordered_map<std::string, DesignHandle> designs;
         wolvrix::lib::transform::SessionStore nativeValues;
         std::unordered_map<std::string, PythonSessionValue> pythonValues;
+        std::unordered_map<std::string, std::unordered_map<std::string,
+            std::unique_ptr<wolvrix::lib::grh::SemanticNodeExchange>>> semanticExchanges;
 
         void clear()
         {
+            semanticExchanges.clear();
             designs.clear();
             nativeValues.clear();
             pythonValues.clear();

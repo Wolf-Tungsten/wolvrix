@@ -529,20 +529,21 @@ compact 则准备一份 **同样布局**的新列和池：
 所以 compact 后必须重新查找需要继续使用的实体。generation 在 compact 后重置为 0。
 `freeze()` 调用同一个 compact；`frozen()` 仅表示上次 compact 后未修改，仍允许继续写入。
 
-生产 prefix 只提前 compact 旧 flatten 可安全准备的来源：不是任何 top、至少被一个 instance
-内联引用，且所有指向它的 instance/blackbox 都有完整、唯一并覆盖实际端口的 named maps。
-无相应端口时可省略该组 map。top、positional 引用或不完整 map 的来源不在提前 compact 集合，
-因此 prefix 不会为了排序端口而改变它们的可见次序或 positional ABI。
+生产 `GrhPreFlatten` prefix 不再提前 compact 来源，也不扫描来源的 compact 资格。
+`hier-flatten` 直接导入原始来源列，按 live ID 的最大 slot 准备重定位容量，允许删除留下的空槽；
+仅为需要 canonical named-port 遍历的来源准备局部端口视图，不重排来源端口或改变 positional ABI。
+prefix 不因准备工作而给来源和 top 的存活实体重新编号或排序端口；正常变换本身仍可增删实体。
+这不改变显式 compact/freeze 的契约。
 
 `compactForFlatten()` 在实际 compact 成功后，将 Graph 私有的
 `optional<uint64_t> preparedFlattenFreeze_` 设为当前 `mutationEpoch_`；已经 compact 的图不新建记录。
 这是非序列化的一次性 receipt，不属于 GraphStore 的列、metadata 或 JSON。
-flatten 仍在原 source-freeze gate 下处理来源；对 compact 的图调用
-`consumePreparedFlattenFreeze()`，仅当 receipt epoch 匹配且图仍 compact 时返回 true，随后无条件清空。
-有效 receipt 使原日志将这项提前完成的工作记入 `frozen`，其余 compact 来源记入 `already-frozen`。
+显式调用 `consumePreparedFlattenFreeze()`，仅当 receipt epoch 匹配且图仍 compact 时返回 true，
+随后无条件清空。`PassManagerOptions::prepareFlattenSources` 保留为 C++ 显式选项，
+仅在调用 `runGraphPipeline(..., compactAtEnd=true)` 时把最终 compact 改为 `compactForFlatten()`；
+单独设置该选项不会触发 compact。正常 ingest prefix 与新的 flatten 不生成或消费这项历史 receipt。
 第一次消费后再消费为 false；图存储 mutation 使 epoch/compact 条件失效，
-普通 compact/freeze 也会先清空 receipt。positional 跳过和失败后进入原 inline 诊断的规则保留。
-该记录用于保持工作归属和诊断格式，不是持久化分析结果或性能测量。
+普通 compact/freeze 也会先清空 receipt。该接口为显式调用方保留，不是持久化分析结果或性能测量。
 
 ### 7.1 块导入的列、payload 和重建边界
 
@@ -661,8 +662,47 @@ clone 得到独立成员池，compact 在实体 ID 重排后重建引用；erase
 结束时所有 Node 直接连根；限定名逐段转义后用 `.` 连接。
 `namesFlattened` 记录名字已限定，避免 JSON 往返后重复编码。
 
+F29 的 Graph Node 编辑接口只有 add/delete/replace。replace 接收实际前态 ID 和
+后态 `{id,parent,name,operations,anchors}`；后态 id=0 分配新身份，保留前态 ID
+表示原位修改，一或多个前态可替换为一或多个后态。删除只移除 Node 组织和成员
+关系，不删除共享实现 IR。名字冲突、跨 Graph 或失效成员在修改前拒绝；名字
+索引首次编辑才建立，随后增量维护。成员反向索引由 Graph 同步更新。
+
+已退休 Node ID 不复用。JSON v5 的 `nextNodeId` 保存分配高水位，即使删除最大
+ID 后存储／加载，也不能把该 ID 分给新 Node；旧 v5 无此字段时采用 maxLive+1。
+可选 `SemanticNodeEvolution` 在真实编辑事务中捕获全部受影响 Node，以统一
+add/delete/replace 记录完整前后身份、名字和实际 op/anchor 引用。关闭 trace
+仍执行同一 Graph 编辑；observer 不进入 clone、JSON 或 mutation checkpoint。
+该重放范围是 Node 库存和成员关系，实际 op/value 载荷重放属于独立 IR trace。
+
 `validateSemanticTree` 校验 Path 拓扑、名字、所有实际成员存活与双向索引一致。
 JSON v5 只保存 Path、Node、显式 ID、名字和实际 op/value 引用，详见
 [GRH JSON 规范](grh-json-spec.md)。旧 `semanticBindings` 不参与新模型生产或写出；
 v4 不能自动转换成实际计算 Node，应从正常 ingest 重新生成。
-F28 首阶段支持 ingest→xmr-resolve→hier-flatten；尚未迁移的后续 pass 明确拒绝新树。
+当前支持 ingest→xmr-resolve→hier-flatten→comb-loop-elim→split-static-array；
+尚未迁移的后续 pass 明确拒绝新树。
+
+### 公共 Node／连接快照与 pass 轨迹
+
+`core/semantic_exchange.hpp` 的 `writeSemanticSnapshot(graph, directory)`
+独立输出 `nodes.tsv` 与 `connections.tsv`。它们只描述当前时刻，Node 列为
+`node_id/name_path_json/native_name`，不包含历史版本或内部 op。
+连接从当前实现及原生具名 boundary use 提取；共享 anchor 无法唯一确定 source
+时输出 unresolved 候选和原因，不取任意 owner。boundary use 在实际 lowering、
+flatten 和 pass 改写时维护，与导出开关无关；clone、compact、JSON 往返保留这些证据。
+
+`SemanticNodeExchange` 围绕实际 pass 运行，接收 `SemanticNodeEvolution` 的
+现场事务通知。结束时形成 `before.nodes.tsv`、`before.connections.tsv`、
+`evolution.tsv`、`after.nodes.tsv`、`after.connections.tsv` 五份文件。
+evolution 保存 add/delete/replace 的完整公开对象定义和显式父子 lineage；
+after 从当前图独立取样，不从重放缓存生成。仅靠 before 与 evolution 可以
+重建公开 Node 和连接库存，再与 after 核验。没有 finish 或事务未闭合时不
+发布成功 evolution。公共 observer 不复制或序列化。
+
+Python `Session.semantic_snapshot()`、`semantic_exchange_start()` 和
+`semantic_exchange_finish()` 提供相同能力，可分别围绕 comb 和 split 插桩。
+静态导出不要求开启演化记录，公共演化也不要求旧 JSONL trace。公共 schema
+为 `semantic-node-exchange.v1`，与 GSIM 采用相同 TSV 契约；连接 coverage
+和 replayComplete 分别报告，库存可重放不表示隐藏实现或电路行为等价。
+详细列、转义规则、使用及校验见
+[F29 公共交换格式](../../../pdocs/firrtl-ingest/F29-node-changes.md#公共-semanticnode-交换格式)。

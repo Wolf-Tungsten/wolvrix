@@ -51,15 +51,22 @@ namespace wolvrix::lib::transform
     {
         bool supportsSemanticNodes(std::string_view pass)
         {
-            return pass == "xmr-resolve" || pass == "hier-flatten" || pass == "grh.verify" ||
+            return pass == "xmr-resolve" || pass == "hier-flatten" ||
+                pass == "comb-loop-elim" || pass == "split-static-array" || pass == "grh.verify" ||
                 pass == "stats" || pass == "memory-init-check" || pass == "multidriven-guard";
         }
 
         std::string semanticSupportError(std::string_view pass, const grh::Graph &graph)
         {
-            if (!graph.semanticTree() || supportsSemanticNodes(pass)) return {};
-            return "F28 SemanticTree Node membership is not supported by pass " + std::string(pass) +
-                "; supported transformation boundary is ingest-firrtl -> xmr-resolve -> hier-flatten";
+            if (supportsSemanticNodes(pass)) return {};
+            if (graph.semanticTree())
+                return "F28 SemanticTree Node membership is not supported by pass " + std::string(pass) +
+                    "; supported transformation boundary is ingest-firrtl -> xmr-resolve -> hier-flatten -> comb-loop-elim -> split-static-array";
+            for (const auto operation : graph.operations())
+                if (graph.opKind(operation) == grh::OperationKind::kArrayUpdate)
+                    return "F30 kArrayUpdate is not supported by pass " + std::string(pass) +
+                        "; supported transformation boundary ends at split-static-array";
+            return {};
         }
 
         std::string formatContext(const wolvrix::lib::grh::Graph *graph, const wolvrix::lib::grh::Operation *op, const wolvrix::lib::grh::Value *value)
@@ -1548,13 +1555,14 @@ namespace wolvrix::lib::transform
             for (std::size_t i = 0; i < args.size(); ++i)
             {
                 const std::string_view arg = args[i];
-                if (arg == "-trace-node-evolution" || arg == "-trace-input-sha256" ||
+                if (arg == "-trace-semantic-nodes" || arg == "-trace-node-evolution" || arg == "-trace-input-sha256" ||
                     arg == "-trace-source-endpoints") {
                     if (++i == args.size()) {
                         error = std::string(arg) + " expects a value";
                         return nullptr;
                     }
-                    if (arg == "-trace-node-evolution") options.traceNodeEvolution = args[i];
+                    if (arg == "-trace-semantic-nodes") options.traceSemanticNodes = args[i];
+                    else if (arg == "-trace-node-evolution") options.traceNodeEvolution = args[i];
                     else if (arg == "-trace-input-sha256") options.traceInputSha256 = args[i];
                     else if (args[i] == "true" || args[i] == "1") options.traceSourceEndpoints = true;
                     else if (args[i] == "false" || args[i] == "0") options.traceSourceEndpoints = false;
@@ -1806,6 +1814,16 @@ namespace wolvrix::lib::transform
                         return nullptr;
                     }
                 }
+                else if (arg == "-trace-semantic-nodes" || arg == "-trace-input-sha256")
+                {
+                    if (++i == args.size())
+                    {
+                        error = std::string(arg) + " expects a value";
+                        return nullptr;
+                    }
+                    if (arg == "-trace-semantic-nodes") options.traceSemanticNodes = args[i];
+                    else options.traceInputSha256 = args[i];
+                }
                 else if (arg == "-output-key")
                 {
                     if (i + 1 >= args.size())
@@ -1837,6 +1855,13 @@ namespace wolvrix::lib::transform
                     error = "unknown comb-loop-elim option";
                     return nullptr;
                 }
+            }
+            if (!options.traceInputSha256.empty() &&
+                (options.traceInputSha256.size() != 64 ||
+                 options.traceInputSha256.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos))
+            {
+                error = "-trace-input-sha256 requires a 64-digit SHA256";
+                return nullptr;
             }
             return std::make_unique<CombLoopElimPass>(options);
         }

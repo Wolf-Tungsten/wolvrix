@@ -114,7 +114,9 @@ set(WOLVRIX_LIB_SOURCES
     lib/core/allocator.cpp
     lib/core/diagnostics.cpp
     lib/core/grh.cpp
+    lib/core/array_update.cpp
     lib/core/semantic_tree.cpp
+    lib/core/semantic_exchange.cpp
     lib/core/op_descriptor.cpp
     lib/core/state.cpp
     lib/core/load.cpp
@@ -423,6 +425,8 @@ register_test_exe(grh-clone-tests)
 
 add_executable(grh-semantic-tree tests/grh/test_semantic_tree.cpp)
 target_link_libraries(grh-semantic-tree PRIVATE wolvrix-lib)
+target_compile_definitions(grh-semantic-tree PRIVATE
+    WOLVRIX_SEMANTIC_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/semantic-nodes")
 register_test_exe(grh-semantic-tree)
 
 add_executable(grh-sim-foundation-tests tests/grh/test_grh_sim_foundation.cpp)
@@ -475,6 +479,10 @@ target_link_libraries(array-create-tests PRIVATE wolvrix-lib)
 target_compile_definitions(array-create-tests PRIVATE
     WOLVRIX_ARRAY_CREATE_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/array_create")
 register_test_exe(array-create-tests)
+
+add_executable(array-update-tests tests/grh/test_array_update.cpp)
+target_link_libraries(array-update-tests PRIVATE wolvrix-lib)
+register_test_exe(array-update-tests)
 
 # core: toposort
 add_executable(core-toposort
@@ -693,6 +701,12 @@ target_link_libraries(transform-split-static-array
 )
 
 register_test_exe(transform-split-static-array)
+
+add_executable(transform-split-array-update tests/transform/test_split_array_update.cpp)
+target_link_libraries(transform-split-array-update PRIVATE wolvrix-lib)
+target_compile_definitions(transform-split-array-update PRIVATE
+    WOLVRIX_ARRAY_UPDATE_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/array-update")
+register_test_exe(transform-split-array-update)
 
 add_executable(transform-mux-tree-fold
     tests/transform/test_mux_tree_fold.cpp
@@ -914,7 +928,7 @@ target_compile_definitions(transform-repcut-partition-count
 register_test_exe(transform-repcut-partition-count)
 
 # ingest: FIRRTL syntax, combinational lowering, and semantic-tree boundaries
-foreach(test_name firrtl-node-attributes firrtl-parser firrtl-comb firrtl-aggregate firrtl-widths firrtl-state firrtl-memory firrtl-effects firrtl-semantic-tree ingest-mixed ingest-indexes)
+foreach(test_name firrtl-node-attributes firrtl-parser firrtl-comb firrtl-aggregate firrtl-array-update firrtl-widths firrtl-state firrtl-memory firrtl-effects firrtl-semantic-tree ingest-mixed ingest-indexes)
     string(REPLACE "-" "_" test_file ${test_name})
     add_executable(${test_name} tests/ingest/test_${test_file}.cpp)
     target_link_libraries(${test_name} PRIVATE wolvrix-lib)
@@ -927,6 +941,7 @@ foreach(test_name firrtl-node-attributes firrtl-parser firrtl-comb firrtl-aggreg
 endforeach()
 
 add_test(NAME firrtl-semantic-abi COMMAND $<TARGET_FILE:ingest-mixed> --f28-abi)
+add_test(NAME firrtl-prefix-no-compaction COMMAND $<TARGET_FILE:ingest-mixed> --f30-prefix)
 
 add_executable(inspect-firrtl app/inspect_firrtl.cpp)
 target_link_libraries(inspect-firrtl PRIVATE wolvrix-lib)

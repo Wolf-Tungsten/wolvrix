@@ -1506,6 +1506,11 @@ namespace wolvrix::lib::store
             appendQuotedString(out, "namesFlattened");
             out.append(tree.namesFlattened() ? ": true," : ": false,");
             appendNewlineAndIndent(out, indent + 1);
+            appendQuotedString(out, "nextNodeId");
+            out.append(": ");
+            out.append(std::to_string(tree.nextNodeId()));
+            out.push_back(',');
+            appendNewlineAndIndent(out, indent + 1);
             appendQuotedString(out, "paths");
             out.append(": [");
             bool first = true;
@@ -1565,6 +1570,26 @@ namespace wolvrix::lib::store
                         }
                         out.push_back(']');
                     });
+                });
+            }
+            if (!first) appendNewlineAndIndent(out, indent + 1);
+            out.append("],");
+            appendNewlineAndIndent(out, indent + 1);
+            appendQuotedString(out, "boundaryUses");
+            out.append(": [");
+            first = true;
+            for (const auto &use : graph.semanticBoundaryUses()) {
+                if (!use.source || !use.target) continue;
+                if (!first) out.push_back(',');
+                first = false;
+                appendNewlineAndIndent(out, indent + 2);
+                writeInlineObject(out, JsonPrintMode::PrettyCompact, [&](auto &&prop) {
+                    prop("source", [&] { out.append(std::to_string(use.source)); });
+                    prop("target", [&] { out.append(std::to_string(use.target)); });
+                    prop("value", [&] { out.append(std::to_string(use.value ? ids.value(use.value) : 0)); });
+                    prop("user", [&] { out.append(std::to_string(use.user ? ids.operation(use.user) : 0)); });
+                    prop("operandIndex", [&] { out.append(std::to_string(use.operandIndex)); });
+                    prop("kind", [&] { appendQuotedString(out, use.kind); });
                 });
             }
             if (!first) appendNewlineAndIndent(out, indent + 1);

@@ -183,7 +183,7 @@ void testLiteralFormatContract()
     graph.setAttr(task, "firrtl.effectKind", std::string("printf"));
     require(verifies(design), "legal literal printf format rejected");
     const auto versions = grh::requiredDialects(graph);
-    require(versions.at("grh") == 2 && versions.at("grhsim") == 2,
+    require(versions.at("grh") == 3 && versions.at("grhsim") == 2,
             "literal format changed the base GRH version or omitted the new dialect version");
     wolvrix::lib::store::StoreJson serializer;
     const auto checkpoint = serializer.storeToString(design);

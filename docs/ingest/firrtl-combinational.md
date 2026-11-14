@@ -162,17 +162,34 @@ only from pieces intersecting the destination range, in high-to-low bit order.
 For example, after writing `a[0]`, `when en: connect a[1], d` selects between `d`
 and the old `a[1]` piece; it does not slice a newly rebuilt whole-array concat.
 A range crossing several pieces concatenates only those pieces. The updated
-whole driver is still materialized after the splice, and dynamic writes keep
-their existing packed-driver route.
-For a partial write containing dynamic indices, lower computes a row-major bit
-offset and merges a shifted data/mask pair into the current driver. Only dynamic
-dimensions contribute bounds checks. An OOB dynamic index preserves the driver;
-a recognized OOB literal skips the write entirely, even in a mixed access. A
-skipped write supplies no initialization coverage. Probe definitions retain
-their requirement for a valid static component destination. The result returns
-to the original shaped type through an equal-width view. This uses O(rank)
-operations without per-slot equality/mux decoding. Register writes instead use
-ordered indexed state ports; see [firrtl-state.md](firrtl-state.md).
+whole driver is still materialized after the splice.
+
+Once a combinational driver receives a dynamic indexed write, subsequent
+connections accumulate into a single pure `kArrayUpdate`. Its operands are
+`[base, enable0, indices0..., data0, enable1, indices1..., data1, ...]`, with
+`indexCounts:int[]` recording each group's index count. A group consumes the
+array's outer shape prefix: complete indexing updates one leaf; partial
+indexing updates the remaining shaped subarray; zero indices updates the whole
+array. Groups execute in connection order, including static writes after the
+first dynamic write. An unconditional whole connection discards earlier
+pending updates. The result retains the driver's complete shape and type.
+
+Connection intents accumulate linearly outside the graph and publish once
+after all connections have been lowered. Source expressions continue to read
+the declaration's final value, not the temporary accumulator, so early textual
+wire reads do not observe partial results. Each group retains its full-width
+unsigned index operands and its original guard. `kArrayUpdate` defines bounds
+and four-state selection directly; lowering no longer creates row-major
+multiply/add addressing or full-array shift/mask/merge operations for dynamic
+data updates. This avoids per-slot equality/Mux expansion and preserves the
+indexed write for later passes and simulation backends.
+
+An OOB dynamic index preserves the current result for that group; later groups
+continue. A recognized OOB literal skips the write entirely, even in a mixed
+access. A skipped write supplies no initialization coverage. Probe definitions
+retain their requirement for a valid static component destination. Register
+writes instead use ordered indexed state ports; see
+[firrtl-state.md](firrtl-state.md).
 
 For the same `[2,3]` array, this writes only the last cell of a valid row:
 
@@ -183,16 +200,17 @@ connect w[i][UInt<2>(2)], data
 connect w[i][UInt<2>(3)], UInt<4>(15)
 ```
 
-Here `data` is UInt<4>. The valid write has bit offset `12*i + 8`, and a local
-data-merge mask of `0xf << (12*i + 8)` within the 24-bit driver. It replaces those
-four bits when `i < 2`; all other bits retain `a`. The final OOB connect changes
-nothing. Whole and static wire/output connects need no memory write mask;
-dynamic wire/output connects retain the local mask consumed by their data merge.
-CHIRRTL mport connects additionally accumulate a bit mask of written portions,
-with the guard and dynamic bounds gating that accumulation. That mask feeds
-the memory writer; ordinary wire/output connects create no such extra coverage
-mask. Standard memory ports continue to use their explicit `mask`/`wmask`
-fields; see [firrtl-memory.md](firrtl-memory.md).
+Here `data` is UInt<4>. The valid write becomes one group with `indexCounts=[2]`,
+indices `[i,2]` and data width 4; the 24-bit result updates exactly that cell
+when `i < 2`. The final OOB connect changes nothing. Ordinary wire/output
+connections create no coverage-mask value. CHIRRTL mport connects additionally
+accumulate a bit mask of written portions. Dynamic mport data and mask use
+independent `kArrayUpdate` operations with the same groups and guards; each mask
+group writes an all-ones value of its addressed subarray type. Thus overlapping
+data writes preserve priority while coverage remains accumulated. The mask
+feeds the real memory writer, whose port, event and ordering semantics remain
+unchanged. Standard memory ports continue to use explicit `mask`/`wmask` fields;
+see [firrtl-memory.md](firrtl-memory.md).
 
 A Boolean decision DAG checks initialization over disjoint static bit intervals,
 including when/else and complementary one-bit Boolean predicates. Predicate keys

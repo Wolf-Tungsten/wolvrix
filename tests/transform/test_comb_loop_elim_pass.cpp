@@ -1,17 +1,26 @@
+#include "core/array_update.hpp"
 #include "core/grh.hpp"
+#include "core/semantic_exchange.hpp"
 #include "core/store.hpp"
 #include "transform/comb_loop_elim.hpp"
 #include "core/transform.hpp"
 #include "transform/hier_flatten.hpp"
 #include "transform/verify.hpp"
 
+#include "slang/numeric/SVInt.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
+#include <iterator>
+#include <optional>
 #include <regex>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -26,6 +35,77 @@ namespace
     {
         std::cerr << "[comb-loop-elim-tests] " << message << '\n';
         return 1;
+    }
+
+    struct SemanticSnapshot
+    {
+        std::vector<wolvrix::lib::grh::SemanticId> nodes;
+        std::vector<wolvrix::lib::grh::ValueId> endpoints;
+        std::vector<std::string> names;
+    };
+
+    SemanticSnapshot addSemanticNodes(wolvrix::lib::grh::Graph& graph)
+    {
+        using namespace wolvrix::lib::grh;
+        auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
+        SemanticSnapshot snapshot;
+        for (const auto value : graph.values())
+        {
+            const auto name = graph.valueDisplayName(value);
+            const auto node = tree.addNode(tree.root(), name);
+            graph.addValueSemanticIds(value, std::span<const SemanticId>(&node, 1));
+            if (const auto operation = graph.valueDef(value); operation.valid())
+                graph.addOpSemanticIds(operation, std::span<const SemanticId>(&node, 1));
+            snapshot.nodes.push_back(node);
+            snapshot.endpoints.push_back(value);
+            snapshot.names.push_back(name);
+        }
+        // An alias uses the same implementation. Fragment cloning must keep
+        // both owners, without materializing another copy of the circuit.
+        for (const auto value : graph.values())
+        {
+            const auto operation = graph.valueDef(value);
+            if (!operation.valid() || graph.opKind(operation) == OperationKind::kConstant) continue;
+            const auto node = tree.addNode(tree.root(), "shared-alias");
+            graph.addValueSemanticIds(value, std::span<const SemanticId>(&node, 1));
+            graph.addOpSemanticIds(operation, std::span<const SemanticId>(&node, 1));
+            snapshot.nodes.push_back(node);
+            snapshot.endpoints.push_back(value);
+            snapshot.names.push_back("shared-alias");
+            break;
+        }
+        return snapshot;
+    }
+
+    int verifySemanticNodes(const wolvrix::lib::grh::Graph& graph,
+                            const SemanticSnapshot& snapshot)
+    {
+        if (!graph.semanticTree() || !graph.validateSemanticTree().empty())
+            return fail("False-loop repair left invalid Node membership");
+        const auto& tree = *graph.semanticTree();
+        if (tree.size() != snapshot.nodes.size() || !tree.isFlat())
+            return fail("Physical loop fragmentation changed the named Node inventory");
+        for (std::size_t i = 0; i < snapshot.nodes.size(); ++i)
+        {
+            const auto node = snapshot.nodes[i];
+            if (!tree.contains(node) || tree.name(node) != snapshot.names[i])
+                return fail("False-loop repair changed a retained Node identity");
+            const auto anchors = graph.semanticNodeAnchors(node);
+            if (anchors.size() != 1 || !graph.sameValueType(anchors.front(), snapshot.endpoints[i]))
+                return fail("A fragment replaced a complete Node endpoint");
+            if (!graph.valueDef(snapshot.endpoints[i]).valid() &&
+                graph.valueDef(anchors.front()).valid())
+            {
+                const auto operation = graph.valueDef(anchors.front());
+                const auto owners = graph.opSemanticIds(operation);
+                if (std::find(owners.begin(), owners.end(), node) == owners.end())
+                    return fail("A reconstructed endpoint lost its implementation owner");
+            }
+        }
+        for (const auto operation : graph.operations())
+            if (graph.opSemanticIds(operation).empty())
+                return fail("False-loop repair created an operation without a Node");
+        return 0;
     }
 
     wolvrix::lib::grh::ValueId makeValue(wolvrix::lib::grh::Graph &graph,
@@ -98,7 +178,7 @@ namespace
         return op;
     }
 
-    int test_false_loop_fixed(bool arrayCreate = false)
+    int test_false_loop_fixed(bool arrayCreate = false, bool semantic = false)
     {
         wolvrix::lib::grh::Design design;
         wolvrix::lib::grh::Graph &graph = design.createGraph("g_false");
@@ -131,8 +211,55 @@ namespace
             graph.setValueShape(b, std::vector<int64_t>{2});
         }
 
+        auto externalOperation = wolvrix::lib::grh::OperationId::invalid();
+        auto externalEndpoint = wolvrix::lib::grh::ValueId::invalid();
+        if (semantic && arrayCreate)
+        {
+            externalEndpoint = makeValue(graph, "external_consumer", 8);
+            graph.setValueShape(externalEndpoint, std::vector<int64_t>{2});
+            externalOperation = graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign,
+                                                      graph.internSymbol("consume_a"));
+            graph.addOperand(externalOperation, a);
+            graph.addResult(externalOperation, externalEndpoint);
+            graph.bindOutputPort("external_consumer", externalEndpoint);
+        }
+        const auto snapshot = semantic ? addSemanticNodes(graph) : SemanticSnapshot{};
+        if (semantic) {
+            const auto reference = [&](auto source, auto target, auto operation, uint32_t index) {
+                graph.addSemanticBoundaryUse({graph.valueSemanticIds(source).front(),
+                    graph.valueSemanticIds(target).front(), source, operation, index, "data"});
+            };
+            reference(a_high, a, concatA, arrayCreate ? 1u : 0u);
+            reference(a_low_from_b, a, concatA, arrayCreate ? 0u : 1u);
+            reference(b_high, b, concatB, arrayCreate ? 1u : 0u);
+            reference(b_low_from_a, b, concatB, arrayCreate ? 0u : 1u);
+            reference(b, a_low_from_b, graph.valueDef(a_low_from_b), 0);
+            reference(a, b_low_from_a, graph.valueDef(b_low_from_a), 0);
+            if (externalOperation.valid()) reference(a, externalEndpoint, externalOperation, 0);
+        }
+        const auto externalState = externalEndpoint.valid() ?
+            graph.semanticNodeState(graph.valueSemanticIds(externalEndpoint).front()) :
+            wolvrix::lib::grh::SemanticNodeState{};
+        auto plainDesign = design.clone();
+        CombLoopElimOptions options;
+        std::filesystem::path tracePath;
+        std::filesystem::path publicDirectory;
+        std::unique_ptr<wolvrix::lib::grh::SemanticNodeExchange> publicExchange;
+        if (semantic)
+        {
+            tracePath = std::filesystem::path(WOLF_SV_TEST_ARTIFACT_DIR) /
+                (arrayCreate ? "comb-f29-array.jsonl" : "comb-f29-scalar.jsonl");
+            options.traceSemanticNodes = tracePath.string();
+            wolvrix::lib::grh::SemanticExchangeOptions publicOptions;
+            publicDirectory = std::filesystem::path(WOLF_SV_TEST_ARTIFACT_DIR) /
+                (arrayCreate ? "comb-f29-array-public" : "comb-f29-scalar-public");
+            publicOptions.directory = publicDirectory;
+            publicOptions.pass = "comb-loop-elim";
+            publicOptions.initialStage = "before-comb-loop-elim";
+            publicExchange = std::make_unique<wolvrix::lib::grh::SemanticNodeExchange>(graph, std::move(publicOptions));
+        }
         PassManager manager;
-        manager.addPass(std::make_unique<CombLoopElimPass>());
+        manager.addPass(std::make_unique<CombLoopElimPass>(options));
 
         PassDiagnostics diags;
         PassManagerResult res{};
@@ -151,6 +278,12 @@ namespace
         if (!res.changed)
         {
             return fail("Expected comb-loop-elim to report changes for false loop");
+        }
+        if (publicExchange)
+        {
+            publicExchange->finish("after-comb-loop-elim");
+            if (!publicExchange->finished() || graph.semanticTree()->size() != (arrayCreate ? 8u : 7u))
+                return fail("Actual comb public exchange changed the retained Node inventory");
         }
         bool foundResolvedInfo = false;
         bool foundSummaryInfo = false;
@@ -212,6 +345,77 @@ namespace
             }
         }
 
+        if (semantic)
+        {
+            if (const int checked = verifySemanticNodes(graph, snapshot)) return checked;
+            for (const auto& pair : {std::pair{a_high, a}, std::pair{b_high, b}}) {
+                const auto sourceIndex = std::find(snapshot.endpoints.begin(), snapshot.endpoints.end(), pair.first) - snapshot.endpoints.begin();
+                const auto targetIndex = std::find(snapshot.endpoints.begin(), snapshot.endpoints.end(), pair.second) - snapshot.endpoints.begin();
+                const auto source = snapshot.nodes.at(sourceIndex);
+                const auto target = snapshot.nodes.at(targetIndex);
+                std::size_t matches = 0;
+                for (const auto& reference : graph.semanticBoundaryUsesForNode(target))
+                    if (reference.source == source) {
+                        ++matches;
+                        if (reference.value != pair.first || !reference.user ||
+                            reference.operandIndex >= graph.opOperands(reference.user).size() ||
+                            graph.opOperands(reference.user)[reference.operandIndex] != pair.first)
+                            return fail("Fragmentation attached an old named source to a reordered operand slot");
+                    }
+                if (matches != 1) return fail("Fragmentation lost or duplicated an actual named input reference");
+            }
+            std::size_t publicNodeEdits = 0, publicConnectionBefore = 0, publicConnectionAfter = 0;
+            std::ifstream publicRecords(publicDirectory / "evolution.tsv");
+            for (std::string line; std::getline(publicRecords, line);)
+            {
+                std::array<std::string, 9> columns;
+                std::istringstream row(line);
+                for (auto& column : columns) std::getline(row, column, '\t');
+                if (columns[0] != "edit") continue;
+                if (columns[5] == "node") ++publicNodeEdits;
+                if (columns[5] == "connection" && columns[6] == "before") ++publicConnectionBefore;
+                if (columns[5] == "connection" && columns[6] == "after") ++publicConnectionAfter;
+            }
+            if (publicNodeEdits != 0)
+                return fail("Internal operation changes must not rewrite unchanged public Node definitions");
+            if (publicConnectionBefore == 0 || publicConnectionAfter == 0)
+                return fail("Public exchange omitted the changed dependency boundary");
+            PassManager plainManager;
+            plainManager.addPass(std::make_unique<CombLoopElimPass>());
+            PassDiagnostics plainDiagnostics;
+            if (!plainManager.run(plainDesign, plainDiagnostics).success)
+                return fail("Untraced semantic repair failed");
+            wolvrix::lib::store::StoreJson writer;
+            wolvrix::lib::store::StoreOptions storeOptions;
+            storeOptions.topOverrides = {graph.symbol()};
+            const auto tracedJson = writer.storeToString(design, storeOptions);
+            const auto plainJson = writer.storeToString(plainDesign, storeOptions);
+            if (!tracedJson || !plainJson || tracedJson != plainJson)
+                return fail("Enabling Node evolution changed the ordinary graph or SemanticTree");
+            std::ifstream input(tracePath);
+            const std::string trace((std::istreambuf_iterator<char>(input)), {});
+            if (trace.empty() || trace.find("false_loop_") == std::string::npos)
+                return fail("Semantic loop trace omitted its rewrite reason");
+            if (!std::regex_search(trace, std::regex(R"("action"\s*:\s*"replace")")) ||
+                std::regex_search(trace, std::regex(R"json("action"\s*:\s*"(add|delete)")json")) ||
+                !std::regex_search(trace, std::regex(R"("replayComplete"\s*:\s*true)")))
+                return fail("Internal loop fragments must produce complete same-identity replace evidence");
+            if (externalOperation.valid())
+            {
+                if (graph.opOperands(externalOperation).front() == a ||
+                    graph.semanticNodeState(externalState.id) != externalState)
+                    return fail("Expected an external consumer rewrite with unchanged Node members and anchor");
+                std::ifstream records(tracePath);
+                bool recordedExternalRewrite = false;
+                for (std::string line; std::getline(records, line);)
+                    if (std::regex_search(line, std::regex(R"("record"\s*:\s*"event")")) &&
+                        std::regex_search(line, std::regex(R"("name"\s*:\s*"external_consumer")")) &&
+                        line.find("false_loop_internal_fragmentation") != std::string::npos)
+                        recordedExternalRewrite = true;
+                if (!recordedExternalRewrite)
+                    return fail("Rewriting an external consumer omitted its unchanged-identity Node event");
+            }
+        }
         return 0;
     }
 
@@ -232,15 +436,47 @@ namespace
         graph.addOperand(op, value);
         graph.addResult(op, value);
         graph.setOpSemanticIds(op, std::span<const SemanticId>(&node, 1));
+        graph.setValueSemanticIds(value, std::span<const SemanticId>(&node, 1));
+        graph.addSemanticBoundaryUse({node, node, value, op, 0, "data"});
         const auto stamp = wolvrix::lib::transform::DesignStamp::capture(graph);
         PassManager manager;
         manager.addPass(std::make_unique<CombLoopElimPass>());
         PassDiagnostics diagnostics;
         const auto result = manager.run(design, diagnostics);
-        if (result.success || result.changed || !diagnostics.hasError() || !stamp.matches(graph) ||
-            diagnostics.messages().front().message.find("F28 SemanticTree") == std::string::npos)
-            return fail("comb-loop-elim must reject unsupported F28 Nodes before mutation");
+        if (!result.success || result.changed || diagnostics.hasError() || !stamp.matches(graph) ||
+            !graph.validateSemanticTree().empty())
+            return fail("A true loop must preserve existing Node identity and membership");
+        CombLoopElimOptions options;
+        options.failOnTrueLoop = true;
+        PassManager failing;
+        failing.addPass(std::make_unique<CombLoopElimPass>(options));
+        PassDiagnostics failingDiagnostics;
+        if (failing.run(design, failingDiagnostics).success || !stamp.matches(graph))
+            return fail("True-loop failure changed the semantic graph");
         return 0;
+    }
+
+    int test_semantic_acyclic_identity()
+    {
+        using namespace wolvrix::lib::grh;
+        Design design;
+        auto& graph = design.createGraph("semantic_acyclic");
+        const auto input = makeValue(graph, "input", 8);
+        const auto output = makeValue(graph, "output", 8);
+        graph.bindInputPort("input", input);
+        graph.bindOutputPort("output", output);
+        const auto operation = graph.createOperation(OperationKind::kNot);
+        graph.addOperand(operation, input);
+        graph.addResult(operation, output);
+        const auto snapshot = addSemanticNodes(graph);
+        const auto stamp = DesignStamp::capture(graph);
+        PassManager manager;
+        manager.addPass(std::make_unique<CombLoopElimPass>());
+        PassDiagnostics diagnostics;
+        const auto result = manager.run(design, diagnostics);
+        if (!result.success || result.changed || !stamp.matches(graph))
+            return fail("An acyclic semantic graph must remain unchanged");
+        return verifySemanticNodes(graph, snapshot);
     }
 
     int test_graph_selection()
@@ -348,6 +584,162 @@ namespace
         if (!foundSummaryInfo)
         {
             return fail("Expected comb-loop-elim info summary for true loop");
+        }
+        return 0;
+    }
+
+    int test_sparse_dependency_graphs()
+    {
+        using namespace wolvrix::lib::grh;
+        for (const bool cyclic : {false, true})
+        {
+            Design design;
+            design.createGraph("empty");
+            auto& graph = design.createGraph("sparse");
+            const auto first = makeValue(graph, "first", 1);
+            const auto firstHole = makeValue(graph, "first_hole", 1);
+            const auto second = makeValue(graph, "second", 1);
+            const auto secondHole = makeValue(graph, "second_hole", 1);
+            const auto last = makeValue(graph, "last", 1);
+            const auto tail = makeValue(graph, "erased_tail", 1);
+            if (!graph.eraseValue(firstHole) || !graph.eraseValue(secondHole) || !graph.eraseValue(tail))
+                return fail("Could not create sparse dependency fixture");
+            const auto connect = [&](ValueId input, ValueId output) {
+                const auto operation = graph.createOperation(OperationKind::kNot);
+                graph.addOperand(operation, input);
+                graph.addResult(operation, output);
+            };
+            connect(last, first);
+            connect(first, second);
+            if (cyclic) connect(second, last);
+            const auto before = DesignStamp::capture(graph);
+            SessionStore session;
+            PassManagerOptions managerOptions;
+            managerOptions.session = &session;
+            CombLoopElimOptions options;
+            options.fixFalseLoops = false;
+            options.failOnTrueLoop = true;
+            options.outputKey = "sparse-loops";
+            PassManager manager(managerOptions);
+            manager.addPass(std::make_unique<CombLoopElimPass>(options));
+            PassDiagnostics diagnostics;
+            const auto outcome = manager.run(design, diagnostics);
+            if (outcome.success == cyclic || outcome.changed || diagnostics.hasError() || !before.matches(graph))
+                return fail("Sparse dependency analysis changed the graph or loop outcome");
+            const auto& reports = requireSessionValue<std::vector<CombLoopReport>>(&session, "sparse-loops");
+            if (reports.size() != std::size_t(cyclic) ||
+                (cyclic && (reports.front().graphName != "sparse" || reports.front().status != "true" ||
+                            reports.front().loopValues != std::vector<ValueId>{first, second, last})))
+                return fail("Sparse dependency analysis lost a real loop or reported the empty graph");
+        }
+        return 0;
+    }
+
+    int test_fix_iteration_limit(std::size_t maxIterations, bool includeTrueLoop,
+                                 bool fixFalseLoops = true)
+    {
+        using namespace wolvrix::lib::grh;
+        Design design;
+        auto& graph = design.createGraph("iteration_limit");
+        const auto input = makeValue(graph, "input", 1);
+        const auto output = makeValue(graph, "output", 1);
+        const auto bus = makeValue(graph, "bus", 2);
+        graph.bindInputPort("input", input);
+        graph.bindOutputPort("output", output);
+        // The aggregate dependency is cyclic, but output only reads input.
+        makeConcat(graph, "bus_concat", {output, input}, bus);
+        const auto select = makeSliceStatic(graph, bus, output, 0, 0, "select_input");
+        auto feedback = ValueId::invalid();
+        auto invert = OperationId::invalid();
+        if (includeTrueLoop)
+        {
+            feedback = makeValue(graph, "true_feedback", 1);
+            invert = graph.createOperation(OperationKind::kNot, graph.internSymbol("invert_feedback"));
+            graph.addOperand(invert, feedback);
+            graph.addResult(invert, feedback);
+        }
+        const auto before = DesignStamp::capture(graph);
+        SessionStore session;
+        PassManagerOptions managerOptions;
+        managerOptions.session = &session;
+        CombLoopElimOptions options;
+        options.maxFixIterations = maxIterations;
+        options.fixFalseLoops = fixFalseLoops;
+        options.failOnTrueLoop = true;
+        options.outputKey = "limited-loops";
+        PassManager manager(managerOptions);
+        manager.addPass(std::make_unique<CombLoopElimPass>(options));
+        PassDiagnostics diagnostics;
+        const auto outcome = manager.run(design, diagnostics);
+        const bool repaired = fixFalseLoops && maxIterations > 0;
+        const std::string context = "max-fix=" + std::to_string(maxIterations) +
+            " fix=" + std::to_string(fixFalseLoops) + " true-loop=" + std::to_string(includeTrueLoop);
+        if (outcome.success != (repaired && !includeTrueLoop) || outcome.changed != repaired ||
+            diagnostics.hasError())
+            return fail("Iteration limit changed the expected repair/failure result: " + context);
+        if (!repaired && !before.matches(graph))
+            return fail("A disabled or exhausted repair modified the graph: " + context);
+        if (repaired && (graph.opKind(select) != OperationKind::kAssign ||
+                         graph.opOperands(select).size() != 1 || graph.opOperands(select).front() != input))
+            return fail("The last permitted iteration did not publish the repaired dependency: " + context);
+        if (includeTrueLoop && (graph.opKind(invert) != OperationKind::kNot ||
+                               graph.opOperands(invert).front() != feedback ||
+                               graph.opResults(invert).front() != feedback))
+            return fail("Repairing an independent false loop changed real feedback: " + context);
+
+        const auto& reports = requireSessionValue<std::vector<CombLoopReport>>(&session, "limited-loops");
+        std::size_t falseWarnings = 0, trueWarnings = 0, fixedReports = 0;
+        for (const auto& report : reports)
+        {
+            if (report.status == "false-fixed")
+            {
+                ++fixedReports;
+                continue;
+            }
+            if (report.diagnosticKind != "warning")
+                return fail("Unexpected loop report after a limited repair: " + context);
+            if (includeTrueLoop &&
+                std::find(report.loopValues.begin(), report.loopValues.end(), feedback) != report.loopValues.end())
+            {
+                if (report.status != "true" || report.loopValues.size() != 1)
+                    return fail("Final analysis misclassified real feedback: " + context);
+                ++trueWarnings;
+            }
+            else
+            {
+                if (std::find(report.loopValues.begin(), report.loopValues.end(), output) == report.loopValues.end() ||
+                    report.status != (fixFalseLoops ? "false-candidate-unresolved" : "true"))
+                    return fail("Final analysis changed no-fix/unresolved diagnostics: " + context);
+                ++falseWarnings;
+            }
+        }
+        if (fixedReports != std::size_t(repaired) || falseWarnings != std::size_t(!repaired) ||
+            trueWarnings != std::size_t(includeTrueLoop))
+            return fail("Final reports describe a stale graph at the iteration limit: " + context);
+        const std::string expectedSummary = "loops=" + std::to_string(1 + std::size_t(includeTrueLoop)) +
+            " true=" + std::to_string(includeTrueLoop) + " false=1 false-fixed=" + std::to_string(repaired);
+        if (std::none_of(diagnostics.messages().begin(), diagnostics.messages().end(), [&](const auto& message) {
+                return message.message.find("comb-loop-elim summary " + expectedSummary) != std::string::npos;
+            }))
+            return fail("Final classification overwrote the initial loop summary: " + context);
+
+        if (repaired)
+        {
+            // Re-analyze the actual changed graph after the last allowed iteration.
+            const auto repairedStamp = DesignStamp::capture(graph);
+            options.fixFalseLoops = false;
+            options.outputKey = "remaining-loops";
+            PassManager verify(managerOptions);
+            verify.addPass(std::make_unique<CombLoopElimPass>(options));
+            PassDiagnostics verifyDiagnostics;
+            const auto verified = verify.run(design, verifyDiagnostics);
+            const auto& remaining = requireSessionValue<std::vector<CombLoopReport>>(&session, "remaining-loops");
+            if (verified.success == includeTrueLoop || verified.changed || verifyDiagnostics.hasError() ||
+                !repairedStamp.matches(graph) || remaining.size() != std::size_t(includeTrueLoop))
+                return fail("A fresh analysis disagrees with final limited-iteration validation: " + context);
+            if (includeTrueLoop && (remaining.front().status != "true" ||
+                                   remaining.front().loopValues != std::vector<ValueId>{feedback}))
+                return fail("Fresh analysis did not retain exactly the true self-loop: " + context);
         }
         return 0;
     }
@@ -887,6 +1279,215 @@ namespace
         return 0;
     }
 
+    slang::SVInt evaluateArrayUpdateResult(const wolvrix::lib::grh::Graph& graph,
+                                         wolvrix::lib::grh::ValueId result,
+                                         std::unordered_map<wolvrix::lib::grh::ValueId, slang::SVInt,
+                                                            wolvrix::lib::grh::ValueIdHash> values)
+    {
+        using namespace wolvrix::lib::grh;
+        std::unordered_set<ValueId, ValueIdHash> active;
+        std::function<slang::SVInt(ValueId)> evaluate = [&](ValueId value) -> slang::SVInt {
+            if (const auto found = values.find(value); found != values.end()) return found->second;
+            if (!active.insert(value).second) throw std::runtime_error("cycle after ArrayUpdate repair");
+            const auto operation = graph.valueDef(value);
+            if (!operation.valid()) throw std::runtime_error("unbound ArrayUpdate test input");
+            const auto op = graph.getOperation(operation);
+            std::vector<slang::SVInt> operands;
+            for (const auto operand : op.operands()) operands.push_back(evaluate(operand));
+            auto output = slang::SVInt(graph.valueWidth(value), 0, graph.valueSigned(value));
+            switch (op.kind())
+            {
+            case OperationKind::kConstant:
+                output = slang::SVInt::fromString(std::get<std::string>(*op.attr("constValue")));
+                break;
+            case OperationKind::kAssign: output = operands.front(); break;
+            case OperationKind::kConcat: output = slang::SVInt::concat(operands); break;
+            case OperationKind::kSliceStatic:
+                output = operands.front().slice(static_cast<int32_t>(std::get<int64_t>(*op.attr("sliceEnd"))),
+                                                static_cast<int32_t>(std::get<int64_t>(*op.attr("sliceStart"))));
+                break;
+            case OperationKind::kMux:
+                output = slang::SVInt::conditional(operands[0], operands[1], operands[2]);
+                break;
+            case OperationKind::kEq: output = slang::SVInt(operands[0] == operands[1]); break;
+            case OperationKind::kAnd: output = operands[0] & operands[1]; break;
+            case OperationKind::kArrayUpdate: output = evaluateArrayUpdate(graph, operation, operands); break;
+            default: throw std::runtime_error("unexpected ArrayUpdate repair primitive");
+            }
+            output = output.resize(graph.valueWidth(value));
+            output.setSigned(graph.valueSigned(value));
+            active.erase(value);
+            values.emplace(value, output);
+            return output;
+        };
+        return evaluate(result);
+    }
+
+    int test_array_update_loop(bool dynamic, bool semantic, bool overwritten, bool trueLoop,
+                               bool conditional = false)
+    {
+        using namespace wolvrix::lib::grh;
+        Design design;
+        auto& graph = design.createGraph("array_update_loop");
+        const auto enabled = makeConst(graph, "enabled", 1, "1'b1");
+        const auto updateEnable = conditional ? makeValue(graph, "update_enable", 1) : enabled;
+        if (conditional) graph.bindInputPort("update_enable", updateEnable);
+        const auto zero = makeConst(graph, "zero", 1, "1'b0");
+        const auto one = makeConst(graph, "one", 1, "1'b1");
+        const auto dynamicIndex = makeValue(graph, "dynamic_index", 1);
+        graph.bindInputPort("dynamic_index", dynamicIndex);
+        const auto initial = makeConst(graph, "initial", 16, "16'h1234");
+        graph.setValueShape(initial, std::vector<int64_t>{2, 2});
+        const auto a = makeArrayValue(graph, "a", 4, {2, 2});
+        const auto b = makeArrayValue(graph, "b", 4, {2, 2});
+        const auto readA = makeValue(graph, "read_a", 4);
+        const auto readB = makeValue(graph, "read_b", 4);
+        const auto overwrittenData = makeValue(graph, "overwritten_data", 4);
+        makeSliceStatic(graph, a, readA, trueLoop ? 0 : 8, trueLoop ? 3 : 11, "read_a_slice");
+        makeSliceStatic(graph, b, readB, 12, 15, "read_b_slice");
+        makeSliceStatic(graph, a, overwrittenData, 0, 3, "read_overwritten_data");
+        const auto update = [&](ValueId result, const std::vector<ArrayUpdateEntry>& writes) {
+            const auto value = graph.createArrayUpdate(initial, writes);
+            const auto operation = graph.valueDef(value);
+            graph.replaceImplementationResult(operation, 0, result);
+            graph.eraseValue(value);
+        };
+        const std::array<ValueId, 2> targetA{zero, dynamic ? dynamicIndex : zero};
+        const std::array<ValueId, 2> targetB{one, one};
+        update(a, {{updateEnable, targetA, readB}});
+        if (overwritten)
+            update(b, {{enabled, targetB, overwrittenData}, {enabled, targetB, readA}});
+        else update(b, {{enabled, targetB, readA}});
+        graph.bindOutputPort("a", a);
+        graph.bindOutputPort("b", b);
+        const auto snapshot = semantic ? addSemanticNodes(graph) : SemanticSnapshot{};
+        wolvrix::lib::store::StoreJson writer;
+        wolvrix::lib::store::StoreOptions storeOptions;
+        storeOptions.topOverrides = {graph.symbol()};
+        storeOptions.emitDefUsers = true;
+        storeOptions.emitSourceLocations = true;
+        const auto beforeJson = trueLoop ? writer.storeToString(design, storeOptions) : std::optional<std::string>{};
+        if (trueLoop && !beforeJson) return fail("Could not snapshot ArrayUpdate true-loop preimage");
+        const auto beforeConnections = trueLoop && semantic ?
+            std::optional<SemanticConnectionSnapshot>(semanticConnections(graph)) : std::nullopt;
+        CombLoopElimOptions options;
+        options.failOnTrueLoop = trueLoop;
+        if (semantic && !trueLoop)
+            options.traceSemanticNodes = (std::filesystem::path(WOLF_SV_TEST_ARTIFACT_DIR) /
+                (dynamic ? "comb-f30-dynamic-update.jsonl" : "comb-f30-static-update.jsonl")).string();
+        PassManager manager;
+        manager.addPass(std::make_unique<CombLoopElimPass>(options));
+        PassDiagnostics diagnostics;
+        const auto outcome = manager.run(design, diagnostics);
+        if (trueLoop)
+        {
+            if (outcome.success || outcome.changed)
+                return fail("ArrayUpdate true element feedback was not rejected without mutation: dynamic=" +
+                    std::to_string(dynamic) + "; success=" + std::to_string(outcome.success) +
+                    "; changed=" + std::to_string(outcome.changed) +
+                    "; errors=" + std::to_string(diagnostics.hasError()));
+            const auto afterJson = writer.storeToString(design, storeOptions);
+            if (!afterJson || beforeJson != afterJson)
+                return fail("ArrayUpdate true-loop rollback changed the complete Design JSON");
+            if (beforeConnections)
+            {
+                if (const auto result = verifySemanticNodes(graph, snapshot)) return result;
+                const auto afterConnections = semanticConnections(graph);
+                if (beforeConnections->connections != afterConnections.connections ||
+                    beforeConnections->complete != afterConnections.complete ||
+                    beforeConnections->kindComplete != afterConnections.kindComplete)
+                    return fail("ArrayUpdate true-loop rollback changed native semantic connections");
+            }
+            return 0;
+        }
+        if (!outcome.success || diagnostics.hasError() || !outcome.changed)
+            return fail("ArrayUpdate disjoint element feedback was not repaired");
+        for (const auto& message : diagnostics.messages())
+            if (message.kind == PassDiagnosticKind::Warning)
+                return fail("ArrayUpdate false loop remained unresolved: " + message.message);
+        if (semantic) if (const auto result = verifySemanticNodes(graph, snapshot)) return result;
+        for (const auto operation : graph.operations())
+            if (graph.opKind(operation) == OperationKind::kShl || graph.opKind(operation) == OperationKind::kLShr)
+                return fail("ArrayUpdate repair introduced a packed shift");
+        try
+        {
+            for (const auto indexText : {"1'b0", "1'b1", "1'bx", "1'bz"})
+                for (const auto enableText : {"1'b0", "1'b1", "1'bx", "1'bz"})
+                {
+                    const auto index = slang::SVInt::fromString(indexText);
+                    const auto enable = slang::SVInt::fromString(conditional ? enableText : "1'b1");
+                    const auto initialBits = slang::SVInt::fromString("16'h1234");
+                    std::array<slang::SVInt, 3> expectedParts{initialBits.slice(15, 8),
+                        initialBits.slice(7, 4), initialBits.slice(3, 0)};
+                    for (int32_t leaf = 0; leaf < 2; ++leaf)
+                    {
+                        const auto match = static_cast<slang::logic_t>(enable) &
+                            (dynamic ? index == slang::SVInt(1, static_cast<uint64_t>(leaf), false) :
+                                       slang::logic_t(leaf == 0));
+                        const auto low = leaf * 4;
+                        expectedParts[2 - leaf] = slang::SVInt::conditional(slang::SVInt(match),
+                            slang::SVInt::fromString("4'h2"), initialBits.slice(low + 3, low));
+                    }
+                    const auto expected = slang::SVInt::concat(expectedParts);
+                    const auto actualA = evaluateArrayUpdateResult(graph, graph.outputPortValue("a"),
+                        {{dynamicIndex, index}, {updateEnable, enable}});
+                    const auto actualB = evaluateArrayUpdateResult(graph, graph.outputPortValue("b"),
+                        {{dynamicIndex, index}, {updateEnable, enable}});
+                    if (!exactlyEqual(actualA, expected) ||
+                        !exactlyEqual(actualB, slang::SVInt::fromString("16'h2234")))
+                        return fail("ArrayUpdate repair changed ordered four-state update results: dynamic=" +
+                            std::to_string(dynamic) + "; conditional=" + std::to_string(conditional) +
+                            "; index=" + indexText + "; enable=" + enableText + "; a=" +
+                            actualA.toString(slang::LiteralBase::Binary, true, 16) + "; expected-a=" +
+                            expected.toString(slang::LiteralBase::Binary, true, 16) + "; b=" +
+                            actualB.toString(slang::LiteralBase::Binary, true, 16));
+                }
+        }
+        catch (const std::exception& error)
+        {
+            return fail(std::string("ArrayUpdate repair evaluation failed: ") + error.what());
+        }
+        return verifyLoopFreeAndLegal(design, "array-update-false");
+    }
+
+    int test_array_update_dead_dependency(bool wholeOverwrite, bool disabled)
+    {
+        using namespace wolvrix::lib::grh;
+        Design design;
+        auto& graph = design.createGraph("array_update_dead_dependency");
+        const auto initial = makeConst(graph, "initial", 8, "8'h34");
+        graph.setValueShape(initial, std::vector<int64_t>{2});
+        const auto a = makeArrayValue(graph, "a", 4, {2});
+        const auto b = wholeOverwrite ? makeArrayValue(graph, "b", 4, {2}) : makeValue(graph, "b", 4);
+        const auto enable = makeConst(graph, "enable", 1, disabled ? "1'b0" : "1'b1");
+        const auto index = makeConst(graph, "index", 128, "128'h10000000000000000");
+        const std::array<ValueId, 1> target{index};
+        const ArrayUpdateEntry write{enable, wholeOverwrite ? std::span<const ValueId>{} : target,
+                                     wholeOverwrite ? initial : b};
+        const auto temporary = graph.createArrayUpdate(wholeOverwrite ? b : initial,
+                                                      std::span<const ArrayUpdateEntry>(&write, 1));
+        graph.replaceImplementationResult(graph.valueDef(temporary), 0, a);
+        graph.eraseValue(temporary);
+        if (wholeOverwrite) makeUnaryOp(graph, OperationKind::kAssign, a, b, "feedback");
+        else makeSliceStatic(graph, a, b, 0, 3, "feedback");
+        graph.bindOutputPort("a", a);
+        const auto snapshot = addSemanticNodes(graph);
+        PassManager manager;
+        manager.addPass(std::make_unique<CombLoopElimPass>());
+        PassDiagnostics diagnostics;
+        const auto outcome = manager.run(design, diagnostics);
+        if (!outcome.success || !outcome.changed || diagnostics.hasError())
+            return fail("ArrayUpdate dead base/data dependency was not removed");
+        for (const auto& message : diagnostics.messages())
+            if (message.kind == PassDiagnosticKind::Warning)
+                return fail("ArrayUpdate dead base/data dependency left a loop: " + message.message);
+        if (const auto result = verifySemanticNodes(graph, snapshot)) return result;
+        if (!exactlyEqual(evaluateArrayUpdateResult(graph, graph.outputPortValue("a"), {}),
+                          slang::SVInt::fromString("8'h34")))
+            return fail("ArrayUpdate dead dependency repair changed its result");
+        return verifyLoopFreeAndLegal(design, "array-update-dead-dependency");
+    }
+
     // stage-05: arrays whose value-level SCC is bit-disjoint at element
     // granularity are false loops; constant kSliceArray indices participate
     // in the exact bit-range analysis.
@@ -900,7 +1501,7 @@ namespace
     //
     // Value cycle b -> r1 -> xv -> a -> r2 -> yv -> b, but element-wise
     // b[1] -> a[0] -> b[0] is acyclic (a[1]/b[1] come from outside).
-    int test_array_false_loop_const_index_fixed()
+    int test_array_false_loop_const_index_fixed(bool semantic = false)
     {
         wolvrix::lib::grh::Design design;
         wolvrix::lib::grh::Graph &graph = design.createGraph("g_array_const_false");
@@ -942,6 +1543,7 @@ namespace
         makeBinaryOp(graph, wolvrix::lib::grh::OperationKind::kXor, e0, e1, outv, "xor_out");
         graph.bindOutputPort("out", outv);
 
+        const auto snapshot = semantic ? addSemanticNodes(graph) : SemanticSnapshot{};
         PassManager manager;
         manager.addPass(std::make_unique<CombLoopElimPass>());
 
@@ -984,10 +1586,11 @@ namespace
         {
             return fail("Expected array const-index false loop to be resolved");
         }
+        if (semantic) if (const int result = verifySemanticNodes(graph, snapshot)) return result;
         return verifyLoopFreeAndLegal(design, "array-const-false");
     }
 
-    int test_array_false_loop_const_index_retargeted()
+    int test_array_false_loop_const_index_retargeted(bool semantic = false)
     {
         using wolvrix::lib::grh::OperationKind;
 
@@ -1021,6 +1624,7 @@ namespace
         makeUnaryOp(graph, OperationKind::kAssign, bflat, b, "assign_b");
         graph.bindOutputPort("out", yv);
 
+        const auto snapshot = semantic ? addSemanticNodes(graph) : SemanticSnapshot{};
         PassManager manager;
         manager.addPass(std::make_unique<CombLoopElimPass>());
         PassDiagnostics diags;
@@ -1036,6 +1640,7 @@ namespace
         {
             return fail("Expected array reads to select their concat operands");
         }
+        if (semantic) if (const int result = verifySemanticNodes(graph, snapshot)) return result;
         return verifyLoopFreeAndLegal(design, "array-const-retarget");
     }
 
@@ -1127,7 +1732,7 @@ namespace
     // The back-edge uses a constant kSliceArray (not kSliceStatic) so the
     // slice-retarget fast path cannot dissolve the loop and the generic split
     // path is exercised.
-    int test_array_false_loop_dynamic_index_fixed()
+    int test_array_false_loop_dynamic_index_fixed(bool semantic = false)
     {
         wolvrix::lib::grh::Design design;
         wolvrix::lib::grh::Graph &graph = design.createGraph("g_array_dyn_false");
@@ -1166,6 +1771,7 @@ namespace
         makeUnaryOp(graph, wolvrix::lib::grh::OperationKind::kAssign, e0, outv, "assign_out");
         graph.bindOutputPort("out", outv);
 
+        const auto snapshot = semantic ? addSemanticNodes(graph) : SemanticSnapshot{};
         PassManager manager;
         manager.addPass(std::make_unique<CombLoopElimPass>());
 
@@ -1218,6 +1824,7 @@ namespace
         {
             return fail("Expected dyn-array=1 in the comb-loop-elim summary");
         }
+        if (semantic) if (const int result = verifySemanticNodes(graph, snapshot)) return result;
         return verifyLoopFreeAndLegal(design, "array-dyn-false");
     }
 
@@ -1330,7 +1937,7 @@ namespace
 
     // Loops whose fragmentation would exceed maxFragmentsPerValue are left
     // intact and reported unresolved.
-    int test_fragment_cap_blocks_split()
+    int test_fragment_cap_blocks_split(bool semantic = false)
     {
         wolvrix::lib::grh::Design design;
         wolvrix::lib::grh::Graph &graph = design.createGraph("g_fragment_cap");
@@ -1345,6 +1952,8 @@ namespace
         makeSliceStatic(graph, x, mid, 1, 2, "slice_x_mid");
         makeConcat(graph, "concat_y", {mid, ext}, y);
 
+        const auto snapshot = semantic ? addSemanticNodes(graph) : SemanticSnapshot{};
+        const auto stamp = DesignStamp::capture(graph);
         CombLoopElimOptions options;
         options.maxFragmentsPerValue = 1;
         PassManager manager;
@@ -1381,7 +1990,8 @@ namespace
         {
             return fail("Expected the capped loop to be reported as unresolved");
         }
-        return 0;
+        if (!stamp.matches(graph)) return fail("A rejected fragmented repair changed the graph");
+        return semantic ? verifySemanticNodes(graph, snapshot) : 0;
     }
 
     // stage-05: with enableArrayFragmentation=false the pass keeps the legacy
@@ -1632,12 +2242,36 @@ namespace
 
 int main()
 {
+    if (const auto rc = test_sparse_dependency_graphs()) return rc;
+    if (const auto rc = test_fix_iteration_limit(0, false)) return rc;
+    if (const auto rc = test_fix_iteration_limit(0, true)) return rc;
+    if (const auto rc = test_fix_iteration_limit(1, false)) return rc;
+    if (const auto rc = test_fix_iteration_limit(1, true)) return rc;
+    if (const auto rc = test_fix_iteration_limit(1, false, false)) return rc;
+    if (const auto rc = test_array_update_loop(false, true, true, false)) return rc;
+    if (const auto rc = test_array_update_loop(true, true, true, false)) return rc;
+    if (const auto rc = test_array_update_loop(false, true, true, false, true)) return rc;
+    if (const auto rc = test_array_update_loop(true, true, true, false, true)) return rc;
+    if (const auto rc = test_array_update_loop(false, false, false, true)) return rc;
+    if (const auto rc = test_array_update_loop(true, false, false, true)) return rc;
+    if (const auto rc = test_array_update_loop(false, true, true, true)) return rc;
+    if (const auto rc = test_array_update_loop(true, true, true, true)) return rc;
+    if (const auto rc = test_array_update_dead_dependency(true, false)) return rc;
+    if (const auto rc = test_array_update_dead_dependency(false, false)) return rc;
+    if (const auto rc = test_array_update_dead_dependency(false, true)) return rc;
     if (int rc = test_graph_selection(); rc != 0) return rc;
     if (int rc = test_instance_boundary(false); rc != 0) return rc;
     if (int rc = test_instance_boundary(true); rc != 0) return rc;
     if (int rc = test_instance_boundary_keeps_local_loop(); rc != 0) return rc;
     if (int rc = test_semantic_loop_split(); rc != 0) return rc;
     if (int rc = test_semantic_loop_split(true); rc != 0) return rc;
+    if (int rc = test_semantic_acyclic_identity(); rc != 0) return rc;
+    if (int rc = test_false_loop_fixed(false, true); rc != 0) return rc;
+    if (int rc = test_false_loop_fixed(true, true); rc != 0) return rc;
+    if (int rc = test_array_false_loop_const_index_fixed(true); rc != 0) return rc;
+    if (int rc = test_array_false_loop_const_index_retargeted(true); rc != 0) return rc;
+    if (int rc = test_array_false_loop_dynamic_index_fixed(true); rc != 0) return rc;
+    if (int rc = test_fragment_cap_blocks_split(true); rc != 0) return rc;
     if (int rc = test_false_loop_fixed(true); rc != 0) return rc;
     if (int rc = test_false_loop_fixed(); rc != 0)
     {

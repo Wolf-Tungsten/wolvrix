@@ -1,6 +1,7 @@
 #include "grhsim_oracle.hpp"
 
 #include "core/grh.hpp"
+#include "core/semantic_exchange.hpp"
 #include "core/state.hpp"
 #include "core/transform.hpp"
 #include "transform/dead_code_elim.hpp"
@@ -32,6 +33,12 @@ namespace
     {
         std::cerr << "[split-static-array-tests] " << message << '\n';
         return 1;
+    }
+
+    std::string contents(const std::filesystem::path &path)
+    {
+        std::ifstream input(path);
+        return {(std::istreambuf_iterator<char>(input)), {}};
     }
 
     ValueId constant(Graph &graph, const std::string &name, int32_t width, const std::string &literal)
@@ -223,34 +230,363 @@ namespace
 
 int main()
 {
-    // Until split owns Node evolution, every execution entry must reject before mutation.
+    // Each execution entry replaces one aggregate object with all sibling
+    // members, including the member that has no static consumer.
     for (int entry = 0; entry < 3; ++entry) {
         Design design;
-        auto &graph = design.createGraph("semantic_unsupported");
+        auto &graph = design.createGraph("semantic_array");
         const auto a = constant(graph, "a", 8, "8'h12");
         const auto b = constant(graph, "b", 8, "8'h34");
         const auto array = arrayCreate(graph, "array", std::array<ValueId, 2>{a, b});
-        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", "semantic_unsupported");
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", "semantic_array");
         const auto node = tree.addNode(tree.root(), "array");
         graph.setOpSemanticIds(graph.valueDef(array), std::span<const SemanticId>(&node, 1));
-        const auto stamp = DesignStamp::capture(graph);
+        graph.setValueSemanticIds(array, std::span<const SemanticId>(&node, 1));
+        const auto index = constant(graph, "index", 1, "1'b0");
+        const auto resultValue = readElement(graph, "result", array, std::span<const ValueId>(&index, 1));
+        const auto consumer = tree.addNode(tree.root(), "result");
+        graph.setOpSemanticIds(graph.valueDef(resultValue), std::span<const SemanticId>(&consumer, 1));
+        graph.setValueSemanticIds(resultValue, std::span<const SemanticId>(&consumer, 1));
         PassManager manager;
         manager.options().graphThreads = 2;
         manager.addPass(std::make_unique<SplitStaticArrayPass>());
         PassDiagnostics diagnostics;
         const auto result = entry == 0 ? manager.run(design, diagnostics) :
             entry == 1 ? manager.runGraph(graph, diagnostics) : manager.runGraphPipeline(design, diagnostics);
-        if (result.success || result.changed || !diagnostics.hasError() || !stamp.matches(graph) ||
-            diagnostics.messages().front().message.find("F28 SemanticTree") == std::string::npos)
-            return fail("split-static-array must reject unsupported F28 Nodes before mutation");
-        bool traceRejected = false;
-        try {
-            GraphEvolutionTrace trace(graph, "artifacts/f28-unsupported-trace.jsonl", "split-static-array");
-        } catch (const std::exception &error) {
-            traceRejected = std::string(error.what()).find("F28 SemanticTree") != std::string::npos;
+        if (!result.success || !result.changed || diagnostics.hasError() || tree.contains(node) ||
+            !tree.contains(consumer) || !tree.isFlat() || !graph.validateSemanticTree().empty())
+            return fail("split-static-array failed to replace the F28 array Node");
+        std::map<std::string, SemanticId> nodes;
+        for (const auto id : tree.nodeIds()) nodes.emplace(std::string(tree.name(id)), id);
+        if (nodes.size() != 3 || !nodes.contains("array_0") || !nodes.contains("array_1") ||
+            graph.semanticNodeAnchors(nodes.at("array_0")) != std::vector<ValueId>{a} ||
+            graph.semanticNodeAnchors(nodes.at("array_1")) != std::vector<ValueId>{b} ||
+            graph.opKind(graph.valueDef(resultValue)) != OperationKind::kAssign)
+            return fail("all scalar Node anchors and the retained consumer must be exact");
+    }
+    {
+        Design design;
+        auto &graph = design.createGraph("semantic_member_cones");
+        std::array<ValueId, 4> inputs;
+        for (std::size_t index = 0; index < inputs.size(); ++index) {
+            const auto name = "input" + std::to_string(index);
+            inputs[index] = graph.createValue(graph.internSymbol(name), 8, false);
+            graph.bindInputPort(name, inputs[index]);
         }
-        if (!traceRejected || !stamp.matches(graph))
-            return fail("legacy source trace must reject F28 Nodes before opening an artifact");
+        const auto binary = [&](const std::string &name, OperationKind kind, ValueId lhs, ValueId rhs) {
+            const auto value = graph.createValue(graph.internSymbol(name), 8, false);
+            const auto operation = graph.createOperation(kind, graph.internSymbol(name + "_op"));
+            graph.addOperand(operation, lhs);
+            graph.addOperand(operation, rhs);
+            graph.addResult(operation, value);
+            return value;
+        };
+        const auto low = binary("low", OperationKind::kAdd, inputs[0], inputs[1]);
+        const auto high = binary("high", OperationKind::kXor, inputs[2], inputs[3]);
+        const auto array = arrayCreate(graph, "array", std::array<ValueId, 2>{low, high});
+        const auto arrayOperation = graph.valueDef(array);
+        const auto zero = constant(graph, "zero", 1, "1'b0");
+        const auto one = constant(graph, "one", 1, "1'b1");
+        const auto out0 = readElement(graph, "out0", array, std::span<const ValueId>(&zero, 1));
+        const auto out1 = readElement(graph, "out1", array, std::span<const ValueId>(&one, 1));
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", "semantic_member_cones");
+        const auto parent = tree.addNode(tree.root(), "array");
+        for (const auto operation : {graph.valueDef(low), graph.valueDef(high), arrayOperation})
+            graph.setOpSemanticIds(operation, std::span<const SemanticId>(&parent, 1));
+        graph.setValueSemanticIds(array, std::span<const SemanticId>(&parent, 1));
+        for (const auto value : {out0, out1}) {
+            const auto name = std::string(graph.symbolText(graph.valueSymbol(value)));
+            const auto node = tree.addNode(tree.root(), name);
+            graph.setOpSemanticIds(graph.valueDef(value), std::span<const SemanticId>(&node, 1));
+            graph.setValueSemanticIds(value, std::span<const SemanticId>(&node, 1));
+        }
+        PassManager manager;
+        manager.addPass(std::make_unique<SplitStaticArrayPass>());
+        PassDiagnostics diagnostics;
+        const auto result = manager.run(design, diagnostics);
+        std::map<std::string, SemanticId> nodes;
+        for (const auto id : tree.nodeIds()) nodes.emplace(std::string(tree.name(id)), id);
+        if (!result.success || diagnostics.hasError() || !nodes.contains("array_0") || !nodes.contains("array_1") ||
+            graph.semanticNodeOperations(nodes.at("array_0")) != std::vector<OperationId>{graph.valueDef(low)} ||
+            graph.semanticNodeOperations(nodes.at("array_1")) != std::vector<OperationId>{graph.valueDef(high)} ||
+            graph.findValue("array") || !graph.validateSemanticTree().empty())
+            return fail("scalar Nodes must contain their exact Add/Xor cones and no obsolete packed scaffold");
+    }
+    for (const std::size_t chainLength : {1u, 3u}) {
+        Design design;
+        auto &graph = design.createGraph("semantic_collision");
+        const std::array<ValueId, 4> elements{
+            constant(graph, "a", 8, "8'h12"), constant(graph, "b", 8, "8'h34"),
+            constant(graph, "c", 8, "8'h56"), constant(graph, "d", 8, "8'h78")};
+        const auto array = arrayCreate(graph, "array", elements);
+        const auto index = constant(graph, "index", 2, "2'd3");
+        readElement(graph, "selected", array, std::span<const ValueId>(&index, 1));
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", "semantic_collision");
+        const auto parent = tree.addNode(tree.root(), "r");
+        struct OriginalNode { SemanticId id; std::string name; OperationId operation; ValueId anchor; };
+        std::vector<OriginalNode> originals;
+        std::string memberName = "r_3";
+        for (std::size_t index = 0; index < chainLength; ++index) {
+            const auto value = constant(graph, "old" + std::to_string(index), 8, "8'hff");
+            const auto operation = graph.valueDef(value);
+            const auto node = tree.addNode(tree.root(), memberName);
+            graph.setOpSemanticIds(operation, std::span<const SemanticId>(&node, 1));
+            graph.setValueSemanticIds(value, std::span<const SemanticId>(&node, 1));
+            originals.push_back({node, memberName, operation, value});
+            memberName += "_0";
+        }
+        graph.setOpSemanticIds(graph.valueDef(array), std::span<const SemanticId>(&parent, 1));
+        graph.setValueSemanticIds(array, std::span<const SemanticId>(&parent, 1));
+        SemanticExchangeOptions exchangeOptions;
+        exchangeOptions.directory = "artifacts/f30-split-preserved-names-" + std::to_string(chainLength);
+        exchangeOptions.pass = "split-static-array";
+        SemanticNodeExchange exchange(graph, exchangeOptions);
+        PassManager manager;
+        manager.addPass(std::make_unique<SplitStaticArrayPass>());
+        PassDiagnostics diagnostics;
+        const auto result = manager.run(design, diagnostics);
+        if (!result.success || !result.changed || diagnostics.hasError() || tree.contains(parent) ||
+            tree.size() != chainLength + elements.size() || !graph.validateSemanticTree().empty())
+            return fail("semantic collisions must allocate unique new members without retaining the array");
+        const auto member = tree.findNode(tree.root(), memberName);
+        if (!member || graph.semanticNodeAnchors(member) != std::vector<ValueId>{elements[3]})
+            return fail("the colliding r[3] member must use the first free suffix after all original names");
+        for (const auto &original : originals)
+            if (!tree.contains(original.id) || tree.name(original.id) != original.name ||
+                graph.semanticNodeOperations(original.id) != std::vector<OperationId>{original.operation} ||
+                graph.semanticNodeAnchors(original.id) != std::vector<ValueId>{original.anchor})
+                return fail("original r_3 collision-chain IDs, names, operations and anchors must remain unchanged");
+        exchange.finish("after-split-static-array");
+        const auto before = contents(exchangeOptions.directory / "before.nodes.tsv");
+        const auto after = contents(exchangeOptions.directory / "after.nodes.tsv");
+        const auto evolution = contents(exchangeOptions.directory / "evolution.tsv");
+        for (const auto &original : originals) {
+            const auto row = "\n" + std::to_string(original.id) + "\t[\"" + original.name + "\"]\t" + original.name + "\n";
+            if (before.find(row) == std::string::npos || after.find(row) == std::string::npos)
+                return fail("native before/after inventories must preserve original collision-chain identities");
+        }
+        if (!exchange.finished() || evolution.find("\nlineage\t") == std::string::npos ||
+            evolution.find("\"coordinates\":[3]") == std::string::npos)
+            return fail("collision-safe naming must retain native split lineage with physical coordinates");
+    }
+    {
+        Design design;
+        auto &graph = design.createGraph("semantic_retired_parent_name");
+        const auto x = constant(graph, "x", 8, "8'h12");
+        const auto y = constant(graph, "y", 8, "8'h34");
+        const auto earlyArray = arrayCreate(graph, "early", std::array<ValueId, 2>{x, y});
+        const std::array<ValueId, 4> elements{
+            constant(graph, "a", 8, "8'h56"), constant(graph, "b", 8, "8'h78"),
+            constant(graph, "c", 8, "8'h9a"), constant(graph, "d", 8, "8'hbc")};
+        const auto laterArray = arrayCreate(graph, "later", elements);
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", "semantic_retired_parent_name");
+        // Candidates follow their original Node IDs, so r_3 is retired before r[3] is named.
+        const auto early = tree.addNode(tree.root(), "r_3");
+        const auto later = tree.addNode(tree.root(), "r");
+        graph.setOpSemanticIds(graph.valueDef(earlyArray), std::span<const SemanticId>(&early, 1));
+        graph.setValueSemanticIds(earlyArray, std::span<const SemanticId>(&early, 1));
+        graph.setOpSemanticIds(graph.valueDef(laterArray), std::span<const SemanticId>(&later, 1));
+        graph.setValueSemanticIds(laterArray, std::span<const SemanticId>(&later, 1));
+        if (!split(graph, design) || tree.contains(early) || tree.contains(later) ||
+            tree.findNode(tree.root(), "r_3") || !tree.findNode(tree.root(), "r_3_0") ||
+            !tree.findNode(tree.root(), "r_3_1") || tree.size() != 6)
+            return fail("a retired original array name must remain reserved for the entire split pass");
+        const auto member = tree.findNode(tree.root(), "r_3_0_0");
+        if (!member || graph.semanticNodeAnchors(member) != std::vector<ValueId>{elements[3]})
+            return fail("r[3] must avoid both the retired r_3 parent and its live r_3_0 member");
+    }
+    {
+        Design design;
+        auto &graph = design.createGraph("semantic_member_collision");
+        const std::array<ValueId, 4> elements{
+            constant(graph, "a", 8, "8'h12"), constant(graph, "b", 8, "8'h34"),
+            constant(graph, "c", 8, "8'h56"), constant(graph, "d", 8, "8'h78")};
+        const auto low = arrayCreate(graph, "low", std::span<const ValueId>(elements).first(2));
+        const auto high = arrayCreate(graph, "high", std::span<const ValueId>(elements).last(2));
+        const auto firstArray = arrayCreate(graph, "matrix", std::array<ValueId, 2>{low, high},
+                                            std::array<int64_t, 1>{2});
+        const auto x = constant(graph, "x", 8, "8'h9a");
+        const auto y = constant(graph, "y", 8, "8'hbc");
+        const auto secondArray = arrayCreate(graph, "row", std::array<ValueId, 2>{x, y});
+        const auto dynamicIndex = graph.createValue(graph.internSymbol("index"), 1, false);
+        graph.bindInputPort("index", dynamicIndex);
+        const auto zero = constant(graph, "zero", 1, "1'b0");
+        const auto selected = readElement(graph, "selected", secondArray,
+                                          std::span<const ValueId>(&dynamicIndex, 1));
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", "semantic_member_collision");
+        const auto first = tree.addNode(tree.root(), "r");
+        const auto second = tree.addNode(tree.root(), "r_0");
+        for (const auto value : {low, high, firstArray})
+            graph.setOpSemanticIds(graph.valueDef(value), std::span<const SemanticId>(&first, 1));
+        graph.setValueSemanticIds(firstArray, std::span<const SemanticId>(&first, 1));
+        graph.setOpSemanticIds(graph.valueDef(secondArray), std::span<const SemanticId>(&second, 1));
+        graph.setValueSemanticIds(secondArray, std::span<const SemanticId>(&second, 1));
+        if (!split(graph, design) || tree.contains(first) || !tree.contains(second))
+            return fail("the first family must split while its independent dynamic peer stays intact");
+        const auto existing = tree.findNode(tree.root(), "r_0_0");
+        if (!existing) return fail("the first family did not create its [0,0] member");
+        const auto existingOperations = graph.semanticNodeOperations(existing);
+        const auto existingAnchors = graph.semanticNodeAnchors(existing);
+        graph.replaceOperand(graph.valueDef(selected), 1, zero);
+        SemanticExchangeOptions exchangeOptions;
+        exchangeOptions.directory = "artifacts/f30-split-existing-member";
+        exchangeOptions.pass = "split-static-array";
+        SemanticNodeExchange exchange(graph, exchangeOptions);
+        if (!split(graph, design) || tree.contains(second) || !tree.contains(existing) ||
+            tree.name(existing) != "r_0_0" ||
+            graph.semanticNodeOperations(existing) != existingOperations ||
+            graph.semanticNodeAnchors(existing) != existingAnchors ||
+            !tree.findNode(tree.root(), "r_0_0_0") || !tree.findNode(tree.root(), "r_0_1_0"))
+            return fail("a later family must suffix new children and never rename an earlier split member");
+        exchange.finish("after-split-static-array");
+        const auto row = "\n" + std::to_string(existing) + "\t[\"r_0_0\"]\tr_0_0\n";
+        if (contents(exchangeOptions.directory / "before.nodes.tsv").find(row) == std::string::npos ||
+            contents(exchangeOptions.directory / "after.nodes.tsv").find(row) == std::string::npos ||
+            !exchange.finished())
+            return fail("native trace inventories must preserve an already-created member's public identity");
+    }
+    {
+        Design design;
+        auto &graph = design.createGraph("semantic_dynamic");
+        const auto a = constant(graph, "a", 8, "8'h12");
+        const auto b = constant(graph, "b", 8, "8'h34");
+        const auto array = arrayCreate(graph, "array", std::array<ValueId, 2>{a, b});
+        const auto index = graph.createValue(graph.internSymbol("index"), 1, false);
+        graph.bindInputPort("index", index);
+        const auto selected = readElement(graph, "selected", array, std::span<const ValueId>(&index, 1));
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", "semantic_dynamic");
+        const auto parent = tree.addNode(tree.root(), "array");
+        graph.setOpSemanticIds(graph.valueDef(array), std::span<const SemanticId>(&parent, 1));
+        graph.setValueSemanticIds(array, std::span<const SemanticId>(&parent, 1));
+        PassManager manager;
+        manager.addPass(std::make_unique<SplitStaticArrayPass>());
+        PassDiagnostics diagnostics;
+        const auto result = manager.run(design, diagnostics);
+        if (!result.success || result.changed || diagnostics.hasError() || !tree.contains(parent) ||
+            tree.size() != 1 || graph.opKind(graph.valueDef(selected)) != OperationKind::kSliceArray)
+            return fail("a dynamic array consumer must retain its original Node identity");
+    }
+    {
+        Design design;
+        auto &graph = design.createGraph("semantic_state");
+        const LogicalType type{ValueType::Logic, 16, false, LogicDomain::FourState, {1, 2}};
+        const auto state = makeState(graph, "r", type, {InitKind::Constant, "16'h1234"});
+        const auto current = readState(graph, "current", "r", type, {}, false);
+        const auto a = constant(graph, "a", 8, "8'h56");
+        const auto b = constant(graph, "b", 8, "8'h78");
+        const auto row = arrayCreate(graph, "row", std::array<ValueId, 2>{a, b});
+        const auto next = arrayCreate(graph, "next", std::array<ValueId, 1>{row}, std::array<int64_t, 1>{2});
+        const auto enable = constant(graph, "enable", 1, "1'b1");
+        const auto clock = constant(graph, "clock", 1, "1'b1");
+        const auto writer = writeState(graph, "writer", "r", OperationKind::kRegisterWritePort,
+            std::array<ValueId, 3>{enable, next, clock}, 7);
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", "semantic_state");
+        const auto beforeCurrent = tree.addNode(tree.root(), "r");
+        const auto beforeNext = tree.addNode(tree.root(), "r$NEXT");
+        for (const auto operation : {state, graph.valueDef(current)})
+            graph.setOpSemanticIds(operation, std::span<const SemanticId>(&beforeCurrent, 1));
+        graph.setValueSemanticIds(current, std::span<const SemanticId>(&beforeCurrent, 1));
+        for (const auto operation : {graph.valueDef(a), graph.valueDef(b), graph.valueDef(row),
+                                     graph.valueDef(next), graph.valueDef(enable), graph.valueDef(clock), writer})
+            graph.setOpSemanticIds(operation, std::span<const SemanticId>(&beforeNext, 1));
+        SplitStaticArrayOptions options;
+        options.traceSemanticNodes = "artifacts/f29-state-nodes.jsonl";
+        PassManager manager;
+        manager.addPass(std::make_unique<SplitStaticArrayPass>(options));
+        manager.addPass(std::make_unique<GrhVerifyPass>());
+        PassDiagnostics diagnostics;
+        const auto result = manager.run(design, diagnostics);
+        if (!result.success || !result.changed || diagnostics.hasError() || tree.contains(beforeCurrent) ||
+            tree.contains(beforeNext) || tree.size() != 4 || !graph.validateSemanticTree().empty()) {
+            for (const auto &message : diagnostics.messages()) std::cerr << message.message << '\n';
+            for (const auto &error : graph.validateSemanticTree()) std::cerr << error << '\n';
+            return fail("current/next array Nodes must be replaced together");
+        }
+        std::map<std::string, SemanticId> nodes;
+        for (const auto id : tree.nodeIds()) nodes.emplace(std::string(tree.name(id)), id);
+        for (int element = 0; element < 2; ++element) {
+            const std::string target = "r_" + std::to_string(element);
+            for (const auto name : {target, "r$NEXT_" + std::to_string(element)}) {
+                if (!nodes.contains(name) || graph.semanticNodeAnchors(nodes.at(name)).empty())
+                    return fail("current/next scalar Nodes require actual scalar anchors");
+                for (const auto operation : graph.semanticNodeOperations(nodes.at(name))) {
+                    const auto reg = graph.opAttrRange(operation).find("regSymbol");
+                    if (reg && reg->value().asString() != target)
+                        return fail("a scalar Node contains another member's state port");
+                }
+            }
+        }
+        std::ifstream trace(options.traceSemanticNodes);
+        const std::string evidence((std::istreambuf_iterator<char>(trace)), {});
+        if (evidence.find("\"action\":\"replace\"") == std::string::npos ||
+            evidence.find("\"reason\":\"state_array_split\"") == std::string::npos ||
+            evidence.find("\"replayComplete\":true") == std::string::npos)
+            return fail("state Node replacement requires a closed native add/delete/replace trace");
+    }
+    {
+        Design design;
+        auto &graph = design.createGraph("semantic_family_collision");
+        const LogicalType type{ValueType::Logic, 16, false, LogicDomain::FourState, {2}};
+        const auto state = makeState(graph, "r", type, {InitKind::Constant, "16'h1234"});
+        const auto current = readState(graph, "current", "r", type, {}, false);
+        const auto port = graph.createValue(graph.internSymbol("port"), 1, false);
+        graph.bindInputPort("port", port);
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", "semantic_family_collision");
+        const auto first = tree.addNode(tree.root(), "r");
+        const auto alias = tree.addNode(tree.root(), "r_0");
+        const auto blocker = tree.addNode(tree.root(), "r_0_0_0");
+        graph.setOpSemanticIds(state, std::array<SemanticId, 2>{first, alias});
+        graph.setOpSemanticIds(graph.valueDef(current), std::array<SemanticId, 2>{first, alias});
+        graph.setValueSemanticIds(current, std::array<SemanticId, 2>{first, alias});
+        graph.setValueSemanticIds(port, std::span<const SemanticId>(&blocker, 1));
+        PassManager manager;
+        manager.addPass(std::make_unique<SplitStaticArrayPass>());
+        PassDiagnostics diagnostics;
+        const auto result = manager.run(design, diagnostics);
+        if (!result.success || !result.changed || diagnostics.hasError() || tree.size() != 5 ||
+            tree.contains(first) || tree.contains(alias) || tree.name(blocker) != "r_0_0_0" ||
+            !tree.findNode(tree.root(), "r_0_0") || !tree.findNode(tree.root(), "r_1") ||
+            !tree.findNode(tree.root(), "r_0_0_0_0") || !tree.findNode(tree.root(), "r_0_1") ||
+            graph.semanticNodeAnchors(blocker) != std::vector<ValueId>{port} ||
+            graph.findOperation("r") || !graph.findOperation("r_0") || !graph.findOperation("r_1") ||
+            !graph.validateSemanticTree().empty())
+            return fail("state owner families must reserve future member names and preserve occupied I/O Nodes");
+    }
+    for (const bool dynamicOnUpstream : {false, true}) {
+        Design design;
+        auto &graph = design.createGraph("semantic_array_boundaries");
+        const auto a = constant(graph, "a", 8, "8'h12");
+        const auto b = constant(graph, "b", 8, "8'h34");
+        const auto upstream = arrayCreate(graph, "upstream", std::array<ValueId, 2>{a, b});
+        const auto downstream = unary(graph, OperationKind::kAssign, "downstream", upstream, std::array<int64_t, 1>{2});
+        const auto index = graph.createValue(graph.internSymbol("index"), 1, false);
+        graph.bindInputPort("index", index);
+        const auto zero = constant(graph, "zero", 1, "1'b0");
+        readElement(graph, "dynamic", dynamicOnUpstream ? upstream : downstream,
+                    std::span<const ValueId>(&index, 1));
+        readElement(graph, "static", dynamicOnUpstream ? downstream : upstream,
+                    std::span<const ValueId>(&zero, 1));
+        const auto retainedStatic = readElement(graph, "retainedStatic", downstream,
+                    std::span<const ValueId>(&zero, 1));
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", "semantic_array_boundaries");
+        const auto beforeUpstream = tree.addNode(tree.root(), "upstream");
+        const auto beforeDownstream = tree.addNode(tree.root(), "downstream");
+        graph.setOpSemanticIds(graph.valueDef(upstream), std::span<const SemanticId>(&beforeUpstream, 1));
+        graph.setValueSemanticIds(upstream, std::span<const SemanticId>(&beforeUpstream, 1));
+        graph.setOpSemanticIds(graph.valueDef(downstream), std::span<const SemanticId>(&beforeDownstream, 1));
+        graph.setValueSemanticIds(downstream, std::span<const SemanticId>(&beforeDownstream, 1));
+        PassManager manager;
+        manager.addPass(std::make_unique<SplitStaticArrayPass>());
+        PassDiagnostics diagnostics;
+        const auto result = manager.run(design, diagnostics);
+        if (!result.success || diagnostics.hasError() || tree.contains(beforeUpstream) != dynamicOnUpstream ||
+            !tree.contains(beforeDownstream) || !graph.validateSemanticTree().empty() ||
+            graph.opKind(graph.valueDef(retainedStatic)) != OperationKind::kSliceArray ||
+            graph.opOperands(graph.valueDef(retainedStatic))[0] != downstream)
+            return fail("array decisions must stop at named boundaries and respect an unsplit upstream Node");
+        if (!dynamicOnUpstream && (graph.findValue("upstream") != upstream ||
+            graph.opOperands(graph.valueDef(downstream))[0] != upstream || tree.contains(beforeUpstream)))
+            return fail("a live packed view for a retained alias must not retain the replaced parent Node identity");
     }
     if (const char *directory = std::getenv("WOLVRIX_NODE_EVOLUTION_TEST_DIR"))
     {
@@ -562,6 +898,93 @@ int main()
 
 
 
+
+    {
+        Design design;
+        Graph &graph = design.createGraph("state_forward_references");
+        const ValueId enable = constant(graph, "enable", 1, "1'b1");
+        const ValueId clock = constant(graph, "clock", 1, "1'b1");
+        const ValueId zero = constant(graph, "zero", 32, "32'd0");
+        const ValueId data = constant(graph, "data", 8, "8'h5a");
+        const LogicalType scalar{ValueType::Logic, 8, false, LogicDomain::FourState, {}};
+        const ValueId arrayRead = readState(graph, "array_out", "r", scalar, {&zero, 1});
+        const ValueId scalarRead = readState(graph, "scalar_out", "r_1", scalar);
+        const std::array indexedOperands{enable, zero, data, clock};
+        const OperationId indexed = writeState(graph, "early_write", "r",
+            OperationKind::kRegisterWriteArrayPort, indexedOperands, 9);
+        makeState(graph, "r", {ValueType::Logic, 16, false, LogicDomain::FourState, {2}},
+                  {InitKind::Constant, "16'h0201"});
+        makeState(graph, "r_1", scalar, {InitKind::Constant, "8'h0f"});
+        const ValueId next = constant(graph, "next", 16, "16'h0304");
+        const std::array wholeOperands{enable, next, clock};
+        const OperationId whole = writeState(graph, "late_write", "r",
+            OperationKind::kRegisterWritePort, wholeOperands, 3);
+        if (!split(graph, design)) return fail("state references preceding declarations were not collected");
+        if (graph.findOperation("r").valid() || !graph.findOperation("r_0").valid() ||
+            !graph.findOperation("r_1").valid() || !graph.findOperation("r_1_0").valid())
+            return fail("forward state references changed declaration or collision processing order");
+        const auto target = [&](OperationId op) {
+            return graph.opAttrRange(op).find("regSymbol")->value().asString();
+        };
+        if (target(graph.valueDef(arrayRead)) != "r_0" ||
+            target(graph.valueDef(scalarRead)) != "r_1_0" || target(indexed) != "r_0" || target(whole) != "r_0")
+            return fail("forward array/scalar references were not retargeted to their actual declarations");
+        if (graph.opAttrRange(indexed).find("writerOrder")->value().get<int64_t>() != 9 ||
+            graph.opAttrRange(whole).find("writerOrder")->value().get<int64_t>() != 3 ||
+            stateInitSpec(graph, graph.findOperation("r_1_0")).front().value != "8'h0f")
+            return fail("sparse reference collection changed writer order or the colliding scalar initializer");
+    }
+
+    for (int referenceKind = 0; referenceKind < 3; ++referenceKind) {
+        Design design;
+        Graph &graph = design.createGraph("state_unexpected_references");
+        const ValueId zero = constant(graph, "zero", 32, "32'd0");
+        readState(graph, "out", "r", {ValueType::Logic, 1, false, LogicDomain::FourState, {}}, {&zero, 1});
+        const ValueId data = constant(graph, "data", 1, "1'b0");
+        const ValueId ordinary = unary(graph, OperationKind::kAssign, "ordinary", data);
+        const OperationId reference = graph.valueDef(ordinary);
+        if (referenceKind == 0) graph.setAttr(reference, "regSymbol", int64_t{7});
+        else graph.setAttr(reference, "regSymbol", std::string(referenceKind == 1 ? "absent" : "r"));
+        makeState(graph, "r", {ValueType::Logic, 2, false, LogicDomain::FourState, {2}},
+                  {InitKind::Constant, "2'b00"});
+        PassManager manager;
+        auto pass = std::make_unique<SplitStaticArrayPass>();
+        const auto* splitPass = pass.get();
+        manager.addPass(std::move(pass));
+        manager.addPass(std::make_unique<GrhVerifyPass>());
+        PassDiagnostics diagnostics;
+        const auto result = manager.run(design, diagnostics);
+        const bool blocked = referenceKind == 2;
+        if (!result.success || diagnostics.hasError() || result.changed == blocked ||
+            graph.findOperation("r").valid() != blocked || graph.findOperation("r_0").valid() == blocked ||
+            splitPass->stats().stateArraysVisited != 1 || splitPass->stats().stateArraysSplit != (blocked ? 0 : 1) ||
+            splitPass->stats().stateArraysUnsupportedSkipped != (blocked ? 1 : 0))
+            return fail("sparse collection must ignore nonstring/unknown references and retain unsupported family uses");
+    }
+
+    for (const bool nonstring : {false, true}) {
+        Design design;
+        Graph &graph = design.createGraph("state_invalid_reference");
+        const ValueId zero = constant(graph, "zero", 32, "32'd0");
+        const ValueId out = readState(graph, "out", "r",
+            {ValueType::Logic, 1, false, LogicDomain::FourState, {}}, {&zero, 1});
+        const OperationId read = graph.valueDef(out);
+        if (nonstring) graph.setAttr(read, "regSymbol", int64_t{7});
+        else graph.eraseAttr(read, "regSymbol");
+        makeState(graph, "r", {ValueType::Logic, 2, false, LogicDomain::FourState, {2}},
+                  {InitKind::Constant, "2'b00"});
+        PassManager manager;
+        manager.addPass(std::make_unique<SplitStaticArrayPass>());
+        manager.addPass(std::make_unique<GrhVerifyPass>());
+        PassDiagnostics diagnostics;
+        const auto result = manager.run(design, diagnostics);
+        bool reported = false;
+        for (const auto& message : diagnostics.messages())
+            reported = reported || message.message.find("requires a non-empty regSymbol attr") != std::string::npos;
+        if (result.success || !diagnostics.hasError() || result.changed || !reported ||
+            !graph.findOperation("r").valid() || graph.findOperation("r_0").valid())
+            return fail("sparse collection hid an invalid register port instead of retaining its verifier error");
+    }
 
     {
         Design design;

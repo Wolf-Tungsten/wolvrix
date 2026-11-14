@@ -98,7 +98,7 @@ the returned list; subsequent entries belong to the ordered prefix stages.
 original graph order, and local emission order. Overlapping graph-local stages
 have `wall_s=None`; `worker_wall_s` is accumulated worker duration and must not
 be added to wall time. `prefix_wall_s` measures the prefix after raw ingestion,
-including its barriers and final source preparation. The complete read call
+including its barriers and graph-local kernels. The complete read call
 must be timed separately to measure ingestion plus prefix. C++ exposes the
 same information through `prefixStages`, `ingestDiagnosticCount`, and
 `prefixWallSeconds` in `IngestResult`.
@@ -107,11 +107,15 @@ XMR resolution, recursive inout-driver checks, and blackbox catalog updates run
 at design barriers. Contiguous graph-local stages run as worker chains between
 these barriers, using the `lower_threads` budget. This is a published-design
 pipeline; it does not execute all eight stages inside each frontend lower task.
-After retention metadata is published, eligible named-port source graphs are
-compacted in parallel. Top graphs and sources with positional port references
-keep their existing IDs. Mutation-invalidated preparation receipts let the
-next flatten consume this preparation once while preserving its historical
-source-freeze diagnostic counts. These receipts are not serialized.
+Retention metadata is published at the existing stage boundaries. The endpoint
+does not compact source graphs or scan the module catalog for compaction
+eligibility. `hier-flatten` imports the original source columns, including live
+IDs separated by erased slots; it prepares canonical named-port views without
+sorting the source ports themselves. The prefix does not globally renumber
+unchanged live IDs or sort top/source port order as preparation; its normal
+transformation kernels may still add or replace entities. Explicit C++ callers may still request
+`runGraphPipeline(..., compactAtEnd=true)` and the legacy
+`prepareFlattenSources` receipt option; neither is enabled by this endpoint.
 
 The benchmark's `--fused-prefix` option selects this endpoint. Formal runs store
 the observed joint read duration as `ingest_prefix_s` and set `ingest_s=None`.

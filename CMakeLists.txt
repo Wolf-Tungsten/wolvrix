@@ -429,6 +429,12 @@ target_compile_definitions(grh-semantic-tree PRIVATE
     WOLVRIX_SEMANTIC_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/semantic-nodes")
 register_test_exe(grh-semantic-tree)
 
+add_executable(grh-semantic-node-details tests/grh/test_semantic_node_details.cpp)
+target_link_libraries(grh-semantic-node-details PRIVATE wolvrix-lib)
+target_compile_definitions(grh-semantic-node-details PRIVATE
+    WOLVRIX_NODE_DETAILS_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/semantic-node-details")
+register_test_exe(grh-semantic-node-details)
+
 add_executable(grh-sim-foundation-tests tests/grh/test_grh_sim_foundation.cpp)
 target_link_libraries(grh-sim-foundation-tests PRIVATE wolvrix-lib)
 register_test_exe(grh-sim-foundation-tests)
@@ -690,6 +696,20 @@ target_link_libraries(transform-dead-code-elim
 )
 
 register_test_exe(transform-dead-code-elim)
+
+add_executable(transform-dce-array-update tests/transform/test_dce_array_update.cpp)
+target_link_libraries(transform-dce-array-update PRIVATE wolvrix-lib)
+target_compile_definitions(transform-dce-array-update PRIVATE
+    WOLVRIX_DCE_ARRAY_UPDATE_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/dce-array-update")
+register_test_exe(transform-dce-array-update)
+
+foreach(f31_case IN ITEMS alias-retirement write-coverage singleton-index singleton-state-index helper-ownership)
+    string(REPLACE "-" "_" f31_source "${f31_case}")
+    add_executable(transform-f31-dce-${f31_case}
+        tests/transform/test_f31_dce_${f31_source}.cpp)
+    target_link_libraries(transform-f31-dce-${f31_case} PRIVATE wolvrix-lib)
+    register_test_exe(transform-f31-dce-${f31_case})
+endforeach()
 
 add_executable(transform-split-static-array
     tests/transform/test_split_static_array_pass.cpp

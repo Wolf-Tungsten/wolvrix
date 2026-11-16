@@ -49,17 +49,29 @@ struct SemanticExchangeOptions {
     // Large exports can delegate completeness checking to the public replay
     // consumer, avoiding a second full native graph walk at finish().
     bool validateAtFinish = true;
+    // Diagnostic-only observer mode. DCE decisions are unchanged; only watched
+    // operation-removal callbacks are retained for a stop-after-pass probe.
+    bool diagnosticOperationRemovalOnly = false;
+    // Capture sparse witnesses for added dependencies and mutation-time native
+    // operand boundaries for removed dependencies between surviving Nodes.
+    // This requires an actual after-graph validation walk at finish().
+    bool connectionEvidenceAtFinish = false;
+    std::string passInstance;
 };
 
 // Export an independent native static inventory. No trace/session is required.
+// Optional stable Node IDs add node-details.jsonl with current raw bindings,
+// active boundaries and one-hop physical context. Physical refs are snapshot-local.
 void writeSemanticSnapshot(const Graph& graph, const std::filesystem::path& directory,
-                           std::string_view prefix = {}, std::string_view stage = "snapshot");
+                           std::string_view prefix = {}, std::string_view stage = "snapshot",
+                           std::span<const SemanticId> detailNodeIds = {});
 
 // The graph outlives the session. Destruction without finish leaves no success footer.
 class SemanticNodeExchange final : public SemanticExchangeObserver {
 public:
     SemanticNodeExchange(Graph& graph, SemanticExchangeOptions options);
     ~SemanticNodeExchange() override;
+    bool diagnosticOperationRemovalOnly() const noexcept override;
     SemanticNodeExchange(const SemanticNodeExchange&) = delete;
     SemanticNodeExchange& operator=(const SemanticNodeExchange&) = delete;
     void begin(std::string_view pass, std::string_view reason) override;
@@ -73,7 +85,24 @@ public:
     void lineage(SemanticId before, SemanticId after, std::span<const int64_t> coordinates = {}) override;
     void decision(SemanticId node, std::string_view outcome, std::string_view reason,
                   std::span<const SemanticId> blockers = {}, std::optional<uint64_t> update = {},
-                  std::optional<uint64_t> axis = {}) override;
+                  std::optional<uint64_t> axis = {}, SemanticDecisionWitness witness = {},
+                  std::optional<SemanticNodeDceDeletionEvidence> deletionEvidence = {}) override;
+    void livenessRoot(const SemanticLivenessRoot& root) override;
+    void livenessEdge(const SemanticLivenessEdge& edge) override;
+    void livenessStart(const SemanticLivenessStart& start) override;
+    void livenessResidual(const SemanticLivenessResidual& residual) override;
+    void livenessInputPort(const SemanticLivenessInputPort& port) override;
+    void livenessBoundary(const SemanticBoundaryUse& use) override;
+    void livenessBinding(const SemanticBinding& binding) override;
+    void operationRemovalPreparing(OperationId operation, std::span<const SemanticId> owners) override;
+    void operationRemoved(OperationId operation, std::span<const SemanticId> owners) override;
+    void nodeBoundaryRetiring(const SemanticBoundaryUse& use) override;
+    void nodeAnchorRetiring(SemanticId node, ValueId value) override;
+    void prepareOperationRemovals(std::span<const OperationId> operations,
+                                  std::span<const SemanticId> retiredNodes) override;
+    void prepareOperandRewrites(OperationId operation) override;
+    void operandRewritten(OperationId operation, uint32_t beforeSlot, ValueId beforeValue, uint32_t afterSlot,
+                          ValueId afterValue, std::string_view reason) override;
     void finish(std::string_view stage = "final");
     bool finished() const noexcept;
 private:

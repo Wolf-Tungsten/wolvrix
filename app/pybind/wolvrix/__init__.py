@@ -262,6 +262,7 @@ class Session:
         args: list[str] | None = None,
         dryrun: bool = False,
         keep_declared_symbols: bool | None = None,
+        timing_output: str | None = None,
         **named_args,
     ) -> list[dict]:
         self._ensure_open()
@@ -279,6 +280,7 @@ class Session:
             dryrun=dryrun,
             log_level=self._log_level,
             keep_declared_symbols=bool(keep_declared_symbols),
+            timing_output=timing_output,
         )
         return self._complete_action(
             "run_pass",
@@ -383,19 +385,24 @@ class Session:
         return _native.session_semantic_validate(self._capsule, design=design)
 
     def semantic_snapshot(self, *, design: str, output: str, top: str | None = None,
-                          stage: str = "snapshot") -> dict:
-        """Export two native static TSV inventories without enabling evolution recording."""
+                          stage: str = "snapshot", detail_node_ids: list[int] | None = None) -> dict:
+        """Export static TSV inventories and optional current native Node details."""
         self._ensure_open()
-        return _native.session_semantic_snapshot(self._capsule, design=design, output=output, top=top, stage=stage)
+        return _native.session_semantic_snapshot(self._capsule, design=design, output=output, top=top,
+                                                 stage=stage, detail_node_ids=detail_node_ids)
 
     def semantic_exchange_start(self, *, design: str, output: str, top: str | None = None,
                                 stage: str = "flatten", pass_name: str = "comb-loop-elim,split-static-array",
-                                input_sha256: str = "", validate_at_finish: bool = True) -> dict:
+                                input_sha256: str = "", validate_at_finish: bool = True,
+                                pass_instance: str = "", connection_evidence_at_finish: bool = False,
+                                diagnostic_operation_removal_only: bool = False) -> dict:
         """Capture native before inventory and record actual pass edits until finish."""
         self._ensure_open()
         return _native.session_semantic_exchange_start(self._capsule, design=design, output=output,
             top=top, stage=stage, pass_name=pass_name, input_sha256=input_sha256,
-            validate_at_finish=validate_at_finish)
+            validate_at_finish=validate_at_finish, pass_instance=pass_instance,
+            connection_evidence_at_finish=connection_evidence_at_finish,
+            diagnostic_operation_removal_only=diagnostic_operation_removal_only)
 
     def semantic_exchange_finish(self, *, design: str, top: str | None = None,
                                  stage: str = "split-static-array") -> dict:

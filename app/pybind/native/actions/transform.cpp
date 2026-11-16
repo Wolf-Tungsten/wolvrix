@@ -5,6 +5,8 @@
 #include "native/session/storage.hpp"
 
 #include <iostream>
+#include <fstream>
+#include <iomanip>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,11 +23,12 @@ namespace wolvrix::app::pybind
         int dryrun = 0;
         const char *logLevelText = "warn";
         int keepDeclaredSymbols = -1;
+        const char *timingOutput = nullptr;
         static const char *kwlist[] = {"session", "name", "design", "args", "dryrun", "log_level",
-                                       "keep_declared_symbols", nullptr};
-        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|Opsp", const_cast<char **>(kwlist),
+                                       "keep_declared_symbols", "timing_output", nullptr};
+        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|Opspz", const_cast<char **>(kwlist),
                                          &sessionObj, &passName, &designKey, &passArgsObj, &dryrun, &logLevelText,
-                                         &keepDeclaredSymbols))
+                                         &keepDeclaredSymbols, &timingOutput))
         {
             return nullptr;
         }
@@ -120,6 +123,26 @@ namespace wolvrix::app::pybind
             result = manager.run(*design, diagnostics);
         }
 
+        if (timingOutput)
+        {
+            std::ofstream output(timingOutput, std::ios::app);
+            output << std::setprecision(17);
+            for (std::size_t i = 0; i < result.stages.size(); ++i)
+            {
+                const auto &stage = result.stages[i];
+                // Factory pass IDs are fixed ASCII identifiers.
+                output << "{\"schema\":\"grh-stage-timing.v1\",\"stage\":\"" << stage.pass
+                       << "\",\"pass_instance\":\"" << stage.pass << '#' << i
+                       << "\",\"scope\":\"pass\",\"clock\":\"steady_clock\",\"wall_s\":"
+                       << stage.wallSeconds << ",\"complete\":" << (result.success ? "true" : "false") << "}\n";
+            }
+            output.flush();
+            if (!output)
+            {
+                PyErr_SetString(PyExc_RuntimeError, "cannot write native pass timing output");
+                return nullptr;
+            }
+        }
         return makePassActionResult(result.success,
                                     result.changed,
                                     diagnostics.messages(),

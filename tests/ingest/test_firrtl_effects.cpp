@@ -250,6 +250,12 @@ void sourceLines() {
             const auto kind = graph.getOperation(op).attr("firrtl.effectKind");
             const auto line = graph.getOperation(op).attr("firrtl.line");
             require(kind && line, "FIRRTL effect source line attribute missing");
+            const auto operands = graph.opOperands(op);
+            const auto boundaryUses = graph.semanticBoundaryUsesForOperation(op);
+            require(!operands.empty() && std::any_of(boundaryUses.begin(), boundaryUses.end(), [&](const auto& use) {
+                return use.kind == "clock" && use.value == operands.back() &&
+                    use.operandIndex == operands.size() - 1;
+            }), "SystemTask clock boundary must name its live operand slot");
             lines.emplace(std::get<std::string>(*kind), std::get<int64_t>(*line));
         }
         require(lines == std::map<std::string, int64_t>{{"printf", 7}, {"assert", 8}, {"stop", 9}},

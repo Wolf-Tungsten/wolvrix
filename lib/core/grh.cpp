@@ -4377,9 +4377,11 @@ namespace wolvrix::lib::grh
             semanticNodeObserver_->beforeNodeChange(0);
             for (const auto id : before) semanticNodeObserver_->beforeNodeChange(id);
         }
-        if (semanticExchangeObserver_) {
-            semanticExchangeObserver_->touch(0, false);
-            for (const auto id : before) semanticExchangeObserver_->touch(id, false);
+        auto* exchangeObserver = semanticExchangeObserver_ &&
+            !semanticExchangeObserver_->diagnosticOperationRemovalOnly() ? semanticExchangeObserver_ : nullptr;
+        if (exchangeObserver) {
+            exchangeObserver->touch(0, false);
+            for (const auto id : before) exchangeObserver->touch(id, false);
         }
         mutableStore(false);
         std::vector<SemanticId> result;
@@ -4387,7 +4389,7 @@ namespace wolvrix::lib::grh
         for (const auto& state : after) {
             const auto id = state.id ? state.id : semanticTree_->addNode(state.parent, state.name);
             if (!state.id && semanticNodeObserver_) semanticNodeObserver_->afterNodeAdded(id);
-            if (!state.id && semanticExchangeObserver_) semanticExchangeObserver_->added(id);
+            if (!state.id && exchangeObserver) exchangeObserver->added(id);
             result.push_back(id);
         }
         // Collect each physical entity once. Shared implementation may have many
@@ -4403,8 +4405,11 @@ namespace wolvrix::lib::grh
         for (const auto id : before) {
             for (const auto operation : semanticNodeOperations(id))
                 current(operations, operation, opSemanticIds(operation));
-            for (const auto value : semanticNodeAnchors(id))
+            for (const auto value : semanticNodeAnchors(id)) {
+                if (exchangeObserver && !retained.contains(id))
+                    exchangeObserver->nodeAnchorRetiring(id, value);
                 current(anchors, value, valueSemanticIds(value));
+            }
         }
         for (std::size_t index = 0; index < after.size(); ++index) {
             for (const auto operation : after[index].operations)
@@ -4418,6 +4423,15 @@ namespace wolvrix::lib::grh
             if (after[index].id)
                 semanticTree_->renameNode(result[index], after[index].parent, after[index].name);
         for (const auto id : before) if (!retained.contains(id)) {
+            if (exchangeObserver) {
+                indexSemanticBoundaryUses(BoundarySourceIndex);
+                if (id < semanticBoundarySources_.size())
+                    for (const auto index : semanticBoundarySources_[id]) {
+                        const auto& use = semanticBoundaryUses_[index];
+                        if (use.source == id && use.target)
+                            exchangeObserver->nodeBoundaryRetiring(use);
+                    }
+            }
             eraseSemanticBoundaryUses(id);
             semanticTree_->eraseNode(id);
         }
@@ -4761,10 +4775,11 @@ namespace wolvrix::lib::grh
             for (const auto id : update.removed) semanticExchangeObserver_->touch(id, false);
             for (const auto id : update.added) semanticExchangeObserver_->touch(id, false);
             if (!update.removed.empty() || !update.added.empty()) {
+                // The public walker indexes every fallback reader before
+                // consulting value ownership. Exact boundary references do
+                // not depend on these owners; physical users' op owners are
+                // neither necessary nor the actual transitive readers.
                 semanticExchangeObserver_->valueDependenciesChanged(value);
-                for (const auto& user : valueUsersSpan(value))
-                    for (const auto id : opSemanticIds(user.operation))
-                        semanticExchangeObserver_->touch(id, false);
             }
         }
         // Allocate before publishing either direction of the relation.
@@ -6833,15 +6848,25 @@ namespace wolvrix::lib::grh
 
     void Graph::observeSemanticErase(OperationId operation, std::span<const ValueId> replacements)
     {
-        if ((!semanticNodeObserver_ && !semanticExchangeObserver_) || !store_->opAlive(operation)) return;
+        auto* exchangeObserver = semanticExchangeObserver_ &&
+            !semanticExchangeObserver_->diagnosticOperationRemovalOnly() ? semanticExchangeObserver_ : nullptr;
+        if ((!semanticNodeObserver_ && !exchangeObserver) || !store_->opAlive(operation)) return;
         const auto observe = [&](SemanticId id) {
             if (semanticNodeObserver_) semanticNodeObserver_->beforeNodeChange(id);
-            if (semanticExchangeObserver_) semanticExchangeObserver_->touch(id, false);
+            if (exchangeObserver) exchangeObserver->touch(id, false);
         };
         // Observer refusal must precede physical deletion and use redirection.
         // Result/consumer owners can differ from the deleted operation's owners.
-        for (const auto id : opSemanticIds(operation)) observe(id);
-        if (semanticExchangeObserver_) {
+        // Only resultless members are public traversal roots. Resultful
+        // membership remains private; its anchors, boundary references and
+        // indexed fallback readers below notify the actual public consumers.
+        const bool publicMemberRoot = exchangeObserver && opResults(operation).empty();
+        if (semanticNodeObserver_ || publicMemberRoot)
+            for (const auto id : opSemanticIds(operation)) {
+                if (semanticNodeObserver_) semanticNodeObserver_->beforeNodeChange(id);
+                if (publicMemberRoot) exchangeObserver->touch(id, false);
+            }
+        if (exchangeObserver) {
             indexSemanticBoundaryUses(BoundaryOperationIndex);
             if (const auto found = semanticBoundaryOperations_.find(operation.index); found != semanticBoundaryOperations_.end())
                 for (const auto index : found->second) {
@@ -6850,7 +6875,7 @@ namespace wolvrix::lib::grh
                 }
         }
         for (const auto value : opResults(operation)) {
-            if (semanticExchangeObserver_) semanticExchangeObserver_->valueDependenciesChanged(value);
+            if (exchangeObserver) exchangeObserver->valueDependenciesChanged(value);
             for (const auto id : valueSemanticIds(value)) observe(id);
             if (!replacements.empty()) {
                 for (const auto& user : valueUsersSpan(value))
@@ -6863,12 +6888,14 @@ namespace wolvrix::lib::grh
 
     void Graph::observeSemanticErase(ValueId value)
     {
-        if ((!semanticNodeObserver_ && !semanticExchangeObserver_) || !store_->valueAlive(value)) return;
+        auto* exchangeObserver = semanticExchangeObserver_ &&
+            !semanticExchangeObserver_->diagnosticOperationRemovalOnly() ? semanticExchangeObserver_ : nullptr;
+        if ((!semanticNodeObserver_ && !exchangeObserver) || !store_->valueAlive(value)) return;
         const auto observe = [&](SemanticId id) {
             if (semanticNodeObserver_) semanticNodeObserver_->beforeNodeChange(id);
-            if (semanticExchangeObserver_) semanticExchangeObserver_->touch(id, false);
+            if (exchangeObserver) exchangeObserver->touch(id, false);
         };
-        if (semanticExchangeObserver_) semanticExchangeObserver_->valueDependenciesChanged(value);
+        if (exchangeObserver) exchangeObserver->valueDependenciesChanged(value);
         for (const auto id : valueSemanticIds(value)) observe(id);
         for (const auto& user : valueUsersSpan(value))
             for (const auto id : opSemanticIds(user.operation)) observe(id);
@@ -6884,9 +6911,13 @@ namespace wolvrix::lib::grh
             const std::size_t opIdx = builder.opIndex(op);
             declaredSymbol = builder.operations_[opIdx].symbol;
         }
+        if (semanticExchangeObserver_ && builder.opAlive(op))
+            semanticExchangeObserver_->operationRemovalPreparing(op, opSemanticIds(op));
         bool result = builder.eraseOp(op);
         if (result)
         {
+            if (semanticExchangeObserver_)
+                semanticExchangeObserver_->operationRemoved(op, opSemanticIds(op));
             setOpSemanticIds(op, {});
             eraseSemanticBindings(op);
             if (declaredSymbol.valid() && isDeclaredSymbol(declaredSymbol))
@@ -6916,10 +6947,14 @@ namespace wolvrix::lib::grh
         {
             const std::size_t opIdx = builder.opIndex(op);
             declaredSymbol = builder.operations_[opIdx].symbol;
+            if (semanticExchangeObserver_)
+                semanticExchangeObserver_->operationRemovalPreparing(op, opSemanticIds(op));
         }
         bool result = builder.eraseOp(op, replacementResults);
         if (result)
         {
+            if (semanticExchangeObserver_)
+                semanticExchangeObserver_->operationRemoved(op, opSemanticIds(op));
             setOpSemanticIds(op, {});
             for (std::size_t i = 0; i < results.size(); ++i) {
                 mergeValueSemanticIds(replacementResults[i], results[i]);
@@ -6945,10 +6980,14 @@ namespace wolvrix::lib::grh
         {
             const std::size_t opIdx = builder.opIndex(op);
             declaredSymbol = builder.operations_[opIdx].symbol;
+            if (semanticExchangeObserver_)
+                semanticExchangeObserver_->operationRemovalPreparing(op, opSemanticIds(op));
         }
         bool result = builder.eraseOpUnchecked(op);
         if (result)
         {
+            if (semanticExchangeObserver_)
+                semanticExchangeObserver_->operationRemoved(op, opSemanticIds(op));
             setOpSemanticIds(op, {});
             eraseSemanticBindings(op);
             if (declaredSymbol.valid() && isDeclaredSymbol(declaredSymbol))

@@ -691,6 +691,28 @@ v4 不能自动转换成实际计算 Node，应从正常 ingest 重新生成。
 时输出 unresolved 候选和原因，不取任意 owner。boundary use 在实际 lowering、
 flatten 和 pass 改写时维护，与导出开关无关；clone、compact、JSON 往返保留这些证据。
 
+静态快照可额外请求当前原生结构：
+
+```python
+session.semantic_snapshot(design="design.main", output="inspect",
+                          detail_node_ids=[17, 29])
+```
+
+C++ 对应 `writeSemanticSnapshot` 的第五个参数 `span<const SemanticId>`。默认空列表
+仍只写两张 TSV；非空时同一 snapshot 另写 `node-details.jsonl`，不启用 observer 或
+演化。每个请求 ID 都有 `node` 响应，被删身份明确为 `exists:false`。该文件读取当前
+anchors、owned operations、transient `Graph::semanticBindings()`、原生双向/同值
+boundary uses、实际 defs/users/slot、typed attributes 和精确 formal 身份。这里的
+transient bindings 不通过 JSON v5 保存，不能从旧 IR JSON 缺字段推断它们不存在。
+
+扩展固定为一跳：请求 Node 的 anchors/owned ops/bindings/边界提供 seed Values，
+读取这些 Value 的全部实际 defs/users；外围 operand/result 仅给基本信息，标明
+`users_included:false`，不递归展开。物理 ref 保留当前 graph/index/generation，
+只在这次快照内有效；跨运行只能用稳定 Semantic Node ID。`formal_identity` 保留
+原始 formal name/Node 映射，即使没有同名物理端口，也与实际 `formal_port` 分别
+输出。footer 报告各域完整性和数量；无效 formal map 明确标不完整。
+详情是当前结构证据，实际 user 不等同于 DCE demanded slot，不自动表示保留因果。
+
 `SemanticNodeExchange` 围绕实际 pass 运行，接收 `SemanticNodeEvolution` 的
 现场事务通知。结束时形成 `before.nodes.tsv`、`before.connections.tsv`、
 `evolution.tsv`、`after.nodes.tsv`、`after.connections.tsv` 五份文件。

@@ -4,8 +4,11 @@
 #include "native/session/storage.hpp"
 
 #include <exception>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace wolvrix::app::pybind {
 namespace {
@@ -25,15 +28,38 @@ PyObject* exchangeError(const std::exception& error) {
 }
 PyObject* py_session_semantic_snapshot(PyObject*, PyObject* args, PyObject* kwargs) {
     PyObject* capsule = nullptr;
+    PyObject* detailIds = Py_None;
     const char *designKey = nullptr, *output = nullptr, *top = nullptr, *stage = "snapshot";
-    static const char* names[] = {"session", "design", "output", "top", "stage", nullptr};
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|zs", const_cast<char**>(names), &capsule, &designKey, &output, &top, &stage)) return nullptr;
+    static const char* names[] = {"session", "design", "output", "top", "stage", "detail_node_ids", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|zsO", const_cast<char**>(names), &capsule, &designKey, &output, &top, &stage, &detailIds)) return nullptr;
     auto* session = getSessionHandle(capsule);
     if (!session) return nullptr;
     auto* graph = exchangeGraph(*session, designKey, top);
     if (!graph) return nullptr;
     try {
-        wolvrix::lib::grh::writeSemanticSnapshot(*graph, output, {}, stage);
+        std::vector<wolvrix::lib::grh::SemanticId> selected;
+        if (detailIds != Py_None) {
+            const std::unique_ptr<PyObject, decltype(&Py_DecRef)> sequence(
+                PySequence_Fast(detailIds, "detail_node_ids must be a sequence of positive Node IDs"), Py_DecRef);
+            if (!sequence) return nullptr;
+            const auto count = PySequence_Fast_GET_SIZE(sequence.get());
+            selected.reserve(static_cast<std::size_t>(count));
+            for (Py_ssize_t index = 0; index < count; ++index) {
+                auto* item = PySequence_Fast_GET_ITEM(sequence.get(), index);
+                if (!PyLong_Check(item) || PyBool_Check(item)) {
+                    PyErr_SetString(PyExc_TypeError, "detail_node_ids entries must be integers");
+                    return nullptr;
+                }
+                const auto id = PyLong_AsUnsignedLongLong(item);
+                if (PyErr_Occurred()) return nullptr;
+                if (!id || id > std::numeric_limits<wolvrix::lib::grh::SemanticId>::max()) {
+                    PyErr_SetString(PyExc_ValueError, "detail_node_ids entry is outside the Node ID range");
+                    return nullptr;
+                }
+                selected.push_back(static_cast<wolvrix::lib::grh::SemanticId>(id));
+            }
+        }
+        wolvrix::lib::grh::writeSemanticSnapshot(*graph, output, {}, stage, selected);
         return Py_BuildValue("{s:O,s:s,s:s}", "success", Py_True, "output", output, "graph", graph->symbol().c_str());
     } catch (const std::exception& error) { return exchangeError(error); }
 }
@@ -41,9 +67,10 @@ PyObject* py_session_semantic_exchange_start(PyObject*, PyObject* args, PyObject
     PyObject* capsule = nullptr;
     const char *designKey = nullptr, *output = nullptr, *top = nullptr, *stage = "flatten";
     const char *pass = "comb-loop-elim,split-static-array", *sha = "";
-    int validateAtFinish = 1;
-    static const char* names[] = {"session", "design", "output", "top", "stage", "pass_name", "input_sha256", "validate_at_finish", nullptr};
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|zsssp", const_cast<char**>(names), &capsule, &designKey, &output, &top, &stage, &pass, &sha, &validateAtFinish)) return nullptr;
+    int validateAtFinish = 1, connectionEvidenceAtFinish = 0, diagnosticOperationRemovalOnly = 0;
+    const char *passInstance = "";
+    static const char* names[] = {"session", "design", "output", "top", "stage", "pass_name", "input_sha256", "validate_at_finish", "pass_instance", "connection_evidence_at_finish", "diagnostic_operation_removal_only", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|zssspspp", const_cast<char**>(names), &capsule, &designKey, &output, &top, &stage, &pass, &sha, &validateAtFinish, &passInstance, &connectionEvidenceAtFinish, &diagnosticOperationRemovalOnly)) return nullptr;
     auto* session = getSessionHandle(capsule);
     if (!session) return nullptr;
     auto* graph = exchangeGraph(*session, designKey, top);
@@ -54,6 +81,9 @@ PyObject* py_session_semantic_exchange_start(PyObject*, PyObject* args, PyObject
         wolvrix::lib::grh::SemanticExchangeOptions options;
         options.directory = output; options.initialStage = stage; options.pass = pass; options.inputSha256 = sha;
         options.validateAtFinish = validateAtFinish != 0;
+        options.connectionEvidenceAtFinish = connectionEvidenceAtFinish != 0;
+        options.diagnosticOperationRemovalOnly = diagnosticOperationRemovalOnly != 0;
+        options.passInstance = passInstance;
         exchanges.emplace(graph->symbol(), std::make_unique<wolvrix::lib::grh::SemanticNodeExchange>(*graph, std::move(options)));
         return Py_BuildValue("{s:O,s:s,s:s}", "success", Py_True, "output", output, "graph", graph->symbol().c_str());
     } catch (const std::exception& error) { return exchangeError(error); }

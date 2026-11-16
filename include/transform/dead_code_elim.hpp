@@ -10,6 +10,8 @@ namespace wolvrix::lib::transform
     {
         std::string outputKey;
         std::size_t sampleLimit = 16;
+        std::string traceSemanticNodes;
+        std::string traceInputSha256;
     };
 
     class DeadCodeElimPass : public Pass
@@ -30,6 +32,10 @@ namespace wolvrix::lib::transform
             std::size_t analysisMs = 0;
             std::size_t removalMs = 0;
             std::size_t semanticPruneMs = 0;
+            std::size_t helperOpsReowned = 0;
+            std::size_t helperOwnersReleased = 0;
+            std::size_t helperOwnershipWork = 0;
+            std::size_t helperOwnershipBudgetExhaustions = 0;
         };
 
         DeadCodeElimPass();

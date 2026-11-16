@@ -601,7 +601,10 @@ void Lowerer::stateWrite(const Driver& driver, const Declaration::Register& stat
     graph_.addOperand(writer, enable);
     for (const auto value : indices) graph_.addOperand(writer, value);
     const auto clock = expression(state.clock);
-    graph_.addOperand(writer, data); graph_.addOperand(writer, clock);
+    graph_.addOperand(writer, data);
+    const auto clockOperand = static_cast<uint32_t>(graph_.opOperands(writer).size());
+    graph_.addOperand(writer, clock);
+    graph_.setAttr(writer, "firrtl.clockOperand", static_cast<int64_t>(clockOperand));
     std::vector<std::string> edges{"posedge"};
     if (state.reset && semantics_.resolvedKind(semantics_.expressions[*state.reset]) == TypeKind::AsyncReset) {
         graph_.addOperand(writer, expression(*state.reset)); edges.push_back("posedge");
@@ -613,6 +616,14 @@ void Lowerer::stateWrite(const Driver& driver, const Declaration::Register& stat
     // retain enable, indices, event and order; no data operand stands in for
     // the complete next-state computation.
     setOpSemantic(writer);
+    for (auto use : graph_.semanticBoundaryUsesForValue(clock)) {
+        if (use.source != 0 && use.target == driver.nextSemantic && use.value == clock && !use.user.valid()) {
+            use.user = writer;
+            use.operandIndex = clockOperand;
+            use.kind = "clock";
+            graph_.addSemanticBoundaryUse(std::move(use));
+        }
+    }
     if (driver.nextSemantic && driver.semantic)
         graph_.addSemanticBoundaryUse({driver.nextSemantic, driver.semantic, {}, writer,
             std::numeric_limits<uint32_t>::max(), "state_update"});
@@ -1116,10 +1127,19 @@ void Lowerer::memories() {
                 SemanticScope scope(currentSemantic_, port.semantic);
                 const auto writer = graph_.createTemporaryOperation(OperationKind::kRegisterWriteArrayMaskPort);
                 for (const auto value : {port.writeEnable, port.writeAddress, port.writeData, port.writeMask, port.clock}) graph_.addOperand(writer, value);
+                graph_.setAttr(writer, "firrtl.clockOperand", int64_t{4});
                 graph_.setAttr(writer, "regSymbol", symbol); graph_.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge"});
                 graph_.assignWriterOrder(writer, symbol);
                 graph_.setOpSrcLocView(writer, location(port.source->range));
                 setOpSemantic(writer);
+                for (auto use : graph_.semanticBoundaryUsesForValue(port.clock)) {
+                    if (use.source != 0 && use.target == port.semantic && use.value == port.clock && !use.user.valid()) {
+                        use.user = writer;
+                        use.operandIndex = 4;
+                        use.kind = "clock";
+                        graph_.addSemanticBoundaryUse(std::move(use));
+                    }
+                }
                 if (storageSemantic && port.semantic) graph_.addSemanticBoundaryUse({port.semantic, storageSemantic,
                     {}, writer, std::numeric_limits<uint32_t>::max(), "storage_write"});
             }
@@ -1212,6 +1232,7 @@ void Lowerer::effects() {
         }
         const auto task = graph_.createOperation(OperationKind::kSystemTask);
         graph_.addOperand(task, enable); for (const auto value : arguments) graph_.addOperand(task, value); graph_.addOperand(task, clock);
+        graph_.setAttr(task, "firrtl.clockOperand", static_cast<int64_t>(graph_.opOperands(task).size() - 1));
         graph_.setAttr(task, "name", name); graph_.setAttr(task, "eventEdge", std::vector<std::string>{"posedge"});
         graph_.setAttr(task, "procKind", std::string("always")); graph_.setAttr(task, "hasTiming", true);
         graph_.setAttr(task, "firrtl.effectKind", std::string(statement.kind == StmtKind::Cover ? "cover-hit" : verification ? "assert" : statement.kind == StmtKind::Stop ? "stop" : "printf"));
@@ -1221,6 +1242,18 @@ void Lowerer::effects() {
         // special-node names and its serialized lineno field.
         graph_.setAttr(task, "firrtl.line", static_cast<int64_t>(statement.range.line));
         setOpSemantic(task);
+        const auto taskOperands = graph_.opOperands(task);
+        if (!taskOperands.empty()) {
+            const auto clockOperand = static_cast<uint32_t>(taskOperands.size() - 1);
+            for (auto use : graph_.semanticBoundaryUsesForValue(clock)) {
+                if (use.source != 0 && use.target == currentSemantic_ && use.value == clock && !use.user.valid()) {
+                    use.user = task;
+                    use.operandIndex = clockOperand;
+                    use.kind = "clock";
+                    graph_.addSemanticBoundaryUse(std::move(use));
+                }
+            }
+        }
     }
 }
 void Lowerer::checkCycles() const {

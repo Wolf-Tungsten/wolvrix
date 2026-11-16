@@ -52,7 +52,7 @@ namespace wolvrix::lib::transform
         bool supportsSemanticNodes(std::string_view pass)
         {
             return pass == "xmr-resolve" || pass == "hier-flatten" ||
-                pass == "comb-loop-elim" || pass == "split-static-array" || pass == "grh.verify" ||
+                pass == "comb-loop-elim" || pass == "split-static-array" || pass == "dead-code-elim" || pass == "grh.verify" ||
                 pass == "stats" || pass == "memory-init-check" || pass == "multidriven-guard";
         }
 
@@ -61,11 +61,11 @@ namespace wolvrix::lib::transform
             if (supportsSemanticNodes(pass)) return {};
             if (graph.semanticTree())
                 return "F28 SemanticTree Node membership is not supported by pass " + std::string(pass) +
-                    "; supported transformation boundary is ingest-firrtl -> xmr-resolve -> hier-flatten -> comb-loop-elim -> split-static-array";
+                    "; supported transformation boundary is ingest-firrtl -> xmr-resolve -> hier-flatten -> comb-loop-elim -> split-static-array -> dead-code-elim";
             for (const auto operation : graph.operations())
                 if (graph.opKind(operation) == grh::OperationKind::kArrayUpdate)
                     return "F30 kArrayUpdate is not supported by pass " + std::string(pass) +
-                        "; supported transformation boundary ends at split-static-array";
+                        "; supported transformation boundary ends at dead-code-elim";
             return {};
         }
 
@@ -1589,7 +1589,21 @@ namespace wolvrix::lib::transform
             for (std::size_t i = 0; i < args.size(); ++i)
             {
                 const std::string_view arg = args[i];
-                if (arg == "-output-key")
+                if (arg == "-trace-semantic-nodes" || arg == "-trace-input-sha256")
+                {
+                    if (i + 1 >= args.size())
+                    {
+                        error = std::string(arg) + " expects a value";
+                        return nullptr;
+                    }
+                    auto &value = arg == "-trace-semantic-nodes" ? options.traceSemanticNodes : options.traceInputSha256;
+                    value = args[++i];
+                }
+                else if (arg.starts_with("-trace-semantic-nodes="))
+                    options.traceSemanticNodes = arg.substr(std::string_view("-trace-semantic-nodes=").size());
+                else if (arg.starts_with("-trace-input-sha256="))
+                    options.traceInputSha256 = arg.substr(std::string_view("-trace-input-sha256=").size());
+                else if (arg == "-output-key")
                 {
                     if (i + 1 >= args.size())
                     {
@@ -1638,7 +1652,14 @@ namespace wolvrix::lib::transform
                     return nullptr;
                 }
             }
-            return std::make_unique<DeadCodeElimPass>(options);
+            if (!options.traceInputSha256.empty() &&
+                (options.traceInputSha256.size() != 64 ||
+                 options.traceInputSha256.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos))
+            {
+                error = "-trace-input-sha256 requires a 64-digit SHA256";
+                return nullptr;
+            }
+            return std::make_unique<DeadCodeElimPass>(std::move(options));
         }
         if (normalized == "comb-loop-elim")
         {

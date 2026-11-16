@@ -334,9 +334,72 @@ public:
     virtual void afterNodeAdded(SemanticId id) = 0;
 };
 
+// Immutable native facts captured with a decision. Their textual encoding can
+// be deferred until export without consulting the subsequently changed IR.
+struct SemanticDecisionWitness {
+    uint32_t anchorValue = 0;
+    uint32_t operation = 0;
+    uint32_t demandingOperation = 0;
+};
+
+struct SemanticNodeDceDeletionEvidence {
+    uint32_t anchorCount = 0;
+    uint32_t demandedAnchorCount = 0;
+    uint32_t ownedOperationCount = 0;
+    uint32_t liveOwnedOperationCount = 0;
+    bool portRoot = false;
+    bool protectedBoundaryRoot = false;
+    bool stateFamily = false;
+    bool memoryNode = false;
+    bool zeroWidthBoundary = false;
+};
+
+// Immutable liveness facts captured before DCE mutates the graph. Numeric
+// records let observers defer textual export without reconstructing facts.
+enum class SemanticLivenessRootKind : uint8_t {
+    OutputPort, DeclaredValue, DeclaredStorage, ObservableOperation,
+};
+struct SemanticLivenessRoot {
+    SemanticLivenessRootKind kind;
+    uint32_t entity = 0, generation = 0;
+    OperationKind operationKind = OperationKind::kConstant;
+    uint32_t identity = 0, identityGeneration = 0;
+    std::string_view storageSymbol;
+    std::optional<uint32_t> clockOperand;
+};
+enum class SemanticLivenessEdgeKind : uint8_t { ValueDefinition, OperationOperand, StateFamily };
+struct SemanticLivenessEdge {
+    SemanticLivenessEdgeKind kind;
+    uint32_t from = 0, fromGeneration = 0, to = 0, toGeneration = 0;
+    std::optional<uint32_t> slot;
+    std::string_view storageSymbol;
+    bool clockOperand = false;
+};
+enum class SemanticLivenessStartKind : uint8_t { Anchor, OwnedOperation, Unresolved };
+struct SemanticLivenessStart {
+    SemanticLivenessStartKind kind;
+    SemanticId node = 0;
+    uint32_t entity = 0, generation = 0, ownerCount = 0;
+};
+// A live implementation has no owner retained by ordinary semantic demand.
+// Preserve its complete original owner set without claiming named demand.
+struct SemanticLivenessResidual {
+    OperationId operation;
+    std::span<const SemanticId> owners;
+};
+// Structural input identity, independent of data demand through the port.
+struct SemanticLivenessInputPort {
+    SemanticId node = 0;
+    ValueId value;
+    std::string_view portName;
+    bool inout = false;
+};
+struct SemanticBinding;
+
 class SemanticExchangeObserver {
 public:
     virtual ~SemanticExchangeObserver() = default;
+    virtual bool diagnosticOperationRemovalOnly() const noexcept { return false; }
     virtual void begin(std::string_view pass, std::string_view reason) = 0;
     virtual void touch(SemanticId id, bool forced = false) = 0;
     virtual void valueDependenciesChanged(ValueId) {}
@@ -348,7 +411,26 @@ public:
     virtual void lineage(SemanticId before, SemanticId after, std::span<const int64_t> coordinates = {}) = 0;
     virtual void decision(SemanticId, std::string_view, std::string_view,
                           std::span<const SemanticId> = {}, std::optional<uint64_t> = {},
-                          std::optional<uint64_t> = {}) {}
+                          std::optional<uint64_t> = {}, SemanticDecisionWitness = {},
+                          std::optional<SemanticNodeDceDeletionEvidence> = {}) {}
+    virtual void livenessRoot(const SemanticLivenessRoot&) {}
+    virtual void livenessEdge(const SemanticLivenessEdge&) {}
+    virtual void livenessStart(const SemanticLivenessStart&) {}
+    virtual void livenessResidual(const SemanticLivenessResidual&) {}
+    virtual void livenessInputPort(const SemanticLivenessInputPort&) {}
+    virtual void livenessBoundary(const SemanticBoundaryUse&) {}
+    virtual void livenessBinding(const SemanticBinding&) {}
+    virtual void operationRemovalPreparing(OperationId, std::span<const SemanticId>) {}
+    // Called only after the underlying graph store has successfully erased the operation.
+    virtual void operationRemoved(OperationId, std::span<const SemanticId>) {}
+    virtual void nodeBoundaryRetiring(const SemanticBoundaryUse&) {}
+    virtual void nodeAnchorRetiring(SemanticId, ValueId) {}
+    // Capture original anchor cones before any operation in the removal batch is erased.
+    virtual void prepareOperationRemovals(std::span<const OperationId>, std::span<const SemanticId>) {}
+    // Capture original connection uses once before an operand rewrite batch.
+    virtual void prepareOperandRewrites(OperationId) {}
+    virtual void operandRewritten(OperationId, uint32_t, ValueId, uint32_t, ValueId,
+                                  std::string_view) {}
 };
 
 // Exact source endpoints, independent of the many-to-many semantic owner lists.

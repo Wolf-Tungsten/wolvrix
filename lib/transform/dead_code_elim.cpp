@@ -1,7 +1,7 @@
 #include "transform/dead_code_elim.hpp"
 #include "transform/node_evolution.hpp"
 
-#include "core/array_update.hpp"
+#include "core/comb_array_update.hpp"
 #include "core/grh.hpp"
 #include "core/op_descriptor.hpp"
 #include "ingest/node_attributes.hpp"
@@ -379,7 +379,7 @@ namespace wolvrix::lib::transform
                                   resultWidth);
         }
 
-        struct ArrayUpdateGroupDemand
+        struct CombArrayUpdateGroupDemand
         {
             ValueId enable;
             std::vector<ValueId> indices;
@@ -395,20 +395,20 @@ namespace wolvrix::lib::transform
             int64_t width = 0;
         };
 
-        struct ArrayUpdateDemand
+        struct CombArrayUpdateDemand
         {
             ValueId base;
             int64_t width = 0;
             std::size_t firstGroup = 0;
             std::size_t baseOperand = 0;
-            std::vector<ArrayUpdateGroupDemand> groups;
+            std::vector<CombArrayUpdateGroupDemand> groups;
         };
 
-        ArrayUpdateDemand arrayUpdateDemand(const wolvrix::lib::grh::Graph &graph,
+        CombArrayUpdateDemand arrayUpdateDemand(const wolvrix::lib::grh::Graph &graph,
                                              OperationId operation)
         {
-            const wolvrix::lib::grh::ArrayUpdateView updates(graph, operation);
-            ArrayUpdateDemand demand;
+            const wolvrix::lib::grh::CombArrayUpdateView updates(graph, operation);
+            CombArrayUpdateDemand demand;
             demand.base = updates.base();
             demand.width = graph.valueWidth(demand.base);
             const auto shape = graph.valueShape(demand.base);
@@ -416,7 +416,7 @@ namespace wolvrix::lib::transform
             std::size_t operandOffset = 1;
             for (const auto entry : updates)
             {
-                ArrayUpdateGroupDemand group;
+                CombArrayUpdateGroupDemand group;
                 group.enable = entry.enable;
                 group.indices.assign(entry.indices.begin(), entry.indices.end());
                 group.data = entry.data;
@@ -524,7 +524,7 @@ namespace wolvrix::lib::transform
             }
         }
 
-        LiveRegion subtractArrayUpdateTarget(const LiveRegion &region, int64_t width,
+        LiveRegion subtractCombArrayUpdateTarget(const LiveRegion &region, int64_t width,
                                               int64_t offset, int64_t targetWidth)
         {
             LiveRegion result;
@@ -542,7 +542,7 @@ namespace wolvrix::lib::transform
         // Walk writes backwards in result coordinates. Only definite writes
         // kill prior demand; an unknown enable/index always preserves it.
         template <typename Mark>
-        LiveRegion propagateArrayUpdateDemand(const ArrayUpdateDemand &demand,
+        LiveRegion propagateCombArrayUpdateDemand(const CombArrayUpdateDemand &demand,
                                                const LiveRegion &resultRegion,
                                                Mark &&mark,
                                                std::vector<uint8_t> *retained = nullptr)
@@ -569,7 +569,7 @@ namespace wolvrix::lib::transform
                 mark(group.data, local,
                      static_cast<uint32_t>(group.operandOffset + 1 + group.indices.size()));
                 if (group.staticTarget && group.enableValue == 1)
-                    prior = subtractArrayUpdateTarget(prior, demand.width, group.offset, group.width);
+                    prior = subtractCombArrayUpdateTarget(prior, demand.width, group.offset, group.width);
             }
             mark(demand.base, prior, static_cast<uint32_t>(demand.baseOperand));
             return prior;
@@ -810,7 +810,7 @@ namespace wolvrix::lib::transform
 
             std::vector<OpInfo> ops;
             ops.reserve(opSpan.size());
-            std::unordered_map<uint32_t, ArrayUpdateDemand> arrayUpdateDemands;
+            std::unordered_map<uint32_t, CombArrayUpdateDemand> arrayUpdateDemands;
             std::vector<int32_t> opIndexById;
             if (maxOpIndex > 0)
             {
@@ -830,7 +830,7 @@ namespace wolvrix::lib::transform
                 info.results = graph.opResults(opId);
                 const std::size_t infoIndex = ops.size();
                 ops.push_back(std::move(info));
-                if (ops.back().kind == OperationKind::kArrayUpdate)
+                if (ops.back().kind == OperationKind::kCombArrayUpdate)
                     arrayUpdateDemands.emplace(opId.index, arrayUpdateDemand(graph, opId));
                 ++stats_.operationsVisited;
                 if (opId.index < opIndexById.size())
@@ -1305,10 +1305,10 @@ namespace wolvrix::lib::transform
                             markOperand(i, fullRegion(info.operands[i]));
                         break;
                     }
-                    case OperationKind::kArrayUpdate: {
+                    case OperationKind::kCombArrayUpdate: {
                         const auto &demand = arrayUpdateDemands.at(opId.index);
                         if (demand.width <= 0) markAllOperands();
-                        else propagateArrayUpdateDemand(demand, item.region,
+                        else propagateCombArrayUpdateDemand(demand, item.region,
                             [&](ValueId value, const LiveRegion &region, uint32_t operand) {
                                 markValueLive(value, item.deltaMask, region, liveValueWorklist, opId, operand);
                             });
@@ -2530,7 +2530,7 @@ namespace wolvrix::lib::transform
                 const auto infoIndex = opIndexById[opIndex];
                 const auto operation = ops[static_cast<std::size_t>(infoIndex)].id;
                 std::vector<uint8_t> retained(demand.groups.size(), 0);
-                const auto baseRegion = propagateArrayUpdateDemand(demand, liveOpRegion[opIndex],
+                const auto baseRegion = propagateCombArrayUpdateDemand(demand, liveOpRegion[opIndex],
                     [](ValueId, const LiveRegion &, uint32_t) {}, &retained);
                 std::vector<ValueId> operands{demand.base};
                 std::vector<std::size_t> oldIndices{demand.baseOperand};
@@ -2547,7 +2547,7 @@ namespace wolvrix::lib::transform
                     counts.push_back(static_cast<int64_t>(group.indices.size()));
                 }
                 // Even an entirely overwritten base is structurally required
-                // by ArrayUpdate. Give it a defined, owner-local zero rather
+                // by CombArrayUpdate. Give it a defined, owner-local zero rather
                 // than leave an erased producer behind that operand.
                 const bool needsDefinedBase = baseRegion.empty() && !counts.empty();
                 const auto oldBaseDef = graph.valueDef(demand.base);

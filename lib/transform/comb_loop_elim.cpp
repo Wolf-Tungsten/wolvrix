@@ -1,6 +1,6 @@
 #include "transform/comb_loop_elim.hpp"
 
-#include "core/array_update.hpp"
+#include "core/comb_array_update.hpp"
 #include "core/grh.hpp"
 #include "core/transform.hpp"
 #include "constant_index.hpp"
@@ -904,7 +904,7 @@ namespace wolvrix::lib::transform
             return true;
         }
 
-        struct ArrayUpdateWrite
+        struct CombArrayUpdateWrite
         {
             ValueId enable;
             std::vector<ValueId> indices;
@@ -917,21 +917,21 @@ namespace wolvrix::lib::transform
             bool ignored = false;
         };
 
-        struct ArrayUpdatePlan
+        struct CombArrayUpdatePlan
         {
             ValueId base;
             int64_t width = 0;
             int64_t leafWidth = 0;
             std::vector<int64_t> shape;
-            std::vector<ArrayUpdateWrite> writes;
+            std::vector<CombArrayUpdateWrite> writes;
         };
 
-        std::optional<ArrayUpdatePlan> planArrayUpdate(const Graph& graph, OperationId operation)
+        std::optional<CombArrayUpdatePlan> planCombArrayUpdate(const Graph& graph, OperationId operation)
         {
             try
             {
-                const wolvrix::lib::grh::ArrayUpdateView view(graph, operation);
-                ArrayUpdatePlan plan;
+                const wolvrix::lib::grh::CombArrayUpdateView view(graph, operation);
+                CombArrayUpdatePlan plan;
                 plan.base = view.base();
                 const auto type = graph.valueLogicalType(plan.base);
                 plan.width = type.width;
@@ -940,7 +940,7 @@ namespace wolvrix::lib::transform
                 if (plan.shape.empty() || plan.width <= 0 || plan.leafWidth <= 0) return std::nullopt;
                 for (const auto entry : view)
                 {
-                    ArrayUpdateWrite write;
+                    CombArrayUpdateWrite write;
                     write.enable = entry.enable;
                     write.indices.assign(entry.indices.begin(), entry.indices.end());
                     write.data = entry.data;
@@ -981,7 +981,7 @@ namespace wolvrix::lib::transform
             }
         }
 
-        struct ArrayUpdateDependency
+        struct CombArrayUpdateDependency
         {
             ValueId source;
             BitRange sourceRange;
@@ -989,7 +989,7 @@ namespace wolvrix::lib::transform
             bool exact = false;
         };
 
-        int64_t arrayUpdatePieceEnd(const ArrayUpdatePlan& plan, int64_t low, int64_t high)
+        int64_t arrayUpdatePieceEnd(const CombArrayUpdatePlan& plan, int64_t low, int64_t high)
         {
             for (const auto& write : plan.writes)
             {
@@ -1009,9 +1009,9 @@ namespace wolvrix::lib::transform
         // Walk backwards so a definite later overwrite kills the corresponding
         // base/earlier-write dependency. Dynamic addresses retain only the
         // possible destination interval; all of their data bits remain live.
-        std::vector<ArrayUpdateDependency> arrayUpdateDependencies(const Graph& graph, const ArrayUpdatePlan& plan)
+        std::vector<CombArrayUpdateDependency> arrayUpdateDependencies(const Graph& graph, const CombArrayUpdatePlan& plan)
         {
-            std::vector<ArrayUpdateDependency> dependencies;
+            std::vector<CombArrayUpdateDependency> dependencies;
             std::vector<BitRange> remaining{{0, plan.width - 1}};
             for (auto at = plan.writes.rbegin(); at != plan.writes.rend() && !remaining.empty(); ++at)
             {
@@ -1290,9 +1290,9 @@ namespace wolvrix::lib::transform
 
                 switch (op.kind())
                 {
-                case OperationKind::kArrayUpdate:
+                case OperationKind::kCombArrayUpdate:
                 {
-                    const auto plan = planArrayUpdate(graph, opId);
+                    const auto plan = planCombArrayUpdate(graph, opId);
                     if (!plan || results.size() != 1) { uncertain = true; return false; }
                     const auto result = results.front();
                     if (!loopSet.contains(result)) break;
@@ -2492,9 +2492,9 @@ namespace wolvrix::lib::transform
                 }
                 switch (op.kind())
                 {
-                case OperationKind::kArrayUpdate:
+                case OperationKind::kCombArrayUpdate:
                 {
-                    const auto plan = planArrayUpdate(graph, opId);
+                    const auto plan = planCombArrayUpdate(graph, opId);
                     if (!plan) return false;
                     for (const auto& dependency : arrayUpdateDependencies(graph, *plan))
                         if (dependency.exact)
@@ -2971,13 +2971,13 @@ namespace wolvrix::lib::transform
                 }
             }
 
-            std::unordered_map<OperationId, ArrayUpdatePlan, OperationIdHash> arrayUpdatePlans;
+            std::unordered_map<OperationId, CombArrayUpdatePlan, OperationIdHash> arrayUpdatePlans;
             for (const auto operation : loop.loopOps)
             {
-                if (graph.opKind(operation) != OperationKind::kArrayUpdate) continue;
+                if (graph.opKind(operation) != OperationKind::kCombArrayUpdate) continue;
                 const auto results = graph.opResults(operation);
                 if (results.size() != 1 || !loopSet.contains(results.front())) continue;
-                auto plan = planArrayUpdate(graph, operation);
+                auto plan = planCombArrayUpdate(graph, operation);
                 if (!plan) return false;
                 // Projection is limited to address regions, not every scalar
                 // leaf. Check its bound before the journal creates any entity.
@@ -3419,7 +3419,7 @@ namespace wolvrix::lib::transform
                 const auto &resultSegments = segIt->second;
                 switch (op.kind())
                 {
-                case OperationKind::kArrayUpdate:
+                case OperationKind::kCombArrayUpdate:
                 {
                     const auto foundPlan = arrayUpdatePlans.find(opId);
                     if (foundPlan == arrayUpdatePlans.end()) return false;
@@ -3472,7 +3472,7 @@ namespace wolvrix::lib::transform
                         for (int64_t low = segment.low; low <= segment.high;)
                         {
                             const BitRange piece{low, arrayUpdatePieceEnd(*plan, low, segment.high)};
-                            struct PendingWrite { const ArrayUpdateWrite* write; ValueId data; };
+                            struct PendingWrite { const CombArrayUpdateWrite* write; ValueId data; };
                             std::vector<PendingWrite> pending;
                             std::optional<ValueId> selected;
                             for (auto at = plan->writes.rbegin(); at != plan->writes.rend(); ++at)

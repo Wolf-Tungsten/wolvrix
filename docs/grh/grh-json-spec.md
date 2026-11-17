@@ -26,7 +26,7 @@ Graph metadata 只排序属性指针，不复制属性负载。图名/别名排�
 例如两个 8 位标量按 operands `[a,b]` 构造的结果为 `w=16, shape=[2]`，低字节来自 a。
 载入后由 `grh.verify` 独立复核完整类型；容器布局不变。
 
-组合数组更新以 `kArrayUpdate` 持久化。唯一必需语义属性 `indexCounts` 使用
+组合数组更新以 `kCombArrayUpdate` 持久化。唯一必需语义属性 `indexCounts` 使用
 已有 `int[]` 负载 `{ "t":"int[]", "vs":[k0,k1,...] }`。`in` 依次为 base
 及多组 `[enable, indices..., data]`；每组有 `k+2` 项，允许 `0<=k<=rank`。
 `out` 只有一个与 base 完整类型相同的数组 value。列表顺序与全部下标 value
@@ -42,11 +42,12 @@ Graph metadata 只排序属性指针，不复制属性负载。图名/别名排�
 
 ## Graph 结构（按字段顺序输出）
 - `symbol`: 图名称（必需，缺失视为错误）。
-- `dialects`: 方言名到整数版本的对象；当前 writer 写基础 `grh:3`，容器仍为 v5。
-  loader 也接受合法的基础 `grh:2` 旧图，但不允许其包含 `kArrayUpdate`（该操作
-  在 grh:3 引入）。重新写出旧图时升级声明为 grh:3。扩展方言按自身版本声明，
-  如 `grhsim:2`、`grhsim.cpu:1`。未知方言、kind 或不支持的版本拒绝读取；旧
-  loader 通过 grh:3/未知 kind 拒绝新图，不静默把新操作降为旧位运算。
+- `dialects`: 方言名到整数版本的对象；当前 writer 写基础 `grh:4`，容器仍为 v5。
+  loader 接受合法 `grh:2` 普通旧图及 `grh:3` 旧图；仅在读取 `grh:3` 时将
+  旧名 `kArrayUpdate` 迁移到 `kCombArrayUpdate`。`grh:2` 不接受数组更新，
+  `grh:3` 不接受新名，`grh:4` 不接受旧名，重写旧图统一输出 `grh:4`。
+  扩展方言按自身版本声明，如 `grhsim:2`、`grhsim.cpu:1`。
+  未知方言、kind 或不支持的版本明确拒绝，不静默降为旧位运算。
 - `semanticTree`: 可选，Graph 自包含的计算 Node 组织；没有此结构时省略，不写 null，也不引用其他 Graph。
   - `sourceUnit` / `circuit`: 来源单元和电路名。
   - `rootPath`: 根 Path 的显式 ID，固定为 1；根不是 Node。
@@ -112,11 +113,12 @@ Node ID 必须为本 Graph 实际存在的正 uint32；instance 或 blackbox 端
 不会将溢出整数截断为有效 Node ID。它们记录实际端口对应关系，不增加 Node 类型。
 
 唯一叶 Node 的正常转换边界已扩展至
-ingest-firrtl→xmr-resolve→hier-flatten→comb-loop-elim→split-static-array，
+ingest-firrtl→xmr-resolve→hier-flatten→comb-loop-elim→split-static-array→dead-code-elim
+→expr-opt→used-bits→split-nodes→dead-code-elim，
 也支持 grh.verify、stats、memory-init-check 和 multidriven-guard 只读检查。
-带 SemanticTree 的 Graph 进入尚未迁移的 DCE 或 GrhSIM 转换/优化/分区时，
+带 SemanticTree 的 Graph 进入尚未迁移的后续 pass 或 GrhSIM 转换/分区时，
 PassManager 在该 pass 修改图之前明确拒绝，不自动删除 SemanticTree。
-`kArrayUpdate` 同样只支持上述前序边界；即使没有 SemanticTree，尚未迁移的
+`kCombArrayUpdate` 同样只支持上述前序边界；即使没有 SemanticTree，尚未迁移的
 后续 pass 和 emitter 也应明确拒绝，不把它默认为已有位运算。
 没有 SemanticTree 且没有新操作的 Graph 继续执行原有变换流程。
 

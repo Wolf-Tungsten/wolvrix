@@ -93,7 +93,7 @@ private:
                 if (bits[at] != 'x' && bits[at] != 'z') result = std::stoull(bits.substr(at), nullptr, radix == 'b' ? 2 : radix == 'h' ? 16 : 10);
             }
         } else if (kind == OperationKind::kMux) result = eval(args[eval(args[0]) ? 1 : 2]);
-        else if (kind == OperationKind::kArrayUpdate) {
+        else if (kind == OperationKind::kCombArrayUpdate) {
             result = eval(args[0]);
             const auto shape = graph_.valueShape(args[0]);
             const auto counts = std::get<std::vector<int64_t>>(*graph_.getOperation(op).attr("indexCounts"));

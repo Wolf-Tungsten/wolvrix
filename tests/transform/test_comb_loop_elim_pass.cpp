@@ -1,4 +1,4 @@
-#include "core/array_update.hpp"
+#include "core/comb_array_update.hpp"
 #include "core/grh.hpp"
 #include "core/semantic_exchange.hpp"
 #include "core/store.hpp"
@@ -1279,7 +1279,7 @@ namespace
         return 0;
     }
 
-    slang::SVInt evaluateArrayUpdateResult(const wolvrix::lib::grh::Graph& graph,
+    slang::SVInt evaluateCombArrayUpdateResult(const wolvrix::lib::grh::Graph& graph,
                                          wolvrix::lib::grh::ValueId result,
                                          std::unordered_map<wolvrix::lib::grh::ValueId, slang::SVInt,
                                                             wolvrix::lib::grh::ValueIdHash> values)
@@ -1288,9 +1288,9 @@ namespace
         std::unordered_set<ValueId, ValueIdHash> active;
         std::function<slang::SVInt(ValueId)> evaluate = [&](ValueId value) -> slang::SVInt {
             if (const auto found = values.find(value); found != values.end()) return found->second;
-            if (!active.insert(value).second) throw std::runtime_error("cycle after ArrayUpdate repair");
+            if (!active.insert(value).second) throw std::runtime_error("cycle after CombArrayUpdate repair");
             const auto operation = graph.valueDef(value);
-            if (!operation.valid()) throw std::runtime_error("unbound ArrayUpdate test input");
+            if (!operation.valid()) throw std::runtime_error("unbound CombArrayUpdate test input");
             const auto op = graph.getOperation(operation);
             std::vector<slang::SVInt> operands;
             for (const auto operand : op.operands()) operands.push_back(evaluate(operand));
@@ -1311,8 +1311,8 @@ namespace
                 break;
             case OperationKind::kEq: output = slang::SVInt(operands[0] == operands[1]); break;
             case OperationKind::kAnd: output = operands[0] & operands[1]; break;
-            case OperationKind::kArrayUpdate: output = evaluateArrayUpdate(graph, operation, operands); break;
-            default: throw std::runtime_error("unexpected ArrayUpdate repair primitive");
+            case OperationKind::kCombArrayUpdate: output = evaluateCombArrayUpdate(graph, operation, operands); break;
+            default: throw std::runtime_error("unexpected CombArrayUpdate repair primitive");
             }
             output = output.resize(graph.valueWidth(value));
             output.setSigned(graph.valueSigned(value));
@@ -1346,8 +1346,8 @@ namespace
         makeSliceStatic(graph, a, readA, trueLoop ? 0 : 8, trueLoop ? 3 : 11, "read_a_slice");
         makeSliceStatic(graph, b, readB, 12, 15, "read_b_slice");
         makeSliceStatic(graph, a, overwrittenData, 0, 3, "read_overwritten_data");
-        const auto update = [&](ValueId result, const std::vector<ArrayUpdateEntry>& writes) {
-            const auto value = graph.createArrayUpdate(initial, writes);
+        const auto update = [&](ValueId result, const std::vector<CombArrayUpdateEntry>& writes) {
+            const auto value = graph.createCombArrayUpdate(initial, writes);
             const auto operation = graph.valueDef(value);
             graph.replaceImplementationResult(operation, 0, result);
             graph.eraseValue(value);
@@ -1367,7 +1367,7 @@ namespace
         storeOptions.emitDefUsers = true;
         storeOptions.emitSourceLocations = true;
         const auto beforeJson = trueLoop ? writer.storeToString(design, storeOptions) : std::optional<std::string>{};
-        if (trueLoop && !beforeJson) return fail("Could not snapshot ArrayUpdate true-loop preimage");
+        if (trueLoop && !beforeJson) return fail("Could not snapshot CombArrayUpdate true-loop preimage");
         const auto beforeConnections = trueLoop && semantic ?
             std::optional<SemanticConnectionSnapshot>(semanticConnections(graph)) : std::nullopt;
         CombLoopElimOptions options;
@@ -1382,13 +1382,13 @@ namespace
         if (trueLoop)
         {
             if (outcome.success || outcome.changed)
-                return fail("ArrayUpdate true element feedback was not rejected without mutation: dynamic=" +
+                return fail("CombArrayUpdate true element feedback was not rejected without mutation: dynamic=" +
                     std::to_string(dynamic) + "; success=" + std::to_string(outcome.success) +
                     "; changed=" + std::to_string(outcome.changed) +
                     "; errors=" + std::to_string(diagnostics.hasError()));
             const auto afterJson = writer.storeToString(design, storeOptions);
             if (!afterJson || beforeJson != afterJson)
-                return fail("ArrayUpdate true-loop rollback changed the complete Design JSON");
+                return fail("CombArrayUpdate true-loop rollback changed the complete Design JSON");
             if (beforeConnections)
             {
                 if (const auto result = verifySemanticNodes(graph, snapshot)) return result;
@@ -1396,19 +1396,19 @@ namespace
                 if (beforeConnections->connections != afterConnections.connections ||
                     beforeConnections->complete != afterConnections.complete ||
                     beforeConnections->kindComplete != afterConnections.kindComplete)
-                    return fail("ArrayUpdate true-loop rollback changed native semantic connections");
+                    return fail("CombArrayUpdate true-loop rollback changed native semantic connections");
             }
             return 0;
         }
         if (!outcome.success || diagnostics.hasError() || !outcome.changed)
-            return fail("ArrayUpdate disjoint element feedback was not repaired");
+            return fail("CombArrayUpdate disjoint element feedback was not repaired");
         for (const auto& message : diagnostics.messages())
             if (message.kind == PassDiagnosticKind::Warning)
-                return fail("ArrayUpdate false loop remained unresolved: " + message.message);
+                return fail("CombArrayUpdate false loop remained unresolved: " + message.message);
         if (semantic) if (const auto result = verifySemanticNodes(graph, snapshot)) return result;
         for (const auto operation : graph.operations())
             if (graph.opKind(operation) == OperationKind::kShl || graph.opKind(operation) == OperationKind::kLShr)
-                return fail("ArrayUpdate repair introduced a packed shift");
+                return fail("CombArrayUpdate repair introduced a packed shift");
         try
         {
             for (const auto indexText : {"1'b0", "1'b1", "1'bx", "1'bz"})
@@ -1429,13 +1429,13 @@ namespace
                             slang::SVInt::fromString("4'h2"), initialBits.slice(low + 3, low));
                     }
                     const auto expected = slang::SVInt::concat(expectedParts);
-                    const auto actualA = evaluateArrayUpdateResult(graph, graph.outputPortValue("a"),
+                    const auto actualA = evaluateCombArrayUpdateResult(graph, graph.outputPortValue("a"),
                         {{dynamicIndex, index}, {updateEnable, enable}});
-                    const auto actualB = evaluateArrayUpdateResult(graph, graph.outputPortValue("b"),
+                    const auto actualB = evaluateCombArrayUpdateResult(graph, graph.outputPortValue("b"),
                         {{dynamicIndex, index}, {updateEnable, enable}});
                     if (!exactlyEqual(actualA, expected) ||
                         !exactlyEqual(actualB, slang::SVInt::fromString("16'h2234")))
-                        return fail("ArrayUpdate repair changed ordered four-state update results: dynamic=" +
+                        return fail("CombArrayUpdate repair changed ordered four-state update results: dynamic=" +
                             std::to_string(dynamic) + "; conditional=" + std::to_string(conditional) +
                             "; index=" + indexText + "; enable=" + enableText + "; a=" +
                             actualA.toString(slang::LiteralBase::Binary, true, 16) + "; expected-a=" +
@@ -1445,7 +1445,7 @@ namespace
         }
         catch (const std::exception& error)
         {
-            return fail(std::string("ArrayUpdate repair evaluation failed: ") + error.what());
+            return fail(std::string("CombArrayUpdate repair evaluation failed: ") + error.what());
         }
         return verifyLoopFreeAndLegal(design, "array-update-false");
     }
@@ -1462,10 +1462,10 @@ namespace
         const auto enable = makeConst(graph, "enable", 1, disabled ? "1'b0" : "1'b1");
         const auto index = makeConst(graph, "index", 128, "128'h10000000000000000");
         const std::array<ValueId, 1> target{index};
-        const ArrayUpdateEntry write{enable, wholeOverwrite ? std::span<const ValueId>{} : target,
+        const CombArrayUpdateEntry write{enable, wholeOverwrite ? std::span<const ValueId>{} : target,
                                      wholeOverwrite ? initial : b};
-        const auto temporary = graph.createArrayUpdate(wholeOverwrite ? b : initial,
-                                                      std::span<const ArrayUpdateEntry>(&write, 1));
+        const auto temporary = graph.createCombArrayUpdate(wholeOverwrite ? b : initial,
+                                                      std::span<const CombArrayUpdateEntry>(&write, 1));
         graph.replaceImplementationResult(graph.valueDef(temporary), 0, a);
         graph.eraseValue(temporary);
         if (wholeOverwrite) makeUnaryOp(graph, OperationKind::kAssign, a, b, "feedback");
@@ -1477,14 +1477,14 @@ namespace
         PassDiagnostics diagnostics;
         const auto outcome = manager.run(design, diagnostics);
         if (!outcome.success || !outcome.changed || diagnostics.hasError())
-            return fail("ArrayUpdate dead base/data dependency was not removed");
+            return fail("CombArrayUpdate dead base/data dependency was not removed");
         for (const auto& message : diagnostics.messages())
             if (message.kind == PassDiagnosticKind::Warning)
-                return fail("ArrayUpdate dead base/data dependency left a loop: " + message.message);
+                return fail("CombArrayUpdate dead base/data dependency left a loop: " + message.message);
         if (const auto result = verifySemanticNodes(graph, snapshot)) return result;
-        if (!exactlyEqual(evaluateArrayUpdateResult(graph, graph.outputPortValue("a"), {}),
+        if (!exactlyEqual(evaluateCombArrayUpdateResult(graph, graph.outputPortValue("a"), {}),
                           slang::SVInt::fromString("8'h34")))
-            return fail("ArrayUpdate dead dependency repair changed its result");
+            return fail("CombArrayUpdate dead dependency repair changed its result");
         return verifyLoopFreeAndLegal(design, "array-update-dead-dependency");
     }
 

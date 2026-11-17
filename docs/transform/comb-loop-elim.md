@@ -90,7 +90,7 @@ reported as a true loop per `-fail-on-true-loop`.
 
 ## Ordered Array Updates (F30)
 
-`kArrayUpdate(base, enable, indices..., data, ...) {indexCounts=[...]}` is a
+`kCombArrayUpdate(base, enable, indices..., data, ...) {indexCounts=[...]}` is a
 pure combinational value. Each group selects an array prefix, writes its scalar
 element or suffix subarray when enabled, and leaves other elements unchanged.
 Groups run in operand order; a later enabled group overwrites an earlier one.
@@ -98,7 +98,7 @@ All operands are the original input values, including data and indices of later
 groups. For a `[2,2]` array of four-bit elements:
 
 ```text
-a = ArrayUpdate(base, 1, 0, 0, x, 1, 1, y) {indexCounts=[2,1]}
+a = CombArrayUpdate(base, 1, 0, 0, x, 1, 1, y) {indexCounts=[2,1]}
 ```
 
 The first group writes `a[0][0]=x`; the second writes the complete row `a[1]=y`.
@@ -120,13 +120,13 @@ endpoints. It uses `enable & (index == coordinate)` and ordinary four-state mux
 semantics, retaining X/Z uncertainty and ordered overwrite behavior. It never
 implements these writes with packed whole-array shifts and masks.
 
-Acyclic updates retain their original `kArrayUpdate`. SCC projection cuts at
+Acyclic updates retain their original `kCombArrayUpdate`. SCC projection cuts at
 update region boundaries; a suffix subarray with a common select stays one
 region instead of being expanded into individual scalar leaves. The existing
 `max-fragments-per-value` cap also bounds these projected regions and is checked
 before any temporary entity is created. The F29 journal, Node membership,
 complete-anchor preservation and optional same-ID replacement evidence apply
-to these rewrites as well. Before publishing an ArrayUpdate repair, a local
+to these rewrites as well. Before publishing an CombArrayUpdate repair, a local
 acyclicity check covers the original SCC and its temporary values; residual
 feedback rejects the attempt and restores its preimage. F30 performance acceptance compares the same stages
 against the frozen pre-F30 full SimTop baseline; passing structural tests does

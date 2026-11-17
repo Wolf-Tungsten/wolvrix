@@ -1,4 +1,4 @@
-#include "core/array_update.hpp"
+#include "core/comb_array_update.hpp"
 #include "slang/numeric/SVInt.h"
 
 #include <algorithm>
@@ -17,7 +17,7 @@ std::string checkBase(const LogicalType& type) {
     return {};
 }
 
-std::string checkEntry(const Graph& graph, const LogicalType& base, const ArrayUpdateEntry& entry) {
+std::string checkEntry(const Graph& graph, const LogicalType& base, const CombArrayUpdateEntry& entry) {
     if (entry.indices.size() > base.shape.size()) return "index count exceeds array rank";
     const auto enable = graph.valueLogicalType(entry.enable);
     if (enable.kind != ValueType::Logic || enable.width != 1 || enable.isSigned || !enable.shape.empty())
@@ -41,44 +41,44 @@ std::string checkEntry(const Graph& graph, const LogicalType& base, const ArrayU
 
 } // namespace
 
-ArrayUpdateView::ArrayUpdateView(const Graph& graph, OperationId operation) {
-    if (graph.opKind(operation) != OperationKind::kArrayUpdate)
-        throw std::invalid_argument("ArrayUpdateView requires kArrayUpdate");
+CombArrayUpdateView::CombArrayUpdateView(const Graph& graph, OperationId operation) {
+    if (graph.opKind(operation) != OperationKind::kCombArrayUpdate)
+        throw std::invalid_argument("CombArrayUpdateView requires kCombArrayUpdate");
     operands_ = graph.opOperands(operation);
     const auto attribute = graph.opAttrRange(operation).find("indexCounts");
     if (!attribute || attribute->value().kind() != AttrValueKind::IntList)
-        throw std::invalid_argument("kArrayUpdate requires indexCounts:int[]");
+        throw std::invalid_argument("kCombArrayUpdate requires indexCounts:int[]");
     counts_ = attribute->value().asIntList();
     if (counts_.empty() || operands_.empty())
-        throw std::invalid_argument("kArrayUpdate requires a base and at least one update");
+        throw std::invalid_argument("kCombArrayUpdate requires a base and at least one update");
     std::size_t offset = 1;
     for (const int64_t count : counts_) {
         if (count < 0 || static_cast<uint64_t>(count) > std::numeric_limits<std::size_t>::max() - 2)
-            throw std::invalid_argument("kArrayUpdate index count is negative or overflows");
+            throw std::invalid_argument("kCombArrayUpdate index count is negative or overflows");
         const auto groupSize = static_cast<std::size_t>(count) + 2;
         if (offset > operands_.size() || groupSize > operands_.size() - offset)
-            throw std::invalid_argument("kArrayUpdate operand groups exceed the operand list");
+            throw std::invalid_argument("kCombArrayUpdate operand groups exceed the operand list");
         offset += groupSize;
     }
     if (offset != operands_.size())
-        throw std::invalid_argument("kArrayUpdate has operands outside its declared groups");
+        throw std::invalid_argument("kCombArrayUpdate has operands outside its declared groups");
 }
 
-ArrayUpdateEntry ArrayUpdateView::Iterator::operator*() const {
+CombArrayUpdateEntry CombArrayUpdateView::Iterator::operator*() const {
     const auto count = static_cast<std::size_t>(view_->counts_[group_]);
     return {view_->operands_[offset_], view_->operands_.subspan(offset_ + 1, count),
             view_->operands_[offset_ + count + 1]};
 }
 
-ArrayUpdateView::Iterator& ArrayUpdateView::Iterator::operator++() {
+CombArrayUpdateView::Iterator& CombArrayUpdateView::Iterator::operator++() {
     offset_ += static_cast<std::size_t>(view_->counts_[group_]) + 2;
     ++group_;
     return *this;
 }
 
-std::string verifyArrayUpdate(const Graph& graph, OperationId operation) {
+std::string verifyCombArrayUpdate(const Graph& graph, OperationId operation) {
     try {
-        const ArrayUpdateView view(graph, operation);
+        const CombArrayUpdateView view(graph, operation);
         const auto type = graph.valueLogicalType(view.base());
         if (auto problem = checkBase(type); !problem.empty()) return problem;
         const auto results = graph.opResults(operation);
@@ -94,20 +94,20 @@ std::string verifyArrayUpdate(const Graph& graph, OperationId operation) {
     } catch (const std::exception& error) { return error.what(); }
 }
 
-slang::SVInt evaluateArrayUpdate(const Graph& graph, OperationId operation,
+slang::SVInt evaluateCombArrayUpdate(const Graph& graph, OperationId operation,
                                std::span<const slang::SVInt> values) {
-    if (auto problem = verifyArrayUpdate(graph, operation); !problem.empty())
-        throw std::invalid_argument("kArrayUpdate: " + problem);
+    if (auto problem = verifyCombArrayUpdate(graph, operation); !problem.empty())
+        throw std::invalid_argument("kCombArrayUpdate: " + problem);
     const auto operands = graph.opOperands(operation);
     if (values.size() != operands.size())
-        throw std::invalid_argument("kArrayUpdate evaluation operand count mismatch");
+        throw std::invalid_argument("kCombArrayUpdate evaluation operand count mismatch");
     for (std::size_t i = 0; i < values.size(); ++i) {
         if (values[i].getBitWidth() != static_cast<uint32_t>(graph.valueWidth(operands[i])))
-            throw std::invalid_argument("kArrayUpdate evaluation operand width mismatch");
+            throw std::invalid_argument("kCombArrayUpdate evaluation operand width mismatch");
         if (graph.valueDomain(operands[i]) == LogicDomain::TwoState && values[i].hasUnknown())
-            throw std::invalid_argument("kArrayUpdate TwoState operand contains X/Z");
+            throw std::invalid_argument("kCombArrayUpdate TwoState operand contains X/Z");
     }
-    const ArrayUpdateView view(graph, operation);
+    const CombArrayUpdateView view(graph, operation);
     const auto type = graph.valueLogicalType(view.base());
     const auto leafWidth = type.leafWidth();
     const int64_t leaves = type.width / leafWidth;
@@ -152,18 +152,18 @@ slang::SVInt evaluateArrayUpdate(const Graph& graph, OperationId operation,
     return result;
 }
 
-ValueId Graph::createArrayUpdate(ValueId base, std::span<const ArrayUpdateEntry> updates) {
+ValueId Graph::createCombArrayUpdate(ValueId base, std::span<const CombArrayUpdateEntry> updates) {
     const auto type = valueLogicalType(base);
     if (auto problem = checkBase(type); !problem.empty())
-        throw std::invalid_argument("kArrayUpdate: " + problem);
-    if (updates.empty()) throw std::invalid_argument("kArrayUpdate requires at least one update");
+        throw std::invalid_argument("kCombArrayUpdate: " + problem);
+    if (updates.empty()) throw std::invalid_argument("kCombArrayUpdate requires at least one update");
     std::size_t operandCount = 1;
     for (const auto& entry : updates) {
         if (auto problem = checkEntry(*this, type, entry); !problem.empty())
-            throw std::invalid_argument("kArrayUpdate: " + problem);
+            throw std::invalid_argument("kCombArrayUpdate: " + problem);
         if (entry.indices.size() > std::numeric_limits<std::size_t>::max() - 2 ||
             operandCount > std::numeric_limits<std::size_t>::max() - entry.indices.size() - 2)
-            throw std::overflow_error("kArrayUpdate operand count overflows");
+            throw std::overflow_error("kCombArrayUpdate operand count overflows");
         operandCount += entry.indices.size() + 2;
     }
     // Copy borrowed references before allocating values, operations or attrs.
@@ -179,7 +179,7 @@ ValueId Graph::createArrayUpdate(ValueId base, std::span<const ArrayUpdateEntry>
         operands.push_back(entry.data);
     }
     const auto result = createValue(type);
-    const auto operation = createTemporaryOperation(OperationKind::kArrayUpdate);
+    const auto operation = createTemporaryOperation(OperationKind::kCombArrayUpdate);
     for (const auto operand : operands) addOperand(operation, operand);
     addResult(operation, result);
     setAttr(operation, "indexCounts", std::move(counts));

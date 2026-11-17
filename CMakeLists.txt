@@ -114,7 +114,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/core/allocator.cpp
     lib/core/diagnostics.cpp
     lib/core/grh.cpp
-    lib/core/array_update.cpp
+    lib/core/comb_array_update.cpp
     lib/core/semantic_tree.cpp
     lib/core/semantic_exchange.cpp
     lib/core/op_descriptor.cpp
@@ -439,6 +439,10 @@ add_executable(grh-sim-foundation-tests tests/grh/test_grh_sim_foundation.cpp)
 target_link_libraries(grh-sim-foundation-tests PRIVATE wolvrix-lib)
 register_test_exe(grh-sim-foundation-tests)
 
+add_executable(op-descriptor-tests tests/grh/test_op_descriptor.cpp)
+target_link_libraries(op-descriptor-tests PRIVATE wolvrix-lib)
+register_test_exe(op-descriptor-tests)
+
 add_executable(grhsim-dialect-tests tests/transform/test_grhsim_dialect.cpp)
 target_link_libraries(grhsim-dialect-tests PRIVATE wolvrix-lib)
 register_test_exe(grhsim-dialect-tests)
@@ -489,6 +493,41 @@ register_test_exe(array-create-tests)
 add_executable(array-update-tests tests/grh/test_array_update.cpp)
 target_link_libraries(array-update-tests PRIVATE wolvrix-lib)
 register_test_exe(array-update-tests)
+
+add_executable(transform-f32-foundation tests/transform/test_f32_foundation.cpp)
+target_link_libraries(transform-f32-foundation PRIVATE wolvrix-lib)
+register_test_exe(transform-f32-foundation)
+
+add_executable(transform-f32-used-bits tests/transform/test_f32_used_bits.cpp)
+target_link_libraries(transform-f32-used-bits PRIVATE wolvrix-lib)
+register_test_exe(transform-f32-used-bits)
+
+add_executable(transform-f32-used-bits-array-state tests/transform/test_f32_used_bits_array_state.cpp)
+target_link_libraries(transform-f32-used-bits-array-state PRIVATE wolvrix-lib)
+target_compile_definitions(transform-f32-used-bits-array-state PRIVATE
+    WOLVRIX_F32_ARRAY_STATE_INPUT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data")
+register_test_exe(transform-f32-used-bits-array-state)
+
+add_executable(transform-f32-observable-boundaries tests/transform/test_f32_observable_boundaries.cpp)
+target_link_libraries(transform-f32-observable-boundaries PRIVATE wolvrix-lib)
+register_test_exe(transform-f32-observable-boundaries)
+
+add_executable(transform-f32-split-nodes tests/transform/test_f32_split_nodes.cpp)
+target_link_libraries(transform-f32-split-nodes PRIVATE wolvrix-lib)
+target_compile_definitions(transform-f32-split-nodes PRIVATE
+    WOLVRIX_F32_SPLIT_OUTPUT="${WOLF_SV_TEST_ARTIFACT_DIR}/f32-split-nodes")
+register_test_exe(transform-f32-split-nodes)
+
+add_executable(transform-f32-split-unknown-literals tests/transform/test_f32_split_unknown_literals.cpp)
+target_link_libraries(transform-f32-split-unknown-literals PRIVATE wolvrix-lib)
+register_test_exe(transform-f32-split-unknown-literals)
+
+add_executable(transform-f32-pipeline tests/transform/test_f32_pipeline.cpp)
+target_link_libraries(transform-f32-pipeline PRIVATE wolvrix-lib)
+target_compile_definitions(transform-f32-pipeline PRIVATE
+    WOLVRIX_F32_PIPELINE_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f32-pipeline.fir"
+    WOLVRIX_F32_PIPELINE_OUTPUT="${WOLF_SV_TEST_ARTIFACT_DIR}/f32-pipeline")
+register_test_exe(transform-f32-pipeline)
 
 # core: toposort
 add_executable(core-toposort

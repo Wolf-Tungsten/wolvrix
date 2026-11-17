@@ -121,7 +121,7 @@ whole-array 边界。沿无独立具名边界的静态视图继续检查 consume
 
 ### F30 有序数组更新
 
-`kArrayUpdate(base, enable0, indices0..., data0, ...) {indexCounts=[...]}`
+`kCombArrayUpdate(base, enable0, indices0..., data0, ...) {indexCounts=[...]}`
 的每组 operand 和四态语义见 `docs/grh/grh-ir.md`。pass 保留其索引结构，
 不把更新降为整数组 shift/mask。全部有效目标索引为静态时，将所选位区间按
 更新边界分段，再按原组顺序投影 data 和 enable，生成局部 `kMux`；确定
@@ -135,7 +135,7 @@ whole-array 边界。沿无独立具名边界的静态视图继续检查 consume
 
 仍存活的动态目标索引使目标数组保持聚合，作为 optional split 的边界。
 data 是输入快照，其来源 Node 不因目标索引动态而自动保留。base 作为另一
-具名目标 Node 的整个旧值输入时也属于快照：`target = ArrayUpdate(source,
+具名目标 Node 的整个旧值输入时也属于快照：`target = CombArrayUpdate(source,
 enable, dynamicIndex, data)` 可保留 target，同时拆分静态 source。动态写的
 目标坐标不等于对 source 的动态索引读取。若更新仍属于 source 自身的
 实现，或 source 还有真正的动态数组读，仍保持原动态边界。
@@ -143,7 +143,7 @@ enable, dynamicIndex, data)` 可保留 target，同时拆分静态 source。动�
 状态 whole-write 的 data 和 shaped mask 则是写入快照：目标状态族满足
 静态端口几何时，不要求这些快照的来源 Node 先拆分。不能递归展开的来源
 保留聚合值，由目标成员的 `kSliceStatic` 静态选择对应区间；动态
-`kArrayUpdate` 及其具名 Node 保留，不能复制其更新或把动态索引改成
+`kCombArrayUpdate` 及其具名 Node 保留，不能复制其更新或把动态索引改成
 shift/mask。快照来源仍通过实际 value 和连接指向原边界，目标状态的动态
 读写、复杂初始化及声明保护检查继续执行。分类结果在 pass 内缓存，避免
 逐成员重复读取属性和解析索引字面量。

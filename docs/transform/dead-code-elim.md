@@ -186,9 +186,9 @@ trace 的 `relation=residual` 记录 operation ID/generation、完整 `owner_ids
 各 Node 的 `owned_operation` 起点仍记录原始 owner 数量；共享 residual 的解释
 须核验完整集合、实际保留决定与后态，以及该 operation 到可观察根的真实路径。
 
-## ArrayUpdate
+## CombArrayUpdate
 
-`ArrayUpdate(base, enable0, indices0..., data0, ...) {indexCounts=[k0,...]}`
+`CombArrayUpdate(base, enable0, indices0..., data0, ...) {indexCounts=[k0,...]}`
 读取不可变输入快照，按组顺序写入，较晚组覆盖较早组。`k=0` 更新全数组，
 `0<k<rank` 更新前缀指定的子数组，`k=rank` 更新单叶；data 的 shape 为剩余后缀。
 
@@ -199,11 +199,11 @@ DCE 在需求固定点之后，从后向前计算每组贡献：确定关闭或�
 
 较晚确定全数组写可截去早先动态组，将 base 重设为该组 data。
 组删除同时修改真实 operands 和 `indexCounts`，全部组消失时原 op 改为 Assign，
-不产生非法的零组 ArrayUpdate。base 没有贡献但语法仍需占位时，使用有定义的同类型零常量，
+不产生非法的零组 CombArrayUpdate。base 没有贡献但语法仍需占位时，使用有定义的同类型零常量，
 归属现有 Node，不新增公开 Node。动态写不展开为宽位运算或逐元素 mux。
 
 对于保留组，某轴 extent 恰为 1、且索引可证明是已知常量 0 时，该索引的计算锥不再
-参与需求传播。例如 `ArrayUpdate(a[1], en, idx=0, d) {indexCounts=[1]}` 将实际
+参与需求传播。例如 `CombArrayUpdate(a[1], en, idx=0, d) {indexCounts=[1]}` 将实际
 index operand 替换为同 LogicalType 的匿名零常量，保持 `base,en,index,data`
 布局与 `indexCounts`，然后允许删除旧 idx producer/Node。零常量按完整类型共享，
 归属 consumer 已有 Node，不新增公开 Node；未知、X/Z、动态、非零或越界索引仍

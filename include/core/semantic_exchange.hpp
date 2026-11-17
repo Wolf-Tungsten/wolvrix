@@ -62,9 +62,11 @@ struct SemanticExchangeOptions {
 // Export an independent native static inventory. No trace/session is required.
 // Optional stable Node IDs add node-details.jsonl with current raw bindings,
 // active boundaries and one-hop physical context. Physical refs are snapshot-local.
+// The opt-in ID map joins physical refs to StoreJson's dense live-range IDs.
 void writeSemanticSnapshot(const Graph& graph, const std::filesystem::path& directory,
                            std::string_view prefix = {}, std::string_view stage = "snapshot",
-                           std::span<const SemanticId> detailNodeIds = {});
+                           std::span<const SemanticId> detailNodeIds = {},
+                           bool emitSerializationIdMap = false);
 
 // The graph outlives the session. Destruction without finish leaves no success footer.
 class SemanticNodeExchange final : public SemanticExchangeObserver {

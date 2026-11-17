@@ -165,7 +165,7 @@ A range crossing several pieces concatenates only those pieces. The updated
 whole driver is still materialized after the splice.
 
 Once a combinational driver receives a dynamic indexed write, subsequent
-connections accumulate into a single pure `kArrayUpdate`. Its operands are
+connections accumulate into a single pure `kCombArrayUpdate`. Its operands are
 `[base, enable0, indices0..., data0, enable1, indices1..., data1, ...]`, with
 `indexCounts:int[]` recording each group's index count. A group consumes the
 array's outer shape prefix: complete indexing updates one leaf; partial
@@ -178,7 +178,7 @@ Connection intents accumulate linearly outside the graph and publish once
 after all connections have been lowered. Source expressions continue to read
 the declaration's final value, not the temporary accumulator, so early textual
 wire reads do not observe partial results. Each group retains its full-width
-unsigned index operands and its original guard. `kArrayUpdate` defines bounds
+unsigned index operands and its original guard. `kCombArrayUpdate` defines bounds
 and four-state selection directly; lowering no longer creates row-major
 multiply/add addressing or full-array shift/mask/merge operations for dynamic
 data updates. This avoids per-slot equality/Mux expansion and preserves the
@@ -205,7 +205,7 @@ indices `[i,2]` and data width 4; the 24-bit result updates exactly that cell
 when `i < 2`. The final OOB connect changes nothing. Ordinary wire/output
 connections create no coverage-mask value. CHIRRTL mport connects additionally
 accumulate a bit mask of written portions. Dynamic mport data and mask use
-independent `kArrayUpdate` operations with the same groups and guards; each mask
+independent `kCombArrayUpdate` operations with the same groups and guards; each mask
 group writes an all-ones value of its addressed subarray type. Thus overlapping
 data writes preserve priority while coverage remains accumulated. The mask
 feeds the real memory writer, whose port, event and ordering semantics remain

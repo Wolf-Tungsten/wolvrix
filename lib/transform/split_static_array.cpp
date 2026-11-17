@@ -1,7 +1,7 @@
 #include "transform/split_static_array.hpp"
 
 #include "core/grh.hpp"
-#include "core/array_update.hpp"
+#include "core/comb_array_update.hpp"
 #include "core/state.hpp"
 #include "transform/node_evolution.hpp"
 #include "ingest/node_attributes.hpp"
@@ -57,16 +57,16 @@ namespace wolvrix::lib::transform
             int64_t width = 0;
         };
 
-        struct StaticArrayUpdate {
+        struct StaticCombArrayUpdate {
             ValueId enable, data;
             SliceGeometry region;
         };
 
         struct DynamicUpdateEvidence { uint64_t update, axis; };
 
-        std::optional<DynamicUpdateEvidence> dynamicArrayUpdate(const Graph& graph, OperationId operation)
+        std::optional<DynamicUpdateEvidence> dynamicCombArrayUpdate(const Graph& graph, OperationId operation)
         {
-            const wolvrix::lib::grh::ArrayUpdateView updates(graph, operation);
+            const wolvrix::lib::grh::CombArrayUpdateView updates(graph, operation);
             const auto shape = graph.valueShape(updates.base());
             uint64_t ordinal = 0;
             std::optional<DynamicUpdateEvidence> evidence;
@@ -88,11 +88,11 @@ namespace wolvrix::lib::transform
             return evidence;
         }
 
-        std::optional<std::vector<StaticArrayUpdate>> staticArrayUpdates(const Graph& graph, OperationId operation)
+        std::optional<std::vector<StaticCombArrayUpdate>> staticCombArrayUpdates(const Graph& graph, OperationId operation)
         {
-            const wolvrix::lib::grh::ArrayUpdateView updates(graph, operation);
+            const wolvrix::lib::grh::CombArrayUpdateView updates(graph, operation);
             const auto shape = graph.valueShape(updates.base());
-            std::vector<StaticArrayUpdate> result;
+            std::vector<StaticCombArrayUpdate> result;
             result.reserve(updates.size());
             bool anyDynamic = false;
             for (const auto update : updates) {
@@ -122,9 +122,9 @@ namespace wolvrix::lib::transform
         // Follow only inputs that can still contribute after ordered overwrites.
         // In particular a definite whole write kills even a cyclic old base.
         void appendLiveUpdateInputs(const Graph& graph, OperationId operation,
-                                    std::span<const StaticArrayUpdate> updates, std::vector<ValueId>& pending)
+                                    std::span<const StaticCombArrayUpdate> updates, std::vector<ValueId>& pending)
         {
-            const auto base = wolvrix::lib::grh::ArrayUpdateView(graph, operation).base();
+            const auto base = wolvrix::lib::grh::CombArrayUpdateView(graph, operation).base();
             std::vector<SliceGeometry> uncovered{{0, graph.valueWidth(base)}};
             for (auto iterator = updates.rbegin(); iterator != updates.rend() && !uncovered.empty(); ++iterator) {
                 const auto& update = *iterator;
@@ -860,7 +860,7 @@ namespace wolvrix::lib::transform
                 return kind == OperationKind::kAssign || kind == OperationKind::kArrayCreate ||
                     kind == OperationKind::kConcat || kind == OperationKind::kSliceStatic ||
                     kind == OperationKind::kSliceArray || kind == OperationKind::kMux ||
-                    kind == OperationKind::kConstant || kind == OperationKind::kArrayUpdate;
+                    kind == OperationKind::kConstant || kind == OperationKind::kCombArrayUpdate;
             }
             static std::string indexedName(std::string_view base, std::span<const int64_t> shape, int64_t index)
             {
@@ -1363,7 +1363,7 @@ namespace wolvrix::lib::transform
                         const auto projection = use.operandIndex == 0 &&
                             (kind == OperationKind::kSliceArray || kind == OperationKind::kSliceStatic) ?
                             staticArrayProjection(graph_, operation) : std::nullopt;
-                        if (kind == OperationKind::kArrayUpdate) {
+                        if (kind == OperationKind::kCombArrayUpdate) {
                             // Dynamic target coordinates do not dynamically read
                             // a data payload; that operand is an entry snapshot.
                             if (use.operandIndex != 0) {
@@ -1399,7 +1399,7 @@ namespace wolvrix::lib::transform
                         }
                         if (kind == OperationKind::kAssign || kind == OperationKind::kArrayCreate ||
                             kind == OperationKind::kConcat || kind == OperationKind::kMux ||
-                            kind == OperationKind::kArrayUpdate || projection) {
+                            kind == OperationKind::kCombArrayUpdate || projection) {
                             for (const auto result : graph_.opResults(operation))
                                 if (!graph_.valueShape(result).empty()) {
                                     const auto owners = nodes_.arrayOwners(result);
@@ -1449,7 +1449,7 @@ namespace wolvrix::lib::transform
                     switch (graph_.opKind(producer)) {
                     case OperationKind::kConstant:
                         break;
-                    case OperationKind::kArrayUpdate: {
+                    case OperationKind::kCombArrayUpdate: {
                         const auto& updates = updatePlan(producer).statics;
                         if (!updates) return finish(true);
                         appendLiveUpdateInputs(graph_, producer, *updates, pending);
@@ -1606,7 +1606,7 @@ namespace wolvrix::lib::transform
 
         private:
             struct UpdatePlan {
-                std::optional<std::vector<StaticArrayUpdate>> statics;
+                std::optional<std::vector<StaticCombArrayUpdate>> statics;
                 std::optional<DynamicUpdateEvidence> dynamic;
             };
 
@@ -1614,8 +1614,8 @@ namespace wolvrix::lib::transform
             {
                 const auto [found, inserted] = updatePlans_.try_emplace(operation);
                 if (inserted) {
-                    found->second.statics = staticArrayUpdates(graph_, operation);
-                    if (!found->second.statics) found->second.dynamic = dynamicArrayUpdate(graph_, operation);
+                    found->second.statics = staticCombArrayUpdates(graph_, operation);
+                    if (!found->second.statics) found->second.dynamic = dynamicCombArrayUpdate(graph_, operation);
                 }
                 return found->second;
             }
@@ -1636,7 +1636,7 @@ namespace wolvrix::lib::transform
                     }
                     const auto producer = graph_.valueDef(value);
                     if (!producer) continue;
-                    if (graph_.opKind(producer) == OperationKind::kArrayUpdate) {
+                    if (graph_.opKind(producer) == OperationKind::kCombArrayUpdate) {
                         const auto& plan = updatePlan(producer);
                         if (plan.dynamic) return plan.dynamic;
                         appendLiveUpdateInputs(graph_, producer, *plan.statics, pending);
@@ -1673,7 +1673,7 @@ namespace wolvrix::lib::transform
                                 pending.push_back(projection->source);
                             continue;
                         }
-                        if (graph_.opKind(producer) == OperationKind::kArrayUpdate)
+                        if (graph_.opKind(producer) == OperationKind::kCombArrayUpdate)
                             if (const auto& updates = updatePlan(producer).statics; updates) {
                                 appendLiveUpdateInputs(graph_, producer, *updates, pending);
                                 continue;
@@ -1695,7 +1695,7 @@ namespace wolvrix::lib::transform
                 const auto producer = graph_.valueDef(base);
                 if (!producer) return false;
                 switch (graph_.opKind(producer)) {
-                case OperationKind::kArrayUpdate:
+                case OperationKind::kCombArrayUpdate:
                     return updatePlan(producer).statics.has_value();
                 case OperationKind::kSliceArray:
                 case OperationKind::kSliceStatic:
@@ -2047,7 +2047,7 @@ namespace wolvrix::lib::transform
                     operands.append(sourceOperands.begin(), sourceOperands.end());
                     switch (graph_.opKind(producer))
                     {
-                    case OperationKind::kArrayUpdate:
+                    case OperationKind::kCombArrayUpdate:
                     {
                         const auto& updates = updatePlan(producer).statics;
                         if (!updates) break;

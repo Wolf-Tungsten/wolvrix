@@ -1,4 +1,4 @@
-#include "core/array_update.hpp"
+#include "core/comb_array_update.hpp"
 #include "core/load.hpp"
 #include "core/op_descriptor.hpp"
 #include "core/store.hpp"
@@ -44,8 +44,8 @@ bool verifies(Design& design) {
 }
 
 std::string withDialectVersion(std::string text, char version) {
-    const auto position = text.find("\"grh\": 3");
-    require(position != std::string::npos, "new writer omitted grh:3");
+    const auto position = text.find("\"grh\": 4");
+    require(position != std::string::npos, "new writer omitted grh:4");
     text[position + 7] = version;
     return text;
 }
@@ -65,16 +65,16 @@ void layoutAndPersistence() {
     const auto row = input(graph, rowType);
     const std::array indices{i, j};
     const std::array rows{i};
-    const std::array updates{ArrayUpdateEntry{enable, indices, data},
-                            ArrayUpdateEntry{enable, rows, row},
-                            ArrayUpdateEntry{enable, {}, base}};
-    const auto result = graph.createArrayUpdate(base, updates);
+    const std::array updates{CombArrayUpdateEntry{enable, indices, data},
+                            CombArrayUpdateEntry{enable, rows, row},
+                            CombArrayUpdateEntry{enable, {}, base}};
+    const auto result = graph.createCombArrayUpdate(base, updates);
     graph.bindOutputPort("result", result);
     const auto operation = graph.valueDef(result);
-    require(parseOperationKind("kArrayUpdate") == OperationKind::kArrayUpdate, "kind not registered");
+    require(parseOperationKind("kCombArrayUpdate") == OperationKind::kCombArrayUpdate, "kind not registered");
     require(operationEffect(graph, operation) == OpEffect::Pure && canCseOperation(graph, operation),
             "update is not pure/CSE eligible");
-    const ArrayUpdateView view(graph, operation);
+    const CombArrayUpdateView view(graph, operation);
     require(view.base() == base && view.size() == 3, "wrong array update layout");
     std::size_t ordinal = 0;
     for (const auto entry : view) {
@@ -91,8 +91,21 @@ void layoutAndPersistence() {
     require(verifies(loaded) && writer.storeToString(loaded) == text, "update roundtrip changed operands/type/attrs");
     auto cloned = design.clone();
     require(verifies(cloned) && writer.storeToString(cloned) == text, "clone changed update");
-    rejects([&] { reader.load(withDialectVersion(*text, '2')); }, "grh:2 accepted kArrayUpdate");
-    auto future = withDialectVersion(*text, '4');
+    rejects([&] { reader.load(withDialectVersion(*text, '2')); }, "grh:2 accepted kCombArrayUpdate");
+    rejects([&] { reader.load(withDialectVersion(*text, '3')); }, "grh:3 accepted new kind");
+    auto legacy = withDialectVersion(*text, '3');
+    const auto kindPosition = legacy.find("kCombArrayUpdate");
+    require(kindPosition != std::string::npos, "new kind missing from JSON");
+    legacy.replace(kindPosition, std::string("kCombArrayUpdate").size(), "kArrayUpdate");
+    auto migrated = reader.load(legacy);
+    require(verifies(migrated) && writer.storeToString(migrated) == text, "legacy grh:3 update did not migrate");
+    rejects([&] {
+        auto wrong = *text;
+        wrong.replace(wrong.find("kCombArrayUpdate"), std::string("kCombArrayUpdate").size(), "kArrayUpdate");
+        reader.load(wrong);
+    }, "grh:4 accepted legacy kind");
+    require(!parseOperationKind("kArrayUpdate"), "legacy kind escaped loader compatibility boundary");
+    auto future = withDialectVersion(*text, '5');
     rejects([&] { reader.load(future); }, "future GRH dialect accepted");
     graph.setAttr(operation, "indexCounts", std::vector<int64_t>{-1});
     const auto malformed = writer.storeToString(design);
@@ -129,7 +142,7 @@ void invalidContracts() {
         if (bad == 22) dataType.isSigned = true;
         const auto base = input(graph, baseType), enable = input(graph, bit);
         const auto i = input(graph, index), data = input(graph, dataType);
-        const auto operation = graph.createTemporaryOperation(OperationKind::kArrayUpdate);
+        const auto operation = graph.createTemporaryOperation(OperationKind::kCombArrayUpdate);
         for (auto value : {base, enable, i}) graph.addOperand(operation, value);
         if (bad == 4) graph.addOperand(operation, i);
         if (bad != 6) graph.addOperand(operation, data);
@@ -151,7 +164,7 @@ void invalidContracts() {
     auto& graph = design.createGraph("constructor");
     const auto base = input(graph, {ValueType::Logic, 16, false, LogicDomain::TwoState, {2}});
     const auto before = graph.operations().size();
-    rejects([&] { graph.createArrayUpdate(base, {}); }, "builder accepted no updates");
+    rejects([&] { graph.createCombArrayUpdate(base, {}); }, "builder accepted no updates");
     require(graph.operations().size() == before, "rejected builder changed graph");
 }
 
@@ -173,22 +186,22 @@ void orderedValues() {
     const std::array ij{i, j};
     const std::array rows{rowIndex};
     const std::array finalIndices{finalI, finalJ};
-    const auto result = graph.createArrayUpdate(base, std::array{
-        ArrayUpdateEntry{enable, ij, byte}, ArrayUpdateEntry{rowEnable, rows, row},
-        ArrayUpdateEntry{finalEnable, finalIndices, finalData}});
+    const auto result = graph.createCombArrayUpdate(base, std::array{
+        CombArrayUpdateEntry{enable, ij, byte}, CombArrayUpdateEntry{rowEnable, rows, row},
+        CombArrayUpdateEntry{finalEnable, finalIndices, finalData}});
     const auto operation = graph.valueDef(result);
     const std::vector values{bits("48'h050403020100"), bits("1'b1"), bits("65'd1"), bits("2'd2"), bits("8'haa"),
         bits("1'b1"), bits("65'd1"), bits("24'hccbbdd"),
         bits("1'b1"), bits("65'd0"), bits("2'd1"), bits("8'hee")};
-    require(exactlyEqual(evaluateArrayUpdate(graph, operation, values), bits("48'hccbbdd02ee00")),
+    require(exactlyEqual(evaluateCombArrayUpdate(graph, operation, values), bits("48'hccbbdd02ee00")),
             "overlapping multi-dimensional updates lost order");
     auto outside = values;
     outside[2] = bits("65'h10000000000000000");
     outside[5] = bits("1'b0"); outside[8] = bits("1'b0");
-    require(exactlyEqual(evaluateArrayUpdate(graph, operation, outside), values[0]),
+    require(exactlyEqual(evaluateCombArrayUpdate(graph, operation, outside), values[0]),
             "wide index truncated into valid range");
     outside[8] = bits("1'b1");
-    require(exactlyEqual(evaluateArrayUpdate(graph, operation, outside), bits("48'h05040302ee00")),
+    require(exactlyEqual(evaluateCombArrayUpdate(graph, operation, outside), bits("48'h05040302ee00")),
             "OOB update suppressed a later valid update");
 }
 
@@ -200,7 +213,7 @@ void fourStateValues() {
     const auto index = input(graph, {ValueType::Logic, 1, false});
     const auto data = input(graph, {ValueType::Logic, 1, false});
     const std::array indices{index};
-    const auto result = graph.createArrayUpdate(base, std::array{ArrayUpdateEntry{enable, indices, data}});
+    const auto result = graph.createCombArrayUpdate(base, std::array{CombArrayUpdateEntry{enable, indices, data}});
     const auto operation = graph.valueDef(result);
     for (const auto& [en, at, payload, expected] : std::array{
             std::array{"1'b1", "1'b1", "1'bz", "4'b01z1"},
@@ -208,14 +221,14 @@ void fourStateValues() {
             std::array{"1'b1", "1'bx", "1'b1", "4'b01x1"},
             std::array{"1'b0", "1'bx", "1'bz", "4'b0101"}}) {
         const std::array values{bits("4'b0101"), bits(en), bits(at), bits(payload)};
-        require(exactlyEqual(evaluateArrayUpdate(graph, operation, values), bits(expected)),
+        require(exactlyEqual(evaluateCombArrayUpdate(graph, operation, values), bits(expected)),
                 "four-state update changed known bits, unknown control or Z payload");
     }
     // Whole-array updates have no indices and preserve exact X/Z patterns.
     const auto wholeData = input(graph, graph.valueLogicalType(base));
-    const auto whole = graph.createArrayUpdate(base, std::array{ArrayUpdateEntry{enable, {}, wholeData}});
+    const auto whole = graph.createCombArrayUpdate(base, std::array{CombArrayUpdateEntry{enable, {}, wholeData}});
     const std::array wholeValues{bits("4'b0000"), bits("1'b1"), bits("4'bxz10")};
-    require(exactlyEqual(evaluateArrayUpdate(graph, graph.valueDef(whole), wholeValues), bits("4'bxz10")),
+    require(exactlyEqual(evaluateCombArrayUpdate(graph, graph.valueDef(whole), wholeValues), bits("4'bxz10")),
             "whole-array update lost X/Z");
 }
 
@@ -230,12 +243,12 @@ void immutableBaseSnapshot() {
     const auto secondData = input(graph, {ValueType::Logic, 8, false});
     const std::array indices{index};
     const std::array secondIndices{secondIndex};
-    const auto result = graph.createArrayUpdate(base, std::array{
-        ArrayUpdateEntry{enable, indices, data}, ArrayUpdateEntry{enable, {}, base},
-        ArrayUpdateEntry{enable, secondIndices, secondData}});
+    const auto result = graph.createCombArrayUpdate(base, std::array{
+        CombArrayUpdateEntry{enable, indices, data}, CombArrayUpdateEntry{enable, {}, base},
+        CombArrayUpdateEntry{enable, secondIndices, secondData}});
     const std::array values{bits("16'h1234"), bits("1'b1"), bits("1'b0"), bits("8'hff"),
         bits("1'b1"), bits("16'h1234"), bits("1'b1"), bits("1'b1"), bits("8'haa")};
-    require(exactlyEqual(evaluateArrayUpdate(graph, graph.valueDef(result), values), bits("16'haa34")),
+    require(exactlyEqual(evaluateCombArrayUpdate(graph, graph.valueDef(result), values), bits("16'haa34")),
             "base used as later data observed an intermediate mutable result");
 }
 
@@ -247,12 +260,12 @@ void unknownPromotionPreservesKnownBytes() {
     const auto index = input(graph, {ValueType::Logic, 4, false});
     const auto data = input(graph, {ValueType::Logic, 8, false});
     const std::array indices{index};
-    const auto result = graph.createArrayUpdate(base, std::array{ArrayUpdateEntry{enable, indices, data}});
+    const auto result = graph.createCombArrayUpdate(base, std::array{CombArrayUpdateEntry{enable, indices, data}});
     for (const auto& [en, payload, expected] : std::array{
             std::array{"1'bx", "8'h00", "96'h102030405060708090a0b0xx"},
             std::array{"1'b1", "8'hzz", "96'h102030405060708090a0b0zz"}}) {
         const std::array values{bits("96'h102030405060708090a0b0ff"), bits(en), bits("4'd0"), bits(payload)};
-        require(exactlyEqual(evaluateArrayUpdate(graph, graph.valueDef(result), values), bits(expected)),
+        require(exactlyEqual(evaluateCombArrayUpdate(graph, graph.valueDef(result), values), bits(expected)),
                 "introducing low X/Z corrupted known high bytes");
     }
 }
@@ -281,10 +294,10 @@ void hierarchyRemapping() {
         }
         const std::array ij{formal[2], formal[3]};
         const std::array rowIndex{formal[2]};
-        const auto updated = child.createArrayUpdate(formal[0], std::array{
-            ArrayUpdateEntry{formal[1], ij, formal[4]},
-            ArrayUpdateEntry{formal[1], rowIndex, formal[5]},
-            ArrayUpdateEntry{formal[1], {}, formal[0]}});
+        const auto updated = child.createCombArrayUpdate(formal[0], std::array{
+            CombArrayUpdateEntry{formal[1], ij, formal[4]},
+            CombArrayUpdateEntry{formal[1], rowIndex, formal[5]},
+            CombArrayUpdateEntry{formal[1], {}, formal[0]}});
         child.bindOutputPort("y", updated);
         const auto outputNode = childTree.addNode(childTree.root(), "y");
         child.setValueSemanticIds(updated, {&outputNode, 1});
@@ -339,12 +352,12 @@ void hierarchyRemapping() {
                 "array update hierarchy corrupted Node anchors or uses");
         std::vector<OperationId> mapped;
         for (const auto operation : top.operations())
-            if (top.opKind(operation) == OperationKind::kArrayUpdate) mapped.push_back(operation);
+            if (top.opKind(operation) == OperationKind::kCombArrayUpdate) mapped.push_back(operation);
         require(mapped.size() == copies, "flatten lost or shared an instance's update operation");
         for (unsigned copy = 0; copy < copies; ++copy) {
             const auto operation = top.valueDef(outputs[copy]);
-            const ArrayUpdateView view(top, operation);
-            require(verifyArrayUpdate(top, operation).empty() &&
+            const CombArrayUpdateView view(top, operation);
+            require(verifyCombArrayUpdate(top, operation).empty() &&
                     top.valueLogicalType(outputs[copy]) == array && view.size() == 3 &&
                     view.base() == actuals[copy][0], "flatten changed result/base full type or grouping");
             std::size_t ordinal = 0;
@@ -367,12 +380,12 @@ void hierarchyRemapping() {
         auto& clone = *cloned.findGraph("top");
         const auto clonedOperation = clone.valueDef(clone.outputPorts().front().value);
         clone.setAttr(clonedOperation, "indexCounts", std::vector<int64_t>{0});
-        require(verifyArrayUpdate(clone, clonedOperation) != "" &&
-                verifyArrayUpdate(top, top.valueDef(outputs.front())).empty(),
+        require(verifyCombArrayUpdate(clone, clonedOperation) != "" &&
+                verifyCombArrayUpdate(top, top.valueDef(outputs.front())).empty(),
                 "mutating a clone changed the source's update grouping");
         if (copies == 2) {
             top.setAttr(top.valueDef(outputs[0]), "indexCounts", std::vector<int64_t>{0});
-            require(verifyArrayUpdate(top, top.valueDef(outputs[1])).empty(),
+            require(verifyCombArrayUpdate(top, top.valueDef(outputs[1])).empty(),
                     "mutating one flattened instance changed another's group list");
         }
     }
@@ -415,10 +428,10 @@ void crossModuleUpdateOperands() {
             }
             const std::array ij{references[2], references[3]};
             const std::array rowIndex{references[2]};
-            const auto result = top.createArrayUpdate(references[0], std::array{
-                ArrayUpdateEntry{references[1], ij, references[4]},
-                ArrayUpdateEntry{references[1], rowIndex, references[5]},
-                ArrayUpdateEntry{references[1], {}, references[0]}});
+            const auto result = top.createCombArrayUpdate(references[0], std::array{
+                CombArrayUpdateEntry{references[1], ij, references[4]},
+                CombArrayUpdateEntry{references[1], rowIndex, references[5]},
+                CombArrayUpdateEntry{references[1], {}, references[0]}});
             top.bindOutputPort(name, result);
             results.push_back(result);
         }
@@ -430,7 +443,7 @@ void crossModuleUpdateOperands() {
         for (const auto operation : top.operations())
             require(top.opKind(operation) != OperationKind::kXMRRead, "XMR read survived resolution");
         for (const auto result : results)
-            require(verifyArrayUpdate(top, top.valueDef(result)).empty(), "XMR remap lost suffix types or groups");
+            require(verifyCombArrayUpdate(top, top.valueDef(result)).empty(), "XMR remap lost suffix types or groups");
         transform::HierFlattenOptions options;
         options.useGlobalPlan = global;
         transform::PassManager flatten;
@@ -442,7 +455,7 @@ void crossModuleUpdateOperands() {
         require(top.validateUseLists().empty(), "XMR/flatten corrupted update use lists");
         for (const auto result : results) {
             const auto operation = top.valueDef(result);
-            require(verifyArrayUpdate(top, operation).empty() && top.valueLogicalType(result) == array,
+            require(verifyCombArrayUpdate(top, operation).empty() && top.valueLogicalType(result) == array,
                     "XMR/flatten changed size-one axes or ordered groups");
             std::vector<slang::SVInt> values;
             for (auto operand : top.opOperands(operation)) {
@@ -455,7 +468,7 @@ void crossModuleUpdateOperands() {
                 require(top.opKind(producer) == OperationKind::kConstant, "XMR operand did not reach its source constant");
                 values.push_back(bits(std::string(top.opAttrRange(producer).find("constValue")->value().asString()).c_str()));
             }
-            require(exactlyEqual(evaluateArrayUpdate(top, operation, values), bits("16'h1234")),
+            require(exactlyEqual(evaluateCombArrayUpdate(top, operation, values), bits("16'h1234")),
                     "XMR remapping changed ordered overwrite results");
         }
     }

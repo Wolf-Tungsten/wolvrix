@@ -783,6 +783,8 @@ namespace wolvrix::lib::grh
             }
             clone.addSemanticBinding(std::move(binding));
         }
+        for (const auto& slice : source.semanticNodeBitSlices_)
+            clone.semanticNodeBitSlices_.push_back(slice);
         for (auto use : source.semanticBoundaryUses_) {
             if (!use.source || !use.target) continue;
             if (use.value) use.value = mapValue(use.value, "Missing semantic boundary value during graph clone");
@@ -3039,7 +3041,7 @@ namespace wolvrix::lib::grh
             "kDpicCall",
             "kXMRRead",
             "kXMRWrite",
-            "kArrayUpdate"};
+            "kCombArrayUpdate"};
 
         void writeAttributeValue(slang::JsonWriter &writer, const AttributeValue &value)
         {
@@ -3683,6 +3685,7 @@ namespace wolvrix::lib::grh
         clone.metadata_ = metadata_;
         clone.semanticTree_ = semanticTree_;
         clone.semanticBindings_ = semanticBindings_;
+        clone.semanticNodeBitSlices_ = semanticNodeBitSlices_;
         clone.semanticBoundaryUses_ = semanticBoundaryUses_;
         clone.semanticBoundaryIndexMask_ = 0;
         clone.semanticBindingValues_ = semanticBindingValues_;
@@ -3713,6 +3716,7 @@ namespace wolvrix::lib::grh
         store_.swap(other.store_);
         semanticTree_.swap(other.semanticTree_);
         semanticBindings_.swap(other.semanticBindings_);
+        semanticNodeBitSlices_.swap(other.semanticNodeBitSlices_);
         semanticBoundaryUses_.swap(other.semanticBoundaryUses_);
         semanticBoundaryTargets_.clear();
         semanticBoundarySources_.clear();
@@ -3814,6 +3818,15 @@ namespace wolvrix::lib::grh
         if (target >= semanticBoundaryTargets_.size()) return {};
         const auto& rows = semanticBoundaryTargets_[target];
         return {rows.data(), rows.size()};
+    }
+
+    std::span<const std::size_t> Graph::semanticBoundaryUseIndicesForValue(ValueId value) const
+    {
+        value.assertGraph(id());
+        indexSemanticBoundaryUses(BoundaryValueIndex);
+        const auto found = semanticBoundaryValues_.find(value.index);
+        if (found == semanticBoundaryValues_.end()) return {};
+        return {found->second.data(), found->second.size()};
     }
 
     void Graph::reserveSemanticBoundaryUses(std::size_t count)
@@ -3999,6 +4012,12 @@ namespace wolvrix::lib::grh
             throw std::invalid_argument("semantic binding has an invalid source");
         if (binding.sourceWidth < 0 || toString(binding.role) == "unknown")
             throw std::invalid_argument("semantic binding has an invalid type or role");
+        if (binding.sourceBitOffset < 0 || binding.sourceBitWidth < -1 ||
+            (binding.sourceBitWidth == -1 && binding.sourceBitOffset != 0) ||
+            (binding.sourceBitWidth >= 0 &&
+             (binding.sourceBitOffset > binding.sourceWidth ||
+              binding.sourceBitWidth > binding.sourceWidth - binding.sourceBitOffset)))
+            throw std::invalid_argument("semantic binding source bit interval is out of range");
         const bool operationOnly = binding.role == SemanticBindingRole::MemoryStorage ||
                                    binding.role == SemanticBindingRole::Effect;
         const bool emptySource = binding.sourceWidth == 0 ||
@@ -4008,6 +4027,13 @@ namespace wolvrix::lib::grh
         if (binding.value) {
             if (!store_->valueAlive(binding.value))
                 throw std::invalid_argument("semantic binding value is not live");
+            const bool singleLeaf = binding.shape.empty() ||
+                (binding.projection.size() == binding.shape.size() &&
+                 std::all_of(binding.projection.begin(), binding.projection.end(),
+                     [](int64_t coordinate) { return coordinate >= 0; }));
+            if (binding.sourceBitWidth >= 0 && singleLeaf &&
+                valueWidth(binding.value) != binding.sourceBitWidth)
+                throw std::invalid_argument("semantic binding bit interval differs from physical scalar width");
         } else if (!operationOnly && (!emptySource || binding.operation)) {
             throw std::invalid_argument("only an empty source may have no semantic binding value");
         }
@@ -4052,8 +4078,56 @@ namespace wolvrix::lib::grh
         semanticBindings_.push_back(std::move(binding));
     }
 
+    void Graph::validateSemanticBindingEndpoint(const SemanticBinding& binding) const
+    {
+        validateSemanticBinding(binding);
+        const bool singleLeaf = binding.shape.empty() ||
+            (binding.projection.size() == binding.shape.size() &&
+             std::all_of(binding.projection.begin(), binding.projection.end(),
+                 [](int64_t coordinate) { return coordinate >= 0; }));
+        if (binding.value && valueShape(binding.value).empty() && singleLeaf) {
+            const auto representedWidth = binding.sourceBitWidth < 0 ? binding.sourceWidth : binding.sourceBitWidth;
+            if (representedWidth != valueWidth(binding.value))
+                throw std::invalid_argument("semantic binding represented source width differs from physical scalar width");
+        }
+        if (binding.role == SemanticBindingRole::RegisterNext) {
+            const auto kind = opKind(binding.operation);
+            const auto operands = opOperands(binding.operation);
+            std::size_t dataSlot = 1;
+            if (kind == OperationKind::kRegisterWriteArrayPort || kind == OperationKind::kRegisterWriteArrayMaskPort) {
+                const auto eventStart = firstEventOperandIndex(*this, binding.operation);
+                const std::size_t tail = kind == OperationKind::kRegisterWriteArrayPort ? 1 : 2;
+                if (!eventStart || *eventStart <= tail)
+                    throw std::invalid_argument("register-next semantic binding writer data layout is invalid");
+                dataSlot = *eventStart - tail;
+            }
+            if (dataSlot >= operands.size() || operands[dataSlot] != binding.value)
+                throw std::invalid_argument("register-next semantic binding differs from the writer data operand");
+        }
+        if (binding.role == SemanticBindingRole::RegisterCurrent && binding.operation &&
+            isRegisterReadPortKind(opKind(binding.operation))) {
+            const auto results = opResults(binding.operation);
+            if (std::find(results.begin(), results.end(), binding.value) == results.end())
+                throw std::invalid_argument("register-current semantic binding differs from its reader result");
+        }
+    }
+
+    std::vector<std::string> Graph::validateSemanticBindings() const
+    {
+        std::vector<std::string> errors;
+        for (std::size_t row = 0; row < semanticBindings_.size(); ++row) {
+            try {
+                validateSemanticBindingEndpoint(semanticBindings_[row]);
+            } catch (const std::exception& error) {
+                errors.push_back("semantic binding " + std::to_string(row) + " (Node " +
+                    std::to_string(semanticBindings_[row].semantic) + "): " + error.what());
+            }
+        }
+        return errors;
+    }
+
     void Graph::replaceSemanticBindingsForOperation(OperationId operation,
-        std::span<const SemanticBinding> bindings)
+        std::span<const SemanticBinding> bindings, bool preserveBoundaryUses)
     {
         if (!store_->opAlive(operation))
             throw std::invalid_argument("semantic binding replacement operation is not live");
@@ -4062,14 +4136,21 @@ namespace wolvrix::lib::grh
         for (const auto& binding : replacements) {
             if (binding.operation != operation)
                 throw std::invalid_argument("semantic binding replacement has a different operation");
-            validateSemanticBinding(binding);
+            if (preserveBoundaryUses) validateSemanticBindingEndpoint(binding);
+            else validateSemanticBinding(binding);
         }
         mutableStore(false);
-        eraseSemanticBindings(operation);
+        if (!preserveBoundaryUses) eraseSemanticBoundaryUses(operation);
+        indexSemanticBindings();
+        while (true) {
+            const auto found = semanticBindingOps_.find(operation.index);
+            if (found == semanticBindingOps_.end()) break;
+            eraseSemanticBinding(found->second.back());
+        }
         for (auto& binding : replacements) addSemanticBinding(std::move(binding));
     }
 
-    void Graph::indexSemanticBindings()
+    void Graph::indexSemanticBindings() const
     {
         if (semanticBindingIndexValid_) return;
         semanticBindingValues_.clear();
@@ -4082,6 +4163,78 @@ namespace wolvrix::lib::grh
             semanticBindingNodes_[binding.semantic].push_back(i);
         }
         semanticBindingIndexValid_ = true;
+    }
+
+    std::vector<SemanticBinding> Graph::semanticBindingsForValue(ValueId value) const
+    {
+        indexSemanticBindings();
+        std::vector<SemanticBinding> result;
+        if (const auto found = semanticBindingValues_.find(value.index); found != semanticBindingValues_.end())
+            for (const auto row : found->second)
+                if (semanticBindings_[row].value == value) result.push_back(semanticBindings_[row]);
+        return result;
+    }
+
+    std::vector<SemanticBinding> Graph::semanticBindingsForNode(SemanticId node) const
+    {
+        indexSemanticBindings();
+        std::vector<SemanticBinding> result;
+        if (const auto found = semanticBindingNodes_.find(node); found != semanticBindingNodes_.end())
+            for (const auto row : found->second) result.push_back(semanticBindings_[row]);
+        return result;
+    }
+
+    void Graph::replaceSemanticBindingsForValue(ValueId value, std::span<const SemanticBinding> bindings)
+    {
+        if (!store_->valueAlive(value))
+            throw std::invalid_argument("semantic binding replacement value is not live");
+        std::vector<SemanticBinding> replacements(bindings.begin(), bindings.end());
+        for (const auto& binding : replacements) {
+            if (binding.value != value)
+                throw std::invalid_argument("semantic binding replacement has a different value");
+            validateSemanticBindingEndpoint(binding);
+        }
+        mutableStore(false);
+        indexSemanticBindings();
+        while (true) {
+            const auto found = semanticBindingValues_.find(value.index);
+            if (found == semanticBindingValues_.end()) break;
+            eraseSemanticBinding(found->second.back());
+        }
+        for (auto& binding : replacements) addSemanticBinding(std::move(binding));
+    }
+
+    void Graph::replaceSemanticBindingsForNode(SemanticId node, std::span<const SemanticBinding> bindings)
+    {
+        if (!semanticTree_ || !semanticTree_->contains(node))
+            throw std::invalid_argument("semantic binding replacement Node is not live");
+        std::vector<SemanticBinding> replacements(bindings.begin(), bindings.end());
+        for (const auto& binding : replacements) {
+            if (binding.semantic != node)
+                throw std::invalid_argument("semantic binding replacement has a different Node");
+            validateSemanticBindingEndpoint(binding);
+        }
+        mutableStore(false);
+        indexSemanticBindings();
+        while (true) {
+            const auto found = semanticBindingNodes_.find(node);
+            if (found == semanticBindingNodes_.end()) break;
+            eraseSemanticBinding(found->second.back());
+        }
+        for (auto& binding : replacements) addSemanticBinding(std::move(binding));
+    }
+
+    void Graph::recordSemanticNodeBitSlice(SemanticId before, SemanticId after, int32_t low, int32_t width)
+    {
+        if (!semanticTree_ || !before || before >= semanticTree_->nextNodeId() ||
+            !semanticTree_->contains(after) || before == after || low < 0 || width <= 0 ||
+            low > std::numeric_limits<int32_t>::max() - width)
+            throw std::invalid_argument("invalid semantic bit-slice lineage");
+        semanticNodeBitSlices_.push_back({before, after, low, width});
+        if (semanticExchangeObserver_) {
+            const std::array<int64_t, 2> coordinates{low, width};
+            semanticExchangeObserver_->lineage(before, after, coordinates);
+        }
     }
 
     void Graph::redirectSemanticBindings(ValueId from, ValueId to)
@@ -4590,12 +4743,13 @@ namespace wolvrix::lib::grh
                 return std::hash<std::string_view>{}(key.name) ^ (std::size_t(key.parent) * 0x9e3779b9u);
             }
         };
-        std::unordered_set<NameKey, NameHash> names;
+        slang::flat_hash_set<NameKey, NameHash> names;
         names.reserve(tree.size() + tree.pathCount());
         if (!tree.pathContains(tree.root()) || tree.pathEntry(tree.root()).parent)
             errors.push_back("SemanticTree root Path is invalid");
         std::vector<uint8_t> pathState(tree.pathCapacity(), 0);
-        for (const auto start : tree.pathIds()) {
+        const auto paths = tree.pathIds();
+        for (const auto start : paths) {
             auto current = start;
             while (current && tree.pathContains(current) && !pathState[current]) {
                 pathState[current] = 1;
@@ -4609,7 +4763,7 @@ namespace wolvrix::lib::grh
                 current = tree.pathEntry(current).parent;
             }
         }
-        for (const auto id : tree.pathIds()) {
+        for (const auto id : paths) {
             if (id == tree.root()) continue;
             const auto parent = tree.pathEntry(id).parent;
             if (!tree.pathContains(parent)) errors.push_back("Path has an invalid parent Path");
@@ -4644,13 +4798,20 @@ namespace wolvrix::lib::grh
             }
             if (ids.size() >= 64) valueLookup.emplace(value.index, std::move(seen));
         }
+        const auto& semanticIds = store_->topology_->semantics;
+        const auto checkedSemanticRange = [&](Range range, const char* message) {
+            if (range.offset > semanticIds.size() || range.count > semanticIds.size() - range.offset)
+                throw std::out_of_range(message);
+            return std::span<const SemanticId>(semanticIds.data() + range.offset, range.count);
+        };
         for (const auto id : tree.nodeIds()) {
             const auto parent = tree.node(id).parent;
-            if (tree.namesFlattened() && !SemanticTree::validQualifiedName(tree.name(id)))
+            const auto name = tree.name(id);
+            if (tree.namesFlattened() && !SemanticTree::validQualifiedName(name))
                 errors.push_back("invalid flattened Semantic Node name");
             if (!tree.pathContains(parent)) errors.push_back("Node has an invalid parent Path");
-            if (!names.insert({parent, tree.name(id)}).second)
-                errors.push_back("duplicate SemanticTree child name: " + std::string(tree.name(id)));
+            if (!names.insert({parent, name}).second)
+                errors.push_back("duplicate SemanticTree child name: " + std::string(name));
             slang::SmallVector<uint64_t, 8> refs;
             std::unordered_set<uint64_t> largeRefs;
             const auto duplicate = [&](SemanticEntityRef ref, std::size_t count) {
@@ -4660,35 +4821,49 @@ namespace wolvrix::lib::grh
                 refs.push_back(key);
                 return false;
             };
-            for (const auto ref : tree.operations(id)) {
+            const auto operationRefs = tree.operations(id);
+            for (const auto ref : operationRefs) {
                 ++forwardOps;
-                if (duplicate(ref, tree.operations(id).size()))
+                if (duplicate(ref, operationRefs.size()))
                     errors.push_back("duplicate Node operation");
                 if (!ref.index || ref.index > store_->operations_.size() || ref.generation ||
-                    !store_->operations_[ref.index - 1].alive) {
+                    !store_->operations_.alive_[ref.index - 1]) {
                     errors.push_back("Node operation is not live");
                     continue;
                 }
-                const auto cached = opLookup.find(ref.index);
-                const auto ids = opSemanticIds(OperationId{ref.index, ref.generation, graphId_});
-                if (cached == opLookup.end() ? std::find(ids.begin(), ids.end(), id) == ids.end() :
-                    !cached->second.contains(id)) errors.push_back("Node operation reverse membership differs");
+                const auto ids = checkedSemanticRange(store_->operations_.semantics_[ref.index - 1],
+                    "operation semantic list is out of range");
+                bool missing;
+                if (ids.size() < 64) missing = std::find(ids.begin(), ids.end(), id) == ids.end();
+                else {
+                    const auto cached = opLookup.find(ref.index);
+                    missing = cached == opLookup.end() ? std::find(ids.begin(), ids.end(), id) == ids.end() :
+                        !cached->second.contains(id);
+                }
+                if (missing) errors.push_back("Node operation reverse membership differs");
             }
             refs.clear();
             largeRefs.clear();
-            for (const auto ref : tree.anchors(id)) {
+            const auto anchorRefs = tree.anchors(id);
+            for (const auto ref : anchorRefs) {
                 ++forwardAnchors;
-                if (duplicate(ref, tree.anchors(id).size()))
+                if (duplicate(ref, anchorRefs.size()))
                     errors.push_back("duplicate Node anchor");
                 if (!ref.index || ref.index > store_->values_.size() || ref.generation ||
-                    !store_->values_[ref.index - 1].alive) {
+                    !store_->values_.alive_[ref.index - 1]) {
                     errors.push_back("Node anchor is not live");
                     continue;
                 }
-                const auto cached = valueLookup.find(ref.index);
-                const auto ids = valueSemanticIds(ValueId{ref.index, ref.generation, graphId_});
-                if (cached == valueLookup.end() ? std::find(ids.begin(), ids.end(), id) == ids.end() :
-                    !cached->second.contains(id)) errors.push_back("Node anchor reverse membership differs");
+                const auto ids = checkedSemanticRange(store_->values_.semantics_[ref.index - 1],
+                    "value semantic list is out of range");
+                bool missing;
+                if (ids.size() < 64) missing = std::find(ids.begin(), ids.end(), id) == ids.end();
+                else {
+                    const auto cached = valueLookup.find(ref.index);
+                    missing = cached == valueLookup.end() ? std::find(ids.begin(), ids.end(), id) == ids.end() :
+                        !cached->second.contains(id);
+                }
+                if (missing) errors.push_back("Node anchor reverse membership differs");
             }
         }
         if (forwardOps != reverseOps) errors.push_back("Node operation membership counts differ");

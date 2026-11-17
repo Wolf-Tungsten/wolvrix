@@ -96,7 +96,7 @@ enum class OperationKind {
     kDpicCall,
     kXMRRead,
     kXMRWrite,
-    kArrayUpdate
+    kCombArrayUpdate
 };
 
 std::string_view toString(OperationKind kind) noexcept;
@@ -132,7 +132,7 @@ struct LogicalType {
     friend bool operator==(const LogicalType&, const LogicalType&) = default;
 };
 
-struct ArrayUpdateEntry;
+struct CombArrayUpdateEntry;
 
 using AttributeValue = std::variant<
     bool,
@@ -457,7 +457,19 @@ struct SemanticBinding {
     // Element type, independent of the physical value's packed total width.
     int32_t sourceWidth = -1;
     bool sourceSigned = false;
+    // Source leaf interval represented by the endpoint. -1 means the whole
+    // original leaf; explicit intervals compose without changing sourceWidth.
+    int32_t sourceBitOffset = 0;
+    int32_t sourceBitWidth = -1;
     friend bool operator==(const SemanticBinding&, const SemanticBinding&) = default;
+};
+
+struct SemanticNodeBitSlice {
+    SemanticId before = 0;
+    SemanticId after = 0;
+    int32_t low = 0;
+    int32_t width = 0;
+    friend bool operator==(const SemanticNodeBitSlice&, const SemanticNodeBitSlice&) = default;
 };
 
 struct ValueIdHash {
@@ -1507,6 +1519,9 @@ public:
     SemanticNodeState semanticNodeState(SemanticId id) const;
     std::span<const SemanticBoundaryUse> semanticBoundaryUses() const noexcept { return semanticBoundaryUses_; }
     std::span<const std::size_t> semanticBoundaryUseIndicesForNode(SemanticId target) const;
+    // Borrowed rows for a value index; filter the full ValueId when consuming.
+    // Graph mutations may invalidate the span.
+    std::span<const std::size_t> semanticBoundaryUseIndicesForValue(ValueId value) const;
     std::vector<SemanticBoundaryUse> semanticBoundaryUsesForNode(SemanticId target) const;
     std::vector<SemanticBoundaryUse> semanticBoundaryUsesForOperation(OperationId operation) const;
     std::vector<SemanticBoundaryUse> semanticBoundaryUsesForValue(ValueId value) const;
@@ -1524,6 +1539,9 @@ public:
     SemanticExchangeObserver* semanticExchangeObserver() const noexcept { return semanticExchangeObserver_; }
     void setSemanticExchangeObserver(SemanticExchangeObserver* observer);
     std::vector<std::string> validateSemanticTree() const;
+    // Read-only endpoint checks for the post-first-DCE F32 window. This does
+    // not change the legacy SemanticTree or GrhVerify validation contract.
+    std::vector<std::string> validateSemanticBindings() const;
     // Read-only, linear validation of operand/use-list links. Empty means valid.
     std::string validateUseLists() const;
     // Source endpoints, distinct from implementation owner SemanticIds.
@@ -1531,8 +1549,17 @@ public:
     void addSemanticBinding(SemanticBinding binding);
     // Replace one writer's endpoint rows after a committed rewrite. Validation
     // precedes removal so a rejected replacement leaves the original rows intact.
+    // Preserve operand boundary references when only endpoint geometry changes.
     void replaceSemanticBindingsForOperation(OperationId operation,
-                                             std::span<const SemanticBinding> bindings);
+                                             std::span<const SemanticBinding> bindings,
+                                             bool preserveBoundaryUses = false);
+    void replaceSemanticBindingsForValue(ValueId value, std::span<const SemanticBinding> bindings);
+    void replaceSemanticBindingsForNode(SemanticId node, std::span<const SemanticBinding> bindings);
+    std::vector<SemanticBinding> semanticBindingsForValue(ValueId value) const;
+    std::vector<SemanticBinding> semanticBindingsForNode(SemanticId node) const;
+    // Native, nonserialized transformation geometry, also available without trace.
+    void recordSemanticNodeBitSlice(SemanticId before, SemanticId after, int32_t low, int32_t width);
+    std::span<const SemanticNodeBitSlice> semanticNodeBitSlices() const noexcept { return semanticNodeBitSlices_; }
     void remapSemanticBindingsFrom(const Graph& source,
                                    std::span<const ValueId> sourceValues,
                                    std::span<const ValueId> targetValues,
@@ -1586,7 +1613,7 @@ public:
     void materializeInternalSymbols();
     // result[i] = elements[i]; adds an outer dimension, including N=1.
     ValueId createArray(std::span<const ValueId> elements);
-    ValueId createArrayUpdate(ValueId base, std::span<const ArrayUpdateEntry> updates);
+    ValueId createCombArrayUpdate(ValueId base, std::span<const CombArrayUpdateEntry> updates);
 
     ValueId findValue(SymbolId symbol) const noexcept;
     OperationId findOperation(SymbolId symbol) const noexcept;
@@ -1776,13 +1803,14 @@ private:
     void copyMutableContentsTo(Graph& destination) const;
     void swapMutableContents(Graph& other) noexcept;
     void redirectSemanticBindings(ValueId from, ValueId to);
-    void indexSemanticBindings();
+    void indexSemanticBindings() const;
     void eraseSemanticBinding(std::size_t index);
     void eraseSemanticBindings(ValueId value);
     void eraseSemanticBindings(OperationId operation);
     void observeSemanticErase(OperationId operation, std::span<const ValueId> replacements = {});
     void observeSemanticErase(ValueId value);
     void validateSemanticBinding(const SemanticBinding& binding) const;
+    void validateSemanticBindingEndpoint(const SemanticBinding& binding) const;
     enum SemanticBoundaryIndexMask : uint8_t {
         BoundaryTargetIndex = 1u << 0,
         BoundarySourceIndex = 1u << 1,
@@ -1812,6 +1840,7 @@ private:
     SemanticNodeMutationObserver* semanticNodeObserver_ = nullptr;
     SemanticExchangeObserver* semanticExchangeObserver_ = nullptr;
     std::vector<SemanticBinding> semanticBindings_;
+    std::vector<SemanticNodeBitSlice> semanticNodeBitSlices_;
     std::vector<SemanticBoundaryUse> semanticBoundaryUses_;
     using SemanticBoundaryRows = slang::SmallVector<std::size_t, 2>;
     mutable std::vector<SemanticBoundaryRows> semanticBoundaryTargets_;
@@ -1823,10 +1852,10 @@ private:
     mutable std::vector<std::size_t> semanticBoundaryValueSlots_;
     mutable std::vector<std::size_t> semanticBoundaryOperationSlots_;
     mutable uint8_t semanticBoundaryIndexMask_ = 0;
-    std::unordered_map<uint32_t, std::vector<std::size_t>> semanticBindingValues_;
-    std::unordered_map<uint32_t, std::vector<std::size_t>> semanticBindingOps_;
-    std::unordered_map<SemanticId, std::vector<std::size_t>> semanticBindingNodes_;
-    bool semanticBindingIndexValid_ = false;
+    mutable std::unordered_map<uint32_t, std::vector<std::size_t>> semanticBindingValues_;
+    mutable std::unordered_map<uint32_t, std::vector<std::size_t>> semanticBindingOps_;
+    mutable std::unordered_map<SemanticId, std::vector<std::size_t>> semanticBindingNodes_;
+    mutable bool semanticBindingIndexValid_ = false;
     bool compacted_ = true;
     uint64_t srcLocEpoch_ = 0;
     uint64_t mutationEpoch_ = 0;

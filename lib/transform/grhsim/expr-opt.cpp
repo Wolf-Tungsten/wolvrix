@@ -30,6 +30,10 @@ void verifyWhole(Graph& graph)
     for (const auto op : graph.operations())
         if (const auto problem = verifyOpDescriptor(graph, op); !problem.empty())
             throw std::invalid_argument(problem);
+    if (const auto problems = graph.validateSemanticTree(); !problems.empty())
+        throw std::invalid_argument(problems.front());
+    if (const auto problems = graph.validateSemanticBindings(); !problems.empty())
+        throw std::invalid_argument(problems.front());
 }
 
 struct ValuePairLess {
@@ -45,40 +49,29 @@ struct ValuePairLess {
 
 using ValuePairSet = std::set<std::pair<ValueId, ValueId>, ValuePairLess>;
 
-bool sameValue(const Graph& graph, ValueId left, ValueId right,
-               ValuePairSet& visiting);
-
-// Structural equality allows one mux arm to disappear.  Preserve the source
-// identities attached to both equivalent arms before the discarded arm is
-// reclaimed by DCE; otherwise a semantically meaningful FIRRTL node can be
-// lost merely because it was the second copy of the same expression.
-void mergeEquivalentSemantic(Graph& graph, ValueId left, ValueId right,
-                             ValuePairSet& visiting)
-{
-    if (left == right || !left || !right) return;
-    const auto pair = std::make_pair(left, right);
-    if (!visiting.insert(pair).second) return;
-    graph.mergeValueSemanticIds(left, right);
-    const auto leftDef = graph.valueDef(left), rightDef = graph.valueDef(right);
-    if (leftDef && rightDef && graph.opKind(leftDef) == graph.opKind(rightDef)) {
-        graph.mergeOpSemanticIds(leftDef, rightDef);
-        const auto leftArgs = graph.opOperands(leftDef), rightArgs = graph.opOperands(rightDef);
-        if (leftArgs.size() == rightArgs.size())
-            for (std::size_t i = 0; i < leftArgs.size(); ++i)
-                mergeEquivalentSemantic(graph, leftArgs[i], rightArgs[i], visiting);
-    }
-    visiting.erase(pair);
-}
-
-bool sameOperation(const Graph& graph, OperationId left, OperationId right,
-                   ValuePairSet& visiting)
+bool sameOperation(const Graph& graph, OperationId left, OperationId right, bool twoState)
 {
     if (left == right) return true;
     if (!left || !right || graph.opKind(left) != graph.opKind(right)) return false;
+    // Distinct state samples, calls and external operations are not equal
+    // merely because their operands and attributes happen to be identical.
+    if (operationEffect(graph, left) != OpEffect::Pure || operationEffect(graph, right) != OpEffect::Pure)
+        return false;
     const auto leftResults = graph.opResults(left), rightResults = graph.opResults(right);
     if (leftResults.size() != rightResults.size()) return false;
     for (std::size_t i = 0; i < leftResults.size(); ++i)
         if (graph.valueLogicalType(leftResults[i]) != graph.valueLogicalType(rightResults[i])) return false;
+    if (graph.opKind(left) == OperationKind::kConstant) {
+        if (leftResults.size() != 1) return false;
+        auto leftBits = detail::constantBits(graph, leftResults[0]);
+        auto rightBits = detail::constantBits(graph, rightResults[0]);
+        if (!leftBits || !rightBits) return false;
+        if (twoState) {
+            leftBits->flattenUnknowns();
+            rightBits->flattenUnknowns();
+        }
+        if (!exactlyEqual(*leftBits, *rightBits)) return false;
+    }
     const auto leftArgs = graph.opOperands(left), rightArgs = graph.opOperands(right);
     if (leftArgs.size() != rightArgs.size()) return false;
     // Source locations, node hints, owner paths and origin lists are
@@ -87,7 +80,8 @@ bool sameOperation(const Graph& graph, OperationId left, OperationId right,
     const auto collect = [](const Graph& graph, OperationId op,
                             std::vector<std::pair<std::string_view, std::string>>& out) {
         for (const auto attr : graph.opAttrRange(op))
-            if (attr.key() != kPartition && attr.key() != kOriginModulesKey && attr.key() != "grhsim.nodeClone" &&
+            if (!(graph.opKind(op) == OperationKind::kConstant && attr.key() == "constValue") &&
+                attr.key() != kPartition && attr.key() != kOriginModulesKey && attr.key() != "grhsim.nodeClone" &&
                 !ingest::node::isAttribute(attr.key())) {
                 std::ostringstream encoded;
                 detail::encode(encoded, attr.value());
@@ -97,21 +91,35 @@ bool sameOperation(const Graph& graph, OperationId left, OperationId right,
     };
     collect(graph, left, leftAttrs); collect(graph, right, rightAttrs);
     if (leftAttrs != rightAttrs) return false;
-    for (std::size_t i = 0; i < leftArgs.size(); ++i)
-        if (!sameValue(graph, leftArgs[i], rightArgs[i], visiting)) return false;
     return true;
 }
 
-bool sameValue(const Graph& graph, ValueId left, ValueId right,
-               ValuePairSet& visiting)
+bool sameValue(const Graph& graph, ValueId left, ValueId right, bool twoState)
 {
-    if (left == right) return true;
-    if (!left || !right || graph.valueLogicalType(left) != graph.valueLogicalType(right)) return false;
-    const auto pair = std::make_pair(left, right);
-    if (!visiting.insert(pair).second) return true;
-    const bool equal = sameOperation(graph, graph.valueDef(left), graph.valueDef(right), visiting);
-    visiting.erase(pair);
-    return equal;
+    struct Work { ValueId left, right; bool exit = false; };
+    std::vector<Work> pending{{left, right}};
+    ValuePairSet active, complete;
+    while (!pending.empty()) {
+        const auto work = pending.back(); pending.pop_back();
+        if (work.left == work.right) continue;
+        const auto pair = std::make_pair(work.left, work.right);
+        if (work.exit) { active.erase(pair); complete.insert(pair); continue; }
+        if (complete.contains(pair)) continue;
+        if (!work.left || !work.right ||
+            graph.valueLogicalType(work.left) != graph.valueLogicalType(work.right) ||
+            !active.insert(pair).second) return false;
+        const auto leftDef = graph.valueDef(work.left), rightDef = graph.valueDef(work.right);
+        if (!leftDef || !rightDef) return false;
+        if (!sameOperation(graph, leftDef, rightDef, twoState)) return false;
+        const auto leftResults = graph.opResults(leftDef), rightResults = graph.opResults(rightDef);
+        if (std::find(leftResults.begin(), leftResults.end(), work.left) - leftResults.begin() !=
+            std::find(rightResults.begin(), rightResults.end(), work.right) - rightResults.begin()) return false;
+        pending.push_back({work.left, work.right, true});
+        const auto leftArgs = graph.opOperands(leftDef), rightArgs = graph.opOperands(rightDef);
+        for (std::size_t i = leftArgs.size(); i > 0; --i)
+            pending.push_back({leftArgs[i - 1], rightArgs[i - 1]});
+    }
+    return true;
 }
 
 } // namespace
@@ -144,26 +152,21 @@ PassResult ExprOptPass::run()
 
         const auto beforeOperations = graph.operations().size();
         const auto beforeValues = graph.values().size();
-        // An empty shared anchor set is intentional.  GSIM's first DCE does
-        // not retain an otherwise-unused source declaration merely because it
-        // has a name; ports and effectful roots are handled by Scope::exported.
-        const std::unordered_set<uint32_t> noAnchors;
-        const auto* anchors = keepDeclaredSymbols() ? nullptr : &noAnchors;
-        detail::Scope scope(graph, {}, std::nullopt, anchors, nullptr, true);
         const auto operations = std::vector<OperationId>(graph.operations().begin(), graph.operations().end());
         std::size_t muxRewrites = 0;
         for (const auto op : operations) {
-            if (!scope.contains(op) || graph.opKind(op) != OperationKind::kMux) continue;
+            if (graph.opKind(op) != OperationKind::kMux) continue;
             const auto args = graph.opOperands(op);
             if (args.size() != 3) continue;
-            ValuePairSet visiting;
-            if (sameValue(graph, args[1], args[2], visiting)) {
-                ValuePairSet semanticVisiting;
-                mergeEquivalentSemantic(graph, args[1], args[2], semanticVisiting);
-                // Keep the rewritten assignment in the graph.  GSIM's
-                // ExprOpt does not perform RemoveDeadNodes implicitly; the
-                // explicit DCE stage outside this pass owns dead-row cleanup.
-                if (scope.alias(op, args[1], false)) ++muxRewrites;
+            if (sameValue(graph, args[1], args[2], options_.twoState)) {
+                const auto input = args[1];
+                // Erasing in this order transports the surviving arm's real
+                // source boundary from slot 1 to slot 0. Do not union the
+                // independent Node identities of the mux or its two arms.
+                graph.eraseOperand(op, 2);
+                graph.eraseOperand(op, 0);
+                detail::rewrite(graph, op, OperationKind::kAssign, std::array{input});
+                ++muxRewrites;
             }
         }
         result.changed = muxRewrites != 0 ||

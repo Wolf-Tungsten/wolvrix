@@ -7,6 +7,7 @@ namespace wolvrix::lib::transform {
 
 struct SplitNodesOptions {
     std::string top;
+    bool twoState = false;
 };
 
 // Split independent static bit ranges in ordinary GRH expressions.  This is

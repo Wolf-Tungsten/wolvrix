@@ -954,10 +954,10 @@ res[0] = oper[0] ? oper[1] : oper[2]
 - **性质**：纯 SSA 组合构造，不分配状态，不重新执行输入的生产者。
   数组消费者可逐元素处理；真正的扁平消费者才需要打包。SV 发射使用反序位拼接表达相同位图。
 
-**kArrayUpdate**（多维、有序组合数组更新，`grh:3` 引入）
+**kCombArrayUpdate**（多维、有序组合数组更新；F30 以旧名在 `grh:3` 引入，F32 在 `grh:4` 更名）
 
 ```text
-result = kArrayUpdate(base,
+result = kCombArrayUpdate(base,
     enable0, index00, ..., index0(k0-1), data0,
     enable1, index10, ..., index1(k1-1), data1, ...)
     { indexCounts = [k0,k1,...] }
@@ -1003,16 +1003,16 @@ A(J+1)[t] = mux4(matchJ(t), dataJ[t[kJ:]], AJ[t])
 shape `[3]`：
 
 ```text
-r = kArrayUpdate(base, e0,i,j,byte, e1,k,row) {indexCounts=[2,1]}
+r = kCombArrayUpdate(base, e0,i,j,byte, e1,k,row) {indexCounts=[2,1]}
 ```
 
 其行为是先在合法 `(i,j)` 写 byte，再在合法 k 写整行 row；若 k==i，后面的
 整行覆盖前面的 byte。base 位图为 `48'h050403020100`，第一次写 `[1][2]=aa`，
 第二次写 `[1]=24'hccbbdd`，结果为 `48'hccbbdd020100`。零元素仍在低位。
 
-core 的 `Graph::createArrayUpdate` 及 `ArrayUpdateView` 共用分组契约，verifier
+core 的 `Graph::createCombArrayUpdate` 及 `CombArrayUpdateView` 共用分组契约，verifier
 独立检查布局、完整类型、逻辑域与累加溢出；loader 同样拒绝非法布局/类型。
-编译期参考求值 `evaluateArrayUpdate` 使用上述四态定义，不是生成仿真器的
+编译期参考求值 `evaluateCombArrayUpdate` 使用上述四态定义，不是生成仿真器的
 运行时返回数组 helper。已知静态组可按覆盖范围投影，动态组保留寻址语义；
 尚未迁移此 op 的后续转换/发射路径应明确拒绝。
 

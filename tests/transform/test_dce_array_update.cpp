@@ -1,4 +1,4 @@
-#include "core/array_update.hpp"
+#include "core/comb_array_update.hpp"
 #include "core/semantic_exchange.hpp"
 #include "core/state.hpp"
 #include "core/transform.hpp"
@@ -76,8 +76,8 @@ struct Fixture {
         own(name, value);
         return value;
     }
-    ValueId update(const char *name, ValueId base, std::span<const ArrayUpdateEntry> groups) {
-        const auto value = graph.createArrayUpdate(base, groups);
+    ValueId update(const char *name, ValueId base, std::span<const CombArrayUpdateEntry> groups) {
+        const auto value = graph.createCombArrayUpdate(base, groups);
         own(name, value);
         return value;
     }
@@ -126,16 +126,16 @@ bool dce(Fixture &fixture) {
     // Every retained AU operand is structurally defined. In particular a
     // fully overwritten base may not hide an erased producer from the oracle.
     for (const auto operation : fixture.graph.operations()) {
-        if (fixture.graph.opKind(operation) != OperationKind::kArrayUpdate) continue;
-        require(verifyArrayUpdate(fixture.graph, operation).empty(), "DCE left malformed ArrayUpdate");
+        if (fixture.graph.opKind(operation) != OperationKind::kCombArrayUpdate) continue;
+        require(verifyCombArrayUpdate(fixture.graph, operation).empty(), "DCE left malformed CombArrayUpdate");
         for (const auto operand : fixture.graph.opOperands(operation))
             require(fixture.graph.valueDef(operand).valid() || fixture.graph.valueIsInput(operand) ||
-                    fixture.graph.valueIsInout(operand), "retained ArrayUpdate operand lost its producer");
+                    fixture.graph.valueIsInout(operand), "retained CombArrayUpdate operand lost its producer");
     }
     return result.changed;
 }
 
-// Oracle interprets leaf-wise four-state muxes independently of ArrayUpdateView,
+// Oracle interprets leaf-wise four-state muxes independently of CombArrayUpdateView,
 // the production evaluator, and the optimizer's demand/coverage computation.
 std::vector<Outputs> observations(const Graph &graph, const std::vector<Inputs> &samples) {
     grhsim_test::Oracle oracle(graph, {}, nullptr, true);
@@ -161,9 +161,9 @@ void disabledOobDisjoint(bool nodes) {
     const auto outside = f.constant("outside", "8'hbb");
     const auto disjoint = f.constant("disjoint", "24'habcdef", {3});
     const auto result = f.update("updated", base, std::array{
-        ArrayUpdateEntry{no, std::array{zero, zero}, disabled},
-        ArrayUpdateEntry{yes, std::array{zero, huge}, outside},
-        ArrayUpdateEntry{yes, std::array{one}, disjoint}});
+        CombArrayUpdateEntry{no, std::array{zero, zero}, disabled},
+        CombArrayUpdateEntry{yes, std::array{zero, huge}, outside},
+        CombArrayUpdateEntry{yes, std::array{one}, disjoint}});
     const auto operation = f.graph.valueDef(result);
     const auto deadDefs = std::array{f.graph.valueDef(disabled), f.graph.valueDef(outside),
                                     f.graph.valueDef(disjoint), f.graph.valueDef(huge)};
@@ -195,9 +195,9 @@ void reverseOverlapAndLocalRegion(bool nodes, bool trace) {
     const auto stale = f.constant("stale", "8'hff"), last = f.constant("last", "8'h7z");
     const auto yes = f.constant("yes", "1'b1"), one = f.constant("one", "1'b1");
     const auto result = f.update("updated", base, std::array{
-        ArrayUpdateEntry{yes, std::array{one, one}, stale},
-        ArrayUpdateEntry{yes, std::array{one}, row},
-        ArrayUpdateEntry{yes, std::array{one, one}, last}});
+        CombArrayUpdateEntry{yes, std::array{one, one}, stale},
+        CombArrayUpdateEntry{yes, std::array{one}, row},
+        CombArrayUpdateEntry{yes, std::array{one, one}, last}});
     const auto operation = f.graph.valueDef(result);
     const auto staleDef = f.graph.valueDef(stale), p0Def = f.graph.valueDef(p0);
     const auto p1Def = f.graph.valueDef(p1), p2Def = f.graph.valueDef(p2);
@@ -223,7 +223,7 @@ void reverseOverlapAndLocalRegion(bool nodes, bool trace) {
     f.graph.freeze();
     require(dce(f), "reverse coverage reported no change");
     if (exchange) { exchange->finish("dead-code-elim"); exchange.reset(); }
-    const ArrayUpdateView view(f.graph, operation);
+    const CombArrayUpdateView view(f.graph, operation);
     require(view.size() == 2, "earlier fully overwritten group survived");
     require(!alive(f.graph, staleDef) && !alive(f.graph, p0Def) && !alive(f.graph, p1Def) &&
             alive(f.graph, p2Def), "row payload demand was not translated to local coordinates");
@@ -258,7 +258,7 @@ void lateWholeOverwrite(bool nodes, bool conditional) {
     const auto whole = f.constant("whole", "16'haxcd", {2});
     const auto enable = conditional ? f.constant("enable", "1'bx") : yes;
     const auto result = f.update("updated", base, std::array{
-        ArrayUpdateEntry{yes, std::array{dynamic}, early}, ArrayUpdateEntry{enable, {}, whole}});
+        CombArrayUpdateEntry{yes, std::array{dynamic}, early}, CombArrayUpdateEntry{enable, {}, whole}});
     f.graph.bindOutputPort("out", result);
     const auto operation = f.graph.valueDef(result), baseDef = f.graph.valueDef(base);
     const auto earlyDef = f.graph.valueDef(early), indexDef = f.graph.valueDef(dynamic);
@@ -266,8 +266,8 @@ void lateWholeOverwrite(bool nodes, bool conditional) {
     const auto expected = observations(f.graph, samples);
     dce(f);
     if (conditional) {
-        require(f.graph.opKind(operation) == OperationKind::kArrayUpdate &&
-                ArrayUpdateView(f.graph, operation).size() == 2 && alive(f.graph, baseDef) &&
+        require(f.graph.opKind(operation) == OperationKind::kCombArrayUpdate &&
+                CombArrayUpdateView(f.graph, operation).size() == 2 && alive(f.graph, baseDef) &&
                 alive(f.graph, earlyDef) && alive(f.graph, indexDef),
                 "unknown whole enable incorrectly killed earlier snapshot dependencies");
     } else {
@@ -286,7 +286,7 @@ void dynamicAndFourState(bool nodes, const char *enableLiteral, const char *inde
     const auto data = f.constant("data", "8'hz7");
     const auto enable = enableLiteral ? f.constant("enable", enableLiteral) : f.input("enable", 1);
     const auto index = indexLiteral ? f.constant("index", indexLiteral) : f.input("index", 2);
-    const auto result = f.update("updated", base, std::array{ArrayUpdateEntry{enable, std::array{index}, data}});
+    const auto result = f.update("updated", base, std::array{CombArrayUpdateEntry{enable, std::array{index}, data}});
     const auto operation = f.graph.valueDef(result), baseDef = f.graph.valueDef(base);
     const auto dataDef = f.graph.valueDef(data);
     f.graph.bindOutputPort("out", result);
@@ -295,8 +295,8 @@ void dynamicAndFourState(bool nodes, const char *enableLiteral, const char *inde
         for (uint64_t i = 0; i != 4; ++i) samples.push_back({{"enable", e}, {"index", i}});
     const auto expected = observations(f.graph, samples);
     dce(f);
-    require(f.graph.opKind(operation) == OperationKind::kArrayUpdate &&
-            ArrayUpdateView(f.graph, operation).size() == 1 &&
+    require(f.graph.opKind(operation) == OperationKind::kCombArrayUpdate &&
+            CombArrayUpdateView(f.graph, operation).size() == 1 &&
             alive(f.graph, baseDef) && alive(f.graph, dataDef),
             "dynamic or four-state controls were treated as a definite overwrite/no-op");
     compareAndIdempotent(f, samples, expected);
@@ -310,14 +310,14 @@ void fullCoverageAndSnapshot(bool nodes) {
     const auto zero = f.constant("zero", "1'b0"), one = f.constant("one", "1'b1");
     const auto yes = f.constant("yes", "1'b1");
     const auto result = f.update("updated", base, std::array{
-        ArrayUpdateEntry{yes, std::array{zero}, high}, ArrayUpdateEntry{yes, std::array{one}, low}});
+        CombArrayUpdateEntry{yes, std::array{zero}, high}, CombArrayUpdateEntry{yes, std::array{one}, low}});
     const auto operation = f.graph.valueDef(result), baseDef = f.graph.valueDef(base);
     f.graph.bindOutputPort("out", result);
     const std::vector<Inputs> samples{{}};
     const auto expected = observations(f.graph, samples);
     dce(f);
-    require(ArrayUpdateView(f.graph, operation).size() == 2 &&
-            ArrayUpdateView(f.graph, operation).base() != base && alive(f.graph, baseDef),
+    require(CombArrayUpdateView(f.graph, operation).size() == 2 &&
+            CombArrayUpdateView(f.graph, operation).base() != base && alive(f.graph, baseDef),
             "complete coverage did not separate old RHS snapshots from the unused base operand");
     compareAndIdempotent(f, samples, expected);
 }
@@ -331,7 +331,7 @@ void partialBaseAndRebasedSuffix(bool nodes, bool wholePrefix) {
     const auto data = f.constant("data", "8'hab");
     const auto stale = f.constant("stale", "8'hff");
     const auto dynamic = f.input("index", 2);
-    std::vector<ArrayUpdateEntry> updates;
+    std::vector<CombArrayUpdateEntry> updates;
     const std::array dynamicIndices{dynamic}, zeroIndices{zero}, lastIndices{two};
     if (wholePrefix) {
         updates.push_back({yes, dynamicIndices, stale});
@@ -346,7 +346,7 @@ void partialBaseAndRebasedSuffix(bool nodes, bool wholePrefix) {
     const std::vector<Inputs> samples{{{"index", 0}}, {{"index", 1}}, {{"index", 3}}};
     const auto expected = observations(f.graph, samples);
     dce(f);
-    const ArrayUpdateView view(f.graph, operation);
+    const CombArrayUpdateView view(f.graph, operation);
     require(view.size() == 2 && view.base() == (wholePrefix ? snapshot : base),
             "partial coverage lost the uncovered base interval or retained an overwritten prefix");
     require(alive(f.graph, baseDef) == !wholePrefix && alive(f.graph, snapshotDef) == wholePrefix &&
@@ -360,13 +360,13 @@ void sizeOneAxes(bool nodes) {
     const auto payload = f.constant("payload", "8'hz5", {1});
     const auto zero = f.constant("zero", "1'b0"), one = f.constant("one", "1'b1");
     const auto result = f.update("updated", base, std::array{
-        ArrayUpdateEntry{one, std::array{zero, one}, payload}});
+        CombArrayUpdateEntry{one, std::array{zero, one}, payload}});
     const auto operation = f.graph.valueDef(result);
     f.slice("out", result, 8, 8);
     const std::vector<Inputs> samples{{}};
     const auto expected = observations(f.graph, samples);
     dce(f);
-    const ArrayUpdateView view(f.graph, operation);
+    const CombArrayUpdateView view(f.graph, operation);
     require((*view.begin()).indices.size() == 2 &&
             f.graph.valueShape((*view.begin()).data).size() == 1 &&
             f.graph.valueShape(view.base()).size() == 3,
@@ -380,7 +380,7 @@ void zeroBaseOwnership(bool ownerlessUpdate) {
     const auto payload = f.constant("payload", "8'hc5");
     const auto zero = f.constant("zero", "1'b0"), one = f.constant("one", "1'b1");
     const auto result = f.update("updated", base,
-        std::array{ArrayUpdateEntry{one, std::array{one}, payload}});
+        std::array{CombArrayUpdateEntry{one, std::array{one}, payload}});
     const auto operation = f.graph.valueDef(result);
     if (ownerlessUpdate) f.graph.setOpSemanticIds(operation, {});
     f.slice("out", result, 8, 8);
@@ -391,7 +391,7 @@ void zeroBaseOwnership(bool ownerlessUpdate) {
     const auto expected = observations(f.graph, samples);
     dce(f);
     require(!f.graph.semanticTree()->contains(baseOwner), "zero-demand original base owner survived");
-    const auto replacement = ArrayUpdateView(f.graph, operation).base();
+    const auto replacement = CombArrayUpdateView(f.graph, operation).base();
     require(replacement != base && f.graph.opSemanticIds(f.graph.valueDef(replacement)).empty() == ownerlessUpdate,
             "zero-base reuse left a structural constant owned only by a retired Node");
     compareAndIdempotent(f, samples, expected);
@@ -488,7 +488,7 @@ void placeholderDropsOnlyItsNativeReference() {
 }
 
 void arrayUpdateRemapsNativeReferences() {
-    Fixture f("ArrayUpdateNativeReferences", true);
+    Fixture f("CombArrayUpdateNativeReferences", true);
     const auto base = f.constant("base", "16'h1234", {2});
     const auto no = f.constant("no", "1'b0"), yes = f.constant("yes", "1'b1");
     const auto zero = f.constant("zero", "1'b0"), index = f.input("index", 2);
@@ -497,7 +497,7 @@ void arrayUpdateRemapsNativeReferences() {
     const auto alias = f.own("payloadAlias", payload);
     require(alias != source, "fixture failed to provide ambiguous fallback ownership");
     const auto result = f.update("updated", base, std::array{
-        ArrayUpdateEntry{no, std::array{zero}, stale}, ArrayUpdateEntry{yes, std::array{index}, payload}});
+        CombArrayUpdateEntry{no, std::array{zero}, stale}, CombArrayUpdateEntry{yes, std::array{index}, payload}});
     const auto target = f.graph.valueSemanticIds(result).front();
     const auto operation = f.graph.valueDef(result);
     f.graph.addSemanticBoundaryUse({source, target, payload, operation, 6, "data"});
@@ -513,7 +513,7 @@ void arrayUpdateRemapsNativeReferences() {
     dce(f);
     exchange.finish("dead-code-elim");
     const auto uses = f.graph.semanticBoundaryUsesForOperation(operation);
-    require(ArrayUpdateView(f.graph, operation).size() == 1 &&
+    require(CombArrayUpdateView(f.graph, operation).size() == 1 &&
             std::any_of(uses.begin(), uses.end(), [&](const auto &use) {
                 return use.source == source && use.operandIndex == 3 && use.value == payload;
             }), "group compaction lost or misnumbered a retained native source reference");
@@ -581,14 +581,14 @@ void unusedStateReadLane(bool nodes, bool array, unsigned stateKind) {
 }
 
 void stateDemandAcrossCycles(bool nodes) {
-    Fixture f("ArrayUpdateStateDemand", nodes);
+    Fixture f("CombArrayUpdateStateDemand", nodes);
     const auto base = f.constant("base", "48'h605040302010", {2, 3});
     const auto p0 = f.constant("p0", "8'h12"), p1 = f.constant("p1", "8'h34");
     const auto payload = f.input("payload", 8);
     const auto row = f.array("row", std::array{p0, p1, payload});
     const auto yes = f.constant("yes", "1'b1"), index = f.constant("index", "1'b1");
     const auto result = f.update("updated", base,
-        std::array{ArrayUpdateEntry{yes, std::array{index}, row}});
+        std::array{CombArrayUpdateEntry{yes, std::array{index}, row}});
     const auto state = f.graph.createOperation(OperationKind::kRegister, f.graph.internSymbol("state"));
     setStateLogicalType(f.graph, state, f.graph.valueLogicalType(result));
     const auto clock = f.input("clock", 1);

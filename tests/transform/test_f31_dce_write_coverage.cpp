@@ -115,8 +115,7 @@ struct Fixture {
                         {enable, data, event.valid() ? event : clock}, {edge});
     }
 
-    // Independent scalar ordered-write interpreter. Unknown enables do not
-    // fire, and X mux selectors merge equal branch bits, as specified by GRH.
+    // Independent scalar ordered-write interpreter for two-state simulation.
     std::vector<uint64_t> observations() const {
         std::vector<OperationId> writers;
         for (const auto op : graph.operations()) {
@@ -136,14 +135,13 @@ struct Fixture {
                 const auto control = controls[at];
                 if (const auto samples = controlSamples.find(control.index); samples != controlSamples.end()) {
                     for (const auto state : samples->second) {
-                        inputs[control.index] = state;
+                        inputs[control.index] = state < 0 ? 0 : state;
                         sample(at + 1);
                     }
                     return;
                 }
-                const int count = graph.valueDomain(control) == LogicDomain::TwoState ? 2 : 3;
-                for (int state = 0; state < count; ++state) {
-                    inputs[control.index] = state == 2 ? -1 : state;
+                for (int state = 0; state < 2; ++state) {
+                    inputs[control.index] = state;
                     sample(at + 1);
                 }
                 return;
@@ -157,8 +155,9 @@ struct Fixture {
                     switch (graph.opKind(op)) {
                     case OperationKind::kConstant: {
                         const auto text = *graph.opAttrRange(op).find("constValue")->value().get<std::string>();
-                        const auto bits = slang::SVInt::fromString(text);
-                        return bits.hasUnknown() ? -1 : static_cast<int64_t>(*bits.as<uint64_t>());
+                        auto bits = slang::SVInt::fromString(text);
+                        bits.flattenUnknowns();
+                        return static_cast<int64_t>(*bits.as<uint64_t>());
                     }
                     case OperationKind::kRegisterReadPort: return static_cast<int64_t>(initial);
                     case OperationKind::kAssign: return eval(args[0]);
@@ -297,14 +296,14 @@ void missingElse(bool nodes) {
     require(alive(f.graph, old), "missing else incorrectly covered old writer");
 }
 
-void fourStateHole(bool nodes) {
-    Fixture f("FourStateHole", nodes);
+void binaryCoverageWithFrontendMetadata(bool nodes) {
+    Fixture f("BinaryCoverageWithFrontendMetadata", nodes);
     const auto old = f.write("old", 0, f.yes, f.constant("old_data", "8'h11"));
     const auto p = f.input("p");
     f.write("then", 1, f.guard("then_enable", p), f.constant("a", "8'h22"));
     f.write("else", 2, f.guard("else_enable", p, false), f.constant("b", "8'h33"));
     f.optimize();
-    require(alive(f.graph, old), "four-state X hole was treated as a tautology");
+    require(!alive(f.graph, old), "frontend domain metadata blocked Boolean write coverage");
 }
 
 void eventCounterexamples(bool nodes, bool oppositeEdge) {
@@ -349,8 +348,8 @@ ValueId expensiveGuard(Fixture &f) {
     const auto bits = f.input("guard_bits", LogicDomain::FourState, true, 14);
     // Seven independent OR clauses have 128 definite-one DNF terms. Sample
     // both satisfying choices in every clause, a false clause, all zero/one,
-    // and X without enumerating every fourteen-bit input combination.
-    f.controlSamples[bits.index] = {0, 0x3fff, 0x1555, 0x2aaa, 0x1554, -1};
+    // without enumerating every fourteen-bit input combination.
+    f.controlSamples[bits.index] = {0, 0x3fff, 0x1555, 0x2aaa, 0x1554};
     auto guard = f.yes;
     for (int64_t clause = 0; clause < 7; ++clause) {
         std::vector<ValueId> selected;
@@ -388,7 +387,7 @@ void preserveEarlyProofOnBudgetFailure(bool nodes) {
 }
 
 void budgetUnknownIsNotFalse(bool nodes, bool first) {
-    Fixture f(first ? "BudgetUnknownFirst" : "FourStateHoleBeforeBudget", nodes);
+    Fixture f(first ? "BudgetUnknownFirst" : "BinaryCoverageBeforeBudget", nodes);
     OperationId unknown = OperationId::invalid(), old = OperationId::invalid();
     if (first)
         unknown = f.write("expensive", 0, expensiveGuard(f), f.constant("expensive_data", "8'h99"));
@@ -401,7 +400,7 @@ void budgetUnknownIsNotFalse(bool nodes, bool first) {
         unknown = f.write("expensive", 3, expensiveGuard(f), f.constant("expensive_data", "8'h99"));
     f.optimize();
     require(alive(f.graph, unknown), "failed enable proof was treated as a false enable");
-    if (!first) require(alive(f.graph, old), "budget fallback closed a four-state X coverage hole");
+    if (!first) require(!alive(f.graph, old), "budget fallback discarded completed Boolean coverage");
 }
 } // namespace
 
@@ -412,7 +411,7 @@ int main() {
             actualCsrWithReset(nodes);
             orderAndDisabled(nodes);
             missingElse(nodes);
-            fourStateHole(nodes);
+            binaryCoverageWithFrontendMetadata(nodes);
             eventCounterexamples(nodes, false);
             eventCounterexamples(nodes, true);
             partialMask(nodes);

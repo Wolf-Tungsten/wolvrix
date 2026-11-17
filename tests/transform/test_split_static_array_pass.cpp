@@ -1587,7 +1587,7 @@ int main()
             payload = unary(graph, OperationKind::kAssign, "payload", sourceValue, type.shape);
         } else {
             payload = graph.createValue(graph.internSymbol("payload"), type);
-            const auto update = graph.createOperation(OperationKind::kArrayUpdate, graph.internSymbol("payload_op"));
+            const auto update = graph.createOperation(OperationKind::kCombArrayUpdate, graph.internSymbol("payload_op"));
             for (const auto operand : {data, enable, index, row}) graph.addOperand(update, operand);
             graph.addResult(update, payload);
             graph.setAttr(update, "indexCounts", std::vector<int64_t>{1});
@@ -1619,12 +1619,12 @@ int main()
         if (!split(graph, design) || graph.findOperation("r") || tree.contains(currentOwner) ||
             tree.contains(nextOwner) || !tree.contains(payloadOwner) || !tree.contains(maskOwner) ||
             (statePayload && (!graph.findOperation("source") || !tree.contains(sourceOwner))) ||
-            (!statePayload && graph.opKind(graph.valueDef(payload)) != OperationKind::kArrayUpdate))
+            (!statePayload && graph.opKind(graph.valueDef(payload)) != OperationKind::kCombArrayUpdate))
             return fail("retained whole payload prevented state splitting or lost its source boundary");
         std::size_t projectedWriters = 0;
         std::size_t updates = 0;
         for (const auto op : graph.operations()) {
-            if (graph.opKind(op) == OperationKind::kArrayUpdate) ++updates;
+            if (graph.opKind(op) == OperationKind::kCombArrayUpdate) ++updates;
             if (graph.opKind(op) != OperationKind::kRegisterWriteMaskPort) continue;
             ++projectedWriters;
             const auto operands = graph.opOperands(op);

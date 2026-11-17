@@ -1224,7 +1224,7 @@ namespace wolvrix::lib::load
                 {
                     const auto supported = wolvrix::lib::grh::dialectVersion(name);
                     const auto version = entry.asInt("dialect version");
-                    if (!supported || (version != *supported && !(name == "grh" && version == 2)))
+                    if (!supported || (version != *supported && !(name == "grh" && (version == 2 || version == 3))))
                         throw std::runtime_error("Unsupported GRH dialect/version: " + name);
                     dialects.emplace(name, static_cast<uint32_t>(version));
                 }
@@ -1846,7 +1846,9 @@ namespace wolvrix::lib::load
                     {
                         throw std::runtime_error("Operation missing kind");
                     }
-                    auto kind = parseOperationKind(kindIt->second.asString("operation.kind"));
+                    const auto& kindName = kindIt->second.asString("operation.kind");
+                    const bool legacyArrayUpdate = kindName == "kArrayUpdate" && dialects.at("grh") == 3;
+                    auto kind = legacyArrayUpdate ? std::optional{OperationKind::kCombArrayUpdate} : parseOperationKind(kindName);
                     if (!kind)
                     {
                         const std::string& name = kindIt->second.asString("operation.kind");
@@ -1856,7 +1858,7 @@ namespace wolvrix::lib::load
                     }
 
                     const auto* descriptor = wolvrix::lib::grh::findOpDescriptor(*kind);
-                    if (descriptor->dialect == "grh" && descriptor->version > dialects.at("grh"))
+                    if (descriptor->dialect == "grh" && descriptor->version > dialects.at("grh") && !legacyArrayUpdate)
                         throw std::runtime_error("Operation requires newer GRH dialect version: " +
                                                  std::string(descriptor->name));
                     if (descriptor->dialect != "grh" && !dialects.contains(std::string(descriptor->dialect)))
@@ -2005,9 +2007,9 @@ namespace wolvrix::lib::load
                             opsLocMs += toMillis(now - opLocStart);
                         }
                     }
-                    if (*kind == OperationKind::kArrayUpdate) {
+                    if (*kind == OperationKind::kCombArrayUpdate) {
                         const auto problem = wolvrix::lib::grh::verifyOpDescriptor(graph, opId);
-                        if (!problem.empty()) throw std::runtime_error("Invalid kArrayUpdate: " + problem);
+                        if (!problem.empty()) throw std::runtime_error("Invalid kCombArrayUpdate: " + problem);
                     }
                     ++opsCount;
                     if (progressStep > 0 && (opsCount % progressStep) == 0)

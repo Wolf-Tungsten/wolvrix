@@ -175,6 +175,79 @@ void testValidationAndView() {
     require(!graph.validateSemanticTree().empty(), "duplicate named leaves passed validation");
 }
 
+void testForwardMembershipDiagnostics() {
+    for (const auto ownerCount : {0, 63, 64}) {
+        Design design;
+        auto& graph = design.createGraph("Top");
+        auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", "Top");
+        std::vector<SemanticId> owners;
+        for (int index = 0; index < ownerCount; ++index)
+            owners.push_back(tree.addNode(tree.root(), "owner" + std::to_string(index)));
+        const auto missing = tree.addNode(tree.root(), "missing");
+        const auto operation = graph.createTemporaryOperation(OperationKind::kNot);
+        const auto value = graph.createTemporaryValue(1, false);
+        graph.setOpSemanticIds(operation, owners);
+        graph.setValueSemanticIds(value, owners);
+        valid(graph);
+
+        tree.addOperation(missing, {operation.index, operation.generation});
+        tree.addAnchor(missing, {value.index, value.generation});
+        const std::vector<std::string> mismatched{
+            "Node operation reverse membership differs",
+            "Node anchor reverse membership differs",
+            "Node operation membership counts differ",
+            "Node anchor membership counts differ"};
+        require(graph.validateSemanticTree() == mismatched,
+                "forward membership mismatch diagnostics differ at the owner threshold");
+
+        tree.removeOperation(missing, {operation.index, operation.generation});
+        tree.removeAnchor(missing, {value.index, value.generation});
+        valid(graph);
+        if (owners.empty()) continue;
+        tree.addOperation(owners.front(), {operation.index, operation.generation});
+        tree.addAnchor(owners.front(), {value.index, value.generation});
+        const std::vector<std::string> duplicate{
+            "duplicate Node operation",
+            "duplicate Node anchor",
+            "Node operation membership counts differ",
+            "Node anchor membership counts differ"};
+        require(graph.validateSemanticTree() == duplicate,
+                "forward duplicate diagnostics differ at the owner threshold");
+    }
+}
+
+void testInvalidForwardMemberDiagnostics() {
+    for (const auto invalidKind : {0, 1, 2}) {
+        Design design;
+        auto& graph = design.createGraph("Top");
+        auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", "Top");
+        const auto node = tree.addNode(tree.root(), "wire");
+        const auto operation = graph.createTemporaryOperation(OperationKind::kNot);
+        const auto value = graph.createTemporaryValue(1, false);
+        const auto erasedOperation = graph.createTemporaryOperation(OperationKind::kNot);
+        const auto erasedValue = graph.createTemporaryValue(1, false);
+        require(graph.eraseOp(erasedOperation) && graph.eraseValue(erasedValue),
+                "failed to create erased forward-member targets");
+        SemanticEntityRef operationRef{operation.index, 1}, valueRef{value.index, 1};
+        if (invalidKind == 1) {
+            operationRef = {erasedOperation.index + 1, 0};
+            valueRef = {erasedValue.index + 1, 0};
+        } else if (invalidKind == 2) {
+            operationRef = {erasedOperation.index, erasedOperation.generation};
+            valueRef = {erasedValue.index, erasedValue.generation};
+        }
+        tree.addOperation(node, operationRef);
+        tree.addAnchor(node, valueRef);
+        const std::vector<std::string> expected{
+            "Node operation is not live",
+            "Node anchor is not live",
+            "Node operation membership counts differ",
+            "Node anchor membership counts differ"};
+        require(graph.validateSemanticTree() == expected,
+                "invalid forward member did not retain liveness diagnostic order");
+    }
+}
+
 void testNodeEdits() {
     Design design;
     auto& graph = design.createGraph("Top");
@@ -2373,6 +2446,8 @@ int main() {
         testMembershipAndLifecycle();
         testRemapAndLargeSharedSet();
         testValidationAndView();
+        testForwardMembershipDiagnostics();
+        testInvalidForwardMemberDiagnostics();
         testNodeEdits();
         testNativeNodeTrace();
         testNativeErasePreflight();

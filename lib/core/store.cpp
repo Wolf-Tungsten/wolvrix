@@ -1,5 +1,6 @@
 #include "core/store.hpp"
 #include "core/op_descriptor.hpp"
+#include "core/serialization_ids.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1035,10 +1036,12 @@ namespace wolvrix::lib::store
                 for (const auto id : graph.operations()) maxOperationIndex = std::max(maxOperationIndex, id.index);
                 values.assign(static_cast<std::size_t>(maxValueIndex) + 1, 0);
                 operations.assign(static_cast<std::size_t>(maxOperationIndex) + 1, 0);
-                uint32_t valueId = 1;
-                for (const auto id : graph.values()) values[id.index] = valueId++;
-                uint32_t operationId = 1;
-                for (const auto id : graph.operations()) operations[id.index] = operationId++;
+                wolvrix::lib::grh::forEachSerializedValue(graph, [&](uint32_t serialized, auto id) {
+                    values[id.index] = serialized;
+                });
+                wolvrix::lib::grh::forEachSerializedOperation(graph, [&](uint32_t serialized, auto id) {
+                    operations[id.index] = serialized;
+                });
             }
 
             uint32_t value(wolvrix::lib::grh::ValueId id) const

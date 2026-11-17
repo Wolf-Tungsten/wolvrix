@@ -1,4 +1,5 @@
 #include "core/semantic_exchange.hpp"
+#include "core/serialization_ids.hpp"
 
 #include <algorithm>
 #include <array>
@@ -3801,7 +3802,9 @@ void writeSemanticNodeDetails(const Graph& graph, const std::filesystem::path& p
         writeDetailRef(out, binding.operation);
         out << ",\"projection\":" << integers(binding.projection) << ",\"shape\":" << integers(binding.shape)
             << ",\"shape_field_depths\":" << integers(binding.shapeFieldDepths) << ",\"source_width\":" << binding.sourceWidth
-            << ",\"source_signed\":" << (binding.sourceSigned ? "true" : "false") << "}\n";
+            << ",\"source_signed\":" << (binding.sourceSigned ? "true" : "false")
+            << ",\"source_bit_offset\":" << binding.sourceBitOffset
+            << ",\"source_bit_width\":" << binding.sourceBitWidth << "}\n";
     }
     for (const auto index : boundaries) {
         const auto& use = nativeBoundaries[index];
@@ -3839,14 +3842,15 @@ void writeSemanticNodeDetails(const Graph& graph, const std::filesystem::path& p
 } // namespace
 
 void writeSemanticSnapshot(const Graph& graph, const std::filesystem::path& directory, std::string_view prefix,
-                           std::string_view stage, std::span<const SemanticId> detailNodeIds) {
+                           std::string_view stage, std::span<const SemanticId> detailNodeIds,
+                           bool emitSerializationIdMap) {
     if (!graph.semanticTree()) throw std::invalid_argument("SemanticNode snapshot requires a SemanticTree");
     std::filesystem::create_directories(directory);
     std::ofstream nodes(directory / (std::string(prefix) + "nodes.tsv"));
     std::ofstream edges(directory / (std::string(prefix) + "connections.tsv"));
     const auto session = sessionIdentity();
     const auto run = std::to_string(graph.owner().instanceId());
-    const auto snapshotId = session + ":snapshot";
+    const auto snapshotId = session + ":snapshot:" + std::string(stage);
     nodes << "#meta\t" << snapshotMetadata(graph, run, session, snapshotId, stage, "nodes") << '\n' << nodeHeader;
     edges << "#meta\t" << snapshotMetadata(graph, run, session, snapshotId, stage, "connections") << '\n' << connectionHeader;
     for (const auto id : graph.semanticTree()->nodeIds()) writeNode(nodes, publicNode(graph, id));
@@ -3858,8 +3862,88 @@ void writeSemanticSnapshot(const Graph& graph, const std::filesystem::path& dire
         edges << "#footer\t{\"complete\":true,\"rowCount\":" << snapshot.connections.size() << ",\"connectionCoverage\":" << coverageJson(snapshot) << "}\n";
     }
     nodes.flush(); edges.flush(); check(nodes); check(edges);
+    {
+        std::ofstream endpoints(directory / (std::string(prefix) + "node-endpoints.tsv"));
+        endpoints << "#meta\t{\"schema\":\"grh.semantic-node-endpoints.v2\",\"engine\":\"grh\",\"run_id\":"
+            << quote(run) << ",\"session_id\":" << quote(session) << ",\"snapshot_id\":" << quote(snapshotId)
+            << ",\"stage\":" << quote(stage) << "}\n"
+            << "node_id\trole\tvalue_id\tvalue_generation\toperation_id\toperation_generation\tnative_kind"
+               "\twidth\tsigned\tshape_json\tlogic_domain\tsource_width\tsource_signed"
+               "\tsource_shape_json\tsource_shape_field_depths_json\tprojection_json"
+               "\tsource_bit_offset\tsource_bit_width\tevidence\n";
+        std::vector<uint8_t> represented(graph.semanticTree()->nodeCapacity(), 0);
+        std::size_t count = 0;
+        const auto endpoint = [&](const SemanticBinding& binding, std::string_view evidence) {
+            const auto operation = binding.operation ? binding.operation :
+                binding.value ? graph.valueDef(binding.value) : OperationId{};
+            const auto type = binding.value ? graph.valueLogicalType(binding.value) :
+                LogicalType{ValueType::Logic, binding.sourceWidth, binding.sourceSigned, LogicDomain::FourState, binding.shape};
+            endpoints << binding.semantic << '\t' << toString(binding.role) << '\t' << binding.value.index << '\t'
+                << binding.value.generation << '\t' << operation.index << '\t' << operation.generation << '\t'
+                << (operation ? toString(graph.opKind(operation)) : std::string_view("input")) << '\t'
+                << (binding.value ? type.leafWidth() : binding.sourceWidth) << '\t' << type.isSigned << '\t'
+                << integers(type.shape) << '\t' << (binding.value ? toString(type.domain) : std::string_view("none"))
+                << '\t' << binding.sourceWidth << '\t' << binding.sourceSigned << '\t' << integers(binding.shape)
+                << '\t' << integers(binding.shapeFieldDepths) << '\t' << integers(binding.projection)
+                << '\t' << binding.sourceBitOffset << '\t' << binding.sourceBitWidth << '\t' << evidence << '\n';
+            represented.at(binding.semantic) = 1;
+            ++count;
+        };
+        for (const auto& binding : graph.semanticBindings()) endpoint(binding, "native-binding");
+        for (const auto id : graph.semanticTree()->nodeIds()) {
+            if (represented[id]) continue;
+            const auto anchors = graph.semanticNodeAnchors(id);
+            for (const auto value : anchors) {
+                SemanticBinding binding;
+                binding.semantic = id;
+                binding.value = value;
+                endpoint(binding, "anchor-candidate");
+            }
+            if (anchors.empty()) {
+                SemanticBinding binding;
+                binding.semantic = id;
+                binding.sourceWidth = 0;
+                const auto operations = graph.semanticNodeOperations(id);
+                if (!operations.empty()) binding.operation = operations.front();
+                endpoint(binding, "operation-only");
+            }
+        }
+        endpoints << "#footer\t{\"complete\":true,\"rowCount\":" << count << "}\n";
+        endpoints.flush(); check(endpoints);
+    }
+    {
+        std::ofstream slices(directory / (std::string(prefix) + "bit-slices.tsv"));
+        slices << "#meta\t{\"schema\":\"semantic-node-bit-slices.v1\",\"engine\":\"grh\",\"run_id\":"
+            << quote(run) << ",\"session_id\":" << quote(session) << ",\"snapshot_id\":" << quote(snapshotId)
+            << ",\"stage\":" << quote(stage) << "}\n"
+            << "before_node_id\tafter_node_id\tlow\twidth\n";
+        for (const auto& slice : graph.semanticNodeBitSlices())
+            slices << slice.before << '\t' << slice.after << '\t' << slice.low << '\t' << slice.width << '\n';
+        slices << "#footer\t{\"complete\":true,\"rowCount\":" << graph.semanticNodeBitSlices().size() << "}\n";
+        slices.flush(); check(slices);
+    }
     if (!detailNodeIds.empty())
         writeSemanticNodeDetails(graph, directory / (std::string(prefix) + "node-details.jsonl"), detailNodeIds,
                                  run, session, snapshotId, stage);
+    if (emitSerializationIdMap) {
+        std::ofstream mapping(directory / (std::string(prefix) + "serialization-id-map.tsv"));
+        mapping << "#meta\t{\"schema\":\"grh.native-serialization-map.v1\",\"engine\":\"grh\",\"run_id\":"
+            << quote(run) << ",\"session_id\":" << quote(session) << ",\"snapshot_id\":" << quote(snapshotId)
+            << ",\"stage\":" << quote(stage) << ",\"graph_id\":" << quote(std::to_string(graph.id().index))
+            << ",\"graph_symbol\":" << quote(graph.symbol())
+            << ",\"graph_index\":" << graph.id().index << ",\"graph_generation\":" << graph.id().generation << "}\n"
+               "kind\tserialized_id\tnative_index\tnative_generation\n";
+        uint64_t count = 0;
+        forEachSerializedValue(graph, [&](uint32_t serialized, ValueId value) {
+            mapping << "value\t" << serialized << '\t' << value.index << '\t' << value.generation << '\n';
+            ++count;
+        });
+        forEachSerializedOperation(graph, [&](uint32_t serialized, OperationId operation) {
+            mapping << "operation\t" << serialized << '\t' << operation.index << '\t' << operation.generation << '\n';
+            ++count;
+        });
+        mapping << "#footer\t{\"complete\":true,\"rowCount\":" << count << "}\n";
+        mapping.flush(); check(mapping);
+    }
 }
 } // namespace wolvrix::lib::grh

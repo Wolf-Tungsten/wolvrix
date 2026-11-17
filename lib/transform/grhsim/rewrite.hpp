@@ -279,6 +279,7 @@ inline std::string expressionKey(const Graph& graph, OperationId op, bool histor
 
 struct Scope {
     Graph& graph;
+    bool twoStateSemantics = false;
     Owner ownedPartition;
     const Owner& partition;
     std::unordered_set<uint32_t> anchors;

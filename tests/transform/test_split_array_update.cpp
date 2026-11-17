@@ -1,4 +1,4 @@
-#include "core/array_update.hpp"
+#include "core/comb_array_update.hpp"
 #include "core/semantic_exchange.hpp"
 #include "core/state.hpp"
 #include "core/transform.hpp"
@@ -142,10 +142,10 @@ void staticProjection(bool trace) {
     const std::array firstRowLeaf{zero, yes};
     const std::array origin{zero, zero};
     const std::array bad{outside};
-    const auto updated = graph.createArrayUpdate(base, std::array{
-        ArrayUpdateEntry{yes, leaf, byte}, ArrayUpdateEntry{yes, rows, row},
-        ArrayUpdateEntry{enable, firstRowLeaf, finalByte}, ArrayUpdateEntry{zero, {}, base},
-        ArrayUpdateEntry{yes, bad, row}, ArrayUpdateEntry{yes, origin, zByte}});
+    const auto updated = graph.createCombArrayUpdate(base, std::array{
+        CombArrayUpdateEntry{yes, leaf, byte}, CombArrayUpdateEntry{yes, rows, row},
+        CombArrayUpdateEntry{enable, firstRowLeaf, finalByte}, CombArrayUpdateEntry{zero, {}, base},
+        CombArrayUpdateEntry{yes, bad, row}, CombArrayUpdateEntry{yes, origin, zByte}});
     const auto parent = own(graph, "a", updated);
     std::array<ValueId, 6> outputs;
     for (std::size_t rowIndex = 0; rowIndex < 2; ++rowIndex) {
@@ -222,7 +222,7 @@ void dynamicBoundary() {
     graph.bindInputPort("index", index);
     own(graph, "index", index);
     const std::array indices{yes, index};
-    const auto updated = graph.createArrayUpdate(base, std::array{ArrayUpdateEntry{yes, indices, data}});
+    const auto updated = graph.createCombArrayUpdate(base, std::array{CombArrayUpdateEntry{yes, indices, data}});
     const auto parent = own(graph, "a", updated);
     const auto operation = graph.valueDef(updated);
     const auto before = graph.semanticNodeState(parent);
@@ -234,7 +234,7 @@ void dynamicBoundary() {
     split(graph);
     exchange.finish("split-static-array");
     require(graph.semanticTree()->contains(parent) && graph.semanticNodeState(parent) == before &&
-            graph.opKind(operation) == OperationKind::kArrayUpdate,
+            graph.opKind(operation) == OperationKind::kCombArrayUpdate,
             "dynamic update lost its Node identity or native indexed update");
     const auto evolution = contents(options.directory / "evolution.tsv");
     require(evolution.find("dynamic_update_index") != std::string::npos &&
@@ -281,8 +281,8 @@ void overwrittenDynamicHistory() {
     const auto yes = constant(graph, "yes", "1'b1");
     const auto data = constant(graph, "data", "8'hff");
     const auto replacement = constant(graph, "replacement", "16'h1234", {2});
-    const auto updated = graph.createArrayUpdate(base, std::array{
-        ArrayUpdateEntry{yes, std::array{index}, data}, ArrayUpdateEntry{yes, {}, replacement}});
+    const auto updated = graph.createCombArrayUpdate(base, std::array{
+        CombArrayUpdateEntry{yes, std::array{index}, data}, CombArrayUpdateEntry{yes, {}, replacement}});
     const auto parent = own(graph, "a", updated);
     const auto zero = constant(graph, "zero", "1'b0");
     const auto low = read(graph, "low", updated, std::array{zero});
@@ -306,8 +306,8 @@ void namedDynamicPayloadCanSplit() {
     const auto index = graph.createValue(graph.internSymbol("index"), {ValueType::Logic, 2, false});
     graph.bindInputPort("index", index);
     const auto yes = constant(graph, "yes", "1'b1");
-    const auto updated = graph.createArrayUpdate(base, std::array{
-        ArrayUpdateEntry{yes, std::array{index}, payload}});
+    const auto updated = graph.createCombArrayUpdate(base, std::array{
+        CombArrayUpdateEntry{yes, std::array{index}, payload}});
     const auto parent = own(graph, "a", updated);
     const auto zero = constant(graph, "zero", "1'b0");
     read(graph, "out", updated, std::array{zero, zero});
@@ -316,8 +316,8 @@ void namedDynamicPayloadCanSplit() {
             graph.semanticTree()->findNode(graph.semanticTree()->root(), "payload_0") &&
             graph.semanticTree()->findNode(graph.semanticTree()->root(), "payload_1"),
             "dynamic target index incorrectly blocked independent payload Node splitting");
-    require(graph.opKind(graph.valueDef(updated)) == OperationKind::kArrayUpdate &&
-            verifyArrayUpdate(graph, graph.valueDef(updated)).empty(),
+    require(graph.opKind(graph.valueDef(updated)) == OperationKind::kCombArrayUpdate &&
+            verifyCombArrayUpdate(graph, graph.valueDef(updated)).empty(),
             "payload memberization corrupted the retained indexed update");
 }
 
@@ -334,8 +334,8 @@ void namedDynamicBaseIsSnapshot(bool unknownEnable) {
         graph.createValue(graph.internSymbol("enable"), {ValueType::Logic, 1, false});
     if (!unknownEnable) graph.bindInputPort("enable", enable);
     const auto payload = constant(graph, "payload", "8'b01z00101");
-    const auto updated = graph.createArrayUpdate(base, std::array{
-        ArrayUpdateEntry{enable, std::array{index}, payload}});
+    const auto updated = graph.createCombArrayUpdate(base, std::array{
+        CombArrayUpdateEntry{enable, std::array{index}, payload}});
     const auto target = own(graph, "target", updated);
     const auto zero = constant(graph, "zero", "1'b0");
     const auto one = constant(graph, "one", "1'b1");
@@ -358,7 +358,7 @@ void namedDynamicBaseIsSnapshot(bool unknownEnable) {
     require(!tree->contains(source) && tree->contains(target) &&
             tree->findNode(tree->root(), "source_0") && tree->findNode(tree->root(), "source_1"),
             "a different Node's dynamic update blocked source snapshot splitting");
-    require(graph.opKind(graph.valueDef(updated)) == OperationKind::kArrayUpdate &&
+    require(graph.opKind(graph.valueDef(updated)) == OperationKind::kCombArrayUpdate &&
             graph.opOperands(graph.valueDef(updated))[0] == base,
             "source memberization rewrote the retained update's old-value snapshot");
     grhsim_test::Oracle after(graph, {}, nullptr, true);
@@ -491,8 +491,8 @@ void sameNodeDynamicBaseRemainsBlocked() {
     const auto index = graph.createValue(graph.internSymbol("index"), {ValueType::Logic, 1, false});
     graph.bindInputPort("index", index);
     const auto yes = constant(graph, "yes", "1'b1");
-    const auto updated = graph.createArrayUpdate(base, std::array{
-        ArrayUpdateEntry{yes, std::array{index}, low}});
+    const auto updated = graph.createCombArrayUpdate(base, std::array{
+        CombArrayUpdateEntry{yes, std::array{index}, low}});
     graph.setOpSemanticIds(graph.valueDef(updated), std::span<const SemanticId>(&parent, 1));
     graph.setValueSemanticIds(updated, std::span<const SemanticId>(&parent, 1));
     const auto zero = constant(graph, "zero", "1'b0");
@@ -514,8 +514,8 @@ void mixedDynamicBaseRemainsBlocked(bool sharedResult) {
     graph.bindInputPort("index", index);
     const auto yes = constant(graph, "yes", "1'b1");
     const auto payload = constant(graph, "payload", "8'haa");
-    const auto updated = graph.createArrayUpdate(base, std::array{
-        ArrayUpdateEntry{yes, std::array{index}, payload}});
+    const auto updated = graph.createCombArrayUpdate(base, std::array{
+        CombArrayUpdateEntry{yes, std::array{index}, payload}});
     const auto target = own(graph, "target", updated);
     graph.addOpSemanticIds(graph.valueDef(updated), std::span<const SemanticId>(&source, 1));
     if (sharedResult) {
@@ -547,7 +547,7 @@ void mixedDynamicBaseRemainsBlocked(bool sharedResult) {
     const auto owners = graph.opSemanticIds(graph.valueDef(updated));
     require(std::find(owners.begin(), owners.end(), source) != owners.end() &&
             std::find(owners.begin(), owners.end(), target) != owners.end() &&
-            graph.opKind(graph.valueDef(updated)) == OperationKind::kArrayUpdate &&
+            graph.opKind(graph.valueDef(updated)) == OperationKind::kCombArrayUpdate &&
             graph.opOperands(graph.valueDef(updated))[0] == base,
             "retained mixed-owner update lost an owner or changed its old-value snapshot");
     grhsim_test::Oracle after(graph, {}, nullptr, true);
@@ -635,8 +635,8 @@ void shapedStateMaskSnapshot() {
     graph.bindInputPort("clock", clock);
     const auto maskBase = constant(graph, "maskBase", "16'h0000", {2});
     const auto byteMask = constant(graph, "byteMask", "8'hff");
-    const auto mask = graph.createArrayUpdate(maskBase, std::array{
-        ArrayUpdateEntry{yes, std::array{index}, byteMask}});
+    const auto mask = graph.createCombArrayUpdate(maskBase, std::array{
+        CombArrayUpdateEntry{yes, std::array{index}, byteMask}});
     const auto maskNode = own(graph, "mask", mask);
     const auto data = constant(graph, "data", "16'h1234", {2});
     const auto declaration = graph.createOperation(OperationKind::kRegister, graph.internSymbol("r"));
@@ -677,7 +677,7 @@ void shapedStateMaskSnapshot() {
     exchange.finish("split-static-array");
     require(!tree.contains(currentNode) && !tree.contains(nextNode) && tree.contains(maskNode) &&
             !graph.findOperation("r") && graph.findOperation("r_0") && graph.findOperation("r_1") &&
-            graph.opKind(graph.valueDef(mask)) == OperationKind::kArrayUpdate,
+            graph.opKind(graph.valueDef(mask)) == OperationKind::kCombArrayUpdate,
             "state members did not retain the dynamic mask's independent aggregate snapshot");
     std::size_t scalarWriters = 0;
     for (const auto operation : graph.operations()) {

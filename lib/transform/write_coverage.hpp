@@ -49,7 +49,6 @@ class RegisterWriteCoverage {
     const grh::Graph &graph_;
     bool failed_ = false;
     unsigned work_ = 0;
-    uint64_t twoState_ = 0;
     uint32_t nextIdentity_ = 1;
     std::unordered_map<ValueId, uint32_t, grh::ValueIdHash> identities_;
     std::unordered_map<Expression, uint32_t, ExpressionHash> expressions_;
@@ -75,8 +74,7 @@ class RegisterWriteCoverage {
         return true;
     }
     void simplify(Dnf &dnf) {
-        // Resolving opposite known values is valid only for TwoState atoms.
-        // A FourState atom can be X/Z, where neither literal is satisfied.
+        // Simulation predicates are Boolean regardless of frontend metadata.
         bool changed = true;
         while (changed && !failed_) {
             changed = false;
@@ -85,7 +83,7 @@ class RegisterWriteCoverage {
                     if (!step()) break;
                     const auto a = dnf[i], b = dnf[j];
                     const auto conflict = (a.one & b.zero) | (a.zero & b.one);
-                    if (std::popcount(conflict) != 1 || !(conflict & twoState_)) continue;
+                    if (std::popcount(conflict) != 1) continue;
                     if (insert(dnf, {(a.one | b.one) & ~conflict,
                                      (a.zero | b.zero) & ~conflict})) {
                         changed = true;
@@ -168,7 +166,6 @@ class RegisterWriteCoverage {
         const auto it = atoms_.try_emplace(id, static_cast<unsigned>(atoms_.size())).first;
         if (atoms_.size() > 64) { failed_ = true; return {}; }
         const auto bit = uint64_t{1} << it->second;
-        if (graph_.valueDomain(value) == grh::LogicDomain::TwoState) twoState_ |= bit;
         return {{{bit, 0}}, {{0, bit}}};
     }
     Truth truth(ValueId value, unsigned depth = 0) {
@@ -193,9 +190,8 @@ class RegisterWriteCoverage {
                     auto bits = *literal == "'1" ? slang::SVInt(1, 1, false) :
                         *literal == "'0" ? slang::SVInt(1, 0, false) :
                         slang::SVInt::fromString(*literal).resize(1);
-                    if (!bits.hasUnknown())
-                        return finish(bits.isEven() ? Truth{{}, {{}}} : Truth{{{}}, {}});
-                    if (graph_.valueDomain(value) == grh::LogicDomain::FourState) return finish({});
+                    bits.flattenUnknowns();
+                    return finish(bits.isEven() ? Truth{{}, {{}}} : Truth{{{}}, {}});
                 } catch (const std::exception &) {}
             }
             return finish(atom(value));
@@ -203,13 +199,9 @@ class RegisterWriteCoverage {
         if (kind == Kind::kAssign && args.size() == 1 &&
             graph_.valueLogicalType(args[0]) == graph_.valueLogicalType(value))
             return finish(truth(args[0], depth + 1));
-        // Do not model an implicit FourState -> TwoState conversion as a
-        // four-state expression. An independent output atom overapproximates it.
         for (const auto arg : args) {
             if (graph_.valueType(arg) != grh::ValueType::Logic || graph_.valueWidth(arg) != 1 ||
-                !graph_.valueShape(arg).empty() ||
-                (graph_.valueDomain(value) == grh::LogicDomain::TwoState &&
-                 graph_.valueDomain(arg) != grh::LogicDomain::TwoState))
+                !graph_.valueShape(arg).empty())
                 return finish(atom(value));
         }
         if ((kind == Kind::kNot || kind == Kind::kLogicNot) && args.size() == 1) {
@@ -227,10 +219,8 @@ class RegisterWriteCoverage {
         if (kind == Kind::kMux && args.size() == 3) {
             const auto c = truth(args[0], depth + 1), a = truth(args[1], depth + 1),
                        b = truth(args[2], depth + 1);
-            // With an X/Z condition equal known branch bits still survive
-            // the GRH mux merge. Opposite branches do not form a tautology.
-            return finish({either(either(both(c.one, a.one), both(c.zero, b.one)), both(a.one, b.one)),
-                           either(either(both(c.one, a.zero), both(c.zero, b.zero)), both(a.zero, b.zero))});
+            return finish({either(both(c.one, a.one), both(c.zero, b.one)),
+                           either(both(c.one, a.zero), both(c.zero, b.zero))});
         }
         return finish(atom(value));
     }

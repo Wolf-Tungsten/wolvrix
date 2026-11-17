@@ -248,6 +248,22 @@ private:
         return observation;
     }
     static bool zero(const SVInt& bits) { return !bits.hasUnknown() && bits == 0; }
+    static SVInt mux(const SVInt& control, const SVInt& yes, const SVInt& no) {
+        if (!control.hasUnknown()) return zero(control) ? no : yes;
+        if (yes.getBitWidth() != no.getBitWidth())
+            throw std::runtime_error("Oracle mux requires equal branch widths");
+        // GRH merges each bit, including equal Z lanes. The vendored vector
+        // conditional turns equal Z lanes into X when another lane differs.
+        std::vector<SVInt> bits;
+        bits.reserve(yes.getBitWidth());
+        for (auto bit = yes.getBitWidth(); bit-- > 0;) {
+            const auto left = yes[bit], right = no[bit];
+            bits.emplace_back(exactlyEqual(left, right) ? left : slang::logic_t::x);
+        }
+        auto result = SVInt::concat(bits);
+        result.setSigned(yes.isSigned() && no.isSigned());
+        return result;
+    }
     static std::string text(const SVInt& bits) { return bits.toString(slang::LiteralBase::Hex, true, bits.getBitWidth()); }
     static SVInt literal(const std::string& input, int32_t width, bool sign) {
         SVInt bits;
@@ -370,9 +386,9 @@ private:
             else if (name == "time") result = SVInt(64, evaluations_, false);
             else throw std::runtime_error("Unsupported oracle system function: " + name);
             if (!pure) { samples_.emplace(sample, normalize(id, result)); heldSamples_.insert_or_assign(sample, normalize(id, result)); log(op, args); }
-        } else if (kind == OperationKind::kArrayUpdate) {
+        } else if (kind == OperationKind::kCombArrayUpdate) {
             // Interpret the normative leaf-wise mux directly, without the
-            // production ArrayUpdate accessor/evaluator or packed-shift route.
+            // production CombArrayUpdate accessor/evaluator or packed-shift route.
             result = a(0);
             const auto shape = graph_.valueShape(args[0]);
             const auto width = graph_.valueLogicalType(args[0]).leafWidth();
@@ -400,8 +416,8 @@ private:
                     const auto low = leaf * width;
                     const auto source = (leaf % suffix) * width;
                     const auto high = low + width - 1;
-                    const auto selected = SVInt::conditional(match, payload.slice(source + width - 1, source),
-                                                            result.slice(high, low));
+                    const auto selected = mux(match, payload.slice(source + width - 1, source),
+                                              result.slice(high, low));
                     // Vendored SVInt::set loses prior known bytes when this
                     // first replacement introduces X/Z. Assemble slices so
                     // unrelated known lanes remain independent oracle data.
@@ -439,7 +455,8 @@ private:
         else if (kind == OperationKind::kReduceAnd) result = SVInt(a(0).reductionAnd());
         else if (kind == OperationKind::kReduceOr) result = SVInt(a(0).reductionOr());
         else if (kind == OperationKind::kReduceXor) result = SVInt(a(0).reductionXor());
-        else if (kind == OperationKind::kMux) result = zero(a(0)) ? a(2) : a(1);
+        else if (kind == OperationKind::kMux) result = preserveUnknowns_ ?
+            mux(a(0), a(1), a(2)) : zero(a(0)) ? a(2) : a(1);
         else if (kind == sim::kBitSelect) result = (a(0) & a(1)) | (~a(0) & a(2));
         else if (kind == sim::kPrioritySelect) {
             const auto count = (args.size() - 1) / 2; result = a(args.size() - 1);
@@ -491,9 +508,16 @@ private:
         auto data = value(args[dataIndex]);
         if (fill && data.getBitWidth() == static_cast<unsigned>(type.leafWidth()))
             data = data.replicate(SVInt(static_cast<uint64_t>(type.width / type.leafWidth())));
-        const auto mask = masked ? value(args[end - 1]).resize(width) : ~SVInt(width, 0, false);
-        const auto old = next.at(target).slice(offset + width - 1, offset);
-        next.at(target).set(offset + width - 1, offset, (old & ~mask) | (data.resize(width) & mask));
+        data = data.resize(width);
+        if (!masked) next.at(target).set(offset + width - 1, offset, data);
+        else {
+            // GRH mask writes use procedural if(mask[i]): zero or unknown
+            // mask lanes hold their exact old value, including Z.
+            const auto mask = value(args[end - 1]).resize(width);
+            for (int32_t bit = 0; bit < width; ++bit)
+                if (static_cast<bool>(mask[bit]))
+                    next.at(target).set(offset + bit, offset + bit, data.slice(bit, bit));
+        }
     }
 
     const grh::Graph& graph_;

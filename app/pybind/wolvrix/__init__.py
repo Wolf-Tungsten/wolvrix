@@ -385,11 +385,13 @@ class Session:
         return _native.session_semantic_validate(self._capsule, design=design)
 
     def semantic_snapshot(self, *, design: str, output: str, top: str | None = None,
-                          stage: str = "snapshot", detail_node_ids: list[int] | None = None) -> dict:
-        """Export static TSV inventories and optional current native Node details."""
+                          stage: str = "snapshot", detail_node_ids: list[int] | None = None,
+                          emit_serialization_id_map: bool = False) -> dict:
+        """Export static TSV inventories, optional Node details and StoreJson identity maps."""
         self._ensure_open()
         return _native.session_semantic_snapshot(self._capsule, design=design, output=output, top=top,
-                                                 stage=stage, detail_node_ids=detail_node_ids)
+                                                 stage=stage, detail_node_ids=detail_node_ids,
+                                                 emit_serialization_id_map=emit_serialization_id_map)
 
     def semantic_exchange_start(self, *, design: str, output: str, top: str | None = None,
                                 stage: str = "flatten", pass_name: str = "comb-loop-elim,split-static-array",
@@ -555,9 +557,9 @@ _GRHSIM_PASS_OPTIONS = {
     "partition-sink": ("top", "enable_guard_min_size"),
     "comm-expr": ("top",),
     "grh-to-grhsim": ("top", "logic_domain"),
-    "expr-opt": ("top",),
-    "used-bits": ("top",),
-    "split-nodes": ("top",),
+    "expr-opt": ("top", "semantics"),
+    "used-bits": ("top", "semantics"),
+    "split-nodes": ("top", "semantics"),
     "constant-analysis": ("top",),
     "alias-analysis": ("top",),
     "pattern-detect": ("top",),

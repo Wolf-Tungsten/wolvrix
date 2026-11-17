@@ -1,0 +1,179 @@
+#include "core/state.hpp"
+#include "core/transform.hpp"
+#include "transform/dead_code_elim.hpp"
+#include "transform/grhsim/ops.hpp"
+#include "transform/split_nodes.hpp"
+#include "transform/verify.hpp"
+#include "grhsim_oracle.hpp"
+
+#include <algorithm>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::transform;
+
+void require(bool condition, const std::string& message)
+{
+    if (!condition) throw std::runtime_error(message);
+}
+
+struct Fixture {
+    Design design;
+    Graph& graph = design.createGraph("top");
+    bool nodes;
+
+    explicit Fixture(bool annotated) : nodes(annotated) { design.markAsTop("top"); }
+
+    LogicalType type(int32_t width) const
+    {
+        return {ValueType::Logic, width, false, LogicDomain::FourState, {}};
+    }
+
+    SemanticId own(const std::string& name, ValueId value, std::vector<OperationId> operations = {})
+    {
+        if (!nodes) return 0;
+        auto& tree = graph.getOrCreateSemanticTree("unknown-literals", "test", "top");
+        if (operations.empty()) operations.push_back(graph.valueDef(value));
+        const auto id = graph.addSemanticNode({0, tree.root(), name, std::move(operations), {value}});
+        SemanticBinding binding;
+        binding.semantic = id;
+        binding.value = value;
+        binding.operation = graph.valueDef(value);
+        binding.sourceWidth = graph.valueWidth(value);
+        graph.addSemanticBinding(binding);
+        return id;
+    }
+
+    ValueId result(OperationId operation, int32_t width)
+    {
+        const auto value = graph.createValue(type(width));
+        graph.addResult(operation, value);
+        return value;
+    }
+
+    ValueId slice(const std::string& name, ValueId source, int32_t low, int32_t width)
+    {
+        const auto operation = graph.createOperation(OperationKind::kSliceStatic);
+        graph.addOperand(operation, source);
+        graph.setAttr(operation, "sliceStart", int64_t(low));
+        graph.setAttr(operation, "sliceEnd", int64_t(low + width - 1));
+        const auto value = result(operation, width);
+        const auto consumer = own(name, value);
+        if (nodes) for (const auto producer : graph.valueSemanticIds(source))
+            graph.addSemanticBoundaryUse({producer, consumer, source, operation, 0, "data"});
+        return value;
+    }
+};
+
+void run(Fixture& fixture, bool dce)
+{
+    PassManager manager;
+    manager.options().keepDeclaredSymbols = false;
+    if (dce) manager.addPass(std::make_unique<DeadCodeElimPass>());
+    else manager.addPass(std::make_unique<SplitNodesPass>());
+    manager.addPass(std::make_unique<GrhVerifyPass>());
+    PassDiagnostics diagnostics;
+    const auto result = manager.run(fixture.design, diagnostics);
+    if (!result.success) for (const auto& message : diagnostics.messages()) std::cerr << message.message << '\n';
+    require(result.success && (dce || result.changed), "unknown-literal split/verify did not complete");
+    require(fixture.graph.validateSemanticTree().empty() && fixture.graph.validateSemanticBindings().empty() &&
+        fixture.graph.validateUseLists().empty(), "unknown-literal split left invalid references");
+}
+
+void checkBits(const Graph& graph, const std::string& pattern, const std::string& stage)
+{
+    grhsim_test::Oracle oracle(graph, {}, nullptr, true);
+    // No writer or clock exists: repeated observations cannot overwrite a
+    // bad split initializer before its known and X/Z lanes are checked.
+    for (unsigned step = 0; step < 3; ++step) {
+        const auto outputs = oracle.eval({}).outputs;
+        for (std::size_t bit = 0; bit < pattern.size(); ++bit) {
+            const auto literal = std::string("1'b") + pattern[pattern.size() - bit - 1];
+            const auto expected = slang::SVInt::fromString(literal).toString(slang::LiteralBase::Hex, true, 1);
+            const auto& actual = outputs.at("bit" + std::to_string(bit));
+            require(actual == expected, stage + " bit" + std::to_string(bit) +
+                " expected=" + expected + " actual=" + actual);
+        }
+    }
+}
+
+void splitUnknownLiteral(bool nodes, bool state, const std::string& pattern)
+{
+    Fixture fixture(nodes);
+    auto& graph = fixture.graph;
+    const auto literal = "8'b" + pattern;
+    ValueId source;
+    OperationId declaration;
+    SemanticId parent = 0;
+    if (state) {
+        declaration = graph.createOperation(OperationKind::kRegister, graph.internSymbol("held"));
+        setStateLogicalType(graph, declaration, fixture.type(8));
+        setStateInitSpec(graph, declaration, {{InitKind::Constant, literal}});
+        const auto read = graph.createOperation(OperationKind::kRegisterReadPort);
+        graph.setAttr(read, "regSymbol", std::string("held"));
+        source = fixture.result(read, 8);
+        parent = fixture.own("held", source, {declaration, read});
+    } else {
+        const auto operation = graph.createOperation(OperationKind::kConstant);
+        graph.setAttr(operation, "constValue", literal);
+        source = fixture.result(operation, 8);
+        parent = fixture.own("literal", source);
+    }
+    // Distinct real consumers make the two nibble cuts profitable, while
+    // one-bit observers detect information that hexadecimal output hides.
+    for (int32_t half = 0; half < 2; ++half) {
+        for (unsigned copy = 0; copy < 20; ++copy) {
+            const auto name = "reader" + std::to_string(half) + '_' + std::to_string(copy);
+            const auto selected = fixture.slice(name, source, half * 4, 4);
+            graph.bindOutputPort(name, selected);
+            if (copy == 0) for (int32_t bit = 0; bit < 4; ++bit) {
+                const auto bitName = "bit" + std::to_string(half * 4 + bit);
+                graph.bindOutputPort(bitName, fixture.slice(bitName, selected, bit, 1));
+            }
+        }
+    }
+    checkBits(graph, pattern, "P0");
+    run(fixture, false);
+    if (nodes) {
+        require(!graph.semanticTree()->contains(parent), "unknown-literal parent did not retire");
+        require(std::count_if(graph.semanticNodeBitSlices().begin(), graph.semanticNodeBitSlices().end(),
+            [&](const auto& relation) { return relation.before == parent && relation.width == 4; }) == 2,
+            "unknown-literal split did not create two native nibble members");
+    }
+    if (state) {
+        unsigned members = 0;
+        for (const auto operation : graph.operations()) if (graph.opKind(operation) == OperationKind::kRegister) {
+            ++members;
+            require(stateLogicalType(graph, operation).width == 4, "unknown initializer retained an unsplit state");
+        }
+        require(members == 2, "unknown initializer was not materialized into state members");
+    }
+    checkBits(graph, pattern, "P3");
+    run(fixture, true);
+    checkBits(graph, pattern, "P4");
+}
+} // namespace
+
+int main()
+{
+    bool failed = false;
+    for (const bool nodes : {false, true}) for (const bool state : {false, true})
+        for (const std::string pattern : {"1z01x010", "z01001x1"}) {
+            const auto name = std::string(state ? "state" : "constant") + " nodes=" +
+                std::to_string(nodes) + " pattern=" + pattern;
+            try {
+                splitUnknownLiteral(nodes, state, pattern);
+                std::cout << name << " passed\n";
+            } catch (const std::exception& error) {
+                std::cerr << name << ": " << error.what() << '\n';
+                failed = true;
+            }
+        }
+    return failed ? 1 : 0;
+}

@@ -12,7 +12,7 @@ using namespace firrtl_test;
 std::vector<grh::OperationId> updates(const grh::Graph& graph) {
     std::vector<grh::OperationId> result;
     for (const auto operation : graph.operations())
-        if (graph.opKind(operation) == OperationKind::kArrayUpdate) result.push_back(operation);
+        if (graph.opKind(operation) == OperationKind::kCombArrayUpdate) result.push_back(operation);
     return result;
 }
 
@@ -202,7 +202,7 @@ void unsupportedConsumersRejectBeforeMutation() {
         const auto outcome = manager.run(design, rejected);
         require(!outcome.success && !outcome.changed && outcome.stages.empty(),
                 "unsupported conversion executed before preflight rejection");
-        const auto expected = annotations ? "F28 SemanticTree Node membership" : "F30 kArrayUpdate";
+        const auto expected = annotations ? "F28 SemanticTree Node membership" : "F30 kCombArrayUpdate";
         require(std::any_of(rejected.messages().begin(), rejected.messages().end(), [&](const auto& entry) {
             return entry.message.find(expected) != std::string::npos &&
                 entry.message.find("grh-to-grhsim") != std::string::npos;
@@ -217,9 +217,9 @@ void unsupportedConsumersRejectBeforeMutation() {
             options.outputDir = output.string();
             const auto emitted = emitter.emit(design, options);
             require(!emitted.success && emitted.artifacts.empty() && !std::filesystem::exists(output),
-                    "unsupported emitter wrote an artifact before rejecting kArrayUpdate");
+                    "unsupported emitter wrote an artifact before rejecting kCombArrayUpdate");
             require(std::any_of(diagnostics.messages().begin(), diagnostics.messages().end(), [](const auto& entry) {
-                return entry.message.find("F30 kArrayUpdate emission is not implemented") != std::string::npos;
+                return entry.message.find("F30 kCombArrayUpdate emission is not implemented") != std::string::npos;
             }), "unsupported emitter lacks the shared F30 preflight diagnostic");
             require(wolvrix::lib::store::StoreJson{}.storeToString(design) == before,
                     "unsupported emitter changed the source graph");

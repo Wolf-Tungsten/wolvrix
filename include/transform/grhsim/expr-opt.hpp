@@ -7,6 +7,7 @@ namespace wolvrix::lib::transform::grhsim {
 
 struct ExprOptOptions {
     std::string top;
+    bool twoState = false;
 };
 
 // The narrow expression-tree cleanup that follows the first GSIM DCE.  The

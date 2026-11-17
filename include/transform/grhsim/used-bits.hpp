@@ -7,6 +7,7 @@ namespace wolvrix::lib::transform::grhsim {
 
 struct UsedBitsOptions {
     std::string top;
+    bool twoState = false;
 };
 
 // Run the GSIM-style backward used-bit analysis as a standalone pass.  The

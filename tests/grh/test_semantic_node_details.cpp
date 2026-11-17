@@ -1,5 +1,6 @@
 #include "core/grh.hpp"
 #include "core/semantic_exchange.hpp"
+#include "core/store.hpp"
 
 #include <algorithm>
 #include <array>
@@ -57,6 +58,51 @@ ValueId constant(Graph& graph, const std::string& name, SemanticId owner) {
     graph.setValueSemanticIds(value, {&owner, 1});
     graph.setOpSemanticIds(op, {&owner, 1});
     return value;
+}
+
+void testSerializationIdentityMap(const std::filesystem::path& directory) {
+    Design design;
+    auto& graph = design.createGraph("Map");
+    design.markAsTop("Map");
+    const auto discarded = graph.createValue(graph.internSymbol("discarded"), 8, false);
+    const auto dead = graph.createOperation(OperationKind::kNot);
+    graph.eraseOp(dead);
+    graph.eraseValue(discarded);
+    auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", "Map");
+    const auto owner = tree.addNode(tree.root(), "value");
+    const auto input = graph.createValue(graph.internSymbol("input"), 8, false);
+    graph.bindInputPort("input", input);
+    const auto output = graph.createValue(graph.internSymbol("output"), 8, false);
+    const auto operation = graph.createOperation(OperationKind::kNot, graph.internSymbol("invert"));
+    graph.addOperand(operation, input);
+    graph.addResult(operation, output);
+    graph.bindOutputPort("output", output);
+    graph.setValueSemanticIds(output, {&owner, 1});
+    graph.setOpSemanticIds(operation, {&owner, 1});
+    const auto plain = directory / "map-plain", mapped = directory / "map-enabled";
+    writeSemanticSnapshot(graph, plain, {}, "map-stage");
+    writeSemanticSnapshot(graph, mapped, {}, "map-stage", {}, true);
+    require(!std::filesystem::exists(plain / "serialization-id-map.tsv"), "default snapshot emitted costly identity map");
+    const auto text = read(mapped / "serialization-id-map.tsv");
+    require(text.find("grh.native-serialization-map.v1") != std::string::npos &&
+            stringField(text, "snapshot_id") == stringField(read(mapped / "nodes.tsv"), "snapshot_id") &&
+            stringField(text, "graph_symbol") == "Map", "native identity map lacks snapshot/graph identity");
+    std::ostringstream expected;
+    expected << "value\t1\t" << input.index << '\t' << input.generation << '\n'
+        << "value\t2\t" << output.index << '\t' << output.generation << '\n'
+        << "operation\t1\t" << operation.index << '\t' << operation.generation << '\n';
+    require(text.find(expected.str()) != std::string::npos && text.find("\"rowCount\":3") != std::string::npos,
+            "identity map did not preserve live-range numbering and generations");
+    wolvrix::lib::store::StoreJson store;
+    wolvrix::lib::store::StoreOptions options;
+    options.jsonMode = wolvrix::lib::store::JsonPrintMode::PrettyCompact;
+    const auto serialized = store.storeToString(design, options);
+    require(serialized && serialized->find("{\"id\": 1, \"sym\": \"input\"") != std::string::npos &&
+            serialized->find("{\"id\": 2, \"sym\": \"output\"") != std::string::npos &&
+            serialized->find("{\"id\": 1, \"sym\": \"invert\", \"kind\": \"kNot\", \"in\": [1], \"out\": [2]") != std::string::npos,
+            "identity map numbering differs from actual StoreJson values and operation slots");
+    require(graph.values().size() == 2 && graph.operations().size() == 1 && graph.valueDef(output) == operation,
+            "native identity map or StoreJson mutated graph");
 }
 
 void testCurrentRawDetails(const std::filesystem::path& directory) {
@@ -267,6 +313,7 @@ int main() {
         std::filesystem::remove_all(directory);
         testCurrentRawDetails(directory);
         testInactiveBoundaryRows(directory);
+        testSerializationIdentityMap(directory);
     } catch (const std::exception& error) {
         std::cerr << "[grh-semantic-node-details] " << error.what() << '\n';
         return 1;

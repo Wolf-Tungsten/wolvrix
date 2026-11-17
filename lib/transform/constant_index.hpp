@@ -14,7 +14,7 @@ namespace wolvrix::lib::transform::detail {
 // Recover an index only when its producer bits and equal-width assign views
 // establish a known, nonnegative integer. Uncertain indices remain dynamic.
 inline std::optional<uint64_t> constantIndexImpl(const grh::Graph &graph, grh::ValueId value,
-                                               bool saturateWide) {
+                                               bool saturateWide, bool twoState = false) {
     if (!value.valid() || graph.valueType(value) != grh::ValueType::Logic) return std::nullopt;
     const auto width = graph.valueWidth(value);
     const bool isSigned = graph.valueSigned(value);
@@ -44,6 +44,7 @@ inline std::optional<uint64_t> constantIndexImpl(const grh::Graph &graph, grh::V
             // Assign changes signedness without changing the equal-width bits.
             bits.setSigned(sourceSigned);
             bits = bits.resize(width);
+            if (twoState) bits.flattenUnknowns();
             bits.setSigned(isSigned);
             if (bits.hasUnknown() || (bits.isSigned() && bits.isNegative())) return std::nullopt;
             if (saturateWide && bits.getActiveBits() > 64) return std::numeric_limits<uint64_t>::max();
@@ -62,6 +63,16 @@ inline std::optional<uint64_t> constantIndex(const grh::Graph &graph, grh::Value
 // allowing known wider constants to be classified as out of bounds, not dynamic.
 inline std::optional<uint64_t> boundedConstantIndex(const grh::Graph &graph, grh::ValueId value) {
     return constantIndexImpl(graph, value, true);
+}
+
+// Simulation passes use the same X/Z-to-zero policy as the two-state runtime,
+// independently of the frontend's retained logic-domain metadata.
+inline std::optional<uint64_t> simulationConstantIndex(const grh::Graph &graph, grh::ValueId value) {
+    return constantIndexImpl(graph, value, false, true);
+}
+
+inline std::optional<uint64_t> boundedSimulationConstantIndex(const grh::Graph &graph, grh::ValueId value) {
+    return constantIndexImpl(graph, value, true, true);
 }
 
 } // namespace wolvrix::lib::transform::detail

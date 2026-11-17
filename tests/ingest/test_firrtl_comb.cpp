@@ -314,7 +314,7 @@ void test() {
     auto aggregateRestored = roundTrip(aggregate);
     valid(aggregateRestored);
     checkAggregate(*aggregateRestored.findGraph("top"));
-    requireArrayUpdateConversionRejected(aggregateRestored, "aggregate");
+    requireCombArrayUpdateConversionRejected(aggregateRestored, "aggregate");
     auto signedArithmetic = design(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR)/"comb/signed.fir", false);
     generate(signedArithmetic, output/"signed", signedDriver);
     std::ofstream(output/"run.mk", std::ios::app) << "\n.PHONY: signed\nrun: signed\nsigned:\n\t$(MAKE) -C $@ -f run.mk run\n";

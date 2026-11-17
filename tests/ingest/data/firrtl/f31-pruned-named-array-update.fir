@@ -1,6 +1,6 @@
 FIRRTL version 6.0.0
-circuit F31PrunedNamedArrayUpdate :
-  module F31PrunedNamedArrayUpdate :
+circuit F31PrunedNamedCombArrayUpdate :
+  module F31PrunedNamedCombArrayUpdate :
     input base : UInt<8>[2]
     input index : UInt<1>
     input early : UInt<8>

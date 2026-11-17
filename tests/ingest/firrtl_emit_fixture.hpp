@@ -5,8 +5,8 @@
 #include "emit/grhsim/cpu-st-cpp.hpp"
 
 namespace firrtl_test {
-inline void requireArrayUpdateConversionRejected(grh::Design& design, std::string_view name) {
-    require(count(*design.findGraph("top"), grh::OperationKind::kArrayUpdate) > 0,
+inline void requireCombArrayUpdateConversionRejected(grh::Design& design, std::string_view name) {
+    require(count(*design.findGraph("top"), grh::OperationKind::kCombArrayUpdate) > 0,
             std::string(name) + " no longer exercises the F30 operation boundary");
     const auto before = wolvrix::lib::store::StoreJson{}.storeToString(design);
     require(before.has_value(), "F30 conversion preflight snapshot failed");
@@ -20,7 +20,7 @@ inline void requireArrayUpdateConversionRejected(grh::Design& design, std::strin
     require(!outcome.success && !outcome.changed && outcome.stages.empty(),
             "F30 conversion did not fail before executing the unsupported pass");
     require(std::any_of(rejected.messages().begin(), rejected.messages().end(), [](const auto& entry) {
-        return entry.message.find("F30 kArrayUpdate is not supported by pass grh-to-grhsim") != std::string::npos;
+        return entry.message.find("F30 kCombArrayUpdate is not supported by pass grh-to-grhsim") != std::string::npos;
     }), "F30 conversion failed without the explicit preflight diagnostic");
     require(wolvrix::lib::store::StoreJson{}.storeToString(design) == before,
             "F30 conversion preflight changed the graph");

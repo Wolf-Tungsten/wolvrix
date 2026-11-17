@@ -31,9 +31,9 @@ dead-code-elim (keep_declared_symbols=false)
 | Pass | Options | Defaults |
 | --- | --- | --- |
 | `grhsim-dialect-translate` | `-top`, `-logic-domain=2state|4state` | the unique top, 2state |
-| `expr-opt` | `-top` | the unique top; declaration anchors off |
-| `used-bits` | `-top` | the unique top; declaration anchors off |
-| `split-nodes` | `-top` | the unique top; declaration anchors off |
+| `expr-opt` | `-top`, `-semantics=2state|4state` | the unique top; 4state; declaration anchors off |
+| `used-bits` | `-top`, `-semantics=2state|4state` | the unique top; 4state; declaration anchors off |
+| `split-nodes` | `-top`, `-semantics=2state|4state` | the unique top; 4state; declaration anchors off |
 | `constant-analysis` | `-top` | the unique top; declaration anchors off |
 | `alias-analysis` | `-top` | the unique top; declaration anchors off |
 | `pattern-detect` | `-top` | the unique top; declaration anchors off |
@@ -75,6 +75,28 @@ performs the same-arm MUX expression rewrite. The caller runs
 semantic-tree pruning. It uses an empty declaration anchor set by default and
 leaves any newly dead alias rows for the caller's next explicit DCE.
 
+F32 preserves the mux result's original Node and each arm's independent Node;
+it does not union their identities to implement an expression rewrite. Removing
+the discarded arm and condition transports the surviving source boundary to the
+assignment operand slot. Structural equality checks ordered operands, complete
+types and functional attributes (including `kCombArrayUpdate` update groups).
+Different inputs, state samples and external calls are not equal merely because
+they have identical types or no local definition. An explicit work stack handles
+deep shared expression DAGs without recursive expansion.
+
+`-semantics=2state` compares constant payloads after X/Z-to-zero interpretation.
+The default `4state` mode compares the retained four-state payloads; true
+TwoState values already have that type's two-state interpretation. F32 capture,
+`grhsim_flow.py` and the FIRRTL canonical pipeline explicitly select `2state`
+for ExprOpt, UsedBits and SplitNodes without changing frontend type labels or
+source provenance. Current F32 behavior acceptance uses that binary mode;
+historical four-state evidence retains its original scope. F32 closed on
+2026-11-18 with preliminary user acceptance of the current result and performance.
+The retained package-v31 passed the combined 20-test regression. Full five-boundary
+inventory evidence is from package-v25; package-v31 has a completed native timing
+diagnostic. Strict full-design semantic proof and the original formal performance
+gate remain unmet; this acceptance does not broaden the supported pass window.
+
 ## used-bits
 
 This standalone pass is the GRH counterpart of GSIM's `UsedBits`. It runs
@@ -87,24 +109,110 @@ the semantic tree.
 
 Indexed state reads demand every bit of each index operand, independently of
 the bits demanded from the selected row. Arithmetic prefix narrowing for
-`add`, `sub` and `mul` requires TwoState operands and results: in FourState,
-an unknown discarded high input bit can make even the low result bits unknown.
+`add`, `sub` and `mul` requires TwoState operands and results, or explicit
+`-semantics=2state` on `used-bits` and `split-nodes`. This option selects the
+simulation X/Z-to-zero interpretation without relabeling original FIRRTL types
+or source provenance. The default (`-semantics=4state`) preserves unknown high
+input bits, which can make even the low arithmetic result bits unknown.
+F32 capture explicitly selects `2state` and records `window_semantics`;
+historical captures without that field retain their original interpretation.
+
+F32 propagates sparse array regions through array construction, static/dynamic
+selection and `kCombArrayUpdate`. Ordered updates are analyzed backwards: only a
+known, enabled, in-range write removes prior-value demand. Constant controls and
+indices use the selected mode, including X/Z-to-zero interpretation in `2state`;
+unresolved controls and dynamic indices preserve all potentially selected
+dependencies. Array shape is
+retained; unobserved scalar payload bits may be zero padded when a fixed-width
+array operand still requires its original type. Dynamic read expansion is bounded
+at 256 selectable blocks; larger cases conservatively retain the source array.
+That bound is an optimization limitation, not an additional semantic capability.
+
+Narrowed exact endpoints retain original `sourceWidth/sourceSigned` and update
+`sourceBitOffset/sourceBitWidth`. Ambiguous multi-cell source projections remain
+at their original width rather than inventing an endpoint geometry. Unknown
+constant and initializer payloads use binary literals to preserve individual X/Z
+bits in `4state` when the result is not a complete hexadecimal digit. Explicit
+`2state` flattens those payloads before projecting or narrowing them.
+
+Changing an array leaf stride materializes at most 65,536 cells per value.
+Larger values retain their full leaf demand before propagation, including the
+widths of reads that would otherwise require reconstructing that array. This is
+a per-value expansion budget, not a bound on total graph growth. Equal-width
+views keep the packed bitmap without per-cell slices. If a view changes cell
+boundaries (for example `[2]` with 8-bit leaves to `[4]` with 4-bit leaves),
+reconstruction restores the original input layout before projecting the new
+leaves; the two narrowed layouts cannot be connected by a type-only view.
 
 ## split-nodes
 
 `split-nodes` is the first F23 ordinary-GRH structural pass. It consumes the
-static slice demand exposed by `used-bits` and recursively clones the safe
-scalar expression subset (`assign`, bitwise operations, `not`, `mux`, `concat`
-and static slices) at the demanded ranges. The resulting narrow producers are
+static slice demand exposed by `used-bits` and projects unsigned scalar
+expressions (`assign`, bitwise operations, `not`, `mux`, `concat`, slices,
+arithmetic, shifts, replication and constants) at the demanded ranges. The resulting narrow producers are
 rewired into the existing slice users. Unsigned scalar pure expressions are
-eligible; signed values, arrays, registers, state ports, arithmetic and
-effectful operations are left unchanged until their GSIM-equivalent handling is
-implemented.
+eligible. F32 adds static projections of `kCombArrayUpdate`, including dynamic
+update controls/indices through exact equality and mux selection under the
+selected interpretation.
+Unsigned scalar register families with constant initialization can be split with
+corresponding current/next members, initialization, writers and events.
+Next-expression cut points propagate
+through assignments, muxes, bitwise operations, static slices and concatenations,
+including dependent register families. TwoState add/sub/mul, and operations
+selected with `-semantics=2state`, may use the required low prefix. Default
+FourState arithmetic computes at the original width before selecting bits.
+Signed expressions and unsupported state/array forms remain outside this
+subset. Scalar cuts use GSIM's static reference and producer components: a cut
+must have enough component boundaries to cover crossing ranges plus the
+width-dependent penalty (0/2/4/8/16 for intervals of at least 128/64/32/16/fewer
+bits since the last cut). These are static expression counts, not runtime
+frequencies. Whole-value users contribute crossing cost and are reconstructed
+with concatenation when a split is accepted. Incompatible mux/bitwise component
+partitions remain one computation; non-materializable state families expose no
+virtual child boundaries.
 
 The pass never performs liveness deletion or calls `dead-code-elim`. The old
 wide producer remains in the graph so the caller can inspect the transformation;
 the explicit `dead-code-elim` immediately after this pass is responsible for
 reclaiming it when it has no remaining users.
+
+Actual Node replacements retire their parent during splitting, allocate fresh
+child identities and preserve original names by reserving them against collisions.
+Native bit-slice lineage and exact source bit/array projections describe each
+replacement. Whole observable outputs are reconstructed from the required slices;
+unobserved gaps need no member. Independent static snapshots export this geometry
+without enabling an evolution trace. A Node that merely becomes unused remains
+in the inventory until explicit DCE; physical dead rows do not create extra Nodes.
+Source edges follow the original target and operand slot, including pure forwarding
+and shared physical values with distinct source identities. Each logical owner of
+a shared anchor has its own cut plan and retirement decision. An unrelated
+ambiguous source slot does not block another owner's exact references; unresolved
+slots retain their original candidates. Anonymous helpers do not become separate
+logical split candidates. Reconstruction operations belong to their actual
+consumers and stop at existing child source boundaries. Multi-event writer
+bindings retain each clock/reset value and its actual new writer slot.
+
+Focused source attribution borrows the smaller live boundary-row index for the
+source value or consumer Node. It filters the full value identity, target and
+actual user/operand slot, including wildcard rows, before applying the existing
+single-owner fallback. Within each consumer's read-only analysis, a use-list
+closure identifies subtrees that can contain the focused source. Other subtrees
+contribute their width without repeating their component inference; this applies
+only when collecting one source's direct references. The closure follows value
+boundaries, including unowned helper results. No boundary vectors or inference
+results are retained across graph mutations. The pass summary records
+`focused-boundary-visits`, `direct-component-visits` and
+`focused-dependency-visits` so scaling regressions can bound work without timing
+tests.
+
+Producer components are memoized within an unchanged analysis epoch. Each entry
+keeps the complete value identity, expansion state and a conservative interval
+of singleton Node owners that can change its boundary interpretation. Reuse is
+allowed only outside that interval. Cyclic inference publishes no memo entries;
+expression rewrites and state-cut changes clear the memo, and design revision
+changes invalidate it before reuse. An external producer whose expanded result
+is unconditionally SPACE returns its whole Source boundary directly. Forced
+roots and register-read partitions retain their normal inference.
 
 ## constant-analysis
 

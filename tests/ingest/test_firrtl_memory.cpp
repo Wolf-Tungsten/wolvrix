@@ -29,7 +29,7 @@ void aggregateAndClocks(const std::string& name) {
     else if (name == "chirrtl") firrtl_memory_test::chirrtlTrace(check);
     else firrtl_memory_test::multiClockTrace(check);
     if (name == "chirrtl") {
-        requireArrayUpdateConversionRejected(restored, name);
+        requireCombArrayUpdateConversionRejected(restored, name);
         return;
     }
     const auto workload = std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "memory/workload.hpp";

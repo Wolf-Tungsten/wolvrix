@@ -418,9 +418,9 @@ void testF24UsedBitsPreservesFourStateArithmetic() {
 }
 
 void testGrhToGrhsimSemanticTree() {
-    for (const std::string name : {"expr-opt", "used-bits", "split-nodes", "constant-analysis",
+    for (const std::string name : {"constant-analysis",
             "alias-analysis", "pattern-detect", "common-expr", "grh-to-grhsim",
-            "dead-code-elim", "simplify"}) {
+            "simplify"}) {
         Builder b;
         const auto input = b.input("input", 8);
         const auto value = b.compute(OperationKind::kNot, b.type(8), {input});
@@ -462,6 +462,11 @@ void testF23SplitNodes() {
     const auto lhs = b.input("lhs", 8), rhs = b.input("rhs", 8);
     const auto wide = b.compute(OperationKind::kAnd, b.type(8), {lhs, rhs});
     const auto low = b.slice(wide, 0, 3), high = b.slice(wide, 5, 2);
+    // Independent static readers make these small cuts profitable under the
+    // GSIM boundary/crossing/delta policy while preserving the observed ports.
+    for (int copy = 0; copy < 18; ++copy)
+        for (const auto [lo, width] : std::array{std::pair{0, 3}, std::pair{3, 2}, std::pair{5, 2}, std::pair{7, 1}})
+            b.slice(wide, lo, width);
     b.output("low", low); b.output("high", high);
 
     const auto wideOp = b.graph.valueDef(wide);
@@ -494,6 +499,9 @@ void testF24SplitNodesShapedInputView() {
         b.graph.bindInputPort("array", input);
         const auto flat = b.compute(OperationKind::kAssign, b.type(24), {input});
         const auto selected = b.slice(flat, 9, 5);
+        for (int copy = 0; copy < 18; ++copy)
+            for (const auto [lo, width] : std::array{std::pair{0, 9}, std::pair{9, 5}, std::pair{14, 10}})
+                b.slice(flat, lo, width);
         b.output("selected", selected);
         auto reference = roundTrip(b.design);
 
@@ -534,6 +542,9 @@ void testF24SplitNodesRecursiveOperandsAndAttributes() {
     b.graph.setAttr(source, "splitFixture", std::string("copied"));
     b.graph.setAttr(source, "splitFixtureBits", std::vector<int64_t>{2, 3, 5});
     const auto low = b.slice(joined, 0, 3), high = b.slice(joined, 9, 5);
+    for (int copy = 0; copy < 18; ++copy)
+        for (const auto [lo, width] : std::array{std::pair{0, 3}, std::pair{3, 6}, std::pair{9, 5}, std::pair{14, 2}})
+            b.slice(joined, lo, width);
     b.output("low", low); b.output("high", high);
     auto reference = roundTrip(b.design);
     require(run(b.design, std::make_unique<transform::SplitNodesPass>()),

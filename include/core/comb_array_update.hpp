@@ -1,5 +1,5 @@
-#ifndef WOLVRIX_ARRAY_UPDATE_HPP
-#define WOLVRIX_ARRAY_UPDATE_HPP
+#ifndef WOLVRIX_COMB_ARRAY_UPDATE_HPP
+#define WOLVRIX_COMB_ARRAY_UPDATE_HPP
 
 #include "core/grh.hpp"
 
@@ -9,7 +9,7 @@ namespace slang { class SVInt; }
 
 namespace wolvrix::lib::grh {
 
-struct ArrayUpdateEntry {
+struct CombArrayUpdateEntry {
     ValueId enable;
     std::span<const ValueId> indices;
     ValueId data;
@@ -17,29 +17,29 @@ struct ArrayUpdateEntry {
 
 // Borrowed spans remain valid only until the graph's operands/attrs are changed.
 // Layout is checked once; traversal never rescans preceding groups.
-class ArrayUpdateView {
+class CombArrayUpdateView {
 public:
     class Iterator {
     public:
-        using value_type = ArrayUpdateEntry;
+        using value_type = CombArrayUpdateEntry;
         using difference_type = std::ptrdiff_t;
         using iterator_category = std::input_iterator_tag;
 
-        ArrayUpdateEntry operator*() const;
+        CombArrayUpdateEntry operator*() const;
         Iterator& operator++();
         void operator++(int) { ++*this; }
         bool operator==(const Iterator& other) const { return group_ == other.group_; }
 
     private:
-        friend class ArrayUpdateView;
-        Iterator(const ArrayUpdateView* view, std::size_t group, std::size_t offset)
+        friend class CombArrayUpdateView;
+        Iterator(const CombArrayUpdateView* view, std::size_t group, std::size_t offset)
             : view_(view), group_(group), offset_(offset) {}
-        const ArrayUpdateView* view_;
+        const CombArrayUpdateView* view_;
         std::size_t group_;
         std::size_t offset_;
     };
 
-    ArrayUpdateView(const Graph& graph, OperationId operation);
+    CombArrayUpdateView(const Graph& graph, OperationId operation);
     ValueId base() const { return operands_.front(); }
     std::size_t size() const { return counts_.size(); }
     Iterator begin() const { return Iterator(this, 0, 1); }
@@ -51,11 +51,11 @@ private:
 };
 
 // Returns a diagnostic for malformed layout or a full type contract violation.
-std::string verifyArrayUpdate(const Graph& graph, OperationId operation);
+std::string verifyCombArrayUpdate(const Graph& graph, OperationId operation);
 
 // Compiler/reference evaluation, not a generated simulator runtime helper.
 // Values follow the operation's complete operand order and exact bit widths.
-slang::SVInt evaluateArrayUpdate(const Graph& graph, OperationId operation,
+slang::SVInt evaluateCombArrayUpdate(const Graph& graph, OperationId operation,
                                std::span<const slang::SVInt> values);
 
 } // namespace wolvrix::lib::grh

@@ -175,7 +175,7 @@ void geometry() {
     auto executable = design(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR)/"comb/aggregate.fir", false);
     // F30 deliberately ends at split-static-array. The legacy simplify
     // workflow must reject the new operation before changing the graph.
-    require(count(*executable.findGraph("top"), OperationKind::kArrayUpdate) > 0,
+    require(count(*executable.findGraph("top"), OperationKind::kCombArrayUpdate) > 0,
             "aggregate fixture no longer covers the unsupported downstream boundary");
     run(executable,std::make_unique<tx::SimplifyPass>(),false);
     valid(executable); check(*executable.findGraph("top"));
@@ -272,16 +272,16 @@ void constantIndexBounds() {
         require(result.success(), diagnostics(result));
         auto& graph = *result.design->findGraph("top");
         // The selected dynamic read needs one explicit bounds check. F30 keeps
-        // write bounds semantics inside ArrayUpdate, with no extra comparison.
+        // write bounds semantics inside CombArrayUpdate, with no extra comparison.
         require(count(graph, OperationKind::kLt) == 1, "constant indices or array writes created runtime bounds checks");
         const auto comparison = std::find_if(graph.operations().begin(), graph.operations().end(),
             [&](const auto operation) { return graph.opKind(operation) == OperationKind::kLt; });
         require(graph.opOperands(*comparison)[0] == graph.inputPortValue("i"),
                 "constant index, rather than the remaining dynamic read, emitted a bounds check");
-        require(count(graph, OperationKind::kArrayUpdate) == 1 && count(graph, OperationKind::kShl) == 0 &&
+        require(count(graph, OperationKind::kCombArrayUpdate) == 1 && count(graph, OperationKind::kShl) == 0 &&
                 count(graph, OperationKind::kMul) == 0, "mixed-index write regressed to packed bounds/offset arithmetic");
         const auto update = std::find_if(graph.operations().begin(), graph.operations().end(),
-            [&](const auto operation) { return graph.opKind(operation) == OperationKind::kArrayUpdate; });
+            [&](const auto operation) { return graph.opKind(operation) == OperationKind::kCombArrayUpdate; });
         require(std::get<std::vector<int64_t>>(*graph.getOperation(*update).attr("indexCounts")) ==
                 std::vector<int64_t>{2}, "constant OOB group was retained or mixed-rank write lost its coordinates");
         const auto missingRoot = graph.valueDef(graph.findValue("missing"));

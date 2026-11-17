@@ -30,8 +30,9 @@ PyObject* py_session_semantic_snapshot(PyObject*, PyObject* args, PyObject* kwar
     PyObject* capsule = nullptr;
     PyObject* detailIds = Py_None;
     const char *designKey = nullptr, *output = nullptr, *top = nullptr, *stage = "snapshot";
-    static const char* names[] = {"session", "design", "output", "top", "stage", "detail_node_ids", nullptr};
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|zsO", const_cast<char**>(names), &capsule, &designKey, &output, &top, &stage, &detailIds)) return nullptr;
+    int emitSerializationIdMap = 0;
+    static const char* names[] = {"session", "design", "output", "top", "stage", "detail_node_ids", "emit_serialization_id_map", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|zsOp", const_cast<char**>(names), &capsule, &designKey, &output, &top, &stage, &detailIds, &emitSerializationIdMap)) return nullptr;
     auto* session = getSessionHandle(capsule);
     if (!session) return nullptr;
     auto* graph = exchangeGraph(*session, designKey, top);
@@ -59,7 +60,7 @@ PyObject* py_session_semantic_snapshot(PyObject*, PyObject* args, PyObject* kwar
                 selected.push_back(static_cast<wolvrix::lib::grh::SemanticId>(id));
             }
         }
-        wolvrix::lib::grh::writeSemanticSnapshot(*graph, output, {}, stage, selected);
+        wolvrix::lib::grh::writeSemanticSnapshot(*graph, output, {}, stage, selected, emitSerializationIdMap != 0);
         return Py_BuildValue("{s:O,s:s,s:s}", "success", Py_True, "output", output, "graph", graph->symbol().c_str());
     } catch (const std::exception& error) { return exchangeError(error); }
 }

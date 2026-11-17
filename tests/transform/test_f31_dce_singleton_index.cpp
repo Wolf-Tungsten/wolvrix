@@ -1,4 +1,4 @@
-#include "core/array_update.hpp"
+#include "core/comb_array_update.hpp"
 #include "core/semantic_exchange.hpp"
 #include "core/transform.hpp"
 #include "transform/dead_code_elim.hpp"
@@ -83,8 +83,8 @@ struct Fixture {
     }
 
     ValueId update(ValueId base, ValueId enable, ValueId index, ValueId data, const char *name) {
-        const auto value = graph.createArrayUpdate(base,
-            std::array{ArrayUpdateEntry{enable, std::array{index}, data}});
+        const auto value = graph.createCombArrayUpdate(base,
+            std::array{CombArrayUpdateEntry{enable, std::array{index}, data}});
         own(name, value);
         graph.bindOutputPort(name, value);
         return value;
@@ -131,11 +131,11 @@ bool dce(Fixture &fixture) {
     require(fixture.graph.validateUseLists().empty(), "operand/user lists are inconsistent");
     require(fixture.graph.validateSemanticTree().empty(), "SemanticTree is inconsistent");
     for (const auto operation : fixture.graph.operations()) {
-        if (fixture.graph.opKind(operation) != OperationKind::kArrayUpdate) continue;
-        require(verifyArrayUpdate(fixture.graph, operation).empty(), "ArrayUpdate became malformed");
+        if (fixture.graph.opKind(operation) != OperationKind::kCombArrayUpdate) continue;
+        require(verifyCombArrayUpdate(fixture.graph, operation).empty(), "CombArrayUpdate became malformed");
         for (const auto operand : fixture.graph.opOperands(operation))
             require(fixture.graph.valueDef(operand).valid() || fixture.graph.valueIsInput(operand),
-                    "a live ArrayUpdate operand lost its definition");
+                    "a live CombArrayUpdate operand lost its definition");
     }
     return result.changed;
 }
@@ -198,11 +198,11 @@ void provenZeroAndSharedPlaceholders() {
         require(graph.valueLogicalType(replacement) == typeBefore &&
                 graph.valueLogicalType(graph.opOperands(graph.valueDef(outWide))[2]) == wideTypeBefore,
                 "zero replacement changed the actual index LogicalType");
-        const ArrayUpdateView update(graph, operation);
+        const CombArrayUpdateView update(graph, operation);
         require(update.size() == 1 && (*update.begin()).indices.size() == 1 &&
                 graph.valueLogicalType(update.base()) == baseTypeBefore &&
                 graph.valueLogicalType(outA) == resultTypeBefore,
-                "singleton repair changed ArrayUpdate dimensions or operand layout");
+                "singleton repair changed CombArrayUpdate dimensions or operand layout");
         require(graph.valueSemanticIds(replacement).empty() &&
                 graph.opOperands(graph.valueDef(outB))[2] == replacement &&
                 graph.opOperands(graph.valueDef(outWide))[2] != replacement,
@@ -246,7 +246,7 @@ void unknownAndNonSingletonIndices(const char *name, const char *literal, int64_
     const std::vector<Inputs> samples{{}};
     const auto expected = observations(graph, samples);
     dce(fixture);
-    require(graph.opKind(operation) == OperationKind::kArrayUpdate &&
+    require(graph.opKind(operation) == OperationKind::kCombArrayUpdate &&
             graph.opOperands(operation)[2] == index && alive(graph, index) &&
             graph.semanticTree()->contains(indexOwner),
             "an unknown or non-singleton address was replaced by zero");

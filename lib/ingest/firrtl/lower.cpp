@@ -1,5 +1,5 @@
 #include "semantic.hpp"
-#include "core/array_update.hpp"
+#include "core/comb_array_update.hpp"
 #include "core/state.hpp"
 #include "slang/util/SmallVector.h"
 
@@ -736,7 +736,7 @@ void Lowerer::finishUpdates() {
         SemanticScope scope(currentSemantic_, driver->semantic);
         const auto publish = [&](const std::vector<ValueId>& operands) {
             if (updates.indexCounts.empty()) return operands.front();
-            std::vector<grh::ArrayUpdateEntry> entries;
+            std::vector<grh::CombArrayUpdateEntry> entries;
             entries.reserve(updates.indexCounts.size());
             std::size_t offset = 1;
             for (const auto count : updates.indexCounts) {
@@ -745,7 +745,7 @@ void Lowerer::finishUpdates() {
                                    operands[offset + rank + 1]});
                 offset += rank + 2;
             }
-            const auto value = graph_.createArrayUpdate(operands.front(), entries);
+            const auto value = graph_.createCombArrayUpdate(operands.front(), entries);
             const auto operation = graph_.valueDef(value);
             graph_.setOpAndValueSrcLocView(operation, value, location(updates.range));
             setOpSemantic(operation);

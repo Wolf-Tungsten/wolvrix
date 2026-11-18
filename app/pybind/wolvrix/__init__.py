@@ -500,6 +500,55 @@ def list_passes() -> list[str]:
     return list(_native.list_passes())
 
 
+def _run_pass_batch(
+    sessions,
+    name: str,
+    *,
+    design: str,
+    timing_output: str,
+    stage_events: str,
+    run_id: str,
+    logical_instance: str,
+    keep_declared_symbols: bool = False,
+    **named_args,
+) -> list[dict]:
+    members = list(sessions)
+    if not 1 <= len(members) <= 256:
+        raise ValueError("F33 batch requires 1..256 sessions")
+    if any(not isinstance(member, Session) for member in members):
+        raise TypeError("F33 batch members must be Session objects")
+    if len({id(member) for member in members}) != len(members):
+        raise ValueError("F33 batch sessions must be distinct")
+    for member in members:
+        member._ensure_open()
+    if len({id(member._capsule) for member in members}) != len(members):
+        raise ValueError("F33 batch native sessions must be distinct")
+    canonical_name, pass_args = _compile_run_pass(name, [], named_args)
+    expected = {"constant-analysis": "constant-analysis#0", "dead-code-elim": "dead-code-elim#2"}
+    if expected.get(canonical_name) != logical_instance:
+        raise ValueError("F33 batch pass and logical_instance do not match")
+    if any(not isinstance(value, str) or not value for value in
+           (design, timing_output, stage_events, run_id)):
+        raise ValueError("F33 batch design and evidence identities must be non-empty strings")
+    if timing_output == stage_events:
+        raise ValueError("F33 batch timing and event paths must differ")
+    if type(keep_declared_symbols) is not bool:
+        raise TypeError("keep_declared_symbols must be bool")
+    log_level = members[0]._log_level
+    if any(member._log_level != log_level for member in members):
+        raise ValueError("F33 batch sessions must use the same log level")
+    success, changed, diagnostics = _native.session_run_pass_batch(
+        [member._capsule for member in members], canonical_name, design,
+        args=pass_args, keep_declared_symbols=keep_declared_symbols,
+        log_level=log_level, timing_output=timing_output, stage_events=stage_events,
+        run_id=run_id, logical_instance=logical_instance,
+    )
+    result = list(diagnostics or [])
+    result.append({"action": "run_pass_batch", "success": bool(success), "changed": bool(changed),
+                   "name": canonical_name, "design": design, "batch_count": len(members)})
+    return result
+
+
 def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tuple[str, list[str]]:
     canonical_name = _canonical_pass_name(name)
     compiled = list(args)
@@ -523,6 +572,15 @@ def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tupl
             if value is not None:
                 compiled.extend(["-" + key.replace("_", "-"),
                                  str(int(value)) if isinstance(value, bool) else str(value)])
+        _ensure_no_extra_named(canonical_name, local)
+    elif canonical_name == "dead-code-elim":
+        local = dict(named)
+        value = local.pop("drop_disabled_firrtl_assertions", None)
+        if value is not None:
+            if type(value) is not bool:
+                raise TypeError("drop_disabled_firrtl_assertions must be bool")
+            if value:
+                compiled.append("-drop-disabled-firrtl-assertions")
         _ensure_no_extra_named(canonical_name, local)
     elif canonical_name == "simplify":
         compiled.extend(_compile_simplify_kwargs(named))
@@ -560,7 +618,7 @@ _GRHSIM_PASS_OPTIONS = {
     "expr-opt": ("top", "semantics"),
     "used-bits": ("top", "semantics"),
     "split-nodes": ("top", "semantics"),
-    "constant-analysis": ("top",),
+    "constant-analysis": ("top", "semantics"),
     "alias-analysis": ("top",),
     "pattern-detect": ("top",),
     "common-expr": ("top",),

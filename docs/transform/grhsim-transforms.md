@@ -34,7 +34,7 @@ dead-code-elim (keep_declared_symbols=false)
 | `expr-opt` | `-top`, `-semantics=2state|4state` | the unique top; 4state; declaration anchors off |
 | `used-bits` | `-top`, `-semantics=2state|4state` | the unique top; 4state; declaration anchors off |
 | `split-nodes` | `-top`, `-semantics=2state|4state` | the unique top; 4state; declaration anchors off |
-| `constant-analysis` | `-top` | the unique top; declaration anchors off |
+| `constant-analysis` | `-top`, `-semantics=2state|4state` | the unique top; 4state; declaration anchors off |
 | `alias-analysis` | `-top` | the unique top; declaration anchors off |
 | `pattern-detect` | `-top` | the unique top; declaration anchors off |
 | `comm-expr` | `-top` | the unique top; declaration anchors off |
@@ -216,8 +216,14 @@ roots and register-read partitions retain their normal inference.
 
 ## constant-analysis
 
-`constant-analysis` is the next standalone ordinary-GRH pass in the F23 flow.
-It walks the acyclic graph in producer order and evaluates pure logic
+`constant-analysis` is the standalone ordinary-GRH pass after the second
+explicit DCE. It supports the current SemanticTree/SemanticNode and
+`kCombArrayUpdate` contracts; the annotated production flow stops after its
+following third DCE. AliasAnalysis and later passes remain unsupported for
+that graph contract. This F33 support does not assert full-graph equivalence
+or formal performance acceptance.
+
+The pass walks the acyclic graph in producer order and evaluates pure logic
 expressions whose operands are already represented by constants. Supported
 arithmetic, comparisons, logic, mux, concatenation, replication and slice
 operations are rewritten in place as `kConstant` while
@@ -225,6 +231,43 @@ retaining the result identity and source metadata. Division and modulo by a
 proven-zero divisor are left unchanged so the existing runtime contract is
 preserved. Pure system functions supported by the shared evaluator (such as
 `clog2`) are folded; sampled or effectful system functions stay opaque.
+
+`-semantics=2state` interprets each X/Z literal bit as zero before the relevant
+evaluation step, while retaining the original value type and source identity.
+The default `4state` path retains conservative unknown-bit behavior. The Python
+API accepts `top=...` and `semantics='2state'|'4state'`; unknown named options
+still fail. Muxes with equal-width constant arms and identical bit patterns
+fold even when the selector is dynamic. Binary identities simplify
+`x | 0`, `x & all_ones`, and the unsigned one-bit `mux(c, 1, 0)` to
+assigns when the operand and result types match exactly. These rewrites keep
+the live operand's source slot. Other local facts include and-zero/or-ones,
+binary multiply-zero, and proven unsigned comparisons.
+
+Array analysis preserves shape and ordered last-writer priority. It can prove
+whole arrays or individual static/suffix regions, and invalidates regions that
+may be changed by unresolved enable/index inputs. For example,
+`r = update(base, enable=1, index=1, data=7; enable=1, index=1, data=9)` proves
+`r[1] == 9`; other elements still depend on `base`. Constant rewriting retains
+the same result op/value identity and the exact remaining Node owners/source
+bindings. It does not copy operand owners onto the output merely because they
+share a constant value.
+
+State and FIRRTL memory-tagged storage use an initialized invariant: the
+initial value must be proved and every possible writer must preserve it,
+including enables, holds, ordered masks, addresses, events and reset behavior.
+For a cell initialized to zero, a conditional zero write preserves the
+invariant even before the first edge; a conditional write of seven does not.
+A reset returning a changing register to its initial value also does not
+prove that register constant. Read-enable/latency pipeline state and sampled
+effects retain their normal behavior.
+
+The proof currently covers whole storage, so one changing array row can block
+proof of other constant rows. Every writer is checked separately; guaranteed
+cross-writer overwrites are not inferred. Random/readmem initialization,
+uncovered rows, unresolved external calls and raw non-lowered memory ops are
+not folded by this proof. GSIM's same-write-payload constantMemory heuristic
+does not supply the missing initialization proof and is recorded as a policy
+difference rather than adopted as an oracle.
 
 Producer order uses a Kahn traversal with a dense pending-input counter per
 operation. It counts each operand use whose value has a producer, then
@@ -237,8 +280,28 @@ The pass does not remove dead operations, run `simplify`, or reclaim
 SemanticTree rows. A following explicit `dead-code-elim` owns that liveness
 boundary; this keeps constant propagation independently measurable and lets
 callers choose declaration retention explicitly. It requires an unpartitioned
-ordinary GRH graph and accepts only `-top=<graph>` when a design has more than
-one top graph.
+ordinary GRH graph; use `-top=<graph>` when a design has more than one top
+graph and choose the explicit semantics option above. Declarations, writers
+and effects remain present after constant propagation; the explicit DCE owns
+their liveness boundary.
+
+F33 validation includes independent integer/array/event oracles, multiple
+owners/results, overlapping/disjoint two-port masks and reset-priority
+negatives. A real FIRRTL fixture exercises the accepted prefix and a ten-step
+state/memory trace with Node annotations both enabled and disabled. The local
+native suites and two paired batch16 fixtures pass; this is bounded behavior
+evidence, not a full-chip conclusion. The full plan and current limits are in
+[the F33 implementation record](../../../pdocs/firrtl-ingest/F33-constant-analysis-dce-alignment-plan.md).
+
+Functional paired captures use an external supervisor with a locked budget of
+twice each matched three-sample GSIM median. Independent fresh graphs are
+constructed through Q0 before calibration timing. The private Python
+`_run_pass_batch` entry compiles options and prepares normal native managers
+before the native start event, runs each independent graph once, then emits
+end before timing/diagnostic serialization. It preserves normal verification,
+retention and Node maintenance. Timeouts remain failed evidence and trigger
+optimization; they are not retried unchanged with a larger budget. Formal
+performance acceptance remains a later, separate stage.
 
 ## alias-analysis
 

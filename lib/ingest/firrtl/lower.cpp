@@ -1235,7 +1235,17 @@ void Lowerer::effects() {
         graph_.setAttr(task, "firrtl.clockOperand", static_cast<int64_t>(graph_.opOperands(task).size() - 1));
         graph_.setAttr(task, "name", name); graph_.setAttr(task, "eventEdge", std::vector<std::string>{"posedge"});
         graph_.setAttr(task, "procKind", std::string("always")); graph_.setAttr(task, "hasTiming", true);
-        graph_.setAttr(task, "firrtl.effectKind", std::string(statement.kind == StmtKind::Cover ? "cover-hit" : verification ? "assert" : statement.kind == StmtKind::Stop ? "stop" : "printf"));
+        const auto effectKind = statement.kind == StmtKind::Cover ? "cover-hit" :
+            statement.kind == StmtKind::Assume ? "assume" :
+            verification ? "assert" : statement.kind == StmtKind::Stop ? "stop" : "printf";
+        graph_.setAttr(task, "firrtl.effectKind", std::string(effectKind));
+        if (statement.kind == StmtKind::Assert || statement.kind == StmtKind::Assume ||
+            statement.kind == StmtKind::Cover || statement.kind == StmtKind::Intrinsic) {
+            const auto statementKind = statement.kind == StmtKind::Assert ? "assert" :
+                statement.kind == StmtKind::Assume ? "assume" :
+                statement.kind == StmtKind::Cover ? "cover" : "intrinsic";
+            graph_.setAttr(task, "firrtl.statementKind", std::string(statementKind));
+        }
         graph_.setAttr(task, "firrtl.effectLabel", std::string(statement.name)); graph_.setOpSrcLocView(task, location(statement.range));
         // Keep the originating FIRRTL statement line as a stable cross-tool
         // identity. GSIM uses this same parser line for ASSERT_/PRINTF_/STOP_

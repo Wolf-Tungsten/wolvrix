@@ -12,6 +12,7 @@ namespace wolvrix::lib::transform
         std::size_t sampleLimit = 16;
         std::string traceSemanticNodes;
         std::string traceInputSha256;
+        bool dropDisabledFirrtlAssertions = false;
     };
 
     class DeadCodeElimPass : public Pass

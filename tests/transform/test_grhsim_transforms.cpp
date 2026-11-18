@@ -418,7 +418,34 @@ void testF24UsedBitsPreservesFourStateArithmetic() {
 }
 
 void testGrhToGrhsimSemanticTree() {
-    for (const std::string name : {"constant-analysis",
+    {
+        Builder b;
+        const auto zero = b.constant(8, "8'h00"), input = b.input("input", 8);
+        const auto value = b.compute(OperationKind::kAnd, b.type(8), {input, zero});
+        b.output("out", value);
+        auto& tree = b.graph.getOrCreateSemanticTree("unit.fir", "Circuit", "top");
+        const auto node = b.graph.addSemanticNode({0, tree.root(), "out", {b.graph.valueDef(value)}, {value}});
+        grh::SemanticBinding binding;
+        binding.semantic = node;
+        binding.value = value;
+        binding.sourceWidth = 8;
+        b.graph.addSemanticBinding(binding);
+        const auto operation = b.graph.valueDef(value);
+        const auto state = b.graph.semanticNodeState(node);
+        const auto opCount = b.graph.operations().size();
+        std::string error;
+        auto pass = transform::makePass("constant-analysis", {}, error);
+        require(bool(pass) && error.empty(), "missing constant-analysis factory");
+        require(run(b.design, std::move(pass)), "constant-analysis rejected supported F28 Nodes");
+        require(b.graph.opKind(operation) == OperationKind::kConstant &&
+                b.graph.operations().size() == opCount && b.graph.semanticNodeState(node) == state &&
+                b.graph.semanticBindings().size() == 1 && b.graph.semanticBindings().front() == binding,
+                "constant-analysis changed result identity, source binding or performed hidden DCE");
+        grhsim_test::Oracle oracle(b.graph);
+        require(slang::SVInt::fromString(oracle.eval({{"input", 123}}).outputs.at("out")).as<uint64_t>() == 0,
+                "constant-analysis failed independent and-zero result");
+    }
+    for (const std::string name : {
             "alias-analysis", "pattern-detect", "common-expr", "grh-to-grhsim",
             "simplify"}) {
         Builder b;

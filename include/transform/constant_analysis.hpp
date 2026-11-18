@@ -7,6 +7,7 @@ namespace wolvrix::lib::transform {
 
 struct ConstantAnalysisOptions {
     std::string top;
+    bool twoState = false;
 };
 
 // Propagate values that are provably constant through pure ordinary-GRH

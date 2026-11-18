@@ -100,6 +100,8 @@ static PyMethodDef WolvrixMethods[] = {
      "session_clone_design(session, design, out_design, replace=False) -> (success, diagnostics)"},
     {"session_run_pass", reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_run_pass), METH_VARARGS | METH_KEYWORDS,
      "session_run_pass(session, name, design, args=None, dryrun=False, log_level='warn') -> (success, changed, diagnostics)"},
+    {"session_run_pass_batch", reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_run_pass_batch), METH_VARARGS | METH_KEYWORDS,
+     "Run one F33 pass on independent sessions under an aggregate native timer."},
     {"session_store_json", reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_store_json), METH_VARARGS | METH_KEYWORDS,
      "session_store_json(session, design, output, mode='pretty-compact', top=None) -> (success, diagnostics)"},
     {"session_store_text", reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_store_text), METH_VARARGS | METH_KEYWORDS,

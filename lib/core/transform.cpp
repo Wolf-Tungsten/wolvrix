@@ -53,7 +53,7 @@ namespace wolvrix::lib::transform
         {
             return pass == "xmr-resolve" || pass == "hier-flatten" ||
                 pass == "comb-loop-elim" || pass == "split-static-array" || pass == "dead-code-elim" ||
-                pass == "expr-opt" || pass == "used-bits" || pass == "split-nodes" || pass == "grh.verify" ||
+                pass == "expr-opt" || pass == "used-bits" || pass == "split-nodes" || pass == "constant-analysis" || pass == "grh.verify" ||
                 pass == "stats" || pass == "memory-init-check" || pass == "multidriven-guard";
         }
 
@@ -62,11 +62,11 @@ namespace wolvrix::lib::transform
             if (supportsSemanticNodes(pass)) return {};
             if (graph.semanticTree())
                 return "F28 SemanticTree Node membership is not supported by pass " + std::string(pass) +
-                    "; supported transformation boundary ends at the second dead-code-elim (F32)";
+                    "; supported transformation boundary ends at the third dead-code-elim (F33)";
             for (const auto operation : graph.operations())
                 if (graph.opKind(operation) == grh::OperationKind::kCombArrayUpdate)
                     return "F30 kCombArrayUpdate is not supported by pass " + std::string(pass) +
-                        "; supported transformation boundary ends at the second dead-code-elim (F32)";
+                        "; supported transformation boundary ends at the third dead-code-elim (F33)";
             return {};
         }
 
@@ -882,14 +882,14 @@ namespace wolvrix::lib::transform
             for (const auto argument : args)
             {
                 if (argument.starts_with("-top=")) top = argument.substr(5);
-                else if ((normalized == "expr-opt" || normalized == "used-bits" || normalized == "split-nodes") && argument == "-semantics=2state") twoState = true;
-                else if ((normalized == "expr-opt" || normalized == "used-bits" || normalized == "split-nodes") && argument == "-semantics=4state") twoState = false;
+                else if ((normalized == "expr-opt" || normalized == "used-bits" || normalized == "split-nodes" || normalized == "constant-analysis") && argument == "-semantics=2state") twoState = true;
+                else if ((normalized == "expr-opt" || normalized == "used-bits" || normalized == "split-nodes" || normalized == "constant-analysis") && argument == "-semantics=4state") twoState = false;
                 else { error = "Unknown " + normalized + " option: " + std::string(argument); return nullptr; }
             }
             if (normalized == "expr-opt") return std::make_unique<grhsim::ExprOptPass>(grhsim::ExprOptOptions{top, twoState});
             if (normalized == "used-bits") return std::make_unique<grhsim::UsedBitsPass>(grhsim::UsedBitsOptions{top, twoState});
             if (normalized == "split-nodes") return std::make_unique<SplitNodesPass>(SplitNodesOptions{top, twoState});
-            if (normalized == "constant-analysis") return std::make_unique<ConstantAnalysisPass>(ConstantAnalysisOptions{top});
+            if (normalized == "constant-analysis") return std::make_unique<ConstantAnalysisPass>(ConstantAnalysisOptions{top, twoState});
             if (normalized == "alias-analysis") return std::make_unique<AliasAnalysisPass>(AliasAnalysisOptions{top});
             if (normalized == "pattern-detect") return std::make_unique<PatternDetectPass>(PatternDetectOptions{top});
             if (normalized == "common-expr") return std::make_unique<CommonExprPass>(CommonExprOptions{top});
@@ -1649,6 +1649,10 @@ namespace wolvrix::lib::transform
                         error = "invalid -sample-limit value";
                         return nullptr;
                     }
+                }
+                else if (arg == "-drop-disabled-firrtl-assertions")
+                {
+                    options.dropDisabledFirrtlAssertions = true;
                 }
                 else
                 {

@@ -69,10 +69,11 @@ void pipeline(bool annotations) {
         if (annotations) grh::writeSemanticSnapshot(graph, directory / ("P" + std::to_string(stage)), {},
                                                      "P" + std::to_string(stage));
     }
-    // The migration stops here. Later passes must still reject before mutation.
+    // F32's snapshot still stops here; the first unsupported F33 successor
+    // must reject before mutation.
     const auto stamp = transform::DesignStamp::capture(graph);
     std::string error;
-    auto later = transform::makePass("constant-analysis", {}, error);
+    auto later = transform::makePass("alias-analysis", {}, error);
     transform::PassManager manager;
     manager.addPass(std::move(later));
     transform::PassDiagnostics diagnostics;

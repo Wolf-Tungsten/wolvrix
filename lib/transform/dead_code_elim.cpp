@@ -187,6 +187,26 @@ namespace wolvrix::lib::transform
             }
         }
 
+        bool isDisabledFirrtlAssertion(const grh::Graph &graph, OperationId operation,
+                                       OperationKind kind, std::span<const ValueId> operands,
+                                       std::span<const ValueId> results, bool enabled)
+        {
+            if (!enabled || kind != OperationKind::kSystemTask || operands.empty() || !results.empty())
+                return false;
+            const auto effectKind = graph.opAttrRange(operation).find("firrtl.effectKind");
+            const auto effectName = effectKind ? effectKind->value().get<std::string>() : std::nullopt;
+            if (!effectName || *effectName != "assert") return false;
+            const auto statementKind = graph.opAttrRange(operation).find("firrtl.statementKind");
+            const auto statementName = statementKind ? statementKind->value().get<std::string>() : std::nullopt;
+            if (!statementName || *statementName != "assert") return false;
+            const auto enable = operands.front();
+            if (!enable.valid() || graph.valueType(enable) != grh::ValueType::Logic ||
+                graph.valueWidth(enable) != 1 || graph.valueSigned(enable) ||
+                !graph.valueShape(enable).empty())
+                return false;
+            return detail::constantIndex(graph, enable) == 0;
+        }
+
         bool isStateDeclOp(OperationKind kind)
         {
             switch (kind)
@@ -1150,6 +1170,9 @@ namespace wolvrix::lib::transform
             {
                 if (isObservableBoundaryOp(info.kind))
                 {
+                    if (isDisabledFirrtlAssertion(graph, info.id, info.kind, info.operands,
+                                                  info.results, options_.dropDisabledFirrtlAssertions))
+                        continue;
                     const uint32_t rootMask = rootMaskForObservableBoundaryOp(info.kind);
                     if (rootMask != 0)
                     {

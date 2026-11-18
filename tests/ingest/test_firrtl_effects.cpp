@@ -1,5 +1,7 @@
 #include "firrtl_emit_fixture.hpp"
 
+#include <set>
+
 namespace {
 using namespace firrtl_test;
 void annotations() {
@@ -215,9 +217,17 @@ void ordered(const std::filesystem::path& output) {
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
     std::size_t tasks = 0;
-    for (const auto op : restored.findGraph("top")->operations())
-        if (restored.findGraph("top")->opKind(op) == OperationKind::kSystemTask) ++tasks;
+    std::set<std::string> statementKinds;
+    for (const auto op : restored.findGraph("top")->operations()) {
+        const auto* graph = restored.findGraph("top");
+        if (graph->opKind(op) != OperationKind::kSystemTask) continue;
+        ++tasks;
+        const auto kind = graph->getOperation(op).attr("firrtl.statementKind");
+        if (kind) statementKinds.emplace(std::get<std::string>(*kind));
+    }
     require(tasks == 6, "effects lost during JSON round trip");
+    require(statementKinds == std::set<std::string>{"assert", "assume", "cover", "intrinsic"},
+        "FIRRTL effect source statement kinds were not preserved");
     generate(restored, output / "ordered", R"CPP(#include "model/grhsim_top.hpp"
 #include <iostream>
 #include <sstream>

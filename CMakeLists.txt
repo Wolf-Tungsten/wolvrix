@@ -165,6 +165,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/alias_analysis.cpp
     lib/transform/common_expr.cpp
     lib/transform/constant_analysis.cpp
+    lib/transform/constant_state.cpp
     lib/transform/pattern_detect.cpp
     lib/transform/hier_flatten.cpp
     lib/transform/instance_inline.cpp
@@ -528,6 +529,20 @@ target_compile_definitions(transform-f32-pipeline PRIVATE
     WOLVRIX_F32_PIPELINE_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f32-pipeline.fir"
     WOLVRIX_F32_PIPELINE_OUTPUT="${WOLF_SV_TEST_ARTIFACT_DIR}/f32-pipeline")
 register_test_exe(transform-f32-pipeline)
+
+add_executable(transform-f33-constant-analysis tests/transform/test_f33_constant_analysis.cpp)
+target_link_libraries(transform-f33-constant-analysis PRIVATE wolvrix-lib)
+register_test_exe(transform-f33-constant-analysis)
+
+add_executable(transform-f33-constant-state tests/transform/test_f33_constant_state.cpp)
+target_link_libraries(transform-f33-constant-state PRIVATE wolvrix-lib)
+register_test_exe(transform-f33-constant-state)
+
+add_executable(transform-f33-pipeline tests/transform/test_f33_pipeline.cpp)
+target_link_libraries(transform-f33-pipeline PRIVATE wolvrix-lib)
+target_compile_definitions(transform-f33-pipeline PRIVATE
+    WOLVRIX_F33_PIPELINE_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f33-state-memory.fir")
+register_test_exe(transform-f33-pipeline)
 
 # core: toposort
 add_executable(core-toposort

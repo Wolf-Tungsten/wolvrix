@@ -29,6 +29,7 @@ with wolvrix.Session() as sess:
 
 | Pass | Purpose | Typical Use |
 | --- | --- | --- |
+| [`accumulate-sink`](accumulate-sink.md) | find print-only accumulators and audit, drop or bank them | single-model XiangShan GrhSIM defaults to bank mode with waveforms off |
 | [`blackbox-guard`](blackbox-guard.md) | Create stub graphs for unresolved black boxes | importing incomplete designs |
 | [`activity-schedule`](activity-schedule.md) | build GrhSIM activity supernode schedule data | GrhSIM emit and schedule analysis |
 | [`comb-loop-elim`](comb-loop-elim.md) | detect and optionally repair combinational loops | loop cleanup and diagnostics |

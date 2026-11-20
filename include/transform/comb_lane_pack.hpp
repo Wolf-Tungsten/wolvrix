@@ -40,6 +40,9 @@ namespace wolvrix::lib::transform
         bool enableDeclaredRoots = true;
         bool enableStorageDataRoots = true;
         bool enableMux = true;
+        // Leave the write data of accumulate-sink registers unpacked so that
+        // accumulate-sink can still rewrite them after simplification.
+        bool skipAccumulateSinks = false;
         std::string outputKey;
     };
 

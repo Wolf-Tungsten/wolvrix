@@ -1,5 +1,6 @@
 #include "core/transform.hpp"
 
+#include "transform/accumulate_sink.hpp"
 #include "transform/activity_schedule.hpp"
 #include "transform/blackbox_guard.hpp"
 #include "transform/comb_lane_pack.hpp"
@@ -414,6 +415,7 @@ namespace wolvrix::lib::transform
     std::vector<std::string> availableTransformPasses()
     {
         return {
+            "accumulate-sink",
             "blackbox-guard",
             "comb-lane-pack",
             "comb-loop-elim",
@@ -470,6 +472,35 @@ namespace wolvrix::lib::transform
                 return nullptr;
             }
             return std::make_unique<BlackboxGuardPass>();
+        }
+        if (normalized == "accumulate-sink")
+        {
+            AccumulateSinkOptions options;
+            for (const std::string_view arg : args)
+            {
+                if (arg == "-mode=audit")
+                {
+                    options.mode = AccumulateSinkOptions::Mode::Audit;
+                }
+                else if (arg == "-mode=drop")
+                {
+                    options.mode = AccumulateSinkOptions::Mode::Drop;
+                }
+                else if (arg == "-mode=bank")
+                {
+                    options.mode = AccumulateSinkOptions::Mode::Bank;
+                }
+                else if (arg.starts_with("-report="))
+                {
+                    options.reportPath = std::string(arg.substr(std::string_view("-report=").size()));
+                }
+                else
+                {
+                    error = "unknown accumulate-sink option";
+                    return nullptr;
+                }
+            }
+            return std::make_unique<AccumulateSinkPass>(options);
         }
         if (normalized == "comb-lane-pack")
         {
@@ -713,6 +744,13 @@ namespace wolvrix::lib::transform
                 else if (arg == "-enable-mux")
                 {
                     if (!parseBoolArg("-enable-mux", options.enableMux))
+                    {
+                        return nullptr;
+                    }
+                }
+                else if (arg == "-skip-accumulate-sinks")
+                {
+                    if (!parseBoolArg("-skip-accumulate-sinks", options.skipAccumulateSinks))
                     {
                         return nullptr;
                     }

@@ -4262,6 +4262,29 @@ namespace wolvrix::lib::emit
             bool isMemoryFill = false;
         };
 
+        // One register of the accumulate bank. At its event the register becomes
+        // `clear ? constant : register + increment`; nothing is notified.
+        struct AccumulateBankEntry
+        {
+            OperationId opId;
+            std::string symbol;
+            ValueId clear;
+            ValueId increment;
+            std::string clearLiteral;
+            std::string eventKey;
+        };
+
+        // Rows [begin, end) share one event and are updated where `anchorOp`
+        // sits in the commit schedule.
+        struct AccumulateBankSection
+        {
+            std::size_t begin = 0;
+            std::size_t end = 0;
+            OperationId anchorOp;
+        };
+
+        inline constexpr std::string_view kAccumulateBankGroup = "grhsim_accumulate_bank";
+
         struct MemoryRowReaderActivationDecl
         {
             std::string symbol;
@@ -4774,6 +4797,17 @@ namespace wolvrix::lib::emit
             std::unordered_map<OperationId, std::string, OperationIdHash> regToMemIntentConcatGroupByOp;
             std::unordered_map<OperationId, std::string, OperationIdHash> regToMemIntentReadGroupByOp;
             std::unordered_set<OperationId, OperationIdHash> regToMemIntentBypassOps;
+            // Accumulate bank rows in storage order, their sections, and the
+            // operations that are not emitted where they are scheduled: the
+            // accumulate write ports, the read ports of banked registers and
+            // the operations a system task evaluates on demand.
+            std::vector<AccumulateBankEntry> accumulateBank;
+            std::vector<AccumulateBankSection> accumulateSections;
+            std::unordered_map<std::string, std::size_t> accumulateRowBySymbol;
+            std::unordered_map<OperationId, std::size_t, OperationIdHash> accumulateSectionByAnchor;
+            std::unordered_set<OperationId, OperationIdHash> accumulateBypassOps;
+            std::unordered_map<ValueId, std::string, ValueIdHash> accumulateInlineExprByValue;
+            std::size_t accumulateIncrementSlotBase = kInvalidIndex;
             std::unordered_map<std::string, std::vector<uint32_t>> stateHeadSupernodesBySymbol;
             std::unordered_map<std::string, std::size_t> stateWriteCountBySymbol;
             std::unordered_map<std::string, std::size_t> memoryRowReaderActivationBySymbol;
@@ -6469,6 +6503,29 @@ namespace wolvrix::lib::emit
             }
         }
 
+        // Accumulate bank increments take a contiguous run of 64-bit value
+        // slots in bank row order, so that one loop adds a run of slots to a
+        // run of bank rows. Call right after the slot counters are reset.
+        void assignAccumulateIncrementSlots(EmitModel &model)
+        {
+            model.accumulateIncrementSlotBase = kInvalidIndex;
+            if (model.accumulateBank.empty())
+            {
+                return;
+            }
+            const ValueSlotScalarKind kind = ValueSlotScalarKind::kU64;
+            const std::size_t kindIndex = static_cast<std::size_t>(kind);
+            model.accumulateIncrementSlotBase = model.valueScalarSlotCounts[kindIndex];
+            for (const AccumulateBankEntry &entry : model.accumulateBank)
+            {
+                const std::size_t slotIndex = model.valueScalarSlotCounts[kindIndex]++;
+                model.valueScalarSlotByValue.emplace(entry.increment,
+                                                     ValueScalarSlotRef{.kind = kind, .slotIndex = slotIndex});
+                model.valueFieldByValue.emplace(entry.increment,
+                                                valueScalarSlotRefExpr(kind, std::to_string(slotIndex)));
+            }
+        }
+
         void rebuildMixedLogicStorage(const Graph &graph,
                                       std::span<const OrderedLogicStorageEntry> orderedEntries,
                                       EmitModel &model)
@@ -6489,6 +6546,7 @@ namespace wolvrix::lib::emit
             model.valueStringSlotCount = 0;
             model.stateLogicScalarSlotCounts = {};
             model.stateLogicWideSlotCountsByWords.clear();
+            assignAccumulateIncrementSlots(model);
 
             std::size_t stateLogicStorageOffset = 0;
             for (const OrderedLogicStorageEntry &entry : orderedEntries)
@@ -6527,6 +6585,10 @@ namespace wolvrix::lib::emit
 
                 const ValueId valueId = entry.valueId;
                 if (!model.materializedValues.contains(valueId) || graph.valueType(valueId) != ValueType::Logic)
+                {
+                    continue;
+                }
+                if (!model.accumulateBank.empty() && model.valueScalarSlotByValue.contains(valueId))
                 {
                     continue;
                 }
@@ -6649,6 +6711,7 @@ namespace wolvrix::lib::emit
             model.valueWideSlotCountsByWords.clear();
             model.valueRealSlotCount = 0;
             model.valueStringSlotCount = 0;
+            assignAccumulateIncrementSlots(model);
 
             for (ValueId valueId : orderedValues)
             {
@@ -6657,6 +6720,10 @@ namespace wolvrix::lib::emit
                     continue;
                 }
                 if (model.materializedValueAliasByValue.contains(valueId))
+                {
+                    continue;
+                }
+                if (!model.accumulateBank.empty() && model.valueScalarSlotByValue.contains(valueId))
                 {
                     continue;
                 }
@@ -11424,7 +11491,7 @@ namespace wolvrix::lib::emit
 
         bool isRegToMemIntentBypassOp(const EmitModel &model, OperationId opId) noexcept
         {
-            return model.regToMemIntentBypassOps.contains(opId);
+            return model.regToMemIntentBypassOps.contains(opId) || model.accumulateBypassOps.contains(opId);
         }
 
         struct RegToMemIntentConcatInfo
@@ -13162,6 +13229,197 @@ namespace wolvrix::lib::emit
                          graph.symbol().c_str(), model.directInvertedBoolStateValues.size(), rejectedNewReaders);
         }
 
+        // Collect the accumulate write ports, order the bank rows and mark the
+        // operations that the schedule bodies must not emit. Fails closed when
+        // the graph does not have the shape the accumulate-sink pass promises.
+        bool collectAccumulateBank(const Graph &graph, EmitModel &model, std::string &error)
+        {
+            model.accumulateBank.clear();
+            model.accumulateSections.clear();
+            model.accumulateRowBySymbol.clear();
+            model.accumulateSectionByAnchor.clear();
+            model.accumulateBypassOps.clear();
+            model.accumulateInlineExprByValue.clear();
+            model.accumulateIncrementSlotBase = kInvalidIndex;
+
+            std::unordered_set<ValueId, ValueIdHash> increments;
+            for (OperationId opId : graph.operations())
+            {
+                const Operation op = graph.getOperation(opId);
+                if (op.kind() != OperationKind::kRegisterWritePort ||
+                    !getAttribute<bool>(op, "accumulate").value_or(false))
+                {
+                    continue;
+                }
+                const auto symbol = getAttribute<std::string>(op, "regSymbol");
+                const auto edges =
+                    getAttribute<std::vector<std::string>>(op, "eventEdge").value_or(std::vector<std::string>{});
+                const auto operands = op.operands();
+                if (!symbol || edges.empty() || operands.size() != 3u + edges.size() || !op.results().empty())
+                {
+                    error = "malformed accumulate write port: " + std::string(op.symbolText());
+                    return false;
+                }
+                const ValueId clear = operands[0];
+                const ValueId increment = operands[1];
+                if (!clear.valid() || !increment.valid() || graph.valueWidth(clear) != 1 ||
+                    graph.valueType(increment) != ValueType::Logic || graph.valueWidth(increment) != 64 ||
+                    graph.valueSigned(increment) || !isConstLogicAllOnes(graph, operands[2], 64))
+                {
+                    error = "accumulate write port needs a 1-bit clear and a 64-bit unsigned increment: " + *symbol;
+                    return false;
+                }
+                const OperationId incrementDef = graph.valueDef(increment);
+                if (!incrementDef.valid() || graph.getOperation(incrementDef).kind() == OperationKind::kConstant ||
+                    isCommitPhaseOp(graph.getOperation(incrementDef)) || !increments.insert(increment).second ||
+                    graph.getValue(increment).users().size() != 1u)
+                {
+                    error = "accumulate increment must be a computed value used by one port only: " + *symbol;
+                    return false;
+                }
+                if (!model.accumulateRowBySymbol.emplace(*symbol, 0u).second)
+                {
+                    error = "register has more than one accumulate write port: " + *symbol;
+                    return false;
+                }
+                AccumulateBankEntry entry;
+                entry.opId = opId;
+                entry.symbol = *symbol;
+                entry.clear = clear;
+                entry.increment = increment;
+                entry.clearLiteral = getAttribute<std::string>(op, "accumulateClear").value_or(std::string());
+                for (std::size_t i = 0; i < edges.size(); ++i)
+                {
+                    const ValueId event = operands[3u + i];
+                    entry.eventKey += edges[i] + ":" + std::to_string(event.index) + "." +
+                                      std::to_string(event.generation) + ";";
+                }
+                if (constLogicValue(graph, clear, 1) == std::nullopt &&
+                    !logicLiteralToCppExpr(entry.clearLiteral, 64))
+                {
+                    error = "accumulate write port has a clear condition without a clear value: " + *symbol;
+                    return false;
+                }
+                model.accumulateBank.push_back(std::move(entry));
+            }
+            if (model.accumulateBank.empty())
+            {
+                return true;
+            }
+
+            // Group rows by event, then by clear logic; graph order otherwise.
+            std::stable_sort(model.accumulateBank.begin(), model.accumulateBank.end(),
+                             [](const AccumulateBankEntry &lhs, const AccumulateBankEntry &rhs) {
+                                 if (lhs.eventKey != rhs.eventKey)
+                                 {
+                                     return lhs.eventKey < rhs.eventKey;
+                                 }
+                                 if (lhs.clear != rhs.clear)
+                                 {
+                                     return lhs.clear.index != rhs.clear.index ? lhs.clear.index < rhs.clear.index
+                                                                               : lhs.clear.generation < rhs.clear.generation;
+                                 }
+                                 return lhs.clearLiteral < rhs.clearLiteral;
+                             });
+            for (std::size_t row = 0; row < model.accumulateBank.size(); ++row)
+            {
+                const AccumulateBankEntry &entry = model.accumulateBank[row];
+                model.accumulateRowBySymbol[entry.symbol] = row;
+                model.accumulateBypassOps.insert(entry.opId);
+                if (model.accumulateSections.empty() ||
+                    model.accumulateBank[model.accumulateSections.back().begin].eventKey != entry.eventKey)
+                {
+                    model.accumulateSections.push_back(
+                        AccumulateBankSection{.begin = row, .end = row + 1u, .anchorOp = entry.opId});
+                }
+                else
+                {
+                    model.accumulateSections.back().end = row + 1u;
+                }
+            }
+            for (std::size_t index = 0; index < model.accumulateSections.size(); ++index)
+            {
+                model.accumulateSectionByAnchor.emplace(model.accumulateSections[index].anchorOp, index);
+            }
+
+            for (OperationId opId : graph.operations())
+            {
+                const Operation op = graph.getOperation(opId);
+                if (op.kind() == OperationKind::kRegister)
+                {
+                    const std::string symbol(op.symbolText());
+                    if (model.accumulateRowBySymbol.contains(symbol) &&
+                        (getAttribute<int64_t>(op, "width").value_or(0) != 64 ||
+                         getAttribute<bool>(op, "isSigned").value_or(true) ||
+                         getAttribute<std::string>(op, "regToMem.intent.group")))
+                    {
+                        error = "accumulate bank register must be a plain 64-bit unsigned register: " + symbol;
+                        return false;
+                    }
+                    continue;
+                }
+                const auto symbol = getAttribute<std::string>(op, "regSymbol");
+                const bool banked = symbol && model.accumulateRowBySymbol.contains(*symbol);
+                if (op.kind() == OperationKind::kRegisterWritePort)
+                {
+                    if (banked && !model.accumulateBypassOps.contains(opId))
+                    {
+                        error = "accumulate bank register has a second write port: " + *symbol;
+                        return false;
+                    }
+                    continue;
+                }
+                const bool demand = getAttribute<bool>(op, "accumulateDemand").value_or(false);
+                if (!(op.kind() == OperationKind::kRegisterReadPort && banked) && !demand)
+                {
+                    continue;
+                }
+                if (op.results().size() != 1u || graph.valueType(op.results().front()) != ValueType::Logic ||
+                    isWideLogicValue(graph, op.results().front()) || isCommitPhaseOp(op) ||
+                    getAttribute<bool>(op, "hasSideEffects").value_or(false) ||
+                    (demand && (op.kind() == OperationKind::kRegisterReadPort || opNeedsWordLogicEmit(graph, op))))
+                {
+                    error = "unsupported on-demand accumulate operation: " + std::string(op.symbolText());
+                    return false;
+                }
+                model.accumulateBypassOps.insert(opId);
+            }
+
+            // What is evaluated on demand may only feed other such operations
+            // and system task arguments; nothing else would see it change.
+            for (OperationId opId : model.accumulateBypassOps)
+            {
+                const Operation op = graph.getOperation(opId);
+                if (op.results().empty())
+                {
+                    continue;
+                }
+                const Value result = graph.getValue(op.results().front());
+                bool contained = !result.isOutput() && !result.isInout();
+                for (const auto &user : result.users())
+                {
+                    if (model.accumulateBypassOps.contains(user.operation))
+                    {
+                        const Operation userOp = graph.getOperation(user.operation);
+                        contained = contained && !isCommitPhaseOp(userOp);
+                        continue;
+                    }
+                    const Operation userOp = graph.getOperation(user.operation);
+                    const std::size_t events =
+                        getAttribute<std::vector<std::string>>(userOp, "eventEdge").value_or(std::vector<std::string>{}).size();
+                    contained = contained && userOp.kind() == OperationKind::kSystemTask && !systemTaskIsFinal(userOp) &&
+                                user.operandIndex != 0u && userOp.operands().size() >= events &&
+                                user.operandIndex < userOp.operands().size() - events;
+                }
+                if (!contained)
+                {
+                    error = "on-demand accumulate value escapes to ordinary logic: " + std::string(op.symbolText());
+                    return false;
+                }
+            }
+            return true;
+        }
+
         bool buildModel(const Graph &graph,
                         const ScheduleRefs &schedule,
                         const std::vector<ScheduleBatch> &scheduleBatches,
@@ -13257,6 +13515,11 @@ namespace wolvrix::lib::emit
                                                 "        " + outType + " out = " + defaultInitExpr(graph, port.out) + ";\n"
                                                 "        " + oeType + " oe = " + defaultInitExpr(graph, port.oe) + ";\n"
                                                 "    } " + name + ";");
+            }
+
+            if (!collectAccumulateBank(graph, model, error))
+            {
+                return false;
             }
 
             for (OperationId opId : graph.operations())
@@ -13384,6 +13647,31 @@ namespace wolvrix::lib::emit
                                         return false;
                                     }
                                 }
+                            }
+                        }
+                        if (const auto bankRow = model.accumulateRowBySymbol.find(state.symbol);
+                            state.kind == StateDecl::Kind::Register && bankRow != model.accumulateRowBySymbol.end())
+                        {
+                            // The bank is one array: reuse the array-backed
+                            // register storage, one row per register.
+                            const std::string group(kAccumulateBankGroup);
+                            state.regToMemIntentStorage = true;
+                            state.regToMemIntentGroup = group;
+                            state.regToMemIntentRow = bankRow->second;
+                            state.regToMemIntentElementCount = model.accumulateBank.size();
+                            state.regToMemIntentFieldName = regToMemIntentStorageFieldName(group);
+                            state.cppType = logicCppType(state.width);
+                            state.scalarKind = valueScalarSlotKindForWidth(state.width);
+                            if (!model.regToMemIntentStorageByGroup.contains(group))
+                            {
+                                RegToMemIntentStorageDecl storage;
+                                storage.group = group;
+                                storage.fieldName = state.regToMemIntentFieldName;
+                                storage.elementWidth = state.width;
+                                storage.isSigned = state.isSigned;
+                                storage.elementCount = state.regToMemIntentElementCount;
+                                storage.cppType = fixedArrayType(logicCppType(state.width), storage.elementCount);
+                                model.regToMemIntentStorageByGroup.emplace(group, std::move(storage));
                             }
                         }
                         const std::string cppType = logicCppType(state.width);
@@ -13683,6 +13971,12 @@ namespace wolvrix::lib::emit
                     {
                         return false;
                     }
+                    continue;
+                }
+                if (model.accumulateBypassOps.contains(opId))
+                {
+                    // Accumulate ports are emitted as one bank update; on-demand
+                    // operations are emitted where a task uses them.
                     continue;
                 }
                 if (op.kind() == OperationKind::kRegisterWritePort ||
@@ -14036,6 +14330,57 @@ namespace wolvrix::lib::emit
                     (void)valueId;
                     sortUniqueVector(fanout);
                 }
+                if (!model.accumulateBypassOps.empty())
+                {
+                    // A supernode that reads a value only through accumulate
+                    // operations has nothing to recompute when it changes.
+                    std::unordered_set<ValueId, ValueIdHash> bypassOperands;
+                    for (OperationId opId : model.accumulateBypassOps)
+                    {
+                        for (ValueId operand : graph.getOperation(opId).operands())
+                        {
+                            bypassOperands.insert(operand);
+                        }
+                    }
+                    for (ValueId valueId : bypassOperands)
+                    {
+                        const auto fanoutIt = model.boundaryFanoutByValue.find(valueId);
+                        if (fanoutIt == model.boundaryFanoutByValue.end())
+                        {
+                            continue;
+                        }
+                        std::vector<uint32_t> readers;
+                        const Value valueInfo = graph.getValue(valueId);
+                        for (const auto &user : valueInfo.users())
+                        {
+                            if (model.accumulateBypassOps.contains(user.operation) ||
+                                user.operation.index >= opSupernode.size())
+                            {
+                                continue;
+                            }
+                            const uint32_t supernodeId = opSupernode[user.operation.index];
+                            if (supernodeId == kNoSupernode || !isComputeSupernode(model, supernodeId) ||
+                                supernodeId >= model.activeIdBySupernode.size() ||
+                                model.activeIdBySupernode[supernodeId] == kInvalidIndex)
+                            {
+                                continue;
+                            }
+                            readers.push_back(static_cast<uint32_t>(model.activeIdBySupernode[supernodeId]));
+                        }
+                        sortUniqueVector(readers);
+                        std::vector<uint32_t> kept;
+                        std::set_intersection(fanoutIt->second.begin(), fanoutIt->second.end(),
+                                              readers.begin(), readers.end(), std::back_inserter(kept));
+                        if (kept.empty())
+                        {
+                            model.boundaryFanoutByValue.erase(fanoutIt);
+                        }
+                        else
+                        {
+                            fanoutIt->second = std::move(kept);
+                        }
+                    }
+                }
             }
 
             discoverPackedArrayLaneViews(graph, waveformValueIds, model);
@@ -14055,6 +14400,7 @@ namespace wolvrix::lib::emit
                 kPersistentSideEffectResult = 1u << 8u,
                 kPersistentPhaseCrossing = 1u << 9u,
                 kPersistentRegToMemIntentIndex = 1u << 10u,
+                kPersistentAccumulateDemand = 1u << 11u,
             };
             std::unordered_map<ValueId, uint32_t, ValueIdHash> persistentReasonByValue;
             persistentReasonByValue.reserve(graph.values().size());
@@ -14111,6 +14457,25 @@ namespace wolvrix::lib::emit
                 for (ValueId operand : op.operands())
                 {
                     markPersistent(operand, kPersistentCommitOperand);
+                }
+            }
+            for (OperationId opId : model.accumulateBypassOps)
+            {
+                // An on-demand operation is evaluated inside the task that
+                // prints it, so its inputs must be stored, not supernode-local.
+                const Operation op = graph.getOperation(opId);
+                if (isCommitPhaseOp(op))
+                {
+                    continue;
+                }
+                for (ValueId operand : op.operands())
+                {
+                    const OperationId def = operand.valid() ? graph.valueDef(operand) : OperationId{};
+                    if (def.valid() && !model.accumulateBypassOps.contains(def) &&
+                        graph.getOperation(def).kind() != OperationKind::kConstant)
+                    {
+                        markPersistent(operand, kPersistentAccumulateDemand);
+                    }
                 }
             }
 
@@ -14779,6 +15144,10 @@ namespace wolvrix::lib::emit
 
         std::string valueRef(const EmitModel &model, ValueId value)
         {
+            if (!model.accumulateInlineExprByValue.empty())
+                if (const auto demand = model.accumulateInlineExprByValue.find(value);
+                    demand != model.accumulateInlineExprByValue.end())
+                    return demand->second;
             if (model.coveredStateViewInline)
                 if (const auto view = model.coveredStateViews.find(value); view != model.coveredStateViews.end() && view->second.inlineValue)
                     return view->second.expression;
@@ -14831,6 +15200,10 @@ namespace wolvrix::lib::emit
                                               ValueId value,
                                               const SupernodeLocalExprContext *context = nullptr)
         {
+            if (!model.accumulateInlineExprByValue.empty())
+                if (const auto demand = model.accumulateInlineExprByValue.find(value);
+                    demand != model.accumulateInlineExprByValue.end())
+                    return demand->second;
             if (model.coveredStateViewInline)
                 if (const auto view = model.coveredStateViews.find(value); view != model.coveredStateViews.end() && view->second.inlineValue)
                     return view->second.expression;
@@ -17879,6 +18252,10 @@ template<class Index>
         {
             if (op.kind() == OperationKind::kRegisterReadPort && op.results().size() == 1 &&
                 model.directStateReadSymbolByValue.contains(op.results().front()))
+            {
+                return 1;
+            }
+            if (model.accumulateBypassOps.contains(opId))
             {
                 return 1;
             }
@@ -22895,6 +23272,189 @@ template<class Index>
             return expr;
         }
 
+        // Expression that evaluates an accumulate-bank value where a task
+        // uses it. Leaves are constants, inputs and stored values; everything
+        // between them and the task argument is an on-demand operation.
+        std::optional<std::string> accumulateInlineExpr(
+            const Graph &graph,
+            const EmitModel &model,
+            ValueId value,
+            std::unordered_map<ValueId, std::optional<std::string>, ValueIdHash> &cache)
+        {
+            if (const auto it = cache.find(value); it != cache.end())
+            {
+                return it->second;
+            }
+            std::optional<std::string> expr;
+            const OperationId def = value.valid() ? graph.valueDef(value) : OperationId{};
+            if (!def.valid() || !model.accumulateBypassOps.contains(def))
+            {
+                if (const auto input = model.inputFieldByValue.find(value); input != model.inputFieldByValue.end())
+                {
+                    expr = input->second;
+                }
+                else if (def.valid() && graph.getOperation(def).kind() == OperationKind::kConstant)
+                {
+                    expr = constantExpr(graph, graph.getOperation(def), value);
+                }
+                else if (value.valid() && graph.valueType(value) == ValueType::Logic &&
+                         !isWideLogicValue(graph, value) &&
+                         (model.directStateReadSymbolByValue.contains(value) || isMaterializedValue(model, value)))
+                {
+                    expr = resolvedScheduleValueExpr(model, value, nullptr);
+                }
+            }
+            else
+            {
+                const Operation op = graph.getOperation(def);
+                if (op.kind() == OperationKind::kRegisterReadPort)
+                {
+                    const auto symbol = getAttribute<std::string>(op, "regSymbol");
+                    const auto stateIt = symbol ? model.stateBySymbol.find(*symbol) : model.stateBySymbol.end();
+                    if (stateIt != model.stateBySymbol.end())
+                    {
+                        expr = stateRef(stateIt->second);
+                    }
+                }
+                else
+                {
+                    std::vector<std::string> operandExprs;
+                    for (ValueId operand : op.operands())
+                    {
+                        const auto operandExpr = accumulateInlineExpr(graph, model, operand, cache);
+                        if (!operandExpr)
+                        {
+                            break;
+                        }
+                        operandExprs.push_back(*operandExpr);
+                    }
+                    if (!operandExprs.empty() && operandExprs.size() == op.operands().size())
+                    {
+                        const ScalarLogicExpr rhs =
+                            scalarAssignmentExpr(op.kind(), operandExprs, op, graph, nullptr,
+                                                 model.oneBitBitwiseBytes, model.boolEagerLogic);
+                        if (!rhs.expr.empty())
+                        {
+                            expr = "(" + renderScalarLogicExpr(graph, value, rhs) + ")";
+                        }
+                    }
+                }
+            }
+            cache.emplace(value, expr);
+            return expr;
+        }
+
+        // Run after the final storage layout: check the slot run the bank
+        // update relies on and build every on-demand expression.
+        bool finalizeAccumulateBank(const Graph &graph, EmitModel &model, std::string &error)
+        {
+            model.accumulateInlineExprByValue.clear();
+            if (model.accumulateBank.empty())
+            {
+                return true;
+            }
+            const ValueSlotScalarKind kind = ValueSlotScalarKind::kU64;
+            for (std::size_t row = 0; row < model.accumulateBank.size(); ++row)
+            {
+                const AccumulateBankEntry &entry = model.accumulateBank[row];
+                const auto slot = model.valueScalarSlotByValue.find(entry.increment);
+                const std::size_t expected = model.accumulateIncrementSlotBase + row;
+                if (model.accumulateIncrementSlotBase == kInvalidIndex || slot == model.valueScalarSlotByValue.end() ||
+                    slot->second.kind != kind || slot->second.slotIndex != expected ||
+                    !model.materializedValues.contains(entry.increment) ||
+                    model.materializedValueAliasByValue.contains(entry.increment) ||
+                    packedArrayLaneViewForValue(model, entry.increment) != nullptr ||
+                    valueRef(model, entry.increment) != valueScalarSlotRefExpr(kind, std::to_string(expected)))
+                {
+                    error = "accumulate increment is not stored in its bank slot: " + entry.symbol;
+                    return false;
+                }
+            }
+            std::unordered_map<ValueId, std::optional<std::string>, ValueIdHash> cache;
+            std::unordered_map<ValueId, std::string, ValueIdHash> exprs;
+            for (OperationId opId : model.accumulateBypassOps)
+            {
+                const Operation op = graph.getOperation(opId);
+                if (op.results().empty())
+                {
+                    continue;
+                }
+                const auto expr = accumulateInlineExpr(graph, model, op.results().front(), cache);
+                if (!expr)
+                {
+                    error = "cannot evaluate accumulate value on demand: " + std::string(op.symbolText());
+                    return false;
+                }
+                exprs.emplace(op.results().front(), *expr);
+            }
+            model.accumulateInlineExprByValue = std::move(exprs);
+            return true;
+        }
+
+        // One event's bank update: every row adds its increment slot, then
+        // each clear group that fires overwrites its rows with the constant.
+        // Adding first is equivalent: a cleared row ends at the constant
+        // either way, and the increment of a holding row is zero.
+        std::optional<std::string> emitAccumulateBankSection(std::ostream &stream,
+                                                             const Graph &graph,
+                                                             const EmitModel &model,
+                                                             const AccumulateBankSection &section,
+                                                             const std::string &eventExpr,
+                                                             const SupernodeLocalExprContext *context)
+        {
+            const std::string bank = regToMemIntentStorageFieldName(kAccumulateBankGroup);
+            const std::string slots = scalarLogicSlotFieldName("value_", ValueSlotScalarKind::kU64);
+            const std::size_t count = section.end - section.begin;
+            const std::size_t slotBegin = model.accumulateIncrementSlotBase + section.begin;
+            const std::string indent = "            ";
+            stream << indent << "// Accumulate bank: " << count << " registers add their increment slots in one pass.\n";
+            if (eventExpr != "true")
+            {
+                stream << indent << "if (" << eventExpr << ") {\n";
+            }
+            stream << indent << "{\n";
+            stream << indent << "    for (std::size_t row = 0; row < " << count << "u; ++row) {\n";
+            stream << indent << "        " << bank << "[" << section.begin << "u + row] += " << slots << "["
+                   << slotBegin << "u + row];\n";
+            stream << indent << "    }\n";
+            std::size_t begin = section.begin;
+            while (begin < section.end)
+            {
+                const AccumulateBankEntry &first = model.accumulateBank[begin];
+                std::size_t end = begin + 1u;
+                while (end < section.end && model.accumulateBank[end].clear == first.clear &&
+                       model.accumulateBank[end].clearLiteral == first.clearLiteral)
+                {
+                    ++end;
+                }
+                const auto constant = constLogicValue(graph, first.clear, 1);
+                const bool never = constant && constant->getRawPtr()[0] == UINT64_C(0);
+                if (!never)
+                {
+                    const auto literal = logicLiteralToCppExpr(first.clearLiteral, 64);
+                    if (!literal)
+                    {
+                        return "accumulate clear value is not a constant: " + first.symbol;
+                    }
+                    stream << indent << "    if (unlikely("
+                           << (constant ? std::string("true") : truthyLogicValueExpr(graph, model, first.clear, context))
+                           << ")) {\n";
+                    stream << indent << "        for (std::size_t row = " << begin << "u; row < " << end
+                           << "u; ++row) {\n";
+                    stream << indent << "            " << bank << "[row] = " << *literal << ";\n";
+                    stream << indent << "        }\n";
+                    stream << indent << "    }\n";
+                }
+                begin = end;
+            }
+            stream << indent << "}\n";
+            if (eventExpr != "true")
+            {
+                stream << indent << "}\n";
+            }
+            return std::nullopt;
+        }
+
         bool isScalarLeafOrMux(const Graph &graph,
                                const EmitModel &model,
                                const Operation &op,
@@ -25177,7 +25737,7 @@ template<class Index>
             while (result.end < limit)
             {
                 const auto next = graph.getOperation(ops[result.end]);
-                if (!isWritePortKind(next.kind())) break;
+                if (!isWritePortKind(next.kind()) || model.accumulateBypassOps.contains(ops[result.end])) break;
                 const auto event = exactEventExpr(graph, model, next.id(), next);
                 if (!event) { errorOp = next.id(); return std::nullopt; }
                 if (*event != eventExpr) break;
@@ -29217,6 +29777,30 @@ template<class Index>
                         ++opIndex;
                         continue;
                     }
+                    if (batch.phase == ScheduleBatch::Phase::kCommit)
+                    {
+                        if (const auto sectionIt = model.accumulateSectionByAnchor.find(opId);
+                            sectionIt != model.accumulateSectionByAnchor.end())
+                        {
+                            const auto eventExpr = exactEventExpr(graph, model, opId, op);
+                            if (!eventExpr)
+                            {
+                                return emitError("unsupported exact event expression emit",
+                                                 std::string(op.symbolText()));
+                            }
+                            const bool eventAlreadyHandled =
+                                commitEventHandledByDispatch || outerCommitEventExpr.has_value();
+                            emitOpComment(stream, op, "            ");
+                            if (auto error = emitAccumulateBankSection(
+                                    stream, graph, model, model.accumulateSections[sectionIt->second],
+                                    eventAlreadyHandled ? std::string("true") : *eventExpr, &localExprContext))
+                            {
+                                return emitError(*error, std::string(op.symbolText()));
+                            }
+                            ++opIndex;
+                            continue;
+                        }
+                    }
                     if (isRegToMemIntentBypassOp(model, opId))
                     {
                         ++opIndex;
@@ -29777,7 +30361,8 @@ template<class Index>
                                 break;
                             }
                             const Operation nextOp = graph.getOperation(supernodeOps[runEnd]);
-                            if (!isWritePortKind(nextOp.kind()))
+                            if (!isWritePortKind(nextOp.kind()) ||
+                                model.accumulateBypassOps.contains(supernodeOps[runEnd]))
                             {
                                 break;
                             }
@@ -33495,6 +34080,15 @@ template<class Index>
                 rebuildMaterializedValueStorage(graph, batchReadLocalityValueOrder, model);
         }
         buildReductionFactorGuards(graph, schedule, model);
+        {
+            std::string accumulateError;
+            if (!finalizeAccumulateBank(graph, model, accumulateError))
+            {
+                reportError(accumulateError, graph.symbol());
+                result.success = false;
+                return result;
+            }
+        }
         if (sameBatchActivationCohortRequested)
         {
             std::vector<SameBatchActivationCohort> cohorts;

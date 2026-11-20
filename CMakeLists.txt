@@ -119,6 +119,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/core/store.cpp
     lib/core/ingest.cpp
     lib/core/transform.cpp
+    lib/transform/accumulate_sink.cpp
     lib/transform/activity_schedule.cpp
     lib/transform/demo_stats.cpp
     lib/transform/const_fold.cpp
@@ -522,6 +523,11 @@ target_compile_definitions(emit-grhsim-bool-lane-pack PRIVATE
     WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}"
     WOLF_TEST_CXX_COMPILER="${CMAKE_CXX_COMPILER}")
 register_test_exe(emit-grhsim-bool-lane-pack)
+add_executable(emit-grhsim-accumulate-bank tests/emit/test_emit_grhsim_accumulate_bank.cpp)
+target_link_libraries(emit-grhsim-accumulate-bank PRIVATE wolvrix-lib)
+target_compile_definitions(emit-grhsim-accumulate-bank PRIVATE
+    WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}")
+register_test_exe(emit-grhsim-accumulate-bank)
 add_executable(emit-grhsim-consumer-structure tests/emit/test_emit_grhsim_consumer_structure.cpp)
 target_link_libraries(emit-grhsim-consumer-structure PRIVATE wolvrix-lib)
 target_compile_definitions(emit-grhsim-consumer-structure PRIVATE
@@ -839,6 +845,17 @@ target_link_libraries(transform-comb-loop-elim
 )
 
 register_test_exe(transform-comb-loop-elim)
+
+add_executable(transform-accumulate-sink
+    tests/transform/test_accumulate_sink_pass.cpp
+)
+
+target_link_libraries(transform-accumulate-sink
+    PRIVATE
+        wolvrix-lib
+)
+
+register_test_exe(transform-accumulate-sink)
 
 add_executable(transform-comb-lane-pack
     tests/transform/test_comb_lane_pack_pass.cpp

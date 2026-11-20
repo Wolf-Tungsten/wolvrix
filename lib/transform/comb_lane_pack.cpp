@@ -1,5 +1,7 @@
 #include "transform/comb_lane_pack.hpp"
 
+#include "transform/accumulate_sink.hpp"
+
 #include "core/grh.hpp"
 #include "transform/dead_code_elim.hpp"
 
@@ -681,6 +683,18 @@ namespace wolvrix::lib::transform
                 opIndex.emplace(ops[i], i);
             }
 
+            std::unordered_set<OperationId, OperationIdHash> accumulateWrites;
+            if (options.skipAccumulateSinks)
+            {
+                for (const AccumulateSink &sink : findAccumulateSinks(graph, AccumulateSinkOptions{}))
+                {
+                    if (!sink.observesCondition)
+                    {
+                        accumulateWrites.insert(sink.writeOp);
+                    }
+                }
+            }
+
             std::unordered_map<std::string, std::vector<RootCandidate>> buckets;
             std::unordered_set<ValueId, ValueIdHash> seenRoots;
             auto addCandidate = [&](ValueId rootValueId,
@@ -748,7 +762,7 @@ namespace wolvrix::lib::transform
                     continue;
                 }
                 const auto dataOperandIndex = storageDataOperandIndex(op.kind());
-                if (!dataOperandIndex)
+                if (!dataOperandIndex || accumulateWrites.find(opId) != accumulateWrites.end())
                 {
                     continue;
                 }

@@ -594,6 +594,9 @@ def _compile_comb_lane_pack_kwargs(named: dict[str, Any]) -> list[str]:
     enable_storage_data_roots = _pop_named(local, "enable_storage_data_roots", None)
     if enable_storage_data_roots is not None:
         out.extend(["-enable-storage-data-roots", "true" if enable_storage_data_roots else "false"])
+    skip_accumulate_sinks = _pop_named(local, "skip_accumulate_sinks", None)
+    if skip_accumulate_sinks is not None:
+        out.extend(["-skip-accumulate-sinks", "true" if skip_accumulate_sinks else "false"])
     enable_mux = _pop_named(local, "enable_mux", None)
     if enable_mux is not None:
         out.extend(["-enable-mux", "true" if enable_mux else "false"])

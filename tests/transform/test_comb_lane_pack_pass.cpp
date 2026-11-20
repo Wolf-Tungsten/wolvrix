@@ -289,6 +289,82 @@ int main()
         }
     }
 
+    // Accumulate-sink case: four counters of the shape
+    //   counter <= clean ? 0 : counter + step
+    // read only by their own update. Their write-data muxes pack by default;
+    // with skipAccumulateSinks they stay as they are, so that a later
+    // accumulate-sink run still recognizes them.
+    {
+        auto buildCounters = []() {
+            wolvrix::lib::grh::Design design;
+            auto &graph = design.createGraph("counters");
+            const auto clean = makeLogicValue(graph, "clean", 1);
+            const auto clock = makeLogicValue(graph, "clock", 1);
+            graph.bindInputPort("clean", clean);
+            graph.bindInputPort("clock", clock);
+            auto constant = [&](const std::string &name, int32_t width, const std::string &literal) {
+                const auto value = makeLogicValue(graph, name, width);
+                const auto op = graph.createOperation(wolvrix::lib::grh::OperationKind::kConstant,
+                                                      graph.internSymbol(name + "_op"));
+                graph.addResult(op, value);
+                graph.setAttr(op, "constValue", literal);
+                return value;
+            };
+            const auto one = constant("one", 1, "1'b1");
+            const auto zero = constant("zero", 64, "64'h0");
+            const auto ones = constant("ones", 64, "64'hffffffffffffffff");
+            for (int lane = 0; lane < 4; ++lane)
+            {
+                const std::string name = "counter_" + std::to_string(lane);
+                const auto step = makeLogicValue(graph, "step_" + std::to_string(lane), 64);
+                graph.bindInputPort("step_" + std::to_string(lane), step);
+                const auto reg = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegister,
+                                                       graph.internSymbol(name));
+                graph.setAttr(reg, "width", static_cast<int64_t>(64));
+                graph.setAttr(reg, "isSigned", false);
+                const auto q = makeLogicValue(graph, name + "_q", 64);
+                const auto read = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterReadPort,
+                                                        graph.internSymbol(name + "_read"));
+                graph.addResult(read, q);
+                graph.setAttr(read, "regSymbol", name);
+                const auto sum = makeBinary(graph, wolvrix::lib::grh::OperationKind::kAdd, name + "_sum",
+                                            name + "_sum_op", q, step, 64);
+                const auto next = makeMux(graph, name + "_next", name + "_next_op", clean, zero, sum, 64);
+                const auto write = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterWritePort,
+                                                         graph.internSymbol(name + "_write"));
+                graph.setAttr(write, "regSymbol", name);
+                graph.setAttr(write, "eventEdge", std::vector<std::string>{"posedge"});
+                graph.addOperand(write, one);
+                graph.addOperand(write, next);
+                graph.addOperand(write, ones);
+                graph.addOperand(write, clock);
+            }
+            return design;
+        };
+        for (const bool skip : {false, true})
+        {
+            auto design = buildCounters();
+            auto &graph = *design.graphs().begin()->second;
+            PassManager manager;
+            CombLanePackOptions options;
+            options.enableDeclaredRoots = false;
+            options.skipAccumulateSinks = skip;
+            manager.addPass(std::make_unique<CombLanePackPass>(options));
+            PassDiagnostics diags;
+            const auto result = manager.run(design, diags);
+            if (!result.success || diags.hasError())
+            {
+                return fail("Expected counter comb-lane-pack to succeed");
+            }
+            const std::size_t muxes = countKind(graph, wolvrix::lib::grh::OperationKind::kMux);
+            if (skip ? (result.changed || muxes != 4) : (!result.changed || muxes != 0))
+            {
+                return fail(skip ? "Expected accumulate sinks to stay unpacked when skipped"
+                                 : "Expected counter write data to pack by default");
+            }
+        }
+    }
+
     // Case 3: repeated storage-write next-value cones pack, while write ports stay intact.
     {
         auto buildStorageFrontierGraph = []() {

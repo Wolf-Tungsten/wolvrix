@@ -14337,7 +14337,9 @@ namespace wolvrix::lib::emit
                     std::unordered_set<ValueId, ValueIdHash> bypassOperands;
                     for (OperationId opId : model.accumulateBypassOps)
                     {
-                        for (ValueId operand : graph.getOperation(opId).operands())
+                        // Keep the operation alive: operands() points into it.
+                        const Operation op = graph.getOperation(opId);
+                        for (ValueId operand : op.operands())
                         {
                             bypassOperands.insert(operand);
                         }

@@ -516,6 +516,12 @@ target_compile_definitions(emit-grhsim-shared-arm PRIVATE
     WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}"
     WOLF_TEST_CXX_COMPILER="${CMAKE_CXX_COMPILER}")
 register_test_exe(emit-grhsim-shared-arm)
+add_executable(emit-grhsim-bool-lane-pack tests/emit/test_emit_grhsim_bool_lane_pack.cpp)
+target_link_libraries(emit-grhsim-bool-lane-pack PRIVATE wolvrix-lib)
+target_compile_definitions(emit-grhsim-bool-lane-pack PRIVATE
+    WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}"
+    WOLF_TEST_CXX_COMPILER="${CMAKE_CXX_COMPILER}")
+register_test_exe(emit-grhsim-bool-lane-pack)
 add_executable(emit-grhsim-consumer-structure tests/emit/test_emit_grhsim_consumer_structure.cpp)
 target_link_libraries(emit-grhsim-consumer-structure PRIVATE wolvrix-lib)
 target_compile_definitions(emit-grhsim-consumer-structure PRIVATE
@@ -590,6 +596,10 @@ set_tests_properties(emit-grhsim-cpp-indexed-concat-slice
 add_test(NAME emit-grhsim-cpp-scalar-concat-reduction COMMAND emit-grhsim-cpp)
 set_tests_properties(emit-grhsim-cpp-scalar-concat-reduction
     PROPERTIES ENVIRONMENT "WOLVRIX_TEST_SCALAR_CONCAT_REDUCTION=1")
+add_test(NAME emit-grhsim-reduction-common-guard COMMAND $<TARGET_FILE:emit-grhsim-cpp>)
+set_tests_properties(emit-grhsim-reduction-common-guard PROPERTIES ENVIRONMENT "WOLVRIX_TEST_REDUCTION_COMMON_GUARD=1")
+add_test(NAME emit-grhsim-reduction-mask-layout COMMAND $<TARGET_FILE:emit-grhsim-cpp>)
+set_tests_properties(emit-grhsim-reduction-mask-layout PROPERTIES ENVIRONMENT "WOLVRIX_TEST_REDUCTION_MASK_LAYOUT=1;WOLVRIX_GRHSIM_STORAGE_REF_ALIASES=0")
 add_test(NAME emit-grhsim-cpp-scalar-concat-reduction-masks COMMAND $<TARGET_FILE:emit-grhsim-cpp>)
 set_tests_properties(emit-grhsim-cpp-scalar-concat-reduction-masks
     PROPERTIES ENVIRONMENT "WOLVRIX_TEST_SCALAR_CONCAT_REDUCTION_MASKS=1")

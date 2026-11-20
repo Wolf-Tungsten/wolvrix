@@ -1,0 +1,13 @@
+# Temporary words for parallel Boolean chains
+
+The experimental GrhSIM emitter attribute `bool_lane_pack=1` enables compression of independent one-bit `kAnd`, `kOr`, `kXor` and `kNot` operations in groups of 2–64 lanes. The default is off. The attribute takes precedence over `WOLVRIX_GRHSIM_BOOL_LANE_PACK`. To request a separate scheduling inventory alongside each generated schedule file, set `bool_lane_pack_audit=1` or `WOLVRIX_GRHSIM_BOOL_LANE_PACK_AUDIT=1`.
+
+The planner follows the actual compute order. Parallel roots must have a compatible shape in the same activity group, conditional arm and interval between effects. Producer alignment follows the input edge at each operand position. For example, bit 3 of a word of AND results feeds bit 3 of the word of XOR results that consumes it. Flattened local names and source locations help group roots when available. The operation shapes and actual edges determine whether the group can be built.
+
+The first available common evaluation point must precede every consumer and the original first observable write. Private single-use steps can be internalized. Other inputs are gathered at the boundary. Broadcasts and consecutive slices of the same available scalar have direct word representations. Masking implements NOT on a partial word. Accepted terminal uses include horizontal Boolean AND/OR trees and private concat followed by reduce-AND, reduce-OR or count-ones. An ordinary exit extracts its lane for the original assignment and notification. State storage and persistent result layout retain the scalar representation.
+
+Eligibility checks cover slot aliases, protected snapshots, effects, activity conditions and competing lowerings. The planner excludes waveform, runtime-profile, nonordinary fullpass bodies and Boolean zero-guard scopes from candidate selection. The estimator charges for broadcasts, gathers, packed operators, scalar exits and terminal reduction. These are expression costs. A lower estimate does not guarantee smaller target code.
+
+On the frozen XiangShan shared-arm/snapshot configuration with Clang 23, 305 packs increased the affected compute code by 24,024 bytes and 6,459 static instructions. Many inputs entered and outputs left the word individually. The candidate stopped at machine-code review. The CV32 fixture had no eligible packs. The option remains experimental and default-off.
+
+The read-only execution plan exposes `bool_lane_pack.packs`, `member_ops`, `scalar_exits` and `gather_ops` under the same prefix in the per-group feature map. They describe an overlay on the original lowering inventory. A member inside a conditional arm is still attributed to its mux in the original inventory. Summing these two sets of counts would double-count work.

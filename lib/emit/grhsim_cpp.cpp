@@ -3,6 +3,7 @@
 #include "core/decode_table.hpp"
 #include "emit/grhsim_cpp.hpp"
 #include "grhsim_compiler_compat.hpp"
+#include "grhsim_bool_lane_pack.hpp"
 
 #include "transform/activity_schedule.hpp"
 
@@ -2331,6 +2332,7 @@ namespace wolvrix::lib::emit
             SupernodeLocalExprKind kind = SupernodeLocalExprKind::kScalarInline;
             int32_t width = 0;
         };
+        enum class ReductionMaskLayout { Original, Reorder, ReadEight };
         struct SupernodeLocalExprContext
         {
             std::unordered_map<ValueId, SupernodeLocalExpr, ValueIdHash> byValue;
@@ -2349,6 +2351,8 @@ namespace wolvrix::lib::emit
             std::vector<ValueId> packedScalarConcatInputs;
             std::unordered_map<ValueId, std::string, ValueIdHash> packedScalarConcatReductions;
             std::vector<ValueId> packedShortConcatInputs;
+            std::uint64_t packedScalarConcatReadStarts = 0;
+            std::uint64_t packedShortConcatReadStarts = 0;
             std::unordered_map<ValueId, std::string, ValueIdHash> packedShortConcatReductions;
             std::unordered_map<ValueId, OperationId, ValueIdHash> indexedConcatSlices;
             std::unordered_set<ValueId, ValueIdHash> preserveLocalSnapshot;
@@ -4683,6 +4687,13 @@ namespace wolvrix::lib::emit
             std::vector<uint64_t> constants;
         };
 
+        struct ReductionFactorGuard
+        {
+            std::vector<ValueId> inputs;
+            bool andFamily = false;
+            std::size_t index = 0;
+        };
+
         struct ConditionalMuxInputCache
         {
             std::vector<ValueId> inputs;
@@ -4885,6 +4896,8 @@ namespace wolvrix::lib::emit
             bool conditionalMuxWide = false;
             bool conditionalMuxSharedArm = false;
             bool conditionalMuxSharedArmAudit = false;
+            bool boolLaneAudit = false;
+            bool boolLanePack = false;
             bool localPredicateSets = false;
             bool conditionalMuxInputCache = false;
             bool conditionalMuxChangeCache = false;
@@ -4905,6 +4918,9 @@ namespace wolvrix::lib::emit
             bool scalarConcatReduction = false;
             bool scalarConcatReductionMasks = false;
             bool shortConcatReductionMasks = false;
+            bool reductionCommonGuard = false;
+            std::unordered_map<uint32_t, ReductionFactorGuard> reductionFactorGuards;
+            ReductionMaskLayout reductionMaskLayout = ReductionMaskLayout::Original;
             bool wideConcatReduction = false;
             std::size_t scalarConcatReductionMinFields = 16u;
             bool wordwiseWideConcat = false;
@@ -19034,6 +19050,72 @@ template<class Index>
             return cost;
         }
 
+        // Mask bits are private to this predicate family. Preserve membership of
+        // each 32-bit half and keep input ports, aliases and local expressions pinned.
+        std::uint64_t reorderReductionMaskInputs(const EmitModel &model,
+                                                const SupernodeLocalExprContext &context,
+                                                std::vector<ValueId> &inputs,
+                                                std::vector<std::pair<std::uint64_t, bool>> &predicates)
+        {
+            if (model.reductionMaskLayout == ReductionMaskLayout::Original || inputs.size() < 8)
+                return 0;
+            struct Input { ValueId value; std::optional<std::size_t> slot; std::size_t oldBit; };
+            std::vector<Input> lanes;
+            for (ValueId value : inputs)
+            {
+                Input lane{value, std::nullopt, lanes.size()};
+                const auto ref = model.valueScalarSlotByValue.find(canonicalMaterializedStorageValue(model, value));
+                if (ref != model.valueScalarSlotByValue.end() && ref->second.kind == ValueSlotScalarKind::kBool &&
+                    resolvedScheduleValueExpr(model, value, &context) ==
+                        valueScalarSlotRefExpr(ValueSlotScalarKind::kBool, std::to_string(ref->second.slotIndex)))
+                    lane.slot = ref->second.slotIndex;
+                lanes.push_back(lane);
+            }
+            const auto readStarts = [](const std::vector<Input> &ordered) {
+                std::uint64_t starts = 0;
+                std::size_t run = 0;
+                for (std::size_t i = 0; i < ordered.size(); ++i)
+                {
+                    if (!ordered[i].slot)
+                    {
+                        run = 0;
+                        continue;
+                    }
+                    run = run && *ordered[i].slot == *ordered[i-1].slot + 1 ? run + 1 : 1;
+                    if (run == 8)
+                    {
+                        starts |= UINT64_C(1) << (i - 7);
+                        run = 0;
+                    }
+                }
+                return starts;
+            };
+            const auto original = readStarts(lanes);
+            for (std::size_t lo = 0; lo < lanes.size(); lo += 32)
+            {
+                const auto hi = std::min(lo + 32, lanes.size());
+                std::vector<Input> physical;
+                for (std::size_t i = lo; i < hi; ++i)
+                    if (lanes[i].slot) physical.push_back(lanes[i]);
+                std::stable_sort(physical.begin(), physical.end(),
+                    [](const Input &a, const Input &b) { return *a.slot < *b.slot; });
+                auto next = physical.begin();
+                for (std::size_t i = lo; i < hi; ++i)
+                    if (lanes[i].slot) lanes[i] = *next++;
+            }
+            const auto starts = readStarts(lanes);
+            if (std::popcount(starts) <= std::popcount(original)) return 0;
+            for (std::size_t i = 0; i < lanes.size(); ++i) inputs[i] = lanes[i].value;
+            for (auto &predicate : predicates)
+            {
+                std::uint64_t permuted = 0;
+                for (std::size_t i = 0; i < lanes.size(); ++i)
+                    permuted |= ((predicate.first >> lanes[i].oldBit) & UINT64_C(1)) << i;
+                predicate.first = permuted;
+            }
+            return model.reductionMaskLayout == ReductionMaskLayout::ReadEight ? starts : 0;
+        }
+
         void collectPackedScalarConcatReductions(const Graph &graph,
                                                   const EmitModel &model,
                                                   std::span<const OperationId> ops,
@@ -19153,6 +19235,8 @@ template<class Index>
             }
             auto &packedInputs = shortFields ? context.packedShortConcatInputs : context.packedScalarConcatInputs;
             auto &reductions = shortFields ? context.packedShortConcatReductions : context.packedScalarConcatReductions;
+            auto &readStarts = shortFields ? context.packedShortConcatReadStarts : context.packedScalarConcatReadStarts;
+            readStarts = reorderReductionMaskInputs(model, context, inputs, predicates);
             packedInputs = std::move(inputs);
             for (std::size_t i = 0; i < candidates.size(); ++i)
             {
@@ -19168,6 +19252,113 @@ template<class Index>
             }
         }
 
+        void emitReductionMaskByteReader(std::ostream &stream, const SupernodeLocalExprContext &context)
+        {
+            if (!(context.packedScalarConcatReadStarts | context.packedShortConcatReadStarts)) return;
+            stream << R"GRHSIM(        const auto grhsim_read_reduction_mask8 = []<bool Portable = false>(const bool *slots) -> std::uint64_t {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if constexpr (!Portable && sizeof(bool) == 1 && sizeof(std::uint64_t) == 8 &&
+                          std::endian::native == std::endian::little &&
+                          std::bit_cast<std::array<unsigned char, sizeof(bool)>>(true)[0] == 1 &&
+                          std::bit_cast<std::array<unsigned char, sizeof(bool)>>(false)[0] == 0) {
+                std::uint64_t bytes;
+                std::memcpy(&bytes, slots, sizeof(bytes));
+#if defined(__BMI2__)
+                return __builtin_ia32_pext_di(bytes, UINT64_C(0x0101010101010101));
+#else
+                return ((bytes & UINT64_C(0x0101010101010101)) * UINT64_C(0x0102040810204080)) >> 56;
+#endif
+            }
+#endif
+            std::uint64_t bits = 0;
+            for (unsigned i = 0; i < 8; ++i) bits |= static_cast<std::uint64_t>(slots[i]) << i;
+            return bits;
+        };
+)GRHSIM";
+        }
+
+        // A blocked AND (OR) fixes the result of every reduction in the region,
+        // including its inverted form. Cached knowledge is valid only while this
+        // region is the sole writer of every persistent result.
+        std::optional<ReductionFactorGuard> findReductionFactorGuard(
+            const Graph &graph, const EmitModel &model, std::span<const OperationId> ops,
+            std::span<const unsigned char> slotOwners, std::span<const unsigned char> opOccurrences)
+        {
+            if (ops.size() < 32u) return std::nullopt; // The shared mask needs 16 distinct predicates.
+            SupernodeLocalExprContext context;
+            std::optional<bool> andFamily;
+            std::size_t concats = 0;
+            for (const auto id : ops)
+            {
+                const auto op = graph.getOperation(id);
+                if (op.results().size() != 1u || getAttribute<bool>(op, "hasSideEffects").value_or(false) ||
+                    opOccurrences[id.index] != 1u || model.coveredStateViews.contains(op.results()[0]))
+                    return std::nullopt;
+                if (op.kind() == OperationKind::kConcat)
+                    ++concats;
+                else
+                {
+                    const bool isAnd = op.kind() == OperationKind::kReduceAnd || op.kind() == OperationKind::kReduceNand;
+                    const bool isOr = op.kind() == OperationKind::kReduceOr || op.kind() == OperationKind::kReduceNor;
+                    if ((!isAnd && !isOr) || (andFamily && *andFamily != isAnd) || op.operands().size() != 1u)
+                        return std::nullopt;
+                    andFamily = isAnd;
+                    const auto result = op.results()[0];
+                    const Value value = graph.getValue(result);
+                    const auto slot = model.valueScalarSlotByValue.find(result);
+                    if (value.isInput() || value.isOutput() || value.isInout() || graph.valueDef(result) != id ||
+                        slot == model.valueScalarSlotByValue.end() || slot->second.kind != ValueSlotScalarKind::kBool ||
+                        slotOwners[slot->second.slotIndex] != 1u || canonicalMaterializedStorageValue(model, result) != result)
+                        return std::nullopt;
+                }
+                context.demandedBitComputePositions.emplace(id, context.demandedBitComputePositions.size());
+            }
+            if (concats < 16u || !andFamily) return std::nullopt;
+            collectPackedScalarConcatReductions(graph, model, ops, context);
+            collectPackedScalarConcatReductions(graph, model, ops, context, true);
+            const bool shortWord = context.packedScalarConcatInputs.empty();
+            const auto &packed = shortWord ? context.packedShortConcatReductions : context.packedScalarConcatReductions;
+            if (packed.size() != concats) return std::nullopt;
+            auto common = shortWord ? context.packedShortConcatInputs : context.packedScalarConcatInputs;
+            for (const auto id : ops)
+            {
+                const auto op = graph.getOperation(id);
+                if (op.kind() != OperationKind::kConcat)
+                {
+                    if (!packed.contains(op.operands()[0])) return std::nullopt;
+                    continue;
+                }
+                const auto operands = op.operands();
+                std::erase_if(common, [&](ValueId v) { return std::ranges::find(operands, v) == operands.end(); });
+                if (common.empty()) return std::nullopt;
+            }
+            return ReductionFactorGuard{std::move(common), *andFamily, 0};
+        }
+
+        void buildReductionFactorGuards(const Graph &graph, const ScheduleRefs &schedule, EmitModel &model)
+        {
+            if (!model.reductionCommonGuard || !model.scalarConcatReduction ||
+                (!model.scalarConcatReductionMasks && !model.shortConcatReductionMasks) ||
+                model.emitPerf || model.emitRuntimeProfile || model.emitWaveform)
+                return;
+            std::vector<unsigned char> slotOwners(model.valueScalarSlotCounts[static_cast<std::size_t>(ValueSlotScalarKind::kBool)]);
+            for (const auto &[value, ref] : model.valueScalarSlotByValue)
+                if (ref.kind == ValueSlotScalarKind::kBool && slotOwners[ref.slotIndex] < 2u) ++slotOwners[ref.slotIndex];
+            std::vector<unsigned char> occurrences;
+            for (const auto &ops : schedule.supernodeToOps)
+                for (const auto id : ops)
+                {
+                    if (id.index >= occurrences.size()) occurrences.resize(std::size_t(id.index) + 1u);
+                    if (occurrences[id.index] < 2u) ++occurrences[id.index];
+                }
+            for (const uint32_t sid : model.computeSupernodeIds)
+                if (auto guard = findReductionFactorGuard(graph, model, schedule.supernodeToOps[sid], slotOwners, occurrences))
+                {
+                    guard->index = model.reductionFactorGuards.size();
+                    model.reductionFactorGuards.emplace(sid, std::move(*guard));
+                }
+        }
+
         void emitPackedScalarConcatInputs(std::ostream &stream, const EmitModel &model,
                                            const SupernodeLocalExprContext &context,
                                            bool shortFields = false)
@@ -19177,12 +19368,15 @@ template<class Index>
             stream << "        // Shared stable Boolean inputs for masked concat reductions.\n";
             stream << "        const std::uint64_t "
                    << (shortFields ? "grhsim_short_reduction_inputs" : "grhsim_reduction_inputs") << " =\n";
-            for (std::size_t i = 0; i < inputs.size(); ++i)
+            const auto starts = shortFields ? context.packedShortConcatReadStarts : context.packedScalarConcatReadStarts;
+            for (std::size_t i = 0; i < inputs.size();)
             {
-                stream << "            (static_cast<std::uint64_t>("
-                       << resolvedScheduleValueExpr(model, inputs[i], &context)
-                       << ") << " << i << "u)"
-                       << (i + 1u == inputs.size() ? ";\n" : " |\n");
+                const bool block = (starts >> i) & UINT64_C(1);
+                const auto input = resolvedScheduleValueExpr(model, inputs[i], &context);
+                stream << (block ? "            (grhsim_read_reduction_mask8(&" : "            (static_cast<std::uint64_t>(")
+                       << input << ") << " << i << "u)";
+                i += block ? 8u : 1u;
+                stream << (i == inputs.size() ? ";\n" : " |\n");
             }
         }
 
@@ -23971,8 +24165,136 @@ template<class Index>
             plan.jointFactoredContributions = factored;
         }
 
+        struct BoolLaneEmission
+        {
+            std::unordered_map<uint32_t, ValueId> values;
+            bool_lanes::Plan plan;
+            std::unordered_map<uint32_t, std::vector<size_t>> at;
+            std::unordered_set<uint32_t> removed;
+            std::unordered_map<uint32_t, std::pair<size_t, size_t>> outputs;
+            std::unordered_map<uint32_t, std::vector<std::pair<size_t, size_t>>> delayed;
+
+            void build(const std::vector<bool_lanes::Row> &rows, bool guarded)
+            {
+                plan = bool_lanes::Planner(rows, guarded).run();
+                if (plan.packs.empty())
+                    return;
+                std::unordered_map<uint32_t, size_t> positions, definitions;
+                for (size_t i = 0; i < rows.size(); ++i)
+                {
+                    positions[rows[i].op] = i;
+                    if (rows[i].value)
+                        definitions[rows[i].value] = i;
+                }
+                for (size_t i = 0; i < plan.packs.size(); ++i)
+                {
+                    const auto &p = plan.packs[i];
+                    at[p.anchor].push_back(i);
+                    removed.insert(p.members.begin(), p.members.end());
+                    removed.insert(p.absorbedSinks.begin(), p.absorbedSinks.end());
+                    if (!p.sink)
+                        for (size_t j = 0; j < p.roots.size(); ++j)
+                        {
+                            size_t pos = definitions.at(p.roots[j]);
+                            if (pos < positions.at(p.anchor))
+                                delayed[p.anchor].emplace_back(i, j);
+                            else
+                                outputs.emplace(rows[pos].op, std::make_pair(i, j));
+                        }
+                }
+            }
+
+            bool emit(std::ostream &out, const Graph &graph, const EmitModel &model, const Operation &op,
+                      SupernodeLocalExprContext &ctx, const ActivationEmitContext *act,
+                      DeferredActivationEmitContext *deferred) const
+            {
+                using namespace bool_lanes;
+                if (plan.packs.empty())
+                    return false;
+                const auto id = op.id().index;
+                auto expr = [&](Id v) { return resolvedScheduleValueExpr(model, values.at(v), &ctx); };
+                auto name = [&](size_t pack, size_t word)
+                {
+                    return "grhsim_lane_" + std::to_string(plan.packs[pack].members.front()) + "_" +
+                           std::to_string(word);
+                };
+                auto assign = [&](ValueId result, const std::string &rhs)
+                { emitLogicAssignFromScalarExpr(out, graph, model, result, rhs, true, &ctx, act, deferred); };
+                auto extract = [&](size_t i, size_t lane)
+                {
+                    const auto &p = plan.packs[i];
+                    assign(values.at(p.roots[lane]),
+                           "((" + name(i, p.words.size() - 1) + " >> " + std::to_string(lane) + ") & UINT64_C(1))");
+                };
+                if (auto it = at.find(id); it != at.end())
+                    for (auto i : it->second)
+                    {
+                        const auto &p = plan.packs[i];
+                        const auto mask = scalarMaskExpr(p.roots.size());
+                        out << "        // Boolean lane pack: first=" << p.members.front()
+                            << " lanes=" << p.roots.size() << " levels=" << p.levels
+                            << " members=" << p.members.size() << "\n";
+                        for (size_t j = 0; j < p.words.size(); ++j)
+                        {
+                            const Word &w = p.words[j];
+                            std::string rhs;
+                            if (w.kind == Kind::Other)
+                            {
+                                if (w.sliceSource)
+                                    rhs = "((static_cast<std::uint64_t>(" + expr(w.sliceSource) + ") >> " +
+                                          std::to_string(w.sliceStart) + ") & " + mask + ")";
+                                else if (w.broadcast)
+                                    rhs = "((UINT64_C(0) - static_cast<std::uint64_t>(static_cast<bool>(" +
+                                          expr(w.values.front()) + "))) & " + mask + ")";
+                                else
+                                {
+                                    std::vector<std::string> terms;
+                                    for (size_t k = 0; k < w.values.size(); ++k)
+                                        terms.push_back("(static_cast<std::uint64_t>(static_cast<bool>(" +
+                                                        expr(w.values[k]) + ")) << " + std::to_string(k) + ")");
+                                    rhs = joinStrings(terms, " | ");
+                                }
+                            }
+                            else if (w.kind == Kind::Not)
+                                rhs = "(~" + name(i, w.left) + " & " + mask + ")";
+                            else
+                                rhs = name(i, w.left) +
+                                      (w.kind == Kind::And  ? " & "
+                                       : w.kind == Kind::Or ? " | "
+                                                            : " ^ ") +
+                                      name(i, w.right);
+                            out << "        const std::uint64_t " << name(i, j) << " = " << rhs << ";\n";
+                        }
+                        if (p.sink)
+                        {
+                            const auto packed = name(i, p.words.size() - 1);
+                            if (p.sinkKind == Kind::Count)
+                            {
+                                const auto result = op.results()[0];
+                                assign(result, "(static_cast<std::uint64_t>(std::popcount(" + packed + ")) & " +
+                                                   scalarMaskExpr(graph.valueWidth(result)) + ")");
+                            }
+                            else
+                                assign(op.results()[0],
+                                       "(" + packed +
+                                           ((p.sinkKind == Kind::And || p.sinkKind == Kind::ReduceAnd)
+                                                ? " == " + mask
+                                                : " != UINT64_C(0)") +
+                                           ")");
+                        }
+                    }
+                if (auto it = delayed.find(id); it != delayed.end())
+                    for (auto [i, lane] : it->second)
+                        extract(i, lane);
+                if (auto it = outputs.find(id); it != outputs.end())
+                    extract(it->second.first, it->second.second);
+                return removed.contains(id);
+            }
+        };
+
         bool emitConditionalMuxCone(std::ostream &stream, const Graph &graph, const EmitModel &model,
                                     const Operation &root, const ConditionalMuxCone &cone,
+                                    const BoolLaneEmission &boolLanes,
                                     SupernodeLocalExprContext &context,
                                     const ActivationEmitContext &activation,
                                     DeferredActivationEmitContext &deferred, std::string &error)
@@ -24032,6 +24354,7 @@ template<class Index>
                 for (auto id : cone.arms[arm])
                 {
                     const auto op = graph.getOperation(id);
+                    if (model.boolLanePack && boolLanes.emit(stream,graph,model,op,branchContext,nullptr,nullptr)) continue;
                     if (opNeedsWordLogicEmit(graph, op))
                     {
                         stream << "                // Conditional wide operation: op=" << id.index << "\n";
@@ -27893,6 +28216,140 @@ template<class Index>
                 graph, model, reordered.empty() ? original : reordered, id, groups, fanout);
         }
 
+        // This sidecar records the actual post-ordering and post-cone context used below.
+        // All graph identifiers and source hints refer to this frozen model only.
+        BoolLaneEmission planBoolLanes(std::ostream *out, const Graph &graph, const EmitModel &model,
+                                       uint32_t supernode, const std::vector<OperationId> &ops,
+                                       const SupernodeLocalExprContext &context,
+                                       const ConditionalMuxPlan &conditional, const PriorityMuxPlan &priority,
+                                       const LocalPredicatePlan &predicate, const BoolProducerReducePlan *reduce)
+        {
+            using namespace bool_lanes;
+            BoolLaneEmission emission;
+            const bool guarded = model.boolZeroGroupGuard || model.emitRuntimeProfile || model.emitWaveform;
+            if (out)
+                *out << "G\t" << supernode << '\t' << guarded << '\n';
+            std::unordered_map<OperationId, uint64_t, OperationIdHash> arms;
+            for (const auto &[root, cone] : conditional.roots)
+                for (unsigned side = 0; side != 2; ++side)
+                    for (auto id : cone.arms[side])
+                        arms.emplace(id, uint64_t(root.index) * 2 + side);
+            std::unordered_set<OperationId, OperationIdHash> loopMembers;
+            if (reduce)
+                for (const auto &[first, loop] : reduce->loops)
+                    for (std::size_t i = first; i < loop.end; ++i)
+                        loopMembers.insert(ops[i]);
+
+            unsigned epoch = 0;
+            std::vector<Row> rows;
+            std::map<std::pair<ValueSlotScalarKind, uint32_t>, ValueId> writers;
+            std::unordered_set<ValueId, ValueIdHash> unstable;
+            for (auto id : ops)
+            {
+                const auto op = graph.getOperation(id);
+                for (ValueId v : op.results())
+                {
+                    auto slot = model.valueScalarSlotByValue.find(v);
+                    if (slot == model.valueScalarSlotByValue.end())
+                        continue;
+                    auto [it, fresh] =
+                        writers.emplace(std::make_pair(slot->second.kind, slot->second.slotIndex), v);
+                    if (!fresh && it->second != v)
+                    {
+                        unstable.insert(v);
+                        unstable.insert(it->second);
+                    }
+                }
+            }
+            for (auto id : ops)
+            {
+                const auto op = graph.getOperation(id);
+                if (isCommitPhaseOp(op))
+                    continue;
+                const auto k = op.kind();
+                bool barrier = (k != OperationKind::kRegisterReadPort && k != OperationKind::kConstant &&
+                                !isDeferredActivationForwardPureKind(k)) ||
+                               isRegToMemIntentBypassOp(model, id) ||
+                               getAttribute<bool>(op, "hasSideEffects").value_or(false);
+                if (barrier)
+                    ++epoch;
+                const auto v = op.results().size() == 1 ? op.results()[0] : ValueId::invalid();
+                Row row;
+                row.op = id.index;
+                row.value = v.index;
+                row.epoch = epoch;
+                row.kind = kindFromName(grh::toString(k));
+                if (auto it = arms.find(id); it != arms.end())
+                    row.arm = it->second;
+                bool owned = priority.absorbed.contains(id) || priority.roots.contains(id) ||
+                             predicate.absorbed.contains(id) || predicate.roots.contains(id) ||
+                             loopMembers.contains(id) ||
+                             (reduce && (reduce->roots.contains(id) || reduce->absorbed.contains(id)));
+                if (v)
+                {
+                    emission.values.emplace(v.index, v);
+                    auto val = graph.getValue(v);
+                    row.width = val.width();
+                    row.uses = val.users().size();
+                    if (graph.isDeclaredSymbol(val.symbol()))
+                        row.symbol = val.symbolText();
+                    if (row.symbol.find_first_of("\t\r\n") != std::string::npos)
+                        row.symbol.clear();
+                    owned |= model.coveredStateViews.contains(v) ||
+                             model.directInvertedBoolStateValues.contains(v) ||
+                             context.reducedScalarConcatValues.contains(v) ||
+                             context.indexedConcatSlices.contains(v) || context.preserveLocalSnapshot.contains(v);
+                    row.flags = isMaterializedValue(model, v) | ((val.isOutput() || val.isInout()) << 1) |
+                                (isEventValue(model, v) << 2) |
+                                ((unstable.contains(v) || canonicalMaterializedStorageValue(model, v) != v) << 5);
+                    auto slot = model.valueScalarSlotByValue.find(v);
+                    if (slot != model.valueScalarSlotByValue.end())
+                        row.slot = slot->second.slotIndex;
+                }
+                bool one = v && row.width == 1 && graph.valueType(v) == ValueType::Logic;
+                for (auto input : op.operands())
+                {
+                    row.args.push_back(input.index);
+                    emission.values.emplace(input.index, input);
+                    one &= graph.valueWidth(input) == 1 && graph.valueType(input) == ValueType::Logic;
+                    const auto slot = model.valueScalarSlotByValue.find(input);
+                    bool overlap = false;
+                    if (slot != model.valueScalarSlotByValue.end())
+                    {
+                        const auto w = writers.find({slot->second.kind, slot->second.slotIndex});
+                        overlap = w != writers.end() && (w->second != input || unstable.contains(input));
+                    }
+                    owned |= overlap || isEventValue(model, input) ||
+                             canonicalMaterializedStorageValue(model, input) != input;
+                }
+                row.flags |= (owned << 3) | (barrier << 4) | (one << 6);
+                if (op.srcLoc() && op.srcLoc()->file.find_first_of("\t\r\n") == std::string::npos)
+                    row.source = op.srcLoc()->file + ":" + std::to_string(op.srcLoc()->line) + ":" +
+                                 std::to_string(op.srcLoc()->column);
+                if (k == OperationKind::kSliceStatic)
+                    row.attr = std::to_string(getAttribute<int64_t>(op, "sliceStart").value_or(0));
+                if (k == OperationKind::kConstant && row.width == 1)
+                {
+                    row.attr = getAttribute<std::string>(op, "constValue").value_or("");
+                    if (row.attr.find_first_of("\t\r\n") != std::string::npos)
+                        row.attr.clear();
+                }
+                if (out)
+                {
+                    *out << row.op << '\t' << grh::toString(k) << '\t' << row.value << '\t' << row.width << '\t'
+                         << epoch << '\t' << row.arm << '\t' << row.flags << '\t' << row.uses << '\t' << row.slot
+                         << '\t' << row.symbol << '\t' << row.source << '\t' << row.attr << '\t';
+                    for (size_t i = 0; i < row.args.size(); ++i)
+                        *out << (i ? "," : "") << row.args[i];
+                    *out << '\n';
+                }
+                rows.push_back(std::move(row));
+            }
+            if (model.boolLanePack)
+                emission.build(rows, guarded);
+            return emission;
+        }
+
         std::optional<std::string> emitSchedBatchFile(const std::filesystem::path &schedPath,
                                                       const std::filesystem::path &headerPath,
                                                       const std::string &className,
@@ -27909,6 +28366,13 @@ template<class Index>
             if (auto error = ensureOutputDirectory(schedPath))
             {
                 return error;
+            }
+            std::ofstream laneAudit;
+            if (model.boolLaneAudit)
+            {
+                laneAudit.open(schedPath.string() + ".lanes.tsv");
+                if (!laneAudit) return "cannot open Boolean lane audit for " + schedPath.string();
+                laneAudit.exceptions(std::ios::badbit | std::ios::failbit);
             }
             LimitedOutputStream stream(schedPath, maxOutputFileBytes);
             if (!stream.isOpen())
@@ -28666,6 +29130,25 @@ template<class Index>
                     collectPackedScalarConcatReductions(graph, model, supernodeOps, localExprContext);
                     collectPackedScalarConcatReductions(graph, model, supernodeOps, localExprContext, true);
                     collectIndexedConcatSlices(graph, model, supernodeOps, localExprContext);
+                    const auto guard = model.reductionFactorGuards.find(supernodeId);
+                    if (guard != model.reductionFactorGuards.end())
+                    {
+                        const std::string cached = "reduction_factor_blocked_[" + std::to_string(guard->second.index) + "u]";
+                        if (fullpassVariant)
+                            stream << "        " << cached << " = false;\n";
+                        else
+                        {
+                            std::vector<std::string> terms;
+                            for (const auto value : guard->second.inputs)
+                                terms.push_back(resolvedScheduleValueExpr(model, value, &localExprContext));
+                            stream << "        // Common reduction guard: " << terms.size() << " stable inputs.\n"
+                                   << "        const bool factor_blocked = " << (guard->second.andFamily ? "!(" : "(")
+                                   << joinStrings(terms, guard->second.andFamily ? " & " : " | ") << ");\n"
+                                   << "        if (!factor_blocked || !" << cached << ") {\n"
+                                   << "        " << cached << " = factor_blocked;\n";
+                        }
+                    }
+                    emitReductionMaskByteReader(stream, localExprContext);
                     emitPackedScalarConcatInputs(stream, model, localExprContext);
                     emitPackedScalarConcatInputs(stream, model, localExprContext, true);
                 }
@@ -28693,6 +29176,10 @@ template<class Index>
                         collectScopedPackedArrays(graph, model, supernodeOps, localExprContext,
                                                   priorityMuxPlan, conditionalMuxPlan, predicatePlan);
                 }
+                BoolLaneEmission boolLanes;
+                if ((model.boolLaneAudit || model.boolLanePack) && batch.phase == ScheduleBatch::Phase::kCompute && !fullpassVariant)
+                    boolLanes = planBoolLanes(model.boolLaneAudit ? &laneAudit : nullptr, graph, model, supernodeId,
+                        supernodeOps, localExprContext, conditionalMuxPlan, priorityMuxPlan, predicatePlan, boolReducePlan);
                 if (batch.phase == ScheduleBatch::Phase::kCommit)
                 {
                     const auto commitEventInfo =
@@ -28731,6 +29218,12 @@ template<class Index>
                         continue;
                     }
                     if (isRegToMemIntentBypassOp(model, opId))
+                    {
+                        ++opIndex;
+                        continue;
+                    }
+                    if (model.boolLanePack && !conditionalMuxPlan.absorbed.contains(opId) &&
+                        boolLanes.emit(stream, graph, model, op, localExprContext, &activationContext, &deferredActivationContext))
                     {
                         ++opIndex;
                         continue;
@@ -28799,7 +29292,7 @@ template<class Index>
                     if (const auto cone = conditionalMuxPlan.roots.find(opId); cone != conditionalMuxPlan.roots.end())
                     {
                         std::string error;
-                        if (!emitConditionalMuxCone(stream, graph, model, op, cone->second, localExprContext,
+                        if (!emitConditionalMuxCone(stream, graph, model, op, cone->second, boolLanes, localExprContext,
                                                     activationContext, deferredActivationContext, error))
                             return emitError(error, "conditional mux cone");
                         ++opIndex;
@@ -30386,6 +30879,9 @@ template<class Index>
                                                               &activationContext,
                                                               &directActivationAccumulators);
                     }
+                    if (!fullpassVariant && batch.phase == ScheduleBatch::Phase::kCompute &&
+                        model.reductionFactorGuards.contains(supernodeId))
+                        stream << "        } // common reduction guard\n";
                     if (model.deferredActivationCofireStrict && !fullpassVariant &&
                         batch.phase == ScheduleBatch::Phase::kCompute)
                     {
@@ -31009,6 +31505,20 @@ template<class Index>
                 const auto conditional = collectConditionalMuxCones(graph, model, schedule, id, ops, localContext);
                 const auto predicates = collectLocalPredicateSets(graph, model, schedule, id, ops, localContext, conditional);
                 collectScopedPackedArrays(graph, model, ops, localContext, priority, conditional, predicates, reduce);
+                if (model.boolLanePack)
+                {
+                    const auto lanes = planBoolLanes(nullptr, graph, model, id, ops, localContext,
+                                                     conditional, priority, predicates, &reduce);
+                    // This is an overlay on the scalar reference inventory.
+                    // Conditional-arm membership is already reported under its owning mux.
+                    for (const auto &pack : lanes.plan.packs)
+                    {
+                        ++entry.features["bool_lane_pack.packs"];
+                        entry.features["bool_lane_pack.member_ops"] += pack.members.size();
+                        entry.features["bool_lane_pack.scalar_exits"] += pack.extracts;
+                        entry.features["bool_lane_pack.gather_ops"] += pack.gatherOps;
+                    }
+                }
                 if (!localContext.scopedPackedSlicesByConcat.empty())
                 {
                     features["packed_array.scoped_selects"] = localContext.scopedPackedSlicesByConcat.size() -
@@ -32226,6 +32736,8 @@ template<class Index>
             parseBooleanEmitOption(options, "conditional_mux_change_grouped", "WOLVRIX_GRHSIM_CONDITIONAL_MUX_CHANGE_GROUPED", false);
         const bool conditionalMuxChangeJoint =
             parseBooleanEmitOption(options, "conditional_mux_change_joint", "WOLVRIX_GRHSIM_CONDITIONAL_MUX_CHANGE_JOINT", false);
+        const bool reductionCommonGuard = parseBooleanEmitOption(options, "reduction_common_guard",
+            "WOLVRIX_GRHSIM_REDUCTION_COMMON_GUARD", false);
         const bool scalarConcatReduction =
             parseBooleanEmitOption(options,
                                    "scalar_concat_reduction",
@@ -32246,6 +32758,15 @@ template<class Index>
                                    "short_concat_reduction_masks",
                                    "WOLVRIX_GRHSIM_SHORT_CONCAT_REDUCTION_MASKS",
                                    true);
+        std::string invalidMaskLayout;
+        const auto maskLayout = parseUnsignedEmitOption(options, "reduction_mask_layout",
+            "WOLVRIX_GRHSIM_REDUCTION_MASK_LAYOUT", 0, invalidMaskLayout);
+        if (!maskLayout || *maskLayout > 2)
+        {
+            reportError("reduction_mask_layout must be 0 (original), 1 (reorder) or 2 (eight-byte reads)");
+            result.success = false;
+            return result;
+        }
         std::string invalidScalarConcatReductionFields;
         const auto scalarConcatReductionMinFields =
             parseUnsignedEmitOption(options,
@@ -32637,14 +33158,20 @@ template<class Index>
             configuredModel.conditionalMuxWide = conditionalMuxWide;
             configuredModel.conditionalMuxSharedArm = conditionalMuxSharedArm;
             configuredModel.conditionalMuxSharedArmAudit = conditionalMuxSharedArmAudit;
+            configuredModel.boolLanePack = parseBooleanEmitOption(
+                options, "bool_lane_pack", "WOLVRIX_GRHSIM_BOOL_LANE_PACK", false);
+            configuredModel.boolLaneAudit = parseBooleanEmitOption(
+                options, "bool_lane_pack_audit", "WOLVRIX_GRHSIM_BOOL_LANE_PACK_AUDIT", false);
             configuredModel.localPredicateSets = localPredicateSets;
             configuredModel.conditionalMuxInputCache = conditionalMuxInputCache;
             configuredModel.conditionalMuxChangeCache = conditionalMuxChangeCache;
             configuredModel.conditionalMuxChangeGrouped = conditionalMuxChangeGrouped;
             configuredModel.conditionalMuxChangeJoint = conditionalMuxChangeJoint;
+            configuredModel.reductionCommonGuard = reductionCommonGuard;
             configuredModel.scalarConcatReduction = scalarConcatReduction;
             configuredModel.scalarConcatReductionMasks = scalarConcatReductionMasks;
             configuredModel.shortConcatReductionMasks = shortConcatReductionMasks;
+            configuredModel.reductionMaskLayout = static_cast<ReductionMaskLayout>(*maskLayout);
             configuredModel.wideConcatReduction = wideConcatReduction;
             configuredModel.scalarConcatReductionMinFields = *scalarConcatReductionMinFields;
             configuredModel.wordwiseWideConcat = wordwiseWideConcat;
@@ -32967,6 +33494,7 @@ template<class Index>
             if (model.coveredStateViewInline && !model.coveredStateViews.empty())
                 rebuildMaterializedValueStorage(graph, batchReadLocalityValueOrder, model);
         }
+        buildReductionFactorGuards(graph, schedule, model);
         if (sameBatchActivationCohortRequested)
         {
             std::vector<SameBatchActivationCohort> cohorts;
@@ -38528,6 +39056,8 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             {
                 *stream << "    bool input_change_tracking_mode_ = false;\n";
             }
+            if (!model.reductionFactorGuards.empty())
+                *stream << "    std::array<bool, " << model.reductionFactorGuards.size() << "> reduction_factor_blocked_{};\n";
             *stream << "};\n";
             if (auto error = finalizeOutputFile(*stream, headerPath))
             {
@@ -41338,6 +41868,8 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                 {
                     *stream << "    batch_trigger_bitmap_fallback_.fill(UINT64_C(0));\n";
                 }
+                if (!model.reductionFactorGuards.empty())
+                    *stream << "    reduction_factor_blocked_.fill(false);\n";
                 *stream << "    first_eval_ = true;\n";
                 if (!model.conditionalMuxInputCaches.empty())
                     *stream << "    for (auto &keys : conditional_mux_cache_inputs_) keys.fill(UINT64_C(0));\n"

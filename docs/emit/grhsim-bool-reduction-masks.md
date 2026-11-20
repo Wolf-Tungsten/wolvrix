@@ -53,3 +53,29 @@ GrhSIM comparison using an identical frozen graph, DiffTest traces, and Clang
 23.1.2 build flags. On node030 CPU96, 8 paired runs measured 9.98% lower Host
 time for default-on versus explicit-off (95% CI [-10.23%, -9.74%]); see
 [`TNO0072`](../../../pdocs/kunminghu_v3_grhsim_merge_20261110/TNO0072_scalar_concat_reduction_parent_default_20261114.md).
+
+## Optional input order and eight-byte reads
+
+`reduction_mask_layout` applies to the existing long and short shared input words. Its emit attribute overrides `WOLVRIX_GRHSIM_REDUCTION_MASK_LAYOUT`. The default is `0`.
+
+| Value | Generated input word |
+| --- | --- |
+| `0` | Assign bits in the order in which predicate operands first use each value. |
+| `1` | Within each original 32-bit half, sort eligible bool array references by slot index. Remap the constant masks of every consumer. |
+| `2` | Apply the same permutation. Read each disjoint run of eight adjacent slots with one eight-element gather. |
+
+The permutation applies when the number of complete eight-slot runs strictly increases. Named inputs, local expressions and access aliases stay at their original bit positions. A run can straddle bits 31 and 32 if the corresponding slots are adjacent. Every input bit keeps its original half. Each predicate consequently tests exactly the same booleans and keeps its original membership above bit 31. The existing stability, ownership and reduction-family checks apply before permutation.
+
+For example, a predicate testing original bits 0 and 3 uses mask `0x9`. If their values move to bits 2 and 5, the generated predicate uses `0x24`. Repeated RTL fields have the same idempotent AND/OR semantics as in the original shared word.
+
+On little-endian x86-64 with canonical one-byte bool objects, the reader copies exactly eight bytes with `memcpy`. BMI2 builds extract their low bits with PEXT. Other qualifying x86-64 builds use a masked multiply and shift. The portable path reads individual bool values. Bits outside a full eight-slot run keep their scalar expressions. Existing state, array placement, activation and output stores are shared by all modes.
+
+The focused CTest `emit-grhsim-reduction-mask-layout` exercises both families, all four reduction polarities, option precedence, portable and native extraction, mixed direct inputs, unaligned starts, partial tails and repeated evaluation.
+
+## Common inputs of an entire reduction region
+
+The opt-in `reduction_common_guard` attribute or `WOLVRIX_GRHSIM_REDUCTION_COMMON_GUARD=1` lets a compute supernode skip its predicate body when its packed reductions are already known to have their forced values. The attribute takes precedence over the environment variable. The selected long or short mask lowering must also be enabled.
+
+The emitter accepts a region consisting entirely of concats covered by one shared input word and their scalar reductions. All predicates must belong to the AND/NAND family or all to the OR/NOR family. Each reduction owns a private Boolean output slot with one value owner and one scheduled producer. The guard uses the intersection of the member predicates’ input sets and reads the same snapshots as the original region. For AND/NAND, a zero among these inputs determines every member result. For OR/NOR, a one does so. Negated members retain their own polarity.
+
+On the first blocked visit, the original body computes and publishes all results. A subsequent blocked visit can skip the body. An unblocked visit runs the original body and clears the remembered condition. Each eligible region has one flag per simulator instance. Initialization clears it, and the full-pass path invalidates it before executing its normal body. Waveform, runtime-profile and performance-counter emission keep the ordinary path. This rule preserves the activity gate, the ordering of writes and notifications, and the existing field offsets. The generated class appends flags only for selected regions.

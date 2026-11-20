@@ -12804,6 +12804,308 @@ int main() {
         return 0;
     }
 
+    int runReductionCommonGuardTests()
+    {
+        ActiveMaskGapPackFixture fixture;
+        Graph &graph = fixture.design.createGraph("top");
+        fixture.design.markAsTop(graph.symbol());
+        ActivityScheduleSupernodeToOps nodes(8);
+        std::vector<ValueId> inputs, stored;
+        std::ostringstream drive, reference;
+        for (unsigned i = 0; i < 26; ++i)
+        {
+            const std::string name = "in" + std::to_string(i);
+            const auto port = makeLogicValue(graph, name, 1);
+            graph.bindInputPort(name, port);
+            inputs.push_back(port);
+            const auto op = graph.createOperation(OperationKind::kNot, graph.internSymbol("n" + name));
+            const auto slot = makeLogicValue(graph, "s" + name, 1);
+            graph.addOperand(op, port);
+            graph.addResult(op, slot);
+            stored.push_back(slot);
+            nodes[0].push_back(op);
+            drive << "sim." << name << " = !((bits >> " << i << ") & 1u);\n";
+        }
+        std::vector<ValueId> outputs;
+        for (unsigned family = 1; family <= 6; ++family)
+        {
+            // A pure operation outside the family must still run on a blocked visit.
+            if (family == 6)
+            {
+                const auto op = graph.createOperation(OperationKind::kNot, graph.internSymbol("unrelated_not"));
+                graph.addOperand(op, stored[25]);
+                const auto value = makeLogicValue(graph, "unrelated", 1);
+                graph.addResult(op, value);
+                graph.bindOutputPort("unrelated", value);
+                nodes[family].push_back(op);
+                reference << "if(sim.unrelated != !((bits>>25)&1u)) return 7;\n";
+            }
+            std::vector<ValueId> members;
+            reference << "{std::uint32_t expected=0;\n";
+            for (unsigned term = 0; term < 24; ++term)
+            {
+                const auto name = "p" + std::to_string(family) + "_" + std::to_string(term);
+                const auto concat = graph.createOperation(OperationKind::kConcat, graph.internSymbol(name + "c"));
+                std::uint32_t mask = 0;
+                for (unsigned j = 0; j < 16; ++j)
+                {
+                    const unsigned lane = family == 4 ? (term + j) % 24 : j < 2 ? j : 2 + (term + j - 2) % 24;
+                    mask |= 1u << lane;
+                    graph.addOperand(concat, stored[lane]);
+                }
+                const auto word = makeLogicValue(graph, name + "word", 16);
+                graph.addResult(concat, word);
+                nodes[family].push_back(concat);
+                const bool isAnd = family != 2 && (family != 3 || term % 2 == 0);
+                const bool invert = term % 3 == 0;
+                const auto kind = isAnd ? (invert ? OperationKind::kReduceNand : OperationKind::kReduceAnd)
+                                        : (invert ? OperationKind::kReduceNor : OperationKind::kReduceOr);
+                const auto op = graph.createOperation(kind, graph.internSymbol(name + "r"));
+                graph.addOperand(op, word);
+                const auto value = makeLogicValue(graph, name, 1);
+                graph.addResult(op, value);
+                if (family == 5 && term == 0) graph.bindOutputPort(name, value);
+                nodes[family].push_back(op);
+                members.push_back(value);
+                outputs.push_back(value);
+                reference << "{const bool v=((bits & " << mask << "u)" << (isAnd ? "==" : "!=")
+                          << (isAnd ? mask : 0) << "u);expected=(expected<<1)|" << (invert ? "!" : "") << "v;}\n";
+            }
+            const auto name = "out" + std::to_string(family);
+            const auto pack = graph.createOperation(OperationKind::kConcat, graph.internSymbol(name + "pack"));
+            for (auto v : members) graph.addOperand(pack, v);
+            const auto result = makeLogicValue(graph, name, 24);
+            graph.addResult(pack, result);
+            graph.bindOutputPort(name, result);
+            nodes[7].push_back(pack);
+            reference << "if(sim." << name << "!=expected)return " << family << ";}\n";
+        }
+        ActivityScheduleValueFanout fanout(graph.values().size());
+        for (auto input : inputs) fanout[input.index - 1] = {0};
+        for (auto slot : stored) fanout[slot.index - 1] = {1,2,3,4,5,6};
+        for (auto v : outputs) fanout[v.index - 1] = {7};
+        setActivityScheduleFixtureSlot(fixture.session, "supernode_to_ops", std::move(nodes));
+        setActivityScheduleFixtureSlot(fixture.session, "value_fanout", std::move(fanout));
+        setActivityScheduleFixtureSlot(fixture.session, "topo_order", ActivityScheduleTopoOrder{0,1,2,3,4,5,6,7});
+        setActivityScheduleFixtureSlot(fixture.session, "state_read_supernodes", ActivityScheduleStateReadSupernodes{});
+        const auto base = std::filesystem::path(WOLF_SV_EMIT_ARTIFACT_DIR) / "grhsim_cpp_reduction_common_guard";
+        std::filesystem::create_directories(base);
+        std::filesystem::path root;
+        for (unsigned i = 0;; ++i)
+        {
+            root = base / ("run-" + std::to_string(i));
+            if (std::filesystem::create_directory(root)) break;
+        }
+        for (const std::string mode : {"default", "env", "attr-off", "attr-on", "parent-off", "perf", "fullpass"})
+        {
+            const auto dir = root / mode;
+            ::unsetenv("WOLVRIX_GRHSIM_REDUCTION_COMMON_GUARD");
+            EmitOptions options;
+            options.outputDir = dir.string();
+            options.session = &fixture.session;
+            options.sessionPathPrefix = "top";
+            if (mode == "env" || mode == "attr-off") ::setenv("WOLVRIX_GRHSIM_REDUCTION_COMMON_GUARD", "1", 1);
+            if (mode == "attr-off") options.attributes["reduction_common_guard"] = "0";
+            if (mode == "attr-on" || mode == "parent-off" || mode == "perf" || mode == "fullpass")
+                options.attributes["reduction_common_guard"] = "1";
+            if (mode == "parent-off") options.attributes["scalar_concat_reduction"] = "0";
+            if (mode == "perf") options.attributes["perf"] = "eval";
+            if (mode == "fullpass") options.attributes["input_fullpass_specialization"] = "1";
+            EmitDiagnostics diagnostics;
+            if (!EmitGrhSimCpp(&diagnostics).emit(fixture.design, options).success || diagnostics.hasError())
+                return fail("common guard generation failed: " + mode);
+            const auto sched = collectSchedFiles(dir, "grhsim_top_sched_");
+            const auto source = readFiles(sched);
+            const bool enabled = mode == "env" || mode == "attr-on" || mode == "fullpass";
+            const auto header = readFiles({dir / "grhsim_top.hpp"});
+            const auto state = readFiles(collectSchedFiles(dir, "grhsim_top_state"));
+            if ((header.find("reduction_factor_blocked_") != std::string::npos) != enabled ||
+                (state.find("reduction_factor_blocked_.fill(false)") != std::string::npos) != enabled ||
+                (mode == "fullpass" && (source.find("reduction_factor_blocked_[0u] = false") == std::string::npos ||
+                                        source.find("reduction_factor_blocked_[1u] = false") == std::string::npos)))
+                return fail("common guard lifetime mismatch: " + mode);
+            if ((header.find("std::array<bool, 2> reduction_factor_blocked_") != std::string::npos) != enabled ||
+                (source.find("// Common reduction guard: 2 stable inputs.") != std::string::npos) != enabled)
+                return fail("common guard eligibility or option mismatch: " + mode);
+            if (!enabled || mode == "env") continue;
+            std::ofstream h(dir / "reference.cpp");
+            h << "#include \"grhsim_top.hpp\"\nint main(){GrhSIM_top a,b; a.init();b.init();std::uint32_t rng=20261118u;"
+                 "for(unsigned i=0;i<1536;++i){auto &sim=i%2?a:b;if(i%127==0)sim.init();"
+                 "rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;"
+                 "const std::uint32_t bits=(i%32<4?~0u:i%32<8?0u:i%32<16?(~(1u<<(i%26))):rng);\n"
+              << drive.str() << "for(unsigned step=0;step<2;++step){sim.eval();\n" << reference.str() << "}}}\n";
+            h.close();
+            std::string files = (dir / "grhsim_top_eval.cpp").string();
+            for (const auto &p : collectSchedFiles(dir, "grhsim_top_state")) files += " " + p.string();
+            for (const auto &p : sched) files += " " + p.string();
+            for (const std::string opt : {"-O0", "-O3 -march=native"})
+            {
+                const auto bin = dir / (opt == "-O0" ? "ref0" : "ref3");
+                const auto command = "clang++ -std=c++20 -fsanitize=address,undefined -fno-sanitize-recover=all " +
+                    opt + " -I" + dir.string() + " " + files + " " + (dir / "reference.cpp").string() + " -o " + bin.string();
+                if (std::system(command.c_str()) || std::system(bin.c_str())) return fail("common guard reference: " + mode);
+            }
+        }
+        return 0;
+    }
+
+    int runReductionMaskLayoutTests()
+    {
+        ActiveMaskGapPackFixture fixture;
+        Graph &graph = fixture.design.createGraph("top");
+        fixture.design.markAsTop(graph.symbol());
+        ActivityScheduleSupernodeToOps nodes(3);
+        std::vector<ValueId> ports, stored;
+        std::ostringstream setInputs, observations;
+        for (unsigned i = 0; i < 64; ++i)
+        {
+            const auto name = "in" + std::to_string(i);
+            const auto input = makeLogicValue(graph, name, 1);
+            graph.bindInputPort(name, input);
+            ports.push_back(input);
+            const auto result = makeLogicValue(graph, "stored" + std::to_string(i), 1);
+            const auto op = graph.createOperation(OperationKind::kNot, graph.internSymbol("inv" + std::to_string(i)));
+            graph.addOperand(op, input);
+            graph.addResult(op, result);
+            nodes[0].push_back(op);
+            stored.push_back(result);
+            setInputs << "sim." << name << " = (pattern >> " << i << ") & 1;\n";
+        }
+        // An earlier numeric reader establishes a physical order independent of
+        // the reduction family's first-use order, as happens on the real model.
+        const auto observe = graph.createOperation(OperationKind::kConcat, graph.internSymbol("observe_slots"));
+        for (auto it = stored.rbegin(); it != stored.rend(); ++it) graph.addOperand(observe, *it);
+        const auto observed = makeLogicValue(graph, "observed", 64);
+        graph.addResult(observe, observed);
+        graph.bindOutputPort("observed", observed);
+        nodes[1].push_back(observe);
+        // Two private words in the same scope. Both first encounter the underlying
+        // slots out of order. The long word has a partial tail, the short word uses bit 63.
+        for (unsigned t = 0; t < 192; ++t)
+        {
+            const bool shortWord = t >= 64;
+            const unsigned lanes = shortWord ? 64 : 63;
+            const unsigned fields = !shortWord ? 16 : t < 128 ? 8 : 11;
+            const auto name = "p" + std::to_string(t);
+            const auto concat = graph.createOperation(OperationKind::kConcat, graph.internSymbol(name + "_concat"));
+            std::uint64_t mask = 0;
+            for (unsigned j = 0; j < fields; ++j)
+            {
+                const unsigned rank = (t % lanes + j * (t < 128 ? 1 : 5)) % lanes;
+                const unsigned index = rank < 32 ? (rank * 13) % 32 : 32 + ((rank - 32) * 13) % (lanes - 32);
+                mask |= UINT64_C(1) << index;
+                // Preserve a direct port between sortable bool slots in the short family.
+                graph.addOperand(concat, shortWord && index == 35 ? ports[index] : stored[index]);
+            }
+            const auto value = makeLogicValue(graph, name + "_word", fields);
+            graph.addResult(concat, value);
+            nodes[2].push_back(concat);
+            const std::array kinds{OperationKind::kReduceOr, OperationKind::kReduceNor,
+                                   OperationKind::kReduceAnd, OperationKind::kReduceNand};
+            const auto op = graph.createOperation(kinds[t % 4], graph.internSymbol(name + "_test"));
+            graph.addOperand(op, value);
+            const auto result = makeLogicValue(graph, name, 1);
+            graph.addResult(op, result);
+            graph.bindOutputPort(name, result);
+            nodes[2].push_back(op);
+            observations << "{constexpr std::uint64_t m=UINT64_C(" << mask << "); "
+                << "const std::uint64_t lanes = ~pattern ^ UINT64_C(" << (shortWord ? UINT64_C(1) << 35 : 0) << ");"
+                << "const bool expected = " << (t % 4 >= 2 ? "((lanes & m)==m)" : "bool(lanes & m)")
+                << "; if(sim." << name << " != " << (t % 2 ? "!" : "") << "expected) return 1;}\n";
+        }
+        ActivityScheduleValueFanout fanout(graph.values().size());
+        for (auto v : ports) fanout[v.index - 1] = {0};
+        fanout[ports[35].index - 1] = {0,2};
+        for (auto v : stored) fanout[v.index - 1] = {1,2};
+        setActivityScheduleFixtureSlot(fixture.session, "supernode_to_ops", std::move(nodes));
+        setActivityScheduleFixtureSlot(fixture.session, "value_fanout", std::move(fanout));
+        setActivityScheduleFixtureSlot(fixture.session, "topo_order", ActivityScheduleTopoOrder{0,1,2});
+        setActivityScheduleFixtureSlot(fixture.session, "state_read_supernodes", ActivityScheduleStateReadSupernodes{});
+
+        const auto base = std::filesystem::path(WOLF_SV_EMIT_ARTIFACT_DIR) / "grhsim_cpp_reduction_mask_layout";
+        std::filesystem::create_directories(base);
+        std::filesystem::path runDir;
+        for (unsigned i = 0;; ++i)
+        {
+            runDir = base / ("run-" + std::to_string(i));
+            if (std::filesystem::create_directory(runDir)) break;
+        }
+        constexpr auto key = "WOLVRIX_GRHSIM_REDUCTION_MASK_LAYOUT";
+        std::map<std::string, std::string> sources;
+        for (const std::string mode : {"default","A","P","B","env-B","parent-off","invalid"})
+        {
+            ::unsetenv(key);
+            const auto dir = runDir / mode;
+            EmitOptions options;
+            options.outputDir = dir.string();
+            options.session = &fixture.session;
+            options.sessionPathPrefix = "top";
+            if (mode == "env-B" || mode == "A") ::setenv(key, "2", 1);
+            if (mode == "A") options.attributes["reduction_mask_layout"] = "0";
+            if (mode == "P") options.attributes["reduction_mask_layout"] = "1";
+            if (mode == "B" || mode == "parent-off") options.attributes["reduction_mask_layout"] = "2";
+            if (mode == "parent-off") options.attributes["scalar_concat_reduction"] = "0";
+            if (mode == "invalid") options.attributes["reduction_mask_layout"] = "3";
+            EmitDiagnostics diagnostics;
+            EmitGrhSimCpp emitter(&diagnostics);
+            const bool ok = emitter.emit(fixture.design, options).success && !diagnostics.hasError();
+            if (ok == (mode == "invalid")) return fail("unexpected mask layout option result: " + mode);
+            if (!ok) continue;
+            const auto sched = collectSchedFiles(dir, "grhsim_top_sched_");
+            const auto code = readFiles(sched);
+            sources[mode] = code;
+            const bool block = mode == "B" || mode == "env-B";
+            if ((code.find("grhsim_read_reduction_mask8(&value_bool_slots_[") != std::string::npos) != block ||
+                (mode == "A" && code != sources.at("default")) || (mode == "P" && code == sources.at("A")) ||
+                (mode == "env-B" && code != sources.at("B")))
+                return fail("unexpected mask layout generation: " + mode);
+            if (block)
+            {
+                for (const char *name : {"grhsim_reduction_inputs =", "grhsim_short_reduction_inputs ="})
+                {
+                    const auto first = code.find(name);
+                    if (first == std::string::npos ||
+                        code.substr(first, code.find(';', first) - first).find("grhsim_read_reduction_mask8(&") == std::string::npos)
+                        return fail("eight-byte load missing from predicate family: " + std::string(name));
+                }
+            }
+            if (mode != "P" && mode != "B") continue;
+            const auto harness = dir / "reference.cpp";
+            std::ofstream h(harness);
+            h << "#include \"grhsim_top.hpp\"\nint main(){GrhSIM_top sim;sim.init();\n";
+            if (block)
+            {
+                const auto begin = code.find("const auto grhsim_read_reduction_mask8 =");
+                const auto end = code.find("\n        };", begin);
+                if (end == std::string::npos) return fail("missing byte reader definition");
+                h << code.substr(begin, end + std::string("\n        };").size() - begin)
+                  << "\nfor(unsigned x=0;x<256;++x)for(unsigned offset=0;offset<8;++offset){"
+                  << "bool bytes[15]{};for(unsigned i=0;i<8;++i)bytes[offset+i]=bool((x>>i)&1);"
+                  << "if(grhsim_read_reduction_mask8(bytes+offset)!=x || "
+                  << "grhsim_read_reduction_mask8.template operator()<true>(bytes+offset)!=x)return 2;}\n";
+            }
+            h << "std::uint64_t rng=20261118; for(unsigned t=0;t<1024;++t){rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;"
+              << "const auto pattern=t==0?0ULL:t==1?~0ULL:t<66?(1ULL<<(t-2)):t<130?~(1ULL<<(t-66)):rng;\n"
+              << setInputs.str() << "for(int again=0;again<2;++again){sim.eval();\n"
+              << "if(sim.observed != ~pattern) return 3;\n" << observations.str() << "}}return 0;}\n";
+            h.close();
+            std::string files;
+            for (const auto &p : collectSchedFiles(dir, "grhsim_top_state")) files += " " + p.string();
+            files += " " + (dir / "grhsim_top_eval.cpp").string();
+            for (const auto &p : sched) files += " " + p.string();
+            for (const std::string opt : {"-O0","-O3 -march=native"})
+            {
+                const auto binary = dir / (opt == "-O0" ? "ref_o0" : "ref_o3");
+                const auto command = "clang++ -std=c++20 -fsanitize=address,undefined -fno-sanitize-recover=all " +
+                    opt + " -I" + dir.string() + files + " " + harness.string() + " -o " + binary.string();
+                if (std::system(command.c_str()) || std::system(binary.c_str()))
+                    return fail("mask layout reference failed: " + mode + " " + opt);
+            }
+        }
+        ::unsetenv(key);
+        return 0;
+    }
+
     int runScalarConcatReductionMaskTests(bool shortFields = false)
     {
         const char *maskOption = shortFields ? "WOLVRIX_GRHSIM_SHORT_CONCAT_REDUCTION_MASKS"
@@ -13059,6 +13361,10 @@ int main() {
 
 int main()
 {
+    if (std::getenv("WOLVRIX_TEST_REDUCTION_COMMON_GUARD") != nullptr)
+        return runReductionCommonGuardTests();
+    if (std::getenv("WOLVRIX_TEST_REDUCTION_MASK_LAYOUT") != nullptr)
+        return runReductionMaskLayoutTests();
     if (std::getenv("WOLVRIX_TEST_SHARED_EQUALITY_FAMILIES") != nullptr)
         return runSharedEqualityFamilyTests();
     if (std::getenv("WOLVRIX_TEST_LOCAL_EQUALITY_DECODE") != nullptr)

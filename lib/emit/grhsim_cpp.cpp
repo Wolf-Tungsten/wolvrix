@@ -4916,6 +4916,9 @@ namespace wolvrix::lib::emit
             bool computeBatchDispatchGuard = false;
             bool oneBitBitwiseBytes = false;
             bool boolEagerLogic = false;
+            // Logical AND/OR whose two scalar operand expressions are at most
+            // this many characters long are evaluated without short circuit.
+            std::size_t logicEagerOperandChars = 0;
             bool boolZeroGroupGuard = false;
             bool boolProducerReduce = false;
             bool packedScalarSlices = false;
@@ -21902,7 +21905,8 @@ template<class Index>
                                              bool oneBitBitwiseBytes = false,
                                              bool boolEagerLogic = false,
                                              const std::unordered_set<std::string> *boolStorageRefs = nullptr,
-                                             bool unpredictableLeafMux = false);
+                                             bool unpredictableLeafMux = false,
+                                             std::size_t logicEagerOperandChars = 0);
         std::optional<std::string> eventWordLogicExprForOp(const Graph &graph,
                                                            const EmitModel &model,
                                                            const Operation &op,
@@ -23037,7 +23041,8 @@ template<class Index>
             }
             const ScalarLogicExpr rhs =
                 scalarAssignmentExpr(op.kind(), operandExprs, op, graph, nullptr,
-                                     model.oneBitBitwiseBytes, model.boolEagerLogic);
+                                     model.oneBitBitwiseBytes, model.boolEagerLogic, nullptr, false,
+                                     model.logicEagerOperandChars);
             if (rhs.expr.empty())
             {
                 return std::nullopt;
@@ -23250,7 +23255,8 @@ template<class Index>
                         {
                             const ScalarLogicExpr rhs =
                                 scalarAssignmentExpr(op.kind(), operandExprs, op, graph, nullptr,
-                                                     model.oneBitBitwiseBytes, model.boolEagerLogic);
+                                                     model.oneBitBitwiseBytes, model.boolEagerLogic, nullptr, false,
+                                                     model.logicEagerOperandChars);
                             if (!rhs.expr.empty())
                             {
                                 expr = renderScalarLogicExpr(graph, value, rhs);
@@ -23334,7 +23340,8 @@ template<class Index>
                     {
                         const ScalarLogicExpr rhs =
                             scalarAssignmentExpr(op.kind(), operandExprs, op, graph, nullptr,
-                                                 model.oneBitBitwiseBytes, model.boolEagerLogic);
+                                                 model.oneBitBitwiseBytes, model.boolEagerLogic, nullptr, false,
+                                                 model.logicEagerOperandChars);
                         if (!rhs.expr.empty())
                         {
                             expr = "(" + renderScalarLogicExpr(graph, value, rhs) + ")";
@@ -23558,7 +23565,8 @@ template<class Index>
                                              bool oneBitBitwiseBytes,
                                              bool boolEagerLogic,
                                              const std::unordered_set<std::string> *boolStorageRefs,
-                                             bool unpredictableLeafMux)
+                                             bool unpredictableLeafMux,
+                                             std::size_t logicEagerOperandChars)
         {
             const auto resultWidth =
                 op.results().empty() ? 64 : static_cast<std::size_t>(graph.valueWidth(op.results().front()));
@@ -23642,6 +23650,12 @@ template<class Index>
                                            graph.valueWidth(op.operands()[1]) == 1 &&
                                            simpleBoolOperandRef(operands[0]) &&
                                            simpleBoolOperandRef(operands[1]);
+            // Operand expressions are pure and safe to evaluate on their own,
+            // so short circuit only saves work. For short operands that work
+            // is smaller than a mispredicted branch on a data-dependent value.
+            const bool eagerCheapOperands = logicEagerOperandChars != 0u && operands.size() == 2u &&
+                                            operands[0].size() <= logicEagerOperandChars &&
+                                            operands[1].size() <= logicEagerOperandChars;
             switch (kind)
             {
             case OperationKind::kAssign:
@@ -23760,12 +23774,23 @@ template<class Index>
                     return ScalarLogicExpr{"(static_cast<bool>(" + operands[0] + ") & static_cast<bool>(" +
                                                operands[1] + "))", true};
                 }
+                if (eagerCheapOperands)
+                {
+                    // De Morgan form: as long as the parenthesized short-circuit
+                    // text, so length-based inlining decisions stay where they are
+                    // for nested operands.
+                    return ScalarLogicExpr{"!(!(" + operands[0] + ")|!(" + operands[1] + "))", true};
+                }
                 return ScalarLogicExpr{"((" + operands[0] + ") && (" + operands[1] + "))", true};
             case OperationKind::kLogicOr:
                 if (eagerBoolOperands)
                 {
                     return ScalarLogicExpr{"(static_cast<bool>(" + operands[0] + ") | static_cast<bool>(" +
                                                operands[1] + "))", true};
+                }
+                if (eagerCheapOperands)
+                {
+                    return ScalarLogicExpr{"!(!(" + operands[0] + ")&!(" + operands[1] + "))", true};
                 }
                 return ScalarLogicExpr{"((" + operands[0] + ") || (" + operands[1] + "))", true};
             case OperationKind::kLogicNot:
@@ -24926,7 +24951,8 @@ template<class Index>
                     std::vector<std::string> operands;
                     for (auto value : op.operands()) operands.push_back(resolvedScheduleValueExpr(model, value, &branchContext));
                     const auto rhs = scalarAssignmentExpr(op.kind(), operands, op, graph, nullptr,
-                        model.oneBitBitwiseBytes, model.boolEagerLogic, &branchContext.boolStorageRefs);
+                        model.oneBitBitwiseBytes, model.boolEagerLogic, &branchContext.boolStorageRefs, false,
+                        model.logicEagerOperandChars);
                     emitLogicAssignFromScalarExpr(stream, graph, model, op.results()[0], rhs.expr,
                         rhs.alreadyBoundedToResultWidth, &branchContext, nullptr, nullptr, rhs.byteBitResult);
                 }
@@ -25215,7 +25241,8 @@ template<class Index>
                         if (result.treeCost <= maxInlineTreeOps &&
                             std::all_of(expressions.begin(), expressions.end(), [](const auto &e) { return !e.empty(); }))
                         {
-                            const auto rhs = scalarAssignmentExpr(op.kind(), expressions, op, graph);
+                            const auto rhs = scalarAssignmentExpr(op.kind(), expressions, op, graph, nullptr, false, false,
+                                                                  nullptr, false, model.logicEagerOperandChars);
                             if (!rhs.expr.empty()) result.expression = renderScalarAssignedExpr(graph, value, rhs.expr, rhs.alreadyBoundedToResultWidth);
                             if (result.expression.size() > 4096) result.expression.clear();
                         }
@@ -31066,7 +31093,8 @@ template<class Index>
                                                                              : nullptr,
                                                                          model.scalarLeafMuxUnpredictable &&
                                                                              batch.phase == ScheduleBatch::Phase::kCompute &&
-                                                                             isScalarLeafOrMux(graph, model, op, localExprContext));
+                                                                             isScalarLeafOrMux(graph, model, op, localExprContext),
+                                                                         model.logicEagerOperandChars);
                         if (rhs.expr.empty())
                         {
                             return emitError("unsupported scalar expression emit", std::string(op.symbolText()));
@@ -32666,7 +32694,8 @@ template<class Index>
                                 const auto rhs = scalarAssignmentExpr(
                                     op.kind(), operandExprs, op, graph, &prefixTemps, model.oneBitBitwiseBytes,
                                     model.boolEagerLogic, nullptr,
-                                    model.scalarLeafMuxUnpredictable && isScalarLeafOrMux(graph, model, op, localContext));
+                                    model.scalarLeafMuxUnpredictable && isScalarLeafOrMux(graph, model, op, localContext),
+                                    model.logicEagerOperandChars);
                                 if (rhs.expr.empty())
                                 {
                                     entry.unmodeledWork = "scalar expression shape could not be reconstructed";
@@ -33236,6 +33265,20 @@ template<class Index>
             parseBooleanEmitOption(options,
                                    "bool_eager_logic",
                                    "WOLVRIX_GRHSIM_BOOL_EAGER_LOGIC");
+        std::string invalidLogicEagerOperandChars;
+        const auto logicEagerOperandChars =
+            parseUnsignedEmitOption(options,
+                                    "logic_eager_operand_chars",
+                                    "WOLVRIX_GRHSIM_LOGIC_EAGER_OPERAND_CHARS",
+                                    0u,
+                                    invalidLogicEagerOperandChars);
+        if (!logicEagerOperandChars)
+        {
+            reportError("invalid logic_eager_operand_chars (expected an unsigned integer): " +
+                        invalidLogicEagerOperandChars);
+            result.success = false;
+            return result;
+        }
         const bool boolZeroGroupGuard =
             parseBooleanEmitOption(options,
                                    "bool_zero_group_guard",
@@ -33724,6 +33767,7 @@ template<class Index>
             configuredModel.computeBatchDispatchGuard = computeBatchDispatchGuard;
             configuredModel.oneBitBitwiseBytes = oneBitBitwiseBytes;
             configuredModel.boolEagerLogic = boolEagerLogic;
+            configuredModel.logicEagerOperandChars = *logicEagerOperandChars;
             configuredModel.boolZeroGroupGuard = boolZeroGroupGuard;
             configuredModel.boolProducerReduce = boolProducerReduce;
             configuredModel.packedScalarSlices = packedScalarSlices;
@@ -43861,7 +43905,8 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
             *stream << "AR ?= ar\n";
             *stream << "ARFLAGS ?= rcs\n";
             *stream << "CXXFLAGS ?= -std=c++20 -O3\n";
-            emitGrhSimCompilerCompatibilityMakefile(*stream);
+            emitGrhSimCompilerCompatibilityMakefile(*stream, parseBooleanEmitOption(
+                options, "keep_x86_memory_cmov", "WOLVRIX_GRHSIM_KEEP_X86_MEMORY_CMOV"));
             *stream << "PCH_HEADER := " << headerPath.filename().string() << "\n";
             *stream << "PCH_FILE := $(PCH_HEADER).pch\n";
             if (model.emitWaveform)

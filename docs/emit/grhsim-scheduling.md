@@ -1051,6 +1051,43 @@ bool slot 读取或物化临时量，才以 bool 转换后的 `&`/`|` 代替 `&&
 目标是降低不必要的短路控制流，不保证编译器最终无分支，也不保证每个
 分区都加速。局部引用扩展不改变默认开关、存储布局、调度或 Verilator。
 
+### 实验性短操作数逻辑 AND/OR 的非短路计算
+
+`logic_eager_operand_chars` / `WOLVRIX_GRHSIM_LOGIC_EAGER_OPERAND_CHARS` 为非负整数，
+通用 emitter 默认 `0`（关闭），XiangShan 单模型入口默认 `4096`。显式 attribute 优先于环境变量。正数 N 表示：二元逻辑
+`kLogicAnd` / `kLogicOr` 的两个操作数表达式文本都不超过 N 个字符时，不再生成
+`((a) && (b))` / `((a) || (b))`，而是生成两侧都求值的
+`!(!(a)|!(b))` / `!(!(a)&!(b))`。操作数可以是任意位宽的标量表达式，`!`
+先把它们归一成 bool，结果仍是 0/1。
+
+操作数表达式都是无副作用的值表达式，本来就可以独立求值，短路只是省掉
+一侧的计算。XiangShan 上短路产生的条件跳转取决于数据，预测失败率约三分之一；
+对短操作数，多算一侧比猜错一次便宜。N 用来限定“多算的一侧有多长”：
+`64` 只覆盖两侧都是槽位读取或很短表达式的情况，`4096` 覆盖几乎全部。
+
+与 `bool_eager_logic` 的区别：后者只接受两侧都是 1-bit 的简单 bool 读取，
+并且生成的文本更长；本选项按文本长度筛选，不看位宽。两个选项同时开启时，
+满足 `bool_eager_logic` 条件的操作仍走它的形式。
+
+De Morgan 形式与带外层括号的短路形式等长，嵌套在其他表达式里时不改变
+按表达式长度做的内联和物化判断。作为整条语句的右值时，短路形式的外层
+括号会被去掉，非短路形式比它长两个字符。系统任务和 DPI 调用的条件保持
+`if ((cond) && (event))`，不受本选项影响。选项不改变存储布局、调度、
+变化检测和 commit，也不保证编译器最终生成无分支指令。
+
+### 保留 x86 内存操作数的条件传送
+
+`keep_x86_memory_cmov` / `WOLVRIX_GRHSIM_KEEP_X86_MEMORY_CMOV` 控制生成的单模型 Makefile。
+通用 emitter 默认关闭。XiangShan 单模型入口默认开启，在编译模型时用实际的
+`CXX`、`CPPFLAGS` 和 `CXXFLAGS` 探测目标架构和选项支持。
+支持该选项的 x86 Clang 使用 `-mllvm -x86-cmov-converter-force-mem-operand=false`，
+允许编译器保留带内存操作数的条件传送。其他工具链沿用自己的代码生成策略。
+显式提供同名 LLVM 选项或在 Make 命令行指定 `GRHSIM_COMPILER_FLAGS` 时，使用调用方的设置。
+
+XiangShan 单模型重新生成时，可独立设置 `WOLVRIX_GRHSIM_LOGIC_EAGER_OPERAND_CHARS=0`
+和 `WOLVRIX_GRHSIM_KEEP_X86_MEMORY_CMOV=0`。只针对一个已生成的模型重编时，
+`make -B GRHSIM_COMPILER_FLAGS=` 可以关闭自动添加的编译参数。
+
 ### 实验性标量零选择项的编译器提示
 
 `scalar_leaf_mux_unpredictable` /

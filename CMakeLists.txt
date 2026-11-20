@@ -528,6 +528,11 @@ target_link_libraries(emit-grhsim-accumulate-bank PRIVATE wolvrix-lib)
 target_compile_definitions(emit-grhsim-accumulate-bank PRIVATE
     WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}")
 register_test_exe(emit-grhsim-accumulate-bank)
+add_executable(emit-grhsim-eager-logic tests/emit/test_emit_grhsim_eager_logic.cpp)
+target_link_libraries(emit-grhsim-eager-logic PRIVATE wolvrix-lib)
+target_compile_definitions(emit-grhsim-eager-logic PRIVATE
+    WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}")
+register_test_exe(emit-grhsim-eager-logic)
 add_executable(emit-grhsim-consumer-structure tests/emit/test_emit_grhsim_consumer_structure.cpp)
 target_link_libraries(emit-grhsim-consumer-structure PRIVATE wolvrix-lib)
 target_compile_definitions(emit-grhsim-consumer-structure PRIVATE

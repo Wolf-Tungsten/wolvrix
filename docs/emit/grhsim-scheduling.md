@@ -746,6 +746,19 @@ commit 使用者和有副作用的路径均不匹配。布尔 eager lowering 继
 commit 文本恒等性；执行 O0/O3、ASan/UBSan、重复初始化、使能/边沿保持、多写者
 优先级、128-bit concat、packed/fullpass 和真正开启的 runtime profile 路径。
 
+### 标量寄存器的成块比较
+
+Emitter 属性 `commit_compare_blocks` 或环境变量 `WOLVRIX_GRHSIM_COMMIT_COMPARE_BLOCKS=1` 开启此选项。
+在一个提交事件和使能组内，单写者、全写掩码寄存器的旧值字段与已物化的新值槽同型且分别连续时，
+生成器先比较整块。整块相等就跳过，相异时按原顺序逐个比较、写回并通知读者。
+同一事件下连续的布尔使能槽最多八个一组，全为假时跳过相应的使能组。
+生成器按使能的首次使用顺序分配槽位，按新值槽顺序排列常开寄存器的状态字段。生成的 C++ 校验字段跨度，
+遇到 ABI 填充时执行逐项路径。多写者、局部新值、部分写掩码和已有的 lockstep / same-reader 分组保留原提交语义。
+
+数据块最多 16 字节，`commit_compare_max_lanes` / `WOLVRIX_GRHSIM_COMMIT_COMPARE_MAX_LANES`
+进一步限制寄存器数，取值 2 至 16，默认 4。原生 emitter 默认关闭成块比较。
+执行计划在首个使能组的 `blockSize` 记录连续使能组数，在 `ScalarCompareBlock` 中记录逐项工作的上界。
+
 ### 标量寄存器的小激活集合提交
 
 实验性 emitter attribute `commit_scalar_eager_max_activation_writes` 对应环境变量

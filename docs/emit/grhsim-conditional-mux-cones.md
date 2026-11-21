@@ -57,7 +57,9 @@ Eligibility is independent of signal names and profiles:
 - Existing packed reduction inputs/results, indexed concat slices, and prefix
   cache inputs stay eager. Priority-mux and Boolean group lowerings are not
   combined with this experiment.
-- Each arm has 16–256 private operations. Reverse schedule order gives outer
+- Each arm has at most 256 private operations. The lower limit defaults to 16.
+  Set the emitter attribute `conditional_mux_min_ops` or the environment variable
+  `WOLVRIX_GRHSIM_CONDITIONAL_MUX_MIN_OPS` to an integer in 1–256 to change it. Reverse schedule order gives outer
   muxes precedence over nested muxes. Oversized arms are rejected whole; their
   smaller nested roots can independently qualify. There is no tunable size
   search in the CV32E40P experiment.

@@ -2919,11 +2919,12 @@ int main()
         };
         const auto runFixture = [](wolvrix::lib::grh::Design &design,
                                    SessionStore &session,
-                                   const std::string *policy)
+                                   const std::string *policy, std::size_t target = 0, std::size_t cap = 3)
         {
             ActivityScheduleOptions options;
             options.path = "post_dp_strict_slack_move";
-            options.maxOpInComputeSupernode = 3;
+            options.maxOpInComputeSupernode = cap;
+            options.initialComputeSupernodeTarget = target;
             options.maxOpInComputeNode = 1;
             options.postDpRefineMaxRounds = 1;
             options.postDpRefineMaxMoves = 16;
@@ -2973,6 +2974,14 @@ int main()
         {
             return fail("Expected default and explicit post-DP refine off session outputs to match");
         }
+
+        // With refinement off, extra capacity must not change the seed partition.
+        wolvrix::lib::grh::Design headroomDesign;
+        buildFixture(headroomDesign);
+        SessionStore headroomSession;
+        if (!runFixture(headroomDesign, headroomSession, &offPolicy, 3, 4) ||
+            !schedulesEqual(defaultSchedule, loadSchedule(headroomSession, "post_dp_strict_slack_move")))
+            return fail("Unexpected change to the initial partition when reserving refinement capacity");
 
         const auto defaultOwner = [&](wolvrix::lib::grh::OperationId op)
         {

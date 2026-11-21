@@ -807,6 +807,7 @@ def _compile_activity_schedule_kwargs(named: dict[str, Any]) -> list[str]:
         ("local_shared_compute_common_owner_max_clones", "-local-shared-compute-common-owner-max-clones"),
         ("local_shared_compute_common_owner_max_cloned_op_ppm", "-local-shared-compute-common-owner-max-cloned-op-ppm"),
         ("split_oversize_compute_node_max_ops", "-split-oversize-compute-node-max-ops"),
+        ("initial_compute_supernode_target", "-initial-compute-supernode-target"),
         ("dp_segment_penalty_ppm", "-dp-segment-penalty-ppm"),
         ("final_fanin_pullback_max_node_ops", "-final-fanin-pullback-max-node-ops"),
         ("final_fanin_pullback_max_value_width", "-final-fanin-pullback-max-value-width"),

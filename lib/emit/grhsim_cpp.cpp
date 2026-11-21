@@ -4902,6 +4902,10 @@ namespace wolvrix::lib::emit
             bool commitStateChangeUnlikely = false;
             std::size_t commitScalarEagerMaxActivationWrites = 0;
             bool commitScalarSameReaderGroups = false;
+            bool commitCompareBlocks = false;
+            std::size_t commitCompareMaxLanes = 4;
+            // Indices in the declaration order of state_logic_storage_t, by scalar kind and slot.
+            std::array<std::vector<std::size_t>, static_cast<std::size_t>(ValueSlotScalarKind::kCount)> commitFieldPositions;
             bool directSingleWriterStateReads = false;
             bool directBoolStateViews = false;
             bool fullActiveWordConsume = false;
@@ -4930,6 +4934,7 @@ namespace wolvrix::lib::emit
             std::unordered_map<OperationId, OperationId, OperationIdHash> sharedEqualityFamilyAnchors;
             bool localEqualityDecode = false;
             bool conditionalMuxCones = false;
+            std::size_t conditionalMuxMinOps = 16;
             bool conditionalMuxWide = false;
             bool conditionalMuxSharedArm = false;
             bool conditionalMuxSharedArmAudit = false;
@@ -24082,7 +24087,7 @@ template<class Index>
             };
             // Freeze a structural budget before measurement. Large outer
             // cones win over their nested muxes; no operation is duplicated.
-            constexpr std::size_t minOperations = 16, maxOperations = 256;
+            constexpr std::size_t maxOperations = 256;
             for (std::size_t i = ops.size(); i-- > 0;)
             {
                 const auto root = graph.getOperation(ops[i]);
@@ -24105,7 +24110,7 @@ template<class Index>
                         pending.insert(pending.end(), op.operands().begin(), op.operands().end());
                     }
                     auto &members = cone.arms[arm];
-                    if (members.size() < minOperations || members.size() > maxOperations) members.clear();
+                    if (members.size() < model.conditionalMuxMinOps || members.size() > maxOperations) members.clear();
                     std::sort(members.begin(), members.end(), [&](auto a, auto b) {
                         return positions.at(a) < positions.at(b);
                     });
@@ -28497,6 +28502,187 @@ template<class Index>
             return std::nullopt;
         }
 
+        // Keep the original commit order. Place materialized enables together in their
+        // order of first use so one load can reject a run of disabled guard groups.
+        void orderCommitEnableSlots(const Graph &graph, const ScheduleRefs &schedule,
+                                    const EmitModel &model, std::vector<ValueId> &valueOrder)
+        {
+            std::unordered_set<ValueId, ValueIdHash> selected;
+            std::vector<ValueId> enables;
+            for (auto sid : schedule.topoOrder)
+            {
+                for (auto id : schedule.supernodeToOps[sid])
+                {
+                    if (graph.opKind(id) != OperationKind::kRegisterWritePort) continue;
+                    const auto enable = graph.opOperands(id).front();
+                    if (graph.valueWidth(enable) != 1 || !model.valueScalarSlotByValue.contains(enable) ||
+                        isConstLogicAllOnes(graph, enable, 1) || !selected.insert(enable).second) continue;
+                    enables.push_back(enable);
+                }
+            }
+            std::erase_if(valueOrder, [&](ValueId value) { return selected.contains(value); });
+            valueOrder.insert(valueOrder.end(), enables.begin(), enables.end());
+        }
+
+        const StateDecl *blockRegister(const Graph &graph, const EmitModel &model, const Operation &op)
+        {
+            if (op.kind() != OperationKind::kRegisterWritePort || !isCommitPhaseOp(op)) return nullptr;
+            const auto write = model.writeByOp.find(op.id());
+            if (write == model.writeByOp.end()) return nullptr;
+            const auto &state = model.stateBySymbol.at(write->second.symbol);
+            const auto args = op.operands();
+            if (state.kind != StateDecl::Kind::Register || state.regToMemIntentStorage ||
+                isWideLogicWidth(state.width) || state.logicSlotIndex == kInvalidIndex ||
+                model.stateWriteCountBySymbol.at(write->second.symbol) != 1 || args.size() < 3 ||
+                graph.valueWidth(args[1]) != state.width || !isConstLogicAllOnes(graph, args[2], state.width))
+                return nullptr;
+            const auto next = model.valueScalarSlotByValue.find(args[1]);
+            return next != model.valueScalarSlotByValue.end() && next->second.kind == state.scalarKind
+                ? &state : nullptr;
+        }
+
+        void orderCommitStateFields(const Graph &graph, EmitModel &model)
+        {
+            // Keep the demand-based order for all other fields. Logical slot IDs
+            // remain stable for reader expressions, views and initializers.
+            auto &positions = model.commitFieldPositions;
+            for (std::size_t i = 0; i < positions.size(); ++i)
+                positions[i].assign(model.stateLogicScalarSlotCounts[i], kInvalidIndex);
+            for (const auto &[id, write] : model.writeByOp)
+            {
+                const auto op = graph.getOperation(id);
+                const auto *state = blockRegister(graph, model, op);
+                if (state && isConstLogicAllOnes(graph, op.operands()[0], graph.valueWidth(op.operands()[0])))
+                    positions[static_cast<std::size_t>(state->scalarKind)][state->logicSlotIndex] =
+                        model.valueScalarSlotByValue.at(op.operands()[1]).slotIndex;
+            }
+            auto &fields = model.stateLogicPhysicalFieldOrder;
+            const auto nextSlot = [&](const StateLogicPhysicalField &f) {
+                return f.wide ? kInvalidIndex : positions[static_cast<std::size_t>(f.scalarKind)][f.slotIndex];
+            };
+            const auto begin = std::stable_partition(fields.begin(), fields.end(),
+                [&](const auto &f) { return nextSlot(f) == kInvalidIndex; });
+            std::stable_sort(begin, fields.end(), [&](const auto &a, const auto &b) {
+                return std::pair(a.scalarKind, nextSlot(a)) < std::pair(b.scalarKind, nextSlot(b));
+            });
+            for (std::size_t i = 0; i < fields.size(); ++i)
+            {
+                const auto &f = fields[i];
+                if (!f.wide) positions[static_cast<std::size_t>(f.scalarKind)][f.slotIndex] = i;
+            }
+        }
+
+        struct CommitCompareLane
+        {
+            ValueSlotScalarKind kind;
+            std::size_t nextSlot;
+            std::size_t stateSlot;
+            std::size_t physical;
+        };
+
+        std::optional<CommitCompareLane> commitCompareLane(const Graph &graph, const EmitModel &model,
+            OperationId id, const SupernodeLocalExprContext &context)
+        {
+            const auto op = graph.getOperation(id);
+            const auto *state = blockRegister(graph, model, op);
+            if (!state) return std::nullopt;
+            const auto next = op.operands()[1];
+            const auto slot = model.valueScalarSlotByValue.at(next);
+            // Only snapshot slots may be read ahead of the original write. A direct state
+            // reference, local expression or alias can observe a different value.
+            if (resolvedScheduleValueExpr(model, next, &context) !=
+                    valueScalarSlotRefExpr(slot.kind, std::to_string(slot.slotIndex))) return std::nullopt;
+            return CommitCompareLane{slot.kind, slot.slotIndex, state->logicSlotIndex,
+                model.commitFieldPositions[static_cast<std::size_t>(slot.kind)][state->logicSlotIndex]};
+        }
+
+        struct CommitDataBlock
+        {
+            CommitCompareLane first;
+            CommitCompareLane last;
+            std::size_t count;
+        };
+
+        std::optional<CommitDataBlock> commitDataBlockAt(const Graph &graph, const EmitModel &model,
+            std::span<const OperationId> ops, std::span<const std::size_t> indices,
+            std::span<const std::size_t> lockstep, const std::unordered_map<std::size_t, std::size_t> &sameReader,
+            const SupernodeLocalExprContext &context)
+        {
+            if (!model.commitCompareBlocks || indices.size() < 2) return std::nullopt;
+            const auto laneAt = [&](std::size_t idx) -> std::optional<CommitCompareLane> {
+                if (lockstep[idx] != kInvalidIndex || sameReader.contains(idx)) return std::nullopt;
+                return commitCompareLane(graph, model, ops[idx], context);
+            };
+            const auto first = laneAt(indices.front());
+            if (!first) return std::nullopt;
+            const auto limit = std::min({indices.size(), model.commitCompareMaxLanes, 16u / valueScalarSlotByteSize(first->kind)});
+            CommitDataBlock block{*first, *first, 1};
+            for (; block.count < limit; ++block.count)
+            {
+                const auto lane = laneAt(indices[block.count]);
+                if (!lane || lane->kind != first->kind || lane->physical != first->physical + block.count ||
+                    lane->nextSlot != first->nextSlot + block.count) break;
+                block.last = *lane;
+            }
+            if (block.count == 1) return std::nullopt;
+            return block;
+        }
+
+        void emitCommitCompareGuard(std::ostream &out, const CommitCompareLane &first,
+                                    const CommitCompareLane &last, std::size_t count, std::string_view indent)
+        {
+            const auto a = stateScalarStorageFieldName(first.kind, std::to_string(first.stateSlot));
+            const auto b = stateScalarStorageFieldName(last.kind, std::to_string(last.stateSlot));
+            const auto type = scalarLogicObjectCppType(first.kind);
+            // Every field between a and b has the same type. If the host ABI inserts padding,
+            // the constant first term selects the original individual comparisons.
+            out << indent << "// Commit data block: " << count << " registers\n"
+                << indent << "if (unlikely(offsetof(state_logic_storage_t, " << b
+                << ") - offsetof(state_logic_storage_t, " << a << ") != " << count - 1
+                << "u * sizeof(" << type << ") || std::memcmp(std::as_bytes(std::span{&state_logic_storage_, 1u}).data()"
+                << " + offsetof(state_logic_storage_t, " << a << "), "
+                << scalarLogicSlotFieldName("value_", first.kind) << ".data() + " << first.nextSlot
+                << "u, " << count << "u * sizeof(" << type << ")) != 0)) {\n";
+        }
+
+        std::optional<std::size_t> commitEnableSlot(const Graph &graph, const EmitModel &model,
+            std::span<const OperationId> ops, const CommitWriteGuardGroup &group,
+            const SupernodeLocalExprContext &context)
+        {
+            const auto id = ops[group.runIndices.front()];
+            if (!std::all_of(group.runIndices.begin(), group.runIndices.end(), [&](std::size_t i) {
+                    return graph.opKind(ops[i]) == OperationKind::kRegisterWritePort;
+                })) return std::nullopt;
+            const auto enable = graph.opOperands(id).front();
+            const auto slot = model.valueScalarSlotByValue.find(enable);
+            if (slot == model.valueScalarSlotByValue.end() || slot->second.kind != ValueSlotScalarKind::kBool ||
+                resolvedScheduleValueExpr(model, enable, &context) !=
+                    valueScalarSlotRefExpr(slot->second.kind, std::to_string(slot->second.slotIndex)))
+                return std::nullopt;
+            return slot->second.slotIndex;
+        }
+
+        struct CommitEnableBlock
+        {
+            std::size_t firstSlot;
+            std::size_t count;
+        };
+
+        std::optional<CommitEnableBlock> commitEnableBlockAt(const Graph &graph, const EmitModel &model,
+            std::span<const OperationId> ops, std::span<const CommitWriteGuardGroup> guards,
+            const SupernodeLocalExprContext &context)
+        {
+            if (!model.commitCompareBlocks || guards.size() < 2) return std::nullopt;
+            const auto first = commitEnableSlot(graph, model, ops, guards.front(), context);
+            if (!first) return std::nullopt;
+            std::size_t count = 1;
+            while (count < 8 && count < guards.size() &&
+                   commitEnableSlot(graph, model, ops, guards[count], context) == *first + count)
+                ++count;
+            if (count == 1) return std::nullopt;
+            return CommitEnableBlock{*first, count};
+        }
+
         struct SameReaderCommitScalarWriteGroup
         {
             std::vector<std::size_t> runIndices;
@@ -30199,6 +30385,8 @@ template<class Index>
                             {
                                 stream << "            if (" << effectiveEventExpr << ") {\n";
                             }
+                            const auto runOps = std::span(supernodeOps).subspan(opIndex, runEnd - opIndex);
+                            std::size_t enableBlockEnd = 0;
                             std::size_t guardGroupIndex = 0;
                             while (guardGroupIndex < guardGroups.size())
                             {
@@ -30226,6 +30414,19 @@ template<class Index>
                                     continue;
                                 }
                                 const CommitWriteGuardGroup &guardGroup = guardGroups[guardGroupIndex];
+                                if (model.commitCompareBlocks && guardGroupIndex >= enableBlockEnd)
+                                {
+                                    if (const auto block = commitEnableBlockAt(graph, model, runOps,
+                                            std::span(guardGroups).subspan(guardGroupIndex), localExprContext))
+                                    {
+                                        const auto count = block->count;
+                                        enableBlockEnd = guardGroupIndex + count;
+                                        stream << "            // Commit enable block: " << count << " guards\n"
+                                               << "            if (unlikely(std::memcmp(value_bool_slots_.data() + "
+                                               << block->firstSlot << "u, grhsim_disabled_commit_guards.data(), "
+                                               << count << "u * sizeof(bool)) != 0)) {\n";
+                                    }
+                                }
                                 const bool needCondGuard = guardGroup.condExpr != "true";
                                 if (needCondGuard)
                                 {
@@ -30296,8 +30497,11 @@ template<class Index>
                                         sameReaderGroupByRunIndex.emplace(runIndex, index);
                                     }
                                 }
-                                for (const std::size_t relativeRunIndex : guardGroup.runIndices)
+                                const std::string baseIndent = needCondGuard ? "                " : "            ";
+                                std::size_t dataBlockEnd = 0;
+                                for (std::size_t pos = 0; pos < guardGroup.runIndices.size(); ++pos)
                                 {
+                                    const std::size_t relativeRunIndex = guardGroup.runIndices[pos];
                                     const std::size_t lockstepGroupIndex =
                                         lockstepGroupByRunIndex[relativeRunIndex];
                                     if (lockstepGroupIndex != kInvalidIndex)
@@ -30342,6 +30546,16 @@ template<class Index>
                                         }
                                         continue;
                                     }
+                                    if (model.commitCompareBlocks && pos >= dataBlockEnd)
+                                    {
+                                        if (const auto block = commitDataBlockAt(graph, model, runOps,
+                                                std::span(guardGroup.runIndices).subspan(pos), lockstepGroupByRunIndex,
+                                                sameReaderGroupByRunIndex, localExprContext))
+                                        {
+                                            emitCommitCompareGuard(stream, block->first, block->last, block->count, baseIndent);
+                                            dataBlockEnd = pos + block->count;
+                                        }
+                                    }
                                     const std::size_t guardRunIndex = opIndex + relativeRunIndex;
                                     const auto guardRunOpId = supernodeOps[guardRunIndex];
                                     const Operation guardRunOp = graph.getOperation(guardRunOpId);
@@ -30351,19 +30565,21 @@ template<class Index>
                                                               model,
                                                               guardRunOpId,
                                                               guardRunOp,
-                                                              needCondGuard ? "                " : "            ",
+                                                              pos < dataBlockEnd ? baseIndent + "    " : baseIndent,
                                                               &activationContext,
                                                               &localExprContext,
                                                               trackCommitActivation))
                                     {
                                         return emitError(*error, std::string(guardRunOp.symbolText()));
                                     }
+                                    if (pos + 1 == dataBlockEnd) stream << baseIndent << "}\n";
                                 }
                                 if (needCondGuard)
                                 {
                                     stream << "            }\n";
                                 }
                                 ++guardGroupIndex;
+                                if (guardGroupIndex == enableBlockEnd) stream << "            }\n";
                             }
                             if (effectiveEventExpr != "true")
                             {
@@ -31968,6 +32184,18 @@ template<class Index>
             const bool lockstep = body.kind == Kind::Lockstep;
             const bool sameReader = body.kind == Kind::SameReader;
             const bool ordered = body.kind == Kind::OrderedMemoryAffine;
+            if (body.kind == Kind::ScalarCompareBlock)
+            {
+                enabled["scalar_block_comparisons"] = 1;
+                for (auto id : body.operations)
+                {
+                    GrhSimExecutionPlan::CommitWriteBody lane{Kind::Single, {id}};
+                    snapshotCommitBodyWork(graph, model, lane);
+                    for (const auto &[name, count] : lane.enabledWork) changed[name + "_upper"] += count;
+                    for (const auto &[name, count] : lane.changedWork) changed[name] += count;
+                }
+                return;
+            }
             std::set<std::size_t> sharedDirtyBanks;
             for (std::size_t index = 0; index < body.operations.size(); ++index)
             {
@@ -32821,6 +33049,16 @@ template<class Index>
                         for (auto index : guard.runIndices) group.operations.push_back(runOps[index]);
                         entry.enables.push_back(std::move(group));
                     }
+                    if (model.commitCompareBlocks)
+                    {
+                        for (std::size_t g = 0; g < run->guards.size();)
+                        {
+                            const auto block = commitEnableBlockAt(graph, model, runOps,
+                                std::span(run->guards).subspan(g), context);
+                            if (block) entry.enables[g].blockSize = block->count;
+                            g += block ? block->count : 1;
+                        }
+                    }
                     const auto ordered = buildOrderedMemoryWriteAffineGroups(graph, model, runOps, run->guards);
                     for (std::size_t g = 0; g < run->guards.size();)
                     {
@@ -32848,8 +33086,17 @@ template<class Index>
                             for (auto index : indices) body.operations.push_back(runOps[index]);
                             entry.bodies.push_back(std::move(body));
                         };
-                        for (auto index : guard.runIndices)
+                        for (std::size_t pos = 0; pos < guard.runIndices.size(); ++pos)
                         {
+                            const auto indices = std::span(guard.runIndices).subspan(pos);
+                            if (const auto block = commitDataBlockAt(graph, model, runOps, indices,
+                                                                     lockstepByIndex, sameByIndex, context))
+                            {
+                                appendBody(Body::Kind::ScalarCompareBlock, indices.first(block->count));
+                                pos += block->count - 1;
+                                continue;
+                            }
+                            const auto index = indices.front();
                             if (lockstepByIndex[index] != kInvalidIndex)
                             {
                                 const auto &indices = lockstep[lockstepByIndex[index]].runIndices;
@@ -33194,6 +33441,17 @@ template<class Index>
             result.success = false;
             return result;
         }
+        std::string invalidCommitLanes;
+        const auto commitCompareMaxLanes = parseUnsignedEmitOption(options, "commit_compare_max_lanes",
+            "WOLVRIX_GRHSIM_COMMIT_COMPARE_MAX_LANES", 4, invalidCommitLanes);
+        if (!commitCompareMaxLanes || *commitCompareMaxLanes < 2 || *commitCompareMaxLanes > 16)
+        {
+            reportError("commit_compare_max_lanes must be in 2..16: " + invalidCommitLanes);
+            result.success = false;
+            return result;
+        }
+        const bool commitCompareBlocks = parseBooleanEmitOption(options, "commit_compare_blocks",
+            "WOLVRIX_GRHSIM_COMMIT_COMPARE_BLOCKS", false);
         const bool commitScalarSameReaderGroups =
             parseBooleanEmitOption(options,
                                    "commit_scalar_same_reader_groups",
@@ -33350,6 +33608,15 @@ template<class Index>
             parseBooleanEmitOption(options, "local_equality_decode", "WOLVRIX_GRHSIM_LOCAL_EQUALITY_DECODE", false);
         const bool conditionalMuxCones =
             parseBooleanEmitOption(options, "conditional_mux_cones", "WOLVRIX_GRHSIM_CONDITIONAL_MUX_CONES", false);
+        std::string invalidMuxMinOps;
+        const auto conditionalMuxMinOps = parseUnsignedEmitOption(options, "conditional_mux_min_ops",
+            "WOLVRIX_GRHSIM_CONDITIONAL_MUX_MIN_OPS", 16, invalidMuxMinOps);
+        if (!conditionalMuxMinOps || *conditionalMuxMinOps < 1 || *conditionalMuxMinOps > 256)
+        {
+            reportError("conditional_mux_min_ops must be in 1..256: " + invalidMuxMinOps);
+            result.success = false;
+            return result;
+        }
         const bool conditionalMuxWide =
             parseBooleanEmitOption(options, "conditional_mux_wide", "WOLVRIX_GRHSIM_CONDITIONAL_MUX_WIDE", false);
         const bool conditionalMuxSharedArm =
@@ -33755,6 +34022,9 @@ template<class Index>
             configuredModel.commitStateChangeUnlikely = commitStateChangeUnlikely;
             configuredModel.commitScalarEagerMaxActivationWrites = *commitScalarEagerMaxActivationWrites;
             configuredModel.commitScalarSameReaderGroups = commitScalarSameReaderGroups;
+            configuredModel.commitCompareMaxLanes = *commitCompareMaxLanes;
+            configuredModel.commitCompareBlocks = commitCompareBlocks && !priorityMuxChains &&
+                                                   *commitScalarEagerMaxActivationWrites == 0u;
             configuredModel.fullActiveWordConsume = fullActiveWordConsume;
             configuredModel.fullActiveWordProfile = fullActiveWordProfile;
             configuredModel.batchActivityProfile = batchActivityProfile;
@@ -33786,6 +34056,7 @@ template<class Index>
             configuredModel.sharedEqualityFamilies = sharedEqualityFamilies;
             configuredModel.localEqualityDecode = localEqualityDecode;
             configuredModel.conditionalMuxCones = conditionalMuxCones;
+            configuredModel.conditionalMuxMinOps = *conditionalMuxMinOps;
             configuredModel.conditionalMuxWide = conditionalMuxWide;
             configuredModel.conditionalMuxSharedArm = conditionalMuxSharedArm;
             configuredModel.conditionalMuxSharedArmAudit = conditionalMuxSharedArmAudit;
@@ -34107,6 +34378,8 @@ template<class Index>
                                          schedule.supernodeToOps,
                                          schedule.commitLocalityGroupByOp,
                                          schedule.commitLocalityGroupOrder);
+        if (model.commitCompareBlocks)
+            orderCommitEnableSlots(graph, schedule, model, batchReadLocalityValueOrder);
         rebuildMaterializedValueStorage(graph, batchReadLocalityValueOrder, model);
         buildProvedZeroWideStorage(graph, model);
         buildSharedEqualityDecodes(graph, schedule, model);
@@ -34125,6 +34398,8 @@ template<class Index>
             if (model.coveredStateViewInline && !model.coveredStateViews.empty())
                 rebuildMaterializedValueStorage(graph, batchReadLocalityValueOrder, model);
         }
+        if (model.commitCompareBlocks)
+            orderCommitStateFields(graph, model);
         buildReductionFactorGuards(graph, schedule, model);
         {
             std::string accumulateError;
@@ -34930,6 +35205,7 @@ template<class Index>
             *stream << "#include <algorithm>\n";
             *stream << "#include <bit>\n";
             *stream << "#include <array>\n";
+            if (model.commitCompareBlocks) *stream << "#include <span>\n";
             *stream << "#include <cmath>\n";
             *stream << "#include <cstddef>\n";
             *stream << "#include <cstdlib>\n";
@@ -39486,6 +39762,8 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
                     *stream << '\n';
                 }
             }
+            if (model.commitCompareBlocks)
+                *stream << "    static constexpr std::array<bool, 8> grhsim_disabled_commit_guards{};\n";
             if (model.stateLogicStorageBytes != 0)
             {
                 *stream << "    struct state_logic_storage_t {\n";

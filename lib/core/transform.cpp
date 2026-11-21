@@ -987,6 +987,15 @@ namespace wolvrix::lib::transform
                 {
                     options.path = std::string(arg.substr(std::string_view("-path=").size()));
                 }
+                else if (arg == "-initial-compute-supernode-target")
+                {
+                    if (!parseExactSizeArg(arg, options.initialComputeSupernodeTarget)) return nullptr;
+                }
+                else if (arg.starts_with("-initial-compute-supernode-target="))
+                {
+                    if (!parseExactSizeText("-initial-compute-supernode-target", arg.substr(arg.find('=') + 1),
+                                            options.initialComputeSupernodeTarget)) return nullptr;
+                }
                 else if (arg == "-max-op-in-compute-supernode" ||
                          arg == "-max-compute-node-in-compute-supernode")
                 {

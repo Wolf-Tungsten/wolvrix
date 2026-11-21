@@ -650,6 +650,8 @@ set_tests_properties(emit-grhsim-cpp-packed-deferred-activation
 add_test(NAME emit-grhsim-cpp-wordwise-concat COMMAND emit-grhsim-cpp)
 set_tests_properties(emit-grhsim-cpp-wordwise-concat
     PROPERTIES ENVIRONMENT "WOLVRIX_TEST_WORDWISE_CONCAT=1")
+add_test(NAME emit-grhsim-cpp-commit-blocks COMMAND emit-grhsim-cpp)
+set_tests_properties(emit-grhsim-cpp-commit-blocks PROPERTIES ENVIRONMENT "WOLVRIX_TEST_COMMIT_COMPARE_BLOCKS=1")
 add_test(NAME emit-grhsim-cpp-commit-same-readers COMMAND emit-grhsim-cpp)
 set_tests_properties(emit-grhsim-cpp-commit-same-readers
     PROPERTIES ENVIRONMENT "WOLVRIX_TEST_COMMIT_SAME_READERS=1")

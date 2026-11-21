@@ -107,6 +107,8 @@ namespace wolvrix::lib::transform
         std::string kahnLevelPackPolicy = "off";
         std::string finalTopoPolicy = "level-id";
         std::string exportComputeDagPath;
+        // Seed coarsening and DP below the hard cap to leave room for later refinement.
+        std::size_t initialComputeSupernodeTarget = 0;
     };
 
     struct ActivityScheduleSymbolIdHash

@@ -53,8 +53,8 @@ The snapshot now calls the same pure planners used by normal emission for:
 - `commitWriteRuns`: consecutive writes with the same exact event expression,
   including concat-cache boundaries, homogeneous event dispatch, and enable
   groups formed from the actual resolved backend predicate expressions.
-- Write body groups: single writes, lockstep writes sharing one change predicate,
-  same-reader writes sharing activation, and ordered-memory affine loops.
+- Write body groups cover single writes, lockstep writes sharing one change predicate,
+  same-reader writes sharing activation, scalar block comparisons and ordered-memory affine loops.
 
 Expressions are backend predicate identities, not signal-name matching rules or
 measurements. Raw event values/edges remain in `events`; enable value IDs and
@@ -84,6 +84,7 @@ contain loops; counts expand the relevant live words/rows, not just source sites
 | Feature | Unit / condition |
 | --- | --- |
 | `scalar_next_values`, `scalar_comparisons` | Prepared scalar values / comparisons after event+enable; one for a lockstep group, one per member for a same-reader group. Casts/preparation are not necessarily native instructions. |
+| `scalar_block_comparisons` | One comparison of a contiguous group of register fields and next values. A mismatching block adds up to `scalar_next_values_upper` preparations and `scalar_comparisons_upper` individual comparisons in `changedWork`. |
 | `word_next_values`, `word_comparisons_upper` | Live 64-bit words prepared / compared. Some helpers short-circuit comparisons; the comparison entry is an upper bound. |
 | `mask_merge_words` | Scalar or wide word merges selected by the backend mask mode. |
 | `unconditional_word_stores` | Live word stores in `assign_words` / masked-in-place helpers, executed even when the resulting state is unchanged. Still conditional on event+enable and valid addressing. |
@@ -92,6 +93,8 @@ contain loops; counts expand the relevant live words/rows, not just source sites
 | `memory_row_addresses`, `row_bounds_checks` | Address computations / bounds-test sites selected by the backend; not cache misses or actual in-range frequencies. |
 | `reader_activation_calls_upper`, `reader_targets_upper` | Semantic reader-notification calls and target memberships, **not** physical bitmap writes. Row selection and repeated targets may reduce actual work. |
 | `producer_dirty_bank_or_sites` | Dirty-bank OR sites, deduplicated within shared write groups using the actual producer-dirty map; not inter-partition copied bytes. |
+
+An enable block contributes one `enable.block_zero_tests` site across its members. The individual enable-predicate groups count the sites reached when at least one enable is set.
 
 `change_or_terms` describes the per-member conditions combined by same-reader
 lowering. An ordered-memory body retains individual enable tests and writer

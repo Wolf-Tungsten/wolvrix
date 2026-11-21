@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <regex>
 #include <stdexcept>
 #include <string>
@@ -465,6 +466,15 @@ int main() {
         for(const std::string test:{"observed","effect","oversize","small","split"}) {
             auto d=fixture(32,test=="oversize"?90:test=="small"?3:8,test=="observed",test=="effect");
             require(cones(emit(d,root/test,"on",test=="split"))==0,"protected cone did not fall back");
+        }
+        {
+            const char *key = "WOLVRIX_GRHSIM_CONDITIONAL_MUX_MIN_OPS";
+            const auto old = std::getenv(key);
+            const std::optional<std::string> saved = old ? std::optional<std::string>(old) : std::nullopt;
+            ::setenv(key, "8", 1);
+            auto small = fixture(32, 3);
+            require(cones(emit(small, root/"small-eight", "on")) == 1, "eight-op arm was not selected");
+            if (saved) ::setenv(key, saved->c_str(), 1); else ::unsetenv(key);
         }
         std::cout<<"conditional mux oracle and fallback tests passed\n";
     } catch(const std::exception &e) {std::cerr<<e.what()<<'\n';return 1;}

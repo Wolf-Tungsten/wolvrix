@@ -83,6 +83,10 @@ namespace wolvrix::lib::emit
                 name == "enable.literal_false_groups")
                 return "commit.enable_predicate_groups";
             if (name == "enabled.change_or_terms") return "commit.enable_change_or_terms";
+            if (name == "enable.block_zero_tests") return "commit.enable_block_zero_tests";
+            if (name == "enabled.scalar_block_comparisons") return "commit.enable_scalar_block_comparisons";
+            if (name == "changed.scalar_comparisons_upper") return "commit.changed_scalar_comparisons";
+            if (name == "changed.scalar_next_values_upper") return "commit.changed_scalar_prepares";
             if (name == "enabled.scalar_comparisons") return "commit.enable_scalar_comparisons";
             if (name == "enabled.scalar_next_values") return "commit.enable_scalar_prepares";
             if (name == "enabled.word_comparisons_upper") return "commit.enable_word_comparisons";
@@ -275,8 +279,25 @@ namespace wolvrix::lib::emit
                            "event.", {{"inner_check_sites", 1}});
                 }
             }
-            for (const auto &guard : run.enables)
+            for (std::size_t i = 0; i < run.enables.size(); ++i)
             {
+                const auto &guard = run.enables[i];
+                if (guard.blockSize)
+                {
+                    if (guard.blockSize > run.enables.size() - i)
+                        throw std::invalid_argument("enable block exceeds its commit run");
+                    GrhSimActivityMask blockMask = 0;
+                    std::vector<OperationId> members;
+                    for (std::size_t j = i; j < i + guard.blockSize; ++j)
+                        for (auto op : run.enables[j].operations)
+                        {
+                            blockMask |= activity.eventMasks.at(op.index);
+                            if (attribution) members.push_back(op);
+                        }
+                    ++report.conditionalFeatures[blockMask]["enable.block_zero_tests"];
+                    record(Site::Kind::EnableCheck, run.supernode, blockMask, members, "",
+                           {{"enable.block_zero_tests", 1}});
+                }
                 if (guard.operations.empty()) throw std::invalid_argument("empty enable group");
                 GrhSimActivityMask mask = 0;
                 for (auto op : guard.operations) mask |= activity.eventMasks.at(op.index);

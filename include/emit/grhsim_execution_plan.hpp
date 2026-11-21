@@ -98,10 +98,12 @@ namespace wolvrix::lib::emit
             std::string expression;
             grh::ValueId representativeEnable;
             std::vector<grh::OperationId> operations;
+            // First guard of an all-disabled block records how many guards it covers.
+            std::size_t blockSize = 0;
         };
         struct CommitWriteBody
         {
-            enum class Kind { Single, Lockstep, SameReader, OrderedMemoryAffine };
+            enum class Kind { Single, Lockstep, SameReader, OrderedMemoryAffine, ScalarCompareBlock };
             Kind kind = Kind::Single;
             std::vector<grh::OperationId> operations;
             // Structural source-level work, NOT instructions or time. The first

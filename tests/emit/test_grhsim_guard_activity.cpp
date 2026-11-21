@@ -113,6 +113,10 @@ namespace
         work.conditionalFeatures[2]["compute.wide.helper.kReduceOr"] = 5;
         work.conditionalFeatures[2]["compute.side_effect.dpic_call"] = 1;
         work.conditionalFeatures[2]["enabled.scalar_comparisons"] = 4;
+        work.conditionalFeatures[2]["enable.block_zero_tests"] = 1;
+        work.conditionalFeatures[2]["enabled.scalar_block_comparisons"] = 1;
+        work.conditionalFeatures[2]["changed.scalar_next_values_upper"] = 4;
+        work.conditionalFeatures[2]["changed.scalar_comparisons_upper"] = 4;
         work.conditionalFeatures[1]["enabled.packed_fill_slice_words"] = 12;
         const auto buckets = bucketizeGrhSimWork(work);
         check(buckets.staticFeatures.at("dispatch.compute_batches") == 3,

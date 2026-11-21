@@ -9918,6 +9918,8 @@ namespace wolvrix::lib::transform
                 perf = &fallbackPerf;
             }
             const std::size_t maxOpsPerComputeSupernode = options.maxOpInComputeSupernode;
+            const auto initialTarget = options.initialComputeSupernodeTarget
+                ? options.initialComputeSupernodeTarget : maxOpsPerComputeSupernode;
             const std::size_t maxOpsPerSplitComputeNode =
                 options.splitOversizeComputeNodeMaxOps != 0
                     ? options.splitOversizeComputeNodeMaxOps
@@ -9961,9 +9963,7 @@ namespace wolvrix::lib::transform
             const auto coarsenStart = std::chrono::steady_clock::now();
             if (options.enableCoarsen)
             {
-                const std::size_t coarsenMaxOps =
-                    maxOpsPerComputeSupernode == 0 ? std::numeric_limits<std::size_t>::max()
-                                                   : maxOpsPerComputeSupernode;
+                const std::size_t coarsenMaxOps = initialTarget;
                 bool changed = true;
                 std::size_t tailIterations = 0;
                 while (changed)
@@ -10131,7 +10131,7 @@ namespace wolvrix::lib::transform
                 buildComputeSupernodeSegments(clusterView,
                                               clusterValueEdges,
                                               nodeOpSizes,
-                                              maxOpsPerComputeSupernode,
+                                              initialTarget,
                                               nullptr,
                                               static_cast<double>(options.dpSegmentPenaltyPpm) /
                                                   1000000.0);
@@ -15953,6 +15953,12 @@ namespace wolvrix::lib::transform
         if (maxOpsPerComputeSupernode == 0)
         {
             error("activity-schedule max_op_in_compute_supernode must be >= 1");
+            result.failed = true;
+            return result;
+        }
+        if (options_.initialComputeSupernodeTarget > maxOpsPerComputeSupernode)
+        {
+            error("activity-schedule initial_compute_supernode_target exceeds max_op_in_compute_supernode");
             result.failed = true;
             return result;
         }

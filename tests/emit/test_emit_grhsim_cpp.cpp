@@ -1,5 +1,6 @@
 #include "core/grh.hpp"
 #include "core/transform.hpp"
+#include "emit/grhsim_activity_model.hpp"
 #include "emit/grhsim_cpp.hpp"
 #include "emit/grhsim_execution_plan.hpp"
 #include "transform/activity_schedule.hpp"
@@ -8356,6 +8357,184 @@ int main(){
         return 0;
     }
 
+    int runCommitCompareBlockTests()
+    {
+        constexpr unsigned lanes = 96;
+        constexpr unsigned commitNode = 3;
+        ActiveMaskGapPackFixture fixture;
+        Graph &graph = fixture.design.createGraph("top");
+        fixture.design.markAsTop(graph.symbol());
+        ActivityScheduleSupernodeToOps nodes(commitNode + 1);
+        ActivityScheduleStateReadSupernodes readers;
+        const auto input = [&](const std::string &name) {
+            auto value = makeLogicValue(graph, name, 1);
+            graph.bindInputPort(name, value);
+            return value;
+        };
+        const auto clk = input("clk"), aux = input("aux"), enable = input("enable");
+        const auto other = input("other"), mask = input("mask"), second = input("second");
+        const auto zero = addConstant(graph, "zero_op", "zero", 1, "1'b0");
+        const auto one = addConstant(graph, "one_op", "one", 1, "1'b1");
+        nodes[0] = {graph.valueDef(zero), graph.valueDef(one)};
+        for (unsigned i = 0; i < lanes; ++i) {
+            const auto id = std::to_string(1000 + i);
+            const auto name = "reg_" + id;
+            auto reg = graph.createOperation(OperationKind::kRegister, graph.internSymbol(name));
+            graph.setAttr(reg, "width", int64_t{1});
+            graph.setAttr(reg, "isSigned", false);
+            graph.setAttr(reg, "initValue", "1'b" + std::to_string(i % 2));
+            auto data = input("data_" + id);
+            auto gate = input("gate_" + id);
+            auto gated = makeLogicValue(graph, "gated_" + id, 1);
+            auto inv = graph.createOperation(OperationKind::kNot, graph.internSymbol("gate_inv_" + id));
+            graph.addOperand(inv, gate);
+            graph.addResult(inv, gated);
+            if (i >= 84) nodes[0].push_back(inv);
+            auto next = makeLogicValue(graph, "next_" + id, 1);
+            auto calc = graph.createOperation(OperationKind::kAdd, graph.internSymbol("prepare_" + id));
+            graph.addOperand(calc, data);
+            graph.addOperand(calc, zero);
+            graph.addResult(calc, next);
+            nodes[0].push_back(calc);
+            const auto reader = i < 88 || i % 2 == 0 ? 1u : 2u;
+            auto read = graph.createOperation(OperationKind::kRegisterReadPort, graph.internSymbol("read_" + id));
+            graph.setAttr(read, "regSymbol", name);
+            auto visible = makeLogicValue(graph, "visible_" + id, 1);
+            graph.addResult(read, visible);
+            auto copy = graph.createOperation(OperationKind::kAssign, graph.internSymbol("copy_" + id));
+            graph.addOperand(copy, visible);
+            auto output = makeLogicValue(graph, "out_" + id, 1);
+            graph.addResult(copy, output);
+            graph.bindOutputPort("out_" + id, output);
+            nodes[reader].push_back(read);
+            nodes[reader].push_back(copy);
+            readers[name].push_back(reader);
+            const auto write = [&](std::string suffix, ValueId guard, ValueId value, ValueId bits, ValueId edge) {
+                auto op = graph.createOperation(OperationKind::kRegisterWritePort, graph.internSymbol("write_" + id + suffix));
+                graph.setAttr(op, "regSymbol", name);
+                graph.setAttr(op, "eventEdge", std::vector<std::string>{"posedge"});
+                for (auto arg : {guard, value, bits, edge}) graph.addOperand(op, arg);
+                nodes[commitNode].push_back(op);
+            };
+            const auto cond = i < 72 ? one : i >= 84 ? gated : (i == 74 || i == 75) ? other : enable;
+            write("", cond, i == 81 ? data : next,
+                  i == 77 ? mask : one, i >= 80 ? aux : clk);
+            if (i == 79) write("_second", second, one, one, aux);
+        }
+        ActivityScheduleTopoOrder order{0, 1, 2, 3};
+        setActivityScheduleFixtureSlot(fixture.session, "supernode_to_ops", std::move(nodes));
+        setActivityScheduleFixtureSlot(fixture.session, "topo_order", std::move(order));
+        setActivityScheduleFixtureSlot(fixture.session, "value_fanout", ActivityScheduleValueFanout(graph.values().size()));
+        setActivityScheduleFixtureSlot(fixture.session, "state_read_supernodes", std::move(readers));
+        const auto base = std::filesystem::path(WOLF_SV_EMIT_ARTIFACT_DIR) / "commit_compare_blocks";
+        const auto compiler = std::getenv("CXX") ? std::getenv("CXX") : "clang++";
+        std::map<std::string,std::string> defaultFiles;
+        for (const std::string mode : {"default", "off", "on", "eager", "same_readers"}) {
+            const auto dir = base / mode;
+            std::filesystem::create_directories(dir);
+            EmitOptions options;
+            options.outputDir = dir.string(); options.session = &fixture.session; options.sessionPathPrefix = "top";
+            options.attributes["perf"] = "eval";
+            if (mode != "default") options.attributes["commit_compare_blocks"] = mode == "off" ? "0" : "1";
+            if (mode == "eager") options.attributes["commit_scalar_eager_max_activation_writes"] = "3";
+            if (mode == "same_readers") options.attributes["commit_scalar_same_reader_groups"] = "true";
+            EmitDiagnostics diagnostics;
+            EmitGrhSimCpp emitter(&diagnostics);
+            if (!emitter.emit(fixture.design, options).success) return fail("commit block emission: " + mode);
+            auto files = collectGeneratedSourceFiles(dir, "grhsim_top");
+            if (mode == "default") defaultFiles = files;
+            if (mode == "off" && files != defaultFiles) return fail("disabled bool blocks changed generated code");
+            const auto sched = readFiles(collectSchedFiles(dir, "grhsim_top_sched_"));
+            const auto blockCount = countSubstring(sched, "// Commit data block:");
+            const auto guardCount = countSubstring(sched, "// Commit enable block:");
+            if (mode == "default" || mode == "off" || mode == "eager") {
+                if (blockCount || guardCount) return fail("disabled block");
+                continue;
+            }
+            if ((!blockCount && mode == "on") || !guardCount) return fail("missing commit blocks: " + mode);
+            GrhSimExecutionPlan plan;
+            if (!emitter.analyzeExecutionPlan(fixture.design, options, plan).success) return fail("block plan");
+            std::size_t seen = 0, guards = 0;
+            for (const auto &run : plan.commitWriteRuns) {
+                for (const auto &group : run.enables) guards += group.blockSize != 0;
+                for (const auto &body : run.bodies) {
+                    if (body.kind != GrhSimExecutionPlan::CommitWriteBody::Kind::ScalarCompareBlock) continue;
+                    ++seen;
+                    if (body.operations.size() < 2 || body.operations.size() > 16 ||
+                        body.changedWork.at("scalar_comparisons_upper") != body.operations.size())
+                        return fail("block cost or membership");
+                    for (auto op : body.operations) {
+                        const auto name = graph.getOperation(op).symbolText();
+                        if (name == "write_1077" || name.starts_with("write_1079") || name == "write_1081")
+                            return fail("unsafe write in block");
+                    }
+                }
+            }
+            if (seen != blockCount || guards != guardCount) return fail("commit plan differs from emission");
+            const auto activity = analyzeGrhSimActivity(graph, plan, {});
+            const auto work = attributeGrhSimWork(plan, activity);
+            std::size_t enableTests = 0, dataTests = 0;
+            for (const auto &site : work.sites) {
+                if (site.features.contains("enable.block_zero_tests")) ++enableTests;
+                if (site.features.contains("enabled.scalar_block_comparisons")) ++dataTests;
+            }
+            if (enableTests != guards || dataTests != seen) return fail("block work attribution");
+            std::ofstream harness(dir / "harness.cpp");
+            harness << "#include \"grhsim_top.hpp\"\n#include <array>\n#include <cstdint>\n";
+            for (const auto &name : {"data", "out", "gate"}) {
+                harness << "constexpr bool GrhSIM_top::* " << name << "[] = {";
+                for (unsigned i = 0; i < lanes; ++i) harness << "&GrhSIM_top::" << name << "_" << i+1000 << ",";
+                harness << "};\n";
+            }
+            harness << R"CPP(
+int main() {
+    GrhSIM_top sim;
+    for (unsigned repeat=0;repeat!=2;++repeat) {
+        sim.init();
+        sim.clk=sim.aux=0;
+        sim.eval();
+        std::array<bool,96> state{};
+        for (unsigned i=0;i<96;++i) state[i]=i%2;
+        std::uint64_t writes=0;
+        bool oldClk=false, oldAux=false;
+        for(unsigned step=0;step<520;++step) {
+            sim.clk=step%4==1; sim.aux=step%3==1;
+            sim.enable=step%11!=7; sim.other=step%7!=0; sim.mask=step%5!=1;
+            sim.second=!sim.enable && step%2==0;
+            for(unsigned i=0;i<96;++i) {
+                bool bit=state[i];
+                if(step<200) bit=false;
+                else if(step<300) bit=i==((step/3)%96);
+                else if(step<390) bit=(i==63 || i==64 || i==0 || i==95);
+                else bit=((step*19+i*43)>>(i%5))&1;
+                if(step>=32 && step<68) bit=i==63 && (step/4)%2==0;
+                sim.*data[i]=bit;
+                const bool edge=i>=80?(sim.aux&&!oldAux):(sim.clk&&!oldClk);
+                sim.*gate[i] = ((step+i)%17) != 0;
+                const bool en=i<72 || (i>=84 ? !(sim.*gate[i]) : (i==74||i==75) ? sim.other : sim.enable);
+                if(edge&&en&&(i!=77||sim.mask)){writes+=state[i]!=bit;state[i]=bit;}
+                if(i==79&&sim.aux&&!oldAux&&sim.second){writes+=!state[i];state[i]=true;}
+            }
+            oldClk=sim.clk;oldAux=sim.aux;
+            for(unsigned n=0;n<2;++n) {
+                sim.eval();
+                for(unsigned i=0;i<96;++i) if(sim.*out[i]!=state[i]) return 1;
+                if(sim.perf_counters().touchedWriteCount!=writes) return 2;
+            }
+        }
+    }
+}
+)CPP";
+            harness.close();
+            for (const std::string flags : {"-O0","-O3 -fsanitize=address,undefined -fno-omit-frame-pointer"}) {
+                const auto cmd = "cd '" + dir.string() + "' && '" + compiler + "' -std=c++20 " + flags +
+                    " grhsim_top*.cpp harness.cpp -o oracle && ./oracle";
+                if (std::system(cmd.c_str()) != 0) return fail("commit block functional oracle: " + mode);
+            }
+        }
+        return 0;
+    }
+
     int runCommitScalarSameReaderFocusedTests()
     {
         constexpr const char *environmentKey = "WOLVRIX_GRHSIM_COMMIT_SCALAR_SAME_READER_GROUPS";
@@ -13439,6 +13618,7 @@ int main()
         const int result = runWordwiseWideConcatFocusedTests();
         return result == 0 ? runWordwiseMemoryConcatFocusedTests() : result;
     }
+    if (std::getenv("WOLVRIX_TEST_COMMIT_COMPARE_BLOCKS")) return runCommitCompareBlockTests();
     if (std::getenv("WOLVRIX_TEST_COMMIT_SAME_READERS") != nullptr)
     {
         return runCommitScalarSameReaderFocusedTests();

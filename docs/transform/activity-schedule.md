@@ -46,7 +46,8 @@ clone、same-Kahn-level packing 和 post-DP refinement 均为默认关闭的 bou
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `-path` | 无 | 目标 graph / 实例路径，必填 |
-| `-max-op-in-compute-supernode` | `128` | compute-node cluster coarsen 和连续分段的 op 数上限 |
+| `-max-op-in-compute-supernode` | `128` | compute-node cluster coarsen、连续分段和 post-DP refinement 的容量上限 |
+| `-initial-compute-supernode-target` | `0` | 初始 coarsen 和连续分段使用的容量目标。0 表示沿用上限，正值须小于等于上限。例如，初始目标 108、上限 160 时，后续 strict refinement 可以把候选簇移入已有 108 个操作的组。 |
 | `-max-op-in-compute-node` | `8192` | 单个 compute node 吸收 op 的上限 |
 | `-max-op-in-commit-supernode` | `8192` | commit cluster 打包上限；guard-event 模式下 atomic guard/ordered bucket 可超限，请求 cap 大于 4096 时顺序合并完整 4096-baseline cluster；关闭该模式时直接按请求值切分 |
 | `-local-shared-compute-max-fanout` | `2` | local shared compute clone 的 distinct compute user op 上限 |

@@ -8429,7 +8429,7 @@ int main(){
         const auto base = std::filesystem::path(WOLF_SV_EMIT_ARTIFACT_DIR) / "commit_compare_blocks";
         const auto compiler = std::getenv("CXX") ? std::getenv("CXX") : "clang++";
         std::map<std::string,std::string> defaultFiles;
-        for (const std::string mode : {"default", "off", "on", "eager", "same_readers"}) {
+        for (const std::string mode : {"default", "off", "on", "eager", "same_readers", "sites"}) {
             const auto dir = base / mode;
             std::filesystem::create_directories(dir);
             EmitOptions options;
@@ -8438,6 +8438,7 @@ int main(){
             if (mode != "default") options.attributes["commit_compare_blocks"] = mode == "off" ? "0" : "1";
             if (mode == "eager") options.attributes["commit_scalar_eager_max_activation_writes"] = "3";
             if (mode == "same_readers") options.attributes["commit_scalar_same_reader_groups"] = "true";
+            if (mode == "sites") options.attributes["change_site_pgo"] = "true";
             EmitDiagnostics diagnostics;
             EmitGrhSimCpp emitter(&diagnostics);
             if (!emitter.emit(fixture.design, options).success) return fail("commit block emission: " + mode);
@@ -8451,7 +8452,19 @@ int main(){
                 if (blockCount || guardCount) return fail("disabled block");
                 continue;
             }
-            if ((!blockCount && mode == "on") || !guardCount) return fail("missing commit blocks: " + mode);
+            if ((!blockCount && (mode == "on" || mode == "sites")) || !guardCount)
+                return fail("missing commit blocks: " + mode);
+            if (mode == "sites")
+            {
+                std::ofstream selected(dir / "selected.h");
+                for (const auto name : {"write_1000", "write_1063", "write_1077", "write_1079_second"})
+                {
+                    const auto flag = "GRHSIM_EAGER_" + std::to_string(graph.findOperation(name).index);
+                    if (sched.find("#ifdef " + flag + "\n") == std::string::npos)
+                        return fail("missing scalar commit site " + flag);
+                    selected << "#define " << flag << " 1\n";
+                }
+            }
             GrhSimExecutionPlan plan;
             if (!emitter.analyzeExecutionPlan(fixture.design, options, plan).success) return fail("block plan");
             std::size_t seen = 0, guards = 0;
@@ -8528,6 +8541,7 @@ int main() {
             harness.close();
             for (const std::string flags : {"-O0","-O3 -fsanitize=address,undefined -fno-omit-frame-pointer"}) {
                 const auto cmd = "cd '" + dir.string() + "' && '" + compiler + "' -std=c++20 " + flags +
+                    (mode == "sites" ? " -include selected.h" : "") +
                     " grhsim_top*.cpp harness.cpp -o oracle && ./oracle";
                 if (std::system(cmd.c_str()) != 0) return fail("commit block functional oracle: " + mode);
             }
@@ -9455,7 +9469,7 @@ int main() {
         const auto baseDir = std::filesystem::path(WOLF_SV_EMIT_ARTIFACT_DIR) /
                              "grhsim_cpp_priority_mux_commit_demand";
         std::map<std::string, std::string> baselineFiles;
-        for (const std::string mode : {"default", "off", "on"})
+        for (const std::string mode : {"default", "off", "on", "demand-only"})
         {
             const auto outDir = baseDir / mode;
             EmitOptions options;
@@ -9467,7 +9481,7 @@ int main() {
             {
                 options.attributes["priority_mux_chains"] = mode == "on" ? "1" : "0";
                 options.attributes["priority_mux_min_chain_length"] = std::to_string(8u);
-                options.attributes["priority_mux_commit_demand"] = mode == "on" ? "1" : "0";
+                options.attributes["priority_mux_commit_demand"] = mode == "off" ? "0" : "1";
             }
             EmitDiagnostics diagnostics;
             EmitGrhSimCpp emitter(&diagnostics);
@@ -9480,12 +9494,28 @@ int main() {
             if (mode == "off" && files != baselineFiles)
                 return fail("disabled priority mux commit-demand changed generated code");
             const std::string schedule = readFiles(collectSchedFiles(outDir, "grhsim_top_sched_"));
-            if (mode != "on" && schedule.find("Demand-evaluate terminal priority mux") != std::string::npos)
+            const bool demand = mode == "on" || mode == "demand-only";
+            if (!demand && schedule.find("Demand-evaluate terminal priority mux") != std::string::npos)
                 return fail("disabled priority mux commit-demand emitted a demand chain");
-            if (mode == "on")
+            if (demand)
             {
+                if (mode == "demand-only")
+                {
+                    GrhSimExecutionPlan plan;
+                    if (!emitter.analyzeExecutionPlan(fixture.design, options, plan).success)
+                        return fail("could not analyze a standalone commit-demand chain");
+                    unsigned deferredRoots = 0;
+                    for (const auto &group : plan.computeLowering)
+                    {
+                        const auto found = group.features.find("commit_demand_roots");
+                        if (found != group.features.end()) deferredRoots += found->second;
+                    }
+                    if (deferredRoots != 1)
+                        return fail("execution plan lost the standalone commit-demand root");
+                }
                 if (countSubstring(schedule, "Demand-evaluate terminal priority mux") != 1u ||
-                    countSubstring(schedule, "Priority mux chain: 12 ordered choices.") != 1u)
+                    countSubstring(schedule, "Priority mux chain: 12 ordered choices.") !=
+                        (mode == "on" ? 1u : 0u))
                     return fail("enabled priority mux commit-demand did not move exactly one chain");
                 const auto harness = outDir / "priority_mux_commit_demand_harness.cpp";
                 {
@@ -9500,7 +9530,11 @@ int main() {
                            "sim.cond_3=1;sim.clk=true;sim.eval();if(sim.demand_out!=20)return 2;"
                            "sim.clk=false;sim.cond_3=0;sim.cond_9=1;sim.data_9=0xe7;sim.eval();"
                            "if(sim.demand_out!=20)return 3;sim.clk=true;sim.eval();"
-                           "if(sim.demand_out!=0xe7)return 4;return 0;}\n";
+                           "if(sim.demand_out!=0xe7)return 4;"
+                           "sim.clk=false;sim.enable=0;sim.data_9=0x31;sim.eval();"
+                           "sim.clk=true;sim.eval();if(sim.demand_out!=0xe7)return 5;"
+                           "sim.clk=false;sim.enable=1;sim.eval();sim.clk=true;sim.eval();"
+                           "return sim.demand_out!=0x31;}\n";
                 }
                 std::string command = "clang++ -std=c++20 -O2 -I" + outDir.string();
                 for (const auto &[name, content] : files)

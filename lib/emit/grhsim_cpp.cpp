@@ -4899,6 +4899,7 @@ namespace wolvrix::lib::emit
             bool inputBitActivation = false;
             bool inputDirtyTracking = false;
             bool posedgeFullpassSpecialization = false;
+            bool changeSitePgo = false;
             bool commitStateChangeUnlikely = false;
             std::size_t commitScalarEagerMaxActivationWrites = 0;
             bool commitScalarSameReaderGroups = false;
@@ -11480,9 +11481,22 @@ namespace wolvrix::lib::emit
         {
             const std::string changedName = "grhsim_changed_" + std::to_string(resultValue.index);
             stream << indent << "const bool " << changedName << " = (" << lhs << " != " << nextExpr << ");\n";
+            // Event classification also clears a previous edge on an equal value.
+            const bool profileSite = model.changeSitePgo && !isEventValue(model, resultValue) &&
+                                     !(context && context->suppressComputePropagation);
+            const std::string bodyIndent = profileSite ? std::string(indent) + "    " : std::string(indent);
+            if (profileSite)
+            {
+                stream << "#ifdef GRHSIM_COUNT_SITE\n" << indent << "GRHSIM_COUNT_SITE(V, "
+                       << resultValue.index << ", " << changedName << ");\n#endif\n"
+                       << "#ifdef GRHSIM_SPARSE_" << resultValue.index << "\n"
+                       << indent << "if (unlikely(" << changedName << "))\n#endif\n"
+                       << indent << "{\n";
+            }
             emitChangedValueEffectsForCondition(
-                stream, model, resultValue, lhs, nextExpr, changedName, indent, context, deferredContext);
-            stream << indent << lhs << " = " << nextExpr << ";\n";
+                stream, model, resultValue, lhs, nextExpr, changedName, bodyIndent, context, deferredContext);
+            stream << bodyIndent << lhs << " = " << nextExpr << ";\n";
+            if (profileSite) stream << indent << "}\n";
         }
 
         bool isMaterializedValue(const EmitModel &model, ValueId value)
@@ -25366,7 +25380,7 @@ template<class Index>
             const ScheduleRefs &schedule)
         {
             PriorityMuxCommitDemandPlan demand;
-            if (!model.priorityMuxChains || !model.priorityMuxCommitDemand)
+            if (!model.priorityMuxCommitDemand)
             {
                 return demand;
             }
@@ -25383,6 +25397,20 @@ template<class Index>
             }
 
             std::unordered_set<ValueId, ValueIdHash> externallyObserved;
+            // A write under its enable may leave the data slot stale between edges.
+            // A second graph name sharing that slot could observe the old contents.
+            std::unordered_set<ValueId, ValueIdHash> sharedStorage;
+            if (!model.priorityMuxChains)
+            {
+                for (const auto &[alias, storage] : model.materializedValueAliasByValue)
+                {
+                    if (alias != storage)
+                    {
+                        sharedStorage.insert(alias);
+                        sharedStorage.insert(storage);
+                    }
+                }
+            }
             for (const auto &port : graph.outputPorts())
             {
                 externallyObserved.insert(port.value);
@@ -25466,6 +25494,11 @@ template<class Index>
                         ++resultUnstable;
                         continue;
                     }
+                    if (!model.priorityMuxChains &&
+                        (sharedStorage.contains(chain.result) || valueNeedsTrackedChange(model, chain.result)))
+                    {
+                        continue;
+                    }
                     std::unordered_set<ValueId, ValueIdHash> chainStorageValues;
                     chainStorageValues.reserve(chain.computedValues.size());
                     for (ValueId value : chain.computedValues)
@@ -25515,6 +25548,13 @@ template<class Index>
                     if (consumer.kind() != OperationKind::kRegisterWritePort ||
                         !isCommitPhaseOp(consumer) ||
                         consumer.operands().size() <= user.operandIndex)
+                    {
+                        continue;
+                    }
+                    if (!model.priorityMuxChains &&
+                        (constLogicValue(graph, consumer.operands().front(),
+                                         graph.valueWidth(consumer.operands().front())).has_value() ||
+                         model.accumulateBypassOps.contains(user.operation)))
                     {
                         continue;
                     }
@@ -28248,12 +28288,24 @@ template<class Index>
                     const bool eagerCommit = model.commitScalarEagerMaxActivationWrites != 0u &&
                         write.kind == StateDecl::Kind::Register && !state.regToMemIntentStorage &&
                         activationWrites <= model.commitScalarEagerMaxActivationWrites;
-                    if (eagerCommit)
+                    const bool profileSite = model.changeSitePgo && !eagerCommit &&
+                        write.kind == StateDecl::Kind::Register && !state.regToMemIntentStorage &&
+                        activationWrites <= 3u;
+                    if (profileSite)
+                    {
+                        stream << innerIndent << "const bool state_changed = ("
+                               << resolvedStateRefExpr(state, context) << " != next_value);\n"
+                               << "#ifdef GRHSIM_COUNT_SITE\n" << innerIndent << "GRHSIM_COUNT_SITE(R, "
+                               << opId.index << ", state_changed);\n#endif\n"
+                               << "#ifdef GRHSIM_EAGER_" << opId.index << "\n";
+                    }
+                    if (eagerCommit || profileSite)
                     {
                         stream << innerIndent << "// Eager scalar commit: " << activationWrites
                                << " activation writes.\n";
-                        stream << innerIndent << "const bool state_changed = ("
-                               << resolvedStateRefExpr(state, context) << " != next_value);\n";
+                        if (!profileSite)
+                            stream << innerIndent << "const bool state_changed = ("
+                                   << resolvedStateRefExpr(state, context) << " != next_value);\n";
                         stream << innerIndent << resolvedStateRefExpr(state, context) << " = next_value;\n";
                         if (model.emitPerf)
                         {
@@ -28280,16 +28332,19 @@ template<class Index>
                                                                  ActiveMaskGapPackSite::kGeneric);
                         }
                     }
-                    else
+                    if (!eagerCommit)
                     {
+                        if (profileSite) stream << "#else\n";
                         stream << innerIndent << "if ("
-                               << commitChangeCondition(resolvedStateRefExpr(state, context) + " != next_value")
+                               << commitChangeCondition(profileSite ? "state_changed" :
+                                                        resolvedStateRefExpr(state, context) + " != next_value")
                                << ") {\n";
                         stream << innerIndent << "    " << resolvedStateRefExpr(state, context) << " = next_value;\n";
                         emitProducerDirtyStateMarks(stream, model, write.symbol, innerIndent + "    ");
                         emitPerfCounterIncrement(stream, model, innerIndent + "    ", "touchedWriteCount");
                         emitReaderActivations(innerIndent + "    ");
                         stream << innerIndent << "}\n";
+                        if (profileSite) stream << "#endif\n";
                     }
                 }
             }
@@ -29855,6 +29910,24 @@ template<class Index>
                     }
                     pinStableValue(chainIt->second.fallback);
                     stream << "        // Demand-evaluate terminal priority mux under its commit guard.\n";
+                    if (!model.priorityMuxChains)
+                    {
+                        const auto &chain = chainIt->second;
+                        const auto type = cppTypeForValue(graph, chain.result);
+                        std::ostringstream choices;
+                        for (const auto &arm : chain.arms)
+                        {
+                            choices << (arm.selectOnTrue ? "(" : "!(")
+                                    << truthyLogicValueExpr(graph, model, arm.condition, &demandContext)
+                                    << ") ? " << demandContext.storedValueRefByValue.at(arm.selected) << " : ";
+                        }
+                        choices << demandContext.storedValueRefByValue.at(chain.fallback);
+                        stream << "        " << model.valueFieldByValue.at(chain.result)
+                               << " = static_cast<" << type << ">("
+                               << scalarTruncExpr("static_cast<std::uint64_t>(" + choices.str() + ")",
+                                                  graph.valueWidth(chain.result)) << ");\n";
+                        return;
+                    }
                     // Keep the cold, wide chain out of the commit dispatch
                     // function's instruction stream.  The accepted leaves
                     // are stable fields or constants, so the outlined body
@@ -30018,6 +30091,13 @@ template<class Index>
                     }
                     if (isRegToMemIntentBypassOp(model, opId))
                     {
+                        ++opIndex;
+                        continue;
+                    }
+                    if (!model.priorityMuxChains && priorityMuxCommitDemandPlan != nullptr &&
+                        priorityMuxCommitDemandPlan->roots.contains(opId))
+                    {
+                        stream << "            // Terminal priority mux is evaluated under its commit guard.\n";
                         ++opIndex;
                         continue;
                     }
@@ -32282,7 +32362,7 @@ template<class Index>
         }
 
         void snapshotComputeLowering(const Graph &graph, const EmitModel &model, const ScheduleRefs &schedule,
-                                     GrhSimExecutionPlan &plan)
+                                     const PriorityMuxCommitDemandPlan &demand, GrhSimExecutionPlan &plan)
         {
             for (auto id : schedule.topoOrder)
             {
@@ -32483,6 +32563,12 @@ template<class Index>
                         ++features[feature]; entry.loweredOperations.push_back(op.id()); ++i;
                     };
                     if (isRegToMemIntentBypassOp(model, op.id())) { lowered("bypassed_operations"); continue; }
+                    if (!model.priorityMuxChains && demand.roots.contains(op.id()))
+                    {
+                        entry.unmodeledWork = "terminal mux inputs evaluated under a commit guard";
+                        lowered("commit_demand_roots");
+                        continue;
+                    }
                     if (op.results().size() == 1 && model.coveredStateViews.contains(op.results()[0]))
                     {
                         ++features["covered_state_view_notifications"];
@@ -34019,6 +34105,8 @@ template<class Index>
                 configuredModel.inputChangeIndexByValue.emplace(trackedInputValues[i], i);
             }
             configuredModel.posedgeFullpassSpecialization = posedgeFullpassSpecialization;
+            configuredModel.changeSitePgo = parseBooleanEmitOption(
+                options, "change_site_pgo", "WOLVRIX_GRHSIM_CHANGE_SITE_PGO");
             configuredModel.commitStateChangeUnlikely = commitStateChangeUnlikely;
             configuredModel.commitScalarEagerMaxActivationWrites = *commitScalarEagerMaxActivationWrites;
             configuredModel.commitScalarSameReaderGroups = commitScalarSameReaderGroups;
@@ -34539,6 +34627,8 @@ template<class Index>
         }
 
         exportResearchStorage(graph, model, scheduleBatches);
+        const PriorityMuxCommitDemandPlan priorityMuxCommitDemandPlan =
+            collectPriorityMuxCommitDemandPlan(graph, model, schedule);
         if (plan != nullptr)
         {
             *plan = snapshotExecutionPlan(graph, model, schedule, scheduleBatches);
@@ -34548,7 +34638,7 @@ template<class Index>
             plan->eventQualifiedContinuation = commitContinuationFallback(
                 graph, model, schedule, *commitExactEventPolicy, commitExactEventProfileConflict) == "none";
             snapshotCommitGuards(graph, model, schedule, scheduleBatches, *plan);
-            snapshotComputeLowering(graph, model, schedule, *plan);
+            snapshotComputeLowering(graph, model, schedule, priorityMuxCommitDemandPlan, *plan);
             return result;
         }
 
@@ -44088,8 +44178,6 @@ inline void grhsim_format_scalar_task_message_direct(std::ostream &out, std::str
 
         const std::size_t emitParallelism =
             std::min(parseEmitParallelism(options), schedOutputPaths.empty() ? std::size_t{1} : schedOutputPaths.size());
-        const PriorityMuxCommitDemandPlan priorityMuxCommitDemandPlan =
-            collectPriorityMuxCommitDemandPlan(graph, model, schedule);
         const auto emitSchedGroup = [&](std::size_t groupIndex) -> std::optional<std::string>
         {
             const std::size_t beginBatch = groupIndex * schedBatchesPerCpp;

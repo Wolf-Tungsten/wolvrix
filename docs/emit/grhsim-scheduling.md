@@ -300,8 +300,9 @@ priority_mux_commit_demand = 1
 WOLVRIX_GRHSIM_PRIORITY_MUX_COMMIT_DEMAND=1
 ```
 
-它只有在 `priority_mux_chains` 同时开启时生效，默认关闭，且不影响 Verilator
-生成路径。规则不检查分区、模块或信号名字，而是逐条验证以下条件：
+此选项默认关闭。单独开启时，生成器根据图中的用途选择带写使能的寄存器。
+通过验证的根值在提交时按原优先级求值，其他计算组继续使用各自的求值计划。
+`priority_mux_min_chain_length` 控制最短链长。选择条件如下。
 
 - 链在一个纯 compute supernode 内，结果是物化到稳定 value field 的标量值；
 - 所有条件、候选值和 fallback 都是常量、输入 field 或稳定 value field，且不引用
@@ -309,15 +310,18 @@ WOLVRIX_GRHSIM_PRIORITY_MUX_COMMIT_DEMAND=1
 - 链根只有一个 value user，并且这个 user 是 commit 阶段的寄存器写入 data；
 - 没有公开 output、waveform、inout 或第二个消费者观察该根值。
 
+单开模式还会核对根值具有独占的物化槽、没有变化通知，写口使用动态使能。
+普通提交路径在读取数据块之前准备相应根值。压缩写口在事件满足时准备根值。
+
 通过证明的链会从 compute body 中跳过，在 commit 写入的实际 event/update guard
 内部重新求值。重新求值使用稳定 field/constant 引用，并关闭该临时结果的
 change-propagation；状态写入、mask、event edge 和 reader activation 仍由原来的
 commit emitter 处理。这样只有真正需要提交该寄存器的路径才执行长链，同时不会把
 可能被其他观察者读取的组合值延迟到 commit。
 
-当前实现还把这段冷链放进 `noinline` lambda，目的只是把长冷代码移出 commit
-dispatch 热函数的指令流；它不是语义必需条件，若编译器或其他仿真器不支持该
-GNU 属性，应禁用该试验选项。关闭该选项时生成源码必须与默认路径逐字节一致。
+单独开启时，提交代码用内联的条件表达式选择数据。与
+`priority_mux_chains` 同时开启时，生成器采用原有的 `noinline` lambda
+将长链移出提交函数的热指令流。
 
 该选项仍属于实验性功能，不能用来替代完整的 Difftest/功能回归。专门的测试入口
 是 `emit-grhsim-cpp-priority-mux-commit-demand`，覆盖开关关闭时的默认恒等性、

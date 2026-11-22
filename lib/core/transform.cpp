@@ -24,6 +24,7 @@
 #include "transform/strip_debug.hpp"
 #include "transform/xmr_resolve.hpp"
 
+#include <charconv>
 #include <chrono>
 #include <exception>
 #include <limits>
@@ -2719,6 +2720,31 @@ namespace wolvrix::lib::transform
                 else if (arg == "-no-decoded-write-storage")
                 {
                     options.enableDecodedWriteStorage = false;
+                }
+                else if (arg == "-min-decoded-write-alternatives")
+                {
+                    if (++i >= args.size())
+                    {
+                        error = "-min-decoded-write-alternatives expects a value";
+                        return nullptr;
+                    }
+                    const std::string_view value = args[i];
+                    const char *end = value.data() + value.size();
+                    const auto parsed = std::from_chars(value.data(), end, options.minDecodedWriteAlternatives);
+                    if (parsed.ec != std::errc{} || parsed.ptr != end || options.minDecodedWriteAlternatives == 0)
+                    {
+                        error = "-min-decoded-write-alternatives expects a positive integer";
+                        return nullptr;
+                    }
+                }
+                else if (arg == "-group-report")
+                {
+                    if (++i >= args.size() || args[i].empty())
+                    {
+                        error = "-group-report expects a file path";
+                        return nullptr;
+                    }
+                    options.groupReportPath = args[i];
                 }
                 else if (arg == "-profitability-filter")
                 {

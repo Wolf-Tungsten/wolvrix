@@ -3,6 +3,7 @@
 #include "core/grh.hpp"
 
 #include "slang/numeric/SVInt.h"
+#include "slang/text/Json.h"
 
 #include <algorithm>
 #include <array>
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -143,6 +145,7 @@ namespace wolvrix::lib::transform
         struct WritePortInfo
         {
             OperationId op;
+            wolvrix::lib::grh::SymbolId symbol;
             ValueId updateCond;
             ValueId nextValue;
             ValueId mask;
@@ -315,6 +318,7 @@ namespace wolvrix::lib::transform
             std::size_t groupCount = 0;
             bool verbose = false;
             bool branchNotInUpdate = false;
+            std::string_view consolidatedReject;
         };
 
         struct PriorityWritePlan
@@ -2217,6 +2221,7 @@ namespace wolvrix::lib::transform
                 }
                 WritePortInfo info;
                 info.op = opId;
+                info.symbol = op.symbol();
                 info.updateCond = op.operands()[0];
                 info.nextValue = op.operands()[1];
                 info.mask = op.operands()[2];
@@ -2225,6 +2230,51 @@ namespace wolvrix::lib::transform
                 writesByReg[*regSymbol].push_back(std::move(info));
             }
             return writesByReg;
+        }
+
+        void writeGroupReport(std::ostream &out,
+                              const Graph &graph,
+                              const GroupCandidate &group,
+                              const GroupProfileContext &context,
+                              const std::unordered_map<std::string, std::vector<WritePortInfo>> &writesByReg,
+                              std::string_view outcome)
+        {
+            slang::JsonWriter json;
+            json.startObject();
+            json.writeProperty("graph");
+            json.writeValue(graph.symbol());
+            json.writeProperty("group");
+            json.writeValue(static_cast<uint64_t>(context.groupIndex));
+            json.writeProperty("members");
+            json.writeValue(static_cast<uint64_t>(group.regSymbols.size()));
+            json.writeProperty("decoded_write");
+            json.writeValue(group.decodedWriteStorage);
+            json.writeProperty("outcome");
+            json.writeValue(outcome);
+            json.writeProperty("consolidated_reject");
+            json.writeValue(context.consolidatedReject);
+            json.writeProperty("writes");
+            json.startArray();
+            for (const std::string &reg : group.regSymbols)
+            {
+                const auto it = writesByReg.find(reg);
+                if (it == writesByReg.end())
+                {
+                    continue;
+                }
+                for (const WritePortInfo &write : it->second)
+                {
+                    // A true merge erases the original ops. Their interned symbols survive.
+                    json.startArray();
+                    json.writeValue(static_cast<uint64_t>(write.op.index));
+                    json.writeValue(graph.symbolText(write.symbol));
+                    json.writeValue(reg);
+                    json.endArray();
+                }
+            }
+            json.endArray();
+            json.endObject();
+            out << json.view() << '\n';
         }
 
         struct DecodedWriteRowCandidate
@@ -2252,12 +2302,11 @@ namespace wolvrix::lib::transform
             std::size_t maxFamilyRows = 0;
         };
 
-        constexpr std::size_t kMinDecodedWriteAlternatives = 64;
-
         std::optional<DecodedWriteRowCandidate> matchDecodedWriteRowCandidate(
             const Graph &graph,
             const std::string &regSymbol,
             const WritePortInfo &write,
+            std::size_t minAlternatives,
             DecodedWriteDiscoveryStats &stats)
         {
             const OperationId regOpId = graph.findOperation(regSymbol);
@@ -2275,7 +2324,7 @@ namespace wolvrix::lib::transform
 
             const std::vector<ValueId> updateTerms = flattenLogicOrTerms(graph, write.updateCond);
             stats.maxUpdateTerms = std::max(stats.maxUpdateTerms, updateTerms.size());
-            if (updateTerms.size() < kMinDecodedWriteAlternatives)
+            if (updateTerms.size() < minAlternatives)
             {
                 return std::nullopt;
             }
@@ -2328,7 +2377,7 @@ namespace wolvrix::lib::transform
             {
                 ++stats.guardRejectedRegs;
             }
-            if (!decodedRow || matchedGuardTerms < kMinDecodedWriteAlternatives)
+            if (!decodedRow || matchedGuardTerms < minAlternatives)
             {
                 ++stats.insufficientGuardRegs;
                 return std::nullopt;
@@ -2361,7 +2410,8 @@ namespace wolvrix::lib::transform
         std::vector<GroupCandidate> discoverDecodedWriteStorageGroups(
             const Graph &graph,
             const std::unordered_map<std::string, std::vector<WritePortInfo>> &writesByReg,
-            std::size_t minElementCount)
+            std::size_t minElementCount,
+            std::size_t minAlternatives)
         {
             std::unordered_map<std::string, std::vector<DecodedWriteRowCandidate>> rowsByFamily;
             DecodedWriteDiscoveryStats stats;
@@ -2372,7 +2422,7 @@ namespace wolvrix::lib::transform
                     continue;
                 }
                 ++stats.singleWriteRegs;
-                auto row = matchDecodedWriteRowCandidate(graph, regSymbol, writes.front(), stats);
+                auto row = matchDecodedWriteRowCandidate(graph, regSymbol, writes.front(), minAlternatives, stats);
                 if (!row)
                 {
                     continue;
@@ -2387,6 +2437,7 @@ namespace wolvrix::lib::transform
             }
             profileLog("decoded_write_discovery single_write_regs=" +
                        std::to_string(stats.singleWriteRegs) +
+                       " min_alternatives=" + std::to_string(minAlternatives) +
                        " valid_register_regs=" + std::to_string(stats.validRegisterRegs) +
                        " wide_update_regs=" + std::to_string(stats.wideUpdateRegs) +
                        " guard_rejected_regs=" + std::to_string(stats.guardRejectedRegs) +
@@ -3402,12 +3453,16 @@ namespace wolvrix::lib::transform
             const Graph &graph,
             const GroupCandidate &group,
             const std::unordered_map<std::string, std::vector<WritePortInfo>> &writesByReg,
-            const GroupProfileContext *groupProfile = nullptr)
+            GroupProfileContext *groupProfile = nullptr)
         {
             auto reject = [&](std::string_view reason,
                               std::size_t row,
                               std::size_t branch,
                               const std::string &extra = "") -> std::optional<ConsolidatedWriteMatch> {
+                if (groupProfile != nullptr)
+                {
+                    groupProfile->consolidatedReject = reason;
+                }
                 if (groupProfile != nullptr && groupProfile->verbose)
                 {
                     std::string message =
@@ -3885,7 +3940,7 @@ namespace wolvrix::lib::transform
             const GroupCandidate &group,
             const std::unordered_map<std::string, std::vector<WritePortInfo>> &writesByReg,
             RegToMemProfile *profile = nullptr,
-            const GroupProfileContext *groupProfile = nullptr)
+            GroupProfileContext *groupProfile = nullptr)
         {
             if (groupProfile != nullptr && groupProfile->verbose)
             {
@@ -4733,6 +4788,24 @@ namespace wolvrix::lib::transform
     {
         PassResult result;
 
+        if (options_.minDecodedWriteAlternatives == 0)
+        {
+            error("min_decoded_write_alternatives must be positive");
+            result.failed = true;
+            return result;
+        }
+        std::ofstream report;
+        if (!options_.groupReportPath.empty())
+        {
+            report.open(options_.groupReportPath);
+            if (!report)
+            {
+                error("cannot open group report: " + options_.groupReportPath);
+                result.failed = true;
+                return result;
+            }
+        }
+
         RegToMemStats stats;
         RegToMemProfile profile;
         const bool profileAllGroups = profileAllGroupsEnabled();
@@ -4772,7 +4845,7 @@ namespace wolvrix::lib::transform
             profile.discoverAnchorsMs += discoverAnchorsMs;
 
             stageStart = ProfileClock::now();
-            const auto writesByReg = options_.enableTrueMerge
+            const auto writesByReg = options_.enableTrueMerge || report.is_open()
                                          ? collectRegisterWrites(graph)
                                          : std::unordered_map<std::string, std::vector<WritePortInfo>>{};
             const int64_t collectWritesMs = elapsedMs(stageStart);
@@ -4785,7 +4858,8 @@ namespace wolvrix::lib::transform
             auto decodedWriteGroups = options_.enableTrueMerge && options_.enableDecodedWriteStorage
                                           ? discoverDecodedWriteStorageGroups(graph,
                                                                               writesByReg,
-                                                                              options_.minElementCount)
+                                                                              options_.minElementCount,
+                                                                              options_.minDecodedWriteAlternatives)
                                           : std::vector<GroupCandidate>{};
             const int64_t discoverDecodedWritesMs = elapsedMs(stageStart);
             profile.discoverAnchorsMs += discoverDecodedWritesMs;
@@ -4890,10 +4964,6 @@ namespace wolvrix::lib::transform
             for (auto &group : groups)
             {
                 ++visitedGroups;
-                if (group.anchors.empty() && !group.trueOnlyStorage)
-                {
-                    continue;
-                }
                 const bool verboseGroup = profileAllGroups || visitedGroups <= 20 || visitedGroups % 100 == 0 ||
                                           group.regSymbols.size() >= 500 || group.decodedWriteStorage;
                 GroupProfileContext groupProfile{
@@ -4903,6 +4973,17 @@ namespace wolvrix::lib::transform
                     .verbose = verboseGroup,
                     .branchNotInUpdate = profileBranchNotInUpdate,
                 };
+                const auto reportGroup = [&](std::string_view outcome) {
+                    if (report.is_open())
+                    {
+                        writeGroupReport(report, graph, group, groupProfile, writesByReg, outcome);
+                    }
+                };
+                if (group.anchors.empty() && !group.trueOnlyStorage)
+                {
+                    reportGroup("no_anchor");
+                    continue;
+                }
                 if (verboseGroup)
                 {
                     profileLog("group_progress graph_index=" + std::to_string(graphIndex) +
@@ -4921,6 +5002,7 @@ namespace wolvrix::lib::transform
                                " last_reg=" + group.regSymbols.back());
                 }
                 bool trueMerged = false;
+                std::string_view outcome = "no_true_match";
                 if (options_.enableTrueMerge && !group.sharesStorage && !group.overlapsOtherCandidate)
                 {
                     auto trueCandidate = matchTrueMerge(graph,
@@ -4958,6 +5040,7 @@ namespace wolvrix::lib::transform
                                     " row_write_budget=" + std::to_string(rowWriteBudget);
                                 profileLog(detail);
                                 diags().info(std::string(kPassId), detail);
+                                reportGroup("profitability_rejected");
                                 continue;
                             }
                         }
@@ -4989,6 +5072,7 @@ namespace wolvrix::lib::transform
                         if (rewriteOk)
                         {
                             trueMerged = true;
+                            outcome = "converted";
                             ++stats.trueGroups;
                             ++graphTrueGroups;
                             if (group.edgePaddedStorage)
@@ -5001,6 +5085,7 @@ namespace wolvrix::lib::transform
                         }
                         else
                         {
+                            outcome = "rewrite_failed";
                             ++stats.skippedTrueCandidates;
                             ++graphSkippedTrue;
                         }
@@ -5015,7 +5100,9 @@ namespace wolvrix::lib::transform
                 {
                     ++stats.skippedTrueCandidates;
                     ++graphSkippedTrue;
+                    outcome = "overlap";
                 }
+                reportGroup(options_.enableTrueMerge ? outcome : "true_merge_disabled");
                 if (group.edgePaddedStorage)
                 {
                     profileLog("edge_padded_group graph_index=" + std::to_string(graphIndex) +
@@ -5083,6 +5170,15 @@ namespace wolvrix::lib::transform
                    " rewrite_erase_regs_ms=" + std::to_string(profile.rewriteEraseRegsMs) +
                    " annotate_ms=" + std::to_string(profile.annotateMs));
 
+        if (report.is_open())
+        {
+            report.close();
+            if (!report)
+            {
+                error("cannot finish group report: " + options_.groupReportPath);
+                result.failed = true;
+            }
+        }
         diags().info(std::string(kPassId),
                      "reg-to-mem: graphs=" + std::to_string(stats.graphs) +
                          " intent_candidate_groups=" + std::to_string(stats.intentCandidateGroups) +

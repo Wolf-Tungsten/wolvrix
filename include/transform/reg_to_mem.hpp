@@ -19,6 +19,8 @@ namespace wolvrix::lib::transform
         bool enableDecodedWriteStorage = true;
         std::size_t minElementCount = 4;
         RegToMemProfitabilityPolicy profitabilityFilter = RegToMemProfitabilityPolicy::None;
+        std::size_t minDecodedWriteAlternatives = 64;
+        std::string groupReportPath;
     };
 
     class RegToMemPass : public Pass

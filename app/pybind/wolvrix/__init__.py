@@ -651,6 +651,16 @@ def _compile_reg_to_mem_kwargs(named: dict[str, Any]) -> list[str]:
         out.append("-decoded-write-storage")
     elif decoded_write_storage is False:
         out.append("-no-decoded-write-storage")
+    min_alternatives = _pop_named(local, "min_decoded_write_alternatives", None)
+    if min_alternatives is not None:
+        if isinstance(min_alternatives, bool) or not isinstance(min_alternatives, int) or min_alternatives < 1:
+            raise ValueError("min_decoded_write_alternatives must be a positive integer")
+        out.extend(["-min-decoded-write-alternatives", str(min_alternatives)])
+    group_report = _pop_named(local, "group_report", None)
+    if group_report is not None:
+        if not isinstance(group_report, str) or not group_report:
+            raise ValueError("group_report must be a nonempty file path string")
+        out.extend(["-group-report", group_report])
     min_element_count = _pop_named(local, "min_element_count", None)
     if min_element_count is not None:
         out.extend(["-min-element-count", str(min_element_count)])

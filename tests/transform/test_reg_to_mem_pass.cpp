@@ -5,6 +5,8 @@
 #include "transform/simplify.hpp"
 
 #include <array>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <optional>
@@ -2998,6 +3000,74 @@ namespace
         return 0;
     }
 
+    int testDecodedWriteThresholdAndGroupReport()
+    {
+        std::string error;
+        for (std::string_view text : {"", "-1", "0", "3x", "18446744073709551616"})
+        {
+            const std::array<std::string_view, 2> args{"-min-decoded-write-alternatives", text};
+            if (makePass("reg-to-mem", args, error))
+            {
+                return fail("accepted an invalid decoded-write threshold");
+            }
+        }
+        Design design = buildWriteOnlyDecodedStorageDesign(3);
+        Graph &graph = *design.findGraph("top");
+        std::vector<std::string> ports;
+        for (OperationId id : opsOfKind(graph, OperationKind::kRegisterWritePort))
+        {
+            const Operation op = graph.getOperation(id);
+            ports.push_back("[" + std::to_string(id.index) + ",\"" + std::string(op.symbolText()) +
+                            "\",\"" + *getAttr<std::string>(op, "regSymbol") + "\"]");
+        }
+        // Four OR terms (including reset), of which two match the discovery guard shape.
+        const std::filesystem::path dir(WOLF_REG_TO_MEM_ARTIFACT_DIR);
+        std::filesystem::create_directories(dir);
+        const std::string path = (dir / "groups.jsonl").string();
+        for (std::string_view minimum : {"3", "2"})
+        {
+            const std::array<std::string_view, 4> args{"-min-decoded-write-alternatives", minimum,
+                                                       "-group-report", path};
+            PassManager manager;
+            auto pass = makePass("reg-to-mem", args, error);
+            if (!pass)
+            {
+                return fail(error);
+            }
+            manager.addPass(std::move(pass));
+            PassDiagnostics diags;
+            if (!manager.run(design, diags).success || diags.hasError())
+            {
+                return fail("decoded-write discovery failed");
+            }
+            std::ifstream report(path);
+            std::string line;
+            if (minimum == "3")
+            {
+                if (!report || std::getline(report, line) || countKind(graph, OperationKind::kRegister) != 4)
+                {
+                    return fail("unmatched guard terms met the decoded-write threshold");
+                }
+                continue;
+            }
+            if (countKind(graph, OperationKind::kMemoryWritePort) != 3 ||
+                countKind(graph, OperationKind::kRegisterWritePort) != 0 || !std::getline(report, line) ||
+                line.find("\"outcome\":\"converted\"") == std::string::npos ||
+                line.find("\"decoded_write\":true") == std::string::npos)
+            {
+                return fail("inclusive decoded-write threshold did not report the conversion");
+            }
+            for (const auto &port : ports)
+            {
+                if (line.find(port) == std::string::npos)
+                {
+                    return fail("group report lost a pre-rewrite write ID or destination");
+                }
+            }
+        }
+        return 0;
+    }
+
     int testTrueMergeWriteOnlyDecodedStorageCanBeDisabled()
     {
         Design design = buildWriteOnlyDecodedStorageDesign();
@@ -3303,6 +3373,10 @@ int main()
             return rc;
         }
         if (const int rc = testTrueMergeWriteOnlyDecodedStorageRejectsSmallFamily(); rc != 0)
+        {
+            return rc;
+        }
+        if (const int rc = testDecodedWriteThresholdAndGroupReport(); rc != 0)
         {
             return rc;
         }

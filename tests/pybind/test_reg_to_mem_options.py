@@ -51,6 +51,16 @@ class RegToMemOptionTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "profitability_filter"):
                     _compile_reg_to_mem_kwargs({"profitability_filter": value})
 
+    def test_decoded_write_options(self) -> None:
+        self.assertEqual(_compile_run_pass("reg-to-mem", [], {
+            "group_report": "my groups.jsonl", "min_decoded_write_alternatives": 1,
+        }), ("reg-to-mem", ["-min-decoded-write-alternatives", "1", "-group-report", "my groups.jsonl"]))
+        for value in (0, -1, True, "8", 1.5):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "min_decoded_write"):
+                _compile_reg_to_mem_kwargs({"min_decoded_write_alternatives": value})
+        with self.assertRaisesRegex(ValueError, "group_report"):
+            _compile_reg_to_mem_kwargs({"group_report": ""})
+
     def test_unknown_named_options_remain_rejected(self) -> None:
         with self.assertRaisesRegex(TypeError, "unknown_filter"):
             _compile_reg_to_mem_kwargs({"unknown_filter": "verilator-v1"})

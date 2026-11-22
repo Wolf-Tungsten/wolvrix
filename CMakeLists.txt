@@ -955,6 +955,8 @@ target_link_libraries(transform-reg-to-mem
         wolvrix-lib
 )
 
+target_compile_definitions(transform-reg-to-mem PRIVATE
+    WOLF_REG_TO_MEM_ARTIFACT_DIR="${CMAKE_CURRENT_BINARY_DIR}/artifacts/reg-to-mem")
 register_test_exe(transform-reg-to-mem)
 
 # transform: mem-to-reg selection

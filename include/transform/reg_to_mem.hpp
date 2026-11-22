@@ -21,6 +21,7 @@ namespace wolvrix::lib::transform
         RegToMemProfitabilityPolicy profitabilityFilter = RegToMemProfitabilityPolicy::None;
         std::size_t minDecodedWriteAlternatives = 64;
         std::string groupReportPath;
+        bool normalizeWriteConflicts = false;
     };
 
     class RegToMemPass : public Pass

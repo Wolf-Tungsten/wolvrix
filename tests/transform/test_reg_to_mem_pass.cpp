@@ -2876,6 +2876,71 @@ namespace
         return fail("compound-priority low-address memory write is missing");
     }
 
+    int testNormalizedReadAnchoredConflicts()
+    {
+        enum class Blocker { Peer, Other, Either, Unknown, Signed };
+        for (Blocker shape : {Blocker::Peer, Blocker::Other, Blocker::Either, Blocker::Unknown, Blocker::Signed})
+        {
+            for (bool ordered : {false, true})
+            {
+                Design design = buildTrueMergeCompoundPriorityDesign();
+                Graph &graph = *design.findGraph("top");
+                const ValueId addr = graph.createValue(graph.internSymbol("external_address"),
+                                                       shape == Blocker::Signed ? 2 : 3,
+                                                       shape == Blocker::Signed, ValueType::Logic);
+                const ValueId enable = makeLogicValue(graph, "external_enable", 1);
+                graph.bindInputPort("external_address", addr);
+                graph.bindInputPort("external_enable", enable);
+                const ValueId peerAddr = graph.inputPortValue("high_addr");
+                const ValueId peerEnable = graph.inputPortValue("high_enable");
+                for (unsigned row = 0; row < 4; ++row)
+                {
+                    const std::string n = std::to_string(row);
+                    graph.replaceOperand(graph.findOperation("high_guard" + n + "_op"), 0, peerEnable);
+                    ValueId peer = graph.findValue("high_guard" + n);
+                    const ValueId hit = addBinary(graph, OperationKind::kEq, "hit_op" + n, "hit" + n,
+                                                  addr, graph.findValue("row" + n));
+                    ValueId blocker = addBinary(graph, OperationKind::kLogicAnd, "ext_op" + n, "ext" + n,
+                                                hit, enable);
+                    if (shape == Blocker::Peer) blocker = peer;
+                    if (shape == Blocker::Unknown)
+                    {
+                        blocker = makeLogicValue(graph, "unknown" + n, 1);
+                        graph.bindInputPort("unknown" + n, blocker);
+                    }
+                    if (shape != Blocker::Other)
+                        blocker = addBinary(graph, OperationKind::kLogicOr, "blocked_op" + n,
+                                            "blocked" + n, peer, blocker);
+                    graph.replaceOperand(graph.findOperation("not_high_guard" + n + "_op"), 0, blocker);
+                }
+                RegToMemOptions options;
+                options.normalizeWriteConflicts = true;
+                options.enableOrderedWrites = ordered;
+                PassManager manager;
+                manager.addPass(std::make_unique<RegToMemPass>(options));
+                PassDiagnostics diags;
+                if (!manager.run(design, diags).success || diags.hasError()) return fail("normalization failed");
+                const bool expected = shape == Blocker::Peer ||
+                                      (ordered && (shape == Blocker::Either || shape == Blocker::Other));
+                const auto writes = opsOfKind(graph, OperationKind::kMemoryWritePort);
+                if (writes.size() != (expected ? 2u : 0u)) return fail("incorrect conflict normalization decision");
+                for (OperationId id : writes)
+                {
+                    const Operation port = graph.getOperation(id);
+                    const auto priority = getAttr<int64_t>(port, kMemoryWritePriorityAttr);
+                    const bool high = port.operands()[1] == peerAddr;
+                    if (ordered && priority != (high ? 0 : 1)) return fail("incorrect ordered mux priority");
+                    if (!high && shape != Blocker::Peer && !hasNegatedDependencies(graph, port.operands()[0], addr, enable))
+                        return fail("external blocker disappeared from ordered write");
+                    if (!high && (!ordered || shape == Blocker::Either) &&
+                        !hasNegatedDependencies(graph, port.operands()[0], peerAddr, peerEnable))
+                        return fail("peer blocker disappeared from explicit write");
+                }
+            }
+        }
+        return 0;
+    }
+
     int testTrueMergeOrDecodedPriorityWrites()
     {
         Design design = buildTrueMergeOrDecodedPriorityDesign();
@@ -3084,6 +3149,35 @@ namespace
             return fail("disabled write-only decoded storage changed scalar IR");
         }
         return 0;
+    }
+
+    int testDecodedOverlapReport()
+    {
+        Design design = buildWriteOnlyDecodedStorageDesign();
+        Graph &graph = *design.findGraph("top");
+        const ValueId index = makeLogicValue(graph, "index", 2);
+        graph.bindInputPort("index", index);
+        ValueId value;
+        addSliceArrayAnchor(graph, "reader", {"write_only_r1", "write_only_r2", "write_only_r3", "write_only_r4"},
+                            index, 8, value);
+        graph.bindOutputPort("read", value);
+        RegToMemOptions options;
+        const auto dir = std::filesystem::path(WOLF_REG_TO_MEM_ARTIFACT_DIR);
+        std::filesystem::create_directories(dir);
+        options.groupReportPath = (dir / "overlap.jsonl").string();
+        PassManager manager;
+        manager.addPass(std::make_unique<RegToMemPass>(options));
+        PassDiagnostics diags;
+        if (!manager.run(design, diags).success || diags.hasError()) return fail("overlap report failed");
+        std::ifstream report(options.groupReportPath);
+        std::string row;
+        while (std::getline(report, row))
+        {
+            if (row.find("\"outcome\":\"decoded_write_overlap\"") != std::string::npos &&
+                row.find("\"overlapping_groups\":[1]") != std::string::npos &&
+                row.find("\"write_only_write_4\",\"write_only_r4\"") != std::string::npos) return 0;
+        }
+        return fail("missing rejected decoded group, owner or original port");
     }
 
     int testTrueMergeWriteOnlyDecodedStorageOrderedWrites()
@@ -3364,6 +3458,10 @@ int main()
         {
             return rc;
         }
+        if (const int rc = testNormalizedReadAnchoredConflicts(); rc != 0)
+        {
+            return rc;
+        }
         if (const int rc = testTrueMergeOrDecodedPriorityWrites(); rc != 0)
         {
             return rc;
@@ -3377,6 +3475,10 @@ int main()
             return rc;
         }
         if (const int rc = testDecodedWriteThresholdAndGroupReport(); rc != 0)
+        {
+            return rc;
+        }
+        if (const int rc = testDecodedOverlapReport(); rc != 0)
         {
             return rc;
         }

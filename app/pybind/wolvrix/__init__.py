@@ -651,6 +651,11 @@ def _compile_reg_to_mem_kwargs(named: dict[str, Any]) -> list[str]:
         out.append("-decoded-write-storage")
     elif decoded_write_storage is False:
         out.append("-no-decoded-write-storage")
+    normalize = _pop_named(local, "normalize_write_conflicts", False)
+    if not isinstance(normalize, bool):
+        raise ValueError("normalize_write_conflicts must be a boolean")
+    if normalize:
+        out.append("-normalize-write-conflicts")
     min_alternatives = _pop_named(local, "min_decoded_write_alternatives", None)
     if min_alternatives is not None:
         if isinstance(min_alternatives, bool) or not isinstance(min_alternatives, int) or min_alternatives < 1:

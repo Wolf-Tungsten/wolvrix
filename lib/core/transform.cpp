@@ -2721,6 +2721,10 @@ namespace wolvrix::lib::transform
                 {
                     options.enableDecodedWriteStorage = false;
                 }
+                else if (arg == "-normalize-write-conflicts")
+                {
+                    options.normalizeWriteConflicts = true;
+                }
                 else if (arg == "-min-decoded-write-alternatives")
                 {
                     if (++i >= args.size())

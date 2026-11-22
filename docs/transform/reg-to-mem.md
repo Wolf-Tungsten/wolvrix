@@ -20,3 +20,17 @@ The JSON Lines report contains one object per visited candidate group. The follo
 Each write is `[input operation index, operation symbol, destination register symbol]` in the input graph. These identities also appear for groups whose original writes the pass erased. Group numbers are local to a graph and start at one. `decoded_write` identifies how discovery found the group. `outcome` describes the true-merge attempt. An unsuccessful true merge can still produce intent annotations. `consolidated_reject` gives the consolidated matcher’s first rejection or the empty string. A later regular matcher can still convert that group.
 
 A later reload or scheduling pass may renumber operations. To attribute activity, use the operation and destination symbols as exact identities within the corresponding graph and build, then read that build’s numeric counters.
+
+### Negated address conflicts
+
+`normalize_write_conflicts=True` (native `-normalize-write-conflicts`) enables an additional match after both the consolidated and regular matchers fail. By default it is off. Candidates must have matching address, payload, mask and event family across rows, with a mismatch in common guard terms.
+
+For a row `r`, a condition such as `!(hit_A(r) || hit_B(r))` can be represented as two conflicts. Every alternative must decode the same row with a single address equality and retain all its other AND terms. This proof also accepts a compound hit with no separate narrow selector. If any alternative fails, the whole negation stays in the common predicate and still has to match across rows. The transform compares address identity separately from enable identity when comparing conflicts.
+
+A recovered memory write has operands `[enable, address, data, mask, event...]`. For example, when writing at address `a`, the predicate `!(validB && addrB == r)` becomes `!(validB && addrB == a)` under the write's row/domain guard. A conflict may disappear in ordered mode if, under that writer's common enable, its conflict list equals the raw hits of **every** higher-priority writer and there are no other conflicts. Otherwise ordered mode keeps the explicit conflict tests and uses the original mux arm order, with priority zero for the outermost arm. In unordered mode the retry requires proof that enabled writes to the same row are mutually exclusive.
+
+### Group diagnostics
+
+For each visited group the report includes the consolidated rejection detail and, where applicable, the first blocking row and branch. `blockers` identifies relevant input values by role, value index, root operation kind and direct operand kinds. A value without a producer is labeled `source`. In the equality flags of a family mismatch, zero identifies a differing component. `regular_match` gives the second matcher's result, including `not_attempted` and `matched`. `normalized_match` records the optional retry separately. A failed retry with further detail includes `normalized_detail` and `normalized_blockers`.
+
+Decoded candidates discarded during overlap resolution get extra records with `outcome="decoded_write_overlap"`, their original write-port inventory and the IDs of the previously admitted groups claiming their rows in `overlapping_groups`. Their group IDs start after the visited groups, and records may precede the owning groups in the file. Exclude these additional records when totaling register activity.

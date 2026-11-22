@@ -5591,13 +5591,13 @@ namespace
                 baseDir / "invalid_policy",
                 "targeted",
                 profilePath);
-        ActiveMaskGapPackFixture productionContractFixture =
+        ActiveMaskGapPackFixture renamedFixture =
             buildSameBatchActivationCohortFixture("SimTop");
-        const ActiveMaskGapPackEmitRun missingProductionWitnessRun =
+        const ActiveMaskGapPackEmitRun renamedRun =
             runSameBatchActivationCohortEmit(
-                productionContractFixture.design,
-                productionContractFixture.session,
-                baseDir / "missing_production_witness",
+                renamedFixture.design,
+                renamedFixture.session,
+                baseDir / "renamed_probe",
                 "probe",
                 profilePath,
                 "SimTop");
@@ -5656,18 +5656,16 @@ namespace
         {
             return fail("same-batch activation cohort exact static row is incomplete");
         }
+        if (!renamedRun.success || renamedRun.diagnosticError ||
+            probeLogLine(renamedRun.stderrText, "[GRHSIM_SAME_BATCH_ACTIVATION_COHORT] policy=probe ") != summary)
+        {
+            return fail("renaming the top changed the selected same-batch cohorts");
+        }
         if (missingProfileRun.success || !missingProfileRun.diagnosticError ||
             missingProfileRun.stderrText.find("profile path is empty") == std::string::npos ||
             missingProfileRun.diagnostics.find("policy failed closed") == std::string::npos ||
             invalidPolicyRun.success || !invalidPolicyRun.diagnosticError ||
             invalidPolicyRun.diagnostics.find("expected off, probe, or strict") == std::string::npos ||
-            missingProductionWitnessRun.success ||
-            !missingProductionWitnessRun.diagnosticError ||
-            missingProductionWitnessRun.stderrText.find(
-                "fail_closed=production_witness_missing production_request=true") ==
-                std::string::npos ||
-            missingProductionWitnessRun.diagnostics.find("policy failed closed") ==
-                std::string::npos ||
             strictFullActiveRun.success || !strictFullActiveRun.diagnosticError ||
             strictFullActiveRun.diagnostics.find(
                 "requires full_active_word_consume=false") == std::string::npos)

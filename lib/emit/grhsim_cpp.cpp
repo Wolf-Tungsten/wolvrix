@@ -4460,8 +4460,6 @@ namespace wolvrix::lib::emit
             std::size_t rejectedSourceOrder = 0;
             std::size_t rejectedProfile = 0;
             std::size_t rejectedNoncontiguous = 0;
-            bool productionRequest = false;
-            bool productionWitnessValid = false;
         };
 
         constexpr std::uint64_t kSameBatchActivationCohortManifestMagic =
@@ -4471,8 +4469,6 @@ namespace wolvrix::lib::emit
             UINT64_C(14695981039346656037);
         constexpr std::uint64_t kSameBatchActivationCohortFnvPrime =
             UINT64_C(1099511628211);
-        constexpr std::uint64_t kSimTopSameBatchActivationCohortManifest =
-            UINT64_C(0x2221bbc3ffd74a71);
 
         void appendSameBatchActivationCohortManifestU64(
             std::uint64_t &fingerprint,
@@ -9425,12 +9421,6 @@ namespace wolvrix::lib::emit
                 return false;
             }
 
-            // Stage 32 is pinned to the SimTop witness.  Do not identify the
-            // production request from profile row counts: the compute profile
-            // intentionally comes from a schedule with a different commit
-            // partition, and row counts alone are not a design identity.
-            stats.productionRequest = graph.symbol() == "SimTop";
-
             const std::size_t supernodeCount = schedule.supernodeToOps.size();
             const std::size_t activeIdCount = schedule.topoOrder.size();
             std::vector<std::size_t> batchBySupernode(supernodeCount, kInvalidIndex);
@@ -9853,88 +9843,9 @@ namespace wolvrix::lib::emit
                     cohorts,
                     stats);
 
-            if (stats.productionRequest)
-            {
-                for (const SameBatchActivationCohort &cohort : cohorts)
-                {
-                    bool witness = cohort.batchIndex == 12u &&
-                                   cohort.supernodes.size() == 51u &&
-                                   cohort.activeIds.size() == 51u &&
-                                   cohort.sourceValues.size() == 1u &&
-                                   cohort.sourceValues.front().graph == graph.id() &&
-                                   cohort.sourceValues.front().index == 1539803u &&
-                                   cohort.sourceValues.front().generation == 0u &&
-                                   cohort.sourceSupernodes == std::vector<uint32_t>{6969u} &&
-                                   cohort.sourceBatches == std::vector<std::size_t>{7u} &&
-                                   cohort.profileFire == UINT64_C(19175) &&
-                                   cohort.supernodes.front() == 10999u &&
-                                   cohort.supernodes.back() == 11049u &&
-                                   cohort.activeIds.front() == 10602u &&
-                                   cohort.activeIds.back() == 10652u;
-                    for (std::size_t index = 0; witness && index < 51u; ++index)
-                    {
-                        witness = cohort.supernodes[index] == 10999u + index &&
-                                  cohort.activeIds[index] == 10602u + index &&
-                                  cohort.opCounts[index] == 108u;
-                    }
-                    const auto sourceFire = profile.computeFire.find(6969u);
-                    witness = witness &&
-                              sourceFire != profile.computeFire.end() &&
-                              sourceFire->second == UINT64_C(19175);
-                    if (witness)
-                    {
-                        stats.productionWitnessValid = true;
-                        break;
-                    }
-                }
-                if (!stats.productionWitnessValid)
-                {
-                    std::fprintf(
-                        stderr,
-                        "[GRHSIM_SAME_BATCH_ACTIVATION_COHORT] fail_closed=production_witness_missing production_request=true compute_rows=%zu commit_rows=%zu selected=%zu\n",
-                        profile.computeRows,
-                        profile.ignoredCommitRows,
-                        cohorts.size());
-                    cohorts.clear();
-                    return false;
-                }
-            }
-
-            if (policy == SameBatchActivationCohortPolicy::kStrict &&
-                stats.productionRequest &&
-                (stats.selectedCohorts != 252u ||
-                 stats.selectedMembers != 902u ||
-                 stats.selectedOps != 88334u ||
-                 stats.controlBae != 3619u ||
-                 stats.projectedBae != 1450u ||
-                 stats.controlEntries != 342u ||
-                 stats.projectedEntries != 252u ||
-                 stats.controlChunks != 257u ||
-                 stats.projectedChunks != 252u ||
-                 manifestFingerprint != kSimTopSameBatchActivationCohortManifest))
-            {
-                std::fprintf(
-                    stderr,
-                    "[GRHSIM_SAME_BATCH_ACTIVATION_COHORT] fail_closed=strict_production_contract selected=%zu members=%zu ops=%zu control_bae=%zu projected_bae=%zu control_entries=%zu projected_entries=%zu control_chunks=%zu projected_chunks=%zu manifest_fnv1a64=%016llx expected_manifest_fnv1a64=%016llx\n",
-                    stats.selectedCohorts,
-                    stats.selectedMembers,
-                    stats.selectedOps,
-                    stats.controlBae,
-                    stats.projectedBae,
-                    stats.controlEntries,
-                    stats.projectedEntries,
-                    stats.controlChunks,
-                    stats.projectedChunks,
-                    static_cast<unsigned long long>(manifestFingerprint),
-                    static_cast<unsigned long long>(
-                        kSimTopSameBatchActivationCohortManifest));
-                cohorts.clear();
-                return false;
-            }
-
             std::fprintf(
                 stderr,
-                "[GRHSIM_SAME_BATCH_ACTIVATION_COHORT] policy=%.*s profile_valid=true profile_compute_rows=%zu profile_ignored_commit_rows=%zu compute_supernodes=%zu pure_boundary_only=%zu signature_runs=%zu selected=%zu members=%zu ops=%zu control_bae=%zu projected_bae=%zu bae_saved=%zu control_entries=%zu projected_entries=%zu control_chunks=%zu projected_chunks=%zu manifest_fnv1a64=%016llx production_request=%s production_witness_valid=%s scan_no_mutation=true emit_mutation=%s no_mutation=%s\n",
+                "[GRHSIM_SAME_BATCH_ACTIVATION_COHORT] policy=%.*s profile_valid=true profile_compute_rows=%zu profile_ignored_commit_rows=%zu compute_supernodes=%zu pure_boundary_only=%zu signature_runs=%zu selected=%zu members=%zu ops=%zu control_bae=%zu projected_bae=%zu bae_saved=%zu control_entries=%zu projected_entries=%zu control_chunks=%zu projected_chunks=%zu manifest_fnv1a64=%016llx scan_no_mutation=true emit_mutation=%s no_mutation=%s\n",
                 static_cast<int>(sameBatchActivationCohortPolicyName(policy).size()),
                 sameBatchActivationCohortPolicyName(policy).data(),
                 profile.computeRows,
@@ -9953,8 +9864,6 @@ namespace wolvrix::lib::emit
                 stats.controlChunks,
                 stats.projectedChunks,
                 static_cast<unsigned long long>(manifestFingerprint),
-                stats.productionRequest ? "true" : "false",
-                stats.productionWitnessValid ? "true" : "false",
                 policy == SameBatchActivationCohortPolicy::kStrict
                     ? "strict_overlay"
                     : "none",

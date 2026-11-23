@@ -22,6 +22,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -182,6 +183,8 @@ namespace wolvrix::lib::transform
             uint64_t row = 0;
         };
 
+        using GuardPredicateSet = std::unordered_set<ValueId, ValueIdHash>;
+
         enum class WriteDataKind
         {
             kInvalid,
@@ -259,9 +262,11 @@ namespace wolvrix::lib::transform
             WriteData fallback;
         };
 
+        enum class WriteOrder { Unordered, ConflictRank, MuxOrder };
+
         struct TrueMergeCandidate
         {
-            bool preserveMuxPriority = false;
+            WriteOrder writeOrder = WriteOrder::Unordered;
             std::vector<RegularWriteFamily> regulars;
             std::optional<ResetWriteFamily> reset;
             std::vector<OperationId> regOps;
@@ -331,6 +336,10 @@ namespace wolvrix::lib::transform
             bool reporting = false;
             bool retryCommonMismatch = false;
             std::string normalizedResult = "not_attempted";
+            std::string_view sharedPredicateRetry;
+            std::optional<std::size_t> sharedRejectRow, sharedRejectBranch;
+            std::string sharedDetail;
+            std::vector<MatchBlocker> sharedBlockers;
             std::string normalizedDetail;
             std::vector<MatchBlocker> normalizedBlockers;
             std::string detail;
@@ -372,7 +381,7 @@ namespace wolvrix::lib::transform
             }
             plan.rankValid = plan.rankDistinct == writers &&
                              plan.rankMin == 0 && plan.rankMax + 1 == writers;
-            plan.orderedWrites = enableOrderedWrites && writers > 1 && (plan.rankValid || candidate.preserveMuxPriority);
+            plan.orderedWrites = enableOrderedWrites && candidate.writeOrder != WriteOrder::Unordered;
             return plan;
         }
 
@@ -666,7 +675,8 @@ namespace wolvrix::lib::transform
                                     int32_t width,
                                     bool isSigned,
                                     std::string literal,
-                                    std::string_view note)
+                                    std::string_view note,
+                                    std::vector<OperationId> *guardOps = nullptr)
         {
             const ValueId value = graph.createValue(graph.makeInternalValSym(),
                                                     width > 0 ? width : 1,
@@ -674,6 +684,7 @@ namespace wolvrix::lib::transform
                                                     ValueType::Logic);
             const OperationId op = graph.createOperation(OperationKind::kConstant,
                                                          graph.makeInternalOpSym());
+            if (guardOps) guardOps->push_back(op);
             graph.addResult(op, value);
             graph.setAttr(op, "constValue", std::move(literal));
             const auto srcLoc = makeTransformSrcLoc(std::string(kPassId), note);
@@ -688,7 +699,8 @@ namespace wolvrix::lib::transform
                                ValueId rhs,
                                int32_t outWidth,
                                bool outSigned,
-                               std::string_view note)
+                               std::string_view note,
+                                    std::vector<OperationId> *guardOps = nullptr)
         {
             const ValueId out = graph.createValue(graph.makeInternalValSym(),
                                                   outWidth > 0 ? outWidth : 1,
@@ -697,6 +709,7 @@ namespace wolvrix::lib::transform
             const OperationId op = graph.createOperation(kind, graph.makeInternalOpSym());
             graph.addOperand(op, lhs);
             graph.addOperand(op, rhs);
+            if (guardOps) guardOps->push_back(op);
             graph.addResult(op, out);
             const auto srcLoc = makeTransformSrcLoc(std::string(kPassId), note);
             graph.setOpSrcLoc(op, srcLoc);
@@ -709,7 +722,8 @@ namespace wolvrix::lib::transform
                               ValueId operand,
                               int32_t outWidth,
                               bool outSigned,
-                              std::string_view note)
+                              std::string_view note,
+                                    std::vector<OperationId> *guardOps = nullptr)
         {
             const ValueId out = graph.createValue(graph.makeInternalValSym(),
                                                   outWidth > 0 ? outWidth : 1,
@@ -717,6 +731,7 @@ namespace wolvrix::lib::transform
                                                   ValueType::Logic);
             const OperationId op = graph.createOperation(kind, graph.makeInternalOpSym());
             graph.addOperand(op, operand);
+            if (guardOps) guardOps->push_back(op);
             graph.addResult(op, out);
             const auto srcLoc = makeTransformSrcLoc(std::string(kPassId), note);
             graph.setOpSrcLoc(op, srcLoc);
@@ -747,30 +762,32 @@ namespace wolvrix::lib::transform
             return out;
         }
 
-        ValueId createAndChain(Graph &graph, std::span<const ValueId> terms, std::string_view note)
+        ValueId createAndChain(Graph &graph, std::span<const ValueId> terms, std::string_view note,
+                               std::vector<OperationId> *guardOps = nullptr)
         {
             if (terms.empty())
             {
-                return createConstantValue(graph, 1, false, "1'b1", note);
+                return createConstantValue(graph, 1, false, "1'b1", note, guardOps);
             }
             ValueId current = terms.front();
             for (std::size_t i = 1; i < terms.size(); ++i)
             {
-                current = createBinaryOp(graph, OperationKind::kLogicAnd, current, terms[i], 1, false, note);
+                current = createBinaryOp(graph, OperationKind::kLogicAnd, current, terms[i], 1, false, note, guardOps);
             }
             return current;
         }
 
-        ValueId createOrChain(Graph &graph, std::span<const ValueId> terms, std::string_view note)
+        ValueId createOrChain(Graph &graph, std::span<const ValueId> terms, std::string_view note,
+                               std::vector<OperationId> *guardOps = nullptr)
         {
             if (terms.empty())
             {
-                return createConstantValue(graph, 1, false, "1'b0", note);
+                return createConstantValue(graph, 1, false, "1'b0", note, guardOps);
             }
             ValueId current = terms.front();
             for (std::size_t i = 1; i < terms.size(); ++i)
             {
-                current = createBinaryOp(graph, OperationKind::kLogicOr, current, terms[i], 1, false, note);
+                current = createBinaryOp(graph, OperationKind::kLogicOr, current, terms[i], 1, false, note, guardOps);
             }
             return current;
         }
@@ -1318,14 +1335,22 @@ namespace wolvrix::lib::transform
             std::span<const ValueId> terms,
             std::size_t rowCount,
             bool allowCompoundConflictWithoutNarrowSelector = false,
-            bool normalizeConflicts = false)
+            bool normalizeConflicts = false,
+            const GuardPredicateSet *sharedPredicates = nullptr)
         {
             std::vector<std::pair<ValueId, EqualityTerm>> positiveEqs;
             std::vector<std::pair<ValueId, EqualityTerm>> negativeEqs;
             std::vector<ValueId> otherTerms;
             otherTerms.reserve(terms.size());
+            std::vector<ValueId> commonTerms;
+            commonTerms.reserve(terms.size());
             for (ValueId term : terms)
             {
+                if (sharedPredicates && sharedPredicates->contains(term))
+                {
+                    commonTerms.push_back(term);
+                    continue;
+                }
                 if (auto eq = matchEqualityTerm(graph, term))
                 {
                     positiveEqs.emplace_back(term, std::move(*eq));
@@ -1338,8 +1363,6 @@ namespace wolvrix::lib::transform
                 }
                 otherTerms.push_back(term);
             }
-            std::vector<ValueId> commonTerms;
-            commonTerms.reserve(terms.size());
             std::optional<EqualityTerm> positiveEq;
             for (const auto &[term, eq] : positiveEqs)
             {
@@ -1428,10 +1451,11 @@ namespace wolvrix::lib::transform
         std::optional<PriorityGuardMatch> matchPriorityGuard(const Graph &graph,
                                                              ValueId guard,
                                                              std::size_t rowCount,
-                                                             bool normalizeConflicts)
+                                                             bool normalizeConflicts,
+                                                             const GuardPredicateSet *sharedPredicates = nullptr)
         {
             const std::vector<ValueId> terms = flattenLogicAndTerms(graph, guard);
-            return matchPriorityGuardTerms(graph, terms, rowCount, false, normalizeConflicts);
+            return matchPriorityGuardTerms(graph, terms, rowCount, false, normalizeConflicts, sharedPredicates);
         }
 
         std::optional<std::vector<PriorityGuardMatch>> matchPriorityGuardAlternatives(
@@ -1439,14 +1463,15 @@ namespace wolvrix::lib::transform
             ValueId guard,
             std::size_t rowCount,
             bool allowCompoundConflictWithoutNarrowSelector,
-            bool normalizeConflicts)
+            bool normalizeConflicts,
+            const GuardPredicateSet *sharedPredicates = nullptr)
         {
             const std::vector<ValueId> directTerms = flattenLogicAndTerms(graph, guard);
             if (auto direct = matchPriorityGuardTerms(graph,
                                                       directTerms,
                                                       rowCount,
                                                       allowCompoundConflictWithoutNarrowSelector,
-                                                      normalizeConflicts))
+                                                      normalizeConflicts, sharedPredicates))
             {
                 std::vector<PriorityGuardMatch> result;
                 result.push_back(std::move(*direct));
@@ -1493,7 +1518,7 @@ namespace wolvrix::lib::transform
                 auto matched = matchPriorityGuardTerms(graph,
                                                        terms,
                                                        rowCount,
-                                                       true, normalizeConflicts);
+                                                       true, normalizeConflicts, sharedPredicates);
                 if (!matched)
                 {
                     return std::nullopt;
@@ -2355,6 +2380,11 @@ namespace wolvrix::lib::transform
             json.writeValue(context.regularResult);
             json.writeProperty("normalized_match");
             json.writeValue(context.normalizedResult);
+            if (!context.sharedPredicateRetry.empty())
+            {
+                json.writeProperty("shared_predicate_retry");
+                json.writeValue(context.sharedPredicateRetry);
+            }
             const auto writeBlockers = [&](std::string_view name, const std::vector<MatchBlocker> &blockers) {
                 json.writeProperty(name);
                 json.startArray();
@@ -2376,6 +2406,19 @@ namespace wolvrix::lib::transform
                 json.endArray();
             };
             writeBlockers("blockers", context.blockers);
+            if (context.sharedRejectRow || !context.sharedDetail.empty() || !context.sharedBlockers.empty()) {
+                if (context.sharedRejectRow) {
+                    json.writeProperty("shared_reject_row");
+                    json.writeValue(static_cast<uint64_t>(*context.sharedRejectRow));
+                }
+                if (context.sharedRejectBranch) {
+                    json.writeProperty("shared_reject_branch");
+                    json.writeValue(static_cast<uint64_t>(*context.sharedRejectBranch));
+                }
+                json.writeProperty("shared_detail");
+                json.writeValue(context.sharedDetail);
+                writeBlockers("shared_blockers", context.sharedBlockers);
+            }
             if (!context.normalizedDetail.empty() || !context.normalizedBlockers.empty())
             {
                 json.writeProperty("normalized_detail");
@@ -3614,12 +3657,51 @@ namespace wolvrix::lib::transform
                        " reset_roots=" + formatKindCounts(resetRootKinds));
         }
 
+        GuardPredicateSet sharedNegatedUpdateTerms(const Graph &graph,
+                                                 std::span<const WritePortInfo *const> writes)
+        {
+            GuardPredicateSet shared;
+            for (const WritePortInfo *write : writes)
+            {
+                GuardPredicateSet seen;
+                std::vector<ValueId> pending{write->updateCond};
+                while (!pending.empty())
+                {
+                    const auto value = unwrapAssign(graph, pending.back());
+                    pending.pop_back();
+                    if (!value || graph.valueWidth(*value) != 1 || !seen.insert(*value).second) continue;
+                    const OperationId id = graph.valueDef(*value);
+                    if (!id.valid()) continue;
+                    const Operation op = graph.getOperation(id);
+                    switch (op.kind())
+                    {
+                    case OperationKind::kAnd:
+                    case OperationKind::kLogicAnd:
+                    case OperationKind::kOr:
+                    case OperationKind::kLogicOr:
+                        pending.insert(pending.end(), op.operands().begin(), op.operands().end());
+                        break;
+                    case OperationKind::kNot:
+                    case OperationKind::kLogicNot:
+                        if (write == writes.front()) shared.insert(*value);
+                        break;
+                    default:
+                        break;
+                    }
+                }
+                std::erase_if(shared, [&](ValueId term) { return !seen.contains(term); });
+                if (shared.empty()) break;
+            }
+            return shared;
+        }
+
         std::optional<ConsolidatedWriteMatch> matchConsolidatedWriteFamilies(
             const Graph &graph,
             const GroupCandidate &group,
             const std::unordered_map<std::string, std::vector<WritePortInfo>> &writesByReg,
             GroupProfileContext *groupProfile,
-            bool normalizeConflicts = false)
+            bool normalizeConflicts = false,
+            bool retainSharedPredicates = false)
         {
             auto reject = [&](std::string_view reason,
                               std::size_t row,
@@ -3713,6 +3795,12 @@ namespace wolvrix::lib::transform
                 }
             }
 
+            // A shared predicate can contain a literal equal to one row number.
+            // Keep it intact; each writer must still have the same terms on every row.
+            const GuardPredicateSet shared = retainSharedPredicates
+                                                 ? sharedNegatedUpdateTerms(graph, rowWrites)
+                                                 : GuardPredicateSet{};
+            const GuardPredicateSet *sharedPredicates = shared.empty() ? nullptr : &shared;
             ConsolidatedWriteMatch result;
             std::vector<std::string> commonKeys;
             std::vector<std::string> conflictKeys;
@@ -3779,7 +3867,7 @@ namespace wolvrix::lib::transform
                                                  ? std::optional<PriorityGuardMatch>{}
                                                  : matchPriorityGuard(graph,
                                                                       updateTerms[termIndex],
-                                                                      storageElementCount, normalizeConflicts);
+                                                                      storageElementCount, normalizeConflicts, sharedPredicates);
                         if (fallbackGuard && fallbackGuard->row == logicalRow)
                         {
                             effectiveBranches.push_back(MuxWriteBranch{
@@ -3812,7 +3900,7 @@ namespace wolvrix::lib::transform
                     auto guards = matchPriorityGuardAlternatives(graph,
                                                                  branch.guard,
                                                                  storageElementCount,
-                                                                 group.decodedWriteStorage, normalizeConflicts);
+                                                                 group.decodedWriteStorage, normalizeConflicts, sharedPredicates);
                     if (!guards)
                     {
                         recordBlocker(graph, groupProfile, "guard", branch.guard);
@@ -4218,7 +4306,7 @@ namespace wolvrix::lib::transform
                                " leftover=" + std::to_string(leftoverWrites.size()));
                 }
             }
-            bool preserveMuxPriority = false;
+            bool normalizedMatch = false;
             if (!consolidatedMatch && !regularMatch && !group.decodedWriteStorage && allowNormalizedWrites &&
                 groupProfile && groupProfile->retryCommonMismatch)
             {
@@ -4227,6 +4315,21 @@ namespace wolvrix::lib::transform
                                           .groupCount = groupProfile->groupCount,
                                           .reporting = groupProfile->reporting};
                 auto normalized = matchConsolidatedWriteFamilies(graph, group, writesByReg, &retry, true);
+                if (!normalized && retry.retryCommonMismatch)
+                {
+                    GroupProfileContext sharedRetry{.graphIndex = groupProfile->graphIndex,
+                                                    .groupIndex = groupProfile->groupIndex,
+                                                    .groupCount = groupProfile->groupCount,
+                                                    .reporting = groupProfile->reporting};
+                    normalized = matchConsolidatedWriteFamilies(graph, group, writesByReg, &sharedRetry, true, true);
+                    groupProfile->sharedPredicateRetry = normalized ? "matched" : sharedRetry.consolidatedReject;
+                    if (!normalized && groupProfile->reporting) {
+                        groupProfile->sharedRejectRow = sharedRetry.row;
+                        groupProfile->sharedRejectBranch = sharedRetry.branch;
+                        groupProfile->sharedDetail = std::move(sharedRetry.detail);
+                        groupProfile->sharedBlockers = std::move(sharedRetry.blockers);
+                    }
+                }
                 if (!normalized)
                 {
                     groupProfile->normalizedResult = retry.consolidatedReject;
@@ -4235,23 +4338,11 @@ namespace wolvrix::lib::transform
                 }
                 else
                 {
-                    preserveMuxPriority = !hasCompletePriorityOrder(graph, normalized->regulars);
-                    if (!preserveMuxPriority || orderedWrites)
-                    {
-                        groupProfile->normalizedResult = preserveMuxPriority ? "explicit_mux_priority" : "complete_priority";
-                        consolidatedMatch = std::move(normalized);
-                    }
-                    else
-                    {
-                        groupProfile->normalizedResult = "requires_ordered_writes";
-                        preserveMuxPriority = false;
-                    }
+                    normalizedMatch = true;
+                    consolidatedMatch = std::move(normalized);
                 }
             }
-            if (profile != nullptr)
-            {
-                profile->regularWriteMatchMs += elapsedMs(stageStart);
-            }
+            if (profile != nullptr) profile->regularWriteMatchMs += elapsedMs(stageStart);
             if (consolidatedMatch)
             {
                 regulars = std::move(consolidatedMatch->regulars);
@@ -4305,7 +4396,37 @@ namespace wolvrix::lib::transform
             }
             stageStart = ProfileClock::now();
             TrueMergeCandidate candidate;
-            candidate.preserveMuxPriority = preserveMuxPriority;
+            if (regulars.size() > 1)
+            {
+                const bool complete = hasCompletePriorityOrder(graph, regulars);
+                if (complete)
+                {
+                    if (orderedWrites) candidate.writeOrder = WriteOrder::ConflictRank;
+                    if (normalizedMatch) groupProfile->normalizedResult = "complete_priority";
+                }
+                else
+                {
+                    // Simultaneous writes with the same data and mask commute. Otherwise
+                    // the order of the original mux arms must survive a collision.
+                    const auto &first = regulars.front();
+                    const bool sameEffect = std::all_of(regulars.begin() + 1, regulars.end(),
+                        [&](const RegularWriteFamily &other) {
+                            return first.mask == other.mask && sameWriteData(graph, first.data, other.data);
+                        });
+                    if (!orderedWrites && !sameEffect)
+                    {
+                        if (groupProfile) groupProfile->normalizedResult = "requires_ordered_writes";
+                        return std::nullopt;
+                    }
+                    if (orderedWrites && (!sameEffect || normalizedMatch)) candidate.writeOrder = WriteOrder::MuxOrder;
+                    if (normalizedMatch) groupProfile->normalizedResult =
+                        candidate.writeOrder == WriteOrder::MuxOrder ? "explicit_mux_priority" : "identical_writes";
+                }
+            }
+            else if (normalizedMatch)
+            {
+                groupProfile->normalizedResult = "single_write";
+            }
             candidate.regulars = std::move(regulars);
             candidate.reset = std::move(reset);
             candidate.initValues = std::move(*initValues);
@@ -4395,11 +4516,12 @@ namespace wolvrix::lib::transform
         ValueId buildInDomainGuard(Graph &graph,
                                    ValueId addr,
                                    std::size_t rowOffset,
-                                   std::size_t rowCount)
+                                   std::size_t rowCount,
+                                   std::vector<OperationId> *guardOps)
         {
             if (rowCount == 0)
             {
-                return createConstantValue(graph, 1, false, "1'b0", "empty_in_domain");
+                return createConstantValue(graph, 1, false, "1'b0", "empty_in_domain", guardOps);
             }
             const std::size_t rowLimit = rowOffset + rowCount;
             const int32_t addrWidth = graph.valueWidth(addr);
@@ -4412,14 +4534,14 @@ namespace wolvrix::lib::transform
                                                                addrWidth,
                                                                false,
                                                                makeIntLiteral(addrWidth, rowOffset),
-                                                               "write_domain_lower");
+                                                               "write_domain_lower", guardOps);
                     terms.push_back(createBinaryOp(graph,
                                                    OperationKind::kGe,
                                                    addr,
                                                    lower,
                                                    1,
                                                    false,
-                                                   "write_in_domain_ge"));
+                                                   "write_in_domain_ge", guardOps));
                 }
                 if (addrWidth >= 64 || rowLimit < (UINT64_C(1) << static_cast<uint32_t>(addrWidth)))
                 {
@@ -4427,20 +4549,20 @@ namespace wolvrix::lib::transform
                                                                addrWidth,
                                                                false,
                                                                makeIntLiteral(addrWidth, rowLimit),
-                                                               "write_domain_limit");
+                                                               "write_domain_limit", guardOps);
                     terms.push_back(createBinaryOp(graph,
                                                    OperationKind::kLt,
                                                    addr,
                                                    limit,
                                                    1,
                                                    false,
-                                                   "write_in_domain_lt"));
+                                                   "write_in_domain_lt", guardOps));
                 }
                 if (terms.empty())
                 {
-                    return createConstantValue(graph, 1, false, "1'b1", "full_addr_domain");
+                    return createConstantValue(graph, 1, false, "1'b1", "full_addr_domain", guardOps);
                 }
-                return createAndChain(graph, terms, "write_in_domain_and");
+                return createAndChain(graph, terms, "write_in_domain_and", guardOps);
             }
             std::vector<ValueId> hits;
             hits.reserve(rowCount);
@@ -4450,16 +4572,48 @@ namespace wolvrix::lib::transform
                                                              graph.valueWidth(addr),
                                                              graph.valueSigned(addr),
                                                              makeIntLiteral(graph.valueWidth(addr), rowOffset + row),
-                                                             "write_row_const");
-                hits.push_back(createBinaryOp(graph, OperationKind::kEq, addr, rowConst, 1, false, "write_in_domain_eq"));
+                                                             "write_row_const", guardOps);
+                hits.push_back(createBinaryOp(graph, OperationKind::kEq, addr, rowConst, 1, false, "write_in_domain_eq", guardOps));
             }
-            return createOrChain(graph, hits, "write_in_domain_or");
+            return createOrChain(graph, hits, "write_in_domain_or", guardOps);
+        }
+
+        // Only the constructors for write predicates populate this list, in producer
+        // order. Delay interning until all register-read replacements are complete.
+        std::size_t shareWriteGuards(Graph &graph, const std::vector<OperationId> &ops)
+        {
+            using Key = std::tuple<OperationKind, int32_t, bool, std::string, uint32_t, uint32_t>;
+            std::map<Key, ValueId> seen;
+            std::size_t merged = 0;
+            for (OperationId id : ops)
+            {
+                const Operation op = graph.getOperation(id);
+                const ValueId result = op.results().front();
+                const auto inputs = op.operands();
+                // Within this live graph indices identify operands uniquely. No
+                // values are allocated while this table is live. Zero denotes no input.
+                uint32_t lhs = inputs.empty() ? 0 : inputs.front().index;
+                uint32_t rhs = inputs.size() < 2 ? 0 : inputs[1].index;
+                if ((op.kind() == OperationKind::kEq || op.kind() == OperationKind::kLogicAnd ||
+                     op.kind() == OperationKind::kLogicOr) && rhs < lhs)
+                    std::swap(lhs, rhs);
+                Key key{op.kind(), graph.valueWidth(result), graph.valueSigned(result),
+                        getStringAttr(op, "constValue").value_or(""), lhs, rhs};
+                auto [it, inserted] = seen.emplace(std::move(key), result);
+                if (!inserted && graph.eraseOp(id, std::array<ValueId, 1>{it->second}))
+                {
+                    graph.eraseValue(result);
+                    ++merged;
+                }
+            }
+            return merged;
         }
 
         bool rewriteTrueMerge(Graph &graph,
                               const GroupCandidate &group,
                               const TrueMergeCandidate &candidate,
                               bool enableOrderedWrites,
+                              std::vector<OperationId> *guardOps,
                               RegToMemProfile *profile = nullptr,
                               const GroupProfileContext *groupProfile = nullptr)
         {
@@ -4807,7 +4961,7 @@ namespace wolvrix::lib::transform
             {
                 const RegularWriteFamily &regular = candidate.regulars[regularIndex];
                 std::vector<ValueId> writeGuardTerms = regular.commonTerms;
-                if (!orderedWrites || candidate.preserveMuxPriority)
+                if (!orderedWrites || candidate.writeOrder != WriteOrder::ConflictRank)
                 {
                     for (const PriorityConflict &conflict : regular.conflicts)
                     {
@@ -4817,25 +4971,25 @@ namespace wolvrix::lib::transform
                                                                    regular.addr,
                                                                    1,
                                                                    false,
-                                                                   "true_write_conflict_eq");
+                                                                   "true_write_conflict_eq", guardOps);
                         std::vector<ValueId> conflictTerms = conflict.commonTerms;
                         conflictTerms.push_back(conflictHit);
                         const ValueId blocked = createAndChain(graph,
                                                                conflictTerms,
-                                                               "true_write_conflict_and");
+                                                               "true_write_conflict_and", guardOps);
                         writeGuardTerms.push_back(createUnaryOp(graph,
                                                                 OperationKind::kLogicNot,
                                                                 blocked,
                                                                 1,
                                                                 false,
-                                                                "true_write_conflict_not"));
+                                                                "true_write_conflict_not", guardOps));
                     }
                 }
                 writeGuardTerms.push_back(buildInDomainGuard(graph,
                                                              regular.addr,
                                                              group.storageRowOffset,
-                                                             group.elementCount));
-                const ValueId writeGuard = createAndChain(graph, writeGuardTerms, "true_write_guard");
+                                                             group.elementCount, guardOps));
+                const ValueId writeGuard = createAndChain(graph, writeGuardTerms, "true_write_guard", guardOps);
                 const OperationId writeOp = graph.createOperation(OperationKind::kMemoryWritePort,
                                                                   graph.makeInternalOpSym());
                 const ValueId writeData = materializeWriteData(graph, regular.data, "true_write_data");
@@ -4858,7 +5012,8 @@ namespace wolvrix::lib::transform
                     graph.setAttr(writeOp, wolvrix::lib::grh::kMemoryWritePriorityGroupAttr, memSymbol);
                     graph.setAttr(writeOp,
                                   wolvrix::lib::grh::kMemoryWritePriorityAttr,
-                                  static_cast<int64_t>(candidate.preserveMuxPriority ? regularIndex : regular.conflicts.size()));
+                                  static_cast<int64_t>(candidate.writeOrder == WriteOrder::MuxOrder ?
+                                                       regularIndex : regular.conflicts.size()));
                 }
                 graph.setOpSrcLoc(writeOp, makeTransformSrcLoc(std::string(kPassId), "true_write"));
                 ++emittedWritePorts;
@@ -5049,6 +5204,7 @@ namespace wolvrix::lib::transform
         for (const auto &entry : design().graphs())
         {
             auto &graph = *entry.second;
+            std::vector<OperationId> guardOps;
             ++stats.graphs;
             ++graphIndex;
             const auto graphStart = ProfileClock::now();
@@ -5316,6 +5472,7 @@ namespace wolvrix::lib::transform
                                                                 group,
                                                                 *trueCandidate,
                                                                 options_.enableOrderedWrites,
+                                                                options_.shareWriteGuards ? &guardOps : nullptr,
                                                                 &profile,
                                                                 &groupProfile);
                         const int64_t rewriteMs = elapsedMs(stageStart);
@@ -5392,6 +5549,12 @@ namespace wolvrix::lib::transform
                     stats.intentMembers += group.regSymbols.size();
                     result.changed = true;
                 }
+            }
+            if (options_.shareWriteGuards)
+            {
+                const auto merged = shareWriteGuards(graph, guardOps);
+                profileLog("write_guards created=" + std::to_string(guardOps.size()) +
+                           " merged=" + std::to_string(merged));
             }
             profileLog("graph_done index=" + std::to_string(graphIndex) +
                        " total_ms=" + std::to_string(elapsedMs(graphStart)) +

@@ -52,6 +52,10 @@ class RegToMemOptionTest(unittest.TestCase):
                     _compile_reg_to_mem_kwargs({"profitability_filter": value})
 
     def test_decoded_write_options(self) -> None:
+        self.assertEqual(_compile_reg_to_mem_kwargs({"share_write_guards": True}), ["-share-write-guards"])
+        self.assertEqual(_compile_reg_to_mem_kwargs({"share_write_guards": False}), [])
+        with self.assertRaisesRegex(ValueError, "share_write_guards"):
+            _compile_reg_to_mem_kwargs({"share_write_guards": "false"})
         self.assertEqual(_compile_reg_to_mem_kwargs({"normalize_write_conflicts": True}), ["-normalize-write-conflicts"])
         self.assertEqual(_compile_reg_to_mem_kwargs({"normalize_write_conflicts": False}), [])
         with self.assertRaisesRegex(ValueError, "normalize_write_conflicts"):

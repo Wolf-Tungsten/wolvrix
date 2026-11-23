@@ -656,6 +656,11 @@ def _compile_reg_to_mem_kwargs(named: dict[str, Any]) -> list[str]:
         raise ValueError("normalize_write_conflicts must be a boolean")
     if normalize:
         out.append("-normalize-write-conflicts")
+    share = _pop_named(local, "share_write_guards", False)
+    if not isinstance(share, bool):
+        raise ValueError("share_write_guards must be a boolean")
+    if share:
+        out.append("-share-write-guards")
     min_alternatives = _pop_named(local, "min_decoded_write_alternatives", None)
     if min_alternatives is not None:
         if isinstance(min_alternatives, bool) or not isinstance(min_alternatives, int) or min_alternatives < 1:

@@ -2725,6 +2725,10 @@ namespace wolvrix::lib::transform
                 {
                     options.normalizeWriteConflicts = true;
                 }
+                else if (arg == "-share-write-guards")
+                {
+                    options.shareWriteGuards = true;
+                }
                 else if (arg == "-min-decoded-write-alternatives")
                 {
                     if (++i >= args.size())

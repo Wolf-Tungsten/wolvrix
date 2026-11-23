@@ -1,15 +1,18 @@
 #include "core/grh.hpp"
 #include "core/transform.hpp"
+#include "slang/numeric/SVInt.h"
 #include "transform/comb_lane_pack.hpp"
 #include "transform/reg_to_mem.hpp"
 #include "transform/simplify.hpp"
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -2876,6 +2879,44 @@ namespace
         return fail("compound-priority low-address memory write is missing");
     }
 
+    int testSharedWriteGuards()
+    {
+        for (bool share : {false, true})
+        {
+            Design design = buildTrueMergeDesign(false, false);
+            Graph &graph = *design.findGraph("top");
+            const ValueId secondData = makeLogicValue(graph, "other_data", 8);
+            graph.bindInputPort("other_data", secondData);
+            std::vector<std::string> regs;
+            for (unsigned row = 0; row < 4; ++row)
+            {
+                const auto suffix = std::to_string(row);
+                regs.push_back("bank_b_" + suffix);
+                addRegister(graph, regs.back(), 8);
+                addRegisterWrite(graph, "write_b_" + suffix, regs.back(), graph.findValue("guard" + suffix),
+                                 secondData, graph.findValue("mask"), graph.inputPortValue("clk"));
+            }
+            ValueId selected;
+            addSliceArrayAnchor(graph, "bank_b_read", regs, graph.inputPortValue("index"), 8, selected);
+            graph.bindOutputPort("out_b", selected);
+            RegToMemOptions options;
+            options.shareWriteGuards = share;
+            PassManager manager;
+            manager.addPass(std::make_unique<RegToMemPass>(options));
+            PassDiagnostics diagnostics;
+            if (!manager.run(design, diagnostics).success || diagnostics.hasError())
+                return fail("could not recover banks for shared write guards");
+            const auto writes = opsOfKind(graph, OperationKind::kMemoryWritePort);
+            if (writes.size() != 2) return fail("expected one write to each bank");
+            const auto a = graph.getOperation(writes[0]);
+            const auto b = graph.getOperation(writes[1]);
+            if ((a.operands()[0] == b.operands()[0]) != share || a.operands()[2] == b.operands()[2] ||
+                getAttr<std::string>(a, "memSymbol") == getAttr<std::string>(b, "memSymbol"))
+                return fail("incorrect sharing of predicates, payloads or memory destinations");
+        }
+        return 0;
+    }
+
     int testNormalizedReadAnchoredConflicts()
     {
         enum class Blocker { Peer, Other, Either, Unknown, Signed };
@@ -2935,6 +2976,233 @@ namespace
                     if (!high && (!ordered || shape == Blocker::Either) &&
                         !hasNegatedDependencies(graph, port.operands()[0], peerAddr, peerEnable))
                         return fail("peer blocker disappeared from explicit write");
+                }
+            }
+        }
+        return 0;
+    }
+
+    using TestInputs = std::unordered_map<ValueId, unsigned, ValueIdHash>;
+
+    unsigned evalWriteExpr(const Graph &graph, ValueId value, const TestInputs &inputs)
+    {
+        if (auto it = inputs.find(value); it != inputs.end()) return it->second;
+        const Operation op = graph.getOperation(graph.valueDef(value));
+        const auto arg = [&](unsigned i) { return evalWriteExpr(graph, op.operands()[i], inputs); };
+        switch (op.kind())
+        {
+        case OperationKind::kConstant:
+            return slang::SVInt::fromString(getAttr<std::string>(op, "constValue").value()).as<unsigned>().value();
+        case OperationKind::kAssign: return arg(0);
+        case OperationKind::kEq: return arg(0) == arg(1);
+        case OperationKind::kLt: return arg(0) < arg(1);
+        case OperationKind::kAnd: return arg(0) & arg(1);
+        case OperationKind::kLogicAnd: return arg(0) && arg(1);
+        case OperationKind::kOr: return arg(0) | arg(1);
+        case OperationKind::kLogicOr: return arg(0) || arg(1);
+        case OperationKind::kLogicNot: return !arg(0);
+        case OperationKind::kNot: return ~arg(0) & ((1u << graph.valueWidth(value)) - 1);
+        case OperationKind::kReduceOr: return arg(0) != 0;
+        case OperationKind::kMux: return arg(0) ? arg(1) : arg(2);
+        case OperationKind::kConcat: {
+            unsigned result = 0;
+            for (ValueId part : op.operands())
+                result = (result << graph.valueWidth(part)) | evalWriteExpr(graph, part, inputs);
+            return result;
+        }
+        default: throw std::logic_error("unsupported test write expression");
+        }
+    }
+
+    int testExternalPriorityBlocker(bool ordered)
+    {
+        enum class Blocker { OtherAddress, OtherEnable, None };
+        for (bool normalize : {false, true})
+        for (Blocker blocker : {Blocker::OtherAddress, Blocker::OtherEnable, Blocker::None})
+        {
+            Design design = buildTrueMergeCompoundPriorityDesign();
+            Graph &graph = *design.findGraph("top");
+            const ValueId external = makeLogicValue(graph, "block_address", 3);
+            graph.bindInputPort("block_address", external);
+            for (unsigned row = 0; row < 4; ++row)
+            {
+                const auto n = std::to_string(row);
+                const auto address = blocker == Blocker::OtherEnable ? graph.inputPortValue("high_addr") : external;
+                const auto eq = addBinary(graph, OperationKind::kEq, "ext_eq_op" + n, "ext_eq" + n,
+                                          address, graph.findValue("row" + n));
+                const auto hit = addBinary(graph, OperationKind::kLogicAnd, "ext_hit_op" + n, "ext_hit" + n,
+                                           eq, graph.findValue("high_lane_hit"));
+                if (blocker != Blocker::None)
+                    graph.replaceOperand(graph.findOperation("not_high_guard" + n + "_op"), 0, hit);
+                else
+                    graph.replaceOperand(graph.findOperation("low_guard" + n + "_op"), 1,
+                                         graph.findValue("low_lane_hit"));
+            }
+            RegToMemOptions options;
+            options.enableOrderedWrites = ordered;
+            options.normalizeWriteConflicts = normalize;
+            PassManager manager;
+            manager.addPass(std::make_unique<RegToMemPass>(options));
+            PassDiagnostics diags;
+            if (!manager.run(design, diags).success || diags.hasError()) return fail("priority pass failed");
+            auto writes = opsOfKind(graph, OperationKind::kMemoryWritePort);
+            if (!ordered)
+            {
+                if (!writes.empty() || countKind(graph, OperationKind::kRegisterWritePort) != 4)
+                    return fail("colliding writes with distinct data lost mux priority in unordered mode");
+                continue;
+            }
+            if (writes.size() != 2) return fail("ordered priority recovery lost a write");
+            for (auto id : writes)
+                if (!getAttr<int64_t>(graph.getOperation(id), kMemoryWritePriorityAttr))
+                    return fail("colliding recovered writes lack an order");
+            std::sort(writes.begin(), writes.end(), [&](auto a, auto b) {
+                return getAttr<int64_t>(graph.getOperation(a), kMemoryWritePriorityAttr).value() >
+                       getAttr<int64_t>(graph.getOperation(b), kMemoryWritePriorityAttr).value();
+            });
+            TestInputs inputs{{graph.inputPortValue("high_data"), 7}, {graph.inputPortValue("low_data"), 11}};
+            for (unsigned state = 0; state < 8192; ++state)
+            {
+                const auto hi = inputs[graph.inputPortValue("high_addr")] = state & 7;
+                const auto lo = inputs[graph.inputPortValue("low_addr")] = (state >> 3) & 7;
+                const auto ext = inputs[external] = (state >> 6) & 7;
+                const auto he = inputs[graph.inputPortValue("high_enable")] = (state >> 9) & 1;
+                const auto le = inputs[graph.inputPortValue("low_enable")] = (state >> 10) & 1;
+                const auto hl = inputs[graph.inputPortValue("high_lane")] = (state >> 11) & 1;
+                const auto ll = inputs[graph.inputPortValue("low_lane")] = (state >> 12) & 1;
+                std::array<unsigned, 4> actual{99, 99, 99, 99};
+                for (auto id : writes)
+                {
+                    const Operation port = graph.getOperation(id);
+                    const auto in = port.operands();
+                    if (!evalWriteExpr(graph, in[0], inputs)) continue;
+                    auto &word = actual.at(evalWriteExpr(graph, in[1], inputs));
+                    const unsigned mask = evalWriteExpr(graph, in[3], inputs);
+                    word = (word & ~mask) | (evalWriteExpr(graph, in[2], inputs) & mask);
+                }
+                for (unsigned row = 0; row < actual.size(); ++row)
+                {
+                    const bool blocked = !hl && ((blocker == Blocker::OtherAddress && ext == row) ||
+                                                 (blocker == Blocker::OtherEnable && hi == row));
+                    const unsigned expected = he && !hl && hi == row ? 7 :
+                                              le && !ll && lo == row && !blocked ? 11 : 99;
+                    if (actual[row] != expected) return fail("ordered write changed scalar mux semantics");
+                }
+            }
+        }
+        return 0;
+    }
+
+    int testSharedNegatedRowPredicate()
+    {
+        for (unsigned scenario = 0; scenario < 3; ++scenario)
+        {
+            const bool normalize = scenario != 0;
+            const bool exceptionalRow = scenario == 2;
+            Design design = buildTrueMergeCompoundPriorityDesign();
+            Graph &graph = *design.findGraph("top");
+            const auto input = [&](const std::string &name, int width) {
+                const ValueId v = makeLogicValue(graph, name, width);
+                graph.bindInputPort(name, v);
+                return v;
+            };
+            const ValueId rst = input("reset", 1);
+            const ValueId selector = input("mode", 3);
+            const ValueId qualifier = input("qualifier", 1);
+            const ValueId notReset = addUnary(graph, OperationKind::kLogicNot, "running_op", "running", rst);
+            const ValueId modeHit = addBinary(graph, OperationKind::kEq, "mode_test_op", "mode_test",
+                                              selector, graph.findValue("row0"));
+            const ValueId qualHit = addBinary(graph, OperationKind::kEq, "qual_test_op", "qual_test",
+                                              qualifier, graph.findValue("lane_zero"));
+            const ValueId hit = addBinary(graph, OperationKind::kAnd, "block_op", "block", modeHit, qualHit);
+            const ValueId allowed = addUnary(graph, OperationKind::kNot, "allowed_op", "allowed", hit);
+            const ValueId high = addBinary(graph, OperationKind::kLogicAnd, "run_high_op", "run_high",
+                                           graph.findValue("high_base"), notReset);
+            const ValueId low = addBinary(graph, OperationKind::kLogicAnd, "run_low_op", "run_low",
+                                          graph.findValue("low_base"), notReset);
+            const ValueId enabled = addBinary(graph, OperationKind::kLogicAnd, "enabled_op", "enabled", low, allowed);
+            for (unsigned row = 0; row < 4; ++row)
+            {
+                const auto n = std::to_string(row);
+                graph.replaceOperand(graph.findOperation("high_guard" + n + "_op"), 0, high);
+                graph.replaceOperand(graph.findOperation("low_candidate" + n + "_op"), 0,
+                                     exceptionalRow && row == 2 ? low : enabled);
+                const ValueId update = addBinary(graph, OperationKind::kLogicOr, "event_op" + n, "event" + n,
+                                                 graph.findValue("update" + n), rst);
+                graph.replaceOperand(graph.findOperation("write" + n), 0, update);
+            }
+            RegToMemOptions options;
+            options.enableOrderedWrites = true;
+            options.normalizeWriteConflicts = normalize;
+            PassManager manager;
+            manager.addPass(std::make_unique<RegToMemPass>(options));
+            PassDiagnostics diags;
+            if (!manager.run(design, diags).success || diags.hasError()) return fail("shared predicate pass failed");
+            auto writes = opsOfKind(graph, OperationKind::kMemoryWritePort);
+            if (!normalize || exceptionalRow)
+            {
+                if (!writes.empty() || countKind(graph, OperationKind::kRegisterWritePort) != 4)
+                    return fail("unexpected conversion with shared predicate disabled or missing on one row");
+                continue;
+            }
+            const auto fills = opsOfKind(graph, OperationKind::kMemoryFillPort);
+            if (writes.size() != 2 || fills.size() != 1 || countKind(graph, OperationKind::kRegisterWritePort) != 0)
+                return fail("shared predicate lost a write or fill");
+            std::sort(writes.begin(), writes.end(), [&](OperationId a, OperationId b) {
+                return getAttr<int64_t>(graph.getOperation(a), kMemoryWritePriorityAttr).value() >
+                       getAttr<int64_t>(graph.getOperation(b), kMemoryWritePriorityAttr).value();
+            });
+            const auto fill = graph.getOperation(fills.front());
+            if (fill.operands()[1] != graph.findValue("fallback")) return fail("wrong reset fill data");
+            using Inputs = std::unordered_map<ValueId, unsigned, ValueIdHash>;
+            const ValueId highAddr = graph.inputPortValue("high_addr");
+            const ValueId lowAddr = graph.inputPortValue("low_addr");
+            const ValueId highEnable = graph.inputPortValue("high_enable");
+            const ValueId lowEnable = graph.inputPortValue("low_enable");
+            Inputs inputs{{graph.inputPortValue("high_lane"), 0}, {graph.inputPortValue("low_lane"), 0},
+                          {graph.findValue("high_write_data"), 7}, {graph.findValue("low_write_data"), 11}};
+            // Evaluate the unsigned operations in the generated write guards.
+            const auto eval = [&](auto &&self, ValueId v) -> unsigned {
+                if (const auto it = inputs.find(v); it != inputs.end()) return it->second;
+                const Operation op = graph.getOperation(graph.valueDef(v));
+                const auto arg = [&](unsigned i) { return self(self, op.operands()[i]); };
+                switch (op.kind())
+                {
+                case OperationKind::kConstant:
+                    return slang::SVInt::fromString(getAttr<std::string>(op, "constValue").value()).as<unsigned>().value();
+                case OperationKind::kAnd:
+                case OperationKind::kLogicAnd: return arg(0) && arg(1);
+                case OperationKind::kLogicNot:
+                case OperationKind::kNot: return !arg(0);
+                case OperationKind::kEq: return arg(0) == arg(1);
+                case OperationKind::kLt: return arg(0) < arg(1);
+                default: throw std::logic_error("unexpected shared predicate operation");
+                }
+            };
+            for (unsigned state = 0; state < (1u << 13); ++state)
+            {
+                const unsigned hi = inputs[highAddr] = state & 7;
+                const unsigned lo = inputs[lowAddr] = (state >> 3) & 7;
+                const unsigned mode = inputs[selector] = (state >> 6) & 7;
+                const bool reset = inputs[rst] = (state >> 9) & 1;
+                const bool highOn = inputs[highEnable] = (state >> 10) & 1;
+                const bool lowOn = inputs[lowEnable] = (state >> 11) & 1;
+                const bool qualified = inputs[qualifier] = (state >> 12) & 1;
+                std::array<unsigned, 4> actual;
+                actual.fill(eval(eval, fill.operands()[0]) ? 0 : 99);
+                for (OperationId id : writes)
+                {
+                    const auto port = graph.getOperation(id);
+                    if (!eval(eval, port.operands()[0])) continue;
+                    const unsigned addr = eval(eval, port.operands()[1]);
+                    if (addr >= actual.size() || reset) return fail("out-of-domain write or reset collision");
+                    actual[addr] = eval(eval, port.operands()[2]);
+                }
+                for (unsigned row = 0; row < actual.size(); ++row)
+                {
+                    const unsigned expected = reset ? 0 : highOn && hi == row ? 7 :
+                                              lowOn && lo == row && (mode != 0 || qualified) ? 11 : 99;
+                    if (actual[row] != expected) return fail("incorrect shared predicate next state");
                 }
             }
         }
@@ -3458,10 +3726,15 @@ int main()
         {
             return rc;
         }
+        if (const int rc = testSharedWriteGuards(); rc != 0) return rc;
+        const int orderedResult = testExternalPriorityBlocker(true);
+        const int unorderedResult = testExternalPriorityBlocker(false);
+        if (orderedResult || unorderedResult) return 1;
         if (const int rc = testNormalizedReadAnchoredConflicts(); rc != 0)
         {
             return rc;
         }
+        if (const int rc = testSharedNegatedRowPredicate(); rc != 0) return rc;
         if (const int rc = testTrueMergeOrDecodedPriorityWrites(); rc != 0)
         {
             return rc;

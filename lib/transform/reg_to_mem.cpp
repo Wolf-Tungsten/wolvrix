@@ -1,6 +1,7 @@
 #include "transform/reg_to_mem.hpp"
 
 #include "core/grh.hpp"
+#include "reg_to_mem_bdd.hpp"
 
 #include "slang/numeric/SVInt.h"
 #include "slang/text/Json.h"
@@ -215,6 +216,7 @@ namespace wolvrix::lib::transform
             std::vector<std::string> eventEdges;
             std::vector<ValueId> commonTerms;
             std::vector<PriorityConflict> conflicts;
+            std::vector<ValueId> negatedTerms;
         };
 
         struct CompoundWriteMatch
@@ -4229,6 +4231,255 @@ namespace wolvrix::lib::transform
             return true;
         }
 
+        // An address variable denotes (address == this row). All other one-bit
+        // leaves denote their actual GRH values. Keeping those variables independent
+        // proves the write function for every simultaneous address/enable assignment.
+        class BooleanWriteMatcher
+        {
+            using Bdd = detail::RowWriteBdd;
+            using Id = Bdd::Id;
+            struct Variable { ValueId value; bool address; };
+            struct RowFunction {
+                Id enabled;
+                std::map<uint32_t, Id> dataConditions;
+                bool operator==(const RowFunction &) const = default;
+            };
+
+            const Graph &graph;
+            const GroupCandidate &group;
+            Bdd bdd;
+            GuardPredicateSet shared;
+            std::vector<Variable> variables;
+            std::map<std::pair<bool, uint32_t>, unsigned> variableNumbers;
+            std::unordered_map<ValueId, Id, ValueIdHash> expressions;
+            std::map<uint64_t, ValueId> constants;
+            std::map<uint32_t, ValueId> payloads;
+            std::size_t row = 0;
+            bool sawBooleanMux = false;
+            struct Unsupported {};
+
+            bool bit(ValueId v) const {
+                return graph.valueType(v) == ValueType::Logic && graph.valueWidth(v) == 1;
+            }
+            std::optional<OperationKind> booleanKind(ValueId v) const {
+                const auto def = graph.valueDef(v);
+                if (def.valid() && bit(v)) {
+                    const Operation op = graph.getOperation(def);
+                    const auto in = op.operands();
+                    if (std::all_of(in.begin(), in.end(), [&](ValueId x) { return bit(x); })) {
+                        switch (op.kind()) {
+                        case OperationKind::kLogicAnd: case OperationKind::kAnd:
+                        case OperationKind::kLogicOr: case OperationKind::kOr:
+                            if (in.size() == 2) return op.kind();
+                            break;
+                        case OperationKind::kLogicNot: case OperationKind::kNot: case OperationKind::kAssign:
+                            if (in.size() == 1) return op.kind();
+                            break;
+                        case OperationKind::kMux:
+                            if (in.size() == 3) return op.kind();
+                            break;
+                        default: break;
+                        }
+                    }
+                }
+                return std::nullopt;
+            }
+            void collect(ValueId v, GuardPredicateSet &seen, unsigned depth) const {
+                if (!seen.insert(v).second) return;
+                if (depth > 192 || seen.size() > 2048) throw Unsupported{};
+                const auto def = graph.valueDef(v);
+                if (!def.valid()) return;
+                const Operation op = graph.getOperation(def);
+                if (op.kind() == OperationKind::kMux || booleanKind(v))
+                    for (auto x : op.operands()) collect(x, seen, depth + 1);
+            }
+
+            Id variable(ValueId v, bool address) {
+                auto [it, inserted] = variableNumbers.try_emplace({address, v.index}, variables.size());
+                if (inserted) {
+                    if (variables.size() >= 192) throw Unsupported{};
+                    variables.push_back({v, address});
+                }
+                return bdd.make(it->second, 0, 1);
+            }
+
+            Id expression(ValueId v, unsigned depth = 0) {
+                if (auto it = expressions.find(v); it != expressions.end()) return it->second;
+                if (depth > 192 || expressions.size() > 2048 || !bit(v)) throw Unsupported{};
+                const auto def = graph.valueDef(v);
+                if (!def.valid()) return variable(v, false);
+                const Operation op = graph.getOperation(def);
+                const auto in = op.operands();
+                Id result;
+                if (auto n = getConstantUInt64(graph, v)) result = *n != 0;
+                else if (!shared.contains(v) && op.kind() == OperationKind::kReduceOr && row == 0 &&
+                         in.size() == 1 && addressCoversRows(graph, in[0], group.storageRowOffset + group.elementCount))
+                    result = bdd.negate(variable(in[0], true));
+                else if (auto eq = matchEqualityTerm(graph, v); !shared.contains(v) && eq && eq->row == row &&
+                         equalityCanSelectStorageRow(graph, *eq, group.storageRowOffset + group.elementCount) &&
+                         hasUnsignedRowEncoding(graph, *eq))
+                    result = variable(eq->addr, true);
+                else {
+                    auto kind = booleanKind(v);
+                    if (shared.contains(v) && kind != OperationKind::kNot && kind != OperationKind::kLogicNot &&
+                        kind != OperationKind::kAssign) kind.reset();
+                    const auto arg = [&](unsigned i) { return expression(in[i], depth + 1); };
+                    switch (kind.value_or(OperationKind::kConstant)) {
+                    case OperationKind::kAssign: result = arg(0); break;
+                    case OperationKind::kLogicNot: case OperationKind::kNot: result = bdd.negate(arg(0)); break;
+                    case OperationKind::kLogicAnd: case OperationKind::kAnd: {
+                        const Id a = arg(0); result = bdd.both(a, arg(1)); break;
+                    }
+                    case OperationKind::kLogicOr: case OperationKind::kOr: {
+                        const Id a = arg(0); result = bdd.either(a, arg(1)); break;
+                    }
+                    case OperationKind::kMux: {
+                        sawBooleanMux = true;
+                        const Id c = arg(0), t = arg(1); result = bdd.select(c, t, arg(2)); break;
+                    }
+                    default: result = variable(v, false);
+                    }
+                }
+                expressions.emplace(v, result);
+                return result;
+            }
+
+            RowFunction describe(const WritePortInfo &write) {
+                expressions.clear();
+                RowFunction fn{expression(write.updateCond), {}};
+                Id remaining = fn.enabled;
+                auto addPayload = [&](ValueId v, Id condition) {
+                    if (!condition) return;
+                    if (graph.valueWidth(v) != group.elementWidth || graph.valueType(v) != ValueType::Logic)
+                        throw Unsupported{};
+                    if (graph.valueWidth(v) <= 64) {
+                        if (auto c = getConstantUInt64(graph, v)) v = constants.try_emplace(*c, v).first->second;
+                    }
+                    payloads.emplace(v.index, v);
+                    auto &covered = fn.dataConditions[v.index];
+                    covered = bdd.either(covered, condition);
+                };
+                ValueId data = write.nextValue;
+                for (unsigned depth = 0; ; ++depth) {
+                    if (depth > 128) throw Unsupported{};
+                    const auto def = graph.valueDef(data);
+                    if (!def.valid()) break;
+                    const Operation op = graph.getOperation(def);
+                    const auto in = op.operands();
+                    if (op.kind() != OperationKind::kMux || in.size() != 3) break;
+                    if (graph.valueWidth(data) != group.elementWidth) throw Unsupported{};
+                    const Id guard = expression(in[0]);
+                    addPayload(in[1], bdd.both(remaining, guard));
+                    remaining = bdd.both(remaining, bdd.negate(guard));
+                    data = in[2];
+                }
+                addPayload(data, remaining);
+                return fn;
+            }
+
+            // With one address matching and all other addresses missing, the enable
+            // must be a conjunction of row-independent literals and select one payload.
+            Id isolate(Id f, unsigned addr, std::map<Id, Id> &memo) {
+                if (f < 2) return f;
+                if (auto it = memo.find(f); it != memo.end()) return it->second;
+                const auto n = bdd.node(f);
+                Id result;
+                if (variables[n.var].address) result = isolate(n.var == addr ? n.high : n.low, addr, memo);
+                else {
+                    const Id l = isolate(n.low, addr, memo);
+                    result = bdd.make(n.var, l, isolate(n.high, addr, memo));
+                }
+                memo.emplace(f, result);
+                return result;
+            }
+
+            ConsolidatedWriteMatch derive(const RowFunction &fn) {
+                struct Port { RegularWriteFamily family; Id hit, correct; };
+                std::vector<Port> pending;
+                Id any = 0;
+                for (unsigned i = 0; i < variables.size(); ++i) {
+                    if (!variables[i].address) continue;
+                    std::map<Id, Id> memo;
+                    const Id enable = isolate(fn.enabled, i, memo);
+                    if (!enable) throw Unsupported{};
+                    Port port{};
+                    port.family.addr = variables[i].value;
+                    port.hit = bdd.both(bdd.make(i, 0, 1), enable);
+                    for (Id f = enable; f != 1;) {
+                        const auto n = bdd.node(f);
+                        if (n.low && n.high) throw Unsupported{};
+                        auto &terms = n.low ? port.family.negatedTerms : port.family.commonTerms;
+                        terms.push_back(variables[n.var].value);
+                        f = n.low ? n.low : n.high;
+                    }
+                    for (const auto &[p, condition] : fn.dataConditions) {
+                        if (isolate(condition, i, memo) != enable) continue;
+                        port.family.data = directWriteData(graph, payloads.at(p));
+                        port.correct = condition;
+                        break;
+                    }
+                    if (!port.correct) throw Unsupported{};
+                    any = bdd.either(any, port.hit);
+                    pending.push_back(std::move(port));
+                }
+                if (pending.size() < 2 || any != fn.enabled) throw Unsupported{};
+                ConsolidatedWriteMatch result;
+                Id remaining = any;
+                while (!pending.empty()) {
+                    auto winner = std::find_if(pending.begin(), pending.end(), [&](const Port &p) {
+                        return !bdd.both(bdd.both(remaining, p.hit), bdd.negate(p.correct));
+                    });
+                    if (winner == pending.end()) throw Unsupported{};
+                    result.regulars.push_back(std::move(winner->family));
+                    remaining = bdd.both(remaining, bdd.negate(winner->hit));
+                    pending.erase(winner);
+                }
+                return result;
+            }
+
+        public:
+            BooleanWriteMatcher(const Graph &g, const GroupCandidate &candidate) : graph(g), group(candidate) {}
+            std::optional<ConsolidatedWriteMatch> match(
+                const std::unordered_map<std::string, std::vector<WritePortInfo>> &writesByReg) {
+                if (group.regSymbols.size() < 2 || group.regSymbols.size() != group.elementCount) return std::nullopt;
+                std::vector<const WritePortInfo *> writes;
+                for (const auto &reg : group.regSymbols) {
+                    auto it = writesByReg.find(reg);
+                    if (it == writesByReg.end() || it->second.size() != 1) return std::nullopt;
+                    const auto &w = it->second.front();
+                    if (!writes.empty() && (writes[0]->mask != w.mask || writes[0]->events != w.events ||
+                                             writes[0]->eventEdges != w.eventEdges)) return std::nullopt;
+                    writes.push_back(&w);
+                }
+                try {
+                    GuardPredicateSet first, second;
+                    collect(writes[0]->updateCond, first, 0); collect(writes[0]->nextValue, first, 0);
+                    collect(writes[1]->updateCond, second, 0); collect(writes[1]->nextValue, second, 0);
+                    for (auto v : first) if (second.contains(v)) shared.insert(v);
+                    row = group.storageRowOffset;
+                    const auto reference = describe(*writes.front());
+                    if (!sawBooleanMux) return std::nullopt;
+                    auto result = derive(reference);
+                    for (std::size_t i = 1; i < writes.size(); ++i) {
+                        row = group.storageRowOffset + i;
+                        if (describe(*writes[i]) != reference) return std::nullopt;
+                    }
+                    for (auto &family : result.regulars) {
+                        family.mask = writes[0]->mask;
+                        family.events = writes[0]->events;
+                        family.eventEdges = writes[0]->eventEdges;
+                    }
+                    // The original scalar ports are erased once for the group.
+                    for (auto w : writes) result.regulars.front().writes.push_back(*w);
+                    return result;
+                } catch (const Unsupported &) {
+                    return std::nullopt;
+                } catch (const Bdd::Limit &) {
+                    return std::nullopt;
+                }
+            }
+        };
+
         std::optional<TrueMergeCandidate> matchTrueMerge(
             const Graph &graph,
             const ValueUseIndex &uses,
@@ -4237,6 +4488,7 @@ namespace wolvrix::lib::transform
             const std::unordered_map<std::string, std::vector<WritePortInfo>> &writesByReg,
             bool allowNormalizedWrites,
             bool orderedWrites,
+            bool proveMuxWriteGuards,
             RegToMemProfile *profile = nullptr,
             GroupProfileContext *groupProfile = nullptr)
         {
@@ -4342,6 +4594,16 @@ namespace wolvrix::lib::transform
                     consolidatedMatch = std::move(normalized);
                 }
             }
+            bool provenMuxOrder = false;
+            if (proveMuxWriteGuards && orderedWrites && !consolidatedMatch && !regularMatch && groupProfile &&
+                groupProfile->consolidatedReject == "priority_guard")
+            {
+                consolidatedMatch = BooleanWriteMatcher(graph, group).match(writesByReg);
+                if (consolidatedMatch) {
+                    provenMuxOrder = true;
+                    groupProfile->normalizedResult = "boolean_mux_priority";
+                }
+            }
             if (profile != nullptr) profile->regularWriteMatchMs += elapsedMs(stageStart);
             if (consolidatedMatch)
             {
@@ -4396,7 +4658,8 @@ namespace wolvrix::lib::transform
             }
             stageStart = ProfileClock::now();
             TrueMergeCandidate candidate;
-            if (regulars.size() > 1)
+            if (provenMuxOrder) candidate.writeOrder = WriteOrder::MuxOrder;
+            else if (regulars.size() > 1)
             {
                 const bool complete = hasCompletePriorityOrder(graph, regulars);
                 if (complete)
@@ -4961,6 +5224,9 @@ namespace wolvrix::lib::transform
             {
                 const RegularWriteFamily &regular = candidate.regulars[regularIndex];
                 std::vector<ValueId> writeGuardTerms = regular.commonTerms;
+                for (ValueId term : regular.negatedTerms)
+                    writeGuardTerms.push_back(createUnaryOp(graph, OperationKind::kLogicNot, term, 1, false,
+                                                           "true_write_not", guardOps));
                 if (!orderedWrites || candidate.writeOrder != WriteOrder::ConflictRank)
                 {
                     for (const PriorityConflict &conflict : regular.conflicts)
@@ -5425,6 +5691,7 @@ namespace wolvrix::lib::transform
                                                         writesByReg,
                                                         options_.normalizeWriteConflicts,
                                                         options_.enableOrderedWrites,
+                                                        options_.proveMuxWriteGuards,
                                                         &profile,
                                                         &groupProfile);
                     if (trueCandidate)

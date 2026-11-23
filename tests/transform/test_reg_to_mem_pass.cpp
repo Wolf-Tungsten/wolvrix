@@ -3093,6 +3093,70 @@ namespace
         return 0;
     }
 
+    int testBooleanMuxWriteGuards()
+    {
+        for (unsigned scenario = 0; scenario < 4; ++scenario)
+        {
+            Design design = buildTrueMergeCompoundPriorityDesign();
+            Graph &graph = *design.findGraph("top");
+            const ValueId mask = addConstant(graph, "mask4_op", "mask4", 8, "8'h0f");
+            for (unsigned row = 0; row < 4; ++row)
+            {
+                const auto n = std::to_string(row);
+                const ValueId select = scenario == 2 && row == 2 ? graph.inputPortValue("high_lane")
+                                                                 : graph.inputPortValue("low_lane");
+                // Encode the low write as a Boolean mux, including an active low qualifier.
+                const ValueId low = addMux(graph, "choice_op" + n, "choice" + n, select,
+                                           graph.findValue("lane_zero"), graph.findValue("low_candidate" + n), 1);
+                graph.replaceOperand(graph.findOperation("low_next" + n + "_op"), 0, low);
+                graph.replaceOperand(graph.findOperation("update" + n + "_op"), 1, low);
+                graph.replaceOperand(graph.findOperation("write" + n), 2, mask);
+            }
+            RegToMemOptions options;
+            options.proveMuxWriteGuards = scenario != 0;
+            options.enableOrderedWrites = scenario != 3;
+            PassManager pm;
+            pm.addPass(std::make_unique<RegToMemPass>(options));
+            PassDiagnostics diags;
+            if (!pm.run(design, diags).success || diags.hasError()) return fail("Boolean mux proof pass failed");
+            const auto writes = opsOfKind(graph, OperationKind::kMemoryWritePort);
+            if (scenario != 1)
+            {
+                if (!writes.empty() || countKind(graph, OperationKind::kRegisterWritePort) != 4)
+                    return fail("unverified Boolean mux group changed");
+                continue;
+            }
+            if (writes.size() != 2) return fail("could not recover Boolean mux writers");
+            for (unsigned state = 0; state < 1024; ++state)
+            {
+                const unsigned hi = state & 7, lo = (state >> 3) & 7;
+                const bool he = state & 64, le = state & 128, hl = state & 256, ll = state & 512;
+                TestInputs inputs{{graph.inputPortValue("high_addr"),hi}, {graph.inputPortValue("low_addr"),lo},
+                                  {graph.inputPortValue("high_enable"),he}, {graph.inputPortValue("low_enable"),le},
+                                  {graph.inputPortValue("high_lane"),hl}, {graph.inputPortValue("low_lane"),ll},
+                                  {graph.inputPortValue("high_data"),7}, {graph.inputPortValue("low_data"),11}};
+                std::array<unsigned, 4> words{99,99,99,99};
+                for (int priority : {1,0}) for (auto id : writes)
+                {
+                    const auto port = graph.getOperation(id);
+                    if (getAttr<int64_t>(port, kMemoryWritePriorityAttr) != priority) continue;
+                    const auto in = port.operands();
+                    if (!evalWriteExpr(graph, in[0], inputs)) continue;
+                    auto &word = words.at(evalWriteExpr(graph, in[1], inputs));
+                    const unsigned m = evalWriteExpr(graph, in[3], inputs);
+                    word = (word & ~m) | (evalWriteExpr(graph, in[2], inputs) & m);
+                }
+                for (unsigned row = 0; row < words.size(); ++row)
+                {
+                    const unsigned expected = he && !hl && hi == row ? 0x67 :
+                                              le && !ll && lo == row ? 0x6b : 99;
+                    if (words[row] != expected) return fail("incorrect Boolean mux masked write");
+                }
+            }
+        }
+        return 0;
+    }
+
     int testSharedNegatedRowPredicate()
     {
         for (unsigned scenario = 0; scenario < 3; ++scenario)
@@ -3730,6 +3794,7 @@ int main()
         const int orderedResult = testExternalPriorityBlocker(true);
         const int unorderedResult = testExternalPriorityBlocker(false);
         if (orderedResult || unorderedResult) return 1;
+        if (const int rc = testBooleanMuxWriteGuards(); rc != 0) return rc;
         if (const int rc = testNormalizedReadAnchoredConflicts(); rc != 0)
         {
             return rc;

@@ -2725,6 +2725,10 @@ namespace wolvrix::lib::transform
                 {
                     options.normalizeWriteConflicts = true;
                 }
+                else if (arg == "-prove-mux-write-guards")
+                {
+                    options.proveMuxWriteGuards = true;
+                }
                 else if (arg == "-share-write-guards")
                 {
                     options.shareWriteGuards = true;

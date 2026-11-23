@@ -22,6 +22,7 @@ namespace wolvrix::lib::transform
         std::size_t minDecodedWriteAlternatives = 64;
         std::string groupReportPath;
         bool normalizeWriteConflicts = false;
+        bool proveMuxWriteGuards = false;
         bool shareWriteGuards = false;
     };
 

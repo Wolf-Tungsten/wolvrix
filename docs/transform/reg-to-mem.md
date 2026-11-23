@@ -33,6 +33,12 @@ If normalization still finds different common terms across rows, the matcher che
 
 The optional JSONL field `shared_predicate_retry` reports `matched` or the structural rejection reason for this extra attempt. A failure with details has its own `shared_reject_row`, `shared_reject_branch`, `shared_detail` and `shared_blockers` where available. The ordered-write decision appears in `normalized_match`.
 
+### Boolean mux write guards
+
+`prove_mux_write_guards=True` (native flag `-prove-mux-write-guards`) opts into a bounded two-state proof for groups rejected at a priority guard. It requires ordered writes and a single scalar write per row with matching masks and clock events. A reduced ordered binary decision diagram represents each address comparison as “address equals the current row” and other one-bit inputs by value identity. The first row supplies a candidate. With exactly one address matching, its write enable must reduce to a conjunction of literals and its active data must select a single payload. The union of these port hits must equal the original update enable. At each priority level the selected port must yield the original mux data for every remaining collision. Every subsequent row must have the same enable and payload conditions after substituting its own row number.
+
+For example, the low-priority port in `highHit ? highData : lowData` may be enabled by `lane ? 0 : (lowAddr == row && lowValid)`. A successful proof emits the low memory write with address `lowAddr`, enable `!lane && lowValid` and the array bounds check. A simultaneous high write wins. The report records `boolean_mux_priority` for a successful proof. Unsupported expressions and proof-budget exhaustion leave the group on its existing path.
+
 ### Shared write guards
 
 The opt-in pass argument `share_write_guards=True` (native flag `-share-write-guards`) shares pure operations created for regular write enables within one graph. After replacing reads, the pass compares operation kind, result width and signedness, literal and operand identities in producer order. Equality, logical AND and logical OR accept either operand order. Two recovered arrays can share an address-range check when their addresses and row ranges coincide. Each write retains its destination, data, mask, events and priority. The profile reports created and merged guard-operation counts before scheduling.

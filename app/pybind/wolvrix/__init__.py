@@ -656,6 +656,11 @@ def _compile_reg_to_mem_kwargs(named: dict[str, Any]) -> list[str]:
         raise ValueError("normalize_write_conflicts must be a boolean")
     if normalize:
         out.append("-normalize-write-conflicts")
+    prove_guards = _pop_named(local, "prove_mux_write_guards", False)
+    if not isinstance(prove_guards, bool):
+        raise ValueError("prove_mux_write_guards must be a boolean")
+    if prove_guards:
+        out.append("-prove-mux-write-guards")
     share = _pop_named(local, "share_write_guards", False)
     if not isinstance(share, bool):
         raise ValueError("share_write_guards must be a boolean")

@@ -60,6 +60,10 @@ class RegToMemOptionTest(unittest.TestCase):
         self.assertEqual(_compile_reg_to_mem_kwargs({"normalize_write_conflicts": False}), [])
         with self.assertRaisesRegex(ValueError, "normalize_write_conflicts"):
             _compile_reg_to_mem_kwargs({"normalize_write_conflicts": "false"})
+        self.assertEqual(_compile_reg_to_mem_kwargs({"prove_mux_write_guards": True}), ["-prove-mux-write-guards"])
+        self.assertEqual(_compile_reg_to_mem_kwargs({"prove_mux_write_guards": False}), [])
+        with self.assertRaisesRegex(ValueError, "prove_mux_write_guards"):
+            _compile_reg_to_mem_kwargs({"prove_mux_write_guards": "false"})
         self.assertEqual(_compile_run_pass("reg-to-mem", [], {
             "group_report": "my groups.jsonl", "min_decoded_write_alternatives": 1,
         }), ("reg-to-mem", ["-min-decoded-write-alternatives", "1", "-group-report", "my groups.jsonl"]))

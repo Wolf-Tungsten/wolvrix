@@ -4,6 +4,7 @@
 #include "core/grh.hpp"
 #include "core/transform.hpp"
 #include "ingest/node_attributes.hpp"
+#include "transform/node_evolution.hpp"
 #include "slang/util/SmallVector.h"
 
 #include <algorithm>
@@ -300,6 +301,7 @@ namespace wolvrix::lib::transform
             std::vector<int64_t> lines;
             std::vector<int64_t> inputOffsets{0}, outputOffsets{0}, inoutOffsets{0};
             std::vector<std::string> inputs, outputs, inouts;
+            std::vector<int64_t> semanticPorts;
         };
 
         struct GlobalInlinePlan
@@ -1354,6 +1356,11 @@ namespace wolvrix::lib::transform
                 bindings.inputOffsets.push_back(static_cast<int64_t>(bindings.inputs.size()));
                 bindings.outputOffsets.push_back(static_cast<int64_t>(bindings.outputs.size()));
                 bindings.inoutOffsets.push_back(static_cast<int64_t>(bindings.inouts.size()));
+                // These IDs are the relocated FIRRTL actual port Nodes.
+                // ABI adapters and inlined SV implementations can erase the
+                // physical instance while its named source boundary persists.
+                bindings.semanticPorts.insert(bindings.semanticPorts.end(),
+                    info.semanticPortNodes.begin(), info.semanticPortNodes.end());
             }
             std::unordered_map<wolvrix::lib::grh::SemanticId, wolvrix::lib::grh::SemanticId> portNodeMap;
             if (child->semanticTree() && !info.semanticPortNames.empty())
@@ -1665,6 +1672,7 @@ namespace wolvrix::lib::transform
                 const auto nameBytesBefore = target.semanticTree()->nameBytes();
                 const auto& sourceTree = *source.semanticTree();
                 auto& targetTree = *target.semanticTree();
+                auto* observer = target.semanticExchangeObserver();
                 targetTree.flatten();
                 semanticMap.resize(sourceTree.nodeCapacity());
                 const std::unordered_set<wolvrix::lib::grh::SemanticId> placeholders(
@@ -1684,8 +1692,10 @@ namespace wolvrix::lib::transform
                     const auto existing = targetTree.findNode(targetTree.root(), name);
                     if (!existing)
                     {
-                        const auto copied = targetTree.addNode(targetTree.root(), name);
+                        const auto copied = observer ? target.addSemanticNode({0, targetTree.root(), name, {}, {}}) :
+                            targetTree.addNode(targetTree.root(), name);
                         semanticMap[id] = copied;
+                        if (observer) observer->relocatedNode(source, id, copied, state.nodeInstancePath, false);
                         continue;
                     }
                     // Reuse only a known instance-port placeholder with an
@@ -1700,6 +1710,7 @@ namespace wolvrix::lib::transform
                         formal != portNodeMap.end() && sourceTree.operations(id).empty())
                     {
                         semanticMap[id] = existing;
+                        if (observer) observer->relocatedNode(source, id, existing, state.nodeInstancePath, true);
                         continue;
                     }
                     bool boundary = false;
@@ -1735,6 +1746,7 @@ namespace wolvrix::lib::transform
                     if (!boundary)
                         throw std::invalid_argument("Flatten semantic placeholder has no port mapping: " + name);
                     semanticMap[id] = existing;
+                    if (observer) observer->relocatedNode(source, id, existing, state.nodeInstancePath, true);
                 }
                 if (state.profile)
                 {
@@ -2584,6 +2596,8 @@ namespace wolvrix::lib::transform
             publish("firrtl.externalInstanceInputPorts", bindings.inputs);
             publish("firrtl.externalInstanceOutputPorts", bindings.outputs);
             publish("firrtl.externalInstanceInoutPorts", bindings.inouts);
+            if (!bindings.semanticPorts.empty())
+                publish("firrtl.externalInstanceSemanticPortNodes", bindings.semanticPorts);
         }
 
         bool hasXmrOps(const wolvrix::lib::grh::Graph &graph)
@@ -2719,6 +2733,9 @@ namespace wolvrix::lib::transform
         // Keep only the original root graph as the rollback image, before any
         // expansion or path edits. Source definitions stay alive until commit.
         auto checkpoint = top->checkpointMutation(editsSemantics);
+        SemanticNodeEvolution trace(*top, {}, id(), {}, true);
+        auto* observer = top->semanticExchangeObserver();
+        if (observer) trace.begin("relocate-hierarchy-nodes");
 
         const std::size_t numThreads = options_.numThreads ? options_.numThreads :
             std::max<std::size_t>(1, std::min<std::size_t>(10, std::thread::hardware_concurrency()));
@@ -2751,6 +2768,10 @@ namespace wolvrix::lib::transform
         if (auto* tree = top->semanticTree())
         {
             state.changed |= !tree->namesFlattened() || !tree->isFlat();
+            // Bulk topology and port relocation can change the dependencies
+            // of any existing root Node, including Nodes with names unchanged.
+            if (observer && editsSemantics)
+                for (const auto id : tree->nodeIds()) observer->touch(id, false);
             tree->flatten();
             for (const auto id : tree->nodeIds())
                 if (tree->findNode(tree->root(), tree->name(id)) != id)
@@ -2927,6 +2948,8 @@ namespace wolvrix::lib::transform
                 }
                 if (entry.first != topName && keepModules.find(entry.first) == keepModules.end())
                 {
+                    if (entry.second->semanticExchangeObserver())
+                        throw std::logic_error("finish the source module exchange before flattening: " + entry.first);
                     toDelete.push_back(entry.first);
                 }
             }
@@ -2942,6 +2965,7 @@ namespace wolvrix::lib::transform
         {
             nodeInventory.flush();
         }
+        trace.finish();
         checkpoint.commit();
         for (const auto& name : toDelete) design().deleteGraph(name);
         result.changed = state.changed;

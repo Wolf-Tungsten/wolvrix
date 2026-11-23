@@ -3,25 +3,32 @@
 #include "constant_state.hpp"
 #include "core/comb_array_update.hpp"
 #include "core/op_descriptor.hpp"
+#include "core/semantic_exchange.hpp"
+#include "core/state.hpp"
 #include "logic_eval.hpp"
 #include "transform/grhsim/ops.hpp"
 #include "grhsim/rewrite.hpp"
+#include "transform/node_evolution.hpp"
 #include "transform/verify.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <queue>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace wolvrix::lib::transform {
 namespace {
 
 using namespace grh;
+
+constexpr auto kFoldedMemoryRead = "firrtl.foldedMemoryRead";
 
 void requireWholeGrh(Graph& graph)
 {
@@ -78,7 +85,48 @@ bool isPureSystemFunction(const Graph& graph, OperationId op)
         grhsim::systemFunctionEffect(graph, op) == "pure";
 }
 
-bool makeConstant(Graph& graph, OperationId op, slang::SVInt bits, bool twoState)
+bool isNamedAssignment(const Graph& graph, OperationId op, ValueId result, bool twoState)
+{
+    if (!graph.semanticTree() || graph.opKind(op) != OperationKind::kAssign ||
+        graph.valueIsOutput(result) || graph.valueIsInout(result)) return false;
+    const auto operands = graph.opOperands(op);
+    if (operands.size() != 1 || !graph.sameValueType(operands.front(), result)) return false;
+    const auto input = operands.front();
+    const auto sources = graph.valueSemanticIds(input);
+    const auto targets = graph.valueSemanticIds(result);
+    if (sources.empty() || targets.empty()) return false;
+    if (twoState) {
+        const auto bits = grhsim::detail::constantBits(graph, input);
+        if (bits && bits->hasUnknown()) return false;
+    }
+    const auto references = graph.semanticBoundaryUsesForOperation(op);
+    return std::ranges::any_of(references, [&](const auto& use) {
+        return use.kind == "data" && use.value == input && use.operandIndex == 0 &&
+            use.source != use.target && std::ranges::find(sources, use.source) != sources.end() &&
+            std::ranges::find(targets, use.target) != targets.end();
+    });
+}
+
+bool forwardsNarrowedSlice(const Graph& graph, OperationId op, ValueId value)
+{
+    if (!graph.semanticTree()) return false;
+    while (op && graph.opKind(op) == OperationKind::kAssign) {
+        const auto operands = graph.opOperands(op);
+        if (operands.size() != 1) return false;
+        const auto input = operands.front();
+        if (grhsim::attribute<bool>(graph, op, kNarrowedSliceReference).value_or(false))
+            return !graph.valueSemanticIds(input).empty();
+        if (!graph.sameValueType(input, value) || !graph.valueSemanticIds(input).empty() ||
+            graph.valueIsInput(input) || graph.valueIsOutput(input) || graph.valueIsInout(input) ||
+            !graph.semanticBindingsForValue(input).empty()) return false;
+        value = input;
+        op = graph.valueDef(value);
+    }
+    return false;
+}
+
+bool makeConstant(Graph& graph, OperationId op, slang::SVInt bits, bool twoState,
+                  std::string_view reason)
 {
     const auto results = graph.opResults(op);
     if (results.size() != 1 || graph.valueType(results[0]) != ValueType::Logic) return false;
@@ -89,9 +137,22 @@ bool makeConstant(Graph& graph, OperationId op, slang::SVInt bits, bool twoState
     bits.setSigned(graph.valueSigned(result));
     bits = bits.resize(graph.valueWidth(result));
     if (twoState || graph.valueDomain(result) == LogicDomain::TwoState) bits.flattenUnknowns();
+    grhsim::detail::recordOperationRewrite(graph, op, reason, result);
+    grhsim::detail::recordOperandReplacement(graph, op, {}, reason);
     grhsim::detail::rewrite(graph, op, OperationKind::kConstant, {});
     graph.setAttr(op, "constValue", bits.toString(bits.hasUnknown() ? slang::LiteralBase::Binary :
         slang::LiteralBase::Hex, true, bits.getBitWidth()));
+    return true;
+}
+
+bool setConstantAssignment(Graph& graph, OperationId op, ValueId result, bool constant)
+{
+    constexpr auto attribute = "firrtl.constantAssignment";
+    if (static_cast<bool>(graph.opAttrRange(op).find(attribute)) == constant) return false;
+    grhsim::detail::recordOperationRewrite(graph, op,
+        constant ? "mark_constant_assignment" : "clear_constant_assignment", result);
+    if (constant) graph.setAttr(op, attribute, true);
+    else graph.eraseAttr(op, attribute);
     return true;
 }
 
@@ -137,6 +198,7 @@ struct Region {
 struct Fact {
     std::optional<slang::SVInt> whole;
     std::vector<Region> regions;
+    bool fromMemoryRead = false;
 };
 using Facts = std::vector<std::unique_ptr<Fact>>;
 
@@ -189,7 +251,39 @@ Fact projected(const Fact* source, int32_t begin, int32_t width)
 {
     Fact result;
     appendProjection(result.regions, source, begin, width, 0);
+    result.fromMemoryRead = source && source->fromMemoryRead;
     return result;
+}
+
+Fact partialBinaryFact(const slang::SVInt& bits)
+{
+    Fact result;
+    const auto width = static_cast<int32_t>(bits.getBitWidth());
+    for (int32_t begin = 0; begin < width;) {
+        while (begin < width && bits[begin].isUnknown()) ++begin;
+        if (begin == width) break;
+        int32_t end = begin + 1;
+        while (end < width && !bits[end].isUnknown()) ++end;
+        result.regions.push_back({begin, bits.slice(end - 1, begin)});
+        begin = end;
+    }
+    return result;
+}
+
+slang::SVInt binaryPattern(const Fact& source, int32_t width)
+{
+    if (source.whole) return *source.whole;
+    // Build the pattern from high to low. The X gaps represent varying
+    // bits, and are never emitted as HDL constants.
+    std::vector<slang::SVInt> pieces;
+    for (auto it = source.regions.rbegin(); it != source.regions.rend(); ++it) {
+        if (width > it->end())
+            pieces.push_back(slang::SVInt::createFillX(width - it->end(), false));
+        pieces.push_back(it->bits);
+        width = it->offset;
+    }
+    if (width) pieces.push_back(slang::SVInt::createFillX(width, false));
+    return slang::SVInt::concat(pieces);
 }
 
 void overwrite(Fact& target, int32_t begin, int32_t width, const Fact* source)
@@ -225,6 +319,14 @@ void finishFact(Fact& known, int32_t width)
     if (known.whole) known.regions.clear();
 }
 
+bool samePartialFact(const Fact& lhs, const Fact& rhs)
+{
+    return lhs.fromMemoryRead == rhs.fromMemoryRead &&
+        std::ranges::equal(lhs.regions, rhs.regions, [](const Region& left, const Region& right) {
+            return left.offset == right.offset && exactlyEqual(left.bits, right.bits);
+        });
+}
+
 std::optional<int32_t> arrayOffset(const Graph& graph, ValueId base,
                                   std::span<const ValueId> indices, const Facts& facts)
 {
@@ -240,6 +342,26 @@ std::optional<int32_t> arrayOffset(const Graph& graph, ValueId base,
         offset += static_cast<int64_t>(*index) * width;
     }
     return static_cast<int32_t>(offset);
+}
+
+std::optional<slang::SVInt> uniformArrayRead(const Graph& graph, std::span<const ValueId> args,
+                                            const Facts& facts, int32_t width, bool twoState)
+{
+    const auto* base = whole(facts, args[0]);
+    const auto shape = graph.valueShape(args[0]);
+    if (!base || args.size() != 2 || shape.empty() || whole(facts, args[1]) ||
+        (!twoState && graph.valueDomain(args[1]) != LogicDomain::TwoState) ||
+        graph.valueSigned(args[1])) return {};
+    const auto indexWidth = graph.valueWidth(args[1]);
+    if (indexWidth >= std::numeric_limits<uint64_t>::digits) return {};
+    const uint64_t reachable = uint64_t{1} << indexWidth;
+    if (reachable > static_cast<uint64_t>(shape.front())) return {};
+    const auto first = base->slice(width - 1, 0);
+    for (uint64_t index = 1; index < reachable; ++index) {
+        const auto offset = static_cast<int32_t>(index * width);
+        if (!exactlyEqual(first, base->slice(offset + width - 1, offset))) return {};
+    }
+    return first;
 }
 
 Fact arrayUpdate(const Graph& graph, OperationId op, const Facts& facts)
@@ -281,7 +403,7 @@ Fact arrayUpdate(const Graph& graph, OperationId op, const Facts& facts)
     return result;
 }
 
-bool selectOperand(Graph& graph, OperationId op, std::size_t slot)
+bool selectOperand(Graph& graph, OperationId op, std::size_t slot, std::string_view reason)
 {
     const auto args = graph.opOperands(op);
     const auto count = args.size();
@@ -289,10 +411,23 @@ bool selectOperand(Graph& graph, OperationId op, std::size_t slot)
     if (graph.valueWidth(chosen) != graph.valueWidth(graph.opResults(op)[0]) ||
         graph.valueType(chosen) != ValueType::Logic ||
         graph.valueDomain(chosen) != graph.valueDomain(graph.opResults(op)[0])) return false;
+    grhsim::detail::recordOperationRewrite(graph, op, reason, graph.opResults(op).front());
+    grhsim::detail::recordOperandSelection(graph, op, slot, reason);
     for (std::size_t index = count; index-- > 0;)
         if (index != slot) graph.eraseOperand(op, index);
     grhsim::detail::rewrite(graph, op, OperationKind::kAssign, std::array{chosen});
     return true;
+}
+
+ValueId assignmentSource(const Graph& graph, ValueId value)
+{
+    while (const auto op = graph.valueDef(value)) {
+        if (graph.opKind(op) != OperationKind::kAssign) break;
+        const auto operands = graph.opOperands(op);
+        if (operands.size() != 1 || !graph.sameValueType(operands[0], value)) break;
+        value = operands[0];
+    }
+    return value;
 }
 
 std::optional<std::size_t> binaryIdentityOperand(const Graph& graph, OperationKind kind,
@@ -306,13 +441,28 @@ std::optional<std::size_t> binaryIdentityOperand(const Graph& graph, OperationKi
             if (graph.valueDomain(arg) != LogicDomain::TwoState) return {};
 
     if (kind == OperationKind::kMux) {
-        if (args.size() != 3 || whole(facts, args[0]) || graph.valueWidth(result) != 1 ||
-            graph.valueSigned(result) || !graph.valueShape(result).empty() ||
-            !graph.sameValueType(result, args[0]) || !graph.sameValueType(result, args[1]) ||
-            !graph.sameValueType(result, args[2])) return {};
+        if (args.size() != 3 || whole(facts, args[0]) || graph.valueWidth(args[0]) != 1 ||
+            !graph.valueShape(result).empty() ||
+            !graph.sameValueType(result, args[1]) || !graph.sameValueType(result, args[2])) return {};
         const auto* yes = whole(facts, args[1]);
         const auto* no = whole(facts, args[2]);
+        // The same condition can also generate a replicated sign bit.
         if (yes && no && grhsim::detail::isOnes(*yes) && grhsim::detail::isZero(*no)) return 0;
+        if (graph.valueWidth(result) != 1 || graph.valueSigned(result) ||
+            !graph.sameValueType(result, args[0])) return {};
+        if (!yes || no || !grhsim::detail::isZero(*yes)) return {};
+
+        // FIRRTL when/else lowering can produce mux(mux(c, 0, 1), 0, c).
+        // Keep the outer arm's original operand and its RHS source slots.
+        const auto selector = graph.valueDef(assignmentSource(graph, args[0]));
+        if (!selector || graph.opKind(selector) != OperationKind::kMux) return {};
+        const auto inner = graph.opOperands(selector);
+        if (inner.size() != 3 || !graph.sameValueType(result, inner[0]) ||
+            !graph.sameValueType(result, inner[1]) || !graph.sameValueType(result, inner[2])) return {};
+        const auto* innerYes = whole(facts, inner[1]);
+        const auto* innerNo = whole(facts, inner[2]);
+        if (innerYes && innerNo && grhsim::detail::isZero(*innerYes) && grhsim::detail::isOnes(*innerNo) &&
+            assignmentSource(graph, inner[0]) == assignmentSource(graph, args[2])) return 2;
         return {};
     }
 
@@ -353,11 +503,27 @@ std::optional<slang::SVInt> partialScalar(const Graph& graph, OperationId op,
         if (kind == OperationKind::kLogicOr && exactlyEqual(bits->reductionOr(), slang::logic_t(1)))
             return slang::SVInt(1, 1, false);
     }
-    // Unsigned x < 0 is a GSIM partial fact only under binary semantics.
     const auto* right = whole(facts, args[1]);
-    if (binary && kind == OperationKind::kLt && !graph.valueSigned(args[0]) &&
-        !graph.valueSigned(args[1]) && right && grhsim::detail::isZero(*right))
-        return slang::SVInt(1, 0, false);
+    if (binary && !graph.valueSigned(args[0]) && !graph.valueSigned(args[1]) &&
+        right && !right->hasUnknown()) {
+        if (kind == OperationKind::kLt || kind == OperationKind::kGe) {
+            const auto leftWidth = graph.valueWidth(args[0]);
+            bool alwaysBelow = right->getBitWidth() > static_cast<uint32_t>(leftWidth) &&
+                static_cast<bool>(right->slice(right->getBitWidth() - 1, leftWidth).reductionOr());
+            if (!alwaysBelow) {
+                // Ingest can widen an array index before testing its bound.
+                // A known zero above the original index still limits its range.
+                const auto* left = fact(facts, args[0]);
+                if (left && !left->whole) {
+                    auto inverted = ~binaryPattern(*left, leftWidth);
+                    inverted.flattenUnknowns();
+                    alwaysBelow = static_cast<bool>((~inverted) < *right);
+                }
+            }
+            if (alwaysBelow || grhsim::detail::isZero(*right))
+                return slang::SVInt(1, alwaysBelow == (kind == OperationKind::kLt), false);
+        }
+    }
     if (binary && kind == OperationKind::kEq && !graph.valueSigned(args[0]) && !graph.valueSigned(args[1])) {
         for (std::size_t index = 0; index < 2; ++index)
             if (const auto* bits = whole(facts, args[index]); bits &&
@@ -370,7 +536,80 @@ std::optional<slang::SVInt> partialScalar(const Graph& graph, OperationId op,
     return {};
 }
 
-struct Counts { std::size_t folded = 0, selected = 0, state = 0; };
+struct Counts { std::size_t folded = 0, selected = 0, state = 0, constantAssignments = 0; };
+
+// The valid register samples the same predicate that enables the data writer.
+// On a cycle with valid=1, the two registers have just sampled together.
+class ValidQualifiedWrites {
+public:
+    explicit ValidQualifiedWrites(const Graph& graph) : graph_(graph) {
+        for (const auto op : graph.operations()) {
+            if (!isRegisterWritePortKind(graph.opKind(op))) continue;
+            const auto symbol = grhsim::attribute<std::string>(graph, op, "regSymbol");
+            if (!symbol) continue;
+            const auto state = graph.findOperation(*symbol);
+            const auto [at, inserted] = writers_.try_emplace(state, op);
+            if (!inserted) at->second = {};
+        }
+    }
+
+    bool writesOneWhenValid(ValueId valid, ValueId data, const Facts& facts) const {
+        const auto qualifier = writer(valid), payload = writer(data);
+        if (!qualifier || !payload || !startsAtZero(valid)) return false;
+        const auto q = graph_.opOperands(qualifier), p = graph_.opOperands(payload);
+        const auto* enabled = whole(facts, q[0]);
+        const auto* one = whole(facts, p[1]);
+        return enabled && grhsim::detail::isOnes(*enabled) && one && grhsim::detail::isOnes(*one) &&
+            graph_.valueWidth(q[1]) == 1 && graph_.valueWidth(p[0]) == 1 &&
+            assignmentSource(graph_, q[1]) == assignmentSource(graph_, p[0]) &&
+            assignmentSource(graph_, q[2]) == assignmentSource(graph_, p[2]);
+    }
+
+private:
+    OperationId state(ValueId read) const {
+        const auto op = graph_.valueDef(assignmentSource(graph_, read));
+        if (!op || graph_.opKind(op) != OperationKind::kRegisterReadPort) return {};
+        const auto symbol = grhsim::attribute<std::string>(graph_, op, "regSymbol");
+        return symbol ? graph_.findOperation(*symbol) : OperationId{};
+    }
+
+    OperationId writer(ValueId read) const {
+        if (graph_.valueWidth(read) != 1 || !graph_.valueShape(read).empty()) return {};
+        const auto found = writers_.find(state(read));
+        if (found == writers_.end() || !found->second) return {};
+        const auto op = found->second;
+        if (graph_.opKind(op) != OperationKind::kRegisterWritePort || graph_.opOperands(op).size() != 3 ||
+            firstEventOperandIndex(graph_, op) != 2 ||
+            grhsim::attribute<std::vector<std::string>>(graph_, op, "eventEdge") !=
+                std::vector<std::string>{"posedge"}) return {};
+        return op;
+    }
+
+    bool startsAtZero(ValueId valid) const {
+        const auto init = stateInitSpec(graph_, state(valid));
+        if (init.size() != 1 || init.front().kind != InitKind::Constant || init.front().random) return false;
+        auto bits = slang::SVInt::fromString(init.front().value).resize(1);
+        bits.flattenUnknowns();
+        return grhsim::detail::isZero(bits);
+    }
+
+    const Graph& graph_;
+    std::unordered_map<OperationId, OperationId, OperationIdHash> writers_;
+};
+
+bool simplifyValidMux(Graph& graph, OperationId op, const Facts& facts, const ValidQualifiedWrites& writes)
+{
+    if (graph.opKind(op) != OperationKind::kMux) return false;
+    const auto args = graph.opOperands(op), results = graph.opResults(op);
+    if (args.size() != 3 || results.size() != 1) return false;
+    const auto result = results.front();
+    if (graph.valueWidth(result) != 1 || !graph.sameValueType(result, args[0]) ||
+        !graph.sameValueType(result, args[1]) || !graph.sameValueType(result, args[2])) return false;
+    const auto* fallback = whole(facts, args[2]);
+    return fallback && grhsim::detail::isZero(*fallback) &&
+        writes.writesOneWhenValid(args[0], args[1], facts) &&
+        selectOperand(graph, op, 0, "valid_qualified_mux");
+}
 
 bool propagate(Graph& graph, OperationId op, bool twoState, Facts& facts, Counts& counts)
 {
@@ -387,6 +626,7 @@ bool propagate(Graph& graph, OperationId op, bool twoState, Facts& facts, Counts
         if (previous) return false;
         known.whole = grhsim::detail::constantBits(graph, result);
         if (known.whole && twoState) known.whole->flattenUnknowns();
+        known.fromMemoryRead = grhsim::attribute<bool>(graph, op, kFoldedMemoryRead).value_or(false);
         if (known.whole) previous = std::make_unique<Fact>(std::move(known));
         return previous != nullptr;
     }
@@ -394,10 +634,22 @@ bool propagate(Graph& graph, OperationId op, bool twoState, Facts& facts, Counts
     if ((!isFoldable(kind) && !pureFunction) ||
         (operationEffect(graph, op) != OpEffect::Pure && !pureFunction)) return false;
     auto args = graph.opOperands(op);
-    if (const auto slot = binaryIdentityOperand(graph, kind, result, args, facts, twoState);
-        slot && selectOperand(graph, op, *slot)) {
-        ++counts.selected;
-        kind = OperationKind::kAssign;
+    if (const auto slot = binaryIdentityOperand(graph, kind, result, args, facts, twoState)) {
+        if (kind == OperationKind::kMux && *slot == 0 && width > 1) {
+            const auto selector = args[0];
+            constexpr std::string_view reason = "mux_selector_replication";
+            grhsim::detail::recordOperationRewrite(graph, op, reason, result);
+            grhsim::detail::recordOperandSelection(graph, op, 0, reason);
+            graph.eraseOperand(op, 2);
+            graph.eraseOperand(op, 1);
+            grhsim::detail::rewrite(graph, op, OperationKind::kReplicate, std::array{selector});
+            graph.setAttr(op, "rep", static_cast<int64_t>(width));
+            ++counts.selected;
+            kind = OperationKind::kReplicate;
+        } else if (selectOperand(graph, op, *slot, "identity_operand")) {
+            ++counts.selected;
+            kind = OperationKind::kAssign;
+        }
         args = graph.opOperands(op);
     }
     if (kind == OperationKind::kMux && args.size() == 3) {
@@ -417,6 +669,8 @@ bool propagate(Graph& graph, OperationId op, bool twoState, Facts& facts, Counts
         if (chosen) {
             if (const auto* selected = whole(facts, args[*chosen])) {
                 known.whole = *selected;
+                known.fromMemoryRead = fact(facts, args[*chosen])->fromMemoryRead ||
+                    (!selector && args[1] != args[2] && fact(facts, args[2])->fromMemoryRead);
                 // Match conditional evaluation before result conversion:
                 // first equalize arm widths with their common signedness,
                 // then apply the result's own sign/width normalization.
@@ -426,10 +680,28 @@ bool propagate(Graph& graph, OperationId op, bool twoState, Facts& facts, Counts
                         graph.valueSigned(args[1]) && graph.valueSigned(args[2]));
                 known.whole->setSigned(graph.valueSigned(result));
                 *known.whole = known.whole->resize(width);
-            } else if (selectOperand(graph, op, *chosen)) {
+            } else if (selectOperand(graph, op, *chosen,
+                                     selector ? "constant_mux_selector" : "equal_mux_arms")) {
                 ++counts.selected;
                 kind = OperationKind::kAssign;
                 args = graph.opOperands(op);
+            }
+        } else if (twoState && !selector) {
+            const auto* left = fact(facts, args[1]);
+            const auto* right = fact(facts, args[2]);
+            if (left && right && (!left->whole || !right->whole)) {
+                const auto commonWidth = std::max(graph.valueWidth(args[1]), graph.valueWidth(args[2]));
+                const bool bothSigned = graph.valueSigned(args[1]) && graph.valueSigned(args[2]);
+                const auto arm = [&](const Fact& source, ValueId value) {
+                    auto bits = binaryPattern(source, graph.valueWidth(value));
+                    return bits.getBitWidth() < static_cast<uint32_t>(commonWidth) ?
+                        bits.extend(commonWidth, bothSigned) : bits;
+                };
+                auto common = slang::SVInt::conditional(slang::SVInt::createFillX(1, false),
+                    arm(*left, args[1]), arm(*right, args[2]));
+                common.setSigned(graph.valueSigned(result));
+                known = partialBinaryFact(common.resize(width));
+                known.fromMemoryRead = left->fromMemoryRead || right->fromMemoryRead;
             }
         }
     }
@@ -448,8 +720,10 @@ bool propagate(Graph& graph, OperationId op, bool twoState, Facts& facts, Counts
             known.whole = evaluateCombArrayUpdate(graph, op, operands);
         else known.whole = detail::evaluateLogicOperation(graph, op, operands, kind);
     }
-    if (!known.whole) known.whole = partialScalar(graph, op, facts, twoState);
-    if (!known.whole) {
+    if (!known.whole && kind == OperationKind::kSliceArray && args.size() == 2 && !validArrayRead)
+        known.whole = uniformArrayRead(graph, args, facts, width, twoState);
+    if (!known.whole && known.regions.empty()) known.whole = partialScalar(graph, op, facts, twoState);
+    if (!known.whole && known.regions.empty()) {
         if (kind == OperationKind::kCombArrayUpdate) known = arrayUpdate(graph, op, facts);
         else if (kind == OperationKind::kAssign && args.size() == 1 && graph.valueWidth(args[0]) == width)
             known = projected(fact(facts, args[0]), 0, width);
@@ -476,7 +750,24 @@ bool propagate(Graph& graph, OperationId op, bool twoState, Facts& facts, Counts
         known.whole->setSigned(graph.valueSigned(result));
         *known.whole = known.whole->resize(width);
         if (twoState || graph.valueDomain(result) == LogicDomain::TwoState) known.whole->flattenUnknowns();
-        if (makeConstant(graph, op, *known.whole, twoState)) ++counts.folded;
+        if (kind == OperationKind::kAssign && args.size() == 1 && graph.sameValueType(args.front(), result)) {
+            const auto* source = fact(facts, args.front());
+            known.fromMemoryRead = source && source->fromMemoryRead;
+        }
+        if (kind == OperationKind::kAssign && forwardsNarrowedSlice(graph, op, result)) {
+            // Publish the constant fact while retaining the reference created by
+            // UsedBits. Folding it here would orphan the named slice source.
+            if (setConstantAssignment(graph, op, result, false)) ++counts.constantAssignments;
+        } else if (isNamedAssignment(graph, op, result, twoState)) {
+            // GSIM keeps the memory read as a named reference. GRH can fold
+            // the read while preserving equal-type forwarding for AliasAnalysis.
+            if (setConstantAssignment(graph, op, result, !known.fromMemoryRead)) ++counts.constantAssignments;
+        } else if (makeConstant(graph, op, *known.whole, twoState, "fold_constant_result")) {
+            if (known.fromMemoryRead) graph.setAttr(op, kFoldedMemoryRead, true);
+            ++counts.folded;
+        }
+    } else if (kind == OperationKind::kAssign && setConstantAssignment(graph, op, result, false)) {
+        ++counts.constantAssignments;
     }
     const bool hadFact = previous != nullptr;
     if (known.whole || !known.regions.empty()) previous = std::make_unique<Fact>(std::move(known));
@@ -492,6 +783,9 @@ Counts analyze(Graph& graph, bool twoState)
     for (const auto value : graph.values()) lastValue = std::max(lastValue, value.index);
     Facts facts(static_cast<std::size_t>(lastValue) + 1);
     for (const auto op : order) propagate(graph, op, twoState, facts, counts);
+    // State writer data may appear later than a mux in the combinational order.
+    std::optional<ValidQualifiedWrites> qualifiedWrites;
+    if (twoState) qualifiedWrites.emplace(graph);
 
     std::vector<std::size_t> rank;
     std::vector<bool> pending;
@@ -504,15 +798,26 @@ Counts analyze(Graph& graph, bool twoState)
             work.push(index);
         }
     };
+    bool checkQualified = twoState;
     while (true) {
-        const auto states = detail::findConstantStateReads(graph, twoState);
+        const auto states = detail::findConstantStateReads(graph, twoState, true);
         std::size_t changed = 0;
         for (const auto& state : states) {
             if (graph.opKind(state.operation) == OperationKind::kConstant) continue;
-            if (!makeConstant(graph, state.operation, state.bits, twoState)) continue;
             const auto result = graph.opResults(state.operation).front();
-            facts[result.index].reset();
-            propagate(graph, state.operation, twoState, facts, counts);
+            if (state.bits.hasUnknown()) {
+                auto known = partialBinaryFact(state.bits);
+                known.fromMemoryRead = state.fromFirrtlMemory;
+                const auto* previous = fact(facts, result);
+                if (previous && samePartialFact(*previous, known)) continue;
+                facts[result.index] = std::make_unique<Fact>(std::move(known));
+            } else {
+                if (!makeConstant(graph, state.operation, state.bits, twoState, "fold_constant_state_read")) continue;
+                if (state.fromFirrtlMemory) graph.setAttr(state.operation, kFoldedMemoryRead, true);
+                facts[result.index].reset();
+                propagate(graph, state.operation, twoState, facts, counts);
+                ++counts.state;
+            }
             if (rank.empty()) {
                 uint32_t lastOperation = 0;
                 for (const auto op : order) lastOperation = std::max(lastOperation, op.index);
@@ -522,7 +827,15 @@ Counts analyze(Graph& graph, bool twoState)
             }
             enqueueUsers(result);
             ++changed;
-            ++counts.state;
+        }
+        if (!changed && checkQualified) {
+            checkQualified = false;
+            for (const auto op : order) {
+                if (!simplifyValidMux(graph, op, facts, *qualifiedWrites)) continue;
+                ++counts.selected;
+                propagate(graph, op, twoState, facts, counts);
+                ++changed;
+            }
         }
         if (!changed) break;
         // Rewrites only remove operands, so the original topological order
@@ -567,9 +880,13 @@ PassResult ConstantAnalysisPass::run()
         }();
         requireWholeGrh(graph);
         verifyWhole(graph);
+        SemanticNodeEvolution evolution(graph, {}, id(), {}, true);
+        evolution.begin("constant-propagation");
         const auto counts = analyze(graph, options_.twoState);
-        result.changed = counts.folded != 0 || counts.selected != 0 || counts.state != 0;
+        result.changed = counts.folded != 0 || counts.selected != 0 || counts.state != 0 ||
+            counts.constantAssignments != 0;
         verifyWhole(graph);
+        evolution.finish();
         const auto summary = "folded=" + std::to_string(counts.folded) +
             " selected=" + std::to_string(counts.selected) + " state=" + std::to_string(counts.state) +
             " operations=" + std::to_string(graph.operations().size());

@@ -409,6 +409,8 @@ public:
     virtual void abort() noexcept = 0;
     virtual void boundary(std::string_view stage, std::string_view pass) = 0;
     virtual void lineage(SemanticId before, SemanticId after, std::span<const int64_t> coordinates = {}) = 0;
+    virtual void nodeMerged(SemanticId, SemanticId) {}
+    virtual void relocatedNode(const Graph&, SemanticId, SemanticId, std::span<const std::string>, bool) {}
     virtual void decision(SemanticId, std::string_view, std::string_view,
                           std::span<const SemanticId> = {}, std::optional<uint64_t> = {},
                           std::optional<uint64_t> = {}, SemanticDecisionWitness = {},
@@ -1519,6 +1521,7 @@ public:
     SemanticNodeState semanticNodeState(SemanticId id) const;
     std::span<const SemanticBoundaryUse> semanticBoundaryUses() const noexcept { return semanticBoundaryUses_; }
     std::span<const std::size_t> semanticBoundaryUseIndicesForNode(SemanticId target) const;
+    std::span<const std::size_t> semanticBoundaryUseIndicesForSource(SemanticId source) const;
     // Borrowed rows for a value index; filter the full ValueId when consuming.
     // Graph mutations may invalidate the span.
     std::span<const std::size_t> semanticBoundaryUseIndicesForValue(ValueId value) const;

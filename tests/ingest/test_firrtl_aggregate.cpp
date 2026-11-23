@@ -453,6 +453,150 @@ void conditionalElementDependencies() {
     requireCycleRejectedAfterFlatten(cycle,
         "conditional partial connect hid a real dependency on its own destination");
 }
+
+void conditionalInvalidate() {
+    constexpr auto body = R"FIR(    input select : UInt<1>
+    input ready : UInt<1>
+    input req : {vaddr : UInt<8>, data : SInt<8>}
+    output payload : {valid : UInt<1>, vaddr : UInt<8>, data : SInt<8>, lateVaddr : UInt<8>, lateZero : UInt<8>}
+    output fire : UInt<1>
+    output zeroDefault : UInt<8>
+    output invalidDefault : UInt<8>
+    output overwritten : UInt<8>
+    output allInvalid : UInt<8>
+    connect payload.valid, UInt<1>(0)
+    invalidate payload.vaddr
+    invalidate payload.data
+    when select :
+      connect payload.valid, UInt<1>(1)
+      invalidate payload.vaddr
+      connect payload.vaddr, req.vaddr
+      connect payload.data, req.data
+      connect payload.lateVaddr, req.vaddr
+      connect payload.lateZero, req.vaddr
+    else :
+      invalidate payload.lateVaddr
+      invalidate payload.lateZero
+      connect payload.lateZero, UInt<8>(0)
+    connect fire, and(payload.valid, ready)
+    connect zeroDefault, UInt<8>(0)
+    when select : connect zeroDefault, req.vaddr
+    connect invalidDefault, req.vaddr
+    when select : invalidate invalidDefault
+    invalidate overwritten
+    when select :
+      connect overwritten, req.vaddr
+    else :
+      connect overwritten, UInt<8>(7)
+    invalidate allInvalid
+    when select : invalidate allInvalid
+)FIR";
+    for (const auto policy : {ingest::FirrtlInvalidPolicy::Unknown, ingest::FirrtlInvalidPolicy::Zero}) {
+        auto result = text("conditional-invalidate", body, policy);
+        require(result.success(), diagnostics(result));
+        auto& graph = *result.design->findGraph("top");
+        node::requireValid(graph);
+        const auto vaddr = graph.inputPortValue("req__DOT__vaddr");
+        for (const auto name : {"payload__DOT__vaddr", "payload__DOT__lateVaddr"}) {
+            const auto assignment = graph.valueDef(graph.outputPortValue(name));
+            require(graph.opKind(assignment) == OperationKind::kAssign && graph.opOperands(assignment)[0] == vaddr,
+                    std::string(name) + " did not directly connect across an explicit invalid branch");
+            const auto references = graph.semanticBoundaryUsesForOperation(assignment);
+            require(references.size() == 1 && references.front().value == vaddr &&
+                    references.front().operandIndex == 0, "direct connection lost its named source");
+        }
+        const auto fallback = graph.valueDef(graph.opOperands(graph.valueDef(graph.outputPortValue("allInvalid")))[0]);
+        require(graph.opKind(fallback) == OperationKind::kConstant &&
+                std::get<std::string>(*graph.getOperation(fallback).attr("constValue")) ==
+                    (policy == ingest::FirrtlInvalidPolicy::Unknown ? "8'bx" : "8'b0"),
+                "fully invalid output lost its selected fallback");
+        Oracle oracle(graph);
+        for (unsigned select : {0u, 1u}) for (unsigned ready : {0u, 1u}) {
+            const std::map<std::string, uint64_t> inputs{
+                {"select", select}, {"ready", ready}, {"req__DOT__vaddr", 0x35}, {"req__DOT__data", 0xf1}};
+            require(oracle.output("payload__DOT__vaddr", inputs) == 0x35 &&
+                    oracle.output("payload__DOT__data", inputs) == 0xf1 &&
+                    oracle.output("invalidDefault", inputs) == 0x35,
+                    "conditional invalidate selected the wrong data");
+            require(oracle.output("fire", inputs) == (select && ready) &&
+                    oracle.output("zeroDefault", inputs) == (select ? 0x35u : 0u) &&
+                    oracle.output("payload__DOT__lateZero", inputs) == (select ? 0x35u : 0u) &&
+                    oracle.output("overwritten", inputs) == (select ? 0x35u : 7u),
+                    "invalidate affected a handshake or a defined branch");
+        }
+    }
+}
+void conditionalArrayInvalidate() {
+    constexpr auto body = R"FIR(    input refill : UInt<1>
+    input overwrite : UInt<1>
+    input index : UInt<2>
+    input value : UInt<2>
+    input other : UInt<2>
+    input row : UInt<2>[2]
+    output values : UInt<2>[2][4]
+    output mixed : UInt<2>[2][4]
+    output invalidOnly : UInt<2>[2]
+    output late : {last : UInt<2>, denied : UInt<2>}[2]
+    when refill :
+      connect late[0].last, value
+      connect late[0].denied, value
+    else :
+      invalidate late[0].last
+      connect late[0].denied, UInt<2>(0)
+    when overwrite :
+      connect late[1].last, other
+      connect late[1].denied, other
+    else :
+      invalidate late[1].last
+      connect late[1].denied, UInt<2>(0)
+    invalidate values
+    connect values[3][0], UInt<2>(0)
+    invalidate values[3][1]
+    when refill : connect values[3][1], value
+    when overwrite : connect values[3], row
+    invalidate mixed
+    when refill : connect mixed[3][1], value
+    when overwrite : connect mixed[index], row
+    when refill : connect mixed[3][0], value
+    invalidate invalidOnly
+    when refill : invalidate invalidOnly[1]
+)FIR";
+    for (const auto policy : {ingest::FirrtlInvalidPolicy::Unknown, ingest::FirrtlInvalidPolicy::Zero}) {
+        auto result = unannotatedText("conditional-array-invalidate", body, policy);
+        require(result.success(), diagnostics(result));
+        valid(*result.design);
+        const auto& graph = *result.design->findGraph("top");
+        const auto fallback = graph.valueDef(graph.opOperands(graph.valueDef(graph.outputPortValue("invalidOnly")))[0]);
+        require(graph.opKind(fallback) == OperationKind::kAssign, "invalid array lost its packed type view");
+        const auto packed = graph.valueDef(graph.opOperands(fallback)[0]);
+        require(graph.opKind(packed) == OperationKind::kConcat, "array invalidate lost its separate fallback pieces");
+        const auto high = graph.valueDef(graph.opOperands(packed)[0]);
+        require(graph.opKind(high) == OperationKind::kConstant &&
+                std::get<std::string>(*graph.getOperation(high).attr("constValue")) ==
+                    (policy == ingest::FirrtlInvalidPolicy::Unknown ? "2'bx" : "2'b0"),
+                "fully invalid array element lost its selected fallback");
+        Oracle oracle(graph);
+        const unsigned value = 3, row = 9;
+        for (unsigned flags = 0; flags < 4; ++flags) for (unsigned index = 0; index < 4; ++index) {
+            const bool refill = flags & 1, overwrite = flags & 2;
+            const std::map<std::string, uint64_t> inputs{
+                {"refill", refill}, {"overwrite", overwrite}, {"index", index},
+                {"value", value}, {"other", 2}, {"row", row}};
+            unsigned expectedMixed = value << 14;
+            if (overwrite) {
+                const auto shift = index * 4;
+                expectedMixed = (expectedMixed & ~(15u << shift)) | (row << shift);
+            }
+            if (refill) expectedMixed = (expectedMixed & ~(3u << 12)) | (value << 12);
+            require(oracle.output("values", inputs) == ((overwrite ? row : value << 2) << 12) &&
+                    oracle.output("mixed", inputs) == expectedMixed,
+                    "array invalidate changed an adjacent zero, a defined overwrite, or dynamic write priority");
+            require(oracle.output("late__DOT__last", inputs) == (2u << 2 | value) &&
+                    oracle.output("late__DOT__denied", inputs) == ((overwrite ? 2u : 0u) << 2 | (refill ? value : 0u)),
+                    "late array invalidation retained a fallback or changed an explicit zero branch");
+        }
+    }
+}
 void guardedPieceRanges() {
     auto result = unannotatedText("guarded-piece-ranges", R"FIR(    input initial : SInt<4>[2][3]
     input row : SInt<4>[2]
@@ -573,6 +717,8 @@ int main() {
         stage("inferredAlias", inferredAlias);
         stage("elementDependencies", elementDependencies);
         stage("conditionalElementDependencies", conditionalElementDependencies);
+        stage("conditionalInvalidate", conditionalInvalidate);
+        stage("conditionalArrayInvalidate", conditionalArrayInvalidate);
         stage("guardedPieceRanges", guardedPieceRanges);
         stage("mixedStaticDynamicPieceRanges", mixedStaticDynamicPieceRanges);
         return 0;

@@ -191,10 +191,16 @@ namespace wolvrix::app::pybind
                 &sessionObjects, &name, &designKey, &passArgsObject, &keepDeclared, &logLevelText,
                 &timingPath, &eventPath, &runId, &logicalInstance)) return nullptr;
         const std::string_view passName(name);
-        const bool constant = passName == "constant-analysis";
-        if ((!constant && passName != "dead-code-elim") || !logicalInstance ||
-            std::string_view(logicalInstance) != (constant ? "constant-analysis#0" : "dead-code-elim#2")) {
-            PyErr_SetString(PyExc_ValueError, "native F33 batch pass and logical instance do not match");
+        const std::string_view logical = logicalInstance ? logicalInstance : "";
+        const char* boundary = nullptr;
+        if (passName == "constant-analysis" && logical == "constant-analysis#0") boundary = "Q0";
+        if (passName == "dead-code-elim" && logical == "dead-code-elim#2") boundary = "Q1";
+        if (passName == "alias-analysis" && logical == "alias-analysis#0") boundary = "R0";
+        if (passName == "pattern-detect" && logical == "pattern-detect#0") boundary = "R1";
+        if (passName == "common-expr" && logical == "common-expr#0") boundary = "R2";
+        if (passName == "dead-code-elim" && logical == "dead-code-elim#3") boundary = "R3";
+        if (!boundary) {
+            PyErr_SetString(PyExc_ValueError, "native batch pass and logical instance do not match");
             return nullptr;
         }
         if (!*designKey || !timingPath || !*timingPath || !eventPath || !*eventPath || !runId || !*runId ||
@@ -263,7 +269,7 @@ namespace wolvrix::app::pybind
             const auto event = [&](const char* kind, double at, double wall) {
                 events << std::setprecision(17) << "{\"engine\":\"grh\",\"run_id\":" << jsonQuote(runId)
                        << ",\"logical_instance\":" << jsonQuote(logicalInstance)
-                       << ",\"input_boundary\":\"" << (constant ? "Q0" : "Q1")
+                       << ",\"input_boundary\":\"" << boundary
                        << "\",\"batch_count\":" << count << ",\"event\":" << jsonQuote(kind)
                        << ",\"monotonic_s\":" << at;
                 if (std::string_view(kind) == "end") events << ",\"wall_s\":" << wall;

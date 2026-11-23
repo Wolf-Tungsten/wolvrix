@@ -4,6 +4,7 @@
 #include "core/state.hpp"
 #include "core/transform.hpp"
 #include "ingest/firrtl.hpp"
+#include "transform/alias_analysis.hpp"
 #include "transform/dead_code_elim.hpp"
 #include "transform/grhsim/used-bits.hpp"
 #include "transform/split_nodes.hpp"
@@ -997,6 +998,135 @@ void sharedSourceWitnesses(bool forwarding, bool arrayUpdate = false, bool expli
     compare(*reference.findGraph("top"), f.graph, samples);
 }
 
+void namedAliasSourceDemand(int32_t offset = 0)
+{
+    Fixture f(true);
+    const auto high = f.input("high", 8);
+    const auto low = f.input("low", 24 + offset);
+    const auto packed = f.compute(OperationKind::kConcat, f.type(32 + offset), std::array{high, low});
+    const auto packedNode = f.own("packed", packed);
+    auto source = packed;
+    if (offset) {
+        source = f.compute(OperationKind::kSliceStatic, f.type(32), std::array{packed});
+        f.graph.setAttr(f.graph.valueDef(source), "sliceStart", int64_t(offset));
+        f.graph.setAttr(f.graph.valueDef(source), "sliceEnd", int64_t(31 + offset));
+    }
+    const auto alias = f.compute(OperationKind::kAssign, f.type(32), std::array{source});
+    const auto aliasNode = f.own("alias", alias);
+    f.graph.addSemanticBoundaryUse({packedNode, aliasNode, packed,
+        offset ? f.graph.valueDef(source) : f.graph.valueDef(alias), 0, "data"});
+    const auto whole = f.compute(OperationKind::kAssign, f.type(32 + offset), std::array{packed});
+    const auto wholeNode = f.own("whole", whole);
+    f.graph.addSemanticBoundaryUse({packedNode, wholeNode, packed, f.graph.valueDef(whole), 0, "data"});
+    f.graph.bindOutputPort("whole", whole);
+    f.slice("selected", alias, 24, 8);
+
+    const auto before = f.design.clone();
+    run(f);
+    const auto& tree = *f.graph.semanticTree();
+    const auto aliasChild = tree.findNode(tree.root(), "alias$31_24");
+    const auto sourceChild = tree.findNode(tree.root(),
+        "packed$" + std::to_string(31 + offset) + "_" + std::to_string(24 + offset));
+    require(aliasChild && sourceChild && !tree.contains(packedNode), "named alias demand did not split its source");
+    const auto definition = f.graph.valueDef(f.graph.semanticNodeAnchors(aliasChild).front());
+    const auto operands = f.graph.opOperands(definition);
+    require(f.graph.opKind(definition) == OperationKind::kAssign && operands.size() == 1 &&
+            semanticRhsSource(f.graph, aliasChild, definition, operands.front()).name == sourceChild,
+        "alias child did not directly reference its matching source child");
+
+    PassManager manager;
+    manager.addPass(std::make_unique<AliasAnalysisPass>());
+    PassDiagnostics diagnostics;
+    require(manager.run(f.design, diagnostics).success && !tree.contains(aliasChild) && tree.contains(sourceChild),
+        "AliasAnalysis did not retire the alias child into its source child");
+    require(f.graph.validateSemanticTree().empty() && f.graph.validateSemanticBindings().empty(),
+        "named alias source split left invalid semantic metadata");
+    compare(*before.findGraph("top"), f.graph, {{{"high", 0x81}, {"low", 0x123456}},
+        {{"high", 0xfe}, {"low", 0xabcdef}}});
+}
+
+void nestedSliceUsesMatchingChild()
+{
+    Fixture f(true);
+    const auto high = f.input("high", 8);
+    const auto low = f.input("low", 24);
+    const auto source = f.compute(OperationKind::kConcat, f.type(32), std::array{high, low});
+    const auto sourceNode = f.own("source", source);
+    f.slice("direct", source, 24, 8);
+    const auto inner = f.compute(OperationKind::kSliceStatic, f.type(10), std::array{source});
+    const auto innerOp = f.graph.valueDef(inner);
+    f.graph.setAttr(innerOp, "sliceStart", int64_t(22));
+    f.graph.setAttr(innerOp, "sliceEnd", int64_t(31));
+    const auto bridge = f.compute(OperationKind::kAssign, f.type(10), std::array{inner});
+    const auto selected = f.compute(OperationKind::kSliceStatic, f.type(8), std::array{bridge});
+    const auto selectedOp = f.graph.valueDef(selected);
+    f.graph.setAttr(selectedOp, "sliceStart", int64_t(2));
+    f.graph.setAttr(selectedOp, "sliceEnd", int64_t(9));
+    const auto selectedNode = f.own("selected", selected, {innerOp, f.graph.valueDef(bridge), selectedOp});
+    f.graph.addSemanticBoundaryUse({sourceNode, selectedNode, source, innerOp, 0, "data"});
+    f.graph.bindOutputPort("out", f.compute(OperationKind::kNot, f.type(8), std::array{selected}));
+
+    const auto before = f.design.clone();
+    run(f);
+    const auto& tree = *f.graph.semanticTree();
+    const auto child = tree.findNode(tree.root(), "source$31_24");
+    require(child && !tree.contains(sourceNode), "nested selection source did not split");
+    const auto operand = f.graph.opOperands(selectedOp).front();
+    require(f.graph.opKind(selectedOp) == OperationKind::kAssign &&
+            semanticRhsSource(f.graph, selectedNode, selectedOp, operand).name == child &&
+            singleSemanticRhsPredecessors(f.graph, std::array{selectedNode}) == std::vector{child},
+        "nested projection did not retain only its matching child dependency");
+    PassManager manager;
+    manager.addPass(std::make_unique<AliasAnalysisPass>());
+    PassDiagnostics diagnostics;
+    require(manager.run(f.design, diagnostics).success && !tree.contains(selectedNode),
+        "AliasAnalysis did not retire the nested projection");
+    compare(*before.findGraph("top"), f.graph, {{{"high", 0x81}, {"low", 0x123456}},
+        {{"high", 0xfe}, {"low", 0xabcdef}}});
+}
+
+void nestedRegisterSliceUsesMatchingChild()
+{
+    Fixture f(true);
+    const auto declaration = f.graph.createOperation(OperationKind::kRegister, f.graph.internSymbol("state"));
+    setStateLogicalType(f.graph, declaration, f.type(16));
+    setStateInitSpec(f.graph, declaration, {{InitKind::Constant, "16'ha5f0"}});
+    const auto read = f.compute(OperationKind::kRegisterReadPort, f.type(16), {});
+    f.graph.setAttr(f.graph.valueDef(read), "regSymbol", std::string("state"));
+    const auto state = f.own("state", read, {declaration, f.graph.valueDef(read)});
+    f.own("currentStatus", read);
+    f.slice("high", read, 8, 8, state);
+    f.slice("low", read, 0, 8, state);
+
+    const auto inner = f.compute(OperationKind::kSliceStatic, f.type(8), std::array{read});
+    f.graph.setAttr(f.graph.valueDef(inner), "sliceStart", int64_t(0));
+    f.graph.setAttr(f.graph.valueDef(inner), "sliceEnd", int64_t(7));
+    const auto selected = f.compute(OperationKind::kSliceStatic, f.type(8), std::array{inner});
+    const auto selectedOp = f.graph.valueDef(selected);
+    f.graph.setAttr(selectedOp, "sliceStart", int64_t(0));
+    f.graph.setAttr(selectedOp, "sliceEnd", int64_t(7));
+    const auto selectedNode = f.own("selected", selected);
+    f.graph.bindOutputPort("out", f.compute(OperationKind::kNot, f.type(8), std::array{selected}));
+
+    const auto before = f.design.clone();
+    run(f);
+    const auto& tree = *f.graph.semanticTree();
+    const auto child = tree.findNode(tree.root(), "state$7_0");
+    require(child, "register projection did not split its state source");
+    const auto member = f.graph.opOperands(selectedOp).front();
+    require(f.graph.opKind(selectedOp) == OperationKind::kAssign &&
+            semanticRhsSource(f.graph, selectedNode, selectedOp, member).name == child &&
+            singleSemanticRhsPredecessors(f.graph, std::array{selectedNode}) == std::vector{child},
+        "nested register projection lost its exact member source");
+
+    PassManager manager;
+    manager.addPass(std::make_unique<AliasAnalysisPass>());
+    PassDiagnostics diagnostics;
+    require(manager.run(f.design, diagnostics).success && !tree.contains(selectedNode) && tree.contains(child),
+        "AliasAnalysis did not retire the nested register projection");
+    compare(*before.findGraph("top"), f.graph, {{}});
+}
+
 void stateWriterDemandRetry()
 {
     using namespace wolvrix::lib;
@@ -1479,6 +1609,38 @@ void gsimScalarCutPolicy()
     compare(*reference.findGraph("top"), f.graph, samples);
 }
 
+void namedOneBitConcatSource()
+{
+    Fixture f(true);
+    const auto select = f.input("select", 1);
+    const auto a = f.input("a", 1), b = f.input("b", 1), low = f.input("low", 63);
+    const auto mux = f.compute(OperationKind::kMux, f.type(1), std::array{select, a, b});
+    const auto bit = f.compute(OperationKind::kAssign, f.type(1), std::array{mux});
+    const auto bitNode = f.own("bit", bit, {f.graph.valueDef(mux), f.graph.valueDef(bit)});
+    const auto packed = f.compute(OperationKind::kConcat, f.type(64), std::array{bit, low});
+    const auto parent = f.own("packed", packed);
+    f.graph.addSemanticBoundaryUse({bitNode, parent, bit, f.graph.valueDef(packed), 0, "data"});
+    f.slice("high", packed, 63, 1);
+    f.slice("payload", packed, 0, 63);
+    run(f);
+
+    const auto child = f.graph.semanticTree()->findNode(f.graph.semanticTree()->root(), "packed$63_63");
+    require(child && !f.graph.semanticTree()->contains(parent), "concat did not create a sign-bit child");
+    const auto anchor = f.graph.semanticNodeAnchors(child).front();
+    const auto definition = f.graph.valueDef(anchor);
+    require(f.graph.opKind(definition) == OperationKind::kAssign && f.graph.opOperands(definition).front() == bit,
+        "split child did not keep a reference to its named one-bit producer");
+    require(singleSemanticRhsPredecessors(f.graph, std::array{child}) == std::vector{bitNode},
+        "split child did not keep its one-bit source boundary");
+
+    PassManager manager;
+    manager.addPass(std::make_unique<AliasAnalysisPass>());
+    PassDiagnostics diagnostics;
+    require(manager.run(f.design, diagnostics).success && !f.graph.semanticTree()->contains(child) &&
+        f.graph.semanticTree()->contains(bitNode) && f.graph.opKind(f.graph.valueDef(mux)) == OperationKind::kMux,
+        "alias-analysis did not retire the sign-bit child while keeping its named Mux");
+}
+
 void repeatedConcatChildWitnesses(bool slicedUsers, bool stateUsers = false)
 {
     Fixture f(true);
@@ -1749,6 +1911,90 @@ void anonymousHelperKeepsAliasWitness()
     std::vector<std::map<std::string, uint64_t>> samples;
     for (uint64_t value = 0; value < 128; ++value) samples.push_back({{"A", value}});
     compare(*reference.findGraph("top"), f.graph, samples);
+}
+
+void projectedBoundarySelectsSharedAlias()
+{
+    Fixture f(true);
+    const auto input = f.input("input", 50);
+    const auto expected = f.input("expected", 50);
+    const auto source = f.compute(OperationKind::kAssign, f.type(50), std::array{input});
+    const auto producer = f.own("producer", source);
+    const auto wire = f.graph.addSemanticNode({0, f.graph.semanticTree()->root(), "wire", {}, {source}});
+    f.graph.addSemanticBoundaryUse({producer, wire, source, {}, std::numeric_limits<uint32_t>::max(), "data"});
+
+    const auto equal = f.compute(OperationKind::kEq, f.type(1), std::array{source, expected});
+    const auto wholeUser = f.own("whole", equal);
+    const auto equalOp = f.graph.valueDef(equal);
+    f.graph.addSemanticBoundaryUse({producer, wholeUser, source, equalOp, 0, "data"});
+    f.graph.bindOutputPort("whole", equal);
+
+    struct Reader { OperationId slice; SemanticId owner; };
+    const auto addReader = [&](int32_t low, int32_t width, const std::string& name, bool bitSeven = false) {
+        const auto projected = f.compute(OperationKind::kSliceStatic, f.type(width), std::array{source});
+        const auto slice = f.graph.valueDef(projected);
+        f.graph.setAttr(slice, "sliceStart", int64_t(low));
+        f.graph.setAttr(slice, "sliceEnd", int64_t(low + width - 1));
+        const auto local = f.compute(OperationKind::kAssign, f.type(width), std::array{projected});
+        const auto assign = f.graph.valueDef(local);
+        ValueId result = local;
+        std::vector<OperationId> members{slice, assign};
+        if (bitSeven) {
+            result = f.compute(OperationKind::kSliceStatic, f.type(1), std::array{local});
+            const auto select = f.graph.valueDef(result);
+            f.graph.setAttr(select, "sliceStart", int64_t(7));
+            f.graph.setAttr(select, "sliceEnd", int64_t(7));
+            members.push_back(select);
+        }
+        const auto owner = f.own(name, result, members);
+        // UsedBits attaches the source name to the projected value at the Assign slot.
+        f.graph.addSemanticBoundaryUse({wire, owner, projected, assign, 0, "data"});
+        f.graph.bindOutputPort(name, result);
+        return Reader{slice, owner};
+    };
+    const auto low = addReader(0, 7, "low");
+    const auto bitSeven = addReader(0, 8, "bitSeven", true);
+    const auto high = addReader(7, 43, "high");
+    addReader(7, 43, "highAgain");
+    for (int index = 1; index < 37; ++index) addReader(0, 8, "bitSeven" + std::to_string(index), true);
+
+    auto reference = f.design.clone();
+    run(f);
+    require(!f.graph.semanticTree()->contains(wire) && f.graph.semanticTree()->contains(producer),
+        "projection result boundary did not select the original wire alias");
+    const auto wholeEdges = f.graph.semanticBoundaryUsesForNode(wholeUser);
+    require(f.graph.opOperands(equalOp).front() == source && wholeEdges.size() == 1 &&
+            wholeEdges.front() == SemanticBoundaryUse{producer, wholeUser, source, equalOp, 0, "data"},
+        "retiring a projected alias changed the independent whole-value reader");
+
+    std::map<int64_t, std::pair<int64_t, SemanticId>> children;
+    for (const auto& relation : f.graph.semanticNodeBitSlices())
+        if (relation.before == wire) children.emplace(relation.low, std::pair{relation.width, relation.after});
+    require(children.size() == 3 && children.contains(0) && children.at(0).first == 7 &&
+            children.contains(7) && children.at(7).first == 1 && children.contains(8) && children.at(8).first == 42,
+        "projection result boundaries changed the expected bit ranges");
+    const auto lowChild = children.at(0).second;
+    const auto lowValue = f.graph.semanticNodeAnchors(lowChild).front();
+    require(f.graph.opKind(low.slice) == OperationKind::kAssign && f.graph.opOperands(low.slice).front() == lowValue,
+        "the original low-bit projection did not forward the split value");
+
+    const auto checkReaders = [&](Reader reader, std::set<SemanticId> sources) {
+        const std::array targets{reader.owner};
+        const auto connections = semanticConnections(f.graph, targets);
+        require(connections.complete, "rewritten projection references are incomplete");
+        for (const auto& edge : connections.connections)
+            require(edge.resolved() && edge.kind == "dependency" && sources.erase(*edge.source) == 1,
+                "rewritten projection selected an unexpected source");
+        require(sources.empty(), "rewritten projection lost a split source");
+    };
+    checkReaders(low, {lowChild});
+    checkReaders(bitSeven, {lowChild, children.at(7).second});
+    checkReaders(high, {children.at(7).second, children.at(8).second});
+    compare(*reference.findGraph("top"), f.graph, {
+        {{"input", 0}, {"expected", 0}},
+        {{"input", 0x1de45cb7890abULL}, {"expected", 0x1de45cb7890abULL}},
+        {{"input", 0x2fb9876aaaa80ULL}, {"expected", 0x2fb9876aaaa00ULL}}
+    });
 }
 
 void independentCoanchorCosts(bool reverse, bool sharedWhole = false, bool distinctWholeConsumers = false)
@@ -2672,6 +2918,8 @@ int main()
         fourStateMuxOracle();
         activeCase = "GSIM scalar cut cost and whole reconstruction";
         gsimScalarCutPolicy();
+        activeCase = "split child reference to named one-bit concat operand";
+        namedOneBitConcatSource();
         for (const auto [copies, consumers] : {std::pair{1, 1}, std::pair{4, 1}, std::pair{1, 4}, std::pair{2, 2}}) {
             activeCase = "anonymous Concat source occurrences copies=" + std::to_string(copies) +
                 " consumers=" + std::to_string(consumers);
@@ -2696,6 +2944,8 @@ int main()
         }
         activeCase = "anonymous helper exact alias witness";
         anonymousHelperKeepsAliasWitness();
+        activeCase = "projected boundary for shared alias";
+        projectedBoundarySelectsSharedAlias();
         activeCase = "independent co-anchor logical costs";
         independentCoanchorCosts(false);
         activeCase = "independent co-anchor reversed owner order";
@@ -2764,6 +3014,14 @@ int main()
         sharedSourceWitnesses(true, true, true);
         activeCase = "native FIRRTL state writer demand retry";
         stateWriterDemandRetry();
+        activeCase = "named alias source demand";
+        namedAliasSourceDemand();
+        activeCase = "named alias source demand through high slice";
+        namedAliasSourceDemand(2);
+        activeCase = "nested static slice exact child";
+        nestedSliceUsesMatchingChild();
+        activeCase = "nested register slice exact child";
+        nestedRegisterSliceUsesMatchingChild();
         activeCase = "rewritten shared parents with original slots";
         rewrittenSharedParentWitnesses(false);
         activeCase = "rewritten shared parents with forward references";

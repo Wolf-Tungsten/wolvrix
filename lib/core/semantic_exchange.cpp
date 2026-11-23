@@ -1,5 +1,6 @@
 #include "core/semantic_exchange.hpp"
 #include "core/serialization_ids.hpp"
+#include "../transform/constant_index.hpp"
 
 #include <algorithm>
 #include <array>
@@ -100,14 +101,16 @@ PublicNode publicNode(const Graph& graph, SemanticId id) {
     }
     return {id, std::move(path), std::string(tree->name(id))};
 }
-std::string names(const PublicNode& node) {
+std::string names(std::span<const std::string> path) {
     std::string result = "[";
-    if (node.path.empty()) return result + quote(node.name) + ']';
-    for (std::size_t i = 0; i < node.path.size(); ++i) {
+    for (std::size_t i = 0; i < path.size(); ++i) {
         if (i) result += ',';
-        result += quote(node.path[i]);
+        result += quote(path[i]);
     }
     return result + ']';
+}
+std::string names(const PublicNode& node) {
+    return node.path.empty() ? names(std::span<const std::string>(&node.name, 1)) : names(node.path);
 }
 std::string nodeJson(const PublicNode& node) {
     return "{\"node_id\":" + std::to_string(node.id) + ",\"name_path_json\":" + names(node) +
@@ -377,7 +380,8 @@ SemanticConnectionSnapshot semanticConnectionsImpl(const Graph& graph, std::span
                                                     std::span<const ConnectionEvidenceRequest> evidenceRequests = {},
                                                     std::vector<ConnectionEvidence>* connectionEvidence = nullptr,
                                                     bool captureEvidencePath = true,
-                                                    std::vector<OperationTargetVisit>* operationTargetVisits = nullptr) {
+                                                    std::vector<OperationTargetVisit>* operationTargetVisits = nullptr,
+                                                    bool rhsPredecessors = false) {
     SemanticConnectionSnapshot result;
     for (const auto kind : kinds) result.kindComplete[kind] = true;
     const auto* tree = graph.semanticTree();
@@ -641,6 +645,10 @@ SemanticConnectionSnapshot semanticConnectionsImpl(const Graph& graph, std::span
             const auto user = work.user;
             const auto operand = work.operand;
             const bool root = work.root;
+            if (rhsPredecessors && user) {
+                const auto clock = graph.opAttrRange(user).find("firrtl.clockOperand");
+                if (clock && clock->value().get<int64_t>() == static_cast<int64_t>(operand)) continue;
+            }
             auto currentPath = noPath;
             if (capturePath) {
                 currentPath = pathValues.size();
@@ -650,6 +658,7 @@ SemanticConnectionSnapshot semanticConnectionsImpl(const Graph& graph, std::span
             workspace.markValue(value.index, epoch);
             std::vector<SemanticId> exact, selected, named;
             std::string kind = "dependency";
+            bool eventOperand = false;
             const auto firstReference = std::lower_bound(referenceOrdinals.begin(), referenceOrdinals.end(), value,
                 [&](std::size_t ordinal, const ValueId& key) {
                     return valueLess(allReferences[referenceIndexes[ordinal]].value, key);
@@ -664,12 +673,18 @@ SemanticConnectionSnapshot semanticConnectionsImpl(const Graph& graph, std::span
                                           ref.operandIndex == std::numeric_limits<uint32_t>::max();
                 if (ref.user && !selectedRead && (ref.user != user ||
                     (ref.operandIndex != std::numeric_limits<uint32_t>::max() && ref.operandIndex != operand))) continue;
+                if (rhsPredecessors && user && ref.user == user && ref.operandIndex == operand &&
+                    (ref.kind == "clock" || ref.kind == "reset")) {
+                    eventOperand = true;
+                    break;
+                }
                 if (ref.source == target && root) continue;
                 if (selectedRead && ref.user != user) selected.push_back(ref.source);
                 else if (ref.user) exact.push_back(ref.source);
                 else named.push_back(ref.source);
                 kind = publicKind(ref.kind);
             }
+            if (eventOperand) continue;
             const bool producerBoundary = exact.empty() && !selected.empty();
             const auto selection = !exact.empty() ? BoundarySelection::exact :
                 !selected.empty() ? BoundarySelection::selectedRead : BoundarySelection::named;
@@ -933,7 +948,7 @@ struct SemanticNodeExchange::Impl {
         uint8_t flags = 0;
     };
     static_assert(sizeof(LivenessRecord) == 40 && std::is_trivially_copyable_v<LivenessRecord>);
-    struct Lineage { SemanticId before, after; std::vector<int64_t> coordinates; };
+    struct Lineage { SemanticId before, after; std::vector<int64_t> coordinates; bool merge = false; };
     struct OperationRemovalSummary {
         uint32_t count = 0;
         uint32_t first = 0;
@@ -1034,7 +1049,7 @@ struct SemanticNodeExchange::Impl {
         ConnectionEvidence evidence;
         uint32_t erasedIndex = 0;
     };
-    using LineageKey = std::tuple<SemanticId, SemanticId, std::vector<int64_t>>;
+    using LineageKey = std::tuple<SemanticId, SemanticId, std::vector<int64_t>, bool>;
     struct LineageKeyHash {
         std::size_t operator()(const LineageKey& key) const noexcept {
             std::size_t seed = std::hash<SemanticId>{}(std::get<0>(key));
@@ -1045,6 +1060,7 @@ struct SemanticNodeExchange::Impl {
             const auto& coordinates = std::get<2>(key);
             mix(coordinates.size());
             for (const auto coordinate : coordinates) mix(std::hash<int64_t>{}(coordinate));
+            mix(std::get<3>(key));
             return seed;
         }
     };
@@ -1072,7 +1088,11 @@ struct SemanticNodeExchange::Impl {
     SemanticExchangeOptions options;
     std::filesystem::path spoolPath;
     std::filesystem::path livenessSpoolPath;
+    std::filesystem::path relocationSpoolPath;
     std::ofstream livenessSpool;
+    std::ofstream relocationSpool;
+    uint64_t relocationCount = 0, relocationCheckpoint = 0;
+    std::uintmax_t relocationSpoolCheckpoint = 0;
     std::array<LivenessRecord, 16384> livenessBuffer;
     std::size_t livenessBuffered = 0;
     std::vector<SemanticBinding> livenessBindings;
@@ -1175,10 +1195,13 @@ struct SemanticNodeExchange::Impl {
         std::filesystem::remove(options.directory / "after.nodes.tsv");
         std::filesystem::remove(options.directory / "after.connections.tsv");
         std::filesystem::remove(options.directory / "verification-differences.tsv");
+        std::filesystem::remove(options.directory / "relocations.tsv");
         spoolPath = options.directory / ".evolution.pending";
         livenessSpoolPath = options.directory / ".liveness.pending";
+        relocationSpoolPath = options.directory / ".relocations.pending";
         std::filesystem::remove(spoolPath);
         std::filesystem::remove(livenessSpoolPath);
+        std::filesystem::remove(relocationSpoolPath);
         journal.reserve(8);
         nodeFlags.resize(graph.semanticTree()->nodeCapacity());
         initialNodeCapacity = nodeFlags.size();
@@ -1550,6 +1573,7 @@ struct SemanticNodeExchange::Impl {
             (options.inputSha256.empty() ? "null" : quote(options.inputSha256)) +
             (options.connectionEvidenceAtFinish ? ",\"connection_evidence\":\"postpass-native-walk\"" : std::string{}) +
             (livenessProvenanceCount ? ",\"liveness_provenance\":\"dce-causality.v1\"" : std::string{}) +
+            (relocationCount ? ",\"relocation_trace\":\"hier-flatten-relocation.v1\"" : std::string{}) +
             ",\"mutation_trace\":\"operand-rewrite.v1\",\"connection_transition_trace\":\"candidate-prune.v1\"" +
             (options.connectionEvidenceAtFinish ? ",\"boundary_retirement_trace\":\"boundary-retirement.v1\","
                 "\"connection_removal_trace\":\"pruned-operand-support.v2\","
@@ -1565,9 +1589,11 @@ struct SemanticNodeExchange::Impl {
         initialConnections.clear();
         operationTargetVisits.clear();
         if (livenessSpool.is_open()) livenessSpool.close();
+        if (relocationSpool.is_open()) relocationSpool.close();
         std::error_code ignored;
         std::filesystem::remove(spoolPath, ignored);
         std::filesystem::remove(livenessSpoolPath, ignored);
+        std::filesystem::remove(relocationSpoolPath, ignored);
     }
     static void row(std::ostream& out, uint64_t sequence, uint64_t& ordinal,
                     std::string_view record, std::string_view action, std::string_view why,
@@ -2652,6 +2678,12 @@ struct SemanticNodeExchange::Impl {
             "unable to commit SemanticNode liveness provenance", livenessSpoolPath, livenessSizeError);
         decisionCheckpoint = decisions.size();
         decisionBlockerCheckpoint = decisionBlockers.size();
+        if (relocationSpool.is_open()) {
+            relocationSpool.flush();
+            check(relocationSpool);
+            relocationSpoolCheckpoint = std::filesystem::file_size(relocationSpoolPath);
+        }
+        relocationCheckpoint = relocationCount;
         publicationFailed = false;
         abort();
     }
@@ -2664,6 +2696,13 @@ struct SemanticNodeExchange::Impl {
         }
         decisions.resize(decisionCheckpoint);
         decisionBlockers.resize(decisionBlockerCheckpoint);
+        if (relocationCount > relocationCheckpoint || (relocationSpool.is_open() && !relocationSpool)) {
+            if (relocationSpool.is_open()) relocationSpool.close();
+            std::error_code ignored;
+            if (relocationSpoolCheckpoint == 0) std::filesystem::remove(relocationSpoolPath, ignored);
+            else std::filesystem::resize_file(relocationSpoolPath, relocationSpoolCheckpoint, ignored);
+            relocationCount = relocationCheckpoint;
+        }
         livenessBindings.resize(livenessBindingCheckpoint);
         livenessResidualOwners.resize(livenessResidualOwnerCheckpoint);
         if (livenessProvenanceCount > livenessProvenanceCheckpoint) {
@@ -3028,7 +3067,8 @@ struct SemanticNodeExchange::Impl {
                 for (const auto& link : event.lineages)
                     row(output, event.sequence, ordinal, "lineage", {}, {}, "node", "before",
                         std::to_string(link.before), "{\"to_node_id\":" + std::to_string(link.after) +
-                        ",\"relation\":\"split\",\"coordinates\":" + integers(link.coordinates) + '}');
+                        ",\"relation\":\"" + (link.merge ? "merge" : "split") +
+                        "\",\"coordinates\":" + integers(link.coordinates) + '}');
                 for (auto first = event.prunedOperandBoundaries.begin(); first != event.prunedOperandBoundaries.end();) {
                     const auto last = std::upper_bound(first, event.prunedOperandBoundaries.end(), first->connection,
                         [](uint64_t connection, const auto& fact) { return connection < fact.connection; });
@@ -3331,6 +3371,8 @@ struct SemanticNodeExchange::Impl {
             }
             if (livenessProvenanceCount)
                 footer += ",\"livenessProvenanceCount\":" + std::to_string(livenessProvenanceCount);
+            if (relocationCount)
+                footer += ",\"relocationRecordCount\":" + std::to_string(relocationCount);
             std::size_t connectionTransitionEvidenceCount = 0;
             for (const auto& event : journal) connectionTransitionEvidenceCount += event.candidatePrunes.size();
             connectionTransitionEvidenceCount += boundaryTransitionCount;
@@ -3389,7 +3431,22 @@ struct SemanticNodeExchange::Impl {
             coverageJson(verify(evidenceRequests, options.connectionEvidenceAtFinish ? &connectionEvidence : nullptr)) :
             cachedCoverage();
         writeInventory("after.", edges, afterSnapshot, stage, coverage);
-        writeEvolution(coverage, connectionEvidence, evidenceRequests.size());
+        if (relocationSpool.is_open()) {
+            relocationSpool.close();
+            check(relocationSpool);
+        }
+        if (relocationCount)
+            std::filesystem::rename(relocationSpoolPath, options.directory / "relocations.tsv");
+        try {
+            writeEvolution(coverage, connectionEvidence, evidenceRequests.size());
+        } catch (...) {
+            if (relocationCount) {
+                std::error_code error;
+                std::filesystem::rename(options.directory / "relocations.tsv", relocationSpoolPath, error);
+                if (error) publicationFailed = true;
+            }
+            throw;
+        }
         graph.setSemanticExchangeObserver(nullptr); observing = false; done = true;
         nodes.clear();
         edges.clear();
@@ -3560,9 +3617,44 @@ void SemanticNodeExchange::lineage(SemanticId before, SemanticId after, std::spa
     impl_->touch(before, true);
     impl_->touch(after, true);
     std::vector<int64_t> coordinateCopy(coordinates.begin(), coordinates.end());
-    if (!impl_->lineageKeys.emplace(before, after, coordinateCopy).second)
+    if (!impl_->lineageKeys.emplace(before, after, coordinateCopy, false).second)
         throw std::logic_error("duplicate native public lineage");
     impl_->lineages.push_back({before, after, std::move(coordinateCopy)});
+}
+void SemanticNodeExchange::relocatedNode(const Graph& source, SemanticId before, SemanticId after,
+                                        std::span<const std::string> instancePath, bool reusedPort) {
+    if (impl_->options.diagnosticOperationRemovalOnly) return;
+    if (!impl_->active || impl_->pass != "hier-flatten" || &source.owner() != &impl_->graph.owner() ||
+        &source == &impl_->graph || !source.semanticTree() || !source.semanticTree()->contains(before) ||
+        !impl_->graph.semanticTree() || !impl_->graph.semanticTree()->contains(after) || instancePath.empty())
+        throw std::logic_error("invalid public SemanticNode hierarchy relocation");
+    impl_->touch(after, false);
+    auto& out = impl_->relocationSpool;
+    if (!out.is_open()) {
+        out.clear();
+        out.open(impl_->relocationSpoolPath, std::ios::app);
+        check(out);
+        if (!impl_->relocationCount) {
+            out << "#meta\t" << snapshotMetadata(impl_->graph, impl_->options.runId, impl_->options.sessionId,
+                impl_->afterSnapshot, impl_->pass, "relocations") << '\n'
+                << "source_graph_id\tsource_module\tsource_node_id\tinstance_path_json\ttarget_graph_id\t"
+                   "target_module\ttarget_node_id\taction\n";
+        }
+    }
+    out << source.id().index << '\t' << tsv(source.symbol()) << '\t' << before << '\t'
+        << tsv(names(instancePath)) << '\t'
+        << impl_->graph.id().index << '\t' << tsv(impl_->rootName) << '\t' << after << '\t'
+        << (reusedPort ? "reuse-instance-port" : "copy") << '\n';
+    check(out);
+    ++impl_->relocationCount;
+}
+void SemanticNodeExchange::nodeMerged(SemanticId before, SemanticId after) {
+    if (impl_->options.diagnosticOperationRemovalOnly || before == after) return;
+    if (!impl_->active) throw std::logic_error("merge lineage requires an active public SemanticNode transaction");
+    if (!impl_->lineageKeys.emplace(before, after, std::vector<int64_t>{}, true).second) return;
+    impl_->touch(before, true);
+    impl_->touch(after, true);
+    impl_->lineages.push_back({before, after, {}, true});
 }
 void SemanticNodeExchange::finish(std::string_view stage) { impl_->finish(stage); }
 bool SemanticNodeExchange::finished() const noexcept { return impl_->done; }
@@ -3840,6 +3932,231 @@ void writeSemanticNodeDetails(const Graph& graph, const std::filesystem::path& p
     check(out);
 }
 } // namespace
+
+SemanticRhsSource semanticRhsSource(const Graph& graph, SemanticId target, OperationId operation, ValueId value) {
+    SemanticRhsSource source;
+    SemanticRhsSource named;
+    const bool assignment = graph.opKind(operation) == OperationKind::kAssign &&
+        graph.opOperands(operation).size() == 1;
+    for (const auto row : graph.semanticBoundaryUseIndicesForNode(target)) {
+        const auto& use = graph.semanticBoundaryUses()[row];
+        if (use.value != value || use.source == target) continue;
+        if (use.user == operation && use.operandIndex == 0) {
+            if (source.boundary && source.name != use.source) return {0, true};
+            source = {use.source, true};
+        } else if (assignment && !use.user && use.kind == "data" &&
+                   use.operandIndex == std::numeric_limits<uint32_t>::max()) {
+            // Earlier rewrites may leave the original name attached to the
+            // value alone. Prefer it over other names sharing that value.
+            if (!named.boundary) named = {use.source, true};
+            else if (named.name != use.source) named.name = 0;
+        }
+    }
+    if (source.boundary) return source;
+    if (named.boundary) return named;
+    for (const auto owner : graph.valueSemanticIds(value)) {
+        if (owner == target) continue;
+        if (source.boundary && source.name != owner) return {0, true};
+        source = {owner, true};
+    }
+    return source;
+}
+
+namespace {
+constexpr std::size_t rhsBatchSize = 8192;
+
+template <typename Visit>
+void visitSemanticRhsPredecessors(const Graph& graph, std::span<const SemanticId> selected, Visit visit) {
+    ConnectionWorkspace workspace;
+    for (std::size_t offset = 0; offset < selected.size(); offset += rhsBatchSize) {
+        const auto targets = selected.subspan(offset, std::min(rhsBatchSize, selected.size() - offset));
+        const auto snapshot = semanticConnectionsImpl(graph, targets, workspace, 0, false, nullptr, {}, nullptr,
+                                                      false, nullptr, true);
+        auto edge = snapshot.connections.begin();
+        for (const auto id : targets) {
+            SemanticId previous = 0;
+            std::size_t predecessors = 0;
+            for (; edge != snapshot.connections.end() && edge->target == id; ++edge) {
+                if (edge->kind != "dependency" || !edge->source || *edge->source == previous) continue;
+                previous = *edge->source;
+                ++predecessors;
+            }
+            visit(id, previous, predecessors);
+        }
+    }
+}
+
+std::string rhsOperationClass(OperationKind kind) {
+    switch (kind) {
+    case OperationKind::kMux:
+    case OperationKind::kAdd:
+    case OperationKind::kSub:
+    case OperationKind::kMul:
+    case OperationKind::kDiv:
+    case OperationKind::kMod:
+    case OperationKind::kLt:
+    case OperationKind::kLe:
+    case OperationKind::kGt:
+    case OperationKind::kGe:
+    case OperationKind::kEq:
+    case OperationKind::kNe:
+    case OperationKind::kAnd:
+    case OperationKind::kOr:
+    case OperationKind::kXor:
+    case OperationKind::kNot:
+    case OperationKind::kConcat:
+    case OperationKind::kReduceAnd:
+    case OperationKind::kReduceOr:
+    case OperationKind::kReduceXor:
+    case OperationKind::kSliceStatic:
+    case OperationKind::kConstant:
+        return std::string(toString(kind));
+    case OperationKind::kSliceArray:
+        return "array_index";
+    default:
+        return "other:" + std::string(toString(kind));
+    }
+}
+
+ValueId rhsAnchor(const Graph& graph, SemanticId node) {
+    const auto anchors = graph.semanticTree()->anchors(node);
+    if (anchors.size() != 1) return {};
+    const auto anchor = *anchors.begin();
+    return {anchor.index, anchor.generation, graph.id()};
+}
+
+struct RhsRoot {
+    std::string rootClass;
+    SemanticId source = 0;
+    std::span<const ValueId> indices;
+};
+
+RhsRoot normalizeRhsRoot(const Graph& graph, SemanticId target, ValueId value) {
+    slang::SmallVector<ValueId, 4> visited;
+    bool signView = false;
+    while (const auto definition = graph.valueDef(value)) {
+        const auto kind = graph.opKind(definition);
+        const auto operands = graph.opOperands(definition);
+        if (kind == OperationKind::kSliceArray && !operands.empty())
+            return {signView ? "sign_view" : "array_index", semanticRhsSource(graph, target, definition, operands[0]).name,
+                    operands.subspan(1)};
+        if (kind != OperationKind::kAssign || operands.size() != 1)
+            return {signView ? "sign_view" : rhsOperationClass(kind)};
+        const auto input = operands[0];
+        const auto source = semanticRhsSource(graph, target, definition, input);
+        const bool identity = graph.sameValueType(value, input);
+        if (!identity) {
+            const auto from = graph.valueLogicalType(input);
+            const auto to = graph.valueLogicalType(value);
+            if (signView || from.kind != ValueType::Logic || to.kind != ValueType::Logic ||
+                from.width != to.width || from.shape != to.shape || from.domain != to.domain ||
+                from.isSigned == to.isSigned)
+                return {signView ? "sign_view" : "other:kAssign"};
+            const auto narrowedSlice = graph.opAttrRange(definition).find(kNarrowedSliceReference);
+            signView = !source.name || !narrowedSlice || !narrowedSlice->value().get<bool>().value_or(false);
+        }
+        if (source.boundary || graph.valueIsInput(input) || graph.valueIsOutput(input) || graph.valueIsInout(input))
+            return {signView ? "sign_view" : "reference", source.name};
+        if (!graph.semanticBindingsForValue(input).empty() ||
+            std::find(visited.begin(), visited.end(), input) != visited.end())
+            return {signView ? "sign_view" : "other:kAssign"};
+        visited.push_back(value);
+        value = input;
+    }
+    if (signView) return {"sign_view"};
+    return {visited.empty() ? "" : "other:kAssign"};
+}
+
+void writeRhsRow(std::ostream& out, const Graph& graph, SemanticId id, std::size_t predecessors) {
+    const auto& tree = *graph.semanticTree();
+    const auto anchor = rhsAnchor(graph, id);
+    const auto root = anchor ? graph.valueDef(anchor) : OperationId{};
+    const auto normalized = anchor ? normalizeRhsRoot(graph, id, anchor) : RhsRoot{};
+    out << tsv(tree.qualifiedName(id)) << '\t' << id << "\ttrue\t";
+    if (root) out << toString(graph.opKind(root));
+    else out << "\\N";
+    out << '\t' << (normalized.rootClass.empty() ? "\\N" : normalized.rootClass);
+    if (anchor) {
+        const auto type = graph.valueLogicalType(anchor);
+        out << '\t' << type.leafWidth() << '\t' << (type.isSigned ? "true" : "false")
+            << '\t' << integers(type.shape);
+    } else {
+        out << "\t\\N\t\\N\t\\N";
+    }
+    out << '\t' << (normalized.source ? tsv(tree.qualifiedName(normalized.source)) : "\\N") << '\t';
+    if (!anchor) {
+        out << "\\N";
+    } else {
+        out << '[';
+        for (std::size_t i = 0; i < normalized.indices.size(); ++i) {
+            if (i) out << ',';
+            if (const auto value = transform::detail::constantIndex(graph, normalized.indices[i])) out << *value;
+            else out << "null";
+        }
+        out << ']';
+    }
+    out << '\t' << predecessors;
+    if (!anchor) out << "\t\\N\t\\N\n";
+    else out << '\t' << (root ? 1 : 0) << '\t'
+             << (normalized.rootClass == "kConstant" ? "true" : "false") << '\n';
+}
+} // namespace
+
+std::vector<SemanticId> singleSemanticRhsPredecessors(const Graph& graph, std::span<const SemanticId> targets) {
+    std::vector<SemanticId> sources;
+    sources.reserve(targets.size());
+    visitSemanticRhsPredecessors(graph, targets, [&](SemanticId, SemanticId source, std::size_t count) {
+        sources.push_back(count == 1 ? source : 0);
+    });
+    return sources;
+}
+
+void writeSemanticRhsSignatures(const Graph& graph, const std::filesystem::path& directory,
+                                std::string_view stage, const std::filesystem::path& namesPath) {
+    const auto* tree = graph.semanticTree();
+    if (!tree) throw std::invalid_argument("RHS signature export requires a SemanticTree");
+    std::vector<SemanticId> selected;
+    if (namesPath.empty()) {
+        selected = tree->nodeIds();
+    } else {
+        std::unordered_set<std::string> names;
+        std::ifstream input(namesPath);
+        if (!input) throw std::runtime_error("Cannot open RHS name list");
+        for (std::string name; std::getline(input, name);) names.insert(std::move(name));
+        if (input.bad()) throw std::runtime_error("Cannot read RHS name list");
+        std::vector<uint8_t> include(tree->nodeCapacity());
+        for (std::size_t raw = 1; raw < tree->nodeCapacity(); ++raw) {
+            const auto id = static_cast<SemanticId>(raw);
+            if (!tree->contains(id) || !names.contains(tree->qualifiedName(id))) continue;
+            include[id] = 1;
+            if (const auto anchor = rhsAnchor(graph, id)) {
+                if (const auto source = normalizeRhsRoot(graph, id, anchor).source) include[source] = 1;
+            }
+        }
+        for (std::size_t id = 1; id < include.size(); ++id)
+            if (include[id]) selected.push_back(static_cast<SemanticId>(id));
+    }
+
+    std::filesystem::create_directories(directory);
+    std::ofstream out(directory / "rhs-root-signatures.tsv");
+    check(out);
+    const auto session = sessionIdentity();
+    auto metadata = snapshotMetadata(graph, std::to_string(graph.owner().instanceId()), session,
+                                     session + ":rhs:" + std::string(stage), stage, "rhs-root-signatures");
+    metadata.replace(metadata.find("semantic-node-exchange.v1"), std::string_view("semantic-node-exchange.v1").size(),
+                     "rhs-root-signature.v2");
+    metadata.pop_back();
+    out << "#meta\t" << metadata << ",\"scope\":"
+        << quote(namesPath.empty() ? "all" : "selected-plus-direct-sources") << "}\n"
+        << "name\tnode_id\texists\troot_op\troot_class\twidth\tsigned\tshape\tnamed_source\tconstant_indices"
+           "\tpredecessor_count\tassignment_count\tconstant\n";
+    visitSemanticRhsPredecessors(graph, selected, [&](SemanticId id, SemanticId, std::size_t count) {
+        writeRhsRow(out, graph, id, count);
+    });
+    out << "#footer\t{\"complete\":true,\"rowCount\":" << selected.size() << "}\n";
+    out.flush();
+    check(out);
+}
 
 void writeSemanticSnapshot(const Graph& graph, const std::filesystem::path& directory, std::string_view prefix,
                            std::string_view stage, std::span<const SemanticId> detailNodeIds,

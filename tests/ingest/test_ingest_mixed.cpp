@@ -754,6 +754,13 @@ void semanticAbi() {
         const auto external = top.metadata("firrtl.externalInstancePaths");
         const auto modules = top.metadata("firrtl.externalInstanceModules");
         const auto lines = top.metadata("firrtl.externalInstanceLines");
+        const auto externalNodes = top.metadata("firrtl.externalInstanceSemanticPortNodes");
+        require(externalNodes.has_value(), "ABI flatten lost the exact external port IDs");
+        const auto& portIds = std::get<std::vector<int64_t>>(*externalNodes);
+        require(portIds.size() == endpoints.size() && std::ranges::all_of(portIds, [&](const auto id) {
+                    return endpoints.contains(static_cast<grh::SemanticId>(id));
+                }) && std::unordered_set<int64_t>(portIds.begin(), portIds.end()).size() == endpoints.size(),
+                "ABI flatten failed to relocate external port identities to distinct actual endpoints");
         require(external && modules && lines && std::get<std::vector<std::string>>(*external).size() == 3 &&
                 std::get<std::vector<int64_t>>(*lines).size() == 3,
                 "annotated ABI wrapper lost or duplicated original external boundary records");

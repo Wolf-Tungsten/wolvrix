@@ -1,5 +1,6 @@
 #include "transform/xmr_resolve.hpp"
 #include "ingest/node_attributes.hpp"
+#include "transform/node_evolution.hpp"
 
 #include "core/grh.hpp"
 
@@ -220,6 +221,16 @@ namespace wolvrix::lib::transform
     {
         PassResult result;
         const std::size_t graphCount = design().graphs().size();
+        std::vector<std::unique_ptr<SemanticNodeEvolution>> traces;
+        for (const auto& entry : design().graphs())
+        {
+            if (!entry.second) continue;
+            auto& graph = *entry.second;
+            if (!graph.semanticExchangeObserver()) continue;
+            auto trace = std::make_unique<SemanticNodeEvolution>(graph, std::string{}, id(), std::string{}, true);
+            trace->begin("resolve-hierarchical-references");
+            traces.push_back(std::move(trace));
+        }
         logDebug("begin graphs=" + std::to_string(graphCount));
         PortNameCache readPortNames;
         PortNameCache writePortNames;
@@ -286,7 +297,9 @@ namespace wolvrix::lib::transform
                     if (newPath) path->second = tree->addPath(parent, components[i]);
                     parent = path->second;
                 }
-                found->second = tree->addNode(parent, components.back());
+                found->second = graph.semanticExchangeObserver() ?
+                    graph.addSemanticNode({0, parent, components.back(), {}, {}}) :
+                    tree->addNode(parent, components.back());
             }
             if (value) {
                 const auto old = graph.valueSemanticIds(value);
@@ -1241,6 +1254,10 @@ namespace wolvrix::lib::transform
                     const auto anchors = graph.valueSemanticIds(oldResult);
                     std::vector<grh::SemanticId> ids(anchors.begin(), anchors.end());
                     ids.insert(ids.end(), owners.begin(), owners.end());
+                    if (auto* observer = graph.semanticExchangeObserver())
+                        for (const auto node : owners)
+                            observer->decision(node, "replace", "resolve-hierarchical-read", {}, {}, {},
+                                               {.anchorValue = oldResult.index, .operation = opId.index});
                     graph.setValueSemanticIds(oldResult, ids);
                     const auto root = ingest::node::redirectRoots(graph, oldResult, *replacement);
                     const auto view = graph.replaceAllUsesWithView(oldResult, root);
@@ -1262,6 +1279,10 @@ namespace wolvrix::lib::transform
                     logDebug("xmr write resolve end graph=" + graph.symbol());
                     if (resolved)
                     {
+                        if (auto* observer = graph.semanticExchangeObserver())
+                            for (const auto node : graph.opSemanticIds(opId))
+                                observer->decision(node, "replace", "resolve-hierarchical-write", {}, {}, {},
+                                                   {.operation = opId.index});
                         graph.eraseOp(opId);
                         result.changed = true;
                     }
@@ -1405,6 +1426,7 @@ namespace wolvrix::lib::transform
         message.append(std::to_string(pendingOutputPorts.size()));
         message.append(result.changed ? ", changed=true" : ", changed=false");
         logDebug(std::move(message));
+        for (const auto& trace : traces) trace->finish();
         return result;
     }
 

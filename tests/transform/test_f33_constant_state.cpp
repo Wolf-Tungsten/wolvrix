@@ -3,6 +3,8 @@
 #include "core/store.hpp"
 #include "core/transform.hpp"
 #include "transform/constant_analysis.hpp"
+#include "transform/dead_code_elim.hpp"
+#include "transform/grhsim/used-bits.hpp"
 #include "transform/verify.hpp"
 #include "grhsim_oracle.hpp"
 
@@ -247,6 +249,131 @@ void memoryUniform(bool nodes, bool masked)
         "result", {9, 9, 9, 9});
 }
 
+void memoryReadAlias()
+{
+    Fixture fixture(true);
+    auto& graph = fixture.graph;
+    fixture.state("ram", fixture.type(4, {2}), {{InitKind::Fill, "2'd0"}}, false, true);
+    const auto clock = fixture.input("clock", 1), enable = fixture.input("enable", 1);
+    const auto index = fixture.input("index", 1), data = fixture.constant("data", 2, "2'd0");
+    fixture.writer("ram", OperationKind::kRegisterWriteArrayPort,
+        std::array{enable, index, data}, std::array{clock}, {"posedge"});
+    const auto memoryRead = fixture.read("memory_read", "ram", std::array{index});
+    const auto read = fixture.operation("read", OperationKind::kAssign, fixture.type(2), std::array{memoryRead});
+    fixture.own("read", read);
+    const auto alias = fixture.operation("alias", OperationKind::kAssign, fixture.type(2), std::array{read});
+    fixture.own("alias", alias);
+    const auto output = fixture.operation("output", OperationKind::kAssign, fixture.type(2), std::array{alias});
+    graph.bindOutputPort("out", output);
+    const auto readNode = fixture.identities.at("read"), aliasNode = fixture.identities.at("alias");
+    const auto aliasOp = graph.valueDef(alias);
+    const SemanticBoundaryUse source{readNode, aliasNode, read, aliasOp, 0, "data"};
+    graph.replaceSemanticBoundaryUsesForNode(aliasNode, std::span(&source, 1));
+
+    fixture.run();
+    require(graph.opKind(graph.valueDef(memoryRead)) == OperationKind::kConstant &&
+            graph.opKind(graph.valueDef(read)) == OperationKind::kConstant,
+        "constant-analysis did not fold an invariant memory read");
+    require(graph.opKind(aliasOp) == OperationKind::kAssign &&
+            graph.semanticBoundaryUsesForOperation(aliasOp) == std::vector{source},
+        "constant-analysis erased the named memory read assignment");
+
+    transform::PassManager manager;
+    manager.options().keepDeclaredSymbols = false;
+    std::string error;
+    auto aliasPass = transform::makePass("alias-analysis", {}, error);
+    require(bool(aliasPass), error);
+    manager.addPass(std::move(aliasPass));
+    manager.addPass(std::make_unique<transform::GrhVerifyPass>());
+    transform::PassDiagnostics diagnostics;
+    require(manager.run(fixture.design, diagnostics).success, "memory read AliasAnalysis/verify failed");
+    require(!graph.semanticTree()->contains(aliasNode) && graph.semanticTree()->contains(readNode),
+        "AliasAnalysis did not replace the named memory read assignment with the read");
+}
+
+void narrowedFeedbackTail()
+{
+    for (const bool changing : {false, true}) {
+        Fixture fixture(true);
+        auto& graph = fixture.graph;
+        fixture.state("counter", fixture.type(8), {{InitKind::Constant, "8'd0"}});
+        const auto clock = fixture.input("clock", 1);
+        const auto clean = fixture.input("clean", 1);
+        const auto enabled = fixture.constant("enabled", 1, "1'b1");
+        const auto zero = fixture.constant("zero", 8, "8'd0");
+        const auto increment = fixture.constant("increment", 8, changing ? "8'd1" : "8'd0");
+        const auto current = fixture.read("current", "counter");
+        const auto sum = fixture.operation("sum", OperationKind::kAdd, fixture.type(9),
+            std::array{current, increment});
+        fixture.own("sum", sum);
+        const auto low = fixture.operation("low", OperationKind::kSliceStatic, fixture.type(8), std::array{sum});
+        const auto lowOp = graph.valueDef(low);
+        graph.setAttr(lowOp, "sliceStart", int64_t{0});
+        graph.setAttr(lowOp, "sliceEnd", int64_t{7});
+        const auto tail = fixture.operation("tail", OperationKind::kAssign, fixture.type(8), std::array{low});
+        fixture.own("tail", tail);
+        const auto sumNode = fixture.identities.at("sum");
+        const auto tailNode = fixture.identities.at("tail");
+        graph.addSemanticBoundaryUse({sumNode, tailNode, sum, {}, UINT32_MAX, "data"});
+        const auto next = fixture.operation("next", OperationKind::kMux, fixture.type(8),
+            std::array{clean, zero, tail});
+        fixture.writer("counter", OperationKind::kRegisterWritePort,
+            std::array{enabled, next}, std::array{clock}, {"posedge"});
+        const auto observed = fixture.operation("observed", OperationKind::kAssign, fixture.type(8),
+            std::array{tail});
+        graph.bindOutputPort("observed", observed);
+        const auto log = graph.createOperation(OperationKind::kSystemTask, graph.internSymbol("log"));
+        for (const auto operand : {enabled, tail, clock}) graph.addOperand(log, operand);
+        graph.setAttr(log, "name", std::string("display"));
+        graph.setAttr(log, "eventEdge", std::vector<std::string>{"posedge"});
+        graph.setAttr(log, "procKind", std::string("always"));
+        graph.setAttr(log, "hasTiming", true);
+        auto originalDesign = Design::fromJsonString(fixture.snapshot());
+
+        transform::grhsim::UsedBitsOptions options;
+        options.twoState = true;
+        transform::PassManager widthManager;
+        widthManager.options().keepDeclaredSymbols = false;
+        widthManager.addPass(std::make_unique<transform::grhsim::UsedBitsPass>(options));
+        transform::PassDiagnostics diagnostics;
+        require(widthManager.run(fixture.design, diagnostics).success, "feedback UsedBits failed");
+        require(graph.valueWidth(sum) == 8 && graph.opKind(lowOp) == OperationKind::kAssign,
+            "UsedBits retained a full-width feedback slice");
+
+        fixture.run();
+        require((graph.opKind(graph.valueDef(sum)) == OperationKind::kConstant) == !changing &&
+                (graph.opKind(graph.valueDef(observed)) == OperationKind::kConstant) == !changing,
+            "constant analysis changed the counter proof");
+        require(graph.opKind(graph.valueDef(tail)) == OperationKind::kAssign &&
+                graph.opKind(lowOp) == OperationKind::kAssign,
+            "constant analysis erased feedback tail forwarding");
+
+        transform::PassManager finalManager;
+        finalManager.options().keepDeclaredSymbols = false;
+        finalManager.addPass(std::make_unique<transform::DeadCodeElimPass>());
+        std::string error;
+        auto aliasPass = transform::makePass("alias-analysis", {}, error);
+        require(bool(aliasPass), error);
+        finalManager.addPass(std::move(aliasPass));
+        finalManager.addPass(std::make_unique<transform::GrhVerifyPass>());
+        require(finalManager.run(fixture.design, diagnostics).success, "feedback DCE/AliasAnalysis failed");
+        require(!graph.semanticTree()->contains(tailNode) && graph.semanticTree()->contains(sumNode) &&
+                graph.opOperands(log)[1] == sum,
+            "AliasAnalysis failed to retire the feedback tail to the typed sum");
+
+        grhsim_test::Oracle original(*originalDesign.findGraph("top")), candidate(graph);
+        const std::array<uint64_t, 7> expected{1, 2, 2, 3, 3, 1, 1};
+        for (std::size_t step = 0; step < expected.size(); ++step) {
+            const std::map<std::string, uint64_t> inputs{{"clock", step % 2}, {"clean", step == 5}};
+            const auto reference = original.eval(inputs), optimized = candidate.eval(inputs);
+            const auto value = SVInt::fromString(optimized.outputs.at("observed"));
+            require(reference == optimized && !value.hasUnknown() &&
+                    value.as<uint64_t>() == (changing ? expected[step] : 0),
+                "feedback tail rewrite changed the counter output or log");
+        }
+    }
+}
+
 void memorySuffixInit(bool nodes)
 {
     Fixture fixture(nodes);
@@ -302,6 +429,44 @@ void dynamicReadBounds(bool nodes)
     fixture.graph.bindOutputPort("result", nonzero);
     compareTrace(fixture, {{{"index", 0}}, {{"index", 1}}, {{"index", 2}}, {{"index", 255}}},
         "result", {9, 9, 0, 0});
+}
+
+void partialStateThroughMux(bool nodes)
+{
+    Fixture fixture(nodes);
+    auto& graph = fixture.graph;
+    const auto clock = fixture.input("clock", 1), select = fixture.input("select", 1);
+    const auto index = fixture.input("index", 1), enable = fixture.input("enable", 1);
+    const auto on = fixture.constant("on", 1, "1'b1");
+    const auto channel = fixture.constant("channel", 3, "3'b100");
+    fixture.state("queue", fixture.type(6, {2}), {{InitKind::Fill, "3'b000"}}, false, true);
+    fixture.state("request", fixture.type(3), {{InitKind::Constant, "3'b000"}});
+    fixture.writer("queue", OperationKind::kRegisterWriteArrayPort, std::array{enable, index, channel},
+        std::array{clock}, {"posedge"});
+    const auto queued = fixture.read("queued", "queue", std::array{index});
+    const auto selected = fixture.operation("selected", OperationKind::kMux, fixture.type(3),
+        std::array{select, channel, queued});
+    fixture.writer("request", OperationKind::kRegisterWritePort, std::array{on, selected},
+        std::array{clock}, {"posedge"});
+    const auto current = fixture.read("current", "request");
+    const auto slice = [&](const std::string& name, int64_t low, int64_t high) {
+        const auto value = fixture.operation(name, OperationKind::kSliceStatic, fixture.type(high - low + 1),
+            std::array{current});
+        graph.setAttr(graph.valueDef(value), "sliceStart", low);
+        graph.setAttr(graph.valueDef(value), "sliceEnd", high);
+        graph.bindOutputPort(name, value);
+        return value;
+    };
+    const auto lower = slice("lower", 0, 1), upper = slice("upper", 2, 2);
+    fixture.run();
+    const auto lowDefinition = graph.valueDef(lower);
+    const auto literal = graph.opAttrRange(lowDefinition).find("constValue");
+    require(graph.opKind(lowDefinition) == OperationKind::kConstant && literal &&
+            exactlyEqual(SVInt::fromString(*literal->value().get<std::string>()), SVInt(2, 0, false)),
+        "constant low bits did not cross a varying queue and request register");
+    require(graph.opKind(graph.valueDef(upper)) == OperationKind::kSliceStatic &&
+            graph.opKind(graph.valueDef(current)) == OperationKind::kRegisterReadPort,
+        "initially zero but changeable high bit was folded");
 }
 
 void uncertainInitialization(bool nodes)
@@ -595,6 +760,8 @@ void changingResetPriority(bool nodes)
 int main()
 {
     try {
+        memoryReadAlias();
+        narrowedFeedbackTail();
         for (const bool nodes : {false, true}) {
             scalarHoldReset(nodes);
             changingState(nodes, false);
@@ -605,6 +772,7 @@ int main()
             memoryFillAndMask(nodes, false);
             memoryFillAndMask(nodes, true);
             dynamicReadBounds(nodes);
+            partialStateThroughMux(nodes);
             uncertainInitialization(nodes);
             latchAndDisabledWriter(nodes, false);
             latchAndDisabledWriter(nodes, true);

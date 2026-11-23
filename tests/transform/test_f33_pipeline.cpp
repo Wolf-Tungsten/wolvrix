@@ -1,12 +1,17 @@
 #include "../../lib/transform/constant_state.hpp"
+#include "core/semantic_exchange.hpp"
 #include "core/state.hpp"
+#include "core/store.hpp"
 #include "core/transform.hpp"
 #include "ingest/firrtl.hpp"
 #include "grhsim_oracle.hpp"
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -45,6 +50,139 @@ void validate(const grh::Graph& graph, const std::string& stage)
     require(graph.validateSemanticTree().empty(), stage + " invalid SemanticTree");
     require(graph.validateSemanticBindings().empty(), stage + " invalid source binding");
     require(graph.validateUseLists().empty(), stage + " invalid use lists");
+}
+
+void tracedOptimizations()
+{
+    grh::Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    auto& tree = graph.getOrCreateSemanticTree("trace.fir", "top", "top");
+    const auto node = [&](const std::string& name, int32_t width, OperationKind kind,
+                          std::initializer_list<grh::ValueId> operands) {
+        const auto output = graph.createValue({grh::ValueType::Logic, width, false});
+        const auto op = graph.createOperation(kind);
+        for (const auto input : operands) graph.addOperand(op, input);
+        graph.addResult(op, output);
+        graph.addSemanticNode({0, tree.root(), name, {op}, {output}});
+        return output;
+    };
+    const auto input = [&](const std::string& name, int32_t width) {
+        const auto value = graph.createValue({grh::ValueType::Logic, width, false});
+        graph.bindInputPort(name, value);
+        graph.addSemanticNode({0, tree.root(), name, {}, {value}});
+        return value;
+    };
+    const auto select = input("select", 1), data = input("data", 8);
+    const auto mux = node("mux", 8, OperationKind::kMux, {select, data, data});
+    graph.bindOutputPort("mux", mux);
+    const auto inverted = node("inverted", 8, OperationKind::kNot, {data});
+    const auto low = node("low", 3, OperationKind::kSliceStatic, {inverted});
+    const auto slice = graph.valueDef(low);
+    graph.setAttr(slice, "sliceStart", int64_t{0});
+    graph.setAttr(slice, "sliceEnd", int64_t{2});
+    graph.bindOutputPort("low", low);
+    const auto zero = node("zero", 8, OperationKind::kConstant, {});
+    graph.setAttr(graph.valueDef(zero), "constValue", std::string("8'h00"));
+    const auto folded = node("folded", 8, OperationKind::kAnd, {data, zero});
+    graph.bindOutputPort("folded", folded);
+    auto reference = design.clone();
+
+    for (const auto& [pass, reason] : std::array{
+             std::pair{"expr-opt", "identical_mux_arms"},
+             std::pair{"used-bits", "narrow_width:8->3"},
+             std::pair{"constant-analysis", "fold_constant_result"}}) {
+        const auto directory = std::filesystem::path(WOLVRIX_F33_PIPELINE_OUTPUT) / pass;
+        grh::SemanticExchangeOptions options;
+        options.directory = directory;
+        options.pass = pass;
+        grh::SemanticNodeExchange trace(graph, std::move(options));
+        run(design, pass);
+        trace.finish(pass);
+        run(reference, pass);
+        store::StoreJson writer;
+        const auto expected = writer.storeToString(reference), actual = writer.storeToString(design);
+        require(expected && expected == actual, std::string(pass) + " trace changed the graph");
+        std::ifstream stream(directory / "evolution.tsv");
+        const std::string rows{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+        require(rows.find(reason) != std::string::npos &&
+                    (rows.starts_with("mutation\t") || rows.find("\nmutation\t") != std::string::npos) &&
+                    rows.find("\"replayComplete\":true") != std::string::npos,
+                std::string(pass) + " trace lacks rewrite evidence");
+    }
+}
+
+void qualifiedWriteAndSignReplication()
+{
+    using grh::ValueId;
+    grh::Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const grh::LogicalType bit{grh::ValueType::Logic, 1, false};
+    const grh::LogicalType pair{grh::ValueType::Logic, 2, false};
+    const auto input = [&](const char* name) {
+        const auto value = graph.createValue(graph.internSymbol(name), bit);
+        graph.bindInputPort(name, value);
+        return value;
+    };
+    const auto make = [&](OperationKind kind, const grh::LogicalType& type,
+                          std::initializer_list<ValueId> operands) {
+        const auto op = graph.createOperation(kind);
+        const auto result = graph.createValue(type);
+        for (const auto operand : operands) graph.addOperand(op, operand);
+        graph.addResult(op, result);
+        return result;
+    };
+    const auto literal = [&](const grh::LogicalType& type, const char* text) {
+        const auto value = make(OperationKind::kConstant, type, {});
+        graph.setAttr(graph.valueDef(value), "constValue", std::string(text));
+        return value;
+    };
+    const auto clock = input("clock"), otherClock = input("otherClock"), sample = input("sample");
+    const auto zero = literal(bit, "1'b0"), one = literal(bit, "1'b1");
+    const auto state = [&](const char* name, ValueId enable, ValueId data, ValueId event) {
+        const auto declaration = graph.createOperation(OperationKind::kRegister, graph.internSymbol(name));
+        grh::setStateLogicalType(graph, declaration, bit);
+        grh::InitStep init;
+        init.value = "1'bx";
+        grh::setStateInitSpec(graph, declaration, {init});
+        const auto read = make(OperationKind::kRegisterReadPort, bit, {});
+        graph.setAttr(graph.valueDef(read), "regSymbol", std::string(name));
+        const auto writer = graph.createOperation(OperationKind::kRegisterWritePort);
+        for (const auto arg : {enable, data, event}) graph.addOperand(writer, arg);
+        graph.setAttr(writer, "regSymbol", std::string(name));
+        graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge"});
+        graph.assignWriterOrder(writer, name);
+        return read;
+    };
+    const auto valid = state("valid", one, sample, clock);
+    const auto same = state("same", sample, one, clock);
+    const auto other = state("other", sample, one, otherClock);
+    const auto selected = make(OperationKind::kMux, bit, {valid, same, zero});
+    const auto unproven = make(OperationKind::kMux, bit, {valid, other, zero});
+    const auto sign = make(OperationKind::kMux, pair, {sample, literal(pair, "2'b11"), literal(pair, "2'b00")});
+    graph.bindOutputPort("selected", selected);
+    graph.bindOutputPort("unproven", unproven);
+    graph.bindOutputPort("sign", sign);
+    const auto before = design.clone();
+    run(design, "constant-analysis");
+    validate(graph, "qualified writes and repeated signs");
+    require(graph.opKind(graph.valueDef(selected)) == OperationKind::kAssign &&
+            graph.opOperands(graph.valueDef(selected)).front() == valid,
+            "matching data and valid sampling did not fold");
+    require(graph.opKind(graph.valueDef(unproven)) == OperationKind::kMux,
+            "different event clocks were treated as simultaneous");
+    require(graph.opKind(graph.valueDef(sign)) == OperationKind::kReplicate,
+            "wide sign mux did not become bit replication");
+    grhsim_test::Oracle original(*before.findGraph("top")), candidate(graph);
+    for (const auto [clockLevel, otherLevel, sampleLevel] : std::array<std::array<uint64_t, 3>, 8>{{
+             {0, 0, 0}, {1, 0, 0}, {0, 0, 1}, {1, 0, 1},
+             {0, 1, 1}, {1, 0, 0}, {0, 0, 0}, {1, 0, 0}}}) {
+        const std::map<std::string, uint64_t> inputs{{"clock", clockLevel},
+            {"otherClock", otherLevel}, {"sample", sampleLevel}};
+        require(original.eval(inputs).outputs == candidate.eval(inputs).outputs,
+                "registered-valid or repeated-sign fold changed simulation output");
+    }
 }
 
 struct RetainedOperation {
@@ -200,8 +338,8 @@ void pipeline(bool annotations)
     if (annotations) {
         const auto stamp = transform::DesignStamp::capture(graph);
         std::string error;
-        auto pass = transform::makePass("alias-analysis", {}, error);
-        require(bool(pass), "missing alias-analysis factory");
+        auto pass = transform::makePass("grhsim-dialect-translate", {}, error);
+        require(bool(pass), "missing grhsim-dialect-translate factory");
         transform::PassManager manager;
         manager.addPass(std::move(pass));
         transform::PassDiagnostics diagnostics;
@@ -214,7 +352,7 @@ void pipeline(bool annotations)
 
 int main()
 {
-    try { pipeline(false); pipeline(true); }
+    try { tracedOptimizations(); qualifiedWriteAndSignReplication(); pipeline(false); pipeline(true); }
     catch (const std::exception& error) { std::cerr << "[f33-pipeline] " << error.what() << '\n'; return 1; }
     return 0;
 }

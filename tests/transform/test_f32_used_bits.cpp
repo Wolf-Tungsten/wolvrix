@@ -1,4 +1,5 @@
 #include "core/comb_array_update.hpp"
+#include "core/semantic_exchange.hpp"
 #include "core/state.hpp"
 #include "core/store.hpp"
 #include "core/transform.hpp"
@@ -262,6 +263,185 @@ void scalarGeometry(bool nodes)
     }
     require(f.graph.operations().size() >= operations, "UsedBits performed hidden DCE");
     compare(reference, f, {{{"source", 0}}, {{"source", 7}}, {{"source", 0xa5}}, {{"source", 255}}});
+}
+
+void droppedCarry(bool nodes)
+{
+    activeCase = "droppedCarry";
+    Fixture f(nodes);
+    const auto source = f.input("source");
+    const auto one = f.constant("one", "1'd1");
+    const auto add = f.compute("add", OperationKind::kAdd, f.type(9), {source, one});
+    const auto sum = f.compute("sum", OperationKind::kAssign, f.type(9), {add});
+    const auto low = f.low("low", sum, 8);
+    const auto lowOp = f.graph.valueDef(low);
+    if (nodes)
+        f.graph.addSemanticBoundaryUse({f.identities.at("sum"), f.identities.at("low"), sum, lowOp, 0, "data"});
+
+    const auto full = f.compute("full", OperationKind::kAdd, f.type(9), {source, one});
+    f.graph.bindOutputPort("full", full);
+    const auto stillSlice = f.low("still_slice", full, 8);
+    const auto wide = f.compute("wide", OperationKind::kAdd, f.type(9), {source, one});
+    const auto dropsTwo = f.low("drops_two", wide, 7);
+    const auto wideInput = f.input("wide_input", 9);
+    const auto copy = f.compute("copy", OperationKind::kAssign, f.type(9), {wideInput});
+    if (nodes)
+        f.graph.addSemanticBoundaryUse({f.identities.at("wide_input"), f.identities.at("copy"),
+                                        wideInput, f.graph.valueDef(copy), 0, "data"});
+    const auto dropsInputBit = f.low("drops_input_bit", copy, 8);
+
+    const auto reference = f.reference();
+    f.run(true);
+    require(f.graph.valueWidth(sum) == 8 && f.graph.opKind(lowOp) == OperationKind::kAssign &&
+                f.graph.opOperands(lowOp)[0] == sum,
+            "UsedBits left a slice after removing the carry bit");
+    require(f.graph.opKind(f.graph.valueDef(stillSlice)) == OperationKind::kSliceStatic,
+            "UsedBits forwarded a partial slice of the observable full sum");
+    require(f.graph.valueWidth(wide) == 7 &&
+                f.graph.opKind(f.graph.valueDef(dropsTwo)) == OperationKind::kAssign &&
+                f.graph.opOperands(f.graph.valueDef(dropsTwo))[0] == wide,
+            "UsedBits kept a redundant slice after dropping two sum bits");
+    const auto inputSlice = f.graph.opOperands(f.graph.valueDef(copy))[0];
+    require(f.graph.valueWidth(copy) == 8 &&
+                f.graph.opKind(f.graph.valueDef(inputSlice)) == OperationKind::kSliceStatic &&
+                f.graph.opOperands(f.graph.valueDef(inputSlice))[0] == wideInput &&
+                f.graph.opKind(f.graph.valueDef(dropsInputBit)) == OperationKind::kAssign &&
+                f.graph.opOperands(f.graph.valueDef(dropsInputBit))[0] == copy,
+            "UsedBits failed to preserve the input truncation through the named copy");
+    if (nodes) {
+        const auto uses = f.graph.semanticBoundaryUsesForNode(f.identities.at("low"));
+        require(uses == std::vector<SemanticBoundaryUse>{{f.identities.at("sum"), f.identities.at("low"),
+                                                          sum, lowOp, 0, "data"}},
+                "UsedBits lost the named source of the carry slice");
+        const auto copyUses = f.graph.semanticBoundaryUsesForNode(f.identities.at("copy"));
+        require(copyUses == std::vector<SemanticBoundaryUse>{{f.identities.at("wide_input"), f.identities.at("copy"),
+                                                               wideInput, f.graph.valueDef(inputSlice), 0, "data"}},
+                "UsedBits left the named source in front of the inserted truncation");
+    }
+    compare(reference, f, {{{"source", 0}, {"wide_input", 0}},
+                           {{"source", 127}, {"wide_input", 384}},
+                           {{"source", 255}, {"wide_input", 511}}});
+}
+
+void narrowedConcat(bool nodes)
+{
+    activeCase = "narrowedConcat";
+    Fixture f(nodes);
+    const auto flag = f.input("flag", 1);
+    const auto value = f.input("value", 6);
+    const auto narrow = f.compute("narrow", OperationKind::kConcat, f.type(7), {flag, value});
+    const auto narrowOp = f.graph.valueDef(narrow);
+    const auto partial = f.compute("partial", OperationKind::kConcat, f.type(7), {flag, value});
+    const auto wide = f.compute("wide", OperationKind::kConcat, f.type(7), {flag, value});
+    f.low("low", narrow, 6);
+    f.low("partial_out", partial, 5);
+    f.graph.bindOutputPort("wide", wide);
+    if (nodes) {
+        const auto target = f.identities.at("narrow");
+        f.graph.addSemanticBoundaryUse({f.identities.at("flag"), target, flag, narrowOp, 0, "data"});
+        f.graph.addSemanticBoundaryUse({f.identities.at("value"), target, value, narrowOp, 1, "data"});
+    }
+
+    const auto reference = f.reference();
+    f.run();
+    const auto operands = f.graph.opOperands(narrowOp);
+    require(f.graph.valueWidth(narrow) == 6 && f.graph.opKind(narrowOp) == OperationKind::kAssign &&
+                operands.size() == 1 && operands.front() == value,
+            "UsedBits left a concat over its sole retained input");
+    if (nodes) {
+        const auto target = f.identities.at("narrow");
+        require(f.graph.semanticBoundaryUsesForNode(target) ==
+                    std::vector<SemanticBoundaryUse>{{f.identities.at("value"), target, value, narrowOp, 0, "data"}},
+                "UsedBits did not move the retained named input to slot zero");
+    }
+    const auto partialOperands = f.graph.opOperands(f.graph.valueDef(partial));
+    require(f.graph.valueWidth(partial) == 5 && partialOperands.size() == 1 &&
+                f.graph.opKind(f.graph.valueDef(partialOperands.front())) == OperationKind::kSliceStatic,
+            "UsedBits lost the truncation of a partially retained input");
+    require(f.graph.opKind(f.graph.valueDef(wide)) == OperationKind::kConcat && f.graph.valueWidth(wide) == 7,
+            "UsedBits dropped the observed high bit of a concat");
+    compare(reference, f, {{{"flag", 0}, {"value", 0}}, {{"flag", 1}, {"value", 32}},
+                           {{"flag", 1}, {"value", 63}}});
+}
+
+void narrowedLeftShift(bool nodes)
+{
+    activeCase = "narrowedLeftShift";
+    Fixture f(nodes);
+    const auto source = f.input("source", 2);
+    const auto amount = f.constant("amount", "32'd1");
+    const auto dynamicAmount = f.input("dynamic_amount", 2);
+    const auto shift = f.compute("shift", OperationKind::kShl, f.type(3), {source, amount});
+    const auto named = f.compute("named", OperationKind::kAssign, f.type(3), {shift});
+    const auto low = f.low("low", named, 2);
+    const auto lowOp = f.graph.valueDef(low);
+    if (nodes)
+        f.graph.addSemanticBoundaryUse({f.identities.at("named"), f.identities.at("low"), named, lowOp, 0, "data"});
+
+    const auto full = f.compute("full", OperationKind::kShl, f.type(3), {source, amount});
+    f.graph.bindOutputPort("full", full);
+    const auto stillSlice = f.low("still_slice", full, 2);
+    const auto dynamic = f.compute("dynamic", OperationKind::kShl, f.type(3), {source, dynamicAmount});
+    const auto dynamicSlice = f.low("dynamic_slice", dynamic, 2);
+
+    const auto reference = f.reference();
+    f.run();
+    require(f.graph.valueWidth(named) == 2 && f.graph.opKind(lowOp) == OperationKind::kAssign &&
+                f.graph.opOperands(lowOp)[0] == named,
+            "UsedBits left a full-width slice over a narrowed left shift");
+    require(f.graph.opKind(f.graph.valueDef(stillSlice)) == OperationKind::kSliceStatic,
+            "UsedBits forwarded a partial slice of the observable full shift");
+    require(f.graph.valueWidth(dynamic) == 2 &&
+                f.graph.opKind(f.graph.valueDef(dynamicSlice)) == OperationKind::kAssign &&
+                f.graph.opOperands(f.graph.valueDef(dynamicSlice))[0] == dynamic,
+            "UsedBits kept a redundant slice after narrowing a dynamic shift");
+    if (nodes) {
+        const auto uses = f.graph.semanticBoundaryUsesForNode(f.identities.at("low"));
+        require(uses == std::vector<SemanticBoundaryUse>{{f.identities.at("named"), f.identities.at("low"),
+                                                          named, lowOp, 0, "data"}},
+                "UsedBits lost the named source of the shift slice");
+    }
+    compare(reference, f, {{{"source", 0}, {"dynamic_amount", 0}},
+                           {{"source", 1}, {"dynamic_amount", 1}},
+                           {{"source", 2}, {"dynamic_amount", 2}},
+                           {{"source", 3}, {"dynamic_amount", 3}}});
+}
+
+void narrowedSignedTail(bool nodes)
+{
+    activeCase = "narrowedSignedTail";
+    Fixture f(nodes);
+    const auto input = f.input("input", 10, true);
+    const auto offset = f.constant("offset", "10'sd72");
+    const auto difference = f.compute("difference", OperationKind::kSub, f.type(10, {}, true), {input, offset});
+    const auto tail = f.compute("tail", OperationKind::kSliceStatic, f.type(9), {difference});
+    const auto tailOp = f.graph.valueDef(tail);
+    f.graph.setAttr(tailOp, "sliceStart", int64_t{0});
+    f.graph.setAttr(tailOp, "sliceEnd", int64_t{8});
+    if (nodes)
+        f.graph.addSemanticBoundaryUse({f.identities.at("difference"), f.identities.at("tail"),
+                                        difference, tailOp, 0, "data"});
+    f.graph.bindOutputPort("out", f.invert("result", tail));
+    const auto reference = f.reference();
+
+    f.run(true);
+    const auto narrowed = f.graph.opAttrRange(tailOp).find(kNarrowedSliceReference);
+    require(f.graph.valueWidth(difference) == 9 && f.graph.valueSigned(difference) &&
+                !f.graph.valueSigned(tail) && f.graph.opKind(tailOp) == OperationKind::kAssign &&
+                narrowed && narrowed->value().get<bool>().value_or(false),
+            "UsedBits did not preserve the unsigned type of the narrowed tail reference");
+    if (nodes) {
+        std::string error;
+        transform::PassManager manager;
+        manager.addPass(transform::makePass("alias-analysis", {}, error));
+        transform::PassDiagnostics diagnostics;
+        require(manager.run(f.design, diagnostics).success && f.graph.validateSemanticTree().empty(),
+                "AliasAnalysis failed on the narrowed tail reference");
+        require(!f.graph.semanticTree()->contains(f.identities.at("tail")) &&
+                    f.graph.semanticTree()->contains(f.identities.at("difference")),
+                "AliasAnalysis retained the narrowed tail or retired its source");
+    }
+    compare(reference, f, {{{"input", 0}}, {{"input", 73}}, {{"input", 1023}}});
 }
 
 void overwrittenGroups(bool nodes)
@@ -967,6 +1147,10 @@ int main()
         for (const bool nodes : {false, true}) {
             activeNodes = nodes;
             scalarGeometry(nodes);
+            droppedCarry(nodes);
+            narrowedConcat(nodes);
+            narrowedLeftShift(nodes);
+            narrowedSignedTail(nodes);
             overwrittenGroups(nodes);
             conditionalAndUnknown(nodes, false);
             conditionalAndUnknown(nodes, true);

@@ -117,6 +117,11 @@ selection 和来源绑定共用静态切片几何：`kSliceArray` 的常量前�
 whole-array 边界。沿无独立具名边界的静态视图继续检查 consumer，真实
 动态 `kSliceArray` 仍阻止源 Node 的 optional split。
 
+当静态连接只读取具名上游成员的低位时，拆分保留该成员上的 `kSliceStatic`。
+例如把 8 位的 `source[i]` 接到 7 位的 `target[i]`，拆分后的 `target_i`
+对 `source_i` 取低 7 位。具名标量 Mux 的低位消费者同样保留原切片边界。
+`used-bits` 可以在高位无人读取时缩窄上游并把切片改为直连。
+
 ## 状态数组重写
 
 ### F30 有序数组更新

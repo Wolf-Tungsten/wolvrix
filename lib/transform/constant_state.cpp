@@ -53,10 +53,15 @@ SVInt literal(const std::string& text, int32_t width, bool sign, bool twoState)
 struct State {
     OperationId declaration;
     LogicalType type;
-    Bits initial;
+    Bits invariant;
     std::vector<OperationId> reads, writers;
     bool candidate = false;
 };
+
+bool hasKnownBits(const SVInt& bits)
+{
+    return !bits.hasUnknown() || bits.countXs() + bits.countZs() < bits.getBitWidth();
+}
 
 Bits initialBits(const Graph& graph, OperationId declaration, const LogicalType& type, bool twoState)
 {
@@ -108,9 +113,9 @@ public:
             const auto kind = graph_.opKind(op);
             if (kind != OperationKind::kRegister && kind != OperationKind::kLatch) continue;
             State state{op, stateLogicalType(graph_, op), {}, {}, {}, false};
-            state.initial = initialBits(graph_, op, state.type,
+            state.invariant = initialBits(graph_, op, state.type,
                 twoState_ || state.type.domain == LogicDomain::TwoState);
-            state.candidate = state.initial.has_value();
+            state.candidate = state.invariant.has_value();
             byDeclaration_.emplace(op, states_.size());
             states_.push_back(std::move(state));
         }
@@ -131,7 +136,7 @@ public:
         }
     }
 
-    std::vector<StateConstantRead> run()
+    std::vector<StateConstantRead> run(bool includePartial)
     {
         if (states_.empty()) return {};
         // All candidates are initialized to the proposed invariant. Remove
@@ -153,19 +158,25 @@ public:
             pending[index] = false;
             auto& state = states_[index];
             if (!state.candidate) continue;
-            for (const auto writer : state.writers) if (!preserves(state, writer)) {
-                state.candidate = false;
-                invalidate(state, queue, pending);
-                break;
+            bool changed = false;
+            for (const auto writer : state.writers) {
+                if (!preserves(state, writer, changed)) {
+                    state.candidate = false;
+                    changed = true;
+                    break;
+                }
             }
+            if (changed) invalidate(state, queue, pending);
         }
         std::vector<StateConstantRead> result;
         for (const auto& state : states_) {
             if (!state.candidate) continue;
+            const bool fromFirrtlMemory = graph_.opAttrRange(state.declaration).find("firrtl.memory").has_value();
             for (const auto read : state.reads) {
                 const auto results = graph_.opResults(read);
                 if (results.size() != 1) continue;
-                if (const auto bits = value(results.front())) result.push_back({read, *bits});
+                if (auto bits = value(results.front()); bits && (includePartial || !bits->hasUnknown()))
+                    result.push_back({read, std::move(*bits), fromFirrtlMemory});
             }
         }
         return result;
@@ -178,7 +189,7 @@ private:
 
     void remember(ValueId id, Bits bits)
     {
-        if (!bits) {
+        if (!bits || (twoState_ && !hasKnownBits(*bits))) {
             cache_[id.index] = Unknown;
             return;
         }
@@ -224,8 +235,10 @@ private:
     Bits normalized(ValueId id, Bits bits) const
     {
         if (!bits || graph_.valueType(id) != ValueType::Logic) return {};
+        // In two-state analysis an X in a transfer result represents a bit
+        // that may vary. Only source literals undergo the X/Z projection.
         return normalize(std::move(*bits), graph_.valueWidth(id), graph_.valueSigned(id),
-            twoState_ || graph_.valueDomain(id) == LogicDomain::TwoState);
+            !twoState_ && graph_.valueDomain(id) == LogicDomain::TwoState);
     }
 
     const SVInt* known(ValueId id) const
@@ -290,17 +303,24 @@ private:
                 const auto indexWidth = graph_.valueWidth(args[axis]);
                 // Dynamic FourState X/Z indices also take the zero-read path.
                 mayBeOutOfBounds |= (!twoState_ && graph_.valueDomain(args[axis]) == LogicDomain::FourState) ||
-                    indexWidth >= 63 || (uint64_t{1} << indexWidth) > static_cast<uint64_t>(state.type.shape[axis]);
+                    graph_.valueSigned(args[axis]) || indexWidth >= 63 ||
+                    (uint64_t{1} << indexWidth) > static_cast<uint64_t>(state.type.shape[axis]);
             }
         }
-        if (!dynamic) return state.initial->slice(offset + width - 1, offset);
+        if (!dynamic) return state.invariant->slice(offset + width - 1, offset);
         // Dynamic reads are constant only when every selected suffix is the
         // same, including the specified zero result for an invalid address.
-        const auto first = state.initial->slice(width - 1, 0);
-        if (mayBeOutOfBounds && !static_cast<bool>(first == 0)) return {};
+        auto merged = state.invariant->slice(width - 1, 0);
+        const auto intersect = [&](const SVInt& other) {
+            if (exactlyEqual(merged, other)) return true;
+            if (!twoState_) return false;
+            merged = SVInt::conditional(SVInt::createFillX(1, false), merged, other);
+            return hasKnownBits(merged);
+        };
+        if (mayBeOutOfBounds && !intersect(SVInt(width, 0, false))) return {};
         for (int64_t low = width; low < state.type.width; low += width)
-            if (!exactlyEqual(first, state.initial->slice(low + width - 1, low))) return {};
-        return first;
+            if (!intersect(state.invariant->slice(low + width - 1, low))) return {};
+        return merged;
     }
 
     Bits evaluate(ValueId result, OperationId op)
@@ -318,7 +338,12 @@ private:
             const bool bothSigned = graph_.valueSigned(args[1]) && graph_.valueSigned(args[2]);
             const auto arm = [&](std::size_t index) -> Bits {
                 const auto* bits = known(args[index]);
-                if (!bits) return {};
+                if (!bits) {
+                    if (!twoState_) return {};
+                    const auto type = graph_.valueLogicalType(args[index]);
+                    auto unknown = SVInt::createFillX(type.width, type.isSigned);
+                    return type.width < commonWidth ? unknown.extend(commonWidth, bothSigned) : unknown;
+                }
                 // Match SVInt::conditional: size the arms to their common
                 // width before applying the result's own type conversion.
                 if (bits->getBitWidth() < static_cast<uint32_t>(commonWidth))
@@ -326,18 +351,45 @@ private:
                 return *bits;
             };
             const auto* condition = known(args[0]);
-            if (condition && !condition->hasUnknown())
-                return arm(static_cast<bool>(*condition == 0) ? 2 : 1);
+            if (condition) {
+                const auto truth = condition->reductionOr();
+                if (!truth.isUnknown()) return arm(static_cast<bool>(truth) ? 1 : 2);
+            }
             const auto yes = arm(1);
             const auto no = arm(2);
             if (yes && no && exactlyEqual(*yes, *no)) return yes;
+            if (twoState_ && yes && no)
+                return SVInt::conditional(SVInt::createFillX(1, false), *yes, *no);
+        }
+        // These operations' four-state evaluator is conservative when X
+        // denotes a varying binary bit rather than a literal HDL X.
+        const bool acceptsPartial = twoState_ && (kind == OperationKind::kAssign ||
+            kind == OperationKind::kConcat || kind == OperationKind::kArrayCreate ||
+            kind == OperationKind::kSliceStatic || kind == OperationKind::kSliceArray ||
+            kind == OperationKind::kReplicate);
+        if (acceptsPartial && std::ranges::none_of(args, [&](auto arg) { return known(arg); }))
+            return {};
+        if (twoState_ && kind == OperationKind::kSliceArray && !args.empty()) {
+            const auto shape = graph_.valueShape(args.front());
+            if (args.size() <= 1 || args.size() - 1 > shape.size()) return {};
+            for (std::size_t axis = 0; axis < args.size() - 1; ++axis) {
+                const auto* bits = known(args[axis + 1]);
+                const auto index = bits && !bits->hasUnknown() ? bits->as<uint64_t>() : std::nullopt;
+                if (!index || *index >= static_cast<uint64_t>(shape[axis])) return {};
+            }
         }
         std::vector<SVInt> operands;
         operands.reserve(args.size());
-        for (const auto arg : args) {
+        for (std::size_t index = 0; index < args.size(); ++index) {
+            const auto arg = args[index];
             const auto* bits = known(arg);
-            if (!bits) return {};
-            operands.push_back(*bits);
+            const bool literalRequired = kind == OperationKind::kSliceArray && index != 0;
+            if (bits && (!twoState_ || !bits->hasUnknown() || (acceptsPartial && !literalRequired))) {
+                operands.push_back(*bits);
+            } else {
+                if (!acceptsPartial || literalRequired || graph_.valueType(arg) != ValueType::Logic) return {};
+                operands.push_back(SVInt::createFillX(graph_.valueWidth(arg), graph_.valueSigned(arg)));
+            }
         }
         if ((kind == OperationKind::kDiv || kind == OperationKind::kMod) && operands.size() == 2 &&
             !operands[1].hasUnknown() && static_cast<bool>(operands[1] == 0)) return {};
@@ -345,14 +397,14 @@ private:
         return evaluateLogicOperation(graph_, op, operands, kind);
     }
 
-    bool preserves(const State& state, OperationId writer)
+    bool preserves(State& state, OperationId writer, bool& changed)
     {
         const auto kind = graph_.opKind(writer);
         const auto args = graph_.opOperands(writer);
         const auto eventStart = firstEventOperandIndex(graph_, writer);
         if (!eventStart || *eventStart > args.size() || args.empty()) return false;
         const auto enabled = value(args.front());
-        if (enabled && !static_cast<bool>(enabled->reductionOr())) return true;
+        if (enabled && exactlyEqual(enabled->reductionOr(), slang::logic_t(0))) return true;
         const bool masked = kind == OperationKind::kRegisterWriteMaskPort ||
             kind == OperationKind::kRegisterWriteArrayMaskPort || kind == OperationKind::kLatchWritePort;
         const bool indexed = kind == OperationKind::kRegisterWriteArrayPort ||
@@ -374,27 +426,63 @@ private:
         }
         Bits mask = masked ? value(args[dataIndex + 1]) : Bits{};
         if (mask) {
-            *mask = normalize(std::move(*mask), width, false, twoState_);
-            if (!static_cast<bool>(mask->reductionOr())) return true;
+            *mask = normalize(std::move(*mask), width, false, false);
+            if (exactlyEqual(mask->reductionOr(), slang::logic_t(0))) return true;
         }
         auto data = value(args[dataIndex]);
-        if (!data) return false;
+        if (!data) {
+            if (!twoState_ || !mask) return false;
+            data = SVInt::createFillX(width, state.type.isSigned);
+        }
         if (kind == OperationKind::kRegisterFillPort && data->getBitWidth() == static_cast<uint32_t>(state.type.leafWidth()))
             *data = data->replicate(SVInt(static_cast<uint64_t>(state.type.width / state.type.leafWidth())));
         *data = normalize(std::move(*data), width, state.type.isSigned,
-            twoState_ || state.type.domain == LogicDomain::TwoState);
+            !twoState_ && state.type.domain == LogicDomain::TwoState);
         const auto regionMatches = [&](int64_t low) {
-            const auto original = state.initial->slice(low + width - 1, low);
+            const auto original = state.invariant->slice(low + width - 1, low);
+            if (twoState_) {
+                // A zero mask bit leaves the old value in place. Any other
+                // mask bit may write, so the payload must agree there.
+                if (exactlyEqual(original, *data)) return true;
+                auto payload = *data;
+                if (mask) {
+                    auto keep = ~*mask;
+                    keep.flattenUnknowns();
+                    payload = (payload & ~keep) | (original & keep);
+                }
+                auto surviving = SVInt::conditional(SVInt::createFillX(1, false), original, payload);
+                if (!exactlyEqual(surviving, original)) {
+                    if (state.invariant->hasUnknown()) {
+                        state.invariant->set(low + width - 1, low, surviving);
+                    } else {
+                        // Assemble the first partial value because set()
+                        // adding X to a known SVInt can corrupt other words.
+                        std::vector<SVInt> pieces;
+                        const auto high = low + width;
+                        if (high < state.type.width)
+                            pieces.push_back(state.invariant->slice(state.type.width - 1, high));
+                        pieces.push_back(std::move(surviving));
+                        if (low) pieces.push_back(state.invariant->slice(low - 1, 0));
+                        *state.invariant = SVInt::concat(pieces);
+                    }
+                    changed = true;
+                }
+                return true;
+            }
             if (!masked || !mask) return exactlyEqual(original, *data);
             for (int32_t bit = 0; bit < width; ++bit)
                 if (static_cast<bool>((*mask)[bit]) && !exactlyEqual(original[bit], (*data)[bit])) return false;
             return true;
         };
-        if (!dynamic) return regionMatches(offset);
-        // A dynamic target might select any suffix. Requiring every suffix to
-        // preserve its old value is conservative for mixed static/dynamic axes.
-        for (int64_t low = 0; low < state.type.width; low += width) if (!regionMatches(low)) return false;
-        return true;
+        if (!dynamic) {
+            if (!regionMatches(offset)) return false;
+        } else {
+            // A dynamic target may select any suffix. Checking them all
+            // also covers mixed static and dynamic indexing.
+            for (int64_t low = 0; low < state.type.width; low += width)
+                if (!regionMatches(low)) return false;
+        }
+        return !twoState_ || hasKnownBits(*state.invariant);
     }
 
     const Graph& graph_;
@@ -407,9 +495,9 @@ private:
 };
 } // namespace
 
-std::vector<StateConstantRead> findConstantStateReads(const Graph& graph, bool twoState)
+std::vector<StateConstantRead> findConstantStateReads(const Graph& graph, bool twoState, bool includePartial)
 {
-    return Proof(graph, twoState).run();
+    return Proof(graph, twoState).run(includePartial);
 }
 
 } // namespace wolvrix::lib::transform::detail

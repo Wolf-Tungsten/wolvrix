@@ -2001,9 +2001,12 @@ namespace wolvrix::lib::transform
             return loops;
         }
 
+        using ArrayBitProjections = std::unordered_set<OperationId, OperationIdHash>;
+
         [[maybe_unused]] bool retargetSliceOp(Graph &graph,
                              OperationId opId,
                              const std::unordered_set<ValueId, ValueIdHash> &loopSet,
+                             const ArrayBitProjections &arrayBitProjections,
                              std::size_t &retargeted,
                              const std::function<void(const Operation &, std::string)> &onError,
                              TransitiveDepScratch &depScratch,
@@ -2104,6 +2107,8 @@ namespace wolvrix::lib::transform
                 return false;
             }
             const OperationKind baseDefKind = graph.opKind(baseDefId);
+            const bool bitProjection = opKind == OperationKind::kSliceStatic &&
+                !getIntAttr(graph, opId, "firrtl.retargetedArrayReadOffset");
 
             auto foldArrayReadInFalseLoop = [&]() {
                 if (opKind != OperationKind::kSliceArray ||
@@ -2134,6 +2139,10 @@ namespace wolvrix::lib::transform
 
             if (baseDefKind == OperationKind::kAssign)
             {
+                // A bit projection must keep its selected array read so that
+                // static array splitting can reconnect it to the named member.
+                if (bitProjection && getIntAttr(graph, baseDefId, "firrtl.retargetedArrayReadOffset"))
+                    return false;
                 const auto baseOps = graph.opOperands(baseDefId);
                 if (baseOps.size() != 1)
                 {
@@ -2155,6 +2164,16 @@ namespace wolvrix::lib::transform
                 const int64_t newWidth = newBaseRange.high - newBaseRange.low + 1;
                 if (baseWidth != newWidth)
                 {
+                    return false;
+                }
+                const auto newDefinition = graph.valueDef(newBase);
+                if (bitProjection && low == 0 && high + 1 < baseWidth &&
+                    graph.valueShape(base).empty() && graph.sameValueType(base, newBase) &&
+                    newDefinition && graph.opKind(newDefinition) == OperationKind::kMux &&
+                    !graph.valueSemanticIds(base).empty())
+                {
+                    // A named scalar Mux can supply this low slice after the
+                    // array read that closes the false loop is resolved.
                     return false;
                 }
                 if (opKind == OperationKind::kSliceArray)
@@ -2350,7 +2369,13 @@ namespace wolvrix::lib::transform
                             changed = true;
                         }
                         const int64_t operandWidth = graph.valueWidth(newBase);
-                        if (newLow == 0 && newHigh + 1 == operandWidth)
+                        const auto selectedDef = graph.valueDef(newBase);
+                        // A bit projection across a named array read still
+                        // represents the original slice after cycle repair.
+                        const bool preserveProjection = arrayBitProjections.contains(opId) ||
+                            (bitProjection && selectedDef &&
+                             getIntAttr(graph, selectedDef, "firrtl.retargetedArrayReadOffset"));
+                        if (newLow == 0 && newHigh + 1 == operandWidth && !preserveProjection)
                         {
                             graph.setOpKind(opId, OperationKind::kAssign);
                             while (graph.opOperands(opId).size() > 1)
@@ -2406,6 +2431,7 @@ namespace wolvrix::lib::transform
 
         bool retargetLoopSliceEntrances(Graph &graph,
                                         const LoopInfo &loop,
+                                        const ArrayBitProjections &arrayBitProjections,
                                         std::size_t &retargeted,
                                         const std::function<void(const Operation &, std::string)> &onError,
                                         SemanticNodeEvolution* nodeTrace)
@@ -2423,8 +2449,30 @@ namespace wolvrix::lib::transform
                     {
                         continue;
                     }
-                    if (retargetSliceOp(graph, opId, loopSet, retargeted, onError, depScratch, nodeTrace))
+                    std::optional<int64_t> namedReadOffset;
+                    if (graph.semanticTree() && graph.opKind(opId) == OperationKind::kSliceArray &&
+                        !getIntAttr(graph, opId, "firrtl.retargetedArrayReadOffset")) {
+                        const auto geometry = getSliceArrayGeometry(graph, graph.getOperation(opId));
+                        // Static array splitting can restore named scalar reads only for one-bit members.
+                        if (geometry && geometry->selectable && geometry->elementWidth == 1 &&
+                            geometry->subVolume == geometry->elementWidth &&
+                            graph.valueShape(graph.opResults(opId).front()).empty()) {
+                            const auto base = graph.opOperands(opId).front();
+                            for (const auto &use : graph.semanticBoundaryUsesForOperation(opId)) {
+                                const auto owners = graph.valueSemanticIds(base);
+                                if (use.kind == "data" && use.operandIndex == 0 && use.value == base &&
+                                    std::find(owners.begin(), owners.end(), use.source) != owners.end()) {
+                                    namedReadOffset = geometry->offset;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (retargetSliceOp(graph, opId, loopSet, arrayBitProjections, retargeted,
+                                        onError, depScratch, nodeTrace))
                     {
+                        if (namedReadOffset)
+                            graph.setAttr(opId, "firrtl.retargetedArrayReadOffset", *namedReadOffset);
                         changed = true;
                         localChanged = true;
                     }
@@ -2856,6 +2904,7 @@ namespace wolvrix::lib::transform
 
         bool splitFalseLoop(Graph &graph,
                             const LoopInfo &loop,
+                            const ArrayBitProjections &arrayBitProjections,
                             const CombLoopElimOptions &options,
                             std::size_t &valuesSplit,
                             std::size_t &opsRewritten,
@@ -4208,7 +4257,8 @@ namespace wolvrix::lib::transform
                 const ValueId firstDst = pairs.front().second;
                 try
                 {
-                    graph.setOpKind(opId, wolvrix::lib::grh::OperationKind::kAssign);
+                    const bool preserveProjection = arrayBitProjections.contains(opId);
+                    graph.setOpKind(opId, preserveProjection ? OperationKind::kSliceStatic : OperationKind::kAssign);
                     if (op.operands().empty())
                     {
                         graph.addOperand(opId, firstSrc);
@@ -4235,8 +4285,16 @@ namespace wolvrix::lib::transform
                         return false;
                     }
                     stampOrigins(opId, opId);
-                    graph.eraseAttr(opId, "sliceStart");
-                    graph.eraseAttr(opId, "sliceEnd");
+                    if (preserveProjection)
+                    {
+                        graph.setAttr(opId, "sliceStart", int64_t{0});
+                        graph.setAttr(opId, "sliceEnd", int64_t{0});
+                    }
+                    else
+                    {
+                        graph.eraseAttr(opId, "sliceStart");
+                        graph.eraseAttr(opId, "sliceEnd");
+                    }
                     graph.eraseAttr(opId, "sliceWidth");
                     graph.eraseAttr(opId, "rep");
                     graph.eraseAttr(opId, "indexCounts");
@@ -5112,6 +5170,24 @@ namespace wolvrix::lib::transform
 
             if (options_.fixFalseLoops)
             {
+                ArrayBitProjections arrayBitProjections;
+                if (graph.semanticTree())
+                {
+                    // Record the original slice before an array read is bypassed
+                    // by any of the loop repair iterations.
+                    for (const auto op : graph.operations())
+                    {
+                        if (graph.opKind(op) != OperationKind::kSliceStatic) continue;
+                        const auto operands = graph.opOperands(op);
+                        const auto results = graph.opResults(op);
+                        if (operands.size() != 1 || results.size() != 1 ||
+                            graph.valueWidth(results.front()) != 1 || graph.valueWidth(operands.front()) <= 1)
+                            continue;
+                        const auto source = graph.valueDef(operands.front());
+                        if (source && graph.opKind(source) == OperationKind::kSliceArray)
+                            arrayBitProjections.insert(op);
+                    }
+                }
                 for (std::size_t iter = 0; iter < options_.maxFixIterations; ++iter)
                 {
                     if (analysisDirty) analyzeCurrentGraph();
@@ -5138,7 +5214,8 @@ namespace wolvrix::lib::transform
                         {
                             nodeTrace->begin("false_loop_slice_retarget");
                         }
-                        if (retargetLoopSliceEntrances(graph, loop, loopSliceRetargeted, onError, nodeTrace.get()))
+                        if (retargetLoopSliceEntrances(graph, loop, arrayBitProjections,
+                                                       loopSliceRetargeted, onError, nodeTrace.get()))
                         {
                             analysisDirty = true;
                             if (nodeTrace) nodeTrace->commit();
@@ -5156,7 +5233,7 @@ namespace wolvrix::lib::transform
                             nodeTrace->begin("false_loop_internal_fragmentation");
                             for (const auto operation : loop.loopOps) nodeTrace->touchOperation(operation, false);
                         }
-                        if (splitFalseLoop(graph, loop, options_, loopValuesSplit, loopOpsRewritten,
+                        if (splitFalseLoop(graph, loop, arrayBitProjections, options_, loopValuesSplit, loopOpsRewritten,
                                            hitFragmentCap, fragmentRecords, onError, nodeTrace.get()))
                         {
                             analysisDirty = true;

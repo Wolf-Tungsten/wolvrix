@@ -1590,29 +1590,29 @@ namespace
         return verifyLoopFreeAndLegal(design, "array-const-false");
     }
 
-    int test_array_false_loop_const_index_retargeted(bool semantic = false)
+    int test_array_false_loop_const_index_retargeted(bool semantic = false, int32_t width = 8)
     {
         using wolvrix::lib::grh::OperationKind;
 
         wolvrix::lib::grh::Design design;
         wolvrix::lib::grh::Graph &graph = design.createGraph("g_array_const_retarget");
-        const auto in0 = makeValue(graph, "in0", 8);
-        const auto a1in = makeValue(graph, "a1in", 8);
-        const auto b1in = makeValue(graph, "b1in", 8);
+        const auto in0 = makeValue(graph, "in0", width);
+        const auto a1in = makeValue(graph, "a1in", width);
+        const auto b1in = makeValue(graph, "b1in", width);
         graph.bindInputPort("in0", in0);
         graph.bindInputPort("a1in", a1in);
         graph.bindInputPort("b1in", b1in);
         const auto idx0 = makeConst(graph, "idx0", 32, "32'd0");
         const auto idx1 = makeConst(graph, "idx1", 32, "32'd1");
 
-        const auto a = makeArrayValue(graph, "a", 8, {2});
-        const auto b = makeArrayValue(graph, "b", 8, {2});
-        const auto aflat = makeArrayValue(graph, "aflat", 8, {2});
-        const auto bflat = makeArrayValue(graph, "bflat", 8, {2});
-        const auto r1 = makeValue(graph, "r1", 8);
-        const auto xv = makeValue(graph, "xv", 8);
-        const auto r2 = makeValue(graph, "r2", 8);
-        const auto yv = makeValue(graph, "yv", 8);
+        const auto a = makeArrayValue(graph, "a", width, {2});
+        const auto b = makeArrayValue(graph, "b", width, {2});
+        const auto aflat = makeArrayValue(graph, "aflat", width, {2});
+        const auto bflat = makeArrayValue(graph, "bflat", width, {2});
+        const auto r1 = makeValue(graph, "r1", width);
+        const auto xv = makeValue(graph, "xv", width);
+        const auto r2 = makeValue(graph, "r2", width);
+        const auto yv = makeValue(graph, "yv", width);
 
         const auto readB = makeSliceArray(graph, b, {idx1}, r1, "read_b1");
         makeBinaryOp(graph, OperationKind::kXor, r1, in0, xv, "xor_r1");
@@ -1625,6 +1625,12 @@ namespace
         graph.bindOutputPort("out", yv);
 
         const auto snapshot = semantic ? addSemanticNodes(graph) : SemanticSnapshot{};
+        if (semantic) {
+            graph.addSemanticBoundaryUse({
+                graph.valueSemanticIds(b).front(), graph.valueSemanticIds(r1).front(), b, readB, 0, "data"});
+            graph.addSemanticBoundaryUse({
+                graph.valueSemanticIds(a).front(), graph.valueSemanticIds(r2).front(), a, readA, 0, "data"});
+        }
         PassManager manager;
         manager.addPass(std::make_unique<CombLoopElimPass>());
         PassDiagnostics diags;
@@ -1640,17 +1646,23 @@ namespace
         {
             return fail("Expected array reads to select their concat operands");
         }
+        const bool keepNamedReads = semantic && width == 1;
+        for (const auto read : {readB, readA}) {
+            if (static_cast<bool>(graph.opAttrRange(read).find("firrtl.retargetedArrayReadOffset")) != keepNamedReads)
+                return fail("Only named one-bit array reads should carry their original offset");
+        }
         if (semantic) if (const int result = verifySemanticNodes(graph, snapshot)) return result;
         return verifyLoopFreeAndLegal(design, "array-const-retarget");
     }
 
-    int test_array_false_loop_selected_operand_feedback()
+    int test_array_false_loop_selected_operand_feedback(bool semantic = false)
     {
         using wolvrix::lib::grh::OperationKind;
 
         wolvrix::lib::grh::Design design;
         wolvrix::lib::grh::Graph &graph = design.createGraph("g_array_selected_feedback");
-        const auto inHigh = makeValue(graph, "in_high", 4);
+        const auto feedbackWidth = semantic ? 1 : 4;
+        const auto inHigh = makeValue(graph, "in_high", 8 - feedbackWidth);
         const auto inLow = makeValue(graph, "in_low", 8);
         graph.bindInputPort("in_high", inHigh);
         graph.bindInputPort("in_low", inLow);
@@ -1658,14 +1670,15 @@ namespace
         const auto base = makeArrayValue(graph, "base", 8, {2});
         const auto selected = makeValue(graph, "selected", 8);
         const auto readResult = makeValue(graph, "read_result", 8);
-        const auto feedback = makeValue(graph, "feedback", 4);
+        const auto feedback = makeValue(graph, "feedback", feedbackWidth);
 
         const auto read = makeSliceArray(graph, base, {idx1}, readResult, "read1");
-        makeSliceStatic(graph, readResult, feedback, 4, 7, "feedback_high");
+        const auto projection = makeSliceStatic(graph, readResult, feedback, 8 - feedbackWidth, 7, "feedback_high");
         makeConcat(graph, "selected_concat", {inHigh, feedback}, selected);
         makeConcat(graph, "array_concat", {selected, inLow}, base);
         graph.bindOutputPort("out", readResult);
 
+        if (semantic) addSemanticNodes(graph);
         PassManager manager;
         manager.addPass(std::make_unique<CombLoopElimPass>());
         PassDiagnostics diags;
@@ -1678,6 +1691,11 @@ namespace
             graph.opOperands(read)[0] != selected)
         {
             return fail("Expected array selection to reach its concat operand");
+        }
+        if (semantic && (graph.opKind(projection) != OperationKind::kSliceStatic ||
+                         !graph.validateSemanticTree().empty()))
+        {
+            return fail("Preserve the original bit projection in the repaired semantic graph");
         }
         return verifyLoopFreeAndLegal(design, "array-selected-feedback");
     }
@@ -2270,6 +2288,8 @@ int main()
     if (int rc = test_false_loop_fixed(true, true); rc != 0) return rc;
     if (int rc = test_array_false_loop_const_index_fixed(true); rc != 0) return rc;
     if (int rc = test_array_false_loop_const_index_retargeted(true); rc != 0) return rc;
+    if (int rc = test_array_false_loop_const_index_retargeted(true, 1); rc != 0) return rc;
+    if (int rc = test_array_false_loop_selected_operand_feedback(true); rc != 0) return rc;
     if (int rc = test_array_false_loop_dynamic_index_fixed(true); rc != 0) return rc;
     if (int rc = test_fragment_cap_blocks_split(true); rc != 0) return rc;
     if (int rc = test_false_loop_fixed(true); rc != 0) return rc;

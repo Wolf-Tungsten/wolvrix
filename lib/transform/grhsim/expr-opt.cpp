@@ -1,6 +1,7 @@
 #include "transform/grhsim/expr-opt.hpp"
 
 #include "rewrite.hpp"
+#include "transform/node_evolution.hpp"
 #include "transform/verify.hpp"
 
 #include <algorithm>
@@ -149,6 +150,8 @@ PassResult ExprOptPass::run()
         }();
         requireGrhWhole(graph);
         verifyWhole(graph);
+        SemanticNodeEvolution evolution(graph, {}, id(), {}, true);
+        evolution.begin("local-expression-rewrite");
 
         const auto beforeOperations = graph.operations().size();
         const auto beforeValues = graph.values().size();
@@ -160,6 +163,9 @@ PassResult ExprOptPass::run()
             if (args.size() != 3) continue;
             if (sameValue(graph, args[1], args[2], options_.twoState)) {
                 const auto input = args[1];
+                constexpr std::string_view reason = "identical_mux_arms";
+                detail::recordOperationRewrite(graph, op, reason, graph.opResults(op).front());
+                detail::recordOperandSelection(graph, op, 1, reason);
                 // Erasing in this order transports the surviving arm's real
                 // source boundary from slot 1 to slot 0. Do not union the
                 // independent Node identities of the mux or its two arms.
@@ -173,6 +179,7 @@ PassResult ExprOptPass::run()
             beforeOperations != graph.operations().size() ||
             beforeValues != graph.values().size();
         verifyWhole(graph);
+        evolution.finish();
         const auto summary = "mux-rewrites=" + std::to_string(muxRewrites) +
             " operations=" + std::to_string(beforeOperations) + "->" + std::to_string(graph.operations().size()) +
             " values=" + std::to_string(beforeValues) + "->" + std::to_string(graph.values().size()) +

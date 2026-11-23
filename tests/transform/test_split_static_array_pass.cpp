@@ -555,6 +555,262 @@ int main()
             !graph.validateSemanticTree().empty())
             return fail("state owner families must reserve future member names and preserve occupied I/O Nodes");
     }
+    for (const bool observableRead : {false, true}) {
+        Design design;
+        auto &graph = design.createGraph("indexed_state_forwarder");
+        const LogicalType scalar{ValueType::Logic, 8, false, LogicDomain::FourState, {}};
+        const LogicalType array{ValueType::Logic, 16, false, LogicDomain::FourState, {2}};
+        const auto declaration = makeState(graph, "r", array, {InitKind::Constant, "16'h5634"});
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
+        const auto state = graph.addSemanticNode({0, tree.root(), "r", {declaration}, {}});
+        const auto zero = constant(graph, "zero", 1, "1'b0");
+        const auto one = constant(graph, "one", 1, "1'b1");
+        const auto first = readState(graph, "first", "r", scalar, std::array{zero}, false);
+        const auto second = readState(graph, "second", "r", scalar, std::array{one}, false);
+        const auto packed = arrayCreate(graph, "packed", std::array{first, second});
+        const auto port = graph.addSemanticNode(
+            {0, tree.root(), "port", {graph.valueDef(packed)}, {packed}});
+        constexpr auto noSlot = std::numeric_limits<uint32_t>::max();
+        graph.addSemanticBoundaryUse({state, port, first, graph.valueDef(first), noSlot, "data"});
+        graph.addSemanticBoundaryUse({state, port, second, graph.valueDef(second), noSlot, "data"});
+        if (observableRead) graph.bindOutputPort("live_read", first);
+        const auto selected = readElement(graph, "read", packed, std::array{zero});
+        const auto selection = graph.valueDef(selected);
+        const auto consumer = graph.addSemanticNode({0, tree.root(), "consumer", {selection}, {selected}});
+        graph.addSemanticBoundaryUse({port, consumer, packed, selection, 0, "data"});
+
+        grhsim_test::Oracle before(graph);
+        const auto expected = before.eval({}).outputs;
+        if (!split(graph, design, false))
+            return fail("static register read and array consumer did not split");
+        const auto source = tree.findNode(tree.root(), "r_0");
+        const auto view = tree.findNode(tree.root(), "port_0");
+        const auto read = graph.valueDef(first);
+        if (!source || bool(view) != observableRead || tree.contains(port))
+            return fail("split array did not replace the forwarding member with the expected identity");
+        if (graph.opKind(read) != OperationKind::kRegisterReadPort ||
+            graph.opOperands(selection).size() != 1 || graph.opOperands(selection)[0] != first)
+            return fail("split array did not route the original consumer slot to the scalar read");
+        if (graph.semanticBoundaryUsesForNode(consumer) !=
+                std::vector<SemanticBoundaryUse>{{view ? view : source, consumer, first, selection, 0, "data"}})
+            return fail("split array did not forward the selected state member at the original consumer slot");
+        if (view && graph.semanticBoundaryUsesForNode(view) !=
+                std::vector<SemanticBoundaryUse>{{source, view, first, {}, noSlot, "data"}})
+            return fail("split array lost the source of an observable member");
+        grhsim_test::Oracle after(graph);
+        if (expected != after.eval({}).outputs || !graph.validateSemanticTree().empty())
+            return fail("split array retirement changed register outputs or left an invalid boundary");
+    }
+    {
+        Design design;
+        auto &graph = design.createGraph("named_singleton_array");
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
+        const auto input = graph.createValue(graph.internSymbol("input"), 5, false);
+        graph.bindInputPort("input", input);
+        const auto source = graph.addSemanticNode({0, tree.root(), "input", {}, {input}});
+        const auto array = arrayCreate(graph, "array", std::array{input});
+        const auto packed = graph.addSemanticNode({0, tree.root(), "array", {graph.valueDef(array)}, {array}});
+        graph.addSemanticBoundaryUse({source, packed, input, graph.valueDef(array), 0, "data"});
+        const auto index = constant(graph, "index", 1, "1'b0");
+        const auto selected = graph.createValue(graph.internSymbol("selected"), 5, false);
+        const auto selection = graph.createOperation(OperationKind::kSliceArray);
+        graph.addOperand(selection, array);
+        graph.addOperand(selection, index);
+        graph.addResult(selection, selected);
+        graph.bindOutputPort("selected", selected);
+        const auto consumer = graph.addSemanticNode({0, tree.root(), "selected", {selection}, {selected}});
+        graph.addSemanticBoundaryUse({packed, consumer, array, selection, 0, "data"});
+        grhsim_test::Oracle before(graph);
+        const auto expected = before.eval({{"input", 27}}).outputs;
+
+        if (!split(graph, design, false)) return fail("named singleton array was not split");
+        const auto member = tree.findNode(tree.root(), "array");
+        if (!member || tree.findNode(tree.root(), "array_0") || graph.semanticNodeAnchors(member).size() != 1)
+            return fail("singleton member did not retain the original array name");
+        const auto anchor = graph.semanticNodeAnchors(member).front();
+        const auto assign = graph.valueDef(anchor);
+        if (!graph.valueShape(anchor).empty() || graph.opKind(assign) != OperationKind::kAssign ||
+            graph.opOperands(assign).front() != input ||
+            graph.semanticBoundaryUsesForNode(member) !=
+                std::vector<SemanticBoundaryUse>{{source, member, input, assign, 0, "data"}} ||
+            graph.opOperands(selection).front() != anchor ||
+            graph.semanticBoundaryUsesForNode(consumer) !=
+                std::vector<SemanticBoundaryUse>{{member, consumer, anchor, selection, 0, "data"}})
+            return fail("singleton member lost its scalar RHS or its consumer boundary");
+        grhsim_test::Oracle after(graph);
+        if (after.eval({{"input", 27}}).outputs != expected || !graph.validateSemanticTree().empty())
+            return fail("singleton scalarization changed the output or left invalid provenance");
+    }
+    {
+        Design design;
+        auto &graph = design.createGraph("named_member_bit_slice");
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
+        const auto own = [&](const std::string &name, ValueId value) {
+            return graph.addSemanticNode({0, tree.root(), name, {graph.valueDef(value)}, {value}});
+        };
+        const LogicalType stateType{ValueType::Logic, 8, false, LogicDomain::FourState, {2}};
+        makeState(graph, "r", stateType, {InitKind::Constant, "8'h52"});
+        const auto state = readState(graph, "current", "r", stateType, {}, false);
+        const auto index = constant(graph, "index", 1, "1'b0");
+        const auto word = graph.createValue(graph.internSymbol("word"), 4, false);
+        const auto wordRead = graph.createOperation(OperationKind::kSliceArray);
+        graph.addOperand(wordRead, state);
+        graph.addOperand(wordRead, index);
+        graph.addResult(wordRead, word);
+        const auto original = own("word", word);
+        const auto other = constant(graph, "other", 4, "4'h7");
+        const auto array = arrayCreate(graph, "array", std::array{word, other});
+        const auto source = own("array", array);
+        graph.addSemanticBoundaryUse({original, source, word, graph.valueDef(array), 0, "data"});
+        const auto selected = graph.createValue(graph.internSymbol("selected"), 4, false);
+        const auto selection = graph.createOperation(OperationKind::kSliceArray);
+        graph.addOperand(selection, array);
+        graph.addOperand(selection, index);
+        graph.addResult(selection, selected);
+        const auto bit = staticSlice(graph, "bit", selected, 1, 1, true);
+        const auto slice = graph.valueDef(bit);
+        const auto target = graph.addSemanticNode({0, tree.root(), "consumer", {selection, slice}, {bit}});
+        graph.addSemanticBoundaryUse({source, target, array, selection, 0, "data"});
+
+        grhsim_test::Oracle before(graph);
+        const auto expected = before.eval({});
+        if (!split(graph, design, false)) return fail("named static array member was not split");
+        const auto member = tree.findNode(tree.root(), "array_0");
+        if (!member || graph.semanticNodeAnchors(member).size() != 1)
+            return fail("named bit slice lost its array member anchor");
+        const auto anchor = graph.semanticNodeAnchors(member).front();
+        if (graph.semanticNodeAnchors(original) == std::vector<ValueId>{anchor})
+            return fail("named bit slice shares an anchor with its producer");
+        if (!dce(design, false) || graph.opKind(slice) != OperationKind::kSliceStatic ||
+            graph.opOperands(slice).front() != anchor ||
+            graph.opAttrRange(slice).find("sliceStart")->value().get<int64_t>() != 1 ||
+            graph.semanticBoundaryUsesForNode(target) !=
+                std::vector<SemanticBoundaryUse>{{member, target, anchor, slice, 0, "data"}})
+            return fail("static array member slice lost its bit coordinate or provenance after DCE");
+        grhsim_test::Oracle after(graph);
+        if (after.eval({}).outputs != expected.outputs || !graph.validateSemanticTree().empty())
+            return fail("named member bit slice changed its output or left invalid provenance");
+    }
+    {
+        Design design;
+        auto &graph = design.createGraph("static_member_with_packed_consumer");
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
+        const auto own = [&](const std::string &name, ValueId value) {
+            return graph.addSemanticNode({0, tree.root(), name, {graph.valueDef(value)}, {value}});
+        };
+        const auto data = graph.createValue(graph.internSymbol("data"), 2, false);
+        const auto select = graph.createValue(graph.internSymbol("select"), 1, false);
+        graph.bindInputPort("data", data);
+        graph.bindInputPort("select", select);
+        const auto low = staticSlice(graph, "low", data, 0, 1);
+        const auto high = staticSlice(graph, "high", data, 1, 1);
+        const auto lowNode = own("low", low);
+        const auto highNode = own("high", high);
+        const auto packed = arrayCreate(graph, "packed", std::array{low, high});
+        const auto packedOp = graph.valueDef(packed);
+        const auto packedNode = own("packed", packed);
+        graph.addSemanticBoundaryUse({lowNode, packedNode, low, packedOp, 0, "data"});
+        graph.addSemanticBoundaryUse({highNode, packedNode, high, packedOp, 1, "data"});
+
+        const auto zero = constant(graph, "zero", 1, "1'b0");
+        const auto lane = readElement(graph, "lane", packed, std::array{zero});
+        const auto laneOp = graph.valueDef(lane);
+        const auto laneNode = own("lane", lane);
+        graph.addSemanticBoundaryUse({packedNode, laneNode, packed, laneOp, 0, "data"});
+
+        const auto alternate = arrayCreate(graph, "alternate", std::array{zero, zero});
+        const auto mux = graph.createOperation(OperationKind::kMux);
+        const auto selected = graph.createValue(graph.internSymbol("selected"), graph.valueLogicalType(packed));
+        graph.addOperand(mux, select);
+        graph.addOperand(mux, packed);
+        graph.addOperand(mux, alternate);
+        graph.addResult(mux, selected);
+        const auto selectedNode = own("selected", selected);
+        graph.addSemanticBoundaryUse({packedNode, selectedNode, packed, mux, 1, "data"});
+        const auto one = constant(graph, "one", 1, "1'b1");
+        readElement(graph, "mux_low", selected, std::array{zero});
+        readElement(graph, "mux_high", selected, std::array{one});
+
+        grhsim_test::Oracle before(graph);
+        std::vector<grhsim_test::Observation> expected;
+        for (uint64_t input = 0; input < 8; ++input)
+            expected.push_back(before.eval({{"data", input >> 1}, {"select", input & 1}}));
+        if (!split(graph, design, false)) return fail("mixed array consumers did not split");
+        const auto member = tree.findNode(tree.root(), "packed_0");
+        if (!member || graph.semanticNodeAnchors(member).size() != 1)
+            return fail("mixed array consumers lost the selected member");
+        const auto anchor = graph.semanticNodeAnchors(member).front();
+        const auto assignment = graph.valueDef(anchor);
+        if (graph.opKind(assignment) != OperationKind::kAssign || graph.opOperands(assignment).front() != low ||
+            graph.semanticBoundaryUsesForNode(member) !=
+                std::vector<SemanticBoundaryUse>{{lowNode, member, low, assignment, 0, "data"}} ||
+            graph.opOperands(laneOp).front() != anchor || !graph.validateSemanticTree().empty())
+            return fail("mixed array consumers lost the member's named assignment");
+        grhsim_test::Oracle after(graph);
+        for (uint64_t input = 0; input < expected.size(); ++input)
+            if (after.eval({{"data", input >> 1}, {"select", input & 1}}) != expected[input])
+                return fail("mixed array consumers changed an output value");
+    }
+    for (const bool repack : {false, true}) {
+        Design design;
+        auto &graph = design.createGraph("named_array_member_forwarding");
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
+        const auto own = [&](const std::string &name, ValueId value) {
+            return graph.addSemanticNode({0, tree.root(), name, {graph.valueDef(value)}, {value}});
+        };
+        const auto a = constant(graph, "a", 4, "4'h1");
+        const auto b = constant(graph, "b", 4, "4'h2");
+        const auto c = constant(graph, "c", 4, "4'h4");
+        const auto d = constant(graph, "d", 4, "4'h8");
+        const auto row0 = arrayCreate(graph, "row0", std::array{a, b});
+        const auto row1 = arrayCreate(graph, "row1", std::array{c, d});
+        const auto shape = std::array<int64_t, 2>{2, 2};
+        const auto upstream = arrayCreate(graph, "upstream", std::array{row0, row1}, std::array<int64_t, 1>{2});
+        const auto upstreamNode = own("upstream", upstream);
+        const auto zero = constant(graph, "zero", 1, "1'b0");
+        const auto one = constant(graph, "one", 1, "1'b1");
+        auto packed = upstream;
+        std::vector<OperationId> reads;
+        if (repack) {
+            const auto extract = [&](ValueId index) {
+                const auto op = graph.createOperation(OperationKind::kSliceArray);
+                const auto row = graph.createValue(graph.valueLogicalType(row0));
+                graph.addOperand(op, upstream);
+                graph.addOperand(op, index);
+                graph.addResult(op, row);
+                reads.push_back(op);
+                return row;
+            };
+            const auto first = extract(one);
+            const auto second = extract(zero);
+            const auto concat = graph.createOperation(OperationKind::kConcat);
+            packed = graph.createValue(16, false);
+            graph.addOperand(concat, second);
+            graph.addOperand(concat, first);
+            graph.addResult(concat, packed);
+        }
+        const auto downstream = unary(graph, OperationKind::kAssign, "downstream", packed, shape);
+        const auto downstreamNode = own("downstream", downstream);
+        if (!repack) reads.push_back(graph.valueDef(downstream));
+        for (const auto read : reads)
+            graph.addSemanticBoundaryUse({upstreamNode, downstreamNode, upstream, read, 0, "data"});
+        readElement(graph, "out", downstream, std::array{zero, one});
+        const auto expected = grhsim_test::Oracle(graph).eval({});
+        if (!split(graph, design, false)) return fail("named array lane was not split");
+        const auto source = tree.findNode(tree.root(), repack ? "upstream_1_1" : "upstream_0_1");
+        const auto target = tree.findNode(tree.root(), "downstream_0_1");
+        if (!source || !target) return fail("named array lane lost its index");
+        const auto sourceValue = graph.semanticNodeAnchors(source).front();
+        const auto targetValue = graph.semanticNodeAnchors(target).front();
+        const auto assignment = graph.valueDef(targetValue);
+        if (graph.opKind(assignment) != OperationKind::kAssign ||
+            graph.opOperands(assignment).front() != sourceValue ||
+            graph.semanticBoundaryUsesForNode(target) !=
+                std::vector<SemanticBoundaryUse>{{source, target, sourceValue, assignment, 0, "data"}})
+            return fail("named array lane lost its source member");
+        if (grhsim_test::Oracle(graph).eval({}) != expected || !graph.validateSemanticTree().empty())
+            return fail("named array lane changed its output or left invalid provenance");
+    }
     for (const bool dynamicOnUpstream : {false, true}) {
         Design design;
         auto &graph = design.createGraph("semantic_array_boundaries");
@@ -1036,6 +1292,142 @@ int main()
             if (target && target->value().asString() == "r")
                 return fail("a write still targets the removed aggregate state");
         }
+    }
+
+    {
+        Design design;
+        auto &graph = design.createGraph("named_concat_suffix");
+        const LogicalType type{ValueType::Logic, 16, false, LogicDomain::FourState, {2}};
+        makeState(graph, "r", type, {InitKind::Constant, "16'h1234"});
+        const auto index = constant(graph, "index", 1, "1'b0");
+        readState(graph, "lane", "r", {ValueType::Logic, 8, false, LogicDomain::FourState, {}},
+                  std::span<const ValueId>(&index, 1));
+        const auto current = readState(graph, "current", "r", type, {}, false);
+        const auto high = unary(graph, OperationKind::kAssign, "high", current);
+        const auto padding = constant(graph, "padding", 6, "6'b0");
+        const auto packed = graph.createValue(graph.internSymbol("packed"), 22, false);
+        const auto concat = graph.createOperation(OperationKind::kConcat);
+        graph.addOperand(concat, high);
+        graph.addOperand(concat, padding);
+        graph.addResult(concat, packed);
+        const auto source = unary(graph, OperationKind::kAssign, "source", packed);
+        const auto result = staticSlice(graph, "out", source, 2, 20, true);
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
+        const auto sourceNode = graph.addSemanticNode({0, tree.root(), "source", {concat, graph.valueDef(source)},
+                                                       {source}});
+        const auto slice = graph.valueDef(result);
+        const auto resultNode = graph.addSemanticNode({0, tree.root(), "out", {slice}, {result}});
+        graph.addSemanticBoundaryUse({sourceNode, resultNode, source, {}, std::numeric_limits<uint32_t>::max(), "data"});
+        if (!split(graph, design) || graph.findOperation("r"))
+            return fail("state used by named concat did not split");
+        if (graph.opKind(slice) != OperationKind::kSliceStatic || graph.opOperands(slice).front() != source ||
+            graph.opAttrRange(slice).find("sliceStart")->value().get<int64_t>() != 2 ||
+            graph.opAttrRange(slice).find("sliceEnd")->value().get<int64_t>() != 21)
+            return fail("packed state projection erased a named scalar concat suffix");
+    }
+
+    {
+        Design design;
+        auto &graph = design.createGraph("named_narrow_array_member");
+        makeState(graph, "state", {ValueType::Logic, 16, false, LogicDomain::FourState, {2}},
+                  {InitKind::Constant, "16'h1234"});
+        const auto current = readState(graph, "current", "state",
+                                       {ValueType::Logic, 16, false, LogicDomain::FourState, {2}}, {}, false);
+        const auto a = staticSlice(graph, "a", current, 0, 8);
+        const auto b = graph.createValue(graph.internSymbol("b"), 8, false);
+        graph.bindInputPort("b", b);
+        const auto source = arrayCreate(graph, "source", std::array{a, b});
+        const auto zero = constant(graph, "zero", 1, "1'b0");
+        const auto one = constant(graph, "one", 1, "1'b1");
+        const auto left = readElement(graph, "left", source, std::array{zero});
+        const auto right = readElement(graph, "right", source, std::array{one});
+        const auto lowLeft = staticSlice(graph, "lowLeft", left, 0, 7);
+        const auto lowRight = staticSlice(graph, "lowRight", right, 0, 7);
+        const auto target = arrayCreate(graph, "target", std::array{lowLeft, lowRight});
+        const auto out = readElement(graph, "out", target, std::array{one});
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
+        const auto origin = graph.addSemanticNode({0, tree.root(), "source", {graph.valueDef(source)}, {source}});
+        const auto destination = graph.addSemanticNode({0, tree.root(), "target",
+            {graph.valueDef(target), graph.valueDef(lowLeft), graph.valueDef(lowRight), graph.valueDef(left),
+             graph.valueDef(right)}, {target}});
+        for (const auto read : {left, right})
+            graph.addSemanticBoundaryUse({origin, destination, source, graph.valueDef(read), 0, "data"});
+        const auto output = graph.addSemanticNode({0, tree.root(), "out", {graph.valueDef(out)}, {out}});
+        graph.addSemanticBoundaryUse({destination, output, target, graph.valueDef(out), 0, "data"});
+        if (!split(graph, design)) return fail("named narrow array members did not split");
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto member = tree.findNode(tree.root(), "target_" + std::to_string(i));
+            const auto upstream = tree.findNode(tree.root(), "source_" + std::to_string(i));
+            if (!member || !upstream) return fail("named narrow array member lost its source node");
+            const auto slice = graph.valueDef(graph.semanticNodeAnchors(member).front());
+            if (graph.opKind(slice) != OperationKind::kSliceStatic ||
+                graph.opOperands(slice).front() != graph.semanticNodeAnchors(upstream).front() ||
+                singleSemanticRhsPredecessors(graph, std::array{member}) != std::vector{upstream})
+                return fail("narrow member slice did not retain its original source boundary");
+        }
+    }
+
+    {
+        Design design;
+        auto &graph = design.createGraph("state_named_mux_slice");
+        const LogicalType arrayType{ValueType::Logic, 16, false, LogicDomain::FourState, {2}};
+        makeState(graph, "r", arrayType, {InitKind::Constant, "16'h1234"});
+        const auto current = readState(graph, "current", "r", arrayType, {}, false);
+        const auto member = staticSlice(graph, "member", current, 0, 8);
+        const auto condition = graph.createValue(graph.internSymbol("condition"), 1, false);
+        graph.bindInputPort("condition", condition);
+        const auto other = constant(graph, "other", 8, "8'h5a");
+        const auto selected = graph.createTemporaryValue(graph.valueLogicalType(member));
+        const auto mux = graph.createTemporaryOperation(OperationKind::kMux);
+        for (const auto operand : {condition, member, other}) graph.addOperand(mux, operand);
+        graph.addResult(mux, selected);
+        const auto source = unary(graph, OperationKind::kAssign, "source", selected);
+        const auto low = staticSlice(graph, "low", source, 0, 4, true);
+        const auto slice = graph.valueDef(low);
+        auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
+        const auto owner = graph.addSemanticNode({0, tree.root(), "source", {mux, graph.valueDef(source)}, {source}});
+        const auto consumer = graph.addSemanticNode({0, tree.root(), "low", {slice}, {low}});
+        graph.addSemanticBoundaryUse({owner, consumer, source, slice, 0, "data"});
+        auto reference = design.clone();
+        if (!split(graph, design) || graph.findOperation("r") ||
+            graph.opKind(slice) != OperationKind::kSliceStatic || graph.opOperands(slice).front() != source)
+            return fail("state projection crossed a named scalar mux before width narrowing");
+        grhsim_test::Oracle before(*reference.findGraph("state_named_mux_slice"));
+        grhsim_test::Oracle after(graph);
+        for (const uint64_t select : {0, 1})
+            if (before.eval({{"condition", select}}) != after.eval({{"condition", select}}))
+                return fail("preserving a named mux projection changed its outputs");
+    }
+
+    {
+        Design design;
+        auto &graph = design.createGraph("state_scalar_mux_slice");
+        const LogicalType arrayType{ValueType::Logic, 16, false, LogicDomain::FourState, {2}};
+        makeState(graph, "r", arrayType, {InitKind::Constant, "16'h1234"});
+        const auto current = readState(graph, "current", "r", arrayType, {}, false);
+        const auto index = constant(graph, "index", 1, "1'b0");
+        const auto member = readElement(graph, "member", current, std::array{index});
+        const auto condition = graph.createValue(graph.internSymbol("condition"), 1, false);
+        graph.bindInputPort("condition", condition);
+        const auto other = constant(graph, "other", 8, "8'h5a");
+        const auto selected = graph.createTemporaryValue(graph.valueLogicalType(member));
+        const auto mux = graph.createTemporaryOperation(OperationKind::kMux);
+        for (const auto operand : {condition, member, other}) graph.addOperand(mux, operand);
+        graph.addResult(mux, selected);
+        const auto low = staticSlice(graph, "low", selected, 0, 4, true);
+        const auto slice = graph.valueDef(low);
+        grhsim_test::Oracle before(graph);
+        const auto on = before.eval({{"condition", 1}}).outputs;
+        const auto off = before.eval({{"condition", 0}}).outputs;
+
+        if (!split(graph, design) || graph.findOperation("r"))
+            return fail("aggregate read feeding a scalar mux did not split");
+        if (!dce(design, false) || graph.opKind(slice) != OperationKind::kSliceStatic ||
+            graph.opOperands(slice).front() != selected || graph.findOperation("r_1"))
+            return fail("projection crossed a scalar mux after selecting a state member");
+        grhsim_test::Oracle after(graph);
+        if (after.eval({{"condition", 1}}).outputs != on || after.eval({{"condition", 0}}).outputs != off)
+            return fail("scalar mux projection changed its outputs");
     }
 
     {

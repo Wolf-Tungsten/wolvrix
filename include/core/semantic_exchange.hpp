@@ -39,6 +39,24 @@ struct SemanticConnectionSnapshot {
 SemanticConnectionSnapshot semanticConnections(const Graph& graph,
                                                std::span<const SemanticId> targets = {});
 
+// The single resolved dependency in the FIRRTL RHS signature, in target order.
+// A missing or non-unique dependency produces an empty ID.
+std::vector<SemanticId> singleSemanticRhsPredecessors(const Graph& graph,
+                                                      std::span<const SemanticId> targets);
+
+struct SemanticRhsSource {
+    SemanticId name = 0;
+    bool boundary = false;
+};
+
+// A width-narrowed packed slice became an exact reference, but its result
+// may still differ in signedness from its operand.
+inline constexpr std::string_view kNarrowedSliceReference = "firrtl.narrowedSliceReference";
+
+// Resolve an operand-0 reference by exact boundary evidence or a unique owner.
+SemanticRhsSource semanticRhsSource(const Graph& graph, SemanticId target,
+                                     OperationId operation, ValueId value);
+
 struct SemanticExchangeOptions {
     std::filesystem::path directory;
     std::string pass = "comb-loop-elim,split-static-array";
@@ -68,6 +86,10 @@ void writeSemanticSnapshot(const Graph& graph, const std::filesystem::path& dire
                            std::span<const SemanticId> detailNodeIds = {},
                            bool emitSerializationIdMap = false);
 
+// Export only RHS signatures. An empty names path selects the whole inventory.
+void writeSemanticRhsSignatures(const Graph& graph, const std::filesystem::path& directory,
+                                std::string_view stage, const std::filesystem::path& namesPath = {});
+
 // The graph outlives the session. Destruction without finish leaves no success footer.
 class SemanticNodeExchange final : public SemanticExchangeObserver {
 public:
@@ -85,6 +107,9 @@ public:
     void abort() noexcept override;
     void boundary(std::string_view stage, std::string_view pass) override;
     void lineage(SemanticId before, SemanticId after, std::span<const int64_t> coordinates = {}) override;
+    void nodeMerged(SemanticId before, SemanticId after) override;
+    void relocatedNode(const Graph& source, SemanticId before, SemanticId after,
+                       std::span<const std::string> instancePath, bool reusedPort) override;
     void decision(SemanticId node, std::string_view outcome, std::string_view reason,
                   std::span<const SemanticId> blockers = {}, std::optional<uint64_t> update = {},
                   std::optional<uint64_t> axis = {}, SemanticDecisionWitness witness = {},

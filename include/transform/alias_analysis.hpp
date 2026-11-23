@@ -7,6 +7,8 @@ namespace wolvrix::lib::transform {
 
 struct AliasAnalysisOptions {
     std::string top;
+    std::string traceAliasMigrations;
+    std::string traceInputSha256;
 };
 
 // Propagate identity views in an ordinary GRH graph.  This pass only rewires

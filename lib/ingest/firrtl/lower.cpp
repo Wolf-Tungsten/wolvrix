@@ -1,6 +1,7 @@
 #include "semantic.hpp"
 #include "core/comb_array_update.hpp"
 #include "core/state.hpp"
+#include "slang/numeric/SVInt.h"
 #include "slang/util/SmallVector.h"
 
 #include <algorithm>
@@ -58,6 +59,7 @@ struct AccessPath {
 struct DriverPiece {
     int64_t end = 0;
     ValueId value;
+    int definedGuard = 1;
 };
 using DriverPieces = std::map<int64_t, DriverPiece>;
 struct DriverUpdates {
@@ -77,11 +79,15 @@ struct Driver {
     // this map, so a later field overwrite does not retain the old aggregate
     // value merely as an operand of a historical kConcat.
     std::unique_ptr<DriverPieces> pieces;
+    bool trackPieceDefinedGuards = false;
     std::string regSymbol;
     ValueId memoryMask;
     grh::SemanticId semantic = 0;
     grh::SemanticId nextSemantic = 0;
     std::unique_ptr<DriverUpdates> updates;
+    grh::SemanticId directSource = 0;
+    // Defined paths for scalar drivers that have an explicit invalidate.
+    int definedGuard = 1;
 };
 
 struct LeafKeyView {
@@ -200,16 +206,19 @@ private:
     ValueId stateRead(const Driver& driver, std::span<const ExprId> indices, Range range);
     void stateWrite(const Driver& driver, const Declaration::Register& state, ValueId enable,
                     const std::vector<ValueId>& indices, ValueId data, Range range);
-    ValueId expression(ExprId id, const std::vector<std::string>& fields = {});
+    ValueId expression(ExprId id, const std::vector<std::string>& fields = {},
+                       grh::SemanticId* directSource = nullptr);
     ValueId primitive(ExprId id, const LogicalType& type);
     ValueId guard(int id, Range range);
+    bool tracksInvalidation(const Driver& driver, const AccessPath& path) const;
     void connect(const Connection& connection);
     void appendUpdate(Driver& driver, ValueId enable, std::span<const ExprId> indices,
                       ValueId data, const LogicalType& fullType, const LogicalType& dataType,
                       Range range, bool memoryMask);
     void finishUpdates();
     void cover(Driver& driver, int64_t begin, int64_t end, int guard);
-    void drive(ValueId target, ValueId source, Range range, bool root = false);
+    void drive(ValueId target, ValueId source, Range range, bool root = false,
+               grh::SemanticId directSource = 0);
     void checkCycles() const;
     void memories();
     bool memorySource(const LeafKey& key) const;
@@ -454,7 +463,8 @@ ValueId Lowerer::read(ValueId base, std::span<const ExprId> indices, Range range
     const auto result = op(OperationKind::kSliceArray, resultType, operands, range);
     return valid ? op(OperationKind::kMux, resultType, {valid, result, invalid(resultType, range)}, range) : result;
 }
-ValueId Lowerer::expression(ExprId id, const std::vector<std::string>& fields) {
+ValueId Lowerer::expression(ExprId id, const std::vector<std::string>& fields,
+                            grh::SemanticId* directSource) {
     const auto& expr = semantics_.body.arena.expressions[id];
 
 
@@ -472,8 +482,10 @@ ValueId Lowerer::expression(ExprId id, const std::vector<std::string>& fields) {
             return selected;
         }
         const auto selected = read(base, path.indices.span(), expr.range);
-        if (path.indices.empty()) boundaryReference(driver.semantic, base);
-        else {
+        if (path.indices.empty()) {
+            boundaryReference(driver.semantic, base);
+            if (directSource) *directSource = driver.semantic;
+        } else {
             const auto operation = graph_.valueDef(selected);
             if (operation && graph_.opKind(operation) == OperationKind::kSliceArray)
                 boundaryReference(driver.semantic, base, operation, 0);
@@ -757,6 +769,14 @@ void Lowerer::finishUpdates() {
     }
     pendingUpdates_.clear();
 }
+bool Lowerer::tracksInvalidation(const Driver& driver, const AccessPath& path) const {
+    if (!driver.value || !driver.regSymbol.empty() ||
+        semantics_.memoryPorts.contains(path.name) || semantics_.memories.contains(std::string(path.name)))
+        return false;
+    const auto kind = semantics_.resolvedKind(driver.leaf.type);
+    return kind == TypeKind::UInt || kind == TypeKind::SInt;
+}
+
 void Lowerer::connect(const Connection& connection) {
     if (!connection.guard) return;
     AccessPath path;
@@ -774,7 +794,27 @@ void Lowerer::connect(const Connection& connection) {
             if (connection.define) throw Error(connection.range, "probe definition requires a static component destination");
             return;
         }
-    auto data = connection.invalid ? invalid(dataType, connection.range) : adapt(expression(connection.source.expression, connection.source.fields), dataType, connection.range);
+    bool wholeConnect = connection.guard == 1;
+    if (connection.invalid || driver.definedGuard != 1) {
+        if (fullType.shape.empty() && !connection.define && tracksInvalidation(driver, path)) {
+            const auto previous = semantics_.guards.conjunction(driver.definedGuard,
+                semantics_.guards.negate(connection.guard));
+            if (connection.invalid) {
+                driver.definedGuard = previous;
+                if (previous && driver.current) {
+                    cover(driver, 0, fullType.width, connection.guard);
+                    return;
+                }
+            } else {
+                driver.definedGuard = semantics_.guards.disjunction(previous, connection.guard);
+            }
+            wholeConnect = !previous;
+        }
+    }
+    grh::SemanticId directSource = 0;
+    const auto referenced = connection.invalid ? invalid(dataType, connection.range) :
+        expression(connection.source.expression, connection.source.fields, &directSource);
+    auto data = connection.invalid ? referenced : adapt(referenced, dataType, connection.range);
     if (!driver.regSymbol.empty()) {
         const auto& state = *semantics_.declaration(path.name).state;
         auto enable = guard(connection.guard, connection.range);
@@ -793,6 +833,8 @@ void Lowerer::connect(const Connection& connection) {
         stateWrite(driver, state, enable, indices, data, connection.range);
         return;
     }
+    driver.directSource = path.indices.empty() && wholeConnect && data == referenced
+        ? directSource : 0;
     int64_t offset = 0, stride = fullType.width; bool staticWrite = true;
     for (std::size_t i = 0; i < path.indices.size(); ++i) {
         stride /= fullType.shape[i]; const auto fixed = semantics_.staticIndex(path.indices[i]);
@@ -844,32 +886,85 @@ void Lowerer::connect(const Connection& connection) {
         auto piece = std::prev(next);
         if (position == piece->first || position >= piece->second.end) return;
         const auto begin = piece->first;
-        const auto end = piece->second.end;
-        const auto value = piece->second.value;
-        const auto lower = slice(value, 0, position - begin, false, connection.range);
-        const auto upper = slice(value, position - begin, end - position, false, connection.range);
+        auto upper = piece->second;
+        upper.value = slice(upper.value, position - begin, upper.end - position, false, connection.range);
+        piece->second.value = slice(piece->second.value, 0, position - begin, false, connection.range);
         piece->second.end = position;
-        piece->second.value = lower;
-        driver.pieces->emplace(position, DriverPiece{end, upper});
+        driver.pieces->emplace(position, upper);
     };
     auto ensurePieces = [&]() {
         if (driver.pieces) return;
         const auto base = driver.current ? view(driver.current, flatType, connection.range) : invalid(flatType, connection.range);
         driver.pieces = std::make_unique<DriverPieces>();
-        driver.pieces->emplace(0, DriverPiece{fullType.width, base});
+        const int defined = driver.current || !driver.trackPieceDefinedGuards;
+        driver.pieces->emplace(0, DriverPiece{fullType.width, base, defined});
     };
-    auto replacePieceRange = [&](ValueId value) {
+    auto replacePieceRange = [&](ValueId value, int definedGuard = 1) {
         ensurePieces();
         splitPiece(offset); splitPiece(offset + dataType.width);
         auto first = driver.pieces->lower_bound(offset);
         auto last = driver.pieces->lower_bound(offset + dataType.width);
         driver.pieces->erase(first, last);
-        driver.pieces->emplace(offset, DriverPiece{offset + dataType.width, value});
+        driver.pieces->emplace(offset, DriverPiece{offset + dataType.width, value, definedGuard});
         materializePieces();
     };
+    if ((connection.invalid || driver.trackPieceDefinedGuards) && !fullType.shape.empty() &&
+        !connection.define && tracksInvalidation(driver, path)) {
+        driver.trackPieceDefinedGuards = true;
+        if (path.indices.empty() && connection.guard == 1) {
+            driver.current = data;
+            driver.pieces.reset();
+            driver.trackPieceDefinedGuards = connection.invalid;
+            if (connection.invalid)
+                replacePieceRange(view(data, flatType, connection.range), 0);
+            return;
+        }
+
+        ensurePieces();
+        const auto end = offset + dataType.width;
+        splitPiece(offset);
+        splitPiece(end);
+        const auto first = driver.pieces->lower_bound(offset);
+        const auto last = driver.pieces->lower_bound(end);
+        const auto keep = semantics_.guards.negate(connection.guard);
+        auto partType = dataType;
+        partType.shape.clear();
+        partType.isSigned = false;
+        const auto part = view(data, partType, connection.range);
+        const auto hasPriorDefinedPath = [&](const auto& entry) {
+            return semantics_.guards.conjunction(entry.second.definedGuard, keep) != 0;
+        };
+        if (std::none_of(first, last, hasPriorDefinedPath)) {
+            replacePieceRange(part, connection.invalid ? 0 : connection.guard);
+            if (path.indices.empty() && data == referenced) {
+                driver.current = data;
+                driver.directSource = directSource;
+            }
+            return;
+        }
+
+        // Each written subrange can have a different prior defined path.
+        // An explicit invalidation retires coverage even when we reuse its old value.
+        const auto enable = connection.invalid ? ValueId{} : guard(connection.guard, connection.range);
+        for (auto at = first; at != last; ++at) {
+            auto& piece = at->second;
+            const auto previous = semantics_.guards.conjunction(piece.definedGuard, keep);
+            if (connection.invalid && previous) {
+                piece.definedGuard = previous;
+                continue;
+            }
+            partType.width = static_cast<int32_t>(piece.end - at->first);
+            const auto incoming = slice(part, at->first - offset, partType.width, false, connection.range);
+            piece.value = previous ? op(OperationKind::kMux, partType, {enable, incoming, piece.value}, connection.range) : incoming;
+            piece.definedGuard = connection.invalid ? 0 : semantics_.guards.disjunction(previous, connection.guard);
+        }
+        materializePieces();
+        return;
+    }
     auto current = driver.current;
     if (!current) current = invalid(fullType, connection.range);
-    auto enable = guard(connection.guard, connection.range);
+    const auto enable = wholeConnect && connection.guard != 1
+        ? ValueId{} : guard(connection.guard, connection.range);
     ValueId writeMask;
     if (trackMemoryMask) writeMask = constant(fullType, std::string(dataType.width, '1'), connection.range);
     if (!path.indices.empty() && staticWrite) {
@@ -896,7 +991,7 @@ void Lowerer::connect(const Connection& connection) {
             writeMask = constant(fullType, std::string(dataType.width, '1') + std::string(offset, '0'), connection.range);
     }
     if (!(staticWrite && !path.indices.empty())) {
-        driver.current = staticWrite && connection.guard == 1 ? data :
+        driver.current = wholeConnect ? data :
             op(OperationKind::kMux, fullType, {enable, data, view(current, fullType, connection.range)}, connection.range);
         driver.pieces = std::make_unique<DriverPieces>();
         driver.pieces->emplace(0, DriverPiece{fullType.width, view(driver.current, flatType, connection.range)});
@@ -908,11 +1003,23 @@ void Lowerer::connect(const Connection& connection) {
         driver.memoryMask = op(OperationKind::kMux, fullType, {enable, merged, mask}, connection.range);
     }
 }
-void Lowerer::drive(ValueId target, ValueId source, Range range, bool root) {
+void Lowerer::drive(ValueId target, ValueId source, Range range, bool root,
+                    grh::SemanticId directSource) {
     if (!target) return;
     const auto operation = graph_.createTemporaryOperation(OperationKind::kAssign);
     graph_.addOperand(operation, source); graph_.addResult(operation, target); graph_.setOpSrcLocView(operation, location(range));
     setOpSemantic(operation);
+    if (directSource && currentSemantic_) {
+        // The root reference belongs to the assignment's data operand.
+        // References from guards and earlier connects keep their own context.
+        auto uses = graph_.semanticBoundaryUsesForNode(currentSemantic_);
+        const grh::SemanticBoundaryUse reference{directSource, currentSemantic_, source};
+        if (auto at = std::ranges::find(uses, reference); at != uses.end()) {
+            at->user = operation;
+            at->operandIndex = 0;
+            graph_.replaceSemanticBoundaryUsesForNode(currentSemantic_, uses);
+        }
+    }
     if (root && currentSemantic_) {
         const std::span<const grh::SemanticId> semantic(&currentSemantic_, 1);
         graph_.setValueSemanticIds(target, semantic);
@@ -983,7 +1090,38 @@ void Lowerer::memories() {
         }
         return clock;
     };
+    const auto knownZeroAddress = [&](ExprId id) {
+        if (const auto index = semantics_.staticIndex(id)) return *index == 0;
+        AccessPath path;
+        if (!access(id, path) || !path.indices.empty()) return false;
+        auto value = findDriver(path.name, path.fields.span()).value;
+        std::unordered_set<ValueId, grh::ValueIdHash> visited;
+        while (value && visited.insert(value).second) {
+            if (const auto found = aliases.find(value); found != aliases.end()) {
+                value = found->second;
+                continue;
+            }
+            const auto definition = graph_.valueDef(value);
+            if (!definition) return false;
+            if (graph_.opKind(definition) == OperationKind::kConstant) {
+                const auto literal = graph_.opAttrRange(definition).find("constValue");
+                if (!literal) return false;
+                const auto bits = slang::SVInt::fromString(*literal->value().get<std::string>());
+                return !bits.hasUnknown() && bits == 0;
+            }
+            const auto operands = graph_.opOperands(definition);
+            if (graph_.opKind(definition) != OperationKind::kAssign || operands.size() != 1 ||
+                graph_.valueWidth(operands[0]) != graph_.valueWidth(value)) return false;
+            value = operands[0];
+        }
+        return false;
+    };
     for (const auto& [name, memory] : semantics_.memories) {
+        const bool canScalarize = !memory.standard && memory.depth == 1 && memory.readLatency == 0 &&
+            memory.readUnderWrite == "undefined" &&
+            std::ranges::any_of(memory.ports, [](const auto& port) { return port.read; }) &&
+            std::ranges::count_if(memory.ports, [](const auto& port) { return port.write; }) == 1 &&
+            std::ranges::all_of(memory.ports, [&](const auto& port) { return knownZeroAddress(*port.address); });
         if (memory.readUnderWrite == "undefined") {
             std::vector<std::string> warnings;
             if (const auto existing = graph_.metadata("firrtl.readUnderWriteWarnings"))
@@ -1016,10 +1154,14 @@ void Lowerer::memories() {
             ValueId writeAddress, writeData, writeMask;
         };
         grh::SemanticPathId memoryPath = 0, storagePath = 0;
-        if (const auto* tree = graph_.semanticTree()) memoryPath = semanticPath(tree->root(), name);
         for (const auto& leaf : semantics_.leavesCached(memory.data)) {
+            const auto type = logical(leaf);
+            const bool scalar = canScalarize && type.width && type.shape.empty();
+            const auto* tree = graph_.semanticTree();
             grh::SemanticId storageSemantic = 0;
-            if (memoryPath) {
+            if (scalar) storageSemantic = semanticLeaf(name, leaf.fields);
+            else if (tree) {
+                if (!memoryPath) memoryPath = semanticPath(tree->root(), name);
                 if (leaf.fields.empty()) storageSemantic = generatedSemantic(memoryPath, "$storage");
                 else {
                     if (!storagePath) {
@@ -1034,11 +1176,14 @@ void Lowerer::memories() {
                     storageSemantic = generatedSemantic(parent, leaf.fields.back());
                 }
             }
-            const auto type = logical(leaf);
             if (!type.width) continue;
-            auto storage = type; storage.shape.insert(storage.shape.begin(), memory.depth);
-            auto storedLeaf = leaf; storedLeaf.shape.insert(storedLeaf.shape.begin(), memory.depth);
-            storage.width = static_cast<int32_t>(semantics_.total(storedLeaf));
+            auto storage = type;
+            if (!scalar) {
+                storage.shape.insert(storage.shape.begin(), memory.depth);
+                auto storedLeaf = leaf;
+                storedLeaf.shape.insert(storedLeaf.shape.begin(), memory.depth);
+                storage.width = static_cast<int32_t>(semantics_.total(storedLeaf));
+            }
             const auto state = graph_.createOperation(OperationKind::kRegister);
             const std::string symbol(graph_.getOperation(state).symbolText());
             grh::setStateLogicalType(graph_, state, storage);
@@ -1049,6 +1194,13 @@ void Lowerer::memories() {
             graph_.setAttr(state, "firrtl.memoryReadLatency", static_cast<int64_t>(memory.readLatency));
             graph_.setAttr(state, "firrtl.memoryWriteLatency", static_cast<int64_t>(memory.writeLatency));
             setOpSemantic(state, storageSemantic);
+            ValueId scalarData;
+            if (scalar) {
+                SemanticScope scope(currentSemantic_, storageSemantic);
+                scalarData = op(OperationKind::kRegisterReadPort, type, {}, memory.range);
+                graph_.setAttr(graph_.valueDef(scalarData), "regSymbol", symbol);
+                if (storageSemantic) graph_.setValueSemanticIds(scalarData, std::span(&storageSemantic, 1));
+            }
             std::vector<Port> ports;
             for (const auto& port : memory.ports) {
                 const auto field = [&](std::string_view member, bool data = false) -> Driver& {
@@ -1063,6 +1215,12 @@ void Lowerer::memories() {
                     lowered.semantic = findDriver(name, semanticPath).semantic;
                 } else {
                     lowered.semantic = findDriver(port.name, leaf.fields).semantic;
+                }
+                // An ungated read from the sole row has no address or clock
+                // dependency. Keep the clock exclusively on the actual writer.
+                if (scalar && !port.write) {
+                    ports.push_back(lowered);
+                    continue;
                 }
                 SemanticScope scope(currentSemantic_, lowered.semantic);
                 if (memory.standard) {
@@ -1103,19 +1261,22 @@ void Lowerer::memories() {
                         }
                     }
                 } else {
-                    lowered.address = index(*port.address); lowered.clock = clockSource(expression(*port.clock));
-                    lowered.readEnable = guard(port.guard, port.range);
+                    if (!scalar) {
+                        lowered.address = index(*port.address);
+                        lowered.readEnable = guard(port.guard, port.range);
+                    }
+                    lowered.clock = clockSource(expression(*port.clock));
                     auto& driver = findDriver(port.name, leaf.fields);
                     lowered.writeData = driver.current ? view(driver.current, type, port.range) : invalid(type, port.range);
                     lowered.writeMask = driver.memoryMask ? driver.memoryMask : view(number(0, type.width, port.range), type, port.range);
                     lowered.writeEnable = both(guard(port.guard, port.range), op(OperationKind::kReduceOr, bit, {lowered.writeMask}, port.range), port.range);
-                    if (port.read && port.write) lowered.readEnable = both(lowered.readEnable, op(OperationKind::kNot, bit, {writeModes.at(port.name)}, port.range), port.range);
+                    if (!scalar && port.read && port.write) lowered.readEnable = both(lowered.readEnable, op(OperationKind::kNot, bit, {writeModes.at(port.name)}, port.range), port.range);
                 }
                 if (port.write) {
                     lowered.writeEnable = both(lowered.writeEnable, op(OperationKind::kReduceOr, bit, {lowered.writeMask}, port.range), port.range);
                     lowered.writeAddress = lowered.address;
                     for (int64_t i = 1; i < memory.writeLatency; ++i) {
-                        lowered.writeAddress = pipeline(lowered.writeAddress, lowered.clock, 1, port.range);
+                        if (!scalar) lowered.writeAddress = pipeline(lowered.writeAddress, lowered.clock, 1, port.range);
                         lowered.writeEnable = pipeline(lowered.writeEnable, lowered.clock, 1, port.range);
                     }
                     lowered.writeData = pipeline(lowered.writeData, lowered.clock, memory.writeLatency - 1, port.range);
@@ -1125,9 +1286,13 @@ void Lowerer::memories() {
             }
             for (const auto& port : ports) if (port.source->write) {
                 SemanticScope scope(currentSemantic_, port.semantic);
-                const auto writer = graph_.createTemporaryOperation(OperationKind::kRegisterWriteArrayMaskPort);
-                for (const auto value : {port.writeEnable, port.writeAddress, port.writeData, port.writeMask, port.clock}) graph_.addOperand(writer, value);
-                graph_.setAttr(writer, "firrtl.clockOperand", int64_t{4});
+                const auto writer = graph_.createTemporaryOperation(scalar ? OperationKind::kRegisterWriteMaskPort
+                                                                          : OperationKind::kRegisterWriteArrayMaskPort);
+                graph_.addOperand(writer, port.writeEnable);
+                if (!scalar) graph_.addOperand(writer, port.writeAddress);
+                for (const auto value : {port.writeData, port.writeMask, port.clock}) graph_.addOperand(writer, value);
+                const uint32_t clockOperand = scalar ? 3 : 4;
+                graph_.setAttr(writer, "firrtl.clockOperand", int64_t(clockOperand));
                 graph_.setAttr(writer, "regSymbol", symbol); graph_.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge"});
                 graph_.assignWriterOrder(writer, symbol);
                 graph_.setOpSrcLocView(writer, location(port.source->range));
@@ -1135,7 +1300,7 @@ void Lowerer::memories() {
                 for (auto use : graph_.semanticBoundaryUsesForValue(port.clock)) {
                     if (use.source != 0 && use.target == port.semantic && use.value == port.clock && !use.user.valid()) {
                         use.user = writer;
-                        use.operandIndex = 4;
+                        use.operandIndex = clockOperand;
                         use.kind = "clock";
                         graph_.addSemanticBoundaryUse(std::move(use));
                     }
@@ -1146,7 +1311,10 @@ void Lowerer::memories() {
             for (const auto& port : ports) {
                 SemanticScope scope(currentSemantic_, port.semantic);
                 ValueId data;
-                if (port.source->read) {
+                if (port.source->read && scalar) {
+                    data = scalarData;
+                    boundaryReference(storageSemantic, data);
+                } else if (port.source->read) {
                     auto address = port.address, enable = port.readEnable;
                     const bool delayAddress = memory.readUnderWrite != "old";
                     const bool gateRead = memory.readUnderWrite != "undefined";
@@ -1170,7 +1338,8 @@ void Lowerer::memories() {
                 fields.insert(fields.end(), leaf.fields.begin(), leaf.fields.end());
                 // Write-only mports have no expression value. Their data is
                 // consumed directly from the ordered connection driver.
-                if (memory.standard || port.source->read) drive(findDriver(target, fields).value, data, port.source->range);
+                if (memory.standard || port.source->read)
+                    drive(findDriver(target, fields).value, data, port.source->range, false, scalar ? storageSemantic : 0);
             }
         }
     }
@@ -1443,11 +1612,37 @@ ModuleSignature Lowerer::run() {
             auto& driver = findDriver(name, leaf.fields);
             if (!driver.value) continue;
             currentSemantic_ = driver.semantic;
-            drive(driver.value, expression(*declaration.definition, leaf.fields), declaration.range, true);
+            grh::SemanticId directSource = 0;
+            const auto rhs = expression(*declaration.definition, leaf.fields, &directSource);
+            drive(driver.value, rhs, declaration.range, true, directSource);
             currentSemantic_ = 0;
         }
     }
     instances();
+    // Start tracking defined paths before any connect to a destination with
+    // a conditional invalidate. Coverage checks still count every statement.
+    for (const auto& connection : semantics_.connections) {
+        if (!connection.invalid || !connection.guard || connection.guard == 1) continue;
+        AccessPath path;
+        if (!access(connection.sink.expression, path))
+            throw Error(connection.range, "connect requires a component destination");
+        path.fields.append(connection.sink.fields);
+        auto& driver = findDriver(path.name, path.fields.span());
+        if (!tracksInvalidation(driver, path)) continue;
+        if (driver.leaf.shape.empty()) {
+            driver.definedGuard = 0;
+            continue;
+        }
+        bool staticInBounds = true;
+        for (std::size_t i = 0; i < path.indices.size(); ++i) {
+            const auto index = semantics_.staticIndex(path.indices[i]);
+            if (!index || *index >= driver.leaf.shape[i]) {
+                staticInBounds = false;
+                break;
+            }
+        }
+        driver.trackPieceDefinedGuards |= staticInBounds;
+    }
     for (const auto& connection : semantics_.connections) connect(connection);
     finishUpdates();
     // Reset is a final whole-state writer barrier, independent of declaration
@@ -1473,7 +1668,8 @@ ModuleSignature Lowerer::run() {
             if (semantics_.guards.conjunction(required, semantics_.guards.negate(at->second)))
                 throw Error(driver.range, "FIRRTL component '" + key.first + "' is not fully initialized on every path");
         SemanticScope scope(currentSemantic_, driver.semantic);
-        drive(driver.value, driver.current ? driver.current : invalid(graph_.valueLogicalType(driver.value), driver.range), driver.range);
+        drive(driver.value, driver.current ? driver.current : invalid(graph_.valueLogicalType(driver.value), driver.range),
+              driver.range, false, driver.directSource);
     }
     finishGuardSemantics();
     if (semanticTree) {

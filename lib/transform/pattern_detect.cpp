@@ -1,15 +1,17 @@
 #include "transform/pattern_detect.hpp"
+#include "transform/node_evolution.hpp"
 
 #include "core/op_descriptor.hpp"
 #include "grhsim/rewrite.hpp"
 #include "transform/grhsim/ops.hpp"
 #include "transform/verify.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
-#include <optional>
-#include <string>
+#include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace wolvrix::lib::transform {
@@ -41,12 +43,7 @@ bool scalarLogic(const Graph& graph, ValueId value)
     return type.kind == ValueType::Logic && type.shape.empty() && type.width > 0;
 }
 
-std::optional<slang::SVInt> constantValue(const Graph& graph, ValueId value)
-{
-    return grhsim::detail::constantBits(graph, value);
-}
-
-ValueId makeConstant(Graph& graph, OperationId source, ValueId prototype, slang::SVInt bits)
+ValueId makeConstant(Graph& graph, OperationId owner, ValueId prototype, ValueId source, slang::SVInt bits)
 {
     const auto type = graph.valueLogicalType(prototype);
     bits.setSigned(type.isSigned);
@@ -57,16 +54,77 @@ ValueId makeConstant(Graph& graph, OperationId source, ValueId prototype, slang:
     graph.addResult(op, value);
     graph.setAttr(op, "constValue",
                   bits.toString(slang::LiteralBase::Hex, true, bits.getBitWidth()));
-    graph.mergeOpSemanticIds(op, source);
-    graph.mergeValueSemanticIds(value, prototype);
-    if (const auto location = graph.opSrcLoc(source)) graph.setOpSrcLoc(op, *location);
-    if (const auto location = graph.valueSrcLoc(prototype)) graph.setValueSrcLoc(value, *location);
+    inheritOrigin(graph, op, {owner});
+    const auto sourceOp = graph.valueDef(source);
+    if (const auto origins = getOriginModules(graph, sourceOp))
+        mergeOriginModules(graph, op, *origins);
+    if (const auto location = graph.opSrcLoc(sourceOp)) graph.setOpSrcLoc(op, *location);
+    if (const auto location = graph.valueSrcLoc(source)) graph.setValueSrcLoc(value, *location);
     return value;
 }
 
-// Rewrite (concat(lhs, rhs) == constant) into two narrower equality tests.
-// The source operation remains in place, so callers can explicitly DCE the
-// now-unused concat and generated intermediates at the next pipeline boundary.
+ValueId makeComparison(Graph& graph, OperationId owner, ValueId result, ValueId input, ValueId literal)
+{
+    const auto op = graph.createOperation(OperationKind::kEq);
+    const auto value = graph.createValue(graph.valueLogicalType(result));
+    graph.addOperand(op, input);
+    graph.addOperand(op, literal);
+    graph.addResult(op, value);
+    inheritOrigin(graph, op, {owner});
+    ingest::node::copyMembers(graph, owner, op);
+    if (const auto location = graph.opSrcLoc(owner)) graph.setOpSrcLoc(op, *location);
+    if (const auto location = graph.valueSrcLoc(result)) graph.setValueSrcLoc(value, *location);
+    return value;
+}
+
+// A named input remains the same endpoint when bypassing its producer's
+// consumer. Move its evidence to the actual slot in the new expression.
+void forwardOperandSource(Graph& graph, OperationId before, uint32_t beforeSlot,
+                          OperationId after, ValueId value)
+{
+    if (!graph.semanticTree()) return;
+    auto references = graph.semanticBoundaryUsesForOperation(before);
+    std::erase_if(references, [&](const auto& ref) {
+        return ref.value != value || ref.operandIndex != beforeSlot;
+    });
+    for (const auto originalOwner : graph.opSemanticIds(before)) {
+        if (std::ranges::any_of(references, [&](const auto& ref) { return ref.target == originalOwner; }))
+            continue;
+        for (const auto row : graph.semanticBoundaryUseIndicesForNode(originalOwner)) {
+            const auto& ref = graph.semanticBoundaryUses()[row];
+            if (!ref.user && ref.value == value) references.push_back(ref);
+        }
+    }
+    for (const auto owner : graph.opSemanticIds(after)) {
+        const bool ownReferences = std::ranges::any_of(references, [&](const auto& ref) {
+            return ref.target == owner;
+        });
+        for (const auto& ref : references) {
+            if (ref.source == owner || (ownReferences && ref.target != owner)) continue;
+            graph.addSemanticBoundaryUse({ref.source, owner, value, after, 0, ref.kind});
+        }
+    }
+}
+
+void rewriteOperands(Graph& graph, OperationId op, OperationKind kind,
+                     const std::array<ValueId, 2>& operands, std::string_view reason)
+{
+    if (auto* observer = graph.semanticExchangeObserver();
+        observer && !observer->diagnosticOperationRemovalOnly()) {
+        constexpr auto noSlot = std::numeric_limits<uint32_t>::max();
+        observer->prepareOperandRewrites(op);
+        const auto old = graph.opOperands(op);
+        for (uint32_t i = 0; i < old.size(); ++i)
+            observer->operandRewritten(op, i, old[i], noSlot, {}, reason);
+        for (uint32_t i = 0; i < operands.size(); ++i)
+            observer->operandRewritten(op, noSlot, {}, i, operands[i], reason);
+    }
+    // Drop the old slot witnesses. A Boolean result is not the named source
+    // concat, shift, or constant whose old bits it consumed.
+    while (!graph.opOperands(op).empty()) graph.eraseOperand(op, graph.opOperands(op).size() - 1);
+    grhsim::detail::rewrite(graph, op, kind, operands);
+}
+
 bool splitConcatEquality(Graph& graph, OperationId op)
 {
     if (graph.opKind(op) != OperationKind::kEq || operationEffect(graph, op) != OpEffect::Pure ||
@@ -75,47 +133,92 @@ bool splitConcatEquality(Graph& graph, OperationId op)
     const auto result = graph.opResults(op)[0];
     if (!scalarLogic(graph, result) || graph.valueWidth(result) != 1) return false;
     const auto lhs = graph.opOperands(op)[0], rhs = graph.opOperands(op)[1];
-    const auto constant = constantValue(graph, rhs);
-    if (!constant || constant->hasUnknown() || !scalarLogic(graph, lhs)) return false;
     const auto concat = graph.valueDef(lhs);
-    if (!concat || graph.opKind(concat) != OperationKind::kConcat ||
+    if (!concat || graph.opKind(concat) != OperationKind::kConcat || !scalarLogic(graph, lhs) ||
         graph.opOperands(concat).size() != 2 || graph.opResults(concat).size() != 1)
         return false;
     const auto high = graph.opOperands(concat)[0], low = graph.opOperands(concat)[1];
-    if (!scalarLogic(graph, high) || !scalarLogic(graph, low)) return false;
-    const auto highWidth = graph.valueWidth(high), lowWidth = graph.valueWidth(low);
-    if (highWidth <= 0 || lowWidth <= 0 || graph.valueWidth(lhs) != highWidth + lowWidth ||
+    if (!scalarLogic(graph, high) || !scalarLogic(graph, low) || !scalarLogic(graph, rhs)) return false;
+    const int64_t highWidth = graph.valueWidth(high), lowWidth = graph.valueWidth(low);
+    if (graph.valueWidth(lhs) != highWidth + lowWidth ||
         graph.valueWidth(rhs) != highWidth + lowWidth)
         return false;
+    // A two-state concat can discard X/Z from a four-state input before the
+    // comparison. Require that decomposition observes the same logic values.
+    if (graph.valueDomain(lhs) == LogicDomain::TwoState &&
+        (graph.valueDomain(high) != LogicDomain::TwoState || graph.valueDomain(low) != LogicDomain::TwoState))
+        return false;
+    const auto constant = grhsim::detail::constantBits(graph, rhs);
+    if (!constant || constant->hasUnknown()) return false;
 
     const auto highBits = constant->slice(static_cast<slang::bitwidth_t>(highWidth + lowWidth - 1),
                                           static_cast<slang::bitwidth_t>(lowWidth));
     const auto lowBits = constant->slice(static_cast<slang::bitwidth_t>(lowWidth - 1), 0);
-    const auto highConstant = makeConstant(graph, op, high, highBits);
-    const auto lowConstant = makeConstant(graph, op, low, lowBits);
-    const auto eqType = graph.valueLogicalType(result);
-    const auto highEq = grhsim::detail::makeOperation(graph, op, OperationKind::kEq, eqType,
-                                                       std::array{high, highConstant}, "pattern-detect");
-    const auto lowEq = grhsim::detail::makeOperation(graph, op, OperationKind::kEq, eqType,
-                                                      std::array{low, lowConstant}, "pattern-detect");
-
-    // The concat and original equality are represented by the surviving AND;
-    // transfer their source identities before dropping the concat operand edge.
-    grhsim::detail::mergeOrigins(graph, op, {concat});
-    graph.mergeValueSemanticIds(result, lhs);
-    graph.mergeValueSemanticIds(result, highEq);
-    graph.mergeValueSemanticIds(result, lowEq);
-    grhsim::detail::rewrite(graph, op, OperationKind::kAnd, std::array{highEq, lowEq});
+    const auto highConstant = makeConstant(graph, op, high, rhs, highBits);
+    const auto lowConstant = makeConstant(graph, op, low, rhs, lowBits);
+    const auto highEq = makeComparison(graph, op, result, high, highConstant);
+    const auto lowEq = makeComparison(graph, op, result, low, lowConstant);
+    forwardOperandSource(graph, concat, 0, graph.valueDef(highEq), high);
+    forwardOperandSource(graph, concat, 1, graph.valueDef(lowEq), low);
+    rewriteOperands(graph, op, OperationKind::kAnd, {highEq, lowEq}, "pattern_concat_equality");
     return true;
 }
 
-std::size_t analyze(Graph& graph)
+bool simplifyOneHotSlice(Graph& graph, OperationId op, bool twoState)
 {
-    std::size_t changed = 0;
+    if (graph.opKind(op) != OperationKind::kSliceStatic || graph.opOperands(op).size() != 1 ||
+        graph.opResults(op).size() != 1) return false;
+    const auto result = graph.opResults(op)[0];
+    if (!scalarLogic(graph, result) || graph.valueWidth(result) != 1) return false;
+    auto shifted = graph.opOperands(op)[0];
+    if (!scalarLogic(graph, shifted)) return false;
+    const auto start = grhsim::attribute<int64_t>(graph, op, "sliceStart");
+    const auto end = grhsim::attribute<int64_t>(graph, op, "sliceEnd");
+    if (!start || start != end || *start < 0 || *start >= graph.valueWidth(shifted)) return false;
+    auto shift = graph.valueDef(shifted);
+    // FIRRTL's UIntToOH can truncate the shift before the one-bit use.
+    if (shift && graph.opKind(shift) == OperationKind::kSliceStatic &&
+        graph.opOperands(shift).size() == 1 &&
+        grhsim::attribute<int64_t>(graph, shift, "sliceStart") == 0 &&
+        grhsim::attribute<int64_t>(graph, shift, "sliceEnd") == graph.valueWidth(shifted) - 1) {
+        if (!twoState && graph.valueDomain(shifted) == LogicDomain::TwoState) return false;
+        shifted = graph.opOperands(shift)[0];
+        shift = graph.valueDef(shifted);
+    }
+    if (!shift || graph.opKind(shift) != OperationKind::kShl ||
+        graph.opOperands(shift).size() != 2 || graph.opResults(shift).size() != 1 ||
+        !scalarLogic(graph, shifted) || *start >= graph.valueWidth(shifted)) return false;
+    const auto unit = graph.opOperands(shift)[0], amount = graph.opOperands(shift)[1];
+    if (!scalarLogic(graph, unit) || !scalarLogic(graph, amount) ||
+        graph.valueSigned(amount) || graph.valueWidth(unit) != graph.valueWidth(shifted) ||
+        (!twoState && graph.valueDomain(amount) != LogicDomain::TwoState)) return false;
+    const auto index = static_cast<uint64_t>(*start);
+    const auto width = graph.valueWidth(amount);
+    if (width < 64 && index >= (uint64_t{1} << width)) return false;
+    const auto one = grhsim::detail::constantBits(graph, unit);
+    if (!one || one->hasUnknown() || *one != 1) return false;
+    const auto match = makeConstant(graph, op, amount, unit,
+        slang::SVInt(static_cast<slang::bitwidth_t>(width), index, false));
+    rewriteOperands(graph, op, OperationKind::kEq, {amount, match}, "pattern_one_hot_bit");
+    forwardOperandSource(graph, shift, 1, op, amount);
+    return true;
+}
+
+struct PatternCounts {
+    std::size_t concatEquality = 0;
+    std::size_t oneHotSlice = 0;
+};
+
+PatternCounts analyze(Graph& graph, bool twoState)
+{
+    PatternCounts counts;
     const std::vector<OperationId> operations(graph.operations().begin(), graph.operations().end());
-    for (const auto op : operations)
-        if (op && splitConcatEquality(graph, op)) ++changed;
-    return changed;
+    for (const auto op : operations) {
+        if (!op) continue;
+        if (splitConcatEquality(graph, op)) ++counts.concatEquality;
+        else if (simplifyOneHotSlice(graph, op, twoState)) ++counts.oneHotSlice;
+    }
+    return counts;
 }
 
 } // namespace
@@ -146,10 +249,14 @@ PassResult PatternDetectPass::run()
         }();
         requireWholeGrh(graph);
         verifyWhole(graph);
-        const auto patterns = analyze(graph);
-        result.changed = patterns != 0;
+        SemanticNodeEvolution evolution(graph, {}, id(), {}, true);
+        evolution.begin("rewrite-expression-patterns");
+        const auto patterns = analyze(graph, options_.twoStateSemantics);
+        result.changed = patterns.concatEquality || patterns.oneHotSlice;
         verifyWhole(graph);
-        const auto summary = "concat-equality-patterns=" + std::to_string(patterns) +
+        evolution.finish();
+        const auto summary = "concat-equality-patterns=" + std::to_string(patterns.concatEquality) +
+            " one-hot-slice-patterns=" + std::to_string(patterns.oneHotSlice) +
             " operations=" + std::to_string(graph.operations().size());
         info(summary);
         logInfo(summary);

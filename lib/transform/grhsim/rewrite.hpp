@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <iomanip>
+#include <limits>
 #include <set>
 #include <sstream>
 
@@ -126,6 +127,47 @@ inline std::optional<slang::SVInt> constantBits(const Graph& graph, ValueId valu
 
 inline bool isZero(const slang::SVInt& bits) { return !bits.hasUnknown() && bits == 0; }
 inline bool isOnes(const slang::SVInt& bits) { return !bits.hasUnknown() && (~bits) == 0; }
+
+inline void recordOperationRewrite(Graph& graph, OperationId op, std::string_view reason,
+                                   ValueId result = {}) {
+    auto* observer = graph.semanticExchangeObserver();
+    if (!observer || observer->diagnosticOperationRemovalOnly()) return;
+    for (const auto owner : graph.opSemanticIds(op)) {
+        observer->decision(owner, "replace", reason, {}, {}, {}, {result.index, op.index, 0});
+        observer->touch(owner, false);
+    }
+    for (const auto value : graph.opResults(op)) observer->valueDependenciesChanged(value);
+}
+
+// Record a surviving operand at its actual successor slot before the caller
+// erases the other operands and shifts the surviving use.
+inline void recordOperandSelection(Graph& graph, OperationId op, std::size_t kept,
+                                   std::string_view reason) {
+    auto* observer = graph.semanticExchangeObserver();
+    if (!observer || observer->diagnosticOperationRemovalOnly()) return;
+    constexpr auto noSlot = std::numeric_limits<uint32_t>::max();
+    const auto operands = graph.opOperands(op);
+    for (uint32_t slot = 0; slot < operands.size(); ++slot) {
+        if (slot != kept) observer->operandRewritten(op, slot, operands[slot], noSlot, {}, reason);
+        else if (slot != 0) observer->operandRewritten(op, slot, operands[slot], 0, operands[slot], reason);
+    }
+}
+
+// The caller's replacement preserves slot indices and changes the suffix
+// length. Callers that deliberately transport a use use the selection hook.
+inline void recordOperandReplacement(Graph& graph, OperationId op, std::span<const ValueId> replacement,
+                                     std::string_view reason) {
+    auto* observer = graph.semanticExchangeObserver();
+    if (!observer || observer->diagnosticOperationRemovalOnly()) return;
+    constexpr auto noSlot = std::numeric_limits<uint32_t>::max();
+    const auto original = graph.opOperands(op);
+    for (uint32_t slot = 0; slot < std::max(original.size(), replacement.size()); ++slot) {
+        const ValueId before = slot < original.size() ? original[slot] : ValueId{};
+        const ValueId after = slot < replacement.size() ? replacement[slot] : ValueId{};
+        if (before != after)
+            observer->operandRewritten(op, before ? slot : noSlot, before, after ? slot : noSlot, after, reason);
+    }
+}
 
 inline void replaceOperands(Graph& graph, OperationId op, std::span<const ValueId> operands) {
     // The input may alias this operation's own operand storage. Snapshot it

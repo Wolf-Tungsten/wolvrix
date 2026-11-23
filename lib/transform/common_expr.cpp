@@ -3,6 +3,7 @@
 #include "core/op_descriptor.hpp"
 #include "ingest/node_attributes.hpp"
 #include "transform/grhsim/ops.hpp"
+#include "transform/node_evolution.hpp"
 #include "transform/verify.hpp"
 
 #include <algorithm>
@@ -125,6 +126,7 @@ public:
                 active_.insert(frame.value);
                 frame.op = graph_.valueDef(frame.value);
                 if (!frame.op || graph_.opResults(frame.op).size() != 1 ||
+                    graph_.opKind(frame.op) == OperationKind::kCombArrayUpdate ||
                     (graph_.opKind(frame.op) != OperationKind::kConstant &&
                      operationEffect(graph_, frame.op) != OpEffect::Pure)) {
                     finish(identityKey(frame.value));
@@ -212,6 +214,7 @@ std::size_t shareCommonExpressions(Graph& graph)
     }
 
     std::size_t shared = 0;
+    auto* observer = graph.semanticExchangeObserver();
     for (auto& [key, entries] : groups) {
         (void)key;
         if (entries.size() < 2) continue;
@@ -221,20 +224,31 @@ std::size_t shareCommonExpressions(Graph& graph)
             merge = merge || entry.multipleConsumers;
         if (!merge) continue;
         const auto representative = entries.front();
+        std::vector<SemanticId> representativeNodes;
+        if (observer) {
+            const auto ids = graph.valueSemanticIds(representative.value);
+            representativeNodes.assign(ids.begin(), ids.end());
+        }
         for (std::size_t i = 1; i < entries.size(); ++i) {
             const auto duplicate = entries[i];
-            if (!graph.opResults(duplicate.op).empty() && graph.valueDef(duplicate.value) == duplicate.op) {
-                graph.mergeOpSemanticIds(representative.op, duplicate.op);
-                graph.mergeValueSemanticIds(representative.value, duplicate.value);
-                if (const auto origins = getOriginModules(graph, duplicate.op))
-                    mergeOriginModules(graph, representative.op, *origins);
-                ingest::node::mergeCseOperations(graph, representative.op, duplicate.op);
-                graph.replaceAllUses(duplicate.value, representative.value);
-                // Keep the duplicate operation/value rows for the caller's
-                // explicit DCE boundary, matching ExprOpt/UsedBits/SplitNodes
-                // and making this pass's graph delta independently observable.
-                ++shared;
+            if (!ingest::node::sameScope(graph, representative.op, duplicate.op)) continue;
+            if (observer) {
+                for (const auto from : graph.valueSemanticIds(duplicate.value))
+                    for (const auto to : representativeNodes)
+                        observer->nodeMerged(from, to);
+                for (const auto& user : graph.valueUsers(duplicate.value))
+                    observer->operandRewritten(user.operation, user.operandIndex, duplicate.value,
+                                               user.operandIndex, representative.value, "common_expression");
             }
+            if (ingest::node::annotated(graph, representative.op) || ingest::node::annotated(graph, duplicate.op))
+                ingest::node::mergeCseOperations(graph, representative.op, duplicate.op);
+            else
+                graph.mergeOpSemanticIds(representative.op, duplicate.op);
+            if (const auto origins = getOriginModules(graph, duplicate.op))
+                mergeOriginModules(graph, representative.op, *origins);
+            graph.replaceAllUses(duplicate.value, representative.value);
+            // Retain duplicate operation and value rows until explicit DCE.
+            ++shared;
         }
     }
     return shared;
@@ -268,9 +282,12 @@ PassResult CommonExprPass::run()
         }();
         requireWholeGrh(graph);
         verifyWhole(graph);
+        SemanticNodeEvolution evolution(graph, {}, id(), {}, true);
+        evolution.begin("share-common-expressions");
         const auto shared = shareCommonExpressions(graph);
         result.changed = shared != 0;
         verifyWhole(graph);
+        evolution.finish();
         const auto summary = "shared=" + std::to_string(shared) +
             " operations=" + std::to_string(graph.operations().size());
         info(summary);

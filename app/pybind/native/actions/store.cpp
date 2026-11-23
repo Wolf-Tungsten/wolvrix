@@ -4,6 +4,7 @@
 #include "native/diagnostics/to_python.hpp"
 #include "native/session/storage.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <string>
 #include <type_traits>
@@ -106,6 +107,23 @@ namespace wolvrix::app::pybind
                              "uncovered_op_count", static_cast<unsigned long long>(uncovered),
                              "shared_op_count", static_cast<unsigned long long>(shared),
                              "empty_op_node_count", static_cast<unsigned long long>(emptyNodes));
+    }
+
+    PyObject *py_session_semantic_graphs(PyObject *, PyObject *args, PyObject *kwargs) {
+        PyObject *sessionObj = nullptr;
+        const char *designKey = nullptr;
+        static const char *kwlist[] = {"session", "design", nullptr};
+        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Os", const_cast<char **>(kwlist),
+                                        &sessionObj, &designKey)) return nullptr;
+        auto *session = getSessionHandle(sessionObj);
+        if (!session) return nullptr;
+        const auto *design = sessionDesign(*session, designKey);
+        if (!design) { PyErr_Format(PyExc_KeyError, "design key not found: %s", designKey); return nullptr; }
+        std::vector<std::string> graphs;
+        for (const auto &[symbol, graph] : design->graphs())
+            if (graph->semanticTree()) graphs.push_back(symbol);
+        std::sort(graphs.begin(), graphs.end());
+        return metadataValue(graphs);
     }
 
     PyObject *py_session_semantic_validate(PyObject *, PyObject *args, PyObject *kwargs) {

@@ -1,8 +1,10 @@
 #include "rewrite.hpp"
 #include "transform/grhsim/used-bits.hpp"
 
+#include "transform/node_evolution.hpp"
 #include "transform/verify.hpp"
 #include "core/comb_array_update.hpp"
+#include "core/semantic_exchange.hpp"
 #include "../constant_index.hpp"
 
 #include <deque>
@@ -16,6 +18,26 @@ using BitRegions = std::vector<std::pair<uint32_t, uint32_t>>;
 // Bound that expansion before propagating demand, so producers cannot first
 // narrow and then require an over-budget reconstruction of their users.
 constexpr int32_t maxMaterializedArrayCells = 65536;
+
+void recordWidthNarrowing(Graph& graph, OperationId op, int32_t before, int32_t after,
+                          ValueId result = {})
+{
+    if (!graph.semanticExchangeObserver()) return;
+    const auto reason = "narrow_width:" + std::to_string(before) + "->" + std::to_string(after);
+    recordOperationRewrite(graph, op, reason, result);
+}
+
+void replaceNarrowedOperand(Graph& graph, OperationId op, std::size_t slot, ValueId replacement)
+{
+    if (auto* observer = graph.semanticExchangeObserver();
+        observer && !observer->diagnosticOperationRemovalOnly()) {
+        const auto original = graph.opOperands(op)[slot];
+        if (original != replacement)
+            observer->operandRewritten(op, static_cast<uint32_t>(slot), original,
+                                       static_cast<uint32_t>(slot), replacement, "resize_used_operand");
+    }
+    graph.replaceOperand(op, slot, replacement);
+}
 
 ValueId makeOperandOperation(Graph& graph, OperationId source, OperationKind kind,
                              const LogicalType& type, std::span<const ValueId> operands,
@@ -33,6 +55,7 @@ ValueId makeOperandOperation(Graph& graph, OperationId source, OperationKind kin
     // These values rebuild an operand, not the owning operation's result.
     // Copy membership without making every fragment a complete Node anchor.
     graph.setOpSrcLoc(operation, makeTransformSrcLoc(transformName));
+    recordOperationRewrite(graph, operation, "insert_operand_helper", result);
     return result;
 }
 
@@ -49,6 +72,26 @@ ValueId lowOperandBits(Graph& graph, OperationId source, ValueId input, int32_t 
     graph.setAttr(graph.valueDef(value), "sliceStart", int64_t{0});
     graph.setAttr(graph.valueDef(value), "sliceEnd", int64_t{width - 1});
     return value;
+}
+
+void moveAssignmentSourceToSlice(Graph& graph, OperationId assignment, ValueId input, ValueId sliced)
+{
+    const auto slice = graph.valueDef(sliced);
+    slang::SmallVector<SemanticId, 4> targets;
+    for (const auto& use : graph.semanticBoundaryUsesForOperation(assignment)) {
+        if (use.operandIndex == 0 && use.value == input && use.kind == "data" &&
+            std::ranges::find(targets, use.target) == targets.end())
+            targets.push_back(use.target);
+    }
+    for (const auto target : targets) {
+        auto uses = graph.semanticBoundaryUsesForNode(target);
+        for (auto& use : uses) {
+            if (use.user != assignment || use.operandIndex != 0 || use.value != input || use.kind != "data")
+                continue;
+            use.user = slice;
+        }
+        graph.replaceSemanticBoundaryUsesForNode(target, uses);
+    }
 }
 
 bool exceedsArrayMaterializationBudget(const LogicalType& type)
@@ -248,13 +291,23 @@ bool rebuildableArray(OperationKind kind)
         kind == OperationKind::kCombArrayUpdate || kind == OperationKind::kSliceArray;
 }
 
+bool singletonArrayView(const Graph& graph, std::span<const ValueId> args,
+                        std::span<const ValueId> results)
+{
+    if (args.size() != 1 || results.size() != 1 || !prefixValue(graph, results[0])) return false;
+    const auto shape = graph.valueShape(args[0]);
+    return graph.valueType(args[0]) == ValueType::Logic && !shape.empty() &&
+        std::ranges::all_of(shape, [](int64_t size) { return size == 1; });
+}
+
 bool rebuildable(const Graph& graph, OperationKind kind, std::span<const ValueId> args,
                  std::span<const ValueId> results, bool twoStateSemantics)
 {
     switch (kind) {
     case OperationKind::kConstant: case OperationKind::kSliceStatic: return true;
     case OperationKind::kAssign:
-        return args.size() == 1 && graph.valueShape(args[0]).empty();
+        return (args.size() == 1 && graph.valueShape(args[0]).empty()) ||
+            singletonArrayView(graph, args, results);
     case OperationKind::kConcat:
         return std::all_of(args.begin(), args.end(), [&](auto value) { return graph.valueShape(value).empty(); });
     case OperationKind::kAdd: case OperationKind::kSub: case OperationKind::kMul: {
@@ -623,6 +676,11 @@ bool simplifyUsedBits(Scope& scope)
             }
             continue;
         }
+        if (kind == OperationKind::kAssign && singletonArrayView(graph, args, results)) {
+            // A single leaf has the same bit layout on either side of the view.
+            raiseRegion(args[0], resultRegions());
+            continue;
+        }
         if (!results.empty() && !demand(results[0]).prefix &&
             (kind == OperationKind::kAssign || kind == OperationKind::kMux)) {
             const std::size_t firstData = kind == OperationKind::kMux ? 1 : 0;
@@ -698,6 +756,7 @@ bool simplifyUsedBits(Scope& scope)
                 }
                 step.value = bits.toString(slang::LiteralBase::Binary, true, bits.getBitWidth());
             }
+            recordWidthNarrowing(graph, target, state.type.width, type.width);
             setStateLogicalType(graph, target, type); setStateInitSpec(graph, target, state.init);
             stateWidth.emplace(target, state.used); changed = true;
         }
@@ -723,6 +782,7 @@ bool simplifyUsedBits(Scope& scope)
                 // Keep every coordinate. The retained low bits of each leaf
                 // must move to a new stride; a packed low slice is incorrect.
                 type.width = original.width / leaf * retained;
+                recordWidthNarrowing(graph, op, original.width, type.width, result);
                 graph.setValueLogicalType(result, type);
                 narrowArrays.insert(op);
                 narrowedValues.emplace(result, retained);
@@ -744,7 +804,9 @@ bool simplifyUsedBits(Scope& scope)
             (!original.prefix && !stateReadKind(kind)) ||
             scope.exported(result) || scope.anchored(op) || fixedBindingWidths.contains(result)) continue;
         auto type = graph.valueLogicalType(result);
-        type.width = width; graph.setValueLogicalType(result, type);
+        type.width = width;
+        recordWidthNarrowing(graph, op, original.width, type.width, result);
+        graph.setValueLogicalType(result, type);
         narrow.emplace(op, width);
         narrowedValues.emplace(result, stateReadKind(kind) ? stateWidth.at(states.forPort(op).declaration) : width);
         changed = true;
@@ -859,14 +921,14 @@ bool simplifyUsedBits(Scope& scope)
             const CombArrayUpdateView updates(graph, op);
             std::vector<CombArrayUpdateEntry> entries;
             for (const auto entry : updates) entries.push_back(entry);
-            graph.replaceOperand(op, 0, resizeCells(op, args[0], type));
+            replaceNarrowedOperand(graph, op, 0, resizeCells(op, args[0], type));
             std::size_t slot = 1;
             for (const auto& entry : entries) {
                 auto suffix = type;
                 for (std::size_t axis = 0; axis < entry.indices.size(); ++axis) suffix.width /= suffix.shape[axis];
                 suffix.shape.erase(suffix.shape.begin(), suffix.shape.begin() + entry.indices.size());
                 const auto dataSlot = slot + entry.indices.size() + 1;
-                graph.replaceOperand(op, dataSlot, resizeCells(op, args[dataSlot], suffix));
+                replaceNarrowedOperand(graph, op, dataSlot, resizeCells(op, args[dataSlot], suffix));
                 slot = dataSlot + 1;
             }
             continue;
@@ -875,13 +937,13 @@ bool simplifyUsedBits(Scope& scope)
             auto element = graph.valueLogicalType(results[0]);
             element.width /= element.shape.front(); element.shape.erase(element.shape.begin());
             for (std::size_t i = 0; i < args.size(); ++i)
-                graph.replaceOperand(op, i, resizeCells(op, args[i], element));
+                replaceNarrowedOperand(graph, op, i, resizeCells(op, args[i], element));
             continue;
         }
         if (kind == OperationKind::kSliceArray && results.size() == 1) {
             auto source = graph.valueLogicalType(args[0]);
             source.width = source.width / source.leafWidth() * graph.valueLogicalType(results[0]).leafWidth();
-            graph.replaceOperand(op, 0, resizeCells(op, args[0], source));
+            replaceNarrowedOperand(graph, op, 0, resizeCells(op, args[0], source));
             continue;
         }
         if (results.size() == 1 && !graph.valueShape(results[0]).empty() &&
@@ -909,7 +971,7 @@ bool simplifyUsedBits(Scope& scope)
                                           std::array{input}, "used-bits");
                 }
                 const auto stride = graph.valueShape(input).empty() ? resultStride : 0;
-                graph.replaceOperand(op, i, resizeCells(op, input, type, stride));
+                replaceNarrowedOperand(graph, op, i, resizeCells(op, input, type, stride));
             }
             continue;
         }
@@ -951,7 +1013,7 @@ bool simplifyUsedBits(Scope& scope)
                             replacement = resizeCells(op, args[index], target,
                                 graph.valueShape(args[index]).empty() ? leaf : 0);
                         }
-                        graph.replaceOperand(op, index, replacement);
+                        replaceNarrowedOperand(graph, op, index, replacement);
                         if (replacement != args[index]) {
                             // The binding describes this writer's sampled RHS,
                             // not every other user of the old data value.
@@ -969,12 +1031,23 @@ bool simplifyUsedBits(Scope& scope)
                 continue;
             }
         }
+        if (kind == OperationKind::kAssign && singletonArrayView(graph, args, results)) {
+            const auto width = graph.valueWidth(results[0]);
+            if (graph.valueWidth(args[0]) != width) {
+                auto type = graph.valueLogicalType(args[0]);
+                type.width = width;
+                const auto resized = resizeCells(op, args[0], type);
+                moveAssignmentSourceToSlice(graph, op, args[0], resized);
+                replaceNarrowedOperand(graph, op, 0, resized);
+            }
+            continue;
+        }
         // A packed/non-array consumer still addresses the original layout.
         // Recreate only its discarded high bits; observed bits never change.
         for (std::size_t i = 0; i < args.size(); ++i) {
             if (graph.valueShape(args[i]).empty() || graph.valueWidth(args[i]) == demand(args[i]).width) continue;
             auto original = graph.valueLogicalType(args[i]); original.width = demand(args[i]).width;
-            graph.replaceOperand(op, i, resizeCells(op, args[i], original));
+            replaceNarrowedOperand(graph, op, i, resizeCells(op, args[i], original));
         }
         if (stateWriteKind(kind)) continue;
         if (graph.opResults(op).size() != 1) continue;
@@ -988,7 +1061,19 @@ bool simplifyUsedBits(Scope& scope)
                 graph.setAttr(op, "constValue", bits.toString(slang::LiteralBase::Binary, true, bits.getBitWidth()));
             }
         } else if (kind == OperationKind::kSliceStatic) {
-            if (narrow.contains(op)) graph.setAttr(op, "sliceEnd", attribute<int64_t>(graph, op, "sliceStart").value() + width - 1);
+            const auto start = attribute<int64_t>(graph, op, "sliceStart").value();
+            const auto result = graph.opResults(op)[0];
+            const auto source = args[0];
+            if (narrow.contains(op)) graph.setAttr(op, "sliceEnd", start + width - 1);
+            if (start == 0 && width > 0 && width < demand(source).width &&
+                attribute<int64_t>(graph, op, "sliceEnd") == width - 1 && prefixValue(graph, result) &&
+                prefixValue(graph, source) && graph.valueWidth(source) == width &&
+                graph.valueDomain(source) == graph.valueDomain(result)) {
+                // Preserve the result anchor and its named source at operand zero.
+                recordOperationRewrite(graph, op, "narrowed_slice_to_assign", result);
+                rewrite(graph, op, OperationKind::kAssign, args);
+                graph.setAttr(op, kNarrowedSliceReference, true);
+            }
         } else if (kind == OperationKind::kConcat) {
             int32_t remaining = width;
             std::vector<ValueId> parts;
@@ -997,11 +1082,31 @@ bool simplifyUsedBits(Scope& scope)
                 parts.push_back(lowOperandBits(graph, op, args[i], keep, "used-bits")); remaining -= keep;
             }
             std::reverse(parts.begin(), parts.end());
-            if (parts != args) { replaceOperands(graph, op, parts); changed = true; }
+            if (narrow.contains(op) && parts.size() == 1 && parts.front() == args.back() &&
+                graph.sameValueType(parts.front(), graph.opResults(op)[0])) {
+                // Erase the discarded high operands so the surviving named use
+                // moves with its operand to slot zero.
+                constexpr std::string_view reason = "narrowed_concat_to_assign";
+                recordOperationRewrite(graph, op, reason, graph.opResults(op).front());
+                recordOperandSelection(graph, op, args.size() - 1, reason);
+                for (std::size_t i = args.size() - 1; i > 0; --i)
+                    graph.eraseOperand(op, i - 1);
+                rewrite(graph, op, OperationKind::kAssign, parts);
+                changed = true;
+            } else if (parts != args) {
+                recordOperandReplacement(graph, op, parts, "narrowed_concat_operands");
+                replaceOperands(graph, op, parts);
+                changed = true;
+            }
         } else if (kind == OperationKind::kReplicate && narrow.contains(op)) {
             const auto stride = demand(args[0]).width;
-            if (width <= stride) rewrite(graph, op, OperationKind::kAssign,
-                        std::array{lowOperandBits(graph, op, args[0], width, "used-bits")});
+            if (width <= stride) {
+                const std::array replacement{lowOperandBits(graph, op, args[0], width, "used-bits")};
+                constexpr std::string_view reason = "narrowed_replicate_to_assign";
+                recordOperationRewrite(graph, op, reason, graph.opResults(op).front());
+                recordOperandReplacement(graph, op, replacement, reason);
+                rewrite(graph, op, OperationKind::kAssign, replacement);
+            }
             else if (width % stride == 0) graph.setAttr(op, "rep", static_cast<int64_t>(width / stride));
             else {
                 auto type = graph.valueLogicalType(graph.opResults(op)[0]); type.width = width - width % stride;
@@ -1009,13 +1114,23 @@ bool simplifyUsedBits(Scope& scope)
                                                std::array{args[0]}, "used-bits");
                 graph.setAttr(graph.valueDef(low), "rep", static_cast<int64_t>(width / stride));
                 const auto high = lowOperandBits(graph, op, args[0], width % stride, "used-bits");
-                rewrite(graph, op, OperationKind::kConcat, std::array{high, low});
+                const std::array replacement{high, low};
+                constexpr std::string_view reason = "narrowed_replicate_to_concat";
+                recordOperationRewrite(graph, op, reason, graph.opResults(op).front());
+                recordOperandReplacement(graph, op, replacement, reason);
+                rewrite(graph, op, OperationKind::kConcat, replacement);
             }
         } else if (narrow.contains(op)) {
             const auto count = kind == OperationKind::kMux ? 1 : kind == kPrioritySelect ? (args.size() - 1) / 2 : 0;
-            for (std::size_t i = 0; i < args.size(); ++i)
-                if (i >= count && !(kind == OperationKind::kShl && i == 1))
-                    graph.replaceOperand(op, i, lowOperandBits(graph, op, args[i], width, "used-bits"));
+            for (std::size_t i = count; i < args.size(); ++i) {
+                if (kind == OperationKind::kShl && i == 1) continue;
+                const auto low = lowOperandBits(graph, op, args[i], width, "used-bits");
+                if (low == args[i]) continue;
+                // Keep the named reference behind the real truncation, where RHS
+                // analysis sees the slice before it reaches the original source.
+                if (kind == OperationKind::kAssign) moveAssignmentSourceToSlice(graph, op, args[i], low);
+                replaceNarrowedOperand(graph, op, i, low);
+            }
         }
     }
     return changed;
@@ -1078,6 +1193,8 @@ PassResult UsedBitsPass::run()
         auto& graph = selectGrhGraph(design(), options_.top);
         requireGrhWhole(graph);
         verifyWhole(graph);
+        SemanticNodeEvolution evolution(graph, {}, id(), {}, true);
+        evolution.begin("used-bit-narrowing");
         const auto beforeOperations = graph.operations().size();
         const auto beforeValues = graph.values().size();
         std::size_t beforeWidth = 0;
@@ -1096,6 +1213,7 @@ PassResult UsedBitsPass::run()
         result.changed = narrowed || beforeOperations != graph.operations().size() ||
             beforeValues != graph.values().size() || beforeWidth != afterWidth;
         verifyWhole(graph);
+        evolution.finish();
         const auto summary = "narrowed=" + std::to_string(narrowed ? 1 : 0) +
             " operations=" + std::to_string(beforeOperations) + "->" + std::to_string(graph.operations().size()) +
             " values=" + std::to_string(beforeValues) + "->" + std::to_string(graph.values().size()) +

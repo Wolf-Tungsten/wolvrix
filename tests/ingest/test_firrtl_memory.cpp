@@ -230,6 +230,43 @@ int main(){GrhSIM_top m;m.init();m.clk=0;m.mode=1;m.en=1;m.mask=1;m.data=93;m.ev
 )CPP");
     models.push_back("depth-one");
 }
+void chirrtlDepthOne() {
+    for (const bool indexed : {false, true}) {
+        std::string source = R"FIR(    input clk : Clock
+    input wen : UInt<1>
+    input addr : UInt<1>
+    input data : UInt<8>
+    output y : UInt<8>
+    cmem m : {data : UInt<8>}[1]
+    when wen :
+      wire writeAddr : UInt<1>
+      connect writeAddr, ADDRESS
+      write mport w = m[writeAddr], clk
+      connect w.data, data
+    node readAddr = ADDRESS
+    read mport r = m[readAddr], clk
+    connect y, r.data
+)FIR";
+        const std::string_view address = indexed ? "addr" : "UInt<1>(0)";
+        for (auto at = source.find("ADDRESS"); at != std::string::npos; at = source.find("ADDRESS", at + address.size()))
+            source.replace(at, 7, address);
+        auto result = text(indexed ? "memory-chirrtl-one-dynamic" : "memory-chirrtl-one-fixed", source);
+        require(result.success(), diagnostics(result));
+        run(*result.design, std::make_unique<tx::GrhVerifyPass>());
+        auto restored = roundTrip(*result.design);
+        const auto& graph = *restored.findGraph("top");
+        const auto reader = indexed ? OperationKind::kRegisterReadArrayPort : OperationKind::kRegisterReadPort;
+        const auto writer = indexed ? OperationKind::kRegisterWriteArrayMaskPort : OperationKind::kRegisterWriteMaskPort;
+        require(count(graph, reader) == 1 && count(graph, writer) == 1, "depth-one CHIRRTL memory port geometry changed");
+        grhsim_test::Oracle oracle(graph);
+        const auto cycle = [&](uint64_t en, uint64_t data) {
+            oracle.eval({{"clk", 0}, {"wen", en}, {"addr", 0}, {"data", data}});
+            return slang::SVInt::fromString(oracle.eval({{"clk", 1}}).outputs.at("y")).as<uint64_t>();
+        };
+        require(cycle(1, 93) == 93 && cycle(0, 17) == 93 && cycle(1, 17) == 17,
+                "depth-one CHIRRTL memory failed to read or hold the written data");
+    }
+}
 void bundleRdwr() {
     auto result = unannotatedText("memory-bundle-rdwr", R"FIR(    input clk : Clock
     input addr : UInt<2>
@@ -308,7 +345,7 @@ int main(){GrhSIM_top m;m.init();
 void test() {
     partialArrayPort();
     bundleRdwr();
-    fourState(); depthOne();
+    fourState(); depthOne(); chirrtlDepthOne();
     aggregateAndClocks("masked"); aggregateAndClocks("multi-clock"); aggregateAndClocks("chirrtl");
     error("memory-zero-depth", "    cmem m : UInt<8>[0]\n", "depth and write latency");
     error("memory-const-write", "    input clk : Clock\n    cmem m : const UInt<8>[2]\n    write mport w = m[UInt<1>(0)], clk\n    connect w, UInt<8>(1)\n", "constant memory");

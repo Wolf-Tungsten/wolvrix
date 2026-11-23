@@ -3829,6 +3829,13 @@ namespace wolvrix::lib::grh
         return {found->second.data(), found->second.size()};
     }
 
+    std::span<const std::size_t> Graph::semanticBoundaryUseIndicesForSource(SemanticId source) const
+    {
+        indexSemanticBoundaryUses(BoundarySourceIndex);
+        if (source >= semanticBoundarySources_.size()) return {};
+        return semanticBoundarySources_[source];
+    }
+
     void Graph::reserveSemanticBoundaryUses(std::size_t count)
     {
         semanticBoundaryUses_.reserve(count);

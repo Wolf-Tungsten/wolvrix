@@ -384,14 +384,21 @@ class Session:
         self._ensure_open()
         return _native.session_semantic_validate(self._capsule, design=design)
 
+    def semantic_graphs(self, *, design: str) -> list[str]:
+        """List the modules that have a SemanticTree."""
+        self._ensure_open()
+        return _native.session_semantic_graphs(self._capsule, design=design)
+
     def semantic_snapshot(self, *, design: str, output: str, top: str | None = None,
                           stage: str = "snapshot", detail_node_ids: list[int] | None = None,
-                          emit_serialization_id_map: bool = False) -> dict:
-        """Export static TSV inventories, optional Node details and StoreJson identity maps."""
+                          emit_serialization_id_map: bool = False, rhs_only: bool = False,
+                          rhs_names: str | None = None) -> dict:
+        """Export static TSV inventories or an RHS-only table for a newline-delimited name list."""
         self._ensure_open()
         return _native.session_semantic_snapshot(self._capsule, design=design, output=output, top=top,
                                                  stage=stage, detail_node_ids=detail_node_ids,
-                                                 emit_serialization_id_map=emit_serialization_id_map)
+                                                 emit_serialization_id_map=emit_serialization_id_map,
+                                                 rhs_only=rhs_only, rhs_names=rhs_names)
 
     def semantic_exchange_start(self, *, design: str, output: str, top: str | None = None,
                                 stage: str = "flatten", pass_name: str = "comb-loop-elim,split-static-array",
@@ -524,9 +531,17 @@ def _run_pass_batch(
     if len({id(member._capsule) for member in members}) != len(members):
         raise ValueError("F33 batch native sessions must be distinct")
     canonical_name, pass_args = _compile_run_pass(name, [], named_args)
-    expected = {"constant-analysis": "constant-analysis#0", "dead-code-elim": "dead-code-elim#2"}
-    if expected.get(canonical_name) != logical_instance:
-        raise ValueError("F33 batch pass and logical_instance do not match")
+    if canonical_name == "comm-expr":
+        canonical_name = "common-expr"
+    expected = {
+        "constant-analysis": ("constant-analysis#0",),
+        "alias-analysis": ("alias-analysis#0",),
+        "pattern-detect": ("pattern-detect#0",),
+        "common-expr": ("common-expr#0",),
+        "dead-code-elim": ("dead-code-elim#2", "dead-code-elim#3"),
+    }
+    if logical_instance not in expected.get(canonical_name, ()):
+        raise ValueError("batch pass and logical_instance do not match")
     if any(not isinstance(value, str) or not value for value in
            (design, timing_output, stage_events, run_id)):
         raise ValueError("F33 batch design and evidence identities must be non-empty strings")
@@ -554,6 +569,13 @@ def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tupl
     compiled = list(args)
     if canonical_name == "hier-flatten":
         compiled.extend(_compile_hier_flatten_kwargs(named))
+    elif canonical_name == "alias-analysis":
+        local = dict(named)
+        for key in ("top", "trace_alias_migrations", "trace_input_sha256"):
+            value = local.pop(key, None)
+            if value is not None:
+                compiled.append(f"-{key.replace('_', '-')}={value}")
+        _ensure_no_extra_named(canonical_name, local)
     elif canonical_name in _GRHSIM_PASS_OPTIONS:
         allowed = _GRHSIM_PASS_OPTIONS[canonical_name]
         local = dict(named)
@@ -614,13 +636,14 @@ _GRHSIM_PASS_OPTIONS = {
                            "firrtl_nodes", "cost_model", "report"),
     "partition-sink": ("top", "enable_guard_min_size"),
     "comm-expr": ("top",),
+    "common-expr": ("top",),
     "grh-to-grhsim": ("top", "logic_domain"),
     "expr-opt": ("top", "semantics"),
     "used-bits": ("top", "semantics"),
     "split-nodes": ("top", "semantics"),
     "constant-analysis": ("top", "semantics"),
-    "alias-analysis": ("top",),
-    "pattern-detect": ("top",),
+    "alias-analysis": ("top", "trace_alias_migrations", "trace_input_sha256"),
+    "pattern-detect": ("top", "semantics"),
     "common-expr": ("top",),
     "grhsim-split-event-and-output": ("top",),
     "grhsim-split-nonsink-and-sink": ("top", "mem_min_bytes"),

@@ -175,12 +175,14 @@ public:
         snapshotCandidateSources(originalOps);
         if (profileWork_) std::cerr << "split-nodes-work phase=expressions\n";
         bool changed = splitExpressions(originalOps);
+        changed = retryAliasSources() || changed;
         if (profileWork_) std::cerr << "split-nodes-work phase=registers\n";
         changed = splitRegisters() || changed;
         // Replacing a whole-state writer can expose previously blocked static
         // demands. Revisit only original producers whose whole users vanished;
         // generated helpers never enter this finite worklist.
         changed = splitExpressions(stateRetries_) || changed;
+        changed = retryAliasSources() || changed;
         if (profileWork_) std::cerr << "split-nodes-work phase=finish\n";
         finishSemanticSplits();
         return changed;
@@ -197,6 +199,11 @@ public:
     std::size_t producerComponentCacheHits() const noexcept { return producerComponentCacheHits_; }
 
 private:
+    struct SliceUse {
+        OperationId op;
+        Range range;
+    };
+
     void snapshotSources(SemanticId parent)
     {
         if (nativeIncoming_.contains(parent)) return;
@@ -380,12 +387,15 @@ private:
         return std::find(owners.begin(), owners.end(), owner) != owners.end();
     }
 
+    using ProjectedSources = std::unordered_map<OperationId, SemanticId, OperationIdHash>;
+
     // Infer either GSIM's producer elements or its direct reference elements.
     // The explicit stack bounds native stack usage on long forward/Assign DAGs.
     Component component(ValueId root, SemanticId target, bool direct, SemanticId focusOwner = 0,
                         ValueId focusValue = {}, bool forceRoot = false, OperationId rootUser = {},
                         uint32_t rootSlot = std::numeric_limits<uint32_t>::max(),
-                        const std::unordered_set<ValueId, ValueIdHash>* focusedDependencies = nullptr)
+                        const std::unordered_set<ValueId, ValueIdHash>* focusedDependencies = nullptr,
+                        const ProjectedSources* projectedSources = nullptr)
     {
         struct Key {
             ValueId value;
@@ -485,6 +495,9 @@ private:
                     if (!known) {
                         const auto owners = graph_.valueSemanticIds(key.value);
                         selected = owners.size() == 1 && owners.front() == focusOwner;
+                        if (projectedSources && key.slot == 0)
+                            if (const auto found = projectedSources->find(key.user); found != projectedSources->end())
+                                selected = found->second == focusOwner;
                     }
                     save(key, selected ? source(key.value) : Component{{ElementKind::Constant, width}});
                     continue;
@@ -597,7 +610,8 @@ private:
     }
 
     std::vector<Range> referenceRanges(std::span<const ValueId> sources, SemanticId selectedOwner = 0,
-                                     const std::set<SemanticId>* selectedConsumers = nullptr)
+                                     const std::set<SemanticId>* selectedConsumers = nullptr,
+                                     const ProjectedSources* projectedSources = nullptr)
     {
         std::vector<Range> ranges;
         std::set<SemanticId> consumers;
@@ -669,7 +683,7 @@ private:
             }
             const auto infer = [&](ValueId root, OperationId user = {}, uint32_t slot = std::numeric_limits<uint32_t>::max()) {
                 return component(root, consumer, true, selectedOwner, sources.size() == 1 ? sources.front() : ValueId{},
-                    false, user, slot, focused ? &dependencies : nullptr);
+                    false, user, slot, focused ? &dependencies : nullptr, projectedSources);
             };
             if (!anchors.empty()) for (const auto anchor : anchors) collect(infer(anchor));
             else {
@@ -735,7 +749,64 @@ private:
         return result;
     }
 
-    bool splitExpressions(std::span<const OperationId> candidates)
+    SemanticId projectedUseSource(OperationId slice, const std::unordered_set<SemanticId>& owners,
+                                  std::unordered_map<SemanticId, std::set<SemanticId>>& referenceConsumers)
+    {
+        const auto projected = graph_.opResults(slice).front();
+        if (!graph_.valueSemanticIds(projected).empty() || graph_.valueIsInput(projected) ||
+            graph_.valueIsOutput(projected) || graph_.valueIsInout(projected)) return 0;
+        const auto users = graph_.valueUsers(projected);
+        if (users.empty()) return 0;
+        const auto sliceOwners = graph_.opSemanticIds(slice);
+        const auto edges = graph_.semanticBoundaryUsesForValue(projected);
+        if (edges.size() < users.size()) return 0;
+
+        SemanticId source = 0;
+        std::vector<std::pair<OperationId, uint32_t>> covered;
+        covered.reserve(users.size());
+        for (const auto& edge : edges) {
+            if (edge.kind != "data" || !edge.user || !owners.contains(edge.source) ||
+                (source && source != edge.source) ||
+                std::ranges::find(sliceOwners, edge.target) == sliceOwners.end()) return 0;
+            source = edge.source;
+            const std::pair use{edge.user, edge.operandIndex};
+            if (std::ranges::find(covered, use) == covered.end()) covered.push_back(use);
+        }
+        if (covered.size() != users.size() || !graph_.semanticBindingsForValue(projected).empty()) return 0;
+        if (!std::ranges::all_of(users, [&](const auto use) {
+            return std::ranges::find(covered, std::pair{use.operation, use.operandIndex}) != covered.end();
+        })) return 0;
+        for (const auto& edge : edges) referenceConsumers[source].insert(edge.target);
+        return source;
+    }
+
+    std::optional<SliceUse> forwardedSlice(OperationId first, ValueId source, bool throughProjection = false) const
+    {
+        auto operation = first;
+        auto value = source;
+        int64_t offset = 0;
+        while (true) {
+            const auto range = staticSlice(graph_, operation, value);
+            const bool initialProjection = range && throughProjection && operation == first;
+            if (range && !initialProjection)
+                return SliceUse{operation, {offset + range->low, offset + range->high}};
+            if (!initialProjection && graph_.opKind(operation) != OperationKind::kAssign) return std::nullopt;
+            const auto results = graph_.opResults(operation);
+            const auto operands = graph_.opOperands(operation);
+            if (results.size() != 1 || operands.size() != 1 || operands.front() != value) return std::nullopt;
+            const auto result = results.front();
+            const auto users = graph_.valueUsers(result);
+            if ((!initialProjection && !graph_.sameValueType(value, result)) || users.size() != 1 ||
+                !graph_.valueSemanticIds(result).empty() || graph_.valueIsInput(result) ||
+                graph_.valueIsOutput(result) || graph_.valueIsInout(result) ||
+                !graph_.semanticBindingsForValue(result).empty()) return std::nullopt;
+            if (initialProjection) offset = range->low;
+            operation = users.front().operation;
+            value = result;
+        }
+    }
+
+    bool splitExpressions(std::span<const OperationId> candidates, bool retryAliases = false)
     {
         bool changed = false;
         for (const auto op : candidates) {
@@ -783,13 +854,23 @@ private:
             // Scanning every value boundary for each user and each alias is
             // quadratic in fanout and repeats identical provenance work.
             std::unordered_map<SemanticId, std::vector<ValueUser>> selectedUsers;
+            ProjectedSources projectedSources;
             std::unordered_set<SemanticId> ambiguousOwners;
             bool unresolved = false;
             for (const auto use : allUsers) {
                 ++selectionUserVisits_;
                 const auto sources = witness(use);
-                if (sources.empty()) unresolved = true;
-                else if (sources.size() > 1) ambiguousOwners.insert(sources.begin(), sources.end());
+                if (sources.empty()) {
+                    // UsedBits can attach the semantic edge to the narrowed value
+                    // consumed after a slice, leaving the slice's input slot bare.
+                    const auto source = owners.size() > 1 && staticSlice(graph_, use.operation, result) ?
+                        projectedUseSource(use.operation, ownerSet, referenceConsumers) : 0;
+                    if (!source) unresolved = true;
+                    else {
+                        selectedUsers[source].push_back(use);
+                        projectedSources.emplace(use.operation, source);
+                    }
+                } else if (sources.size() > 1) ambiguousOwners.insert(sources.begin(), sources.end());
                 else selectedUsers[*sources.begin()].push_back(use);
             }
             struct Plan { SemanticId owner; std::vector<Range> ranges; std::vector<ValueUser> users; };
@@ -798,6 +879,8 @@ private:
             for (const auto target : targets) {
                 if (splitChildIds_.contains(target)) continue;
                 if (target && processedOwners_.contains(target)) continue;
+                const auto request = retryAliases ? aliasSourceRanges_.find(target) : aliasSourceRanges_.end();
+                if (retryAliases && (request == aliasSourceRanges_.end() || request->second.empty())) continue;
                 if (target && std::any_of(graph_.semanticTree()->operations(target).begin(),
                     graph_.semanticTree()->operations(target).end(), [&](const auto member) {
                         return isRegisterWritePortKind(graph_.opKind({member.index, member.generation, graph_.id()}));
@@ -807,7 +890,11 @@ private:
                 else {
                     // A missing witness rejects every named plan; multiple
                     // candidates reject only their original candidate owners.
-                    if (unresolved || ambiguousOwners.contains(target)) continue;
+                    // A retry has exact witnesses for its projected alias
+                    // children. Other co-anchors can retain the original
+                    // value and its unresolved consumers.
+                    if ((unresolved && (!retryAliases || owners.size() == 1)) ||
+                        ambiguousOwners.contains(target)) continue;
                     if (const auto found = selectedUsers.find(target); found != selectedUsers.end())
                         selected = found->second;
                 }
@@ -816,8 +903,9 @@ private:
                 // Other physical users therefore contribute no ranges. Keep
                 // the singleton fallback and anonymous graph path unchanged.
                 const auto* consumers = owners.size() > 1 ? &referenceConsumers[target] : nullptr;
-                auto ranges = array ? demandedRanges(result, selected) :
-                    greedyPlan(graph_.valueWidth(result), referenceRanges(std::span<const ValueId>(&result, 1), target, consumers),
+                auto ranges = retryAliases ? request->second : array ? demandedRanges(result, selected) :
+                    greedyPlan(graph_.valueWidth(result), referenceRanges(std::span<const ValueId>(&result, 1),
+                        target, consumers, projectedSources.empty() ? nullptr : &projectedSources),
                         component(result, target, false, 0, {}, true));
                 plans.push_back({target, std::move(ranges), std::move(selected)});
             }
@@ -828,11 +916,28 @@ private:
                 clearProducerComponents();
                 std::vector<SliceUse> users;
                 std::unordered_set<OperationId, OperationIdHash> projectionUsers;
-                for (const auto use : plan.users)
-                    if (const auto range = projectionRange(use.operation, result)) {
+                struct ForwardedUse { SliceUse slice; SemanticBoundaryUse edge; };
+                std::vector<ForwardedUse> forwarded;
+                const bool singleAnchor = plan.owner && !semanticSplits_.contains(plan.owner) &&
+                    graph_.semanticTree()->anchors(plan.owner).size() == 1;
+                for (const auto use : plan.users) {
+                    const auto range = projectionRange(use.operation, result);
+                    if (range) {
                         users.push_back({use.operation, *range});
                         projectionUsers.insert(use.operation);
                     }
+                    if (!singleAnchor || use.operandIndex != 0 ||
+                        (range && std::ranges::find(ranges, *range) != ranges.end())) continue;
+                    const auto slice = forwardedSlice(use.operation, result, range.has_value());
+                    if (!slice || std::ranges::find(ranges, slice->range) == ranges.end()) continue;
+                    const auto owners = graph_.opSemanticIds(slice->op);
+                    for (const auto& edge : graph_.semanticBoundaryUsesForOperation(use.operation)) {
+                        if (edge.kind != "data" || edge.source != plan.owner || edge.target == plan.owner ||
+                            edge.value != result ||
+                            edge.operandIndex != 0 || std::ranges::find(owners, edge.target) == owners.end()) continue;
+                        forwarded.push_back({*slice, edge});
+                    }
+                }
                 snapshotValueSources(result);
                 projectionRoot_ = result;
                 projectionContext_ = op;
@@ -840,7 +945,7 @@ private:
                 for (const auto range : ranges) {
                     const auto part = sliceValue(result, range.low, range.high - range.low);
                     if (part) pieces.emplace_back(range,
-                        isolateForwardEndpoint(part, rootForward(result, range)));
+                        isolateForwardEndpoint(part, rootForward(result, range), plan.owner));
                 }
                 if (pieces.size() != ranges.size()) continue;
                 splitCandidates_.insert(op);
@@ -849,6 +954,16 @@ private:
                     const auto replacement = assemble(pieces, range, graph_.valueLogicalType(graph_.opResults(user)[0]), plan.owner);
                     if (!replacement) continue;
                     if (rewriteSliceUser(user, replacement, plan.owner, range)) {
+                        if (projectedSources.contains(user)) rewrittenProjectedUses_.insert(user);
+                        changed = true;
+                        ++rewrites_;
+                    }
+                }
+                for (const auto& [slice, edge] : forwarded) {
+                    const auto part = std::ranges::find(pieces, slice.range, &std::pair<Range, ValueId>::first)->second;
+                    if (rewriteSliceUser(slice.op, part, plan.owner, slice.range)) {
+                        recordOperandOrigin(slice.op, 0, operandOrigin(edge.user, 0));
+                        projectionUsers.insert(edge.user);
                         changed = true;
                         ++rewrites_;
                     }
@@ -873,7 +988,28 @@ private:
                     ++rewrites_;
                 }
                 if (plan.owner || graph_.valueUsers(result).empty()) splitSemanticValue(result, pieces, plan.owner);
+                if (!forwarded.empty()) {
+                    const auto& children = semanticSplits_.at(plan.owner).children;
+                    for (const auto& [slice, edge] : forwarded) {
+                        if (!projectionUsers.contains(edge.user)) continue;
+                        const auto child = std::ranges::find(children, slice.range, &Child::range);
+                        addBoundary({child->id, edge.target, child->value, slice.op, 0, edge.kind},
+                                    "split-forwarded-projection");
+                    }
+                }
             }
+        }
+        return changed;
+    }
+
+    bool retryAliasSources()
+    {
+        bool changed = false;
+        while (!aliasSourceRetries_.empty()) {
+            std::vector<OperationId> candidates;
+            candidates.swap(aliasSourceRetries_);
+            queuedAliasSources_.clear();
+            changed = splitExpressions(candidates, true) || changed;
         }
         return changed;
     }
@@ -909,11 +1045,6 @@ private:
             seed = seed * 1315423911u + key.slot;
             return seed;
         }
-    };
-
-    struct SliceUse {
-        OperationId op;
-        Range range;
     };
 
     struct Projection {
@@ -1286,6 +1417,10 @@ private:
             }
             claimOperation(operation, owner);
             const auto operands = graph_.opOperands(operation);
+            if (const auto source = indexedReadSources_.find(operation); source != indexedReadSources_.end()) {
+                addBoundary({source->second, owner, operands.front(), operation, 0, "data"}, "indexed-read");
+                continue;
+            }
             for (std::size_t slot = 0; slot < operands.size(); ++slot) {
                 const auto operand = operands[slot];
                 const auto origin = operandOrigin(operation, slot);
@@ -1295,12 +1430,56 @@ private:
         }
     }
 
-    ValueId isolateForwardEndpoint(ValueId value, std::optional<Origin> forward)
+    ValueId namedIndexedRegisterRead(ValueId value, OperationId read, SemanticId parent)
+    {
+        const auto incoming = nativeIncoming_.find(parent);
+        if (incoming == nativeIncoming_.end()) return {};
+        SemanticId source = 0;
+        for (const auto& edge : incoming->second) {
+            if (edge.user != read || edge.value != value || edge.kind != "data" ||
+                edge.operandIndex != std::numeric_limits<uint32_t>::max() || edge.source == parent) continue;
+            if (source && source != edge.source) return {};
+            source = edge.source;
+        }
+        if (!source || !graph_.semanticTree()->contains(source)) return {};
+        const auto anchors = graph_.semanticNodeAnchors(source);
+        if (anchors.size() != 1) return {};
+        const auto base = anchors.front();
+        const auto baseRead = graph_.valueDef(base);
+        if (!baseRead || graph_.opKind(baseRead) != OperationKind::kRegisterReadPort) return {};
+        const auto symbol = grhsim::attribute<std::string>(graph_, read, "regSymbol");
+        if (!symbol || grhsim::attribute<std::string>(graph_, baseRead, "regSymbol") != symbol) return {};
+
+        auto type = graph_.valueLogicalType(base);
+        const auto indices = graph_.opOperands(read);
+        if (indices.empty() || indices.size() != type.shape.size()) return {};
+        for (std::size_t axis = 0; axis < indices.size(); ++axis) {
+            const auto coordinate = detail::constantIndex(graph_, indices[axis]);
+            if (!coordinate || *coordinate >= static_cast<uint64_t>(type.shape[axis])) return {};
+        }
+        type.width = type.leafWidth();
+        type.shape.clear();
+        if (type != graph_.valueLogicalType(value)) return {};
+        // The original read boundary identifies this occurrence of the
+        // register. Expose its static index on the split child.
+        slang::SmallVector<ValueId, 4> operands{base};
+        operands.append(indices.begin(), indices.end());
+        const auto indexed = pure(OperationKind::kSliceArray, type, operands);
+        indexedReadSources_.emplace(graph_.valueDef(indexed), source);
+        return indexed;
+    }
+
+    ValueId isolateForwardEndpoint(ValueId value, std::optional<Origin> forward, SemanticId parent)
     {
         if (!graph_.semanticTree()) return value;
         const auto producer = graph_.valueDef(value);
-        bool isolate = false;
-        if (producer && originalCandidates_.contains(producer) && !generated_.contains(producer) &&
+        if (forward && producer && graph_.opKind(producer) == OperationKind::kRegisterReadArrayPort)
+            if (const auto indexed = namedIndexedRegisterRead(value, producer, parent)) return indexed;
+        // Even a one-bit producer may have a separately named RHS. Give the
+        // child a forwarding slot so that alias analysis can retire its name.
+        bool isolate = producer && graph_.valueWidth(value) == 1 && forward &&
+            forward->value == value && nativeSourceAt(*forward);
+        if (!isolate && producer && originalCandidates_.contains(producer) && !generated_.contains(producer) &&
             graph_.valueWidth(value) > 1 && scalarUnsignedLogic(graph_, value)) {
             auto [entry, added] = forwardedEndpointIsolation_.try_emplace(value, false);
             if (added) {
@@ -1374,7 +1553,69 @@ private:
             }
             auto& split = prepareNode(owner, source);
             for (const auto& [range, value] : pieces) addChild(split, range, value);
+
+            queueAliasSource(split);
         }
+    }
+
+    void queueAliasSource(const NodeSplit& split)
+    {
+        const auto assignment = graph_.valueDef(split.source);
+        if (split.children.size() < 2 || graph_.opKind(assignment) != OperationKind::kAssign ||
+            !scalarUnsignedLogic(graph_, split.source)) return;
+        const auto args = graph_.opOperands(assignment);
+        if (args.size() != 1 || !graph_.sameValueType(split.source, args.front())) return;
+        auto input = args.front();
+        Range sourceRange{0, graph_.valueWidth(input)};
+        if (graph_.valueSemanticIds(input).empty() && !graph_.valueIsInput(input) &&
+            !graph_.valueIsOutput(input) && !graph_.valueIsInout(input) &&
+            graph_.semanticBindingsForValue(input).empty()) {
+            const auto projection = graph_.valueDef(input);
+            const auto projectionOperands = graph_.opOperands(projection);
+            if (graph_.opKind(projection) != OperationKind::kSliceStatic || projectionOperands.size() != 1) return;
+            const auto base = projectionOperands.front();
+            const auto range = staticSlice(graph_, projection, base);
+            if (!range || range->high != graph_.valueWidth(base) || !scalarUnsignedLogic(graph_, base)) return;
+            input = base;
+            sourceRange = *range;
+        }
+        const auto producer = graph_.valueDef(input);
+        const auto owners = graph_.valueSemanticIds(input);
+        if (!producer || !originalCandidates_.contains(producer) || !splitEligibleKind(graph_.opKind(producer)) ||
+            owners.empty()) return;
+        std::vector<Range> ranges;
+        ranges.reserve(split.children.size());
+        SemanticId owner = 0;
+        int64_t low = sourceRange.low;
+        for (const auto& child : split.children) {
+            const auto projection = graph_.valueDef(child.value);
+            const auto range = staticSlice(graph_, projection, input);
+            if (!range || range->low != low || range->low != sourceRange.low + child.range.low ||
+                range->high != sourceRange.low + child.range.high) return;
+            const auto edges = graph_.semanticBoundaryUsesForOperation(projection);
+            SemanticId source = 0;
+            for (const auto& edge : edges) {
+                if (edge.target != child.id || edge.value != input ||
+                    edge.operandIndex != 0 || edge.kind != "data") continue;
+                if (source && source != edge.source) return;
+                source = edge.source;
+            }
+            if (!source || (owner && owner != source)) return;
+            owner = source;
+            low = range->high;
+            ranges.push_back(*range);
+        }
+        if (low != sourceRange.high || std::ranges::find(owners, owner) == owners.end() ||
+            processedOwners_.contains(owner)) return;
+        const auto anchors = graph_.semanticNodeAnchors(owner);
+        if (anchors.size() != 1 || anchors.front() != input) return;
+        // The source prefix outside this view need not become its own child.
+        ranges.front().low = 0;
+        // Use the established partition of a whole named alias so its
+        // children can directly reference the matching source children.
+        auto [request, inserted] = aliasSourceRanges_.try_emplace(owner, std::move(ranges));
+        if (!inserted && request->second != ranges) request->second.clear();
+        if (queuedAliasSources_.insert(producer).second) aliasSourceRetries_.push_back(producer);
     }
 
     SemanticBinding childBinding(const SemanticBinding& source, const NodeSplit& split, const Child& child)
@@ -1424,7 +1665,15 @@ private:
         for (const auto owner : graph_.valueSemanticIds(value))
             if (splitChildIds_.contains(owner)) return;
         const auto producer = graph_.valueDef(value);
-        if (!producer || !generated_.contains(producer) || !seen.insert(producer).second) return;
+        if (!producer) return;
+        if (rewrittenProjectedUses_.contains(producer)) {
+            // The witnessed edge still names the old slice result. Its
+            // rewritten input slot identifies the split source.
+            if (seen.insert(producer).second)
+                findChildUses(graph_.opOperands(producer).front(), child, producer, 0, uses, seen, target);
+            return;
+        }
+        if (!generated_.contains(producer) || !seen.insert(producer).second) return;
         const auto before = uses.size();
         const auto operands = graph_.opOperands(producer);
         for (std::size_t index = 0; index < operands.size(); ++index)
@@ -1545,6 +1794,34 @@ private:
         if (const auto location = graph_.opSrcLoc(source)) graph_.setOpSrcLoc(target, *location);
     }
 
+    void rewriteRegisterProjectionUsers(OperationId projection, ValueId member, SemanticId source)
+    {
+        const auto result = graph_.opResults(projection).front();
+        if (!graph_.sameValueType(result, member) || !graph_.valueSemanticIds(result).empty() ||
+            !graph_.semanticBindingsForValue(result).empty() || graph_.valueIsOutput(result) ||
+            graph_.valueIsInout(result)) return;
+
+        const Range whole{0, graph_.valueWidth(result)};
+        const std::vector<ValueUser> uses(graph_.valueUsers(result).begin(), graph_.valueUsers(result).end());
+        for (const auto& use : uses) {
+            const auto operation = use.operation;
+            if (staticSlice(graph_, operation, result) != whole) continue;
+            const auto owners = graph_.opSemanticIds(operation);
+            if (owners.empty()) continue;
+            const auto boundaries = graph_.semanticBoundaryUsesForOperation(operation);
+            if (std::ranges::any_of(boundaries, [&](const auto& edge) {
+                return edge.operandIndex == 0 && edge.value == result && edge.source != source;
+            })) continue;
+            if (!rewriteSliceUser(operation, member)) continue;
+            // A width-preserving slice of an unnamed projection still reads
+            // the exact register member. Its result keeps the consumer's name.
+            for (const auto owner : owners)
+                if (owner != source)
+                    addBoundary({source, owner, member, operation, 0, "data"}, "split-register-projection");
+            ++rewrites_;
+        }
+    }
+
     bool splitRegisters()
     {
         std::map<std::string, RegisterFamily> families;
@@ -1648,6 +1925,7 @@ private:
             const auto declared = graph_.isDeclaredSymbol(graph_.operationSymbol(family.declaration));
             std::vector<SemanticId> currentOwners(graph_.opSemanticIds(family.declaration).begin(),
                                                   graph_.opSemanticIds(family.declaration).end());
+            const auto storageOwner = currentOwners.size() == 1 ? currentOwners.front() : SemanticId{};
             for (const auto read : family.reads) for (const auto value : graph_.opResults(read))
                 for (const auto owner : graph_.valueSemanticIds(value))
                     if (!splitChildIds_.contains(owner) &&
@@ -1698,7 +1976,11 @@ private:
                 const std::vector<ValueUser> uses(graph_.valueUsers(value).begin(), graph_.valueUsers(value).end());
                 for (const auto& use : uses) if (const auto range = staticSlice(graph_, use.operation, value)) {
                     const auto replacement = assemble(pieces, *range, graph_.valueLogicalType(graph_.opResults(use.operation).front()));
-                    if (replacement) rewriteSliceUser(use.operation, replacement);
+                    if (!replacement || !rewriteSliceUser(use.operation, replacement) || !storageOwner) continue;
+                    const auto& split = semanticSplits_.at(storageOwner);
+                    const auto child = std::ranges::find(split.children, *range, &Child::range);
+                    if (child != split.children.end())
+                        rewriteRegisterProjectionUsers(use.operation, replacement, child->id);
                 }
                 std::vector<ValueId> operands;
                 for (auto part = pieces.rbegin(); part != pieces.rend(); ++part) operands.push_back(part->second);
@@ -2102,12 +2384,17 @@ private:
     OperationId projectionContext_;
     std::optional<Origin> lastForward_;
     std::unordered_map<SemanticId, std::vector<SemanticBoundaryUse>> nativeIncoming_;
+    std::unordered_map<OperationId, SemanticId, OperationIdHash> indexedReadSources_;
     std::unordered_map<OperationId, std::map<uint32_t, Origin>, OperationIdHash> operandOrigins_;
     std::unordered_map<OperationId, std::map<uint32_t, ReconstructionSource>, OperationIdHash> reconstructionSources_;
+    std::unordered_set<OperationId, OperationIdHash> rewrittenProjectedUses_;
     std::unordered_set<OperationId, OperationIdHash> originalCandidates_;
     std::unordered_set<OperationId, OperationIdHash> splitCandidates_;
     std::unordered_set<SemanticId> processedOwners_;
     std::unordered_set<SemanticId> splitChildIds_;
+    std::unordered_map<SemanticId, std::vector<Range>> aliasSourceRanges_;
+    std::unordered_set<OperationId, OperationIdHash> queuedAliasSources_;
+    std::vector<OperationId> aliasSourceRetries_;
     std::unordered_set<OperationId, OperationIdHash> retrySet_;
     std::vector<OperationId> stateRetries_;
     std::unordered_set<SliceKey, SliceKeyHash> active_;

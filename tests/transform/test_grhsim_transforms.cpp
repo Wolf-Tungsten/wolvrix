@@ -13,6 +13,7 @@
 #include "transform/dead_code_elim.hpp"
 #include "transform/verify.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <iostream>
 #include <random>
@@ -446,8 +447,7 @@ void testGrhToGrhsimSemanticTree() {
                 "constant-analysis failed independent and-zero result");
     }
     for (const std::string name : {
-            "alias-analysis", "pattern-detect", "common-expr", "grh-to-grhsim",
-            "simplify"}) {
+            "grh-to-grhsim", "simplify"}) {
         Builder b;
         const auto input = b.input("input", 8);
         const auto value = b.compute(OperationKind::kNot, b.type(8), {input});
@@ -628,24 +628,26 @@ void testF23AliasAnalysis() {
     const auto alias = b.compute(OperationKind::kAssign, b.type(8), {input}, "alias");
     const auto full = b.slice(alias, 0, 8);
     const auto consumer = b.compute(OperationKind::kNot, b.type(8), {full}, "consumer");
+    const auto unused = b.compute(OperationKind::kNot, b.type(8), {input}, "unused");
     b.output("out", consumer);
     const auto aliasOp = b.graph.valueDef(alias), fullOp = b.graph.valueDef(full);
+    const auto unusedOp = b.graph.valueDef(unused);
     require(run(b.design, std::make_unique<transform::AliasAnalysisPass>()),
             "F23 AliasAnalysis failed");
-    require(std::find(b.graph.operations().begin(), b.graph.operations().end(), aliasOp) !=
-                b.graph.operations().end() &&
-                std::find(b.graph.operations().begin(), b.graph.operations().end(), fullOp) !=
-                b.graph.operations().end(),
-            "F23 AliasAnalysis performed hidden DCE");
+    const auto hasOp = [&](grh::OperationId op) {
+        return std::ranges::find(b.graph.operations(), op) != b.graph.operations().end();
+    };
+    const auto hasValue = [&](grh::ValueId value) {
+        return std::ranges::find(b.graph.values(), value) != b.graph.values().end();
+    };
+    require(hasOp(aliasOp) && hasOp(fullOp) && hasOp(unusedOp) && hasValue(alias) && hasValue(full),
+            "F23 AliasAnalysis reclaimed operations or values before DCE");
     require(b.graph.opOperands(b.graph.valueDef(consumer))[0] == input,
             "F23 AliasAnalysis did not redirect identity views");
     require(run(b.design, std::make_unique<transform::DeadCodeElimPass>(), nullptr, false),
             "explicit DCE after F23 AliasAnalysis failed");
-    require(std::find(b.graph.operations().begin(), b.graph.operations().end(), aliasOp) ==
-                b.graph.operations().end() &&
-                std::find(b.graph.operations().begin(), b.graph.operations().end(), fullOp) ==
-                b.graph.operations().end(),
-            "explicit DCE did not reclaim aliases");
+    require(!hasOp(aliasOp) && !hasOp(fullOp) && !hasOp(unusedOp),
+            "explicit DCE did not reclaim aliases and the unrelated unused operation");
 }
 
 void testF23ConstantAnalysis() {

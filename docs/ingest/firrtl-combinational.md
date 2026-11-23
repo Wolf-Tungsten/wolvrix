@@ -230,9 +230,20 @@ A mutual dependency between both elements is rejected by `comb-loop-elim` with
 ## Logic domain and SemanticTree Nodes
 
 All materialized values initially use FourState, like ordinary GRH inputs.
-`FirrtlInvalidPolicy::Unknown` is the default: invalidate, out-of-bounds reads and
-division by zero yield X. The explicit `Zero` policy yields zero. The graph records
-`firrtl.invalidPolicy`; source unit and language version are also recorded.
+When resolving conditional connections to UInt or SInt wires and ports,
+an explicit `invalidate` leaves that path unconstrained. For example,
+`invalidate out` followed by `when sel : connect out, data` lowers to a
+direct connection to `data`. So does a `when sel : connect out, data` with
+an `else : invalidate out` branch. Both forms count the explicit invalidation
+toward the required connection coverage. Static array connections track
+coverage for each affected range. With `invalidate out[3][1]` followed by
+`when sel : connect out[3][1], data`, the element at `[3][1]` likewise takes
+`data` directly. The same applies when the conditional connect precedes
+`else : invalidate out[3][1]`. A literal zero default still produces a mux.
+The selected invalid-value policy applies where lowering still needs a concrete
+fallback, including fully invalid connections, out-of-bounds reads and division
+by zero. `FirrtlInvalidPolicy::Unknown` yields X and `Zero` yields zero. The graph
+records `firrtl.invalidPolicy` along with the source unit and language version.
 The existing `grh-to-grhsim` pass performs the later TwoState projection. Compare
 SV and FIRRTL simulation with a fixed, recorded invalid-value policy.
 

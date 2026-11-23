@@ -36,7 +36,7 @@ dead-code-elim (keep_declared_symbols=false)
 | `split-nodes` | `-top`, `-semantics=2state|4state` | the unique top; 4state; declaration anchors off |
 | `constant-analysis` | `-top`, `-semantics=2state|4state` | the unique top; 4state; declaration anchors off |
 | `alias-analysis` | `-top` | the unique top; declaration anchors off |
-| `pattern-detect` | `-top` | the unique top; declaration anchors off |
+| `pattern-detect` | `-top`, `-semantics=2state|4state` | the unique top, 4state, declaration anchors off |
 | `comm-expr` | `-top` | the unique top; declaration anchors off |
 | `split-event-and-output` | `-top` | the unique top |
 | `split-nonsink-and-sink` | `-top`, `-mem-min-bytes` | the unique top, 64 |
@@ -185,9 +185,11 @@ without enabling an evolution trace. A Node that merely becomes unused remains
 in the inventory until explicit DCE; physical dead rows do not create extra Nodes.
 Source edges follow the original target and operand slot, including pure forwarding
 and shared physical values with distinct source identities. Each logical owner of
-a shared anchor has its own cut plan and retirement decision. An unrelated
-ambiguous source slot does not block another owner's exact references; unresolved
-slots retain their original candidates. Anonymous helpers do not become separate
+a shared anchor has its own cut plan and retirement decision. A concatenation
+child that forwards a named one-bit operand keeps an explicit assignment so
+`alias-analysis` can retire the child name and preserve the operand's identity.
+An unrelated ambiguous source slot does not block another owner's exact references.
+Unresolved slots retain their original candidates. Anonymous helpers do not become separate
 logical split candidates. Reconstruction operations belong to their actual
 consumers and stop at existing child source boundaries. Multi-event writer
 bindings retain each clock/reset value and its actual new writer slot.
@@ -218,10 +220,7 @@ roots and register-read partitions retain their normal inference.
 
 `constant-analysis` is the standalone ordinary-GRH pass after the second
 explicit DCE. It supports the current SemanticTree/SemanticNode and
-`kCombArrayUpdate` contracts; the annotated production flow stops after its
-following third DCE. AliasAnalysis and later passes remain unsupported for
-that graph contract. This F33 support does not assert full-graph equivalence
-or formal performance acceptance.
+`kCombArrayUpdate` contracts.
 
 The pass walks the acyclic graph in producer order and evaluates pure logic
 expressions whose operands are already represented by constants. Supported
@@ -250,7 +249,10 @@ may be changed by unresolved enable/index inputs. For example,
 `r[1] == 9`; other elements still depend on `base`. Constant rewriting retains
 the same result op/value identity and the exact remaining Node owners/source
 bindings. It does not copy operand owners onto the output merely because they
-share a constant value.
+share a constant value. A binary unsigned dynamic index with a bound supplied
+by its width can also fold a uniform lookup. For `kSliceArray(table, index)`,
+a 4-bit `index` selects only the first 16 entries of `table`; if all reachable
+entries are 1, the result is 1.
 
 State and FIRRTL memory-tagged storage use an initialized invariant: the
 initial value must be proved and every possible writer must preserve it,
@@ -261,9 +263,11 @@ A reset returning a changing register to its initial value also does not
 prove that register constant. Read-enable/latency pipeline state and sampled
 effects retain their normal behavior.
 
-The proof currently covers whole storage, so one changing array row can block
-proof of other constant rows. Every writer is checked separately; guaranteed
-cross-writer overwrites are not inferred. Random/readmem initialization,
+Two-state analysis retains each bit that agrees with its initialized value
+on all possible writes. For example, a three-bit field initialized to `000`
+and only written with `100` keeps constant low bits `00`. A static read of
+those bits folds while the high bit remains stateful. Every writer is checked
+separately; guaranteed cross-writer overwrites are not inferred. Random/readmem initialization,
 uncovered rows, unresolved external calls and raw non-lowered memory ops are
 not folded by this proof. GSIM's same-write-payload constantMemory heuristic
 does not supply the missing initialization proof and is recorded as a policy
@@ -305,18 +309,30 @@ performance acceptance remains a later, separate stage.
 
 ## alias-analysis
 
-`alias-analysis` redirects type-identical scalar `assign` and full static-slice
-views to their source values. It updates users and source-node roots while
-leaving the alias rows for the caller's explicit DCE boundary. Arrays, shaped
-or type-incompatible views, and effectful operations remain unchanged.
+For a graph with a SemanticTree, `alias-analysis` reads the right-hand-side
+root of each ordinary Node with a single assignment and one named predecessor.
+The root must be a named reference, optionally with constant array indices.
+An array destination requires a whole-value assignment and an ordinary source
+Node. Port, state, memory and external effect Nodes keep their identities.
+
+The pass resolves chains on the input graph, then substitutes the source
+expression at each consumer and retires the forwarding Nodes. For example,
+`row = bank[1]; item = row[2]` can forward `bank[1][2]`. Array selections and
+type views preserve the ordered indices and the original GRH consumer type.
+Boundary records follow the surviving named source and the exact consumer
+operand. The fourth DCE reclaims unused operations and values.
+
+For legacy graphs without a SemanticTree, the pass forwards same-type scalar
+assignments and full-width scalar slices.
 
 ## pattern-detect
 
-`pattern-detect` recognizes the safe ordinary-GRH pattern
+`pattern-detect` recognizes the ordinary-GRH pattern
 `(concat(high, low) == constant)` and rewrites it to two narrower equality
-tests joined by `and`. The rewritten result and generated comparisons retain
-source and SemanticTree metadata; dead concat rows are reclaimed only by the
-following explicit DCE.
+tests joined by `and`. Each generated comparison carries the source slot for
+its corresponding concat field. In the two-state FIRRTL pipeline the pass
+also rewrites a single-bit selection of a shifted one to a comparison against
+the shift amount, with bounds checks for the selection and any low truncation.
 
 ## common-expr
 
@@ -338,6 +354,14 @@ bits. Sharing unions operation/value SemanticIds and origin/node metadata before
 redirecting users; provenance remains outside the functional signature.
 Consumer fanout is captured before any replacements; repeated operand uses by
 one operation count as one consumer, matching GSIM's distinct downstream nodes.
+Array updates act as value-identity leaves in expression keys. Sharing requires
+a common execution owner and retains the first eligible representative.
+
+These three passes accept unpartitioned SemanticTree and `kCombArrayUpdate`
+graphs through the fourth explicit DCE. The support gate rejects annotated
+graphs at dialect translation. The F34 Make entry points cover native
+regressions, GSIM stops, reference collection, and R0–R4 capture.
+[F34 plan and results](../../../pdocs/firrtl-ingest/F34-post-third-dce-alignment-plan.md)
 
 Bit-level narrowing and structural splitting are performed by the ordinary-GRH
 `used-bits` and `split-nodes` passes before conversion. No converted-graph

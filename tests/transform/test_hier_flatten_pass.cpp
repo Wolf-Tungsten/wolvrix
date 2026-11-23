@@ -1,4 +1,5 @@
 #include "core/grh.hpp"
+#include "core/semantic_exchange.hpp"
 #include "core/semantic_tree.hpp"
 #include "core/store.hpp"
 #include "core/transform.hpp"
@@ -8,6 +9,8 @@
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
@@ -2452,6 +2455,7 @@ int testSemanticPortNodeRelocation()
         auto& childTree = child.getOrCreateSemanticTree("fixture", "top", "child");
         const auto xNode = childTree.addNode(childTree.root(), "x");
         const auto yNode = childTree.addNode(childTree.root(), "y");
+        const auto internalNode = childTree.addNode(childTree.root(), "internal");
         const auto x = child.createValue(child.internSymbol("x"), 8, false);
         const auto y = child.createValue(child.internSymbol("y"), 8, false);
         child.bindInputPort("x", x);
@@ -2494,16 +2498,50 @@ int testSemanticPortNodeRelocation()
         }
         HierFlattenOptions options;
         options.useGlobalPlan = global;
+        const auto traceRoot = std::filesystem::path(WOLF_SV_TEST_ARTIFACT_DIR) / "hier-flatten-trace" /
+            (global ? "global" : "legacy");
+        grh::writeSemanticSnapshot(child, traceRoot / "child", {}, "before-hier-flatten");
+        std::unique_ptr<grh::SemanticNodeExchange> trace;
+        if (global)
+            trace = std::make_unique<grh::SemanticNodeExchange>(top, grh::SemanticExchangeOptions{
+                .directory = traceRoot, .pass = "hier-flatten", .initialStage = "before-hier-flatten"});
+        const auto sourceGraphId = child.id().index;
         PassManager manager;
         manager.addPass(std::make_unique<HierFlattenPass>(options));
         PassDiagnostics diagnostics;
         if (!manager.run(design, diagnostics).success || diagnostics.hasError())
             return fail("semantic port Node relocation failed");
-        if (tree.size() != 5 || !tree.isFlat() || tree.nodeIds() != originalIds ||
+        const auto uInternal = tree.findNode(tree.root(), "u.internal");
+        const auto vInternal = tree.findNode(tree.root(), "v.internal");
+        originalIds.insert(originalIds.end(), {uInternal, vInternal});
+        if (tree.size() != 7 || !tree.isFlat() || tree.nodeIds() != originalIds ||
             !top.validateSemanticTree().empty())
             return fail("flatten duplicated placeholders, changed Node IDs, or retained paths");
+        if (trace)
+        {
+            trace->finish("hier-flatten");
+            std::ifstream relocations(traceRoot / "relocations.tsv");
+            std::vector<std::string> rows;
+            for (std::string row; std::getline(relocations, row);) rows.push_back(row);
+            const auto expected = [&](grh::SemanticId src, std::string_view instance,
+                                      grh::SemanticId dst, std::string_view action) {
+                const auto row = std::to_string(sourceGraphId) + "\tchild\t" + std::to_string(src) +
+                    "\t[\"" + std::string(instance) + "\"]\t" + std::to_string(top.id().index) +
+                    "\ttop\t" + std::to_string(dst) + "\t" + std::string(action);
+                return std::find(rows.begin(), rows.end(), row) != rows.end();
+            };
+            if (rows.size() != 8 ||
+                !expected(xNode, "u", originalIds[1], "reuse-instance-port") ||
+                !expected(yNode, "u", originalIds[2], "reuse-instance-port") ||
+                !expected(xNode, "v", originalIds[3], "reuse-instance-port") ||
+                !expected(yNode, "v", originalIds[4], "reuse-instance-port") ||
+                !expected(internalNode, "u", uInternal, "copy") ||
+                !expected(internalNode, "v", vInternal, "copy"))
+                return fail("flatten trace missed a source, target, or instance path");
+        }
         for (const auto id : tree.nodeIds())
         {
+            if (id == uInternal || id == vInternal) continue;
             const auto ops = top.semanticNodeOperations(id);
             const auto anchors = top.semanticNodeAnchors(id);
             if (anchors.size() != 1) return fail("port Node lost its final boundary anchor");

@@ -1,8 +1,12 @@
 #include "core/grh.hpp"
+#include "core/semantic_exchange.hpp"
 #include "core/transform.hpp"
 #include "transform/xmr_resolve.hpp"
 
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -106,6 +110,12 @@ int main()
     top.setOpSemanticIds(xmrRead, std::span<const wolvrix::lib::grh::SemanticId>(&readNode, 1));
     top.setOpSemanticIds(xmrWrite, std::span<const wolvrix::lib::grh::SemanticId>(&writeNode, 1));
 
+    namespace grh = wolvrix::lib::grh;
+    const auto traceRoot = std::filesystem::path(WOLF_SV_TEST_ARTIFACT_DIR) / "xmr-resolve-trace";
+    grh::SemanticNodeExchange topTrace(top, {.directory = traceRoot / "top",
+                                            .pass = "xmr-resolve", .initialStage = "ingest"});
+    grh::SemanticNodeExchange childTrace(child, {.directory = traceRoot / "child",
+                                                .pass = "xmr-resolve", .initialStage = "ingest"});
     PassManager manager;
     manager.addPass(std::make_unique<XmrResolvePass>());
     PassDiagnostics diags;
@@ -114,6 +124,18 @@ int main()
     {
         return fail("XMR resolve pass failed");
     }
+    topTrace.finish("xmr-resolve");
+    childTrace.finish("xmr-resolve");
+    const auto evolution = [&](std::string_view module) {
+        std::ifstream input(traceRoot / module / "evolution.tsv");
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+    const auto topEvents = evolution("top");
+    if (topEvents.find("resolve-hierarchical-read") == std::string::npos ||
+        topEvents.find("resolve-hierarchical-write") == std::string::npos ||
+        topEvents.find("__xmr_r_") == std::string::npos ||
+        evolution("child").find("__xmr_w_") == std::string::npos)
+        return fail("XMR trace missed resolved Nodes or a new module boundary");
 
     const wolvrix::lib::grh::Operation op = top.getOperation(instOp);
     const auto inputNames = getAttrStrings(op, "inputPortName");

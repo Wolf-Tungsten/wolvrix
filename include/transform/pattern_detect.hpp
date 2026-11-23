@@ -7,6 +7,7 @@ namespace wolvrix::lib::transform {
 
 struct PatternDetectOptions {
     std::string top;
+    bool twoStateSemantics = false;
 };
 
 // Detect safe, local expression patterns in an unpartitioned ordinary GRH.

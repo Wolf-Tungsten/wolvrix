@@ -11,11 +11,14 @@ namespace wolvrix::lib::transform::detail {
 struct StateConstantRead {
     grh::OperationId operation;
     slang::SVInt bits;
+    bool fromFirrtlMemory;
 };
 
 // Read-only induction over initialized storage and every possible writer.
 // Declarations, events and writes remain for the caller's explicit DCE.
-std::vector<StateConstantRead> findConstantStateReads(const grh::Graph& graph, bool twoState);
+// With includePartial, X bits denote unproven bits in a two-state read.
+std::vector<StateConstantRead> findConstantStateReads(const grh::Graph& graph, bool twoState,
+                                                     bool includePartial = false);
 
 } // namespace wolvrix::lib::transform::detail
 

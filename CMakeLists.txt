@@ -541,8 +541,18 @@ register_test_exe(transform-f33-constant-state)
 add_executable(transform-f33-pipeline tests/transform/test_f33_pipeline.cpp)
 target_link_libraries(transform-f33-pipeline PRIVATE wolvrix-lib)
 target_compile_definitions(transform-f33-pipeline PRIVATE
-    WOLVRIX_F33_PIPELINE_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f33-state-memory.fir")
+    WOLVRIX_F33_PIPELINE_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f33-state-memory.fir"
+    WOLVRIX_F33_PIPELINE_OUTPUT="${WOLF_SV_TEST_ARTIFACT_DIR}/f33-pipeline-trace")
 register_test_exe(transform-f33-pipeline)
+
+foreach(pass IN ITEMS alias-analysis pattern-detect common-expr)
+    string(REPLACE "-" "_" source "${pass}")
+    add_executable(transform-f34-${pass} tests/transform/f34_${source}.cpp)
+    target_link_libraries(transform-f34-${pass} PRIVATE wolvrix-lib)
+    target_compile_definitions(transform-f34-${pass} PRIVATE
+        WOLVRIX_F34_TEST_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/f34-${pass}")
+    register_test_exe(transform-f34-${pass})
+endforeach()
 
 # core: toposort
 add_executable(core-toposort
@@ -819,6 +829,9 @@ add_executable(transform-hier-flatten
     tests/transform/test_hier_flatten_pass.cpp
 )
 
+target_compile_definitions(transform-hier-flatten PRIVATE
+    WOLF_SV_TEST_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}")
+
 target_link_libraries(transform-hier-flatten
     PRIVATE
         wolvrix-lib
@@ -880,6 +893,9 @@ register_test_exe(transform-activity-schedule)
 add_executable(transform-xmr-resolve-inout
     tests/transform/test_xmr_resolve_inout.cpp
 )
+
+target_compile_definitions(transform-xmr-resolve-inout PRIVATE
+    WOLF_SV_TEST_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}")
 
 target_link_libraries(transform-xmr-resolve-inout
     PRIVATE

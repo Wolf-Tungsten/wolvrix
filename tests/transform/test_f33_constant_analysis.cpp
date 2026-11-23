@@ -1,4 +1,5 @@
 #include "core/comb_array_update.hpp"
+#include "core/semantic_exchange.hpp"
 #include "core/store.hpp"
 #include "core/transform.hpp"
 #include "transform/constant_analysis.hpp"
@@ -382,6 +383,39 @@ void partialArrayConstruction(bool nodes)
     f.expect(read0, "8'd17"); f.expect(read2, "8'd51");
 }
 
+void uniformDynamicArrayRead(bool nodes, bool twoState)
+{
+    activeCase = "uniformDynamicArrayRead";
+    Fixture f(nodes);
+    const auto uniform = f.constant("uniform", "4'b1111", {4});
+    const auto nonuniform = f.constant("nonuniform", "4'b1110", {4});
+    const auto narrow = f.input("narrow", f.type(2));
+    const auto wide = f.input("wide", f.type(3));
+    const auto bounded = f.select("bounded", uniform, {narrow});
+    const auto unbounded = f.select("unbounded", uniform, {wide});
+    const auto varying = f.select("varying", nonuniform, {narrow});
+    const auto limit = f.constant("limit", "3'd4");
+    const auto zero = f.constant("zero", "1'b0"), one = f.constant("one", "1'b1");
+    const auto extended = f.op("extended", OperationKind::kConcat, f.type(3), {zero, narrow});
+    const auto outside = f.op("outside", OperationKind::kGe, f.type(1), {extended, limit});
+    const auto inside = f.op("inside", OperationKind::kLt, f.type(1), {extended, limit});
+    const auto mux = f.op("mux", OperationKind::kMux, f.type(1), {inside, bounded, zero});
+    const auto result = f.op("result", OperationKind::kMux, f.type(1), {outside, one, mux});
+    f.run(twoState);
+    if (twoState) {
+        f.expect(bounded, "1'b1");
+        f.expect(outside, "1'b0");
+        f.expect(inside, "1'b1");
+        f.expect(result, "1'b1");
+    } else {
+        f.dynamic(bounded);
+        f.dynamic(outside);
+        f.dynamic(result);
+    }
+    f.dynamic(unbounded);
+    f.dynamic(varying);
+}
+
 void muxWidthAndSign(bool nodes)
 {
     activeCase = "muxWidthAndSign";
@@ -454,6 +488,51 @@ void binaryIdentities(bool nodes)
                 require(slang::SVInt::fromString(result.outputs.at("mux")).as<uint64_t>() == condition,
                         "mux identity oracle mismatch");
             }
+    }
+}
+
+void loweredBooleanMux(bool nodes)
+{
+    activeCase = "loweredBooleanMux";
+    for (const bool binary : {false, true}) {
+        Fixture f(nodes);
+        const auto type = f.type(1);
+        const auto condition = f.input("condition", type);
+        const auto other = f.input("other", type);
+        const auto zero = f.constant("zero", "1'b0"), one = f.constant("one", "1'b1");
+        const auto found = f.op("found", OperationKind::kMux, type, {condition, zero, one});
+        const auto copy = f.op("copy", OperationKind::kAssign, type, {condition});
+        const auto fallback = f.op("fallback", OperationKind::kAssign, type, {copy});
+        const auto lowered = f.op("lowered", OperationKind::kMux, type, {found, zero, fallback});
+        const auto different = f.op("different", OperationKind::kMux, type, {found, zero, other});
+        f.graph.bindOutputPort("lowered", lowered);
+        f.graph.bindOutputPort("different", different);
+        const auto reference = f.reference();
+        f.run(binary);
+
+        const auto op = f.graph.valueDef(lowered);
+        require(f.graph.opKind(op) == (binary ? OperationKind::kAssign : OperationKind::kMux),
+                "lowered Boolean mux was simplified in the wrong mode");
+        require(f.graph.opKind(f.graph.valueDef(different)) == OperationKind::kMux,
+                "lowered Boolean mux confused different conditions");
+        if (binary) {
+            const auto operands = f.graph.opOperands(op);
+            require(operands.size() == 1 && operands.front() == fallback,
+                    "lowered Boolean mux did not forward the original arm");
+            if (nodes) {
+                const auto uses = f.graph.semanticBoundaryUsesForOperation(op);
+                require(uses.size() == 1 && uses.front().source == f.owners.at(fallback) &&
+                        uses.front().value == fallback && uses.front().operandIndex == 0,
+                        "lowered Boolean mux lost the forwarded arm's source slot");
+            }
+        }
+        grhsim_test::Oracle before(*reference.findGraph("top"), {}, nullptr, !binary);
+        grhsim_test::Oracle after(f.graph, {}, nullptr, !binary);
+        for (const uint64_t a : {0u, 1u})
+            for (const uint64_t b : {0u, 1u})
+                require(before.eval({{"condition", a}, {"other", b}}).outputs ==
+                        after.eval({{"condition", a}, {"other", b}}).outputs,
+                        "lowered Boolean mux changed an observable output");
     }
 }
 
@@ -621,6 +700,94 @@ void deepDagAndFanout()
     f.expect(value, "8'd1");
     for (const auto output : fanout) f.expect(output, "8'd2");
 }
+
+void constantNamedAssignment()
+{
+    activeCase = "constantNamedAssignment";
+    Fixture f(true);
+    auto& graph = f.graph;
+    const auto a = f.input("a", f.type(8));
+    const auto literal = f.constant("literal", "8'd3");
+    const auto one = f.constant("one", "8'd1");
+    const auto alias = f.op("alias", OperationKind::kAssign, f.type(8), {literal});
+    const auto independent = f.op("independent", OperationKind::kAdd, f.type(8), {literal, one});
+    const auto folded = f.op("folded", OperationKind::kAdd, f.type(8), {alias, one});
+    const auto dependent = f.op("dependent", OperationKind::kXor, f.type(8), {alias, a});
+    const auto output = f.op("output", OperationKind::kXor, f.type(8), {dependent, independent});
+    const auto assignment = graph.valueDef(alias);
+    const auto aliasNode = f.owners.at(alias);
+    const auto literalNode = f.owners.at(literal);
+    const SemanticBoundaryUse source{literalNode, aliasNode, literal, assignment, 0, "data"};
+    graph.replaceSemanticBoundaryUsesForNode(aliasNode, std::span(&source, 1));
+    graph.bindOutputPort("out", output);
+    graph.bindOutputPort("folded", folded);
+    const auto before = f.reference();
+
+    f.run(true);
+    f.expect(independent, "8'd4");
+    f.expect(folded, "8'd4");
+    require(graph.opKind(assignment) == OperationKind::kAssign &&
+            graph.semanticBoundaryUsesForOperation(assignment) == std::vector{source},
+            "constant analysis erased the named assignment RHS");
+
+    transform::PassManager manager;
+    manager.options().keepDeclaredSymbols = false;
+    manager.addPass(std::make_unique<transform::DeadCodeElimPass>());
+    std::string error;
+    auto pass = transform::makePass("alias-analysis", {}, error);
+    require(bool(pass), error);
+    manager.addPass(std::move(pass));
+    manager.addPass(std::make_unique<transform::GrhVerifyPass>());
+    transform::PassDiagnostics diagnostics;
+    require(manager.run(f.design, diagnostics).success, "DCE/AliasAnalysis failed");
+    require(graph.semanticTree()->contains(aliasNode) &&
+            graph.semanticTree()->contains(literalNode) &&
+            graph.semanticTree()->contains(f.owners.at(independent)),
+            "AliasAnalysis retired a node classified as constant");
+    require(graph.validateSemanticTree().empty(), "invalid semantic tree after AliasAnalysis");
+    grhsim_test::Oracle original(*before.findGraph("top")), candidate(graph);
+    for (const uint64_t sample : {0u, 53u, 255u})
+        require(original.eval({{"a", sample}}).outputs == candidate.eval({{"a", sample}}).outputs,
+                "constant classification changed an output");
+}
+}
+
+void constantNarrowedSliceReference()
+{
+    activeCase = "constantNarrowedSliceReference";
+    Fixture f(true);
+    auto& graph = f.graph;
+    const auto source = f.constant("source", "8'd3");
+    const auto one = f.constant("one", "8'd1");
+    f.nodes = false;
+    const auto view = f.op("view", OperationKind::kAssign, f.type(8), {source});
+    f.nodes = true;
+    const auto tail = f.op("tail", OperationKind::kAssign, f.type(8), {view});
+    const auto sum = f.op("sum", OperationKind::kAdd, f.type(8), {tail, one});
+    const auto output = f.op("output", OperationKind::kAssign, f.type(8), {tail});
+    graph.bindOutputPort("out", output);
+    graph.setAttr(graph.valueDef(view), kNarrowedSliceReference, true);
+    const auto tailNode = f.owners.at(tail);
+    const auto sourceNode = f.owners.at(source);
+    const SemanticBoundaryUse use{.source = sourceNode, .target = tailNode, .value = source, .user = {}};
+    graph.addSemanticBoundaryUse(use);
+
+    f.run(true);
+    f.expect(sum, "8'd4");
+    f.expect(output, "8'd3");
+    require(graph.opKind(graph.valueDef(view)) == OperationKind::kAssign &&
+            graph.opKind(graph.valueDef(tail)) == OperationKind::kAssign,
+            "constant analysis removed the narrowed slice reference");
+
+    transform::PassManager manager;
+    std::string error;
+    auto pass = transform::makePass("alias-analysis", {}, error);
+    require(bool(pass), error);
+    manager.addPass(std::move(pass));
+    transform::PassDiagnostics diagnostics;
+    require(manager.run(f.design, diagnostics).success, "AliasAnalysis failed");
+    require(!graph.semanticTree()->contains(tailNode) && graph.semanticTree()->contains(sourceNode),
+            "AliasAnalysis did not retire the tail in favor of its named source");
 }
 
 int main()
@@ -633,8 +800,11 @@ int main()
             wholeArraysAndBinaryControls(nodes);
             wholeFourStateArray(nodes);
             partialArrayConstruction(nodes);
+            uniformDynamicArrayRead(nodes, true);
+            uniformDynamicArrayRead(nodes, false);
             muxWidthAndSign(nodes);
             binaryIdentities(nodes);
+            loweredBooleanMux(nodes);
             equalConstantMuxArms(nodes);
             multiResultProducer(nodes);
             partialFourStateArray(nodes);
@@ -642,6 +812,8 @@ int main()
         multipleOwners();
         equalMuxDce();
         deepDagAndFanout();
+        constantNamedAssignment();
+        constantNarrowedSliceReference();
     } catch (const std::exception& error) {
         std::cerr << activeCase << ": " << error.what() << '\n';
         return 1;

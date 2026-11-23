@@ -2,6 +2,7 @@
 
 #include "core/grh.hpp"
 #include "core/comb_array_update.hpp"
+#include "core/op_descriptor.hpp"
 #include "core/state.hpp"
 #include "transform/node_evolution.hpp"
 #include "ingest/node_attributes.hpp"
@@ -250,6 +251,8 @@ namespace wolvrix::lib::transform
                     if ((++boundaryIndex & ((1U << 20) - 1)) == 0)
                         writeSplitProgress("semantic-node-index:boundary-uses=" + std::to_string(boundaryIndex));
                 }
+                for (const auto &binding : graph_.semanticBindings())
+                    if (arrayValues_.contains(binding.semantic)) boundNodes_.insert(binding.semantic);
                 writeSplitProgress("semantic-node-index:ready; arrays=" + std::to_string(arrayNodeIds_.size()) +
                                    "; boundary-uses=" + std::to_string(boundaryIndex));
             }
@@ -308,7 +311,7 @@ namespace wolvrix::lib::transform
                     if (dimension <= 0 || count > std::numeric_limits<int32_t>::max() / dimension) return false;
                     count *= dimension;
                 }
-                if (shape.empty() || count <= 1) return false;
+                if (shape.empty()) return false;
                 struct Plan { SemanticId id; wolvrix::lib::grh::SemanticPathId parent;
                     std::vector<std::string> names; };
                 std::vector<Plan> plans;
@@ -404,7 +407,104 @@ namespace wolvrix::lib::transform
                 graph_.setOpSemanticIds(operation, ids);
             }
 
-            void anchor(ValueId value, std::span<const SemanticId> original, int64_t element)
+            SemanticId directScalarSource(SemanticId parent, ValueId value) const
+            {
+                const auto incoming = incoming_.find(parent);
+                if (incoming == incoming_.end()) return 0;
+                const auto owners = graph_.valueSemanticIds(value);
+                if (owners.size() != 1) return 0;
+                const auto source = owners.front();
+                if (source == parent || !originalNode(source) || split(source)) return 0;
+                for (const auto &use : incoming->second)
+                    if (use.kind == "data" && use.source == source && use.value == value) return source;
+                return 0;
+            }
+
+            std::pair<SemanticId, ValueId> assignmentSourceMember(
+                SemanticId parent, OperationId user, uint32_t operand, ValueId array,
+                int64_t offset, const LogicalType &type) const
+            {
+                const auto width = graph_.valueLogicalType(array).leafWidth();
+                if (type.width <= 0 || width < type.width || offset < 0 || offset % width) return {};
+                const auto incoming = incoming_.find(parent);
+                if (incoming == incoming_.end()) return {};
+                SemanticId source = 0;
+                for (const auto &use : incoming->second) {
+                    if (use.kind != "data" || use.user != user || use.operandIndex != operand ||
+                        use.value != array) continue;
+                    if (use.source == parent || (source && source != use.source)) return {};
+                    source = use.source;
+                }
+                const auto found = members_.find(source);
+                const auto index = static_cast<std::size_t>(offset / width);
+                if (found == members_.end() || arrayValue(source) != array || index >= found->second.size())
+                    return {};
+                const auto child = found->second[index];
+                const auto anchors = graph_.semanticNodeAnchors(child);
+                if (anchors.size() != 1) return {};
+                auto sourceType = graph_.valueLogicalType(anchors.front());
+                if (sourceType.width != width) return {};
+                sourceType.width = type.width;
+                if (sourceType != type) return {};
+                return {child, anchors.front()};
+            }
+
+            slang::SmallVector<SemanticId, 4> namedArraySources(SemanticId target, int64_t leafWidth) const
+            {
+                slang::SmallVector<SemanticId, 4> sources;
+                const auto incoming = incoming_.find(target);
+                if (incoming == incoming_.end()) return sources;
+                for (const auto &use : incoming->second) {
+                    if (use.kind != "data" || !use.user || use.operandIndex != 0 || use.source == target ||
+                        split(use.source) || !use.value || arrayValue(use.source) != use.value ||
+                        graph_.valueLogicalType(use.value).leafWidth() < leafWidth) continue;
+                    if (std::find(sources.begin(), sources.end(), use.source) == sources.end())
+                        sources.push_back(use.source);
+                }
+                return sources;
+            }
+
+            SemanticId indexedAssignmentSource(SemanticId target, OperationId read, ValueId array,
+                                               int64_t index, ValueId operand)
+            {
+                SemanticId result = 0;
+                for (const auto parent : arrayOwners(array)) {
+                    const auto children = members_.find(parent);
+                    if (parent == target || children == members_.end() || index < 0 ||
+                        index >= static_cast<int64_t>(children->second.size()) ||
+                        !outgoing_.contains(parent)) continue;
+                    const auto child = children->second[static_cast<std::size_t>(index)];
+                    const auto owners = graph_.valueSemanticIds(operand);
+                    if (std::find(owners.begin(), owners.end(), child) == owners.end()) continue;
+                    const auto &uses = outgoingIndex(parent).operations;
+                    const auto rows = uses.find(read);
+                    if (rows == uses.end()) continue;
+                    for (const auto row : rows->second) {
+                        const auto &use = outgoing_.at(parent)[row];
+                        if (use.target != target || use.value != array || use.operandIndex != 0) continue;
+                        if (result && result != child) return 0;
+                        result = child;
+                    }
+                }
+                return result;
+            }
+
+            void addAssignmentBoundary(SemanticId parent, int64_t element, ValueId value,
+                                       ValueId operand, SemanticId source)
+            {
+                const auto member = members_.at(parent).at(static_cast<std::size_t>(element));
+                const auto assignment = graph_.valueDef(value);
+                const auto owners = graph_.opSemanticIds(assignment);
+                if (std::find(owners.begin(), owners.end(), member) == owners.end()) return;
+                for (const auto row : graph_.semanticBoundaryUseIndicesForNode(member)) {
+                    const auto &use = graph_.semanticBoundaryUses()[row];
+                    if (use.user == assignment && use.operandIndex == 0 && use.value == operand) return;
+                }
+                graph_.addSemanticBoundaryUse({source, member, operand, assignment, 0, "data"});
+            }
+
+            void anchor(ValueId value, std::span<const SemanticId> original, int64_t element,
+                        SemanticId directSource = 0)
             {
                 slang::SmallVector<SemanticId, 4> ids;
                 slang::SmallVector<std::pair<SemanticId, SemanticId>, 4> resolved;
@@ -426,7 +526,13 @@ namespace wolvrix::lib::transform
                     if (hasIncoming || hasOutgoing)
                         memberAnchorOwners_[value].push_back({parent, member});
                     buildMemberCone(parent, member, value, hasIncoming);
-                    if (hasIncoming) migrateIncoming(parent, member, value);
+                    if (directSource) {
+                        const auto assign = graph_.valueDef(value);
+                        graph_.addSemanticBoundaryUse({directSource, member, graph_.opOperands(assign).front(),
+                                                       assign, 0, "data"});
+                    } else if (hasIncoming) {
+                        migrateIncoming(parent, member, value);
+                    }
                     if (hasOutgoing) {
                         const auto &index = outgoingIndex(parent);
                         const auto &outgoing = outgoing_.at(parent);
@@ -440,6 +546,31 @@ namespace wolvrix::lib::transform
                             }
                     }
                 }
+            }
+
+            std::vector<std::pair<int64_t, OperationId>> retargetedReads(
+                SemanticId parent, const LogicalType &scalar, int64_t elements) const
+            {
+                std::vector<std::pair<int64_t, OperationId>> reads;
+                const auto outgoing = outgoing_.find(parent);
+                if (outgoing == outgoing_.end()) return reads;
+                for (const auto &use : outgoing->second) {
+                    if (use.kind != "data" || !use.user || use.operandIndex != 0 || !use.value ||
+                        std::none_of(graph_.valueUsers(use.value).begin(), graph_.valueUsers(use.value).end(),
+                            [&](const auto &user) { return user.operation == use.user && user.operandIndex == 0; }) ||
+                        graph_.opKind(use.user) != OperationKind::kAssign ||
+                        graph_.opOperands(use.user).size() != 1 || graph_.opOperands(use.user).front() != use.value ||
+                        graph_.opResults(use.user).size() != 1 ||
+                        graph_.valueLogicalType(graph_.opResults(use.user).front()) != scalar) continue;
+                    for (const auto attribute : graph_.opAttrRange(use.user)) {
+                        if (attribute.key() != "firrtl.retargetedArrayReadOffset") continue;
+                        const auto offset = attribute.value().get<int64_t>();
+                        if (offset && *offset >= 0 && *offset % scalar.width == 0 &&
+                            *offset / scalar.width < elements)
+                            reads.emplace_back(*offset, use.user);
+                    }
+                }
+                return reads;
             }
 
             void selectionBoundary(ValueId base, ValueId selected, OperationId user, int64_t offset)
@@ -566,6 +697,78 @@ namespace wolvrix::lib::transform
                 pending_.clear();
             }
 
+            void indexedRead(ValueId value, SemanticId state, int64_t element)
+            {
+                const auto members = members_.find(state);
+                if (members != members_.end() && outgoing_.contains(state))
+                    indexedReads_.push_back({value, state, members->second.at(static_cast<std::size_t>(element))});
+            }
+
+            bool finishIndexedReads(bool keepDeclared)
+            {
+                constexpr auto noOperand = std::numeric_limits<uint32_t>::max();
+                auto &tree = *graph_.semanticTree();
+                std::vector<SemanticId> retired;
+                for (const auto &[value, state, source] : indexedReads_) {
+                    const auto anchors = memberAnchorOwners_.find(value);
+                    if (anchors == memberAnchorOwners_.end()) continue;
+                    const auto read = graph_.valueDef(value);
+                    for (const auto &[parent, member] : anchors->second) {
+                        if (member == source || !tree.contains(member)) continue;
+                        const auto incoming = incoming_.find(parent);
+                        if (incoming == incoming_.end()) continue;
+                        const auto fromState = [&](const auto &use) {
+                            return use.kind == "data" && use.source == state;
+                        };
+                        if (std::none_of(incoming->second.begin(), incoming->second.end(), fromState))
+                            continue;
+                        const wolvrix::lib::grh::SemanticBoundaryUse sourceUse{
+                            source, member, value, {}, noOperand, "data"};
+                        const auto members = tree.operations(member);
+                        const auto memberAnchors = tree.anchors(member);
+                        const auto inputs = graph_.semanticBoundaryUseIndicesForNode(member);
+                        const auto outputs = graph_.semanticBoundaryUseIndicesForSource(member);
+                        // The consumer array may have been memberized before
+                        // its state source existed. Resolve the original edge
+                        // now, using the actual indexed read and member.
+                        const bool isForwarder = memberAnchors.size() == 1 &&
+                            *memberAnchors.begin() == wolvrix::lib::grh::SemanticEntityRef{value.index, value.generation} &&
+                            (members.empty() || (members.size() == 1 &&
+                             *members.begin() == wolvrix::lib::grh::SemanticEntityRef{read.index, read.generation})) &&
+                            std::all_of(incoming->second.begin(), incoming->second.end(), fromState) &&
+                            std::all_of(inputs.begin(), inputs.end(), [&](std::size_t row) {
+                                return graph_.semanticBoundaryUses()[row] == sourceUse;
+                            }) &&
+                            std::all_of(outputs.begin(), outputs.end(), [&](std::size_t row) {
+                                const auto &use = graph_.semanticBoundaryUses()[row];
+                                return use.kind == "data" && use.value == value &&
+                                    use.target != member && use.target != source;
+                            });
+                        if (!isForwarder || graph_.valueIsInput(value) || graph_.valueIsOutput(value) ||
+                            graph_.valueIsInout(value) ||
+                            (keepDeclared && (graph_.isDeclaredSymbol(graph_.valueSymbol(value)) ||
+                                              graph_.isDeclaredSymbol(graph_.operationSymbol(read)))) ||
+                            boundNodes_.contains(parent) || !graph_.semanticBindingsForNode(member).empty()) {
+                            graph_.addSemanticBoundaryUse(sourceUse);
+                            continue;
+                        }
+                        const slang::SmallVector<std::size_t, 4> rows(outputs.begin(), outputs.end());
+                        for (const auto row : rows) {
+                            auto use = graph_.semanticBoundaryUses()[row];
+                            use.source = source;
+                            graph_.addSemanticBoundaryUse(std::move(use));
+                        }
+                        retired.push_back(member);
+                    }
+                }
+                if (!retired.empty()) {
+                    std::sort(retired.begin(), retired.end());
+                    retired.erase(std::unique(retired.begin(), retired.end()), retired.end());
+                    graph_.replaceSemanticNodes(retired, {});
+                }
+                return !retired.empty();
+            }
+
             bool cleanupScaffolds(bool final = false)
             {
                 auto pending = std::move(cleanupQueue_);
@@ -643,8 +846,11 @@ namespace wolvrix::lib::transform
             void retire(SemanticId id)
             {
                 const auto &tree = *graph_.semanticTree();
-                retiredNames_.insert({tree.node(id).parent, std::string(tree.name(id))});
+                const NameKey name{tree.node(id).parent, std::string(tree.name(id))};
+                retiredNames_.insert(name);
                 graph_.eraseSemanticNode(id);
+                const auto &children = members_.at(id);
+                if (children.size() == 1) graph_.renameSemanticNode(children.front(), name.second);
             }
 
             using OperationClaims = slang::flat_hash_map<OperationId, std::vector<SemanticId>,
@@ -696,6 +902,12 @@ namespace wolvrix::lib::transform
                 std::size_t ordinal;
                 SemanticId sourceMember;
                 ValueId value;
+            };
+
+            struct IndexedRead {
+                ValueId value;
+                SemanticId state;
+                SemanticId member;
             };
 
             static void ensureEpochCapacity(std::vector<uint32_t> &marks, std::size_t index)
@@ -891,6 +1103,8 @@ namespace wolvrix::lib::transform
             slang::flat_hash_map<ValueId, std::vector<SemanticId>, ValueIdHash> arrayOwners_;
             slang::flat_hash_map<SemanticId, std::vector<wolvrix::lib::grh::SemanticBoundaryUse>> incoming_, outgoing_;
             slang::flat_hash_map<ValueId, slang::SmallVector<std::pair<SemanticId, SemanticId>, 2>, ValueIdHash> memberAnchorOwners_;
+            slang::flat_hash_set<SemanticId> boundNodes_;
+            std::vector<IndexedRead> indexedReads_;
             slang::flat_hash_map<SemanticId, IncomingMigrationIndex> incomingMigrationIndices_;
             slang::flat_hash_map<SemanticId, OutgoingMigrationIndex> outgoingMigrationIndices_;
             std::vector<ValueId> migrationReachedValues_;
@@ -1134,11 +1348,21 @@ namespace wolvrix::lib::transform
                 // Snapshot only operations this phase can consume, preserving
                 // their original order without copying the complete graph.
                 std::vector<OperationId> operations;
+                slang::flat_hash_set<OperationId, wolvrix::lib::grh::OperationIdHash> arrayBitProjections;
                 for (const auto opId : graph_.operations()) {
                     const auto kind = graph_.opKind(opId);
-                    if (kind == OperationKind::kSliceArray ||
-                        (kind == OperationKind::kSliceStatic && requestedStaticSlices_.contains(opId)))
+                    if (kind == OperationKind::kSliceArray) {
                         operations.push_back(opId);
+                    } else if (kind == OperationKind::kSliceStatic && requestedStaticSlices_.contains(opId)) {
+                        operations.push_back(opId);
+                        const auto geometry = staticSliceGeometry(graph_, opId);
+                        if (!graph_.semanticTree() || !geometry || geometry->width != 1) continue;
+                        const auto base = graph_.opOperands(opId).front();
+                        const auto producer = graph_.valueDef(base);
+                        if (graph_.valueWidth(base) > 1 && graph_.valueShape(base).empty() &&
+                            producer && graph_.opKind(producer) == OperationKind::kSliceArray)
+                            arrayBitProjections.insert(opId);
+                    }
                 }
                 for (std::size_t index = 0; index < operations.size(); ++index)
                 {
@@ -1179,6 +1403,10 @@ namespace wolvrix::lib::transform
                     }
                     const ValueId base = graph_.opOperands(opId)[0];
                     const ValueId result = graph_.opResults(opId)[0];
+                    if (staticSlice && hasNamedScalarProjection(opId, base, result, *geometry)) {
+                        traceRetain(opId, "named_scalar_projection");
+                        continue;
+                    }
                     if (graph_.semanticTree() && nodes_.hasRetainedArrayOwner(base)) {
                         ++stats_.unsupportedSlicesSkipped;
                         traceRetain(opId, "retained_named_array_boundary");
@@ -1197,6 +1425,13 @@ namespace wolvrix::lib::transform
                         }
                         ++stats_.unsupportedSlicesSkipped;
                         traceRetain(opId, "port_array_boundary");
+                        continue;
+                    }
+                    if (arrayBitProjections.contains(opId) && preserveMemberBitSlice(opId, base, *geometry)) {
+                        requestedStaticSlices_.erase(opId);
+                        ++stats_.staticSlicesRewritten;
+                        splitValues_.insert(base);
+                        changed_ = true;
                         continue;
                     }
                     SelectionKey key{base, geometry->offset, geometry->width,
@@ -1243,17 +1478,24 @@ namespace wolvrix::lib::transform
                     const OperationId producer = graph_.valueDef(base);
                     nodes_.touch(opId);
                     replaceOperands(opId, {selected});
-                    graph_.setOpKind(opId, OperationKind::kAssign);
-                    uint8_t sliceAttributes = 0;
-                    for (const auto attribute : graph_.opAttrRange(opId)) {
-                        const auto key = attribute.key();
-                        if (key == "sliceStart") sliceAttributes |= 1;
-                        else if (key == "sliceEnd") sliceAttributes |= 2;
-                        else if (key == "sliceWidth") sliceAttributes |= 4;
+                    if (arrayBitProjections.contains(opId)) {
+                        // The physical operand is now one bit wide. The RHS
+                        // still represents the bit selection of an array member.
+                        graph_.setAttr(opId, "sliceStart", int64_t{0});
+                        graph_.setAttr(opId, "sliceEnd", int64_t{0});
+                    } else {
+                        graph_.setOpKind(opId, OperationKind::kAssign);
+                        uint8_t sliceAttributes = 0;
+                        for (const auto attribute : graph_.opAttrRange(opId)) {
+                            const auto key = attribute.key();
+                            if (key == "sliceStart") sliceAttributes |= 1;
+                            else if (key == "sliceEnd") sliceAttributes |= 2;
+                            else if (key == "sliceWidth") sliceAttributes |= 4;
+                        }
+                        if (sliceAttributes & 1) graph_.eraseAttr(opId, "sliceStart");
+                        if (sliceAttributes & 2) graph_.eraseAttr(opId, "sliceEnd");
+                        if (sliceAttributes & 4) graph_.eraseAttr(opId, "sliceWidth");
                     }
-                    if (sliceAttributes & 1) graph_.eraseAttr(opId, "sliceStart");
-                    if (sliceAttributes & 2) graph_.eraseAttr(opId, "sliceEnd");
-                    if (sliceAttributes & 4) graph_.eraseAttr(opId, "sliceWidth");
                     mergeRewriteMetadata(graph_, opId, opId, producer);
                     // Preserve the selected member boundary on the rewritten operation.
                     nodes_.selectionBoundary(base, selected, opId, geometry->offset);
@@ -1526,12 +1768,17 @@ namespace wolvrix::lib::transform
                             ++stats_.semanticArrayBoundarySkipped;
                             return finish(false, "unsplit_upstream_array", upstream);
                         }
+                    // A scalar pack can conceal an upstream array from the
+                    // structural scan. Build members for its named sources
+                    // first so the lane walk can retain an indexed reference.
+                    const auto type = graph_.valueLogicalType(base);
+                    for (const auto source : nodes_.namedArraySources(id, type.leafWidth()))
+                        self(self, source);
                     SemanticId blocker = 0;
                     if (hasUnsplitArrayInput(base, {}, &blocker)) {
                         ++stats_.semanticArrayBoundarySkipped;
                         return finish(false, "unsplit_array_input", blocker);
                     }
-                    const auto type = graph_.valueLogicalType(base);
                     const auto producer = graph_.valueDef(base);
                     if (!producer) return finish(false, "missing_array_producer");
                     const auto preparationStarted = std::chrono::steady_clock::now();
@@ -1544,6 +1791,25 @@ namespace wolvrix::lib::transform
                     scalar.width = type.leafWidth();
                     scalar.shape.clear();
                     const int64_t elements = type.width / scalar.width;
+                    // Each scalar read can use its named member even when
+                    // other consumers read the packed array.
+                    slang::flat_hash_set<int64_t> scalarReads;
+                    std::vector<std::pair<int64_t, OperationId>> retargetedReads;
+                    // A one-bit member cannot change a subsequent bit-split plan.
+                    if (scalar.width == 1 && nodes_.arrayOwners(base).size() == 1 && !graph_.valueIsInput(base) &&
+                        !graph_.valueIsOutput(base) && !graph_.valueIsInout(base) &&
+                        graph_.semanticBindingsForNode(id).empty() && graph_.semanticBindingsForValue(base).empty()) {
+                        retargetedReads = nodes_.retargetedReads(id, scalar, elements);
+                        for (const auto &use : graph_.valueUsers(base)) {
+                            const auto read = use.operation;
+                            const auto geometry = sliceGeometry(graph_, read);
+                            if (use.operandIndex == 0 && geometry && geometry->width == scalar.width &&
+                                graph_.valueLogicalType(graph_.opResults(read).front()) == scalar)
+                                scalarReads.insert(geometry->offset);
+                        }
+                    }
+                    for (const auto &[offset, read] : retargetedReads)
+                        scalarReads.insert(offset);
                     if (elements >= 256 || (candidateVisits & 4095) == 0)
                         writeSplitProgress("split-semantic-arrays:materialize=" + std::to_string(id) +
                                            "; elements=" + std::to_string(elements));
@@ -1556,9 +1822,37 @@ namespace wolvrix::lib::transform
                                                "/" + std::to_string(elements));
                         setSemanticProjection(std::span<const SemanticId>(&id, 1), element);
                         const auto selectionStarted = std::chrono::steady_clock::now();
-                        const auto member = selectStateValue(base, element * scalar.width, scalar, producer);
+                        const auto offset = element * scalar.width;
+                        const auto [sourceMember, sourceValue] = namedMemberSource(id, base, offset, scalar);
+                        auto member = sourceValue ? sourceValue : selectStateValue(base, offset, scalar, producer);
+                        const auto rhs = member;
+                        // A member can share the entire named RHS value.
+                        // Give the member its own assignment before anchoring it.
+                        const bool wholeScalar = graph_.valueLogicalType(member) == scalar;
+                        const auto source = sourceMember ? sourceMember :
+                            (wholeScalar || scalarReads.contains(offset)) ? nodes_.directScalarSource(id, member) : 0;
+                        if (source) {
+                            const SelectionKey key{base, offset, scalar.width, scalar};
+                            if (wholeScalar) {
+                                member = createView(OperationKind::kAssign, {member}, key, producer, producer);
+                            } else {
+                                // The flattened source still owns the wider lane.
+                                // UsedBits can narrow it if no other reader needs the high bits.
+                                const SelectionKey lowBits{member, 0, scalar.width, scalar};
+                                member = createView(OperationKind::kSliceStatic, {member}, lowBits, producer, producer);
+                                namedMemberSlices_.insert(graph_.valueDef(member));
+                            }
+                            cache_.insert_or_assign(key, member);
+                        }
                         const auto anchorStarted = std::chrono::steady_clock::now();
-                        nodes_.anchor(member, std::span<const SemanticId>(&id, 1), element);
+                        nodes_.anchor(member, std::span<const SemanticId>(&id, 1), element, source);
+                        if (!source) rememberIndexedAssignment(id, base, offset, scalar.width, member);
+                        if (source) for (const auto &[readOffset, read] : retargetedReads) {
+                            if (readOffset != offset || graph_.opOperands(read).front() != rhs) continue;
+                            nodes_.touch(read);
+                            replaceOperands(read, {member});
+                            nodes_.selectionBoundary(base, member, read, offset);
+                        }
                         selectionSeconds += std::chrono::duration<double>(anchorStarted - selectionStarted).count();
                         anchorSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - anchorStarted).count();
                         if (elements >= 256 && (element & 63) == 63)
@@ -1601,10 +1895,131 @@ namespace wolvrix::lib::transform
 
             void requestStaticSlice(OperationId op)
             {
-                requestedStaticSlices_.insert(op);
+                if (!namedMemberSlices_.contains(op)) requestedStaticSlices_.insert(op);
+            }
+
+            void preserveIndexedAssignments()
+            {
+                for (const auto &read : indexedAssignments_) {
+                    const auto assignment = graph_.valueDef(read.member);
+                    if (!assignment || graph_.opKind(assignment) != OperationKind::kAssign) continue;
+                    const auto operands = graph_.opOperands(assignment);
+                    if (operands.size() != 1) continue;
+                    const auto input = operands.front();
+                    if (graph_.valueSemanticIds(input).size() < 2 || !graph_.sameValueType(input, read.member))
+                        continue;
+                    const auto definition = graph_.valueDef(input);
+                    if (!definition || operationEffect(graph_, definition) != grh::OpEffect::Pure) continue;
+                    const auto source =
+                        nodes_.indexedAssignmentSource(read.target, read.read, read.array, read.sourceElement, input);
+                    if (source) nodes_.addAssignmentBoundary(read.target, read.targetElement, read.member, input, source);
+                }
             }
 
         private:
+            std::pair<SemanticId, ValueId> namedMemberSource(SemanticId target, ValueId base,
+                                                           int64_t offset, const LogicalType &type) const
+            {
+                for (unsigned depth = 0; depth < 256; ++depth) {
+                    const auto operation = graph_.valueDef(base);
+                    if (!operation) return {};
+                    const auto operands = graph_.opOperands(operation);
+                    const auto kind = graph_.opKind(operation);
+                    uint32_t operandIndex = 0;
+                    if (kind == OperationKind::kAssign) {
+                        if (operands.size() != 1 || graph_.valueWidth(base) != graph_.valueWidth(operands.front()) ||
+                            graph_.valueType(base) != graph_.valueType(operands.front()) ||
+                            graph_.valueDomain(base) != graph_.valueDomain(operands.front()) ||
+                            graph_.valueSigned(base) != graph_.valueSigned(operands.front())) return {};
+                    } else if (kind == OperationKind::kSliceArray || kind == OperationKind::kSliceStatic) {
+                        const auto projection = staticArrayProjection(graph_, operation);
+                        if (!projection || offset > projection->geometry.width - type.width) return {};
+                        offset += projection->geometry.offset;
+                    } else if (kind == OperationKind::kConcat || kind == OperationKind::kArrayCreate) {
+                        const bool concat = kind == OperationKind::kConcat;
+                        int64_t position = concat ? graph_.valueWidth(base) : 0;
+                        for (; operandIndex < operands.size(); ++operandIndex) {
+                            const auto operandWidth = graph_.valueWidth(operands[operandIndex]);
+                            const auto low = concat ? position - operandWidth : position;
+                            if (offset >= low && offset - low <= operandWidth - type.width) {
+                                offset -= low;
+                                break;
+                            }
+                            position += concat ? -operandWidth : operandWidth;
+                        }
+                        if (operandIndex == operands.size()) return {};
+                    } else {
+                        return {};
+                    }
+                    base = operands[operandIndex];
+                    const auto source = nodes_.assignmentSourceMember(target, operation, operandIndex, base, offset, type);
+                    if (source.first) return source;
+                    // An unproven named boundary cannot supply a downstream member.
+                    if (!nodes_.arrayOwners(base).empty()) return {};
+                }
+                return {};
+            }
+
+            struct IndexedAssignment {
+                SemanticId target;
+                int64_t targetElement;
+                ValueId member;
+                OperationId read;
+                ValueId array;
+                int64_t sourceElement;
+            };
+
+            void rememberIndexedAssignment(SemanticId target, ValueId base,
+                                           int64_t offset, int64_t width, ValueId member)
+            {
+                const auto element = offset / width;
+                // Follow the packed lane back to the original indexed read.
+                // Multi-piece computations have no single source at this slot.
+                for (unsigned depth = 0; depth < 256; ++depth) {
+                    const auto definition = graph_.valueDef(base);
+                    if (!definition) return;
+                    const auto inputs = graph_.opOperands(definition);
+                    switch (graph_.opKind(definition)) {
+                    case OperationKind::kAssign:
+                        if (inputs.size() != 1 ||
+                            graph_.valueWidth(inputs.front()) != graph_.valueWidth(base)) return;
+                        base = inputs.front();
+                        break;
+                    case OperationKind::kConcat:
+                    case OperationKind::kArrayCreate: {
+                        const bool concat = graph_.opKind(definition) == OperationKind::kConcat;
+                        int64_t position = concat ? graph_.valueWidth(base) : 0;
+                        ValueId selected;
+                        for (const auto operand : inputs) {
+                            const auto operandWidth = graph_.valueWidth(operand);
+                            const auto low = concat ? position - operandWidth : position;
+                            if (offset >= low && offset - low <= operandWidth - width) {
+                                selected = operand;
+                                offset -= low;
+                                break;
+                            }
+                            position += concat ? -operandWidth : operandWidth;
+                        }
+                        if (!selected) return;
+                        base = selected;
+                        break;
+                    }
+                    case OperationKind::kSliceArray: {
+                        const auto geometry = sliceGeometry(graph_, definition);
+                        if (!geometry || offset != 0 || geometry->width != width) return;
+                        const auto source = inputs.front();
+                        if (graph_.valueLogicalType(source).leafWidth() != width) return;
+                        if (!nodes_.arrayOwners(source).empty())
+                            indexedAssignments_.push_back({target, element, member, definition, source,
+                                                           geometry->offset / width});
+                        return;
+                    }
+                    default:
+                        return;
+                    }
+                }
+            }
+
             struct UpdatePlan {
                 std::optional<std::vector<StaticCombArrayUpdate>> statics;
                 std::optional<DynamicUpdateEvidence> dynamic;
@@ -1689,7 +2104,7 @@ namespace wolvrix::lib::transform
             {
                 const auto type = graph_.valueLogicalType(base);
                 if (type.kind != ValueType::Logic || type.shape.empty() || type.leafWidth() <= 0 ||
-                    type.width / type.leafWidth() <= 1 || graph_.valueIsInput(base) ||
+                    graph_.valueIsInput(base) ||
                     graph_.valueIsOutput(base) || graph_.valueIsInout(base)) return false;
                 if (keepDeclared_ && graph_.isDeclaredSymbol(graph_.valueSymbol(base))) return false;
                 const auto producer = graph_.valueDef(base);
@@ -1951,6 +2366,118 @@ namespace wolvrix::lib::transform
                 return changed;
             }
 
+            bool hasNamedScalarProjection(OperationId slice, ValueId base, ValueId result,
+                                          const SliceGeometry &geometry) const
+            {
+                if (!graph_.semanticTree() || graph_.valueSigned(base) || !graph_.valueShape(base).empty() ||
+                    !graph_.valueShape(result).empty()) return false;
+
+                const auto sources = graph_.valueSemanticIds(base);
+                const auto targets = graph_.opSemanticIds(slice);
+                if (sources.empty() || targets.empty()) return false;
+                auto producer = graph_.valueDef(base);
+                if (producer && graph_.opKind(producer) == OperationKind::kAssign) {
+                    const auto operands = graph_.opOperands(producer);
+                    if (operands.size() != 1 || !graph_.sameValueType(operands.front(), base)) return false;
+                    producer = graph_.valueDef(operands.front());
+                }
+                if (!producer) return false;
+                if (graph_.opKind(producer) == OperationKind::kConcat) {
+                    const auto operands = graph_.opOperands(producer);
+                    if (geometry.offset == 0 || geometry.width <= 1 ||
+                        geometry.offset + geometry.width != graph_.valueWidth(base) ||
+                        operands.size() < 2 || geometry.width <= graph_.valueWidth(operands.front())) return false;
+                } else if (graph_.opKind(producer) != OperationKind::kMux || geometry.offset != 0 ||
+                           geometry.width >= graph_.valueWidth(base)) {
+                    return false;
+                }
+
+                // Retain the real source use for downstream width and bit-slice planning.
+                const auto edges = graph_.semanticBoundaryUses();
+                for (const auto index : graph_.semanticBoundaryUseIndicesForValue(base)) {
+                    const auto &edge = edges[index];
+                    if (edge.value == base && edge.source != edge.target && edge.kind == "data" &&
+                        (!edge.user || (edge.user == slice && edge.operandIndex == 0)) &&
+                        std::ranges::find(sources, edge.source) != sources.end() &&
+                        std::ranges::find(targets, edge.target) != targets.end()) return true;
+                }
+                return false;
+            }
+
+            bool preserveMemberBitSlice(OperationId slice, ValueId base, const SliceGeometry &geometry)
+            {
+                const auto read = graph_.valueDef(base);
+                if (!read || graph_.opKind(read) != OperationKind::kAssign ||
+                    graph_.opOperands(read).size() != 1 || !graph_.valueSemanticIds(base).empty() ||
+                    !graph_.semanticBindingsForValue(base).empty()) return false;
+                const auto member = graph_.opOperands(read).front();
+                if (!graph_.sameValueType(base, member) || !graph_.valueShape(member).empty()) return false;
+
+                const auto owners = graph_.opSemanticIds(slice);
+                const auto memberOwners = graph_.valueSemanticIds(member);
+                const auto inputs = graph_.semanticBoundaryUsesForOperation(read);
+                if (inputs.size() != 1) return false;
+                auto use = inputs.front();
+                if (use.kind != "data" || use.operandIndex != 0 || use.value != member ||
+                    std::ranges::find(owners, use.target) == owners.end() ||
+                    !graph_.semanticBoundaryUsesForOperation(slice).empty()) return false;
+
+                ValueId source = member;
+                if (const auto found = bitSliceMembers_.find(use.source); found != bitSliceMembers_.end()) {
+                    if (found->second.original != member) return false;
+                    source = found->second.isolated;
+                } else {
+                    if (std::ranges::find(memberOwners, use.source) == memberOwners.end()) return false;
+                    if (memberOwners.size() > 1) {
+                        source = isolateBitSliceMember(use.source, member, read);
+                        if (!source) return false;
+                        bitSliceMembers_.emplace(use.source, BitSliceMember{member, source});
+                    }
+                }
+                // The array read already names the flattened member. Keep that
+                // member on the live bit-slice operand so DCE and SplitNodes
+                // can still see which member and bit the consumer reads.
+                nodes_.touch(slice);
+                graph_.replaceOperand(slice, 0, source);
+                use.value = source;
+                use.user = slice;
+                graph_.addSemanticBoundaryUse(std::move(use));
+                if (trace_) trace_->step("rewrite", "named_member_bit_slice_preserved",
+                    {GraphEvolutionTrace::ref(slice), GraphEvolutionTrace::ref(base)},
+                    {GraphEvolutionTrace::ref(slice), GraphEvolutionTrace::ref(source)},
+                    selectionTraceGeometry(graph_, base, geometry));
+                return true;
+            }
+
+            ValueId isolateBitSliceMember(SemanticId owner, ValueId member, OperationId read)
+            {
+                const auto producer = graph_.valueDef(member);
+                if (!producer || operationEffect(graph_, producer) != grh::OpEffect::Pure ||
+                    graph_.semanticTree()->anchors(owner).size() != 1 ||
+                    !graph_.semanticBindingsForNode(owner).empty()) return {};
+                auto incoming = graph_.semanticBoundaryUsesForNode(owner);
+                if (incoming.size() != 1) return {};
+                auto &forward = incoming.front();
+                const auto owners = graph_.valueSemanticIds(member);
+                if (forward.kind != "data" || forward.user || forward.value != member ||
+                    forward.source == owner || std::ranges::find(owners, forward.source) == owners.end()) return {};
+
+                // Separate this named read from other aliases of the same SSA
+                // value. Their physical uses do not describe this member's cuts.
+                slang::SmallVector<SemanticId, 4> remaining;
+                for (const auto id : owners) if (id != owner) remaining.push_back(id);
+                const SelectionKey key{member, 0, graph_.valueWidth(member), graph_.valueLogicalType(member)};
+                const auto isolated = createView(OperationKind::kAssign, {member}, key, read, {});
+                const auto assignment = graph_.valueDef(isolated);
+                graph_.setOpSemanticIds(assignment, std::span<const SemanticId>(&owner, 1));
+                graph_.setValueSemanticIds(isolated, std::span<const SemanticId>(&owner, 1));
+                graph_.setValueSemanticIds(member, remaining);
+                forward.user = assignment;
+                forward.operandIndex = 0;
+                graph_.replaceSemanticBoundaryUsesForNode(owner, incoming);
+                return isolated;
+            }
+
             ValueId select(const SelectionKey &key, OperationId sourceOp, unsigned depth)
             {
                 if (depth >= 256)
@@ -2106,6 +2633,18 @@ namespace wolvrix::lib::transform
                     case OperationKind::kAssign:
                         if (operands.size() == 1 && graph_.valueWidth(operands[0]) == baseWidth)
                         {
+                            const auto rhs = graph_.valueDef(operands[0]);
+                            if (!projection_.empty() && !whole && key.offset == 0 &&
+                                key.type.shape.empty() && graph_.valueShape(key.base).empty() &&
+                                graph_.sameValueType(key.base, operands[0]) &&
+                                rhs && graph_.opKind(rhs) == OperationKind::kMux &&
+                                graph_.valueSemanticIds(key.base).size() == 1)
+                            {
+                                // Keep the scalar producer alive so UsedBits can
+                                // narrow it and turn the member into a named copy.
+                                return finish(createView(OperationKind::kSliceStatic, {key.base},
+                                                         key, sourceOp, producer));
+                            }
                             SelectionKey nested{operands[0], key.offset, key.width, key.type};
                             return finish(select(nested, sourceOp, depth + 1));
                         }
@@ -2345,10 +2884,14 @@ namespace wolvrix::lib::transform
             slang::flat_hash_set<SelectionKey, SelectionKeyHash> visiting_;
             std::unordered_set<ValueId, ValueIdHash> splitValues_;
             slang::flat_hash_set<OperationId, wolvrix::lib::grh::OperationIdHash> requestedStaticSlices_;
+            slang::flat_hash_set<OperationId, wolvrix::lib::grh::OperationIdHash> namedMemberSlices_;
+            struct BitSliceMember { ValueId original, isolated; };
+            std::unordered_map<SemanticId, BitSliceMember> bitSliceMembers_;
             std::vector<SelectionKey> cacheOrder_;
             std::vector<OperationId> createdOps_;
             std::vector<ValueId> createdValues_;
             mutable std::unordered_map<OperationId, UpdatePlan, wolvrix::lib::grh::OperationIdHash> updatePlans_;
+            std::vector<IndexedAssignment> indexedAssignments_;
             bool changed_ = false;
         };
 
@@ -3138,6 +3681,8 @@ namespace wolvrix::lib::transform
                     if (results.size() == 1)
                     {
                         nodes_.anchor(results[0], family.currentNodes, port.element);
+                        if (declarationSemantics.size() == 1)
+                            nodes_.indexedRead(results[0], declarationSemantics.front(), port.element);
                         bindMemberRead(family, port.op, results[0], port.op, results[0], port.element, true);
                         for (const OperationId originalRead : family.wholeReads)
                         {
@@ -3301,17 +3846,28 @@ namespace wolvrix::lib::transform
 
             void requestWholeReadViews(ValueId root)
             {
-                std::unordered_set<ValueId, ValueIdHash> visited;
-                std::vector<ValueId> pending{root};
-                visited.insert(root);
+                struct ReadView
+                {
+                    ValueId value;
+                    bool scalarMember;
+                };
+                std::unordered_map<ValueId, uint8_t, ValueIdHash> visited{{root, 1}};
+                std::vector<ReadView> pending{{root, false}};
                 while (!pending.empty())
                 {
-                    const ValueId value = pending.back();
+                    const auto [value, scalarMember] = pending.back();
                     pending.pop_back();
                     for (const auto &user : graph_.valueUsers(value))
                     {
                         const OperationId op = user.operation;
+                        const auto results = graph_.opResults(op);
+                        if (results.size() != 1)
+                        {
+                            continue;
+                        }
+                        const ValueId result = results.front();
                         bool forward = false;
+                        bool nextScalarMember = scalarMember;
                         switch (graph_.opKind(op))
                         {
                         case OperationKind::kSliceStatic:
@@ -3319,30 +3875,37 @@ namespace wolvrix::lib::transform
                             forward = true;
                             break;
                         case OperationKind::kSliceArray:
+                            forward = user.operandIndex == 0;
+                            nextScalarMember = graph_.valueShape(result).empty() && sliceGeometry(graph_, op).has_value();
+                            break;
                         case OperationKind::kConcat:
                         case OperationKind::kArrayCreate:
                             forward = true;
                             break;
                         case OperationKind::kAssign:
-                            forward = graph_.opResults(op).size() == 1 && graph_.opOperands(op).size() == 1 &&
-                                graph_.valueWidth(graph_.opResults(op)[0]) == graph_.valueWidth(value);
+                            forward = graph_.opOperands(op).size() == 1 &&
+                                graph_.valueWidth(result) == graph_.valueWidth(value);
                             break;
                         case OperationKind::kMux:
-                            forward = user.operandIndex > 0 && graph_.opResults(op).size() == 1 &&
-                                graph_.opOperands(op).size() == 3 &&
-                                graph_.valueWidth(graph_.opResults(op)[0]) == graph_.valueWidth(value);
+                            // A static array read already exposes the scalar member. Keep
+                            // slices of its downstream scalar computation for SplitNodes.
+                            forward = !(scalarMember && graph_.valueShape(result).empty()) &&
+                                user.operandIndex > 0 && graph_.opOperands(op).size() == 3 &&
+                                graph_.valueWidth(result) == graph_.valueWidth(value);
                             break;
                         default:
                             break;
                         }
-                        if (!forward || graph_.opResults(op).size() != 1)
+                        if (!forward)
                         {
                             continue;
                         }
-                        const ValueId result = graph_.opResults(op)[0];
-                        if (visited.insert(result).second)
+                        const uint8_t visit = nextScalarMember ? 2 : 1;
+                        auto &seen = visited[result];
+                        if (!(seen & visit))
                         {
-                            pending.push_back(result);
+                            seen |= visit;
+                            pending.push_back({result, nextScalarMember});
                         }
                     }
                 }
@@ -3568,7 +4131,10 @@ namespace wolvrix::lib::transform
                 }
                 writeSplitProgress("obsolete-packed-views-removed:start");
                 nodes.begin("obsolete_packed_views_removed");
+                splitter.preserveIndexedAssignments();
                 changed = nodes.cleanupScaffolds(true) || changed;
+                if (graph->semanticTree())
+                    changed = nodes.finishIndexedReads(keepDeclaredSymbols()) || changed;
                 nodes.commit();
                 writeSplitProgress("obsolete-packed-views-removed:done");
                 writeSplitProgress("split-static-array:rewrites-done");

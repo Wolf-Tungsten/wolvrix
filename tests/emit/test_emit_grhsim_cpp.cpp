@@ -9410,6 +9410,17 @@ int main() {
             data.push_back(input("data_" + std::to_string(index), 8));
         }
 
+        // A one-bit condition shared with another computation may be a compute-local.
+        // Submitting a write must reconstruct it after a disabled edge.
+        const ValueId gate = input("gate", 1);
+        const ValueId original = conditions[9];
+        conditions[9] = makeLogicValue(graph, "local_gate", 1);
+        const OperationId predicate = graph.createOperation(OperationKind::kLogicAnd, graph.makeInternalOpSym());
+        graph.addOperand(predicate, gate);
+        graph.addOperand(predicate, original);
+        graph.addResult(predicate, conditions[9]);
+        nodes[0].push_back(predicate);
+
         const OperationId reg = graph.createOperation(OperationKind::kRegister, graph.internSymbol("demand_reg"));
         graph.setAttr(reg, "width", int64_t{8});
         graph.setAttr(reg, "isSigned", false);
@@ -9520,7 +9531,7 @@ int main() {
                     std::ofstream out(harness);
                     out << "#include \"grhsim_top.hpp\"\n#include <cstdint>\n"
                            "int main(){GrhSIM_top sim;sim.init();sim.mask=UINT64_MAX;"
-                           "sim.base=0x5a;sim.enable=1;sim.clk=false;";
+                           "sim.base=0x5a;sim.enable=1;sim.gate=1;sim.clk=false;";
                     for (unsigned index = 0; index < chainLength; ++index)
                         out << "sim.cond_" << index << "=0;sim.data_" << index << "="
                             << (17u + index) << ";";
@@ -9532,7 +9543,7 @@ int main() {
                            "sim.clk=false;sim.enable=0;sim.data_9=0x31;sim.eval();"
                            "sim.clk=true;sim.eval();if(sim.demand_out!=0xe7)return 5;"
                            "sim.clk=false;sim.enable=1;sim.eval();sim.clk=true;sim.eval();"
-                           "return sim.demand_out!=0x31;}\n";
+                           "if(sim.demand_out!=0x31)return 6;sim.clk=false;sim.gate=0;sim.eval();sim.clk=true;sim.eval();return sim.demand_out!=0x5a;}\n";
                 }
                 std::string command = "clang++ -std=c++20 -O2 -I" + outDir.string();
                 for (const auto &[name, content] : files)

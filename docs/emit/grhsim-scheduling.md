@@ -305,8 +305,7 @@ WOLVRIX_GRHSIM_PRIORITY_MUX_COMMIT_DEMAND=1
 `priority_mux_min_chain_length` 控制最短链长。选择条件如下。
 
 - 链在一个纯 compute supernode 内，结果是物化到稳定 value field 的标量值；
-- 所有条件、候选值和 fallback 都是常量、输入 field 或稳定 value field，且不引用
-  链内部的临时结果；
+- 候选值和 fallback 来自常量、输入或稳定的物化槽。条件也允许同一计算组内的一位赋值、取反、与、或表达式。生成器回溯至提交时仍可读的叶子，每个条件最多访问 15 个节点（含叶子），以限制代码展开。重建路径遇到链内结果、状态直读或共享槽时放弃移动。
 - 链根只有一个 value user，并且这个 user 是 commit 阶段的寄存器写入 data；
 - 没有公开 output、waveform、inout 或第二个消费者观察该根值。
 

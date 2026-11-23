@@ -25281,6 +25281,8 @@ template<class Index>
         {
             std::unordered_map<OperationId, PriorityMuxChain, OperationIdHash> chainsByWrite;
             std::unordered_set<OperationId, OperationIdHash> roots;
+            // Same-supernode predicates reconstructed from stable leaves at commit.
+            std::unordered_map<ValueId, std::string, ValueIdHash> localConditions;
         };
 
         PriorityMuxCommitDemandPlan collectPriorityMuxCommitDemandPlan(
@@ -25309,15 +25311,12 @@ template<class Index>
             // A write under its enable may leave the data slot stale between edges.
             // A second graph name sharing that slot could observe the old contents.
             std::unordered_set<ValueId, ValueIdHash> sharedStorage;
-            if (!model.priorityMuxChains)
+            for (const auto &[alias, storage] : model.materializedValueAliasByValue)
             {
-                for (const auto &[alias, storage] : model.materializedValueAliasByValue)
+                if (alias != storage)
                 {
-                    if (alias != storage)
-                    {
-                        sharedStorage.insert(alias);
-                        sharedStorage.insert(storage);
-                    }
+                    sharedStorage.insert(alias);
+                    sharedStorage.insert(storage);
                 }
             }
             for (const auto &port : graph.outputPorts())
@@ -25338,7 +25337,7 @@ template<class Index>
                 }
             }
 
-            const auto isStableDemandValue = [&](ValueId value) {
+            const auto canReadAtCommit = [&](ValueId value) {
                 const ValueId canonicalValue = canonicalMaterializedStorageValue(model, value);
                 if (graph.valueType(value) != ValueType::Logic ||
                     isEventValue(model, value) ||
@@ -25349,10 +25348,10 @@ template<class Index>
                 {
                     return false;
                 }
-                // This deliberately accepts only constants, inputs, and
-                // materialized value fields.  Non-materialized locals would
-                // not survive until the commit phase.
-                return stableValueExpr(graph, model, value).has_value();
+                return true;
+            };
+            const auto isStableDemandValue = [&](ValueId value) {
+                return canReadAtCommit(value) && stableValueExpr(graph, model, value).has_value();
             };
 
             // Keep rejection accounting local to this opt-in experimental
@@ -25417,14 +25416,57 @@ template<class Index>
                     const auto isChainTemporary = [&](ValueId value) {
                         return chainStorageValues.contains(canonicalMaterializedStorageValue(model, value));
                     };
+                    // The budget bounds code expansion even for reconvergent local DAGs.
+                    const auto rebuildPredicate = [&](auto &&self, ValueId value, unsigned &budget)
+                        -> std::optional<std::string> {
+                        if (!budget || graph.valueWidth(value) != 1 || !canReadAtCommit(value) ||
+                            isChainTemporary(value) || sharedStorage.contains(value) ||
+                            model.accumulateInlineExprByValue.contains(value) ||
+                            (model.coveredStateViewInline && model.coveredStateViews.contains(value)) ||
+                            canonicalMaterializedStorageValue(model, value) != value)
+                            return std::nullopt;
+                        --budget;
+                        if (auto expr = stableValueExpr(graph, model, value)) return expr;
+                        const OperationId def = graph.valueDef(value);
+                        const auto owner = supernodeByOp.find(def);
+                        if (owner == supernodeByOp.end() || owner->second != computeSupernodeId)
+                            return std::nullopt;
+                        const Operation op = graph.getOperation(def);
+                        if (op.results().size() != 1 || getAttribute<bool>(op, "hasSideEffects").value_or(false))
+                            return std::nullopt;
+                        const auto inputs = op.operands();
+                        const bool invert = op.kind() == OperationKind::kLogicNot || op.kind() == OperationKind::kNot;
+                        const bool unary = invert || op.kind() == OperationKind::kAssign;
+                        const bool andGate = op.kind() == OperationKind::kLogicAnd || op.kind() == OperationKind::kAnd;
+                        const bool orGate = op.kind() == OperationKind::kLogicOr || op.kind() == OperationKind::kOr;
+                        if ((!unary && !andGate && !orGate) || inputs.size() != (unary ? 1u : 2u))
+                            return std::nullopt;
+                        auto lhs = self(self, inputs[0], budget);
+                        if (!lhs) return std::nullopt;
+                        if (unary) return invert ? "!(" + *lhs + ")" : *lhs;
+                        auto rhs = self(self, inputs[1], budget);
+                        if (!rhs) return std::nullopt;
+                        return "(" + *lhs + (andGate ? " && " : " || ") + *rhs + ")";
+                    };
+                    std::vector<std::pair<ValueId, std::string>> localConditions;
                     bool stableLeaves = true;
                     for (const PriorityMuxArm &arm : chain.arms)
                     {
-                        stableLeaves = stableLeaves &&
-                                       isStableDemandValue(arm.condition) &&
-                                       isStableDemandValue(arm.selected) &&
-                                       !isChainTemporary(arm.condition) &&
-                                       !isChainTemporary(arm.selected);
+                        if (!isStableDemandValue(arm.selected) || isChainTemporary(arm.condition) ||
+                            isChainTemporary(arm.selected))
+                        {
+                            stableLeaves = false;
+                            break;
+                        }
+                        if (isStableDemandValue(arm.condition)) continue;
+                        unsigned budget = 15;
+                        auto expr = rebuildPredicate(rebuildPredicate, arm.condition, budget);
+                        if (!expr)
+                        {
+                            stableLeaves = false;
+                            break;
+                        }
+                        localConditions.emplace_back(arm.condition, std::move(*expr));
                     }
                     stableLeaves = stableLeaves && isStableDemandValue(chain.fallback) &&
                                    !isChainTemporary(chain.fallback);
@@ -25483,12 +25525,15 @@ template<class Index>
                         continue;
                     }
                     demand.roots.insert(rootOpId);
+                    for (auto &[value, expr] : localConditions)
+                        demand.localConditions.try_emplace(value, std::move(expr));
                 }
             }
             std::fprintf(stderr,
-                         "[GRHSIM_PRIORITY_MUX_COMMIT_DEMAND] enabled=1 chains=%zu roots=%zu compute=%zu single_root=%zu exact=%zu result_not_stored=%zu result_unstable=%zu leaves_unstable=%zu user_mismatch=%zu consumer_mismatch=%zu write_mismatch=%zu\n",
+                         "[GRHSIM_PRIORITY_MUX_COMMIT_DEMAND] enabled=1 chains=%zu roots=%zu local_predicates=%zu compute=%zu single_root=%zu exact=%zu result_not_stored=%zu result_unstable=%zu leaves_unstable=%zu user_mismatch=%zu consumer_mismatch=%zu write_mismatch=%zu\n",
                          demand.chainsByWrite.size(),
                          demand.roots.size(),
+                         demand.localConditions.size(),
                          computeSupernodes,
                          singleRootSupernodes,
                          exactChainSupernodes,
@@ -29801,8 +29846,7 @@ template<class Index>
                     {
                         return;
                     }
-                    // Do not reuse commit-supernode aliases: every accepted
-                    // leaf is a stable field/input/constant by construction.
+                    // Bind local predicates to their checked commit-time expressions.
                     SupernodeLocalExprContext demandContext;
                     const auto pinStableValue = [&](ValueId value) {
                         if (const auto expr = stableValueExpr(graph, model, value))
@@ -29814,7 +29858,11 @@ template<class Index>
                     };
                     for (const auto &arm : chainIt->second.arms)
                     {
-                        pinStableValue(arm.condition);
+                        const auto local = priorityMuxCommitDemandPlan->localConditions.find(arm.condition);
+                        if (local != priorityMuxCommitDemandPlan->localConditions.end())
+                            demandContext.storedValueRefByValue.emplace(arm.condition, local->second);
+                        else
+                            pinStableValue(arm.condition);
                         pinStableValue(arm.selected);
                     }
                     pinStableValue(chainIt->second.fallback);

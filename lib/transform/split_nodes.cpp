@@ -326,7 +326,8 @@ private:
                 if (adjacent || (previous.kind == ElementKind::Constant && element.kind == ElementKind::Constant)) {
                     previous.width += element.width;
                     previous.low = element.low;
-                    if (adjacent) previous.references = {{previous.source, {previous.low, previous.low + previous.width}}};
+                    if (adjacent && (!previous.references.empty() || !element.references.empty()))
+                        previous.references = {{previous.source, {previous.low, previous.low + previous.width}}};
                     continue;
                 }
             }
@@ -395,7 +396,8 @@ private:
                         ValueId focusValue = {}, bool forceRoot = false, OperationId rootUser = {},
                         uint32_t rootSlot = std::numeric_limits<uint32_t>::max(),
                         const std::unordered_set<ValueId, ValueIdHash>* focusedDependencies = nullptr,
-                        const ProjectedSources* projectedSources = nullptr)
+                        const ProjectedSources* projectedSources = nullptr,
+                        const std::unordered_set<ValueId, ValueIdHash>* registerReadSources = nullptr)
     {
         struct Key {
             ValueId value;
@@ -464,6 +466,13 @@ private:
             }
             if (!direct && !ready) ++producerComponentVisits_;
             if (direct && !ready) ++directComponentVisits_;
+            // A state read can be a temporary owned by its consumer. In a
+            // register's reference analysis, its read result is still a source.
+            // Let consumers derive its reference range from the projected bits.
+            if (registerReadSources && registerReadSources->contains(key.value)) {
+                save(key, Component{{ElementKind::Source, graph_.valueWidth(key.value), key.value}});
+                continue;
+            }
             if (profileWork_ && !ready && ((producerComponentVisits_ + directComponentVisits_) & 1048575) == 0)
                 std::cerr << "split-nodes-work direct=" << direct << " target=" << target
                           << " name=" << (target ? graph_.semanticTree()->name(target) : std::string_view{})
@@ -611,7 +620,8 @@ private:
 
     std::vector<Range> referenceRanges(std::span<const ValueId> sources, SemanticId selectedOwner = 0,
                                      const std::set<SemanticId>* selectedConsumers = nullptr,
-                                     const ProjectedSources* projectedSources = nullptr)
+                                     const ProjectedSources* projectedSources = nullptr,
+                                     bool fromRegisterReads = false)
     {
         std::vector<Range> ranges;
         std::set<SemanticId> consumers;
@@ -683,7 +693,8 @@ private:
             }
             const auto infer = [&](ValueId root, OperationId user = {}, uint32_t slot = std::numeric_limits<uint32_t>::max()) {
                 return component(root, consumer, true, selectedOwner, sources.size() == 1 ? sources.front() : ValueId{},
-                    false, user, slot, focused ? &dependencies : nullptr, projectedSources);
+                    false, user, slot, focused ? &dependencies : nullptr, projectedSources,
+                    fromRegisterReads ? &sourceSet : nullptr);
             };
             if (!anchors.empty()) for (const auto anchor : anchors) collect(infer(anchor));
             else {
@@ -1940,7 +1951,8 @@ private:
                 if (operands.size() >= 2)
                     update = component(operands[1], owners.empty() ? SemanticId{} : owners.front(), false);
             }
-            const auto ranges = greedyPlan(family.type.width, referenceRanges(reads), update);
+            const auto references = referenceRanges(reads, 0, nullptr, nullptr, /*fromRegisterReads=*/true);
+            const auto ranges = greedyPlan(family.type.width, references, update);
             if (ranges.size() > 1) {
                 family.cuts.clear();
                 family.cuts.insert(0);
@@ -1964,9 +1976,10 @@ private:
             std::vector<OperationId> declarations;
             std::vector<std::string> symbols;
             const auto declared = graph_.isDeclaredSymbol(graph_.operationSymbol(family.declaration));
-            std::vector<SemanticId> currentOwners(graph_.opSemanticIds(family.declaration).begin(),
-                                                  graph_.opSemanticIds(family.declaration).end());
-            const auto storageOwner = currentOwners.size() == 1 ? currentOwners.front() : SemanticId{};
+            const auto declarationOwners = graph_.opSemanticIds(family.declaration);
+            const std::vector<SemanticId> storageOwners(declarationOwners.begin(), declarationOwners.end());
+            const auto storageOwner = storageOwners.size() == 1 ? storageOwners.front() : SemanticId{};
+            auto currentOwners = storageOwners;
             for (const auto read : family.reads) for (const auto value : graph_.opResults(read))
                 for (const auto owner : graph_.valueSemanticIds(value))
                     if (!splitChildIds_.contains(owner) &&
@@ -2005,13 +2018,17 @@ private:
                         auto child = std::find_if(split.children.begin(), split.children.end(), [&](const Child& item) {
                             return item.range == ranges[index];
                         });
+                        SemanticId childId;
                         if (child == split.children.end()) {
-                            const auto added = addChild(split, ranges[index], memberValue);
-                            claimOperation(declarations[index], added.id);
+                            childId = addChild(split, ranges[index], memberValue).id;
                         } else {
-                            graph_.addValueSemanticIds(memberValue, std::span<const SemanticId>(&child->id, 1));
-                            claimOperation(memberRead, child->id);
+                            childId = child->id;
+                            graph_.addValueSemanticIds(memberValue, std::span<const SemanticId>(&childId, 1));
+                            claimOperation(memberRead, childId);
                         }
+                        // Read aliases own the projected read. Storage identity follows the declaration.
+                        if (std::ranges::find(storageOwners, owner) != storageOwners.end())
+                            claimOperation(declarations[index], childId);
                     }
                 }
                 const std::vector<ValueUser> uses(graph_.valueUsers(value).begin(), graph_.valueUsers(value).end());

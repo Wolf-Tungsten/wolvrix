@@ -1159,7 +1159,12 @@ void nestedRegisterSliceUsesMatchingChild(bool registerReadBoundary = false)
     const auto read = f.compute(OperationKind::kRegisterReadPort, f.type(16), {});
     f.graph.setAttr(f.graph.valueDef(read), "regSymbol", std::string("state"));
     const auto state = f.own("state", read, {declaration, f.graph.valueDef(read)});
-    f.own("currentStatus", read);
+    const auto alias = f.own("currentStatus", read);
+    f.bind(read);
+    const auto aliasOutput = f.compute(OperationKind::kAssign, f.type(16), std::array{read});
+    const auto aliasConsumer = f.own("statusOutput", aliasOutput);
+    f.graph.addSemanticBoundaryUse({alias, aliasConsumer, read, f.graph.valueDef(aliasOutput), 0, "data"});
+    f.graph.bindOutputPort("statusOutput", aliasOutput);
     f.slice("high", read, 8, 8, state);
     f.slice("low", read, 0, 8, state);
 
@@ -1187,7 +1192,23 @@ void nestedRegisterSliceUsesMatchingChild(bool registerReadBoundary = false)
     run(f);
     const auto& tree = *f.graph.semanticTree();
     const auto child = tree.findNode(tree.root(), "state$7_0");
-    require(child, "register projection did not split its state source");
+    const auto aliasChild = tree.findNode(tree.root(), "currentStatus$7_0");
+    const auto childDeclaration = f.graph.findOperation("state$7_0");
+    require(child && aliasChild && childDeclaration, "register projection did not split its state source and alias");
+    const auto storageOwners = f.graph.opSemanticIds(childDeclaration);
+    require(storageOwners.size() == 1 && storageOwners.front() == child,
+        "read alias acquired ownership of a split register declaration");
+    const auto aliasAnchors = f.graph.semanticNodeAnchors(aliasChild);
+    require(aliasAnchors.size() == 1, "split register alias lost its read anchor");
+    const auto aliasRead = f.graph.valueDef(aliasAnchors.front());
+    require(aliasRead && f.graph.opKind(aliasRead) == OperationKind::kRegisterReadPort &&
+            grhsim_test::sim::attribute<std::string>(f.graph, aliasRead, "regSymbol") == "state$7_0",
+        "split register alias no longer reads the corresponding member");
+    const auto aliasBindings = f.graph.semanticBindingsForNode(aliasChild);
+    require(std::ranges::any_of(aliasBindings, [&](const SemanticBinding& binding) {
+        return binding.value == aliasAnchors.front() && binding.operation == aliasRead &&
+            binding.sourceBitOffset == 0 && binding.sourceBitWidth == 8;
+    }), "split register alias lost its projected value binding");
     const auto projectedOp = registerReadBoundary ? innerOp : selectedOp;
     const auto member = f.graph.opOperands(projectedOp).front();
     require(f.graph.opKind(selectedOp) == OperationKind::kAssign &&
@@ -1201,6 +1222,83 @@ void nestedRegisterSliceUsesMatchingChild(bool registerReadBoundary = false)
     require(manager.run(f.design, diagnostics).success && !tree.contains(selectedNode) && tree.contains(child),
         "AliasAnalysis did not retire the nested register projection");
     compare(*before.findGraph("top"), f.graph, {{}});
+}
+
+void anonymousRegisterReadsContributeCutCosts()
+{
+    Fixture f(true);
+    const auto clock = f.input("clock", 1), enable = f.input("enable", 1), data = f.input("data", 4);
+    const auto state = f.graph.createOperation(OperationKind::kRegister, f.graph.internSymbol("srcType"));
+    setStateLogicalType(f.graph, state, f.type(4));
+    setStateInitSpec(f.graph, state, {{InitKind::Constant, "4'b1010"}});
+    const auto read = [&] {
+        const auto value = f.compute(OperationKind::kRegisterReadPort, f.type(4), {});
+        f.graph.setAttr(f.graph.valueDef(value), "regSymbol", std::string("srcType"));
+        return value;
+    };
+    const auto whole = read();
+    const auto current = f.own("srcType", whole, {state, f.graph.valueDef(whole)});
+    const auto wholeOut = f.compute(OperationKind::kAssign, f.type(4), std::array{whole});
+    const auto wholeOwner = f.own("whole", wholeOut);
+    f.graph.addSemanticBoundaryUse({current, wholeOwner, whole, f.graph.valueDef(wholeOut), 0, "data"});
+    f.graph.bindOutputPort("whole", wholeOut);
+
+    const auto writer = f.graph.createOperation(OperationKind::kRegisterWritePort);
+    for (const auto operand : {enable, data, clock}) f.graph.addOperand(writer, operand);
+    f.graph.setAttr(writer, "regSymbol", std::string("srcType"));
+    f.graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge"});
+    f.graph.setAttr(writer, "writerOrder", int64_t{0});
+    const auto next = f.own("srcType$next", data, {writer});
+    const auto structural = std::numeric_limits<uint32_t>::max();
+    f.graph.addSemanticBoundaryUse({next, current, {}, writer, structural, "state_update"});
+
+    const std::array readers{12, 11, 11};
+    for (int32_t bit = 0; bit < static_cast<int32_t>(readers.size()); ++bit) {
+        for (int index = 0; index < readers[bit]; ++index) {
+            const auto value = read();
+            const auto readOp = f.graph.valueDef(value);
+            const auto slice = f.compute(OperationKind::kSliceStatic, f.type(1), std::array{value});
+            const auto sliceOp = f.graph.valueDef(slice);
+            f.graph.setAttr(sliceOp, "sliceStart", int64_t{bit});
+            f.graph.setAttr(sliceOp, "sliceEnd", int64_t{bit});
+            const auto name = "bit" + std::to_string(bit) + "_" + std::to_string(index);
+            // A consumer can use the slice inside its own expression.
+            const auto result = bit == 1
+                ? f.compute(OperationKind::kAnd, f.type(1), std::array{slice, enable}) : slice;
+            const auto consumer = f.own(name, result, {readOp, sliceOp});
+            if (result != slice) f.graph.setOpSemanticIds(f.graph.valueDef(result), std::array{consumer});
+            // FIRRTL indexed reads record the dependency on the read operation.
+            // The temporary result has no SemanticNode anchor of its own.
+            f.graph.addSemanticBoundaryUse({current, consumer, value, readOp, structural, "data"});
+            if (index == 0) f.graph.bindOutputPort(name, result);
+        }
+    }
+
+    const auto before = f.design.clone();
+    run(f);
+    require(!f.graph.findOperation("srcType"), "anonymous read references did not split the original register");
+    const std::map<std::string, int32_t> expected{{"srcType$0_0", 1}, {"srcType$1_1", 1}, {"srcType$3_2", 2}};
+    std::map<std::string, int32_t> declarations, writers;
+    for (const auto operation : f.graph.operations()) {
+        const auto kind = f.graph.opKind(operation);
+        if (kind == OperationKind::kRegister)
+            declarations.emplace(f.graph.symbolText(f.graph.operationSymbol(operation)),
+                                 stateLogicalType(f.graph, operation).width);
+        if (kind != OperationKind::kRegisterWritePort) continue;
+        const auto target = grhsim_test::sim::attribute<std::string>(f.graph, operation, "regSymbol");
+        const auto operands = f.graph.opOperands(operation);
+        require(operands.size() == 3 && operands[0] == enable && operands[2] == clock &&
+                grhsim_test::sim::attribute<int64_t>(f.graph, operation, "writerOrder") == 0 &&
+                grhsim_test::sim::attribute<std::vector<std::string>>(f.graph, operation, "eventEdge") ==
+                    std::vector<std::string>{"posedge"}, "split writer changed enable, clock or ordering");
+        require(target && writers.emplace(*target, f.graph.valueWidth(operands[1])).second,
+                "split writer target is missing or duplicated");
+    }
+    require(declarations == expected && writers == expected, "anonymous reads produced the wrong bit ranges");
+    compare(*before.findGraph("top"), f.graph,
+        {{{"clock", 0}}, {{"enable", 1}, {"data", 13}, {"clock", 1}},
+         {{"clock", 0}}, {{"enable", 0}, {"data", 2}, {"clock", 1}},
+         {{"enable", 1}, {"clock", 0}}, {{"clock", 1}}});
 }
 
 void stateWriterDemandRetry()
@@ -3106,6 +3204,8 @@ int main()
         nestedRegisterSliceUsesMatchingChild();
         activeCase = "register-read boundary selects exact child";
         nestedRegisterSliceUsesMatchingChild(true);
+        activeCase = "anonymous register reads contribute cut costs";
+        anonymousRegisterReadsContributeCutCosts();
         activeCase = "rewritten shared parents with original slots";
         rewrittenSharedParentWitnesses(false);
         activeCase = "rewritten shared parents with forward references";

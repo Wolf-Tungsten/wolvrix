@@ -6,12 +6,15 @@
 #include "transform/grhsim/ops.hpp"
 #include "transform/verify.hpp"
 
+#include "slang/util/SmallVector.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace wolvrix::lib::transform {
@@ -164,17 +167,84 @@ bool splitConcatEquality(Graph& graph, OperationId op)
     return true;
 }
 
+ValueId oneHotSource(const Graph& graph, ValueId value)
+{
+    slang::SmallVector<ValueId, 4> visited;
+    while (const auto op = graph.valueDef(value)) {
+        if (graph.opKind(op) != OperationKind::kAssign || graph.opOperands(op).size() != 1 ||
+            graph.opResults(op).size() != 1 || operationEffect(graph, op) != OpEffect::Pure ||
+            graph.valueIsInput(value) || graph.valueIsInout(value))
+            break;
+        const auto input = graph.opOperands(op)[0];
+        if (!graph.sameValueType(input, value)) break;
+        if (std::ranges::find(visited, value) != visited.end()) return {};
+        visited.push_back(value);
+        value = input;
+    }
+    return value;
+}
+
+bool readsValue(const Graph& graph, SemanticId node, ValueId value)
+{
+    const auto& tree = *graph.semanticTree();
+    slang::SmallVector<ValueId, 8> pending;
+    for (const auto anchor : tree.anchors(node))
+        pending.push_back({anchor.index, anchor.generation, graph.id()});
+    for (const auto member : tree.operations(node)) {
+        const OperationId op{member.index, member.generation, graph.id()};
+        if (!graph.opResults(op).empty()) continue;
+        const auto operands = graph.opOperands(op);
+        pending.append(operands.begin(), operands.end());
+    }
+    std::unordered_set<ValueId, ValueIdHash> visited;
+    while (!pending.empty()) {
+        const auto input = pending.back();
+        pending.pop_back();
+        if (input == value) return true;
+        if (!input || !visited.insert(input).second) continue;
+        // Another name owns the upstream expression past this endpoint.
+        const auto owners = graph.valueSemanticIds(input);
+        if (std::ranges::any_of(owners, [node](SemanticId owner) { return owner != node; }) &&
+            std::ranges::find(owners, node) == owners.end()) continue;
+        if (const auto op = graph.valueDef(input)) {
+            const auto operands = graph.opOperands(op);
+            pending.append(operands.begin(), operands.end());
+        }
+    }
+    return false;
+}
+
+void dropUnusedSliceBoundary(Graph& graph, OperationId op, ValueId value)
+{
+    if (!graph.semanticTree()) return;
+    const auto isOldBoundary = [value](const SemanticBoundaryUse& use) {
+        return !use.user && use.kind == "data" && use.value == value;
+    };
+    for (const auto node : graph.opSemanticIds(op)) {
+        const auto rows = graph.semanticBoundaryUseIndicesForNode(node);
+        const auto uses = graph.semanticBoundaryUses();
+        if (std::ranges::none_of(rows, [&](auto row) { return isOldBoundary(uses[row]); }) ||
+            readsValue(graph, node, value)) continue;
+        auto remaining = graph.semanticBoundaryUsesForNode(node);
+        std::erase_if(remaining, isOldBoundary);
+        graph.replaceSemanticBoundaryUsesForNode(node, remaining);
+    }
+}
+
 bool simplifyOneHotSlice(Graph& graph, OperationId op, bool twoState)
 {
     if (graph.opKind(op) != OperationKind::kSliceStatic || graph.opOperands(op).size() != 1 ||
         graph.opResults(op).size() != 1) return false;
     const auto result = graph.opResults(op)[0];
     if (!scalarLogic(graph, result) || graph.valueWidth(result) != 1) return false;
-    auto shifted = graph.opOperands(op)[0];
+    const auto sliceInput = graph.opOperands(op)[0];
+    auto shifted = sliceInput;
     if (!scalarLogic(graph, shifted)) return false;
     const auto start = grhsim::attribute<int64_t>(graph, op, "sliceStart");
     const auto end = grhsim::attribute<int64_t>(graph, op, "sliceEnd");
     if (!start || start != end || *start < 0 || *start >= graph.valueWidth(shifted)) return false;
+    shifted = oneHotSource(graph, shifted);
+    if (!shifted) return false;
     auto shift = graph.valueDef(shifted);
     // FIRRTL's UIntToOH can truncate the shift before the one-bit use.
     if (shift && graph.opKind(shift) == OperationKind::kSliceStatic &&
@@ -182,7 +252,8 @@ bool simplifyOneHotSlice(Graph& graph, OperationId op, bool twoState)
         grhsim::attribute<int64_t>(graph, shift, "sliceStart") == 0 &&
         grhsim::attribute<int64_t>(graph, shift, "sliceEnd") == graph.valueWidth(shifted) - 1) {
         if (!twoState && graph.valueDomain(shifted) == LogicDomain::TwoState) return false;
-        shifted = graph.opOperands(shift)[0];
+        shifted = oneHotSource(graph, graph.opOperands(shift)[0]);
+        if (!shifted) return false;
         shift = graph.valueDef(shifted);
     }
     if (!shift || graph.opKind(shift) != OperationKind::kShl ||
@@ -200,6 +271,7 @@ bool simplifyOneHotSlice(Graph& graph, OperationId op, bool twoState)
     const auto match = makeConstant(graph, op, amount, unit,
         slang::SVInt(static_cast<slang::bitwidth_t>(width), index, false));
     rewriteOperands(graph, op, OperationKind::kEq, {amount, match}, "pattern_one_hot_bit");
+    dropUnusedSliceBoundary(graph, op, sliceInput);
     forwardOperandSource(graph, shift, 1, op, amount);
     return true;
 }

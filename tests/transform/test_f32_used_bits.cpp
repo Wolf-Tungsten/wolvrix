@@ -407,6 +407,51 @@ void narrowedLeftShift(bool nodes)
                            {{"source", 3}, {"dynamic_amount", 3}}});
 }
 
+void constantLeftShiftDemand(bool nodes)
+{
+    activeCase = "constantLeftShiftDemand";
+    Fixture f(nodes);
+    const auto input = f.input("shift_input", 4, true);
+    const auto dynamicAmount = f.input("shift_amount", 3);
+    const auto one = f.constant("shift_one", "32'd1");
+    const auto largeAmount = f.constant("shift_large", "32'd7");
+    const auto unknownAmount = f.constant("shift_unknown", "3'bx");
+    const auto shifted = [&](const std::string& name, ValueId data, ValueId amount) {
+        return f.compute(name, OperationKind::kShl, f.type(4, {}, true), {data, amount});
+    };
+    const auto staticSource = f.invert("static_source", input);
+    const auto staticShift = shifted("static_shift", staticSource, one);
+    f.low("static_low", staticShift, 3);
+
+    const auto fullSource = f.invert("full_source", input);
+    f.graph.bindOutputPort("full_shift", shifted("full_shift_value", fullSource, one));
+
+    const auto dynamicSource = f.invert("dynamic_source", input);
+    f.low("dynamic_low", shifted("dynamic_shift", dynamicSource, dynamicAmount), 3);
+
+    const auto zeroSource = f.invert("zero_source", input);
+    f.low("zero_low", shifted("zero_shift", zeroSource, largeAmount), 3);
+    f.low("observed_source_low", zeroSource, 1);
+
+    const auto unknownSource = f.invert("unknown_source", input);
+    f.low("unknown_low", shifted("unknown_shift", unknownSource, unknownAmount), 3);
+
+    const auto reference = f.reference();
+    f.run();
+    f.checkWidth(staticSource, 2);
+    f.checkWidth(fullSource, 3);
+    f.checkWidth(dynamicSource, 3);
+    f.checkWidth(zeroSource, 1);
+    f.checkWidth(unknownSource, 3);
+    require(f.graph.opOperands(f.graph.valueDef(staticShift))[1] == one,
+            "UsedBits changed a left shift's amount");
+    std::vector<std::map<std::string, uint64_t>> samples;
+    for (uint64_t bits = 0; bits < 16; ++bits)
+        for (uint64_t amount = 0; amount < 8; ++amount)
+            samples.push_back({{"shift_input", bits}, {"shift_amount", amount}});
+    compare(reference, f, samples);
+}
+
 void narrowedSignedTail(bool nodes)
 {
     activeCase = "narrowedSignedTail";
@@ -1150,6 +1195,7 @@ int main()
             droppedCarry(nodes);
             narrowedConcat(nodes);
             narrowedLeftShift(nodes);
+            constantLeftShiftDemand(nodes);
             narrowedSignedTail(nodes);
             overwrittenGroups(nodes);
             conditionalAndUnknown(nodes, false);

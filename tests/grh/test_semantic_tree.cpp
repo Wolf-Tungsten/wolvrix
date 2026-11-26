@@ -2031,6 +2031,44 @@ void testPublicExchangeTransactionLifecycle() {
     valid(graph);
 }
 
+void testPublicExchangeRemovalFromNewNode() {
+    const auto output = std::filesystem::path(WOLVRIX_SEMANTIC_ARTIFACT_DIR) / "public-exchange-new-node-removal";
+    Design design;
+    auto& graph = design.createGraph("NewNodeRemoval");
+    auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", "NewNodeRemoval");
+    const auto input = graph.createTemporaryValue(1, false);
+    const auto dead = graph.createTemporaryValue(1, false);
+    const auto operation = graph.createTemporaryOperation(OperationKind::kNot);
+    graph.addOperand(operation, input);
+    graph.addResult(operation, dead);
+    const auto original = graph.addSemanticNode({0, tree.root(), "original", {operation}, {input}});
+
+    SemanticExchangeOptions options;
+    options.directory = output;
+    options.pass = "split-static-array";
+    SemanticNodeExchange exchange(graph, options);
+    exchange.begin("split", "remove-replaced-operation");
+    const auto introduced = graph.addSemanticNode({0, tree.root(), "introduced", {operation}, {input}});
+    const auto temporary = graph.addSemanticNode({0, tree.root(), "temporary-member", {}, {}});
+    const std::array<int64_t, 1> first{0}, second{1};
+    exchange.lineage(original, introduced, first);
+    exchange.lineage(original, temporary, second);
+    graph.eraseSemanticNode(temporary);
+    require(graph.eraseOp(operation) && graph.eraseValue(dead), "could not remove the replaced operation");
+    exchange.commitFinal();
+    exchange.finish("after-split");
+    require(tree.contains(original) && tree.contains(introduced), "retired operation unexpectedly erased a Node");
+
+    std::ifstream journal(output / "evolution.tsv");
+    const std::string contents{std::istreambuf_iterator<char>(journal), {}};
+    require(contents.find("\"replayComplete\":true") != std::string::npos &&
+            contents.find("introduced") != std::string::npos &&
+            contents.find("temporary-member") == std::string::npos &&
+            contents.find("\"operation_removal_count\":1") != std::string::npos,
+            "trace lost the introduced Node or the existing owner's operation-removal decision");
+    valid(graph);
+}
+
 void testPublicExchangeDeletedFallbackTarget() {
     const auto output = std::filesystem::path(WOLVRIX_SEMANTIC_ARTIFACT_DIR) / "public-exchange-deleted-fallback";
     Design design;
@@ -2469,6 +2507,7 @@ int main() {
         testPublicConnectionTargetSelection();
         testPublicExchangeRebuiltIncomingBuckets();
         testPublicExchangeTransactionLifecycle();
+        testPublicExchangeRemovalFromNewNode();
         testPublicExchangeDeletedFallbackTarget();
         testPublicExchangeLivenessCommitFailure();
         testPublicBoundaryAmbiguity();

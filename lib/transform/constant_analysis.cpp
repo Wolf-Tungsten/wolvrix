@@ -199,6 +199,7 @@ struct Fact {
     std::optional<slang::SVInt> whole;
     std::vector<Region> regions;
     bool fromMemoryRead = false;
+    bool forwardsNarrowedSlice = false;
 };
 using Facts = std::vector<std::unique_ptr<Fact>>;
 
@@ -750,18 +751,22 @@ bool propagate(Graph& graph, OperationId op, bool twoState, Facts& facts, Counts
         known.whole->setSigned(graph.valueSigned(result));
         *known.whole = known.whole->resize(width);
         if (twoState || graph.valueDomain(result) == LogicDomain::TwoState) known.whole->flattenUnknowns();
-        if (kind == OperationKind::kAssign && args.size() == 1 && graph.sameValueType(args.front(), result)) {
-            const auto* source = fact(facts, args.front());
+        const bool assignment = kind == OperationKind::kAssign && args.size() == 1;
+        const bool identity = assignment && graph.sameValueType(args.front(), result);
+        const auto* source = identity ? fact(facts, args.front()) : nullptr;
+        if (identity)
             known.fromMemoryRead = source && source->fromMemoryRead;
-        }
-        if (kind == OperationKind::kAssign && forwardsNarrowedSlice(graph, op, result)) {
+        if (assignment && forwardsNarrowedSlice(graph, op, result)) {
             // Publish the constant fact while retaining the reference created by
             // UsedBits. Folding it here would orphan the named slice source.
+            known.forwardsNarrowedSlice = true;
             if (setConstantAssignment(graph, op, result, false)) ++counts.constantAssignments;
         } else if (isNamedAssignment(graph, op, result, twoState)) {
-            // GSIM keeps the memory read as a named reference. GRH can fold
-            // the read while preserving equal-type forwarding for AliasAnalysis.
-            if (setConstantAssignment(graph, op, result, !known.fromMemoryRead)) ++counts.constantAssignments;
+            // Keep forwarding through a named narrowed-slice reference or a
+            // folded memory read eligible for AliasAnalysis.
+            known.forwardsNarrowedSlice = source && source->forwardsNarrowedSlice;
+            if (setConstantAssignment(graph, op, result, !known.fromMemoryRead && !known.forwardsNarrowedSlice))
+                ++counts.constantAssignments;
         } else if (makeConstant(graph, op, *known.whole, twoState, "fold_constant_result")) {
             if (known.fromMemoryRead) graph.setAttr(op, kFoldedMemoryRead, true);
             ++counts.folded;

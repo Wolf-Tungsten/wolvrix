@@ -263,6 +263,10 @@ class Session:
         dryrun: bool = False,
         keep_declared_symbols: bool | None = None,
         timing_output: str | None = None,
+        stage_event_fd: int | None = None,
+        stage_event_run_id: str | None = None,
+        stage_event_instance: str | None = None,
+        stage_event_boundary: str | None = None,
         **named_args,
     ) -> list[dict]:
         self._ensure_open()
@@ -272,6 +276,12 @@ class Session:
                 "dead-code-elim", "split-static-array", "expr-opt", "used-bits", "split-nodes",
                 "constant-analysis", "alias-analysis", "pattern-detect", "common-expr", "comm-expr"
             }
+        stage_events = {} if stage_event_fd is None else {
+            "stage_event_fd": stage_event_fd,
+            "stage_event_run_id": stage_event_run_id,
+            "stage_event_instance": stage_event_instance,
+            "stage_event_boundary": stage_event_boundary,
+        }
         success, changed, diagnostics = _native.session_run_pass(
             self._capsule,
             name=canonical_name,
@@ -281,6 +291,7 @@ class Session:
             log_level=self._log_level,
             keep_declared_symbols=bool(keep_declared_symbols),
             timing_output=timing_output,
+            **stage_events,
         )
         return self._complete_action(
             "run_pass",
@@ -392,13 +403,14 @@ class Session:
     def semantic_snapshot(self, *, design: str, output: str, top: str | None = None,
                           stage: str = "snapshot", detail_node_ids: list[int] | None = None,
                           emit_serialization_id_map: bool = False, rhs_only: bool = False,
-                          rhs_names: str | None = None) -> dict:
-        """Export static TSV inventories or an RHS-only table for a newline-delimited name list."""
+                          rhs_names: str | None = None, origins_only: bool = False) -> dict:
+        """Export a static inventory, RHS signatures, or initial Node origin JSONL."""
         self._ensure_open()
         return _native.session_semantic_snapshot(self._capsule, design=design, output=output, top=top,
                                                  stage=stage, detail_node_ids=detail_node_ids,
                                                  emit_serialization_id_map=emit_serialization_id_map,
-                                                 rhs_only=rhs_only, rhs_names=rhs_names)
+                                                 rhs_only=rhs_only, rhs_names=rhs_names,
+                                                 **({'origins_only': True} if origins_only else {}))
 
     def semantic_exchange_start(self, *, design: str, output: str, top: str | None = None,
                                 stage: str = "flatten", pass_name: str = "comb-loop-elim,split-static-array",

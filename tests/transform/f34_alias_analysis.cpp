@@ -2,6 +2,7 @@
 #include "core/semantic_exchange.hpp"
 #include "core/state.hpp"
 #include "core/transform.hpp"
+#include "ingest/firrtl.hpp"
 #include "ingest/node_attributes.hpp"
 
 #include "grhsim_oracle.hpp"
@@ -571,6 +572,66 @@ void operationOnlyAliasNode()
             "retained operation-only Node lost its downstream source reference");
 }
 
+void decoderArrayAliases()
+{
+    ingest::IngestRequest request;
+    request.sources.push_back({ingest::SourceLanguage::Firrtl, WOLVRIX_F35_DECODER_ALIAS_INPUT, "decoder-alias"});
+    request.tops = {"DecodeAliases"};
+    request.firrtl.nodeAnnotations = true;
+    request.firrtl.initPolicy = ingest::FirrtlInitPolicy::Zero;
+    request.firrtl.invalidPolicy = ingest::FirrtlInvalidPolicy::Zero;
+    auto ingested = ingest::readSources(request);
+    require(ingested.success(), "decoder-alias FIRRTL ingest failed");
+    const auto& graph = *ingested.design->findGraph("DecodeAliases");
+    const auto run = [&](const char* name) {
+        std::string error;
+        auto pass = transform::makePass(name, {}, error);
+        require(bool(pass), "missing decoder-alias pass");
+        transform::PassManager manager;
+        manager.options().keepDeclaredSymbols = false;
+        manager.addPass(std::move(pass));
+        transform::PassDiagnostics diagnostics;
+        const auto outcome = manager.run(*ingested.design, diagnostics);
+        if (!outcome.success)
+            for (const auto& item : diagnostics.messages()) std::cerr << item.message << '\n';
+        require(outcome.success, "decoder-alias pass failed");
+    };
+
+    run("hier-flatten");
+    run("split-static-array");
+    const auto find = [&](const char* name) {
+        const auto& tree = *graph.semanticTree();
+        return tree.findNode(tree.root(), name);
+    };
+    const auto checkOutputs = [&] {
+        grhsim_test::Oracle oracle(graph);
+        for (const uint64_t data : {3, 8, 14}) {
+            oracle.eval({{"clock", 0}});
+            oracle.eval({{"clock", 1}, {"update", 1}, {"inputVec", data}});
+            for (const uint64_t index : {0, 1}) {
+                for (const uint64_t illegal : {0, 1}) {
+                    const auto actual = oracle.eval({{"clock", 1}, {"update", 0}, {"inputVec", 0},
+                                                      {"index", index}, {"illegal", illegal}});
+                    const uint64_t expected = data | ((index == 0 ? illegal : 0) << 2);
+                    require(output(actual, "selected") == expected,
+                            "decoder-alias rewrite changed an untouched or overridden exception bit");
+                }
+            }
+        }
+    };
+    require(find("latchedInst.exceptionVec_0") && !find("csBundle.exceptionVec_0_0") && find("overridden"),
+            "array splitting did not retire the copied bit while preserving state and the override");
+    checkOutputs();
+    run("dead-code-elim");
+    run("alias-analysis");
+    run("dead-code-elim");
+    require(find("latchedInst.exceptionVec_0") && !find("csBundle.exceptionVec_0_0") && find("overridden"),
+            "decoder-alias rewrite did not retire the untouched copy while preserving the overridden bit");
+    require(graph.validateSemanticTree().empty() && graph.validateSemanticBindings().empty() &&
+                graph.validateUseLists().empty(), "decoder-alias rewrite left an inconsistent graph");
+    checkOutputs();
+}
+
 void sharedAliasChain()
 {
     Fixture f;
@@ -698,15 +759,23 @@ void stateArraySource()
 {
     Fixture f;
     auto& graph = f.graph;
+    const auto clock = f.input("clock", 1);
     auto arrayType = logic(16);
     arrayType.shape = {2};
+    const auto data = f.input("data", arrayType);
+    const auto enable = f.literal(1, "1'b1");
     const auto state = graph.createOperation(OperationKind::kRegister, graph.internSymbol("state"));
     setStateLogicalType(graph, state, arrayType);
     setStateInitSpec(graph, state, {{InitKind::Constant, "16'h1234"}});
     const auto read = f.compute(OperationKind::kRegisterReadPort, arrayType, {});
     const auto readOp = graph.valueDef(read);
     graph.setAttr(readOp, "regSymbol", std::string("state"));
-    const auto stateNode = graph.addSemanticNode({0, f.root, "state", {state, readOp}, {read}});
+    const auto writer = graph.createOperation(OperationKind::kRegisterWritePort);
+    for (const auto value : {enable, data, clock}) graph.addOperand(writer, value);
+    graph.setAttr(writer, "regSymbol", std::string("state"));
+    graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge"});
+    graph.assignWriterOrder(writer, "state");
+    const auto stateNode = graph.addSemanticNode({0, f.root, "state", {state, readOp, writer}, {read}});
     const auto whole = f.compute(OperationKind::kAssign, arrayType, {read});
     const auto wholeNode = f.own("whole", whole);
     graph.addSemanticBoundaryUse({stateNode, wholeNode, read, graph.valueDef(whole), 0, "data"});
@@ -715,22 +784,35 @@ void stateArraySource()
     const auto scalarNode = f.own("scalar", scalar);
     graph.addSemanticBoundaryUse({stateNode, scalarNode, read, graph.valueDef(scalar), 0, "data"});
     const auto wholeOut = f.compute(OperationKind::kSliceArray, logic(8), {whole, index});
+    const auto wholeOutNode = f.own("whole_out", wholeOut);
+    const auto wholeOutOp = graph.valueDef(wholeOut);
+    graph.addSemanticBoundaryUse({wholeNode, wholeOutNode, whole, wholeOutOp, 0, "data"});
     const auto scalarOut = f.compute(OperationKind::kNot, logic(8), {scalar});
     const auto scalarOutNode = f.own("scalar_out", scalarOut);
     graph.addSemanticBoundaryUse({scalarNode, scalarOutNode, scalar, graph.valueDef(scalarOut), 0, "data"});
     graph.bindOutputPort("whole_out", wholeOut);
     graph.bindOutputPort("scalar_out", scalarOut);
     f.run("grh.verify");
+    const auto stateBefore = graph.semanticNodeState(stateNode);
     f.run("alias-analysis");
-    require(graph.semanticTree()->contains(stateNode) && graph.semanticTree()->contains(wholeNode) &&
+    require(graph.semanticNodeState(stateNode) == stateBefore && !graph.semanticTree()->contains(wholeNode) &&
                 !graph.semanticTree()->contains(scalarNode),
-            "array target accepted a state source or scalar target rejected it");
-    require(graph.opOperands(graph.valueDef(wholeOut))[0] == whole,
-            "retained array assignment did not stay at the consumer");
-    grhsim_test::Oracle oracle(graph);
-    const auto actual = oracle.eval({});
-    require(output(actual, "whole_out") == 0x12 && output(actual, "scalar_out") == 0xed,
-            "state reference substitution changed initialized values");
+            "array aliases failed to retire while preserving the register source");
+    require(graph.opOperands(wholeOutOp)[0] == read &&
+                graph.semanticBoundaryUsesForNode(wholeOutNode) ==
+                    std::vector<SemanticBoundaryUse>{{stateNode, wholeOutNode, read, wholeOutOp, 0, "data"}},
+            "whole-array alias lost the named register dependency");
+    const auto checkOutputs = [&] {
+        grhsim_test::Oracle oracle(graph);
+        const auto before = oracle.eval({{"clock", 0}, {"data", 0xfefe}});
+        const auto after = oracle.eval({{"clock", 1}, {"data", 0xfefe}});
+        require(output(before, "whole_out") == 0x12 && output(before, "scalar_out") == 0xed &&
+                    output(after, "whole_out") == 0xfe && output(after, "scalar_out") == 1,
+                "state reference substitution changed initialized or latched values");
+    };
+    checkOutputs();
+    f.run("dead-code-elim");
+    checkOutputs();
 }
 
 void directRegisterReadAliases()
@@ -799,6 +881,273 @@ void directRegisterReadAliases()
     const auto actual = oracle.eval({{"index", 0}});
     require(output(actual, "out") == 0xed && output(actual, "scalar_out") == 0xa5,
             "direct register read alias changed initialized values");
+}
+
+void assignmentFromSharedRegisterRead()
+{
+    enum class PortAlias { Retirable, Unresolved, Protected };
+    for (const auto port : {PortAlias::Retirable, PortAlias::Unresolved, PortAlias::Protected}) {
+        Fixture f;
+        auto& graph = f.graph;
+        const auto storage = graph.createOperation(OperationKind::kRegister, graph.internSymbol("state"));
+        setStateLogicalType(graph, storage, logic(8));
+        setStateInitSpec(graph, storage, {{InitKind::Constant, "8'h5a"}});
+        const auto read = f.compute(OperationKind::kRegisterReadPort, logic(8), {});
+        const auto readOp = graph.valueDef(read);
+        graph.setAttr(readOp, "regSymbol", std::string("state"));
+        const auto state = f.own("state", read);
+        graph.addOpSemanticIds(storage, std::span(&state, 1));
+        const auto portAlias = f.own("port_alias", read);
+        if (port != PortAlias::Unresolved) graph.addSemanticBoundaryUse({state, portAlias, read});
+        if (port == PortAlias::Protected)
+            graph.setMetadata("firrtl.externalInstanceSemanticPortNodes", std::vector<int64_t>{portAlias});
+
+        const auto copy = f.compute(OperationKind::kAssign, logic(8), {read});
+        const auto alias = f.own("alias", copy);
+        const auto out = f.compute(OperationKind::kNot, logic(8), {copy});
+        const auto outNode = f.own("out", out);
+        const auto outOp = graph.valueDef(out);
+        graph.addSemanticBoundaryUse({alias, outNode, copy, outOp, 0, "data"});
+        graph.bindOutputPort("out", out);
+
+        f.run("alias-analysis");
+        require(graph.semanticTree()->contains(state), "shared read lost its state owner");
+        if (port == PortAlias::Retirable) {
+            require(!graph.semanticTree()->contains(alias) && !graph.semanticTree()->contains(portAlias) &&
+                        graph.opOperands(outOp)[0] == read &&
+                        graph.semanticBoundaryUsesForNode(outNode) ==
+                            std::vector<SemanticBoundaryUse>{{state, outNode, read, outOp, 0, "data"}},
+                    "alias of a shared read did not forward to the proven register");
+        } else {
+            require(graph.semanticTree()->contains(alias) && graph.semanticTree()->contains(portAlias),
+                    "alias of a read with a retained co-owner was retired");
+        }
+        f.run("dead-code-elim");
+        grhsim_test::Oracle oracle(graph);
+        require(output(oracle.eval({}), "out") == 0xa5,
+                "alias of a shared read changed its output");
+    }
+}
+
+void assignmentOwningRegisterRead()
+{
+    for (const bool ownsStorage : {true, false}) {
+        Fixture f;
+        auto& graph = f.graph;
+        const auto storage = graph.createOperation(OperationKind::kRegister, graph.internSymbol("state"));
+        setStateLogicalType(graph, storage, logic(8));
+        setStateInitSpec(graph, storage, {{InitKind::Constant, "8'h5a"}});
+        const auto read = f.compute(OperationKind::kRegisterReadPort, logic(8), {});
+        const auto readOp = graph.valueDef(read);
+        graph.setAttr(readOp, "regSymbol", std::string("state"));
+        const auto state = graph.addSemanticNode({0, f.root, "state",
+            ownsStorage ? std::vector<OperationId>{storage} : std::vector<OperationId>{}, {read}});
+        if (!ownsStorage) graph.addSemanticNode({0, f.root, "storage_owner", {storage}, {}});
+        const auto copy = f.compute(OperationKind::kAssign, logic(8), {read});
+        const auto copyOp = graph.valueDef(copy);
+        const auto alias = graph.addSemanticNode({0, f.root, "alias", {readOp, copyOp}, {copy}});
+        const auto out = f.compute(OperationKind::kNot, logic(8), {copy});
+        const auto outNode = f.own("out", out);
+        const auto outOp = graph.valueDef(out);
+        graph.addSemanticBoundaryUse({alias, outNode, copy, outOp, 0, "data"});
+        graph.bindOutputPort("out", out);
+
+        f.run("alias-analysis");
+        require(graph.semanticTree()->contains(state), "register read source was retired");
+        const auto readOwners = graph.opSemanticIds(readOp);
+        require(readOwners.size() == 1 && readOwners.front() == (ownsStorage ? state : alias),
+                "register read operation ownership does not follow its proven storage");
+        if (ownsStorage) {
+            require(!graph.semanticTree()->contains(alias) && graph.opOperands(outOp)[0] == read &&
+                        graph.semanticBoundaryUsesForNode(outNode) ==
+                            std::vector<SemanticBoundaryUse>{{state, outNode, read, outOp, 0, "data"}},
+                    "retiring the alias did not forward the consumer to the register read");
+        } else {
+            require(graph.semanticTree()->contains(alias) && graph.opOperands(outOp)[0] == copy,
+                    "retired an assignment whose RHS source does not own the register declaration");
+        }
+        f.run("dead-code-elim");
+        grhsim_test::Oracle oracle(graph);
+        require(output(oracle.eval({}), "out") == 0xa5,
+                "transferring register read ownership changed its output");
+    }
+}
+
+void packedMuxElementAliases()
+{
+    Fixture f;
+    auto& graph = f.graph;
+    auto vectorType = logic(16);
+    vectorType.shape = {2};
+    auto packedType = logic(32);
+    packedType.shape = {2, 2};
+    const auto select = f.input("select", 1);
+    const auto left = f.input("left", vectorType);
+    const auto right = f.input("right", vectorType);
+    const auto lane = f.compute(OperationKind::kMux, vectorType, {select, left, right});
+    const auto laneNode = f.own("lane", lane);
+    const auto upper = f.compute(OperationKind::kAssign, logic(16), {lane});
+    const auto packed = f.compute(OperationKind::kConcat, logic(32), {upper, f.literal(16, "16'h995a")});
+    const auto packedUpper = f.compute(OperationKind::kSliceStatic, logic(8), {packed});
+    graph.setAttr(graph.valueDef(packedUpper), "sliceStart", int64_t{24});
+    graph.setAttr(graph.valueDef(packedUpper), "sliceEnd", int64_t{31});
+    const auto packedLower = f.compute(OperationKind::kSliceStatic, logic(24), {packed});
+    graph.setAttr(graph.valueDef(packedLower), "sliceStart", int64_t{0});
+    graph.setAttr(graph.valueDef(packedLower), "sliceEnd", int64_t{23});
+    const auto rebuilt = f.compute(OperationKind::kConcat, logic(32), {packedUpper, packedLower});
+    const auto array = f.compute(OperationKind::kAssign, packedType, {rebuilt});
+    for (const bool hasBoundary : {true, false}) {
+        const int64_t low = hasBoundary ? 24 : 16;
+        const auto element = f.compute(OperationKind::kSliceStatic, logic(8), {array});
+        const auto slice = graph.valueDef(element);
+        graph.setAttr(slice, "sliceStart", low);
+        graph.setAttr(slice, "sliceEnd", low + 7);
+        const auto elementNode = graph.addSemanticNode({0, f.root,
+            hasBoundary ? "proven" : "unproven", {slice}, {element}});
+        if (hasBoundary) graph.addSemanticBoundaryUse({laneNode, elementNode, lane});
+        const auto inverse = f.compute(OperationKind::kNot, logic(8), {element});
+        const auto inverseNode = f.own(hasBoundary ? "out_hi" : "out_lo", inverse);
+        graph.addSemanticBoundaryUse({elementNode, inverseNode, element, graph.valueDef(inverse), 0, "data"});
+        graph.bindOutputPort(hasBoundary ? "hi" : "lo", inverse);
+    }
+    const auto* tree = graph.semanticTree();
+    const auto proven = tree->findNode(f.root, "proven");
+    const auto unproven = tree->findNode(f.root, "unproven");
+    const auto inverse = tree->findNode(f.root, "out_hi");
+    const auto slice = graph.semanticNodeOperations(proven).front();
+    const auto checkOutputs = [&] {
+        grhsim_test::Oracle oracle(graph);
+        const auto first = oracle.eval({{"select", 1}, {"left", 0x8106}, {"right", 0xa549}});
+        const auto second = oracle.eval({{"select", 0}, {"left", 0x8106}, {"right", 0xa549}});
+        require(output(first, "hi") == 0x7e && output(first, "lo") == 0xf9 &&
+                    output(second, "hi") == 0x5a && output(second, "lo") == 0xb6,
+                "packed mux element alias changed its output");
+    };
+    checkOutputs();
+    f.run("alias-analysis");
+    require(!tree->contains(proven) && tree->contains(unproven) && tree->contains(laneNode) &&
+                graph.opOperands(slice).front() == lane &&
+                graph.semanticBoundaryUsesForNode(inverse) ==
+                    std::vector<SemanticBoundaryUse>{{laneNode, inverse, lane, slice, 0, "data"}},
+            "packed mux element alias did not preserve the indexed source and consumer");
+    f.run("dead-code-elim");
+    checkOutputs();
+}
+
+void wrappedRegisterArrayReadAliases()
+{
+    Fixture f;
+    auto& graph = f.graph;
+    auto arrayType = logic(16);
+    arrayType.shape = {2};
+    const auto storage = graph.createOperation(OperationKind::kRegister, graph.internSymbol("storage"));
+    setStateLogicalType(graph, storage, arrayType);
+    setStateInitSpec(graph, storage, {{InitKind::Constant, "16'h1234"}});
+    const auto storageNode = graph.addSemanticNode({0, f.root, "storage", {storage}, {}});
+    const auto constant = f.literal(1, "1'b1");
+    const auto dynamic = f.input("index", 1);
+    const auto dynamicNode = f.own("index", dynamic);
+    constexpr auto noOperand = std::numeric_limits<uint32_t>::max();
+
+    struct ReadCase {
+        ValueId read;
+        OperationId readOp;
+        ValueId alias;
+        SemanticId name;
+        OperationId consumer;
+        SemanticId output;
+    };
+    const auto makeAlias = [&](const std::string& name, ValueId index) {
+        const auto read = f.compute(OperationKind::kRegisterReadArrayPort, logic(8), {index});
+        const auto readOp = graph.valueDef(read);
+        graph.setAttr(readOp, "regSymbol", std::string("storage"));
+        const auto alias = f.compute(OperationKind::kAssign, logic(8), {read});
+        const auto aliasNode = f.own(name.c_str(), alias);
+        graph.setOpSemanticIds(readOp, std::span(&aliasNode, 1));
+        graph.addSemanticBoundaryUse({storageNode, aliasNode, read, readOp, noOperand, "data"});
+        if (index == dynamic)
+            graph.addSemanticBoundaryUse({dynamicNode, aliasNode, dynamic, readOp, 0, "data"});
+        const auto value = f.compute(OperationKind::kNot, logic(8), {alias});
+        const auto outOp = graph.valueDef(value);
+        const auto outName = name + "_out";
+        const auto outNode = f.own(outName.c_str(), value);
+        graph.addSemanticBoundaryUse({aliasNode, outNode, alias, outOp, 0, "data"});
+        graph.bindOutputPort(outName, value);
+        return ReadCase{read, readOp, alias, aliasNode, outOp, outNode};
+    };
+    const auto fixed = makeAlias("fixed", constant);
+    const auto variable = makeAlias("variable", dynamic);
+    f.run("grh.verify");
+    f.run("alias-analysis");
+    require(!graph.semanticTree()->contains(fixed.name) && graph.semanticTree()->contains(variable.name) &&
+                graph.semanticTree()->contains(storageNode), "wrapped register read did not preserve the indexed alias distinction");
+    require(graph.opOperands(fixed.readOp).front() == constant &&
+                graph.semanticBoundaryUsesForNode(fixed.output) ==
+                    std::vector<SemanticBoundaryUse>{{storageNode, fixed.output, fixed.read, fixed.readOp, noOperand, "data"}} &&
+                graph.opOperands(variable.consumer).front() == variable.alias,
+            "wrapped register read lost its index, source or consumer");
+    f.run("dead-code-elim");
+    f.run("grh.verify");
+    grhsim_test::Oracle oracle(graph);
+    const auto low = oracle.eval({{"index", 0}});
+    const auto high = oracle.eval({{"index", 1}});
+    require(output(low, "fixed_out") == 0xed && output(high, "fixed_out") == 0xed &&
+                output(low, "variable_out") == 0xcb && output(high, "variable_out") == 0xed,
+            "wrapped register read changed the selected register value");
+}
+
+void packedRegisterArrayElementAlias()
+{
+    Fixture f;
+    auto& graph = f.graph;
+    auto arrayType = logic(32);
+    arrayType.shape = {2, 2};
+    const auto storage = graph.createOperation(OperationKind::kRegister, graph.internSymbol("storage"));
+    setStateLogicalType(graph, storage, arrayType);
+    setStateInitSpec(graph, storage, {{InitKind::Constant, "32'h12345678"}});
+    const auto state = graph.addSemanticNode({0, f.root, "storage", {storage}, {}});
+    const auto index = f.literal(1, "1'b1");
+    auto subarrayType = logic(16);
+    subarrayType.shape = {2};
+    const auto read = f.compute(OperationKind::kRegisterReadArrayPort, subarrayType, {index});
+    const auto readOp = graph.valueDef(read);
+    graph.setAttr(readOp, "regSymbol", std::string("storage"));
+    constexpr auto noOperand = std::numeric_limits<uint32_t>::max();
+
+    const auto select = [&](const char* name, int64_t start) {
+        const auto value = f.compute(OperationKind::kSliceStatic, logic(8), {read});
+        const auto slice = graph.valueDef(value);
+        graph.setAttr(slice, "sliceStart", start);
+        graph.setAttr(slice, "sliceEnd", start + 7);
+        const auto node = f.own(name, value);
+        graph.addSemanticBoundaryUse({state, node, read, readOp, noOperand, "data"});
+        return std::pair{value, node};
+    };
+    const auto [member, memberNode] = select("member", 8);
+    const auto [crossing, crossingNode] = select("crossing", 4);
+    const std::array<SemanticId, 2> readOwners{memberNode, crossingNode};
+    graph.setOpSemanticIds(readOp, readOwners);
+    const auto memberOut = f.compute(OperationKind::kNot, logic(8), {member});
+    const auto memberOutOp = graph.valueDef(memberOut);
+    const auto memberOutNode = f.own("member_out", memberOut);
+    graph.addSemanticBoundaryUse({memberNode, memberOutNode, member, memberOutOp, 0, "data"});
+    graph.bindOutputPort("member_out", memberOut);
+    graph.bindOutputPort("crossing_out", f.compute(OperationKind::kNot, logic(8), {crossing}));
+
+    f.run("grh.verify");
+    f.run("alias-analysis");
+    require(!graph.semanticTree()->contains(memberNode) && graph.semanticTree()->contains(crossingNode) &&
+                graph.semanticTree()->contains(state), "only the aligned register array element should retire");
+    require(graph.opOperands(memberOutOp).front() == member && graph.opOperands(readOp).front() == index &&
+                graph.semanticBoundaryUsesForNode(memberOutNode) ==
+                    std::vector<SemanticBoundaryUse>{{state, memberOutNode, read, readOp, noOperand, "data"}},
+            "register array element alias lost its packed selection or state dependency");
+    f.run("dead-code-elim");
+    f.run("grh.verify");
+    grhsim_test::Oracle oracle(graph);
+    const auto actual = oracle.eval({});
+    require(output(actual, "member_out") == 0xed && output(actual, "crossing_out") == 0xdc,
+            "register array element alias changed the selected bits");
 }
 
 void combinationalArrayWithRegisterRead()
@@ -925,11 +1274,17 @@ int main()
         retainedAliasSourceReference();
         externalPortIdentity();
         operationOnlyAliasNode();
+        decoderArrayAliases();
         sharedAliasChain();
         portOwnerWithAlias();
         indexedAliasChain();
         stateArraySource();
         directRegisterReadAliases();
+        assignmentFromSharedRegisterRead();
+        assignmentOwningRegisterRead();
+        packedMuxElementAliases();
+        wrappedRegisterArrayReadAliases();
+        packedRegisterArrayElementAlias();
         combinationalArrayWithRegisterRead();
         signedConsumerType();
     } catch (const std::exception& error) {

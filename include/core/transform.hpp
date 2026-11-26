@@ -492,6 +492,9 @@ namespace wolvrix::lib::transform
         // flatten receipt. This does not enable compaction itself; the normal
         // ingest/pre-flatten endpoint leaves this preparation disabled.
         bool prepareFlattenSources = false;
+        // Called at the serial native timing boundaries. The start event has
+        // no duration and the end event carries the native pass wall time.
+        std::function<void(std::optional<double>)> passTimingSink;
     };
 
     struct PassStageResult

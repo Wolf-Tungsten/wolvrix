@@ -1,0 +1,48 @@
+#ifndef WOLVRIX_TRANSFORM_COMMON_EXPR_ARRAY_HPP
+#define WOLVRIX_TRANSFORM_COMMON_EXPR_ARRAY_HPP
+
+#include "core/grh.hpp"
+
+namespace wolvrix::lib::transform::detail {
+
+// FIRRTL packs the lanes of an array into a scalar concat and then restores
+// the array type. Repeated operands count as distinct consumers only when
+// they occupy different whole lanes in that array.
+inline bool hasRepeatedArrayLanes(const grh::Graph& graph, grh::ValueId value)
+{
+    const auto width = graph.valueWidth(value);
+    if (width <= 0) return false;
+    for (const auto& use : graph.valueUsers(value)) {
+        if (graph.opKind(use.operation) != grh::OperationKind::kConcat) continue;
+        const auto packed = graph.opResults(use.operation);
+        if (packed.size() != 1) continue;
+        bool formsArray = false;
+        for (const auto& next : graph.valueUsers(packed.front())) {
+            if (graph.opKind(next.operation) != grh::OperationKind::kAssign || next.operandIndex != 0 ||
+                graph.opOperands(next.operation).size() != 1) continue;
+            const auto results = graph.opResults(next.operation);
+            if (results.size() != 1 || graph.valueUsers(results.front()).empty()) continue;
+            const auto type = graph.valueLogicalType(results.front());
+            if (!type.shape.empty() && type.width == graph.valueWidth(packed.front()) && type.leafWidth() == width) {
+                formsArray = true;
+                break;
+            }
+        }
+        if (!formsArray) continue;
+        const auto operands = graph.opOperands(use.operation);
+        bool found = false;
+        int64_t offset = 0;
+        for (auto it = operands.rbegin(); it != operands.rend(); ++it) {
+            if (*it == value && offset % width == 0) {
+                if (found) return true;
+                found = true;
+            }
+            offset += graph.valueWidth(*it);
+        }
+    }
+    return false;
+}
+
+} // namespace wolvrix::lib::transform::detail
+
+#endif

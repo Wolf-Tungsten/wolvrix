@@ -90,6 +90,9 @@ void writeSemanticSnapshot(const Graph& graph, const std::filesystem::path& dire
 void writeSemanticRhsSignatures(const Graph& graph, const std::filesystem::path& directory,
                                 std::string_view stage, const std::filesystem::path& namesPath = {});
 
+// Native lowering provenance for the initial SemanticTree inventory.
+void writeSemanticNodeOrigins(const Graph& graph, const std::filesystem::path& path);
+
 // The graph outlives the session. Destruction without finish leaves no success footer.
 class SemanticNodeExchange final : public SemanticExchangeObserver {
 public:

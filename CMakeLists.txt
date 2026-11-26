@@ -554,6 +554,12 @@ foreach(pass IN ITEMS alias-analysis pattern-detect common-expr)
     register_test_exe(transform-f34-${pass})
 endforeach()
 
+target_compile_definitions(transform-f34-alias-analysis PRIVATE
+    WOLVRIX_F35_DECODER_ALIAS_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f35-decoder-array-alias.fir")
+target_compile_definitions(transform-f34-common-expr PRIVATE
+    WOLVRIX_F34_ARRAY_READ_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f34-common-expr-array-read.fir"
+    WOLVRIX_F35_ARRAY_BOUNDARY_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/f35-common-expr-array-boundary.fir")
+
 # core: toposort
 add_executable(core-toposort
     tests/core/test_toposort.cpp

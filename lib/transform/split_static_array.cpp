@@ -6,6 +6,7 @@
 #include "core/state.hpp"
 #include "transform/node_evolution.hpp"
 #include "ingest/node_attributes.hpp"
+#include "common_expr_order.hpp"
 #include "constant_index.hpp"
 #include "slang/numeric/SVInt.h"
 #include "slang/util/FlatMap.h"
@@ -769,6 +770,168 @@ namespace wolvrix::lib::transform
                 return !retired.empty();
             }
 
+            bool forwardPackedScalarAliases()
+            {
+                const auto &tree = *graph_.semanticTree();
+                slang::flat_hash_set<SemanticId> portNodes;
+                for (const auto key : {"firrtl.semanticPortNodes", "firrtl.externalInstanceSemanticPortNodes"})
+                    if (const auto ports = graph_.metadata(key))
+                        if (const auto *ids = std::get_if<std::vector<int64_t>>(&*ports))
+                            for (const auto id : *ids)
+                                if (id > 0 && std::in_range<SemanticId>(id))
+                                    portNodes.insert(static_cast<SemanticId>(id));
+
+                struct Alias { SemanticId node, source; ValueId value, input; };
+                std::vector<Alias> aliases;
+                for (const auto &[parent, children] : members_) {
+                    if (portNodes.contains(parent) || boundNodes_.contains(parent)) continue;
+                    for (const auto node : children) {
+                        if (!tree.contains(node) || portNodes.contains(node)) continue;
+                        const auto anchors = tree.anchors(node);
+                        if (anchors.size() != 1 || tree.operations(node).size() < 2) continue;
+                        const auto ref = *anchors.begin();
+                        const ValueId value{ref.index, ref.generation, graph_.id()};
+                        if (graph_.valueWidth(value) != 1 || graph_.valueType(value) != ValueType::Logic ||
+                            !graph_.valueShape(value).empty() || graph_.valueIsInput(value) ||
+                            graph_.valueIsOutput(value) || graph_.valueIsInout(value) ||
+                            graph_.valueSemanticIds(value).size() != 1 ||
+                            !graph_.semanticBindingsForNode(node).empty() ||
+                            !graph_.semanticBindingsForValue(value).empty()) continue;
+                        const auto assignment = graph_.valueDef(value);
+                        if (!assignment || graph_.opKind(assignment) != OperationKind::kAssign) continue;
+                        const auto operands = graph_.opOperands(assignment);
+                        const auto assignmentOwners = graph_.opSemanticIds(assignment);
+                        if (operands.size() != 1 || assignmentOwners.size() != 1 || assignmentOwners.front() != node ||
+                            !graph_.sameValueType(value, operands.front())) continue;
+                        const auto input = operands.front();
+                        const auto read = graph_.valueDef(input);
+                        const auto owners = graph_.valueSemanticIds(input);
+                        if (!read || graph_.opKind(read) != OperationKind::kRegisterReadPort ||
+                            owners.size() != 1 || owners.front() == node) continue;
+                        const auto source = owners.front();
+                        const auto readOwners = graph_.opSemanticIds(read);
+                        if (std::find(readOwners.begin(), readOwners.end(), source) == readOwners.end()) continue;
+
+                        // The extra owned operations reconstruct a shared
+                        // array. A private computation or state/effect role
+                        // cannot be discarded with the scalar forwarding name.
+                        const auto operations = tree.operations(node);
+                        if (!std::all_of(operations.begin(), operations.end(), [&](auto member) {
+                            const OperationId operation{member.index, member.generation, graph_.id()};
+                            if (operation == assignment) return true;
+                            const auto kind = graph_.opKind(operation);
+                            return graph_.opSemanticIds(operation).size() > 1 &&
+                                (kind == OperationKind::kAssign || kind == OperationKind::kArrayCreate ||
+                                 kind == OperationKind::kConcat);
+                        })) continue;
+                        const auto edges = graph_.semanticBoundaryUses();
+                        const auto incoming = graph_.semanticBoundaryUseIndicesForNode(node);
+                        const auto outgoing = graph_.semanticBoundaryUseIndicesForSource(node);
+                        if (!std::all_of(incoming.begin(), incoming.end(), [&](std::size_t row) {
+                            const auto &use = edges[row];
+                            return use.kind == "data" && ((use.user != assignment && use.value != input) ||
+                                (use.source == source && use.value == input && use.operandIndex == 0));
+                        }) || !std::all_of(outgoing.begin(), outgoing.end(), [&](std::size_t row) {
+                            const auto &use = edges[row];
+                            return use.kind == "data" && use.value == value &&
+                                (!use.user || use.operandIndex < graph_.opOperands(use.user).size()) &&
+                                use.target != source && use.target != node;
+                        })) continue;
+                        aliases.push_back({node, source, value, input});
+                    }
+                }
+                if (aliases.empty()) return false;
+                slang::flat_hash_set<SemanticId> candidates;
+                for (const auto &alias : aliases) candidates.insert(alias.node);
+                slang::flat_hash_set<SemanticId> retain;
+                slang::flat_hash_set<OperationId, wolvrix::lib::grh::OperationIdHash> checked;
+                struct PackingOwners { OperationId operation; std::vector<SemanticId> consumers; };
+                std::vector<PackingOwners> packingOwners;
+                slang::flat_hash_set<OperationId, wolvrix::lib::grh::OperationIdHash> deadPacking;
+                const auto consumerOwners = [&](OperationId root) -> std::optional<std::vector<SemanticId>> {
+                    if (deadPacking.contains(root)) return std::vector<SemanticId>{};
+                    std::vector<SemanticId> result;
+                    slang::flat_hash_set<OperationId, wolvrix::lib::grh::OperationIdHash> visited;
+                    slang::SmallVector<OperationId, 16> pending{root};
+                    std::size_t remaining = 4096;
+                    while (!pending.empty()) {
+                        const auto operation = pending.back();
+                        pending.pop_back();
+                        if (remaining-- == 0) return std::nullopt;
+                        if (!visited.insert(operation).second) continue;
+                        const auto addOwner = [&](SemanticId owner) {
+                            if (!candidates.contains(owner)) result.push_back(owner);
+                        };
+                        const auto first = result.size();
+                        for (const auto owner : graph_.opSemanticIds(operation)) addOwner(owner);
+                        const auto values = graph_.opResults(operation);
+                        for (const auto value : values)
+                            for (const auto owner : graph_.valueSemanticIds(value)) addOwner(owner);
+                        if (result.size() != first) continue;
+                        if (values.size() != 1 || !isScaffold(graph_.opKind(operation)) ||
+                            operationEffect(graph_, operation) != grh::OpEffect::Pure) return std::nullopt;
+                        const auto value = values.front();
+                        if (graph_.valueIsInput(value) || graph_.valueIsOutput(value) ||
+                            graph_.valueIsInout(value) || !graph_.semanticBindingsForValue(value).empty())
+                            return std::nullopt;
+                        const auto &users = graph_.valueUsers(value);
+                        if (users.size() > remaining || pending.size() > remaining - users.size())
+                            return std::nullopt;
+                        for (const auto &user : users)
+                            pending.push_back(user.operation);
+                    }
+                    if (result.empty()) {
+                        // A pure reconstruction with no observable consumers
+                        // can lose its owners and be removed by the next DCE.
+                        if (std::none_of(visited.begin(), visited.end(), [&](OperationId op) {
+                            return graph_.valueUsers(graph_.opResults(op).front()).empty();
+                        })) return std::nullopt;
+                        deadPacking.insert(visited.begin(), visited.end());
+                    }
+                    std::sort(result.begin(), result.end());
+                    result.erase(std::unique(result.begin(), result.end()), result.end());
+                    return result;
+                };
+                for (const auto &alias : aliases)
+                    for (const auto member : tree.operations(alias.node)) {
+                        const OperationId operation{member.index, member.generation, graph_.id()};
+                        if (operation == graph_.valueDef(alias.value) || !checked.insert(operation).second) continue;
+                        const auto owners = graph_.opSemanticIds(operation);
+                        if (!std::all_of(owners.begin(), owners.end(), [&](SemanticId owner) {
+                            return candidates.contains(owner);
+                        })) continue;
+                        auto consumers = consumerOwners(operation);
+                        if (!consumers) retain.insert(owners.begin(), owners.end());
+                        else if (!consumers->empty()) packingOwners.push_back({operation, std::move(*consumers)});
+                    }
+                std::erase_if(aliases, [&](const Alias &alias) { return retain.contains(alias.node); });
+                if (aliases.empty()) return false;
+                for (const auto &packing : packingOwners) {
+                    const auto owners = graph_.opSemanticIds(packing.operation);
+                    if (std::none_of(owners.begin(), owners.end(), [&](SemanticId owner) { return retain.contains(owner); }))
+                        graph_.updateOpSemanticIds(packing.operation, {}, packing.consumers);
+                }
+                std::sort(aliases.begin(), aliases.end(), [](const Alias &a, const Alias &b) { return a.node < b.node; });
+                std::vector<SemanticId> retired;
+                retired.reserve(aliases.size());
+                for (const auto &alias : aliases) {
+                    const auto rows = graph_.semanticBoundaryUseIndicesForSource(alias.node);
+                    const slang::SmallVector<std::size_t, 4> outgoing(rows.begin(), rows.end());
+                    for (const auto row : outgoing) {
+                        auto use = graph_.semanticBoundaryUses()[row];
+                        use.source = alias.source;
+                        graph_.addSemanticBoundaryUse(std::move(use));
+                    }
+                    retired.push_back(alias.node);
+                }
+                // Keep shared operations available through their remaining
+                // owners. Remove the names before forwarding their values.
+                graph_.replaceSemanticNodes(retired, {});
+                for (const auto &alias : aliases)
+                    graph_.replaceAllUses(alias.value, alias.input);
+                return true;
+            }
+
             bool cleanupScaffolds(bool final = false)
             {
                 auto pending = std::move(cleanupQueue_);
@@ -1217,6 +1380,93 @@ namespace wolvrix::lib::transform
                 return std::nullopt;
             }
             return SliceGeometry{*start, width};
+        }
+
+        bool splitIdentityAssignment(const Graph& graph, OperationId operation, SemanticId owner)
+        {
+            if (!operation || graph.opKind(operation) != OperationKind::kAssign) return false;
+            const auto operands = graph.opOperands(operation);
+            const auto results = graph.opResults(operation);
+            const auto owners = graph.opSemanticIds(operation);
+            if (operands.size() != 1 || results.size() != 1 || owners.size() != 1 ||
+                owners.front() != owner || !graph.sameValueType(operands.front(), results.front()) ||
+                graph.valueIsOutput(results.front()) || graph.valueIsInout(results.front())) return false;
+            for (const auto attribute : graph.opAttrRange(operation))
+                if (attribute.key() != kOriginModulesKey && !ingest::node::isAttribute(attribute.key()))
+                    return false;
+            return true;
+        }
+
+        bool normalizeConcatAnchors(Graph& graph)
+        {
+            auto* tree = graph.semanticTree();
+            if (!tree || !tree->namesFlattened() ||
+                !graph.metadata("firrtl.semanticNodePolicy")) return false;
+
+            struct Rewrite {
+                wolvrix::lib::grh::SemanticNodeState state;
+                ValueId previous;
+                ValueId replacement;
+            };
+            std::vector<Rewrite> rewrites;
+            for (const auto node : tree->nodeIds()) {
+                auto state = graph.semanticNodeState(node);
+                if (state.anchors.size() != 1 || state.operations.empty()) continue;
+                const auto previous = state.anchors.front();
+                const auto type = graph.valueLogicalType(previous);
+                if (type.kind != ValueType::Logic || !type.shape.empty() ||
+                    graph.valueIsInput(previous) || graph.valueIsOutput(previous) ||
+                    graph.valueIsInout(previous)) continue;
+
+                ValueId current = previous;
+                std::vector<OperationId> aliases;
+                OperationId concat;
+                while (const auto producer = graph.valueDef(current)) {
+                    if (graph.opKind(producer) == OperationKind::kConcat) {
+                        const auto results = graph.opResults(producer);
+                        const auto owners = graph.opSemanticIds(producer);
+                        if (results.size() == 1 && results.front() == current &&
+                            owners.size() == 1 && owners.front() == node &&
+                            graph.valueLogicalType(current) == type)
+                            concat = producer;
+                        break;
+                    }
+                    if (!splitIdentityAssignment(graph, producer, node)) break;
+                    aliases.push_back(producer);
+                    current = graph.opOperands(producer).front();
+                }
+                if (!concat || aliases.empty()) continue;
+                bool complete = state.operations.size() == aliases.size() + 1 &&
+                    std::find(state.operations.begin(), state.operations.end(), concat) != state.operations.end();
+                for (const auto alias : aliases)
+                    complete = complete &&
+                        std::find(state.operations.begin(), state.operations.end(), alias) != state.operations.end();
+                if (!complete) continue;
+
+                const auto bindings = graph.semanticBindingsForNode(node);
+                if (!std::all_of(bindings.begin(), bindings.end(), [&](const auto& binding) {
+                    return binding.role == wolvrix::lib::grh::SemanticBindingRole::Value &&
+                        binding.value == previous && !binding.operation && binding.shape.empty() &&
+                        binding.projection.empty() && binding.sourceBitOffset == 0 &&
+                        binding.sourceBitWidth < 0;
+                })) continue;
+
+                state.operations = {concat};
+                state.anchors.front() = current;
+                graph.setAttr(concat, detail::kSplitConcatAnchor, true);
+                rewrites.push_back({std::move(state), previous, current});
+            }
+
+            for (auto& rewrite : rewrites) {
+                const auto node = rewrite.state.id;
+                auto bindings = graph.semanticBindingsForNode(node);
+                for (auto& binding : bindings) binding.value = rewrite.replacement;
+                graph.replaceSemanticBindingsForNode(node, bindings);
+                graph.replaceAllUses(rewrite.previous, rewrite.replacement);
+                graph.replaceSemanticNodes(std::span(&node, 1),
+                    std::span<const wolvrix::lib::grh::SemanticNodeState>(&rewrite.state, 1));
+            }
+            return !rewrites.empty();
         }
 
         struct StaticArrayProjection
@@ -2828,7 +3078,6 @@ namespace wolvrix::lib::transform
                     graph_.setOpSrcLoc(op, *location);
                 }
                 mergeRewriteMetadata(graph_, op, sourceOp, producer, projection_.empty());
-
                 if (!projection_.empty()) {
                     graph_.setOpSemanticIds(op, projection_);
                 }
@@ -4094,6 +4343,7 @@ namespace wolvrix::lib::transform
                     nodeTrace = std::make_unique<SemanticNodeEvolution>(*graph, path, id(), options_.traceInputSha256, true);
                     if (!path.empty()) result.artifacts.push_back(path);
                 }
+                const auto originalNodeCapacity = graph->semanticTree() ? graph->semanticTree()->nodeCapacity() : 0;
                 SemanticArrayNodes nodes(*graph, nodeTrace.get());
                 GraphSplitter splitter(*graph, stats_, nodes, keepDeclaredSymbols(), trace.get());
                 // Decide named combinational dependencies before state families
@@ -4135,8 +4385,17 @@ namespace wolvrix::lib::transform
                 changed = nodes.cleanupScaffolds(true) || changed;
                 if (graph->semanticTree())
                     changed = nodes.finishIndexedReads(keepDeclaredSymbols()) || changed;
+                if (!keepDeclaredSymbols() && graph->semanticTree() && graph->semanticTree()->namesFlattened() &&
+                    graph->metadata("firrtl.semanticNodePolicy"))
+                    changed = nodes.forwardPackedScalarAliases() || changed;
                 nodes.commit();
                 writeSplitProgress("obsolete-packed-views-removed:done");
+                if (!keepDeclaredSymbols() && graph->semanticTree() && graph->semanticTree()->namesFlattened() &&
+                    graph->metadata("firrtl.semanticNodePolicy")) {
+                    changed = normalizeConcatAnchors(*graph) || changed;
+                    detail::recordCommonExprSourceOrder(*graph, originalNodeCapacity);
+                    changed = true;
+                }
                 writeSplitProgress("split-static-array:rewrites-done");
                 if (trace) trace->finish();
                 if (nodeTrace) {

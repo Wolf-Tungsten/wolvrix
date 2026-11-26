@@ -790,6 +790,55 @@ void constantNarrowedSliceReference()
             "AliasAnalysis did not retire the tail in favor of its named source");
 }
 
+void constantNamedNarrowedSliceChain()
+{
+    activeCase = "constantNamedNarrowedSliceChain";
+    Fixture f(true);
+    auto& graph = f.graph;
+    const auto input = f.input("in", f.type(8));
+    const auto source = f.op("source", OperationKind::kAdd, f.type(8),
+                             {f.constant("two", "8'd2"), f.constant("one", "8'd1")});
+    const auto slice = f.op("slice", OperationKind::kAssign, f.type(8), {source});
+    const auto first = f.op("first", OperationKind::kAssign, f.type(8), {slice});
+    const auto second = f.op("second", OperationKind::kAssign, f.type(8), {first});
+    const auto other = f.op("other", OperationKind::kAssign, f.type(8), {source});
+    const auto output = f.op("output", OperationKind::kXor, f.type(8), {second, input});
+    graph.bindOutputPort("out", output);
+    graph.setAttr(graph.valueDef(slice), kNarrowedSliceReference, true);
+    for (const auto& [target, value] : std::array{
+             std::pair{slice, source}, std::pair{first, slice},
+             std::pair{second, first}, std::pair{other, source}}) {
+        const auto sourceId = f.owners.at(value);
+        const auto targetId = f.owners.at(target);
+        const SemanticBoundaryUse use{sourceId, targetId, value, graph.valueDef(target), 0, "data"};
+        graph.replaceSemanticBoundaryUsesForNode(targetId, std::span(&use, 1));
+    }
+    const auto before = f.reference();
+    f.run(true);
+    f.expect(source, "8'd3");
+
+    transform::PassManager manager;
+    manager.options().keepDeclaredSymbols = false;
+    std::string error;
+    auto pass = transform::makePass("alias-analysis", {}, error);
+    require(bool(pass), error);
+    manager.addPass(std::move(pass));
+    manager.addPass(std::make_unique<transform::GrhVerifyPass>());
+    transform::PassDiagnostics diagnostics;
+    require(manager.run(f.design, diagnostics).success, "AliasAnalysis failed");
+    for (const auto value : {slice, first, second})
+        require(!graph.semanticTree()->contains(f.owners.at(value)),
+                "AliasAnalysis did not retire the narrowed-slice forwarding chain");
+    require(graph.semanticTree()->contains(f.owners.at(source)) &&
+            graph.semanticTree()->contains(f.owners.at(other)),
+            "AliasAnalysis retired a constant outside the narrowed-slice forwarding chain");
+    require(graph.opOperands(graph.valueDef(output))[0] == source, "forwarded consumer lost its source");
+    grhsim_test::Oracle original(*before.findGraph("top")), candidate(graph);
+    for (const uint64_t sample : {0u, 53u, 255u})
+        require(original.eval({{"in", sample}}).outputs == candidate.eval({{"in", sample}}).outputs,
+                "narrowed-slice forwarding changed an output");
+}
+
 int main()
 {
     try {
@@ -814,6 +863,7 @@ int main()
         deepDagAndFanout();
         constantNamedAssignment();
         constantNarrowedSliceReference();
+        constantNamedNarrowedSliceChain();
     } catch (const std::exception& error) {
         std::cerr << activeCase << ": " << error.what() << '\n';
         return 1;

@@ -208,14 +208,26 @@ circuit top :
 void checkMemoryNodes() {
     auto design = fixture("memory", R"FIR(FIRRTL version 6.0.0
 circuit top :
-  public module top :
+  module child :
     input clock : Clock
     input addr : UInt<2>
     output y : UInt<8>
     smem mem : UInt<8>[4]
     read mport r = mem[addr], clock
+    connect y, r
+  public module top :
+    input clock : Clock
+    input addr : UInt<2>
+    output y : UInt<8>
+    output z : UInt<8>
+    smem mem : UInt<8>[4]
+    read mport r = mem[addr], clock
     cmem emptyMemory : UInt<0>[2]
     connect y, r
+    inst sub of child
+    connect sub.clock, clock
+    connect sub.addr, addr
+    connect z, sub.y
 )FIR");
     const auto& top = *design.findGraph("top");
     const auto storage = nodeAt(top, {"top", "mem", "$storage"});
@@ -230,7 +242,34 @@ circuit top :
             top.semanticNodeAnchors(address).size() == 1 &&
             membersOfKind(top, addressNext, grh::OperationKind::kRegisterWritePort) == 1,
             "read-address pipeline current/next do not own their actual state implementation");
-    roundtrip(design);
+    const auto restored = roundtrip(design);
+    for (const bool globalPlan : {false, true}) {
+        auto flattened = restored.clone();
+        tx::HierFlattenOptions options;
+        options.useGlobalPlan = globalPlan;
+        require(node_test::run(flattened, std::make_unique<tx::HierFlattenPass>(options)),
+                "flatten failed for read-address Node naming");
+        const auto& flat = *flattened.findGraph("top");
+        const auto checkAddress = [&](std::vector<std::string> portPath) {
+            flatNode(flat, portPath);
+            portPath.push_back("$address");
+            const auto current = flatNode(flat, portPath);
+            portPath.back() += "$NEXT";
+            const auto next = flatNode(flat, portPath);
+            require(membersOfKind(flat, current, grh::OperationKind::kRegister) == 1 &&
+                    membersOfKind(flat, current, grh::OperationKind::kRegisterReadPort) == 1 &&
+                    membersOfKind(flat, next, grh::OperationKind::kRegisterWritePort) == 1,
+                    "flattened read address current/next names lost state members");
+            const auto boundary = flat.semanticBoundaryUsesForNode(current);
+            require(std::any_of(boundary.begin(), boundary.end(), [next](const auto& use) {
+                return use.source == next && use.kind == "state_update";
+            }), "flattened delayed address lost its state update boundary");
+        };
+        checkAddress({"r"});
+        checkAddress({"sub", "r"});
+        require(!flat.metadata("firrtl.semanticReadAddressNodes"), "flatten kept source read-address metadata");
+        roundtrip(flattened);
+    }
 
     auto aggregate = fixture("memory-aggregate", R"FIR(FIRRTL version 6.0.0
 circuit top :
@@ -259,6 +298,33 @@ circuit top :
         return owns(graph, op, a) && owns(graph, op, b);
     }), "shared read/write mode implementation is not shared by its actual port Nodes");
     roundtrip(aggregate);
+
+    auto scalar = fixture("memory-scalar-writer", R"FIR(FIRRTL version 6.0.0
+circuit top :
+  public module top :
+    input clock : Clock
+    input en : UInt<1>
+    input data : UInt<8>
+    output y : UInt<8>
+    cmem queue : {data : UInt<8>, empty : UInt<0>}[1]
+    when en :
+      infer mport w = queue[UInt<1>(0)], clock
+      connect w.data, data
+    infer mport r = queue[UInt<1>(0)], clock
+    connect y, r.data
+)FIR");
+    const auto& scalarGraph = *scalar.findGraph("top");
+    const auto scalarStorage = nodeAt(scalarGraph, {"top", "queue", "data"});
+    const auto scalarNext = nodeAt(scalarGraph, {"top", "queue", "data$NEXT"});
+    nodeAt(scalarGraph, {"top", "w", "empty"});
+    require(membersOfKind(scalarGraph, scalarStorage, grh::OperationKind::kRegister) == 1 &&
+            membersOfKind(scalarGraph, scalarNext, grh::OperationKind::kRegisterWriteMaskPort) == 1,
+            "scalar memory current and next names do not own the actual state members");
+    const auto boundary = scalarGraph.semanticBoundaryUsesForNode(scalarStorage);
+    require(std::any_of(boundary.begin(), boundary.end(), [&](const auto& use) {
+        return use.source == scalarNext && use.kind == "storage_write";
+    }), "scalar memory writer lost its storage boundary");
+    roundtrip(scalar);
 
     auto standard = fixture("memory-standard", R"FIR(FIRRTL version 6.0.0
 circuit top :

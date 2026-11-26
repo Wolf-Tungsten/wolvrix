@@ -18,6 +18,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -274,9 +275,99 @@ struct NamedReference {
     bool indexed = false;
 };
 
-NamedReference registerReadReference(const Graph& graph, SemanticId target, ValueId value, OperationId read)
+struct PackedArrayReference {
+    NamedReference reference;
+    int64_t offset = 0;
+};
+
+PackedArrayReference packedArrayReference(const Graph& graph, SemanticId target, ValueId anchor,
+                                          OperationId slice)
 {
-    if (!scalarLogic(graph, value) || graph.opResults(read).size() != 1) return {};
+    if (!scalarLogic(graph, anchor) || !graph.semanticBindingsForNode(target).empty() ||
+        !graph.semanticBindingsForValue(anchor).empty() || graph.opOperands(slice).size() != 1 ||
+        graph.valueSemanticIds(anchor).size() != 1)
+        return {};
+    const auto start = grhsim::attribute<int64_t>(graph, slice, "sliceStart");
+    const auto end = grhsim::attribute<int64_t>(graph, slice, "sliceEnd");
+    const auto width = graph.valueWidth(anchor);
+    if (!start || !end || *start < 0 || *end < *start || *end - *start != width - 1) return {};
+    auto value = graph.opOperands(slice).front();
+    if (graph.valueShape(value).empty()) return {};
+    auto offset = *start;
+    bool crossesConcat = false;
+    for (unsigned depth = 0; depth < 64; ++depth) {
+        const auto type = graph.valueLogicalType(value);
+        if (offset > type.width - width || type.kind != ValueType::Logic ||
+            type.domain != graph.valueDomain(anchor) || type.isSigned != graph.valueSigned(anchor)) return {};
+        const auto owners = graph.valueSemanticIds(value);
+        const auto definition = graph.valueDef(value);
+        if (!definition || isPort(graph, value)) return {};
+        const auto kind = graph.opKind(definition);
+        if (!owners.empty()) {
+            if (!crossesConcat || owners.size() != 1 || owners.front() == target || type.shape.size() != 1 ||
+                type.leafWidth() != width || offset % width != 0) return {};
+            // The named array represents a single computed value. Preserve the
+            // projected element as a slice of that array.
+            const auto operands = graph.opOperands(definition);
+            const auto calculation = kind == OperationKind::kAssign && operands.size() == 1 &&
+                graph.sameValueType(value, operands.front()) ? graph.valueDef(operands.front()) : definition;
+            if (!calculation || graph.opKind(calculation) != OperationKind::kMux ||
+                std::ranges::find(graph.opSemanticIds(calculation), owners.front()) ==
+                    graph.opSemanticIds(calculation).end()) return {};
+            const auto source = owners.front();
+            const auto rows = graph.semanticBoundaryUseIndicesForNode(target);
+            const auto hasSourceBoundary = std::ranges::any_of(rows, [&](std::size_t row) {
+                const auto& use = graph.semanticBoundaryUses()[row];
+                return use.kind == "data" && use.source == source && use.value == value;
+            });
+            if (!hasSourceBoundary) return {};
+            for (const auto& use : graph.semanticBoundaryUsesForOperation(slice))
+                if (use.kind != "data" || use.operandIndex != 0 || use.source != source) return {};
+            for (const auto row : graph.semanticBoundaryUseIndicesForSource(target)) {
+                const auto& use = graph.semanticBoundaryUses()[row];
+                if (use.kind != "data" || use.value != anchor) return {};
+            }
+            return {{source, value, slice, true}, offset};
+        }
+        const auto operands = graph.opOperands(definition);
+        if (kind == OperationKind::kAssign && operands.size() == 1 &&
+            graph.valueWidth(operands.front()) == type.width) {
+            value = operands.front();
+            continue;
+        }
+        if (kind == OperationKind::kSliceStatic && operands.size() == 1) {
+            const auto low = grhsim::attribute<int64_t>(graph, definition, "sliceStart");
+            const auto high = grhsim::attribute<int64_t>(graph, definition, "sliceEnd");
+            if (!low || !high || *low < 0 || *high < *low ||
+                *high >= graph.valueWidth(operands.front()) || *high - *low != type.width - 1)
+                return {};
+            offset += *low;
+            value = operands.front();
+            continue;
+        }
+        if (kind != OperationKind::kConcat) return {};
+        crossesConcat = true;
+        int64_t boundary = type.width;
+        ValueId selected;
+        for (const auto operand : operands) {
+            const auto low = boundary - graph.valueWidth(operand);
+            if (offset >= low && offset <= boundary - width) {
+                selected = operand;
+                offset -= low;
+                break;
+            }
+            boundary = low;
+        }
+        if (!selected) return {};
+        value = selected;
+    }
+    return {};
+}
+
+NamedReference registerReadReference(const Graph& graph, SemanticId target, ValueId value, OperationId read,
+                                     OperationId elementSlice = {})
+{
+    if ((!elementSlice && !scalarLogic(graph, value)) || graph.opResults(read).size() != 1) return {};
     const auto indices = graph.opOperands(read);
     constexpr auto noOperand = std::numeric_limits<uint32_t>::max();
     SemanticId source = 0;
@@ -289,7 +380,7 @@ NamedReference registerReadReference(const Graph& graph, SemanticId target, Valu
     }
     if (!source) return {};
     const auto owners = graph.valueSemanticIds(value);
-    if (std::ranges::find(owners, source) != owners.end()) return {source, value, {}};
+    if (!elementSlice && std::ranges::find(owners, source) != owners.end()) return {source, value, {}};
     if (indices.empty()) return {};
 
     const auto symbol = grhsim::attribute<std::string>(graph, read, "regSymbol");
@@ -298,15 +389,30 @@ NamedReference registerReadReference(const Graph& graph, SemanticId target, Valu
     const auto storageOwners = graph.opSemanticIds(declaration);
     if (std::ranges::find(storageOwners, source) == storageOwners.end()) return {};
     auto type = stateLogicalType(graph, declaration);
-    if (indices.size() != type.shape.size()) return {};
+    if (indices.size() > type.shape.size()) return {};
+    int64_t readWidth = type.width;
     for (std::size_t axis = 0; axis < indices.size(); ++axis) {
         const auto index = detail::constantIndex(graph, indices[axis]);
         if (!index || *index >= static_cast<uint64_t>(type.shape[axis])) return {};
+        readWidth /= type.shape[axis];
     }
+    const auto readType = graph.valueLogicalType(value);
+    if (readType.width != readWidth || readType.kind != type.kind || readType.domain != type.domain ||
+        readType.isSigned != type.isSigned ||
+        !std::ranges::equal(readType.shape, std::span(type.shape).subspan(indices.size()))) return {};
     type.width = type.leafWidth();
     type.shape.clear();
-    if (graph.valueLogicalType(value) != type) return {};
-    // Keep the physical read and its indices when removing the forwarding name.
+    if (elementSlice) {
+        // SplitStaticArray can select an array element with a packed bit slice.
+        // A single aligned leaf of a shaped read is an indexed reference.
+        const auto start = grhsim::attribute<int64_t>(graph, elementSlice, "sliceStart");
+        const auto end = grhsim::attribute<int64_t>(graph, elementSlice, "sliceEnd");
+        if (readType.shape.empty() || !start || !end || *start < 0 || *end < *start || *end >= readWidth ||
+            *start % type.width != 0 || *end - *start != type.width - 1 ||
+            graph.valueLogicalType(graph.opResults(elementSlice).front()) != type) return {};
+    } else if (readType != type) {
+        return {};
+    }
     return {source, value, read, true};
 }
 
@@ -317,6 +423,16 @@ NamedReference rhsReference(const Graph& graph, SemanticId target, ValueId ancho
     while (const auto op = graph.valueDef(value)) {
         const auto kind = graph.opKind(op);
         const auto operands = graph.opOperands(op);
+        if (kind == OperationKind::kRegisterReadArrayPort)
+            return registerReadReference(graph, target, value, op);
+        if (kind == OperationKind::kSliceStatic && scalarLogic(graph, value) && operands.size() == 1 &&
+            graph.opResults(op).size() == 1 && !graph.valueShape(operands.front()).empty()) {
+            const auto base = operands.front();
+            const auto read = graph.valueDef(base);
+            if (read && graph.opKind(read) == OperationKind::kRegisterReadArrayPort)
+                return registerReadReference(graph, target, base, read, op);
+            return {};
+        }
         if ((kind != OperationKind::kAssign && kind != OperationKind::kSliceArray) ||
             operands.empty() || graph.opResults(op).size() != 1)
             return {};
@@ -357,6 +473,73 @@ OperationId namedSourceRead(const Graph& graph, const NamedReference& reference)
     return std::ranges::find(owners, reference.source) != owners.end() ? read : OperationId{};
 }
 
+OperationId wholeRegisterStorage(const Graph& graph, ValueId value, OperationId read)
+{
+    if (!read || graph.opKind(read) != OperationKind::kRegisterReadPort ||
+        !graph.opOperands(read).empty()) return {};
+    const auto symbol = grhsim::attribute<std::string>(graph, read, "regSymbol");
+    const auto storage = symbol ? graph.findOperation(*symbol) : OperationId{};
+    if (!storage || graph.opKind(storage) != OperationKind::kRegister ||
+        stateLogicalType(graph, storage) != graph.valueLogicalType(value)) return {};
+    return storage;
+}
+
+bool ownsWholeRegisterRead(const Graph& graph, const NamedReference& reference, OperationId read)
+{
+    const auto storage = wholeRegisterStorage(graph, reference.value, read);
+    if (!storage) return false;
+    const auto owners = graph.opSemanticIds(storage);
+    return std::ranges::find(owners, reference.source) != owners.end();
+}
+
+OperationId registerReadToTransfer(const Graph& graph, SemanticId target, OperationId copy,
+                                   const NamedReference& reference)
+{
+    if (reference.operation != copy || !identityView(graph, copy)) return {};
+    const auto read = graph.valueDef(reference.value);
+    if (!read || graph.opKind(read) != OperationKind::kRegisterReadPort ||
+        !graph.opOperands(read).empty()) return {};
+    const auto valueOwners = graph.valueSemanticIds(reference.value);
+    const auto readOwners = graph.opSemanticIds(read);
+    if (valueOwners.size() != 1 || valueOwners.front() != reference.source ||
+        readOwners.size() != 1 || readOwners.front() != target) return {};
+    const auto storage = wholeRegisterStorage(graph, reference.value, read);
+    if (!storage) return {};
+    const auto storageOwners = graph.opSemanticIds(storage);
+    return storageOwners.size() == 1 && storageOwners.front() == reference.source ? read : OperationId{};
+}
+
+NamedReference sharedRegisterAliasSource(const Graph& graph, SemanticId target, OperationId copy)
+{
+    const auto& tree = *graph.semanticTree();
+    if (graph.opKind(copy) != OperationKind::kAssign || !identityView(graph, copy) ||
+        tree.operations(target).size() != 1 || !graph.semanticBoundaryUseIndicesForNode(target).empty())
+        return {};
+    const auto input = graph.opOperands(copy).front();
+    const auto read = graph.valueDef(input);
+    const auto owners = graph.valueSemanticIds(input);
+    if (owners.size() < 2 || !read || graph.opKind(read) != OperationKind::kRegisterReadPort) return {};
+    const auto symbol = grhsim::attribute<std::string>(graph, read, "regSymbol");
+    const auto storage = symbol ? graph.findOperation(*symbol) : OperationId{};
+    if (!storage || graph.opKind(storage) != OperationKind::kRegister) return {};
+    const auto storageOwners = graph.opSemanticIds(storage);
+    if (storageOwners.size() != 1) return {};
+    const auto source = storageOwners.front();
+    const NamedReference reference{source, input, copy};
+    const auto readOwners = graph.opSemanticIds(read);
+    if (source == target || std::ranges::find(owners, source) == owners.end() ||
+        !ownsWholeRegisterRead(graph, reference, read) ||
+        std::ranges::find(readOwners, source) == readOwners.end())
+        return {};
+    // A flattened port can share the register's SSA result before its
+    // own alias retires. Every other name must explicitly refer to the state.
+    for (const auto owner : owners) {
+        if (owner == source) continue;
+        if (registerReadReference(graph, owner, input, read).source != source) return {};
+    }
+    return reference;
+}
+
 struct NamedAlias {
     SemanticId node;
     NamedReference reference;
@@ -367,6 +550,8 @@ struct NamedAlias {
     // still traverses an indexed or retyped SSA expression.
     OperationId referenceOperation;
     bool directRead = false;
+    bool resolvedSharedRegister = false;
+    bool transferRead = false;
 };
 
 struct AliasCounts {
@@ -398,6 +583,7 @@ AliasCounts analyze(Graph& graph, AliasMigrationTrace& trace)
 
     std::vector<NamedAlias> aliases;
     std::vector<SemanticId> targets;
+    std::unordered_map<SemanticId, int64_t> packedOffsets;
     for (std::size_t row = 1; row < tree->nodeCapacity(); ++row) {
         const auto node = static_cast<SemanticId>(row);
         if (!tree->contains(node) || externalPorts[node]) continue;
@@ -410,31 +596,80 @@ AliasCounts analyze(Graph& graph, AliasMigrationTrace& trace)
         const auto kind = graph.opKind(root);
         const bool registerRead = kind == OperationKind::kRegisterReadPort ||
                                   kind == OperationKind::kRegisterReadArrayPort;
-        if (kind != OperationKind::kAssign && kind != OperationKind::kSliceArray && !registerRead) continue;
+        if (kind != OperationKind::kAssign && kind != OperationKind::kSliceArray &&
+            kind != OperationKind::kSliceStatic && !registerRead) continue;
         if (kind == OperationKind::kAssign &&
             grhsim::attribute<bool>(graph, root, "firrtl.constantAssignment").value_or(false)) continue;
-        const auto reference = registerRead ? registerReadReference(graph, node, anchor, root) :
-                                              rhsReference(graph, node, anchor);
+        auto reference = registerRead ? registerReadReference(graph, node, anchor, root) :
+                                        rhsReference(graph, node, anchor);
+        std::optional<int64_t> packedOffset;
+        if (!reference.source && kind == OperationKind::kSliceStatic) {
+            const auto packed = packedArrayReference(graph, node, anchor, root);
+            reference = packed.reference;
+            if (reference.source) packedOffset = packed.offset;
+        }
+        bool resolvedSharedRegister = false;
+        if (!reference.source && kind == OperationKind::kAssign) {
+            reference = sharedRegisterAliasSource(graph, node, root);
+            resolvedSharedRegister = reference.source != 0;
+        }
         if (!reference.source) continue;
+        const bool indexedRegister = reference.operation &&
+            graph.opKind(reference.operation) == OperationKind::kRegisterReadArrayPort;
         // The named state source keeps its read even when its consumer's
         // semantic cone also contains that operation.
-        if (!isOrdinaryNode(graph, node, registerRead ? root : namedSourceRead(graph, reference))) continue;
+        auto sourceRead = registerRead ? root : indexedRegister ? reference.operation :
+                                                                 namedSourceRead(graph, reference);
+        bool transferRead = false;
+        if (!sourceRead && kind == OperationKind::kAssign) {
+            sourceRead = registerReadToTransfer(graph, node, root, reference);
+            transferRead = static_cast<bool>(sourceRead);
+        }
+        if (!isOrdinaryNode(graph, node, sourceRead)) continue;
         if (!graph.valueShape(anchor).empty()) {
             // An exact copy can use a combinational array that reads state.
             // The array's producer and its read operations stay at the source.
             const bool wholeCopy = !reference.indexed && graph.sameValueType(anchor, reference.value);
+            const bool wholeRegister = wholeCopy && ownsWholeRegisterRead(graph, reference, sourceRead);
             if (!isWholeArrayAssignment(graph, node, anchor) || externalPorts[reference.source] ||
-                !isOrdinaryNode(graph, reference.source, {}, wholeCopy)) continue;
+                (!wholeRegister && !isOrdinaryNode(graph, reference.source, {}, wholeCopy))) continue;
         }
-        aliases.push_back({.node = node, .reference = reference, .anchor = anchor, .directRead = registerRead});
+        aliases.push_back({.node = node, .reference = reference, .anchor = anchor,
+                           .directRead = registerRead || indexedRegister,
+                           .resolvedSharedRegister = resolvedSharedRegister,
+                           .transferRead = transferRead});
         targets.push_back(node);
+        if (packedOffset) packedOffsets.emplace(node, *packedOffset);
     }
 
     const auto predecessors = singleSemanticRhsPredecessors(graph, targets);
     std::vector<uint32_t> aliasIndices(tree->nodeCapacity());
-    for (std::size_t i = 0; i < aliases.size(); ++i)
-        if (predecessors[i] && (!aliases[i].directRead || predecessors[i] == aliases[i].reference.source))
-            aliasIndices[aliases[i].node] = static_cast<uint32_t>(i + 1);
+    for (std::size_t i = 0; i < aliases.size(); ++i) {
+        const auto& alias = aliases[i];
+        if (packedOffsets.contains(alias.node)) continue;
+        if (predecessors[i] && (!(alias.directRead || alias.transferRead) ||
+                                predecessors[i] == alias.reference.source))
+            aliasIndices[alias.node] = static_cast<uint32_t>(i + 1);
+    }
+
+    for (std::size_t i = 0; i < aliases.size(); ++i) {
+        const auto& alias = aliases[i];
+        if (!alias.resolvedSharedRegister) continue;
+        const auto owners = graph.valueSemanticIds(alias.reference.value);
+        const auto source = alias.reference.source;
+        if (aliasIndices[source] || !std::ranges::all_of(owners, [&](const auto owner) {
+                if (owner == source) return true;
+                const auto index = aliasIndices[owner];
+                return index && aliases[index - 1].reference.source == source;
+            })) continue;
+        aliasIndices[alias.node] = static_cast<uint32_t>(i + 1);
+    }
+
+    for (std::size_t i = 0; i < aliases.size(); ++i) {
+        const auto& alias = aliases[i];
+        if (packedOffsets.contains(alias.node) && !aliasIndices[alias.reference.source])
+            aliasIndices[alias.node] = static_cast<uint32_t>(i + 1);
+    }
 
     // Resolve named substitutions before changing a consumer. Indexed reads and
     // retypes remain in GRH as typed expressions. An upstream substitution can
@@ -485,6 +720,12 @@ AliasCounts analyze(Graph& graph, AliasMigrationTrace& trace)
     std::vector<ValueId> replacements;
     for (const auto node : retired) {
         const auto& alias = aliases[aliasIndices[node] - 1];
+        if (const auto packed = packedOffsets.find(node); packed != packedOffsets.end()) {
+            const auto slice = alias.reference.operation;
+            graph.replaceOperand(slice, 0, alias.reference.value);
+            graph.setAttr(slice, "sliceStart", packed->second);
+            graph.setAttr(slice, "sliceEnd", packed->second + graph.valueWidth(alias.anchor) - 1);
+        }
         if (alias.anchor == alias.replacement) continue;
         const auto owners = graph.valueSemanticIds(alias.anchor);
         if (!std::ranges::all_of(owners, [&](const auto owner) {
@@ -497,6 +738,12 @@ AliasCounts analyze(Graph& graph, AliasMigrationTrace& trace)
 
     for (const auto node : retired) {
         const auto& alias = aliases[aliasIndices[node] - 1];
+        if (alias.transferRead) {
+            // SplitStaticArray can leave the read operation with the copy and
+            // its result with the storage. Move the operation to that owner.
+            const auto read = graph.valueDef(alias.reference.value);
+            graph.addOpSemanticIds(read, std::span(&alias.reference.source, 1));
+        }
         trace.retire(node, std::span(&alias.representative, 1), alias.replacement, "named-rhs-reference");
         if (auto* observer = graph.semanticExchangeObserver())
             observer->nodeMerged(node, alias.representative);

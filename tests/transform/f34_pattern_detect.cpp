@@ -192,16 +192,32 @@ void oneHot()
     const auto shiftNode = f.own("shift", shift);
     const auto shiftOp = f.graph.valueDef(shift);
     f.graph.addSemanticBoundaryUse({amountNode, shiftNode, amount, shiftOp, 1, "data"});
-    const auto truncated = f.slice(shift, 0, 3);
+    const auto shiftCopy = f.op(OperationKind::kAssign, 6, {shift});
+    const auto shiftCopyNode = f.own("shiftCopy", shiftCopy);
+    const auto truncated = f.slice(shiftCopy, 0, 3);
     const auto truncNode = f.own("truncated", truncated);
-    const auto hit = f.slice(truncated, 2, 2);
+    const auto truncCopy = f.op(OperationKind::kAssign, 4, {truncated});
+    const auto truncCopyNode = f.own("truncCopy", truncCopy);
+    const auto hit = f.slice(f.op(OperationKind::kAssign, 4, {truncCopy}), 2, 2);
     const auto hitNode = f.own("hit", hit);
     const auto hitOp = f.graph.valueDef(hit);
-    f.graph.addSemanticBoundaryUse({truncNode, hitNode, truncated, hitOp, 0, "data"});
+    const auto hitInput = f.graph.opOperands(hitOp)[0];
+    f.graph.addSemanticBoundaryUse({truncCopyNode, hitNode, hitInput, hitOp, 0, "data"});
+    const SemanticBoundaryUse oldHitBoundary{truncCopyNode, hitNode, hitInput};
+    f.graph.addSemanticBoundaryUse(oldHitBoundary);
     const auto wide = f.slice(shift, 4, 5);
     f.own("wide", wide);
     f.graph.bindOutputPort("hit", hit);
     f.graph.bindOutputPort("wide", wide);
+    const auto retainedBit = f.slice(shiftCopy, 2, 2);
+    const auto retainedWide = f.slice(shiftCopy, 4, 5);
+    const auto combined = f.op(OperationKind::kConcat, 3, {retainedBit, retainedWide});
+    const auto combinedNode = f.own("combined", combined);
+    const auto retainedBitOp = f.graph.valueDef(retainedBit);
+    f.graph.addOpSemanticIds(retainedBitOp, std::span(&combinedNode, 1));
+    const SemanticBoundaryUse survivingBoundary{shiftCopyNode, combinedNode, shiftCopy};
+    f.graph.addSemanticBoundaryUse(survivingBoundary);
+    f.graph.bindOutputPort("combined", combined);
 
     const auto narrowAmount = f.input("narrowAmount", 2);
     const auto narrowShift = f.op(OperationKind::kShl, 6, {f.constant(6, "6'h1"), narrowAmount});
@@ -216,14 +232,23 @@ void oneHot()
     require(f.graph.semanticBoundaryUsesForOperation(hitOp).size() == 1 &&
         f.graph.opKind(f.graph.valueDef(impossible)) == OperationKind::kSliceStatic,
         "one-hot comparison used an index that cannot be represented");
+    const auto hitBoundaries = f.graph.semanticBoundaryUsesForNode(hitNode);
+    const auto combinedBoundaries = f.graph.semanticBoundaryUsesForNode(combinedNode);
+    require(std::ranges::find(hitBoundaries, oldHitBoundary) == hitBoundaries.end(),
+        "one-hot comparison kept the obsolete implicit boundary");
+    require(f.graph.opKind(retainedBitOp) == OperationKind::kEq &&
+        std::ranges::find(combinedBoundaries, survivingBoundary) != combinedBoundaries.end(),
+        "one-hot comparison lost an implicit boundary still used by another operand");
     f.pass("dead-code-elim");
-    require(!f.tree.contains(truncNode) && f.tree.contains(shiftNode) && f.live(shiftOp),
+    require(!f.tree.contains(truncCopyNode) && !f.tree.contains(truncNode) &&
+        f.tree.contains(shiftCopyNode) && f.tree.contains(shiftNode) && f.live(shiftOp),
         "DCE mishandled a shift with a remaining non-single-bit use");
     grhsim_test::Oracle oracle(f.graph);
     for (uint64_t bits = 0; bits < 8; ++bits) {
         const auto outputs = oracle.eval({{"amount", bits}, {"narrowAmount", bits & 3}}).outputs;
         require(outputs.at("hit") == (bits == 2 ? "1'h1" : "1'h0") &&
             outputs.at("wide") == (bits == 4 ? "2'h1" : bits == 5 ? "2'h2" : "2'h0") &&
+            outputs.at("combined") == (bits == 2 ? "3'h4" : bits == 4 ? "3'h1" : bits == 5 ? "3'h2" : "3'h0") &&
             outputs.at("impossible") == "1'h0", "one-hot output differs from the width-truncated left shift");
     }
 }

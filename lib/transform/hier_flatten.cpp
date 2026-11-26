@@ -427,12 +427,46 @@ namespace wolvrix::lib::transform
         };
         using SourcePortViews = std::unordered_map<const wolvrix::lib::grh::Graph*, SourcePortView>;
 
+        constexpr std::string_view readAddressMetadata = "firrtl.semanticReadAddressNodes";
+        using ReadAddressNames = std::unordered_map<wolvrix::lib::grh::SemanticId, std::string>;
+
+        ReadAddressNames readAddressNames(const wolvrix::lib::grh::Graph& graph)
+        {
+            ReadAddressNames names;
+            const auto metadata = graph.metadata(readAddressMetadata);
+            const auto* tree = graph.semanticTree();
+            if (!metadata || !tree) return names;
+            const auto* endpoints = std::get_if<std::vector<int64_t>>(&*metadata);
+            if (!endpoints || endpoints->size() % 3 != 0)
+                throw std::invalid_argument("Invalid FIRRTL read address Node metadata");
+            const auto liveNode = [&](int64_t id) -> wolvrix::lib::grh::SemanticId
+            {
+                using wolvrix::lib::grh::SemanticId;
+                if (id <= 0 || static_cast<uint64_t>(id) > std::numeric_limits<SemanticId>::max())
+                    throw std::invalid_argument("Invalid FIRRTL read address Node identity");
+                const auto node = static_cast<SemanticId>(id);
+                return tree->contains(node) ? node : 0;
+            };
+            for (std::size_t i = 0; i < endpoints->size(); i += 3)
+            {
+                const auto port = liveNode((*endpoints)[i]);
+                const auto current = liveNode((*endpoints)[i + 1]);
+                const auto next = liveNode((*endpoints)[i + 2]);
+                if (!port) continue;
+                const auto name = tree->qualifiedName(port) + ".$address";
+                if (current) names.try_emplace(current, name);
+                if (next) names.try_emplace(next, name + "$NEXT");
+            }
+            return names;
+        }
+
         struct InlineState
         {
             wolvrix::lib::grh::Design &design;
             wolvrix::lib::ingest::node::InventoryImportBatch &nodeInventory;
             FlattenMetrics &metrics;
             SourcePortViews sourcePorts;
+            std::unordered_map<const wolvrix::lib::grh::Graph*, ReadAddressNames> sourceReadAddressNames;
             std::span<const wolvrix::lib::grh::Port> inputPorts(const wolvrix::lib::grh::Graph& source) const
             {
                 const auto found = sourcePorts.find(&source);
@@ -1674,6 +1708,11 @@ namespace wolvrix::lib::transform
                 auto& targetTree = *target.semanticTree();
                 auto* observer = target.semanticExchangeObserver();
                 targetTree.flatten();
+                auto [readNames, addedReadNames] = state.sourceReadAddressNames.try_emplace(&source);
+                if (addedReadNames) readNames->second = readAddressNames(source);
+                const auto& addresses = readNames->second;
+                const auto instancePrefix = addresses.empty() ? std::string{} :
+                    wolvrix::lib::grh::SemanticTree::qualifiedName(state.nodeInstancePath) + '.';
                 semanticMap.resize(sourceTree.nodeCapacity());
                 const std::unordered_set<wolvrix::lib::grh::SemanticId> placeholders(
                     instanceSemantics.begin(), instanceSemantics.end());
@@ -1688,7 +1727,9 @@ namespace wolvrix::lib::transform
                 }
                 for (const auto id : sourceTree.nodeIds())
                 {
-                    const auto name = sourceTree.qualifiedName(id, state.nodeInstancePath);
+                    const auto address = addresses.find(id);
+                    const auto name = address == addresses.end() ?
+                        sourceTree.qualifiedName(id, state.nodeInstancePath) : instancePrefix + address->second;
                     const auto existing = targetTree.findNode(targetTree.root(), name);
                     if (!existing)
                     {
@@ -2726,7 +2767,8 @@ namespace wolvrix::lib::transform
             [](const auto& entry) { return entry.second && entry.second->semanticTree(); });
         const auto* initialTree = top->semanticTree();
         const bool editsSemantics = maintainsSemantics &&
-            ((initialTree && (!initialTree->namesFlattened() || !initialTree->isFlat())) ||
+            ((initialTree && (!initialTree->namesFlattened() || !initialTree->isFlat() ||
+                              top->metadata(readAddressMetadata).has_value())) ||
              std::any_of(top->operations().begin(), top->operations().end(), [&](const auto operation) {
                  return top->opKind(operation) == wolvrix::lib::grh::OperationKind::kInstance;
              }));
@@ -2776,6 +2818,12 @@ namespace wolvrix::lib::transform
             for (const auto id : tree->nodeIds())
                 if (tree->findNode(tree->root(), tree->name(id)) != id)
                     throw std::invalid_argument("Flatten encountered duplicate top semantic Node names");
+            for (const auto& [id, name] : readAddressNames(*top))
+            {
+                top->renameSemanticNode(id, name);
+                state.changed = true;
+            }
+            top->eraseMetadata(readAddressMetadata);
         }
 
         // Prefixing happens only while inlining a kInstance op, and the op is

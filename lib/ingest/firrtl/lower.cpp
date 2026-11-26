@@ -154,6 +154,7 @@ private:
     std::map<std::pair<grh::SemanticPathId, std::string>, grh::SemanticPathId> semanticPaths_;
     std::set<std::pair<grh::SemanticPathId, std::string>> semanticNames_;
     std::unordered_map<grh::SemanticId, uint32_t> semanticPipelineIndices_;
+    std::vector<int64_t> semanticReadAddressNodes_;
     struct GuardValue {
         ValueId value;
         std::vector<grh::OperationId> operations;
@@ -174,6 +175,7 @@ private:
     };
     void setOpSemantic(grh::OperationId operation);
     void setOpSemantic(grh::OperationId operation, grh::SemanticId semantic);
+    std::string reserveGeneratedSemanticName(grh::SemanticPathId parent, std::string name);
     grh::SemanticId generatedSemantic(std::string name);
     grh::SemanticId generatedSemantic(grh::SemanticPathId parent, std::string name);
     grh::SemanticPathId semanticPath(grh::SemanticPathId parent, std::string_view name);
@@ -302,10 +304,13 @@ grh::SemanticId Lowerer::generatedSemantic(std::string name) {
 grh::SemanticId Lowerer::generatedSemantic(grh::SemanticPathId parent, std::string name) {
     auto* tree = graph_.semanticTree();
     if (!tree || !parent) return 0;
+    return tree->addNode(parent, reserveGeneratedSemanticName(parent, std::move(name)));
+}
+std::string Lowerer::reserveGeneratedSemanticName(grh::SemanticPathId parent, std::string name) {
     const auto base = name;
     for (uint32_t suffix = 1; !semanticNames_.emplace(parent, name).second; ++suffix)
         name = base + "$" + std::to_string(suffix);
-    return tree->addNode(parent, name);
+    return name;
 }
 grh::SemanticPathId Lowerer::semanticPath(grh::SemanticPathId parent, std::string_view name) {
     auto* tree = graph_.semanticTree();
@@ -1044,6 +1049,12 @@ ValueId Lowerer::pipeline(ValueId data, ValueId clock, int64_t stages, Range ran
                 (readAddress ? "$ADDR" : "$PIPE") + std::to_string(semanticPipelineIndices_[currentSemantic_]++);
             current = generatedSemantic(parent, name);
             next = generatedSemantic(parent, name + "$NEXT");
+            // A delayed address belongs below its read port in the flattened
+            // name. Before flattening the port must remain a leaf Node.
+            if (readAddress && stages == 1) {
+                semanticReadAddressNodes_.insert(semanticReadAddressNodes_.end(),
+                    {currentSemantic_, current, next});
+            }
         }
         const auto state = graph_.createOperation(OperationKind::kRegister);
         const std::string symbol(graph_.getOperation(state).symbolText());
@@ -1286,6 +1297,13 @@ void Lowerer::memories() {
             }
             for (const auto& port : ports) if (port.source->write) {
                 SemanticScope scope(currentSemantic_, port.semantic);
+                if (scalar && storageSemantic && port.semantic && !port.source->read) {
+                    auto& semanticTree = *graph_.semanticTree();
+                    const auto parent = semanticTree.node(storageSemantic).parent;
+                    const auto nextName = std::string(semanticTree.name(storageSemantic)) + "$NEXT";
+                    // The single write-only port implements the scalar register's next state.
+                    semanticTree.renameNode(port.semantic, parent, reserveGeneratedSemanticName(parent, nextName));
+                }
                 const auto writer = graph_.createTemporaryOperation(scalar ? OperationKind::kRegisterWriteMaskPort
                                                                           : OperationKind::kRegisterWriteArrayMaskPort);
                 graph_.addOperand(writer, port.writeEnable);
@@ -1709,6 +1727,8 @@ ModuleSignature Lowerer::run() {
         }
     }
     checkCycles();
+    if (!semanticReadAddressNodes_.empty())
+        graph_.setMetadata("firrtl.semanticReadAddressNodes", std::move(semanticReadAddressNodes_));
     if (!graph_.metadata("firrtl.pendingCombLoopCheck")) graph_.markLocalCyclesChecked();
     return signature;
 }

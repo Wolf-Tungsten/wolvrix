@@ -1045,6 +1045,71 @@ void namedAliasSourceDemand(int32_t offset = 0)
         {{"high", 0xfe}, {"low", 0xabcdef}}});
 }
 
+void namedAliasDoesNotForceOpaqueSourceCuts()
+{
+    Fixture f(true);
+    const auto left = f.input("left", 6);
+    const auto right = f.input("right", 6);
+    const auto source = f.compute(OperationKind::kAnd, f.type(6), std::array{left, right});
+    auto parent = f.own("source", source);
+    const auto sourceNode = parent;
+    auto value = source;
+    for (const auto name : {"middle", "sink"}) {
+        const auto alias = f.compute(OperationKind::kAssign, f.type(6), std::array{value});
+        const auto node = f.own(name, alias);
+        f.graph.addSemanticBoundaryUse({parent, node, value, f.graph.valueDef(alias), 0, "data"});
+        value = alias;
+        parent = node;
+    }
+    f.slice("upper", value, 3, 3);
+
+    const auto before = f.design.clone();
+    run(f);
+    const auto& tree = *f.graph.semanticTree();
+    require(tree.contains(sourceNode) && tree.findNode(tree.root(), "middle") && !tree.contains(parent) &&
+            tree.findNode(tree.root(), "sink$5_3"), "downstream alias forced cuts through a whole-value producer");
+    compare(*before.findGraph("top"), f.graph, {{{"left", 0x39}, {"right", 0x2e}},
+        {{"left", 0x3f}, {"right", 0x07}}});
+}
+
+void splitAliasReconsidersWideSliceSource(bool reconstructed)
+{
+    Fixture f(true);
+    f.staticReaders = 1;
+    const auto input = f.input("input", reconstructed ? 320 : 400);
+    auto packed = input;
+    SemanticId packedNode = 0;
+    if (reconstructed) {
+        const auto padding = f.input("padding", 80);
+        packed = f.compute(OperationKind::kConcat, f.type(400), std::array{padding, input});
+        packedNode = f.own("packed", packed);
+        f.slice("paddingOut", packed, 320, 80);
+    }
+    const auto slice = f.compute(OperationKind::kSliceStatic, f.type(320), std::array{packed});
+    const auto sliceOp = f.graph.valueDef(slice);
+    f.graph.setAttr(sliceOp, "sliceStart", int64_t(0));
+    f.graph.setAttr(sliceOp, "sliceEnd", int64_t(319));
+    const auto source = f.compute(OperationKind::kAssign, f.type(320), std::array{slice});
+    const auto sourceNode = f.own("source", source, {sliceOp, f.graph.valueDef(source)});
+    if (packedNode) f.graph.addSemanticBoundaryUse({packedNode, sourceNode, packed, sliceOp, 0, "data"});
+    const auto alias = f.compute(OperationKind::kAssign, f.type(320), std::array{source});
+    const auto aliasNode = f.own("alias", alias);
+    f.graph.addSemanticBoundaryUse({sourceNode, aliasNode, source, f.graph.valueDef(alias), 0, "data"});
+    f.slice("low", alias, 0, 160);
+    f.slice("high", alias, 160, 160);
+
+    const auto before = f.design.clone();
+    run(f);
+    const auto& tree = *f.graph.semanticTree();
+    require(!tree.contains(sourceNode) && tree.findNode(tree.root(), "source$159_0") &&
+            tree.findNode(tree.root(), "source$319_160"), "split alias did not expose a profitable source cut");
+    if (reconstructed)
+        require(!tree.contains(packedNode) && f.graph.opKind(sliceOp) == OperationKind::kAssign,
+            "outer split did not rewrite the original static slice");
+    compare(*before.findGraph("top"), f.graph, {{{"input", 0x89abcdef}, {"padding", 0x12345678}},
+        {{"input", 0x12345678}, {"padding", 0x89abcdef}}});
+}
+
 void nestedSliceUsesMatchingChild()
 {
     Fixture f(true);
@@ -1085,7 +1150,7 @@ void nestedSliceUsesMatchingChild()
         {{"high", 0xfe}, {"low", 0xabcdef}}});
 }
 
-void nestedRegisterSliceUsesMatchingChild()
+void nestedRegisterSliceUsesMatchingChild(bool registerReadBoundary = false)
 {
     Fixture f(true);
     const auto declaration = f.graph.createOperation(OperationKind::kRegister, f.graph.internSymbol("state"));
@@ -1101,11 +1166,21 @@ void nestedRegisterSliceUsesMatchingChild()
     const auto inner = f.compute(OperationKind::kSliceStatic, f.type(8), std::array{read});
     f.graph.setAttr(f.graph.valueDef(inner), "sliceStart", int64_t(0));
     f.graph.setAttr(f.graph.valueDef(inner), "sliceEnd", int64_t(7));
-    const auto selected = f.compute(OperationKind::kSliceStatic, f.type(8), std::array{inner});
+    const auto selected = f.compute(registerReadBoundary ? OperationKind::kAssign : OperationKind::kSliceStatic,
+                                    f.type(8), std::array{inner});
     const auto selectedOp = f.graph.valueDef(selected);
-    f.graph.setAttr(selectedOp, "sliceStart", int64_t(0));
-    f.graph.setAttr(selectedOp, "sliceEnd", int64_t(7));
-    const auto selectedNode = f.own("selected", selected);
+    const auto innerOp = f.graph.valueDef(inner);
+    const auto readOp = f.graph.valueDef(read);
+    SemanticId selectedNode;
+    if (registerReadBoundary) {
+        selectedNode = f.own("selected", selected, {readOp, innerOp, selectedOp});
+        f.graph.addSemanticBoundaryUse({state, selectedNode, read, readOp,
+            std::numeric_limits<uint32_t>::max(), "data"});
+    } else {
+        f.graph.setAttr(selectedOp, "sliceStart", int64_t(0));
+        f.graph.setAttr(selectedOp, "sliceEnd", int64_t(7));
+        selectedNode = f.own("selected", selected);
+    }
     f.graph.bindOutputPort("out", f.compute(OperationKind::kNot, f.type(8), std::array{selected}));
 
     const auto before = f.design.clone();
@@ -1113,9 +1188,10 @@ void nestedRegisterSliceUsesMatchingChild()
     const auto& tree = *f.graph.semanticTree();
     const auto child = tree.findNode(tree.root(), "state$7_0");
     require(child, "register projection did not split its state source");
-    const auto member = f.graph.opOperands(selectedOp).front();
+    const auto projectedOp = registerReadBoundary ? innerOp : selectedOp;
+    const auto member = f.graph.opOperands(projectedOp).front();
     require(f.graph.opKind(selectedOp) == OperationKind::kAssign &&
-            semanticRhsSource(f.graph, selectedNode, selectedOp, member).name == child &&
+            semanticRhsSource(f.graph, selectedNode, projectedOp, member).name == child &&
             singleSemanticRhsPredecessors(f.graph, std::array{selectedNode}) == std::vector{child},
         "nested register projection lost its exact member source");
 
@@ -3018,10 +3094,18 @@ int main()
         namedAliasSourceDemand();
         activeCase = "named alias source demand through high slice";
         namedAliasSourceDemand(2);
+        activeCase = "named alias cuts stay downstream of a whole producer";
+        namedAliasDoesNotForceOpaqueSourceCuts();
+        activeCase = "split alias exposes a profitable wide slice source cut";
+        splitAliasReconsidersWideSliceSource(false);
+        activeCase = "split alias exposes a profitable reconstructed source cut";
+        splitAliasReconsidersWideSliceSource(true);
         activeCase = "nested static slice exact child";
         nestedSliceUsesMatchingChild();
         activeCase = "nested register slice exact child";
         nestedRegisterSliceUsesMatchingChild();
+        activeCase = "register-read boundary selects exact child";
+        nestedRegisterSliceUsesMatchingChild(true);
         activeCase = "rewritten shared parents with original slots";
         rewrittenSharedParentWitnesses(false);
         activeCase = "rewritten shared parents with forward references";

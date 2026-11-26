@@ -1838,6 +1838,10 @@ struct SemanticNodeExchange::Impl {
             preparedAnchorsByOperation.erase(prepared);
         }
         for (const auto id : owners) {
+            // The operation-removal decision describes an owner in the
+            // before snapshot. A Node introduced by this pass has no such row.
+            if (id >= initialNodeCapacity && id < nodeFlags.size() &&
+                (nodeFlags[id] & (nodeLive | nodeDirty))) continue;
             if (id >= initialNodeCapacity || !hasCachedNode(id))
                 throw std::logic_error("removed operation owner is outside the initial SemanticNode inventory");
             if (operationRemovalEpochs[id] != operationRemovalEpoch) {
@@ -2573,6 +2577,12 @@ struct SemanticNodeExchange::Impl {
                                   "; created=" + std::to_string(created.size()) +
                                   "; before-nodes=" + std::to_string(before.size()) +
                                   "; after-nodes=" + std::to_string(after.size()));
+        // A split member can be created and retired within one transaction.
+        // Its intermediate ID has no row on either public side of the event.
+        std::erase_if(lineages, [&](const auto& link) {
+            return link.after < nodeFlags.size() && (nodeFlags[link.after] & nodeDirty) &&
+                   !hasCachedNode(link.after) && !tree->contains(link.after);
+        });
         if (!before.empty() || !after.empty() || !erased.empty() || !created.empty()) {
             if (!lineages.empty()) {
                 std::vector<uint8_t> endpointSides(nodeFlags.size());
@@ -4154,6 +4164,49 @@ void writeSemanticRhsSignatures(const Graph& graph, const std::filesystem::path&
         writeRhsRow(out, graph, id, count);
     });
     out << "#footer\t{\"complete\":true,\"rowCount\":" << selected.size() << "}\n";
+    out.flush();
+    check(out);
+}
+
+void writeSemanticNodeOrigins(const Graph& graph, const std::filesystem::path& path) {
+    const auto* tree = graph.semanticTree();
+    if (!tree) throw std::invalid_argument("Node origin export requires a SemanticTree");
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream out(path);
+    check(out);
+    out << "{\"record\":\"metadata\",\"graph\":" << quote(graph.symbol())
+        << ",\"graph_id\":" << quote(std::to_string(graph.id().index))
+        << ",\"run_id\":" << quote(std::to_string(graph.owner().instanceId()))
+        << ",\"module\":" << quote(tree->pathName(tree->root()))
+        << ",\"source_unit\":" << quote(tree->sourceUnit()) << "}\n";
+    std::size_t count = 0, located = 0;
+    for (const auto id : tree->nodeIds()) {
+        out << "{\"record\":\"origin\",\"node_id\":" << id << ",\"entities\":[";
+        bool first = true, hasLocation = false;
+        const auto write = [&](std::string_view entity, uint32_t index, uint32_t generation,
+                               std::string_view kind, const std::optional<SrcLoc>& loc) {
+            if (!first) out << ',';
+            first = false;
+            out << "{\"entity\":" << quote(entity) << ",\"index\":" << index
+                << ",\"generation\":" << generation << ",\"kind\":" << quote(kind);
+            if (loc) {
+                hasLocation |= !loc->file.empty() && loc->line != 0;
+                out << ",\"file\":" << quote(loc->file) << ",\"line\":" << loc->line
+                    << ",\"column\":" << loc->column << ",\"origin\":" << quote(loc->origin)
+                    << ",\"pass\":" << quote(loc->pass) << ",\"note\":" << quote(loc->note);
+            }
+            out << '}';
+        };
+        for (const auto value : graph.semanticNodeAnchors(id))
+            write("anchor", value.index, value.generation, toString(graph.valueType(value)), graph.valueSrcLoc(value));
+        for (const auto op : graph.semanticNodeOperations(id))
+            write("operation", op.index, op.generation, toString(graph.opKind(op)), graph.opSrcLoc(op));
+        out << "]}\n";
+        ++count;
+        located += hasLocation;
+    }
+    out << "{\"record\":\"footer\",\"complete\":true,\"node_count\":" << count
+        << ",\"located_nodes\":" << located << "}\n";
     out.flush();
     check(out);
 }

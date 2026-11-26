@@ -32,16 +32,23 @@ PyObject* py_session_semantic_snapshot(PyObject*, PyObject* args, PyObject* kwar
     const char *designKey = nullptr, *output = nullptr, *top = nullptr, *stage = "snapshot";
     int emitSerializationIdMap = 0;
     int rhsOnly = 0;
+    int originsOnly = 0;
     const char* rhsNames = nullptr;
     static const char* names[] = {"session", "design", "output", "top", "stage", "detail_node_ids", "emit_serialization_id_map",
-                                  "rhs_only", "rhs_names", nullptr};
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|zsOppz", const_cast<char**>(names), &capsule, &designKey, &output, &top,
-                                     &stage, &detailIds, &emitSerializationIdMap, &rhsOnly, &rhsNames)) return nullptr;
+                                  "rhs_only", "rhs_names", "origins_only", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|zsOppzp", const_cast<char**>(names), &capsule, &designKey, &output, &top,
+                                     &stage, &detailIds, &emitSerializationIdMap, &rhsOnly, &rhsNames, &originsOnly)) return nullptr;
     auto* session = getSessionHandle(capsule);
     if (!session) return nullptr;
     auto* graph = exchangeGraph(*session, designKey, top);
     if (!graph) return nullptr;
     try {
+        if (originsOnly) {
+            if (rhsOnly || rhsNames || detailIds != Py_None || emitSerializationIdMap)
+                throw std::invalid_argument("Node origin export cannot include a snapshot or RHS signatures");
+            wolvrix::lib::grh::writeSemanticNodeOrigins(*graph, output);
+            return Py_BuildValue("{s:O,s:s,s:s}", "success", Py_True, "output", output, "graph", graph->symbol().c_str());
+        }
         if (rhsOnly) {
             if (detailIds != Py_None || emitSerializationIdMap)
                 throw std::invalid_argument("RHS-only export cannot include details or a serialization map");

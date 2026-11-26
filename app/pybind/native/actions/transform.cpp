@@ -4,6 +4,7 @@
 #include "native/diagnostics/to_python.hpp"
 #include "native/session/storage.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <iostream>
 #include <fstream>
@@ -15,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <time.h>
+#include <unistd.h>
 #include <vector>
 
 namespace wolvrix::app::pybind
@@ -39,8 +41,27 @@ namespace wolvrix::app::pybind
         {
             struct timespec now;
             if (clock_gettime(CLOCK_MONOTONIC, &now))
-                throw std::runtime_error("cannot read native batch monotonic clock");
+                throw std::runtime_error("cannot read native monotonic clock");
             return double(now.tv_sec) + double(now.tv_nsec) / 1e9;
+        }
+
+        void sendStageEvent(int fd, std::string_view identity, std::optional<double> wall)
+        {
+            const double at = monotonicSeconds();
+            std::ostringstream out;
+            out << identity << ",\"event\":\"" << (wall ? "end" : "start")
+                << "\",\"monotonic_s\":" << std::setprecision(17) << at;
+            if (wall) out << ",\"wall_s\":" << *wall;
+            out << "}\n";
+            const std::string record = out.str();
+            if (record.size() > 4096)
+                throw std::runtime_error("native stage event exceeds pipe record limit");
+            ssize_t written;
+            do {
+                written = write(fd, record.data(), record.size());
+            } while (written < 0 && errno == EINTR);
+            if (written != static_cast<ssize_t>(record.size()))
+                throw std::runtime_error("cannot write native stage event");
         }
 
         void configureManager(wolvrix::lib::transform::PassManager& manager,
@@ -70,12 +91,23 @@ namespace wolvrix::app::pybind
         const char *logLevelText = "warn";
         int keepDeclaredSymbols = -1;
         const char *timingOutput = nullptr;
+        int stageEventFd = -1;
+        const char *stageRunId = nullptr, *stageInstance = nullptr, *stageBoundary = nullptr;
         static const char *kwlist[] = {"session", "name", "design", "args", "dryrun", "log_level",
-                                       "keep_declared_symbols", "timing_output", nullptr};
-        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|Opspz", const_cast<char **>(kwlist),
+                                       "keep_declared_symbols", "timing_output", "stage_event_fd",
+                                       "stage_event_run_id", "stage_event_instance", "stage_event_boundary", nullptr};
+        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|Opspzizzz", const_cast<char **>(kwlist),
                                          &sessionObj, &passName, &designKey, &passArgsObj, &dryrun, &logLevelText,
-                                         &keepDeclaredSymbols, &timingOutput))
+                                         &keepDeclaredSymbols, &timingOutput, &stageEventFd,
+                                         &stageRunId, &stageInstance, &stageBoundary))
         {
+            return nullptr;
+        }
+        if ((stageEventFd != -1 || stageRunId || stageInstance || stageBoundary) &&
+            (stageEventFd < 0 || !stageRunId || !*stageRunId || !stageInstance || !*stageInstance ||
+             !stageBoundary || !*stageBoundary))
+        {
+            PyErr_SetString(PyExc_ValueError, "stage event pipe and all identities are required together");
             return nullptr;
         }
         SessionHandle *session = getSessionHandle(sessionObj);
@@ -137,19 +169,36 @@ namespace wolvrix::app::pybind
         configureManager(manager, *session, logLevel, keepDeclaredSymbols != 0);
         auto &options = manager.options();
         options.session = dryrun ? nullptr : &session->nativeValues;
+        if (stageEventFd >= 0)
+        {
+            const std::string identity = "{\"schema\":\"wolvrix.f35.stage-event.v1\",\"run_id\":" +
+                jsonQuote(stageRunId) + ",\"logical_instance\":" + jsonQuote(stageInstance) +
+                ",\"input_boundary\":" + jsonQuote(stageBoundary);
+            options.passTimingSink = [stageEventFd, identity](std::optional<double> wall) {
+                sendStageEvent(stageEventFd, identity, wall);
+            };
+        }
         manager.addPass(std::move(pass));
 
         wolvrix::lib::transform::PassManagerResult result;
-        if (dryrun)
+        try
         {
-            wolvrix::lib::grh::Design tempDesign = design->clone();
-            auto tempSession = cloneSessionStore(session->nativeValues);
-            options.session = &tempSession;
-            result = manager.run(tempDesign, diagnostics);
+            if (dryrun)
+            {
+                wolvrix::lib::grh::Design tempDesign = design->clone();
+                auto tempSession = cloneSessionStore(session->nativeValues);
+                options.session = &tempSession;
+                result = manager.run(tempDesign, diagnostics);
+            }
+            else
+            {
+                result = manager.run(*design, diagnostics);
+            }
         }
-        else
+        catch (const std::exception &exception)
         {
-            result = manager.run(*design, diagnostics);
+            PyErr_SetString(PyExc_RuntimeError, exception.what());
+            return nullptr;
         }
 
         if (timingOutput)

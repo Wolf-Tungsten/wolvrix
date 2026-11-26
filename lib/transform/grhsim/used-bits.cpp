@@ -718,8 +718,13 @@ bool simplifyUsedBits(Scope& scope)
         } else if (kind == OperationKind::kMux || kind == kPrioritySelect) {
             const auto count = kind == OperationKind::kMux ? 1 : (args.size() - 1) / 2;
             for (std::size_t i = 0; i < args.size(); ++i) i < count ? full(args[i]) : raise(args[i], used);
-        } else if (kind == OperationKind::kShl) { raise(args[0], used); full(args[1]); }
-        else for (const auto arg : args) raise(arg, used);
+        } else if (kind == OperationKind::kShl) {
+            const auto shift = ::wolvrix::lib::transform::detail::constantIndexImpl(
+                graph, args[1], true, scope.twoStateSemantics);
+            const auto sourceBits = shift ? used - static_cast<uint32_t>(std::min<uint64_t>(*shift, used)) : used;
+            raise(args[0], sourceBits);
+            full(args[1]);
+        } else for (const auto arg : args) raise(arg, used);
     }
 
     bool changed = false;
@@ -1120,10 +1125,21 @@ bool simplifyUsedBits(Scope& scope)
                 recordOperandReplacement(graph, op, replacement, reason);
                 rewrite(graph, op, OperationKind::kConcat, replacement);
             }
+        } else if (kind == OperationKind::kShl) {
+            // Keep the operand wide enough for the retained bits to survive
+            // the shift after its producer drops unused high bits.
+            const auto source = args[0];
+            auto type = graph.valueLogicalType(source);
+            type.width = std::min<int32_t>(width, demand(source).width);
+            if (graph.valueWidth(source) < type.width) {
+                replaceNarrowedOperand(graph, op, 0, resizeCells(op, source, type));
+            } else if (narrow.contains(op)) {
+                const auto low = lowOperandBits(graph, op, source, width, "used-bits");
+                if (low != source) replaceNarrowedOperand(graph, op, 0, low);
+            }
         } else if (narrow.contains(op)) {
             const auto count = kind == OperationKind::kMux ? 1 : kind == kPrioritySelect ? (args.size() - 1) / 2 : 0;
             for (std::size_t i = count; i < args.size(); ++i) {
-                if (kind == OperationKind::kShl && i == 1) continue;
                 const auto low = lowOperandBits(graph, op, args[i], width, "used-bits");
                 if (low == args[i]) continue;
                 // Keep the named reference behind the real truncation, where RHS

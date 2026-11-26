@@ -1611,8 +1611,49 @@ private:
         if (anchors.size() != 1 || anchors.front() != input) return;
         // The source prefix outside this view need not become its own child.
         ranges.front().low = 0;
-        // Use the established partition of a whole named alias so its
-        // children can directly reference the matching source children.
+        // Reuse producer boundaries to connect matching alias children. A
+        // downstream alias can have enough users to split without making the
+        // same cut profitable in a whole-value upstream computation.
+        const auto parts = component(input, owner, false, 0, {}, true);
+        auto requested = ranges.rbegin();
+        auto boundary = graph_.valueWidth(input);
+        for (const auto& part : parts) {
+            boundary -= part.width;
+            if (boundary == requested->low) ++requested;
+            if (requested == ranges.rend() || boundary < requested->low) break;
+        }
+        if (requested != ranges.rend()) {
+            if (sourceRange.low != 0 || owners.size() != 1 || graph_.valueIsOutput(input) ||
+                graph_.valueIsInout(input)) return;
+            auto projection = producer;
+            if (graph_.opKind(producer) == OperationKind::kAssign) {
+                const auto operands = graph_.opOperands(producer);
+                if (operands.size() != 1 || !graph_.sameValueType(input, operands.front()) ||
+                    !graph_.valueSemanticIds(operands.front()).empty()) return;
+                projection = graph_.valueDef(operands.front());
+            }
+            if (!projection) return;
+            const auto operands = graph_.opOperands(projection);
+            if (operands.size() != 1) return;
+            if (!staticSlice(graph_, projection, operands.front())) {
+                // An earlier source split may have replaced this slice with
+                // an assignment to a reconstructed range of its original input.
+                const auto reconstructed = reconstructionSources_.find(projection);
+                if (reconstructed == reconstructionSources_.end()) return;
+                const auto slot = reconstructed->second.find(0);
+                const auto original = operandOrigin(projection, 0);
+                if (slot == reconstructed->second.end() ||
+                    graph_.valueWidth(original.value) <= graph_.valueWidth(input) ||
+                    slot->second.range.high - slot->second.range.low != graph_.valueWidth(input)) return;
+            }
+            const auto users = graph_.valueUsers(input);
+            // A split alias replaces its full-width source reference with
+            // narrower references. Count those references for a static slice
+            // whose original assignment is its only remaining whole user.
+            if (users.size() != split.children.size() + 1 ||
+                std::ranges::none_of(users, [&](const auto use) { return use.operation == assignment; }) ||
+                greedyPlan(graph_.valueWidth(input), ranges, parts) != ranges) return;
+        }
         auto [request, inserted] = aliasSourceRanges_.try_emplace(owner, std::move(ranges));
         if (!inserted && request->second != ranges) request->second.clear();
         if (queuedAliasSources_.insert(producer).second) aliasSourceRetries_.push_back(producer);
@@ -1974,13 +2015,24 @@ private:
                     }
                 }
                 const std::vector<ValueUser> uses(graph_.valueUsers(value).begin(), graph_.valueUsers(value).end());
+                const auto readBoundaries = storageOwner ? graph_.semanticBoundaryUsesForOperation(read) :
+                                                           std::vector<SemanticBoundaryUse>{};
                 for (const auto& use : uses) if (const auto range = staticSlice(graph_, use.operation, value)) {
                     const auto replacement = assemble(pieces, *range, graph_.valueLogicalType(graph_.opResults(use.operation).front()));
                     if (!replacement || !rewriteSliceUser(use.operation, replacement) || !storageOwner) continue;
                     const auto& split = semanticSplits_.at(storageOwner);
                     const auto child = std::ranges::find(split.children, *range, &Child::range);
-                    if (child != split.children.end())
-                        rewriteRegisterProjectionUsers(use.operation, replacement, child->id);
+                    if (child == split.children.end()) continue;
+                    // The lowering records a register dependency on the read
+                    // result. Transfer it to the exact projected operand.
+                    const auto owners = graph_.opSemanticIds(use.operation);
+                    for (const auto& edge : readBoundaries)
+                        if (edge.source == storageOwner && edge.value == value && edge.kind == "data" &&
+                            edge.operandIndex == std::numeric_limits<uint32_t>::max() &&
+                            std::ranges::find(owners, edge.target) != owners.end())
+                            addBoundary({child->id, edge.target, replacement, use.operation, 0, edge.kind},
+                                        "split-register-read");
+                    rewriteRegisterProjectionUsers(use.operation, replacement, child->id);
                 }
                 std::vector<ValueId> operands;
                 for (auto part = pieces.rbegin(); part != pieces.rend(); ++part) operands.push_back(part->second);

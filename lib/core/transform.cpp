@@ -479,6 +479,7 @@ namespace wolvrix::lib::transform
 
             pass->setContext(&context);
             const auto firstDiagnostic = diags.messages().size();
+            if (options_.passTimingSink) options_.passTimingSink(std::nullopt);
             auto startTime = std::chrono::steady_clock::now();
             PassResult passResult;
             if (allowGraphThreads && !selected && options_.graphThreads > 1 && pass->cloneGraphKernel()) {
@@ -504,9 +505,11 @@ namespace wolvrix::lib::transform
                 else for (const auto& [name, graph] : design.graphs()) retain(*graph);
             }
             auto endTime = std::chrono::steady_clock::now();
+            const double elapsed = std::chrono::duration<double>(endTime - startTime).count();
+            if (options_.passTimingSink) options_.passTimingSink(elapsed);
             result.stages.push_back({pass->id(),
                 {diags.messages().begin() + static_cast<std::ptrdiff_t>(firstDiagnostic), diags.messages().end()},
-                std::chrono::duration<double>(endTime - startTime).count(), 0, false});
+                elapsed, 0, false});
             pass->clearContext();
             result.changed = result.changed || passResult.changed;
 

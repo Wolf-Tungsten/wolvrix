@@ -132,46 +132,52 @@ void wideIndexAndSingleBatch() {
             "whole overwrite failed to retire earlier pending updates");
 }
 
-void chirrtlMaskAndData() {
-    auto result = text("array-update-mport-mask", R"FIR(    input clk : Clock
+void chirrtlLaneWriters() {
+    auto result = text("array-update-mport-lane", R"FIR(    input clk : Clock
     input addr : UInt<1>
     input lane : UInt<3>
     input en : UInt<1>
     input fixed : UInt<1>
     input data : UInt<4>
+    output y : UInt<4>[3]
     cmem m : UInt<4>[3][2]
     write mport w = m[addr], clk
     when en : connect w[lane], data
     when fixed : connect w[1], UInt<4>(7)
+    read mport r = m[addr], clk
+    connect y, r
 )FIR");
     require(result.success(), diagnostics(result));
-    auto& graph = *result.design->findGraph("top");
-    require(updates(graph).size() == 2, "mport data and coverage mask were not updated independently");
-    grh::OperationId writer;
-    for (const auto operation : graph.operations())
-        if (graph.opKind(operation) == OperationKind::kRegisterWriteArrayMaskPort) writer = operation;
-    require(bool(writer), "mport update replaced the real indexed memory write port");
-    const auto operands = graph.opOperands(writer);
-    require(operands.size() == 5, "unexpected memory write port layout");
-    graph.bindOutputPort("dataProbe", operands[2]);
-    graph.bindOutputPort("maskProbe", operands[3]);
     run(*result.design, std::make_unique<tx::GrhVerifyPass>());
-    Oracle oracle(graph);
-    for (unsigned lane = 0; lane < 5; ++lane) for (unsigned en = 0; en < 2; ++en)
-        for (unsigned fixed = 0; fixed < 2; ++fixed) {
-            std::array<unsigned, 3> expectedData{}, expectedMask{};
-            if (en && lane < 3) { expectedData[lane] = 11; expectedMask[lane] = 15; }
-            if (fixed) { expectedData[1] = 7; expectedMask[1] = 15; }
-            uint64_t data = 0, mask = 0;
-            for (unsigned cell = 0; cell < 3; ++cell) {
-                data |= uint64_t(expectedData[cell]) << (4 * cell);
-                mask |= uint64_t(expectedMask[cell]) << (4 * cell);
-            }
-            const std::map<std::string, uint64_t> inputs{{"clk", 0}, {"addr", 0},
-                {"lane", lane}, {"en", en}, {"fixed", fixed}, {"data", 11}};
-            require(oracle.output("dataProbe", inputs) == data && oracle.output("maskProbe", inputs) == mask,
-                    "mport dynamic/static overlap, OOB suppression or coverage mask differs");
-        }
+    auto restored = roundTrip(*result.design);
+    const auto& graph = *restored.findGraph("top");
+    require(updates(graph).empty(), "mport lane writes rebuilt row-shaped data or mask values");
+    unsigned writerCount = 0;
+    bool hasDynamicLane = false;
+    for (const auto writer : graph.operations()) {
+        if (!grh::isRegisterWritePortKind(graph.opKind(writer))) continue;
+        ++writerCount;
+        require(grh::arrayPortIndexCount(graph, writer) == 2,
+                "mport writer must carry row and lane indices");
+        const auto operands = graph.opOperands(writer);
+        require(graph.valueWidth(operands[3]) == 4 && graph.valueShape(operands[3]).empty(),
+                "mport payload must be one leaf");
+        hasDynamicLane |= operands[2] == graph.inputPortValue("lane");
+    }
+    require(writerCount == 2 && hasDynamicLane, "mport lost its dynamic or static lane writer");
+    grhsim_test::Oracle oracle(graph);
+    const auto cycle = [&](unsigned row, unsigned lane, unsigned en, unsigned fixed, unsigned data) {
+        oracle.eval({{"clk", 0}, {"addr", row}, {"lane", lane}, {"en", en}, {"fixed", fixed}, {"data", data}});
+        const auto bits = oracle.eval({{"clk", 1}}).outputs.at("y");
+        return slang::SVInt::fromString(bits).as<uint64_t>();
+    };
+    require(cycle(0, 0, 1, 1, 11) == 0x07b, "mport lost one of two distinct lane writes");
+    require(cycle(0, 1, 1, 1, 15) == 0x07b, "mport did not give the later write priority");
+    require(cycle(0, 2, 1, 0, 6) == 0x67b, "mport dynamic lane selected the wrong element");
+    require(cycle(0, 3, 1, 0, 15) == 0x67b, "mport accepted an out-of-range lane");
+    require(cycle(1, 5, 1, 0, 15) == 0x000, "mport truncated a wide out-of-range lane");
+    require(cycle(1, 1, 1, 0, 12) == 0x0c0, "mport dynamic write selected the wrong row");
+    require(cycle(0, 0, 0, 0, 15) == 0x67b, "mport modified an inactive row");
 }
 
 void unsupportedConsumersRejectBeforeMutation() {
@@ -383,7 +389,7 @@ int main() {
     try {
         mixedRanksAndFinalConnectivity();
         wideIndexAndSingleBatch();
-        chirrtlMaskAndData();
+        chirrtlLaneWriters();
         unsupportedConsumersRejectBeforeMutation();
         sharedOraclePreservesKnownLanesWithUnknownWrites();
         rawIngestStaticProjectionsAndStateRanges();

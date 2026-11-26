@@ -2,6 +2,8 @@
 #include "../transform/grhsim_oracle.hpp"
 #include "data/firrtl/memory/workload.hpp"
 
+#include <array>
+
 namespace {
 using namespace firrtl_test;
 std::vector<std::string> models;
@@ -28,12 +30,9 @@ void aggregateAndClocks(const std::string& name) {
     if (name == "masked") firrtl_memory_test::maskTrace(check);
     else if (name == "chirrtl") firrtl_memory_test::chirrtlTrace(check);
     else firrtl_memory_test::multiClockTrace(check);
-    if (name == "chirrtl") {
-        requireCombArrayUpdateConversionRejected(restored, name);
-        return;
-    }
     const auto workload = std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "memory/workload.hpp";
-    std::string driver = "#include \"model/grhsim_top.hpp\"\n#include \"" + workload.string() + "\"\nint main(){for(int epoch=0;epoch<3;++epoch){GrhSIM_top m;m.init();firrtl_memory_test::" + (name == "masked" ? "maskTrace" : "multiClockTrace") + "([&](const auto& inputs,const auto& expected){\n";
+    const std::string trace = name == "masked" ? "maskTrace" : name == "chirrtl" ? "chirrtlTrace" : "multiClockTrace";
+    std::string driver = "#include \"model/grhsim_top.hpp\"\n#include \"" + workload.string() + "\"\nint main(){for(int epoch=0;epoch<3;++epoch){GrhSIM_top m;m.init();firrtl_memory_test::" + trace + "([&](const auto& inputs,const auto& expected){\n";
     for (const auto& port : restored.findGraph("top")->inputPorts()) {
         driver += "if(const auto v=inputs.find(\"" + port.name + "\");v!=inputs.end()) {";
         if (port.name == "data__DOT__a" || port.name == "mask__DOT__a") {
@@ -323,7 +322,31 @@ void partialArrayPort() {
 )FIR");
     require(result.success(), diagnostics(result)); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
-    grhsim_test::Oracle oracle(*restored.findGraph("top"));
+    const auto& graph = *restored.findGraph("top");
+    std::array<bool, 2> writtenLanes{};
+    for (const auto writer : graph.operations()) {
+        const auto kind = graph.opKind(writer);
+        if (!grh::isRegisterWritePortKind(kind)) continue;
+        require(grh::arrayPortIndexCount(graph, writer) == 2,
+                "partial mport writer must address both the row and the lane");
+        const auto operands = graph.opOperands(writer);
+        require(graph.valueWidth(operands[3]) == 4 && graph.valueShape(operands[3]).empty(),
+                "partial mport writer must carry one leaf of data");
+        if (kind == OperationKind::kRegisterWriteArrayMaskPort)
+            require(graph.valueWidth(operands[4]) == 4 && graph.valueShape(operands[4]).empty(),
+                    "partial mport mask must describe one leaf");
+        const auto constantIndex = [&](grh::ValueId value) {
+            const auto op = graph.getOperation(graph.valueDef(value));
+            require(op.kind() == OperationKind::kConstant, "static mport index must be a constant");
+            return slang::SVInt::fromString(std::get<std::string>(*op.attr("constValue"))).as<unsigned>().value();
+        };
+        require(constantIndex(operands[1]) == 1, "partial mport writer targets the wrong row");
+        const auto lane = constantIndex(operands[2]);
+        require(lane < writtenLanes.size() && !writtenLanes[lane], "duplicate or invalid static mport lane");
+        writtenLanes[lane] = true;
+    }
+    require(writtenLanes[0] && writtenLanes[1], "partial mport lost one of its static lanes");
+    grhsim_test::Oracle oracle(graph);
     const auto cycle = [&](unsigned wen, unsigned second, unsigned a, unsigned b) {
         oracle.eval({{"clk", 0}, {"wen", wen}, {"second", second}, {"a", a}, {"b", b}});
         return slang::SVInt::fromString(oracle.eval({{"clk", 1}}).outputs.at("y")).as<uint64_t>();
@@ -342,8 +365,43 @@ int main(){GrhSIM_top m;m.init();
 )CPP");
     models.push_back("partial-array-port");
 }
+void synchronousLaneRdwr() {
+    auto result = unannotatedText("memory-synchronous-lane-rdwr", R"FIR(    input clk : Clock
+    input addr : UInt<2>
+    input we : UInt<1>
+    input lane : UInt<2>
+    input data : UInt<4>
+    output shared : UInt<4>[2]
+    output observed : UInt<4>[2]
+    smem m : UInt<4>[2][3] new
+    rdwr mport p = m[addr], clk
+    read mport q = m[addr], clk
+    when we : connect p[lane], data
+    connect shared, p
+    connect observed, q
+)FIR");
+    require(result.success(), diagnostics(result));
+    run(*result.design, std::make_unique<tx::GrhVerifyPass>());
+    auto restored = roundTrip(*result.design);
+    grhsim_test::Oracle oracle(*restored.findGraph("top"));
+    const auto cycle = [&](unsigned addr, unsigned we, unsigned lane, unsigned data,
+                           unsigned shared, unsigned observed) {
+        oracle.eval({{"clk", 0}, {"addr", addr}, {"we", we}, {"lane", lane}, {"data", data}});
+        const auto outputs = oracle.eval({{"clk", 1}}).outputs;
+        require(slang::SVInt::fromString(outputs.at("shared")).as<unsigned>() == shared &&
+                slang::SVInt::fromString(outputs.at("observed")).as<unsigned>() == observed,
+                "synchronous mport read/write mode or lane contents differ");
+    };
+    cycle(1, 1, 0, 3, 0x00, 0x03);
+    cycle(1, 0, 0, 0, 0x03, 0x03);
+    cycle(1, 1, 1, 12, 0x00, 0xc3);
+    cycle(1, 1, 2, 15, 0xc3, 0xc3);
+    cycle(2, 0, 0, 0, 0x00, 0x00);
+    cycle(1, 0, 1, 0, 0xc3, 0xc3);
+}
 void test() {
     partialArrayPort();
+    synchronousLaneRdwr();
     bundleRdwr();
     fourState(); depthOne(); chirrtlDepthOne();
     aggregateAndClocks("masked"); aggregateAndClocks("multi-clock"); aggregateAndClocks("chirrtl");

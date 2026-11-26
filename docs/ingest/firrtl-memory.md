@@ -23,12 +23,12 @@ CHIRRTL's outermost Vector is depth. `cmem` has read latency zero; `smem` has
 read latency one; both have write latency one. Direction is explicit for
 read/write/rdwr and derived from actual source/sink uses for infer mports.
 Inference includes uses in other ports' address/clock expressions. The parser
-keeps access guards at their original statement location. Connected portions
-form a bit mask; dynamic partial writes and last-connect priority within a port
-are resolved before writing state. A read/write mport reads when accessed and
-no bits are written, following the target CHIRRTL convention. Write mode is
-shared across all Bundle leaves of one mport; writing one field disables reads
-through every field of that port while preserving unwritten storage fields.
+keeps access guards at their original statement location. CHIRRTL connections
+produce state writes in source order, with later writes taking priority on
+overlapping elements. A read/write mport reads when accessed and no write
+connection selects an in-bounds part of the row. Write mode is shared across
+all Bundle leaves of one mport. Writing one field disables reads through the
+port and leaves other storage fields untouched.
 
 ## GRH representation
 
@@ -57,12 +57,15 @@ kRegisterReadArrayPort [addr] -> readValue: Logic<8>
 kRegisterWriteArrayMaskPort [writeEnable, addr, data, bitMask, clock]
 ```
 
-`regSymbol` identifies the state. Write operands, in order, are effective
-enable, row index, one complete row of data, a row-width bit mask, and the event
-clock. `eventEdge=["posedge"]` describes that clock. Enable does not include a
-duplicate frontend address-bounds comparison; indexed access bounds are handled
-by the subsequent state read/write path. A complete row write has eight mask
-bits set. Reader output is gated by access. State attrs `firrtl.memory` and
+`regSymbol` identifies the state. Write operands are the effective enable, the
+row index, any indices into that row, the addressed data, a bit mask of the
+same width, and the event clock. `eventEdge=["posedge"]` describes that clock.
+For `cmem words : UInt<8>[2][16]`, `connect w[i], data` emits
+`kRegisterWriteArrayMaskPort [writeEnable, addr, i, data, bitMask, clock]`
+with an eight-bit payload and mask. A complete row write to the same memory
+uses only `addr` and carries two eight-bit elements. A dynamic index into the
+row also contributes a bounds check to write mode. The state write path
+handles row-address bounds. State attrs `firrtl.memory` and
 `firrtl.readUnderWrite` retain provenance. Latency uses ordinary registers tagged
 `firrtl.memoryPipeline`; no backend memory opcode is added.
 

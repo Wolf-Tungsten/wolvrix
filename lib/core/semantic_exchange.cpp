@@ -1,5 +1,6 @@
 #include "core/semantic_exchange.hpp"
 #include "core/serialization_ids.hpp"
+#include "core/state.hpp"
 #include "../transform/constant_index.hpp"
 
 #include <algorithm>
@@ -4213,7 +4214,7 @@ void writeSemanticNodeOrigins(const Graph& graph, const std::filesystem::path& p
 
 void writeSemanticSnapshot(const Graph& graph, const std::filesystem::path& directory, std::string_view prefix,
                            std::string_view stage, std::span<const SemanticId> detailNodeIds,
-                           bool emitSerializationIdMap) {
+                           bool emitSerializationIdMap, bool exportStateActions) {
     if (!graph.semanticTree()) throw std::invalid_argument("SemanticNode snapshot requires a SemanticTree");
     std::filesystem::create_directories(directory);
     std::ofstream nodes(directory / (std::string(prefix) + "nodes.tsv"));
@@ -4315,5 +4316,296 @@ void writeSemanticSnapshot(const Graph& graph, const std::filesystem::path& dire
         mapping << "#footer\t{\"complete\":true,\"rowCount\":" << count << "}\n";
         mapping.flush(); check(mapping);
     }
+    if (exportStateActions) {
+        const auto* tree = graph.semanticTree();
+        if (!tree) throw std::logic_error("State/action inventory requires a SemanticTree");
+        std::ofstream out(directory / (std::string(prefix) + "state-actions.jsonl"));
+        check(out);
+        const auto stateSnapshotId = session + ":state-actions:" + std::string(stage);
+        auto metadata = snapshotMetadata(graph, run, session, stateSnapshotId, stage, "state-actions");
+        const auto schema = metadata.find("semantic-node-exchange.v1");
+        if (schema != std::string::npos)
+            metadata.replace(schema, std::string_view("semantic-node-exchange.v1").size(),
+                             "semantic-state-actions.v1");
+        out << "#meta	" << metadata << '\n';
+
+        struct StateDecl {
+            OperationId id;
+            std::string symbol;
+            std::string kind;
+            std::vector<SemanticId> semanticIds;
+        };
+        std::vector<StateDecl> states;
+        std::unordered_map<std::string, std::size_t> stateBySymbol;
+        for (const auto operation : graph.operations()) {
+            const auto kind = graph.opKind(operation);
+            if (kind != OperationKind::kRegister && kind != OperationKind::kLatch) continue;
+            const auto native = graph.getOperation(operation);
+            const auto ids = graph.opSemanticIds(operation);
+            states.push_back({operation, std::string(native.symbolText()), std::string(toString(kind)),
+                              std::vector<SemanticId>(ids.begin(), ids.end())});
+            if (!states.back().symbol.empty()) {
+                const auto [found, inserted] = stateBySymbol.try_emplace(states.back().symbol, states.size() - 1);
+                if (!inserted) found->second = std::numeric_limits<std::size_t>::max();
+            }
+        }
+        const auto writeSemanticNames = [&](std::span<const SemanticId> ids) {
+            out << '[';
+            bool first = true;
+            for (const auto id : ids) {
+                if (!tree->contains(id)) continue;
+                const auto path = tree->path(id);
+                if (!first) out << ',';
+                first = false;
+                out << "{\"node_id\":" << id << ",\"name\":" << quote(tree->qualifiedName(id))
+                    << ",\"path_components\":" << names(std::span<const std::string>(path)) << '}';
+            }
+            out << ']';
+        };
+        const auto writeAttrs = [&](const auto& attrs) {
+            out << '{';
+            bool first = true;
+            for (const auto& attr : attrs) {
+                if (!first) out << ',';
+                first = false;
+                if constexpr (std::is_same_v<std::decay_t<decltype(attr)>, AttrRef>) {
+                    out << quote(attr.key()) << ':';
+                    writeDetailAttribute(out, attr.value());
+                } else {
+                    out << quote(attr.key) << ':';
+                    const auto value = AttrValueView(&attr.value);
+                    writeDetailAttribute(out, value);
+                }
+            }
+            out << '}';
+        };
+        const auto writeSource = [&](const std::optional<SrcLoc>& location) {
+            if (!location) { out << "null"; return; }
+            out << "{\"file\":" << quote(location->file) << ",\"line\":" << location->line
+                << ",\"column\":" << location->column << ",\"origin\":" << quote(location->origin)
+                << ",\"pass\":" << quote(location->pass) << ",\"note\":" << quote(location->note) << '}';
+        };
+        for (const auto& state : states) {
+            const auto native = graph.getOperation(state.id);
+            const auto logicalType = grh::stateLogicalType(graph, state.id);
+            out << "{\"record\":\"state\",\"operation\":";
+            writeDetailRef(out, state.id);
+            out << ",\"kind\":" << quote(state.kind) << ",\"symbol\":" << quote(state.symbol)
+                << ",\"width\":" << logicalType.leafWidth()
+                << ",\"signed\":" << (logicalType.isSigned ? "true" : "false")
+                << ",\"shape\":" << integers(logicalType.shape)
+                << ",\"semantic_nodes\":";
+            writeSemanticNames(state.semanticIds);
+            out << ",\"attrs\":";
+            writeAttrs(native.attrs());
+            out << ",\"source\":";
+            writeSource(native.srcLoc());
+            out << "}\n";
+        }
+        std::size_t actionCount = 0;
+        for (const auto operation : graph.operations()) {
+            const auto kind = graph.opKind(operation);
+            const bool read = isRegisterReadPortKind(kind) || kind == OperationKind::kLatchReadPort;
+            const bool write = isRegisterWritePortKind(kind) || kind == OperationKind::kLatchWritePort;
+            if (!read && !write) continue;
+            const auto attrs = graph.opAttrRange(operation);
+            const auto attrName = kind == OperationKind::kLatchReadPort || kind == OperationKind::kLatchWritePort
+                ? "latchSymbol" : "regSymbol";
+            const auto target = attrs.find(attrName);
+            const std::string targetSymbol = target && target->value().kind() == AttrValueKind::String
+                ? std::string(target->value().asString()) : std::string();
+            const auto found = stateBySymbol.find(targetSymbol);
+            const std::string_view resolution = targetSymbol.empty() ? "missing-target-symbol" :
+                found == stateBySymbol.end() ? "target-not-live" :
+                found->second == std::numeric_limits<std::size_t>::max() ? "ambiguous-target-symbol" : "resolved";
+            const auto native = graph.getOperation(operation);
+            out << "{\"record\":\"action\",\"operation\":";
+            writeDetailRef(out, operation);
+            out << ",\"kind\":" << quote(toString(native.kind()))
+                << ",\"symbol\":" << quote(native.symbolText()) << ",\"semantic_nodes\":";
+            writeSemanticNames(graph.opSemanticIds(operation));
+            out << ",\"target_symbol\":" << quote(targetSymbol)
+                << ",\"target_resolution\":" << quote(resolution) << ",\"operands\":";
+            out << '[';
+            bool firstOperand = true;
+            for (const auto operand : native.operands()) {
+                if (!firstOperand) out << ',';
+                firstOperand = false;
+                const auto type = graph.valueLogicalType(operand);
+                out << "{\"ref\":";
+                writeDetailRef(out, operand);
+                out << ",\"width\":" << type.leafWidth() << ",\"signed\":"
+                    << (type.isSigned ? "true" : "false") << ",\"shape\":" << integers(type.shape) << '}';
+            }
+            out << ']';
+            out << ",\"results\":";
+            out << '[';
+            bool firstResult = true;
+            for (const auto result : native.results()) {
+                if (!firstResult) out << ',';
+                firstResult = false;
+                const auto type = graph.valueLogicalType(result);
+                out << "{\"ref\":";
+                writeDetailRef(out, result);
+                out << ",\"width\":" << type.leafWidth() << ",\"signed\":"
+                    << (type.isSigned ? "true" : "false") << ",\"shape\":" << integers(type.shape) << '}';
+            }
+            out << ']';
+            out << ",\"attrs\":";
+            writeAttrs(native.attrs());
+            out << ",\"source\":";
+            writeSource(native.srcLoc());
+            out << "}\n";
+            ++actionCount;
+        }
+        out << "{\"record\":\"footer\",\"complete\":true,\"states\":" << states.size()
+            << ",\"actions\":" << actionCount << "}\n";
+        out.flush();
+        check(out);
+    }
+}
+
+void writeSemanticStateActions(const Graph& graph, const std::filesystem::path& path,
+                               std::string_view stage) {
+    const auto* tree = graph.semanticTree();
+    if (!tree) throw std::logic_error("State/action inventory requires a SemanticTree");
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+    std::ofstream out(path);
+    check(out);
+    const auto session = sessionIdentity();
+    const auto run = std::to_string(graph.owner().instanceId());
+    auto metadata = snapshotMetadata(graph, run, session, session + ":state-actions:" + std::string(stage),
+                                     stage, "state-actions");
+    const auto schema = metadata.find("semantic-node-exchange.v1");
+    if (schema != std::string::npos)
+        metadata.replace(schema, std::string_view("semantic-node-exchange.v1").size(),
+                         "semantic-state-actions.v1");
+    out << "#meta\t" << metadata << '\n';
+
+    struct StateDecl {
+        OperationId id;
+        std::string symbol;
+        std::string kind;
+        std::vector<SemanticId> semanticIds;
+    };
+    std::vector<StateDecl> states;
+    std::unordered_map<std::string, std::size_t> stateBySymbol;
+    for (const auto operation : graph.operations()) {
+        const auto kind = graph.opKind(operation);
+        if (kind != OperationKind::kRegister && kind != OperationKind::kLatch) continue;
+        const auto native = graph.getOperation(operation);
+        const auto ids = graph.opSemanticIds(operation);
+        states.push_back({operation, std::string(native.symbolText()), std::string(toString(kind)),
+                          std::vector<SemanticId>(ids.begin(), ids.end())});
+        if (!states.back().symbol.empty()) {
+            const auto [found, inserted] = stateBySymbol.try_emplace(states.back().symbol, states.size() - 1);
+            if (!inserted) found->second = std::numeric_limits<std::size_t>::max();
+        }
+    }
+    const auto writeNames = [&](std::span<const SemanticId> ids) {
+        out << '[';
+        bool first = true;
+        for (const auto id : ids) {
+            if (!tree->contains(id)) continue;
+            const auto components = tree->path(id);
+            if (!first) out << ',';
+            first = false;
+            out << "{\"node_id\":" << id << ",\"name\":" << quote(tree->qualifiedName(id))
+                << ",\"path_components\":" << names(std::span<const std::string>(components)) << '}';
+        }
+        out << ']';
+    };
+    const auto writeAttrs = [&](const auto& attrs) {
+        out << '{';
+        bool first = true;
+        for (const auto& attr : attrs) {
+            if (!first) out << ',';
+            first = false;
+            if constexpr (std::is_same_v<std::decay_t<decltype(attr)>, AttrRef>) {
+                out << quote(attr.key()) << ':';
+                writeDetailAttribute(out, attr.value());
+            } else {
+                out << quote(attr.key) << ':';
+                writeDetailAttribute(out, AttrValueView(&attr.value));
+            }
+        }
+        out << '}';
+    };
+    const auto writeSource = [&](const std::optional<SrcLoc>& location) {
+        if (!location) { out << "null"; return; }
+        out << "{\"file\":" << quote(location->file) << ",\"line\":" << location->line
+            << ",\"column\":" << location->column << ",\"origin\":" << quote(location->origin)
+            << ",\"pass\":" << quote(location->pass) << ",\"note\":" << quote(location->note) << '}';
+    };
+    for (const auto& state : states) {
+        const auto native = graph.getOperation(state.id);
+        const auto logicalType = grh::stateLogicalType(graph, state.id);
+        out << "{\"record\":\"state\",\"operation\":";
+        writeDetailRef(out, state.id);
+        out << ",\"kind\":" << quote(state.kind) << ",\"symbol\":" << quote(state.symbol)
+            << ",\"width\":" << logicalType.leafWidth() << ",\"signed\":"
+            << (logicalType.isSigned ? "true" : "false") << ",\"shape\":" << integers(logicalType.shape)
+            << ",\"semantic_nodes\":";
+        writeNames(state.semanticIds);
+        out << ",\"attrs\":";
+        writeAttrs(native.attrs());
+        out << ",\"source\":";
+        writeSource(native.srcLoc());
+        out << "}\n";
+    }
+    std::size_t actionCount = 0;
+    for (const auto operation : graph.operations()) {
+        const auto kind = graph.opKind(operation);
+        const bool read = isRegisterReadPortKind(kind) || kind == OperationKind::kLatchReadPort;
+        const bool write = isRegisterWritePortKind(kind) || kind == OperationKind::kLatchWritePort;
+        if (!read && !write) continue;
+        const auto attrs = graph.opAttrRange(operation);
+        const auto attrName = kind == OperationKind::kLatchReadPort || kind == OperationKind::kLatchWritePort
+            ? "latchSymbol" : "regSymbol";
+        const auto target = attrs.find(attrName);
+        const std::string targetSymbol = target && target->value().kind() == AttrValueKind::String
+            ? std::string(target->value().asString()) : std::string();
+        const auto found = stateBySymbol.find(targetSymbol);
+        const std::string_view resolution = targetSymbol.empty() ? "missing-target-symbol" :
+            found == stateBySymbol.end() ? "target-not-live" :
+            found->second == std::numeric_limits<std::size_t>::max() ? "ambiguous-target-symbol" : "resolved";
+        const auto native = graph.getOperation(operation);
+        out << "{\"record\":\"action\",\"operation\":";
+        writeDetailRef(out, operation);
+        out << ",\"kind\":" << quote(toString(native.kind())) << ",\"symbol\":" << quote(native.symbolText())
+            << ",\"semantic_nodes\":";
+        writeNames(graph.opSemanticIds(operation));
+        out << ",\"target_symbol\":" << quote(targetSymbol) << ",\"target_resolution\":" << quote(resolution)
+            << ",\"operands\":[";
+        bool first = true;
+        for (const auto operand : native.operands()) {
+            if (!first) out << ',';
+            first = false;
+            const auto type = graph.valueLogicalType(operand);
+            out << "{\"ref\":"; writeDetailRef(out, operand);
+            out << ",\"width\":" << type.leafWidth() << ",\"signed\":"
+                << (type.isSigned ? "true" : "false") << ",\"shape\":" << integers(type.shape) << '}';
+        }
+        out << "],\"results\":[";
+        first = true;
+        for (const auto result : native.results()) {
+            if (!first) out << ',';
+            first = false;
+            const auto type = graph.valueLogicalType(result);
+            out << "{\"ref\":"; writeDetailRef(out, result);
+            out << ",\"width\":" << type.leafWidth() << ",\"signed\":"
+                << (type.isSigned ? "true" : "false") << ",\"shape\":" << integers(type.shape) << '}';
+        }
+        out << "],\"attrs\":";
+        writeAttrs(native.attrs());
+        out << ",\"source\":";
+        writeSource(native.srcLoc());
+        out << "}\n";
+        ++actionCount;
+    }
+    out << "{\"record\":\"footer\",\"complete\":true,\"states\":" << states.size()
+        << ",\"actions\":" << actionCount << "}\n";
+    out.flush();
+    check(out);
 }
 } // namespace wolvrix::lib::grh

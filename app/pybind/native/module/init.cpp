@@ -114,6 +114,8 @@ static PyMethodDef WolvrixMethods[] = {
      "Validate unique instance paths and register symbols against SemanticTree paths."},
     {"session_semantic_snapshot", reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_semantic_snapshot), METH_VARARGS | METH_KEYWORDS,
      "Export the native static SemanticNode and connection inventories as two TSV files."},
+    {"session_semantic_state_actions", reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_semantic_state_actions), METH_VARARGS | METH_KEYWORDS,
+     "Export live storage declarations and state read/write actions."},
     {"session_semantic_graphs", reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_semantic_graphs), METH_VARARGS | METH_KEYWORDS,
      "Return module names with a SemanticTree."},
     {"session_semantic_exchange_start", reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_semantic_exchange_start), METH_VARARGS | METH_KEYWORDS,

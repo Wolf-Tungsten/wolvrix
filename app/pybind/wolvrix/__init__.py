@@ -402,15 +402,24 @@ class Session:
 
     def semantic_snapshot(self, *, design: str, output: str, top: str | None = None,
                           stage: str = "snapshot", detail_node_ids: list[int] | None = None,
-                          emit_serialization_id_map: bool = False, rhs_only: bool = False,
+                          emit_serialization_id_map: bool = False, export_state_actions: bool = False,
+                          rhs_only: bool = False,
                           rhs_names: str | None = None, origins_only: bool = False) -> dict:
         """Export a static inventory, RHS signatures, or initial Node origin JSONL."""
         self._ensure_open()
         return _native.session_semantic_snapshot(self._capsule, design=design, output=output, top=top,
                                                  stage=stage, detail_node_ids=detail_node_ids,
                                                  emit_serialization_id_map=emit_serialization_id_map,
+                                                 export_state_actions=export_state_actions,
                                                  rhs_only=rhs_only, rhs_names=rhs_names,
                                                  **({'origins_only': True} if origins_only else {}))
+
+    def semantic_state_actions(self, *, design: str, path: str, top: str | None = None,
+                               stage: str = "snapshot") -> dict:
+        """Export only live state declarations and their read/write actions."""
+        self._ensure_open()
+        return _native.session_semantic_state_actions(self._capsule, design=design, path=path,
+                                                       top=top, stage=stage)
 
     def semantic_exchange_start(self, *, design: str, output: str, top: str | None = None,
                                 stage: str = "flatten", pass_name: str = "comb-loop-elim,split-static-array",

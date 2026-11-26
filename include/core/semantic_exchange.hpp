@@ -84,7 +84,11 @@ struct SemanticExchangeOptions {
 void writeSemanticSnapshot(const Graph& graph, const std::filesystem::path& directory,
                            std::string_view prefix = {}, std::string_view stage = "snapshot",
                            std::span<const SemanticId> detailNodeIds = {},
-                           bool emitSerializationIdMap = false);
+                           bool emitSerializationIdMap = false,
+                           bool exportStateActions = false);
+
+void writeSemanticStateActions(const Graph& graph, const std::filesystem::path& path,
+                               std::string_view stage = "snapshot");
 
 // Export only RHS signatures. An empty names path selects the whole inventory.
 void writeSemanticRhsSignatures(const Graph& graph, const std::filesystem::path& directory,

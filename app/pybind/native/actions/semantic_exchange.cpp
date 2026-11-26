@@ -30,27 +30,29 @@ PyObject* py_session_semantic_snapshot(PyObject*, PyObject* args, PyObject* kwar
     PyObject* capsule = nullptr;
     PyObject* detailIds = Py_None;
     const char *designKey = nullptr, *output = nullptr, *top = nullptr, *stage = "snapshot";
-    int emitSerializationIdMap = 0;
+    int emitSerializationIdMap = 0, exportStateActions = 0;
     int rhsOnly = 0;
     int originsOnly = 0;
     const char* rhsNames = nullptr;
     static const char* names[] = {"session", "design", "output", "top", "stage", "detail_node_ids", "emit_serialization_id_map",
+                                  "export_state_actions",
                                   "rhs_only", "rhs_names", "origins_only", nullptr};
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|zsOppzp", const_cast<char**>(names), &capsule, &designKey, &output, &top,
-                                     &stage, &detailIds, &emitSerializationIdMap, &rhsOnly, &rhsNames, &originsOnly)) return nullptr;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|zsOpppzp", const_cast<char**>(names), &capsule, &designKey, &output, &top,
+                                     &stage, &detailIds, &emitSerializationIdMap, &exportStateActions,
+                                     &rhsOnly, &rhsNames, &originsOnly)) return nullptr;
     auto* session = getSessionHandle(capsule);
     if (!session) return nullptr;
     auto* graph = exchangeGraph(*session, designKey, top);
     if (!graph) return nullptr;
     try {
         if (originsOnly) {
-            if (rhsOnly || rhsNames || detailIds != Py_None || emitSerializationIdMap)
+            if (rhsOnly || rhsNames || detailIds != Py_None || emitSerializationIdMap || exportStateActions)
                 throw std::invalid_argument("Node origin export cannot include a snapshot or RHS signatures");
             wolvrix::lib::grh::writeSemanticNodeOrigins(*graph, output);
             return Py_BuildValue("{s:O,s:s,s:s}", "success", Py_True, "output", output, "graph", graph->symbol().c_str());
         }
         if (rhsOnly) {
-            if (detailIds != Py_None || emitSerializationIdMap)
+            if (detailIds != Py_None || emitSerializationIdMap || exportStateActions)
                 throw std::invalid_argument("RHS-only export cannot include details or a serialization map");
             wolvrix::lib::grh::writeSemanticRhsSignatures(*graph, output, stage, rhsNames ? rhsNames : "");
             return Py_BuildValue("{s:O,s:s,s:s}", "success", Py_True, "output", output, "graph", graph->symbol().c_str());
@@ -78,8 +80,25 @@ PyObject* py_session_semantic_snapshot(PyObject*, PyObject* args, PyObject* kwar
                 selected.push_back(static_cast<wolvrix::lib::grh::SemanticId>(id));
             }
         }
-        wolvrix::lib::grh::writeSemanticSnapshot(*graph, output, {}, stage, selected, emitSerializationIdMap != 0);
+        wolvrix::lib::grh::writeSemanticSnapshot(*graph, output, {}, stage, selected,
+                                                  emitSerializationIdMap != 0, exportStateActions != 0);
         return Py_BuildValue("{s:O,s:s,s:s}", "success", Py_True, "output", output, "graph", graph->symbol().c_str());
+    } catch (const std::exception& error) { return exchangeError(error); }
+}
+PyObject* py_session_semantic_state_actions(PyObject*, PyObject* args, PyObject* kwargs) {
+    PyObject* capsule = nullptr;
+    const char *designKey = nullptr, *path = nullptr, *top = nullptr, *stage = "snapshot";
+    static const char* names[] = {"session", "design", "path", "top", "stage", nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|zs", const_cast<char**>(names), &capsule, &designKey,
+                                     &path, &top, &stage)) return nullptr;
+    auto* session = getSessionHandle(capsule);
+    if (!session) return nullptr;
+    auto* graph = exchangeGraph(*session, designKey, top);
+    if (!graph) return nullptr;
+    try {
+        wolvrix::lib::grh::writeSemanticStateActions(*graph, path, stage);
+        return Py_BuildValue("{s:O,s:s,s:s}", "success", Py_True, "output", path,
+                             "graph", graph->symbol().c_str());
     } catch (const std::exception& error) { return exchangeError(error); }
 }
 PyObject* py_session_semantic_exchange_start(PyObject*, PyObject* args, PyObject* kwargs) {

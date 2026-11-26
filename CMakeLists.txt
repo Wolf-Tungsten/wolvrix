@@ -172,6 +172,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/xmr_resolve.cpp
     lib/transform/latch_transparent_read.cpp
     lib/transform/slice_index_const.cpp
+    lib/transform/remove_singleton_state_axis.cpp
     lib/transform/split_static_array.cpp
     lib/transform/node_evolution.cpp
     lib/transform/mux_tree_fold.cpp
@@ -518,6 +519,13 @@ target_link_libraries(transform-f32-split-nodes PRIVATE wolvrix-lib)
 target_compile_definitions(transform-f32-split-nodes PRIVATE
     WOLVRIX_F32_SPLIT_OUTPUT="${WOLF_SV_TEST_ARTIFACT_DIR}/f32-split-nodes")
 register_test_exe(transform-f32-split-nodes)
+
+add_executable(transform-remove-singleton-state-axis tests/transform/test_remove_singleton_state_axis.cpp)
+target_link_libraries(transform-remove-singleton-state-axis PRIVATE wolvrix-lib)
+target_compile_definitions(transform-remove-singleton-state-axis PRIVATE
+    WOLVRIX_SINGLETON_STATE_INPUT="${CMAKE_CURRENT_SOURCE_DIR}/tests/transform/data/remove-singleton-state-axis.fir"
+    WOLVRIX_FIRRTL_TEST_ARTIFACT_DIR="${WOLF_SV_TEST_ARTIFACT_DIR}/remove-singleton-state-axis")
+register_test_exe(transform-remove-singleton-state-axis)
 
 add_executable(transform-f32-split-unknown-literals tests/transform/test_f32_split_unknown_literals.cpp)
 target_link_libraries(transform-f32-split-unknown-literals PRIVATE wolvrix-lib)

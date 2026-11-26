@@ -38,6 +38,13 @@ Initial GRH values and state retain FourState regardless of either choice.
 The existing `grh-to-grhsim` pass performs its explicit TwoState projection,
 where X becomes zero. These FIRRTL options do not modify SV input behavior.
 
+The XiangShan FIRRTL pipeline runs `remove-singleton-state-axis` after
+`hier-flatten`. It rewrites an internal ordinary register with shape `[1]`
+as a scalar of the same leaf type. A read of `r[0]` becomes a scalar register
+read, and a whole read of `r` rebuilds a one-element array for its consumers.
+Dynamic accesses retain their bounds behavior. The register keeps its FIRRTL
+source identity, and its writers keep their events and order.
+
 ## Ordered reads and writes
 
 Connections first form ordered intents. Each register connect becomes one

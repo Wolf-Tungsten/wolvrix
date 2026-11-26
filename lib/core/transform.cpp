@@ -25,6 +25,7 @@
 #include "transform/multidriven_guard.hpp"
 #include "transform/mux_tree_fold.hpp"
 #include "transform/register_write_normalize.hpp"
+#include "transform/remove_singleton_state_axis.hpp"
 #include "transform/repcut.hpp"
 #include "transform/simplify.hpp"
 #include "transform/slice_index_const.hpp"
@@ -51,7 +52,7 @@ namespace wolvrix::lib::transform
     {
         bool supportsSemanticNodes(std::string_view pass)
         {
-            return pass == "xmr-resolve" || pass == "hier-flatten" ||
+            return pass == "xmr-resolve" || pass == "hier-flatten" || pass == "remove-singleton-state-axis" ||
                 pass == "comb-loop-elim" || pass == "split-static-array" || pass == "dead-code-elim" ||
                 pass == "expr-opt" || pass == "used-bits" || pass == "split-nodes" || pass == "constant-analysis" || pass == "grh.verify" ||
                 pass == "alias-analysis" || pass == "pattern-detect" || pass == "common-expr" ||
@@ -790,6 +791,7 @@ namespace wolvrix::lib::transform
             "latch-transparent-read",
             "memory-read-retime",
             "slice-index-const",
+            "remove-singleton-state-axis",
             "split-static-array",
             "multidriven-guard",
             "mux-tree-fold",
@@ -1565,6 +1567,15 @@ namespace wolvrix::lib::transform
                 }
             }
             return std::make_unique<SimplifyPass>(options);
+        }
+        if (normalized == "remove-singleton-state-axis")
+        {
+            if (!args.empty())
+            {
+                error = "remove-singleton-state-axis does not accept options";
+                return nullptr;
+            }
+            return std::make_unique<RemoveSingletonStateAxisPass>();
         }
         if (normalized == "split-static-array")
         {

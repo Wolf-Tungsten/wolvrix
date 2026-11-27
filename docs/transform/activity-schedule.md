@@ -19,7 +19,7 @@
 
 历史运行时映射见 [旧 GrhSIM Scheduling](../emit/grhsim-scheduling.md)。
 当前生产仿真使用 [GrhSIM transforms](grhsim-transforms.md) 与独立的 typed
-SinkSchedule，不消费本 pass 的结果；旧 `grhsim-cpp` emitter 已退役。
+CommitSchedule，由 `partition-commit` 写入仿真 session。
 
 ## 路径语义
 

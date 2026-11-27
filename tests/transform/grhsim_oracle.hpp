@@ -3,12 +3,12 @@
 
 // Test-only logical observations. No emitter layout, optimizer evaluator or
 // SessionStore artifact is used by the unpartitioned reference. The candidate
-// interpreter separately consumes ownership and the published sink schedule.
+// interpreter separately consumes ownership and the published Commit schedule.
 #include "core/wolvrix.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grhsim/ops.hpp"
-#include "transform/grhsim/sink-schedule.hpp"
+#include "transform/grhsim/commit-schedule.hpp"
 #include "transform/grhsim/validation.hpp"
 #include "slang/numeric/SVInt.h"
 
@@ -40,14 +40,16 @@ struct Observation {
 
 class Oracle {
 public:
-    explicit Oracle(const ::wolvrix::lib::core::Graph& graph, std::vector<std::string> probes = {}, const sim::SinkSchedule* schedule = nullptr,
+    explicit Oracle(const ::wolvrix::lib::core::Graph& graph, std::vector<std::string> probes = {}, const sim::CommitSchedule* schedule = nullptr,
                     bool preserveUnknowns = false)
         : graph_(graph), probes_(std::move(probes)), schedule_(schedule), preserveUnknowns_(preserveUnknowns) { init(); }
 
     void init() {
         state_.clear(); history_.clear(); pendingHistory_.clear(); held_.clear(); samples_.clear();
         inputs_.clear(); cache_.clear(); effects_.clear(); random_ = 417; evaluations_ = 0; historyUpdates_ = 0;
-        taskPrevious_.clear(); heldSamples_.clear(); pulses_.clear(); phase_.clear(); samplingEvents_ = false;
+        taskPrevious_.clear(); initialTasks_.clear(); monitorSite_ = {}; monitorValues_.clear();
+        monitorPending_ = false; strobes_.clear();
+        heldSamples_.clear(); pulses_.clear(); phase_.clear(); samplingEvents_ = false;
         for (const auto& port : graph_.inputPorts()) inputs_.emplace(port.value, SVInt(graph_.valueWidth(port.value), 0, graph_.valueSigned(port.value)));
         for (const auto op : graph_.operations()) {
             if (graph_.opKind(op) != ::wolvrix::lib::dialect::grh::op::registerDecl && graph_.opKind(op) != ::wolvrix::lib::dialect::grh::op::latch) continue;
@@ -86,7 +88,7 @@ public:
             const auto found = inputs.find(port.name);
             if (found != inputs.end()) inputs_[port.value] = SVInt(graph_.valueWidth(port.value), found->second, graph_.valueSigned(port.value));
         }
-        ++evaluations_; samples_.clear(); effects_.clear(); deferred_.clear();
+        ++evaluations_; samples_.clear(); effects_.clear(); strobes_.clear();
         if (const auto stage = sim::simulationStage(graph_); !stage.empty() && stage != "converted")
             return partitionEval();
         Observation observation;
@@ -97,9 +99,10 @@ public:
                 if ((kind == ::wolvrix::lib::dialect::grh::op::systemFunction || kind == ::wolvrix::lib::dialect::grhsim::op::systemFunction) &&
                     ::wolvrix::lib::dialect::grh::systemFunctionEffect(graph_, op) != "pure")
                     for (const auto result : graph_.opResults(op)) value(result);
-                if (kind == ::wolvrix::lib::dialect::grh::op::dpicCall || kind == ::wolvrix::lib::dialect::grhsim::op::dpiCall) call(op);
+                if (kind == ::wolvrix::lib::dialect::grh::op::dpicCall || kind == ::wolvrix::lib::dialect::grhsim::op::dpicCall) call(op);
                 if (kind == ::wolvrix::lib::dialect::grh::op::systemTask || kind == ::wolvrix::lib::dialect::grhsim::op::systemTask) task(op);
             }
+            observeMonitor();
             auto next = state_;
             std::vector<::wolvrix::lib::core::OperationId> writers;
             for (const auto op : graph_.operations())
@@ -109,42 +112,21 @@ public:
                 const auto right = ::wolvrix::lib::core::readAttribute<int64_t>(graph_, b, "writerOrder").value();
                 return left != right ? left < right : a.index < b.index;
             });
-            for (const auto op : writers) write(op, next);
+            bool needsNextRound = false;
+            for (const auto op : writers) needsNextRound |= write(op, next);
             // Every detector samples history once, even when all consumers are disabled.
             for (const auto op : graph_.operations())
                 if (graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::edgeDetect) value(graph_.opResults(op)[0]);
             for (const auto& [key, current] : pendingHistory_) { history_[key] = current; ++historyUpdates_; }
             samplingEvents_ = false;
-            const bool changed = std::any_of(next.begin(), next.end(), [&](const auto& entry) {
-                return !exactlyEqual(entry.second, state_.at(entry.first));
-            });
             state_ = std::move(next); cache_.clear();
             observation.rounds.push_back(project());
-            if (!changed) break;
+            if (!needsNextRound) break;
             if (round == 63) throw std::runtime_error("Oracle fixture did not converge");
         }
         cache_.clear();
         for (const auto& port : graph_.outputPorts()) observation.outputs.emplace(port.name, text(value(port.value)));
-        for (const auto op : graph_.operations()) {
-            const auto kind = graph_.opKind(op);
-            if (kind != ::wolvrix::lib::dialect::grh::op::systemTask && kind != ::wolvrix::lib::dialect::grhsim::op::systemTask) continue;
-            const auto name = ::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "name").value();
-            if (name != "monitor" && name != "strobe") continue;
-            const auto args = graph_.opOperands(op);
-            const auto first = kind == ::wolvrix::lib::dialect::grhsim::op::systemTask ? 2u : 1u;
-            const auto events = ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph_, op, "eventEdge").value_or(std::vector<std::string>{}).size();
-            const bool event = events || ::wolvrix::lib::core::readAttribute<bool>(graph_, op, "eventDriven").value_or(false);
-            bool changed = false;
-            if (!event) {
-                auto& previous = taskPrevious_[op];
-                if (previous.empty()) for (std::size_t i = first - 1; i < args.size(); ++i) previous.emplace_back(graph_.valueWidth(args[i]), 0, false);
-                for (std::size_t i = first - 1; i < args.size(); ++i) {
-                    const auto current = value(args[i]); changed |= !exactlyEqual(current, previous[i - first + 1]); previous[i - first + 1] = current;
-                }
-            }
-            if ((event ? deferred_.contains(op) : changed) && !zero(value(args[first - 1])))
-                log(op, args.subspan(first, args.size() - first - events));
-        }
+        outputTasks();
         observation.states = project(); observation.effects = effects_;
         return observation;
     }
@@ -160,28 +142,27 @@ private:
     }
     void execute(::wolvrix::lib::core::OperationId op) {
         const auto kind = graph_.opKind(op);
-        if (kind == ::wolvrix::lib::dialect::grhsim::op::dpiCall) call(op);
+        if (kind == ::wolvrix::lib::dialect::grhsim::op::dpicCall) call(op);
         else if (kind == ::wolvrix::lib::dialect::grhsim::op::systemTask) task(op);
         else for (const auto result : graph_.opResults(op)) value(result);
     }
     Observation partitionEval() {
-        if (schedule_ && !sim::verifySinkSchedule(graph_, *schedule_).empty()) throw std::runtime_error("Oracle received an invalid schedule");
+        if (schedule_ && !schedule_->stamp.matches(graph_))
+            throw std::runtime_error("Oracle received a stale Commit schedule");
         Observation observation;
         for (uint32_t round = 0; round < 64; ++round) {
             cache_.clear(); executed_.clear(); pendingHistory_.clear(); pulses_.clear(); phase_ = "event"; samplingEvents_ = true;
             for (const auto op : graph_.operations()) if (region(op, "event")) execute(op);
             for (const auto& [key, current] : pendingHistory_) { history_[key] = current; ++historyUpdates_; }
             samplingEvents_ = false;
-            for (const auto op : graph_.operations())
-                if (::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "grhsim.timeslot") == "event" && fire(op)) deferred_.insert(op);
-            phase_ = "general";
+            phase_ = "compute";
             // Execute actual leaf partitions in a dependency/order DAG. This
             // is independent of the optimizer's cutter and does not flatten
             // away the ownership constraints under test.
             std::map<std::vector<std::string>, std::vector<::wolvrix::lib::core::OperationId>> parts;
             std::map<std::vector<std::string>, std::set<std::vector<std::string>>> dependencies;
             std::map<int64_t, ::wolvrix::lib::core::OperationId> effects;
-            for (const auto op : graph_.operations()) if (region(op, "general") && !::wolvrix::lib::dialect::grhsim::isWriter(graph_.opKind(op))) {
+            for (const auto op : graph_.operations()) if (region(op, "compute")) {
                 parts[owner(op)].push_back(op);
                 if (const auto order = ::wolvrix::lib::core::readAttribute<int64_t>(graph_, op, "grhsim.effectOrder")) effects.emplace(*order, op);
             }
@@ -204,13 +185,12 @@ private:
                 }
                 if (!progress) throw std::runtime_error("Oracle partition DAG is cyclic");
             }
-            const auto before = state_;
+            observeMonitor();
             auto next = state_;
             std::vector<::wolvrix::lib::core::OperationId> writers;
-            if (schedule_) for (const auto& run : schedule_->generalRuns) {
-                for (const auto ordinal : sim::requiredNonsinkOrdinals(*schedule_, run))
-                    if (!done.contains(schedule_->nonsinkKeys[ordinal])) throw std::runtime_error("Missing sink dependency execution");
-                writers.insert(writers.end(), run.orderedWriters.begin(), run.orderedWriters.end());
+            if (schedule_) {
+                for (const auto& block : schedule_->blocks)
+                    writers.insert(writers.end(), block.writers.begin(), block.writers.end());
             } else {
                 for (const auto op : graph_.operations()) if (::wolvrix::lib::dialect::grhsim::isWriter(graph_.opKind(op))) writers.push_back(op);
                 std::sort(writers.begin(), writers.end(), [&](auto a, auto b) {
@@ -219,32 +199,23 @@ private:
                     return left != right ? left < right : a.index < b.index;
                 });
             }
-            for (const auto op : writers) for (const auto input : graph_.opOperands(op)) value(input); // General snapshots.
             for (const auto op : writers) {
-                const auto target = ::wolvrix::lib::dialect::grhsim::writerTarget(graph_, op);
-                if (::wolvrix::lib::core::readAttribute<std::string>(graph_, target, "grhsim.statePolicy") != "large-sink") write(op, next);
+                for (const auto input : graph_.opOperands(op)) {
+                    const auto source = graph_.valueDef(input);
+                    if (source && region(source, "compute") && !done.contains(owner(source)))
+                        throw std::runtime_error("Missing Compute dependency execution");
+                    value(input);
+                }
             }
-            phase_ = "large";
-            if (schedule_) {
-                for (const auto& run : schedule_->largeCommitRuns) for (const auto op : run.orderedWriters) write(op, next);
-            } else for (const auto op : writers)
-                if (::wolvrix::lib::core::readAttribute<std::string>(graph_, ::wolvrix::lib::dialect::grhsim::writerTarget(graph_, op), "grhsim.statePolicy") == "large-sink") write(op, next);
+            bool needsNextRound = false;
+            for (const auto op : writers) needsNextRound |= write(op, next);
             state_ = std::move(next); phase_ = ""; cache_.clear(); observation.rounds.push_back(project());
-            if (state_ == before) break;
+            if (!needsNextRound) break;
             if (round == 63) throw std::runtime_error("Partition oracle fixture did not converge");
         }
         phase_ = "output"; cache_.clear();
         for (const auto& port : graph_.outputPorts()) observation.outputs.emplace(port.name, text(value(port.value)));
-        // All task comparisons observe old histories; commit every new history
-        // together only after every Output task has evaluated.
-        for (const auto op : graph_.operations()) if (region(op, "output") && graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::systemTask) {
-            const auto args = graph_.opOperands(op);
-            if ((::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "grhsim.timeslot") != "event" || deferred_.contains(op)) && !zero(value(args[1]))) log(op, args.subspan(2));
-        }
-        std::vector<std::pair<::wolvrix::lib::core::OperationId, SVInt>> histories;
-        for (const auto op : graph_.operations()) if (graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::historyWrite)
-            histories.emplace_back(::wolvrix::lib::dialect::grhsim::writerTarget(graph_, op), value(graph_.opOperands(op)[0]));
-        for (const auto& [state, bits] : histories) state_.at(state) = bits;
+        outputTasks();
         observation.states = project(); observation.effects = effects_; phase_.clear();
         return observation;
     }
@@ -289,7 +260,7 @@ private:
     }
     bool fire(::wolvrix::lib::core::OperationId op) {
         const auto kind = graph_.opKind(op);
-        if ((::wolvrix::lib::dialect::grhsim::isWriter(kind) && kind != ::wolvrix::lib::dialect::grhsim::op::latchWrite) || kind == ::wolvrix::lib::dialect::grhsim::op::dpiCall || kind == ::wolvrix::lib::dialect::grhsim::op::systemTask)
+        if ((::wolvrix::lib::dialect::grhsim::isWriter(kind) && kind != ::wolvrix::lib::dialect::grhsim::op::latchWritePort) || kind == ::wolvrix::lib::dialect::grhsim::op::dpicCall || kind == ::wolvrix::lib::dialect::grhsim::op::systemTask)
             return !zero(value(graph_.opOperands(op)[0]));
         const auto edges = ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph_, op, "eventEdge").value_or(std::vector<std::string>{});
         const auto args = graph_.opOperands(op);
@@ -316,21 +287,63 @@ private:
         for (const auto arg : args) entry += text(value(arg)) + ",";
         effects_.push_back(std::move(entry));
     }
+    std::span<const ::wolvrix::lib::core::ValueId> taskArguments(::wolvrix::lib::core::OperationId op) const {
+        const auto first = graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::systemTask ? 2u : 1u;
+        const auto args = graph_.opOperands(op);
+        const auto events = ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph_, op, "eventEdge")
+            .value_or(std::vector<std::string>{}).size();
+        return args.subspan(first, args.size() - first - events);
+    }
+    bool updateTaskValues(std::vector<SVInt>& previous, std::span<const ::wolvrix::lib::core::ValueId> args) {
+        std::vector<SVInt> current;
+        current.reserve(args.size());
+        for (const auto arg : args) current.push_back(value(arg));
+        const bool changed = !std::equal(current.begin(), current.end(), previous.begin(), previous.end(),
+            [](const SVInt& a, const SVInt& b) { return exactlyEqual(a, b); });
+        previous = std::move(current);
+        return changed;
+    }
+    void observeMonitor() {
+        if (monitorSite_ && updateTaskValues(monitorValues_, taskArguments(monitorSite_)))
+            monitorPending_ = true;
+    }
+    void outputTasks() {
+        if (monitorPending_) log(monitorSite_, taskArguments(monitorSite_));
+        for (const auto op : strobes_) log(op, taskArguments(op));
+        monitorPending_ = false;
+    }
     void task(::wolvrix::lib::core::OperationId op) {
         const auto kind = graph_.opKind(op); const auto args = graph_.opOperands(op);
         const auto first = kind == ::wolvrix::lib::dialect::grhsim::op::systemTask ? 2u : 1u;
         const auto name = ::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "name").value();
-        if (name == "monitor" || name == "strobe") { if (fire(op)) deferred_.insert(op); return; }
-        if (!fire(op) || zero(value(args[first - 1]))) return;
-        const auto events = ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph_, op, "eventEdge").value_or(std::vector<std::string>{}).size();
-        log(op, args.subspan(first, args.size() - first - events));
+        const auto process = ::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "procKind");
+        const bool initial = process == "initial";
+        if (initial && initialTasks_.contains(op)) return;
+        const bool eventDriven = ::wolvrix::lib::core::readAttribute<bool>(graph_, op, "eventDriven").value_or(false) ||
+            !::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph_, op, "eventEdge")
+                .value_or(std::vector<std::string>{}).empty();
+        const auto displayArgs = taskArguments(op);
+        const auto condition = args[first - 1];
+        if (!initial && !eventDriven) {
+            const auto [slot, inserted] = taskPrevious_.try_emplace(op);
+            if (!updateTaskValues(slot->second, args.subspan(first - 1, displayArgs.size() + 1)) && !inserted)
+                return;
+        }
+        if (!fire(op) || zero(value(condition))) return;
+        if (initial) initialTasks_.insert(op);
+        if (name == "strobe") strobes_.push_back(op);
+        else if (name == "monitor") {
+            monitorSite_ = op;
+            monitorPending_ = true;
+            updateTaskValues(monitorValues_, displayArgs);
+        } else log(op, displayArgs);
     }
     void call(::wolvrix::lib::core::OperationId op) {
         const auto args = graph_.opOperands(op), results = graph_.opResults(op);
-        const auto first = graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::dpiCall ? 2u : 1u;
+        const auto first = graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::dpicCall ? 2u : 1u;
         auto& held = held_[op];
         if (held.empty()) for (const auto result : results) held.emplace_back(graph_.valueWidth(result), 0, graph_.valueSigned(result));
-        if (!phase_.empty() && phase_ != "general") {
+        if (!phase_.empty() && phase_ != "compute") {
             for (std::size_t i = 0; i < results.size(); ++i) cache_.insert_or_assign(results[i], held[i]);
             return;
         }
@@ -371,12 +384,12 @@ private:
             result = SVInt(1, edge(::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "edge").value(), history_[key], current), false);
             pendingHistory_[key] = current;
             pulses_.insert_or_assign(id, result);
-        } else if (kind == ::wolvrix::lib::dialect::grh::op::dpicCall || kind == ::wolvrix::lib::dialect::grhsim::op::dpiCall) { call(op); return cache_.at(id); }
+        } else if (kind == ::wolvrix::lib::dialect::grh::op::dpicCall || kind == ::wolvrix::lib::dialect::grhsim::op::dpicCall) { call(op); return cache_.at(id); }
         else if (kind == ::wolvrix::lib::dialect::grh::op::systemFunction || kind == ::wolvrix::lib::dialect::grhsim::op::systemFunction) {
             const auto name = ::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "name").value();
             const bool pure = ::wolvrix::lib::dialect::grh::systemFunctionEffect(graph_, op) == "pure";
             const auto sample = ::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "sampleId").value_or("grhsim.sample/" + std::string(graph_.getOperation(op).symbolText()));
-            if (!pure && !phase_.empty() && phase_ != "general") {
+            if (!pure && !phase_.empty() && phase_ != "compute") {
                 if (samples_.contains(sample)) return normalize(id, samples_.at(sample));
                 if (heldSamples_.contains(sample)) return normalize(id, heldSamples_.at(sample));
                 return SVInt(graph_.valueWidth(id), 0, graph_.valueSigned(id));
@@ -458,11 +471,7 @@ private:
         else if (kind == ::wolvrix::lib::dialect::grh::op::reduceXor) result = SVInt(a(0).reductionXor());
         else if (kind == ::wolvrix::lib::dialect::grh::op::mux) result = preserveUnknowns_ ?
             mux(a(0), a(1), a(2)) : zero(a(0)) ? a(2) : a(1);
-        else if (kind == ::wolvrix::lib::dialect::grhsim::op::bitSelect) result = (a(0) & a(1)) | (~a(0) & a(2));
-        else if (kind == ::wolvrix::lib::dialect::grhsim::op::prioritySelect) {
-            const auto count = (args.size() - 1) / 2; result = a(args.size() - 1);
-            for (std::size_t i = 0; i < count; ++i) if (!zero(a(i))) { result = a(count + i); break; }
-        } else if (kind == ::wolvrix::lib::dialect::grh::op::concat || kind == ::wolvrix::lib::dialect::grh::op::arrayCreate) {
+        else if (kind == ::wolvrix::lib::dialect::grh::op::concat || kind == ::wolvrix::lib::dialect::grh::op::arrayCreate) {
             std::vector<SVInt> parts;
             for (std::size_t i = 0; i < args.size(); ++i) parts.push_back(a(kind == ::wolvrix::lib::dialect::grh::op::concat ? i : args.size() - i - 1));
             result = SVInt::concat(parts);
@@ -473,28 +482,20 @@ private:
             uint64_t row = 0; const auto shape = graph_.valueShape(args[0]);
             for (std::size_t i = 1; i < args.size(); ++i) row = row * shape[i - 1] + a(i).as<uint64_t>().value();
             result = a(0).lshr(SVInt(row * graph_.valueWidth(id)));
-        } else if (kind == ::wolvrix::lib::dialect::grhsim::op::maskedOr) {
-            result = SVInt(graph_.valueWidth(id), 0, graph_.valueSigned(id));
-            if (const auto views = ::wolvrix::lib::core::readAttribute<std::vector<int64_t>>(graph_, op, "views")) {
-                for (std::size_t i = 0; i < views->size(); i += 4)
-                    if (!zero(a((*views)[i]).slice((*views)[i + 1], (*views)[i + 1])))
-                        result |= a((*views)[i + 2]).lshr(SVInt(static_cast<uint64_t>((*views)[i + 3]))).trunc(graph_.valueWidth(id));
-            } else for (int32_t i = 0; i < graph_.valueWidth(args[0]); ++i)
-                if (!zero(a(0).slice(i, i))) result |= a(1).lshr(SVInt(static_cast<uint64_t>(i * graph_.valueWidth(id)))).trunc(graph_.valueWidth(id));
         } else throw std::runtime_error("Unsupported oracle op: " + std::string(::wolvrix::lib::core::toString(kind)));
         result = normalize(id, result); cache_.insert_or_assign(id, result); return result;
     }
-    void write(::wolvrix::lib::core::OperationId op, std::unordered_map<::wolvrix::lib::core::OperationId, SVInt, ::wolvrix::lib::core::OperationIdHash>& next) {
+    bool write(::wolvrix::lib::core::OperationId op, std::unordered_map<::wolvrix::lib::core::OperationId, SVInt, ::wolvrix::lib::core::OperationIdHash>& next) {
         const auto kind = graph_.opKind(op);
         const auto args = graph_.opOperands(op);
-        const bool converted = ::wolvrix::lib::dialect::grhsim::isWriter(kind), latch = kind == ::wolvrix::lib::dialect::grhsim::op::latchWrite || kind == ::wolvrix::lib::dialect::grh::op::latchWritePort;
+        const bool converted = ::wolvrix::lib::dialect::grhsim::isWriter(kind), latch = kind == ::wolvrix::lib::dialect::grhsim::op::latchWritePort || kind == ::wolvrix::lib::dialect::grh::op::latchWritePort;
         const auto first = converted && !latch ? 1u : 0u;
-        if (!fire(op) || zero(value(args[first]))) return;
+        if (!fire(op) || zero(value(args[first]))) return false;
         const auto target = graph_.findOperation(::wolvrix::lib::core::readAttribute<std::string>(graph_, op, latch ? "latchSymbol" : "regSymbol").value());
         const auto type = ::wolvrix::lib::dialect::grh::stateLogicalType(graph_, target);
-        const bool indexed = kind == ::wolvrix::lib::dialect::grhsim::op::writeArray || kind == ::wolvrix::lib::dialect::grhsim::op::writeArrayMask || kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort || kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort;
-        const bool masked = latch || kind == ::wolvrix::lib::dialect::grhsim::op::writeMask || kind == ::wolvrix::lib::dialect::grhsim::op::writeArrayMask || kind == ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort || kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort;
-        const bool fill = kind == ::wolvrix::lib::dialect::grhsim::op::fill || kind == ::wolvrix::lib::dialect::grh::op::registerFillPort;
+        const bool indexed = kind == ::wolvrix::lib::dialect::grhsim::op::registerWriteArrayPort || kind == ::wolvrix::lib::dialect::grhsim::op::registerWriteArrayMaskPort || kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort || kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort;
+        const bool masked = latch || kind == ::wolvrix::lib::dialect::grhsim::op::registerWriteMaskPort || kind == ::wolvrix::lib::dialect::grhsim::op::registerWriteArrayMaskPort || kind == ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort || kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort;
+        const bool fill = kind == ::wolvrix::lib::dialect::grhsim::op::registerFillPort || kind == ::wolvrix::lib::dialect::grh::op::registerFillPort;
         const auto events = ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph_, op, "eventEdge").value_or(std::vector<std::string>{}).size();
         const auto end = args.size() - events, dataIndex = end - (masked ? 2 : 1);
         int64_t offset = 0, width = type.width;
@@ -502,7 +503,7 @@ private:
             const auto rank = dataIndex - first - 1;
             for (std::size_t i = 0; i < rank; ++i) {
                 const auto index = value(args[first + 1 + i]).as<uint64_t>();
-                if (!index || *index >= static_cast<uint64_t>(type.shape[i])) return;
+                if (!index || *index >= static_cast<uint64_t>(type.shape[i])) return false;
                 width /= type.shape[i]; offset += *index * width;
             }
         }
@@ -510,15 +511,19 @@ private:
         if (fill && data.getBitWidth() == static_cast<unsigned>(type.leafWidth()))
             data = data.replicate(SVInt(static_cast<uint64_t>(type.width / type.leafWidth())));
         data = data.resize(width);
-        if (!masked) next.at(target).set(offset + width - 1, offset, data);
+        auto& targetValue = next.at(target);
+        const bool scalar = type.shape.empty();
+        const auto before = scalar ? targetValue : SVInt{};
+        if (!masked) targetValue.set(offset + width - 1, offset, data);
         else {
             // GRH mask writes use procedural if(mask[i]): zero or unknown
             // mask lanes hold their exact old value, including Z.
             const auto mask = value(args[end - 1]).resize(width);
             for (int32_t bit = 0; bit < width; ++bit)
                 if (static_cast<bool>(mask[bit]))
-                    next.at(target).set(offset + bit, offset + bit, data.slice(bit, bit));
+                    targetValue.set(offset + bit, offset + bit, data.slice(bit, bit));
         }
+        return !scalar || !exactlyEqual(before, targetValue);
     }
 
     const ::wolvrix::lib::core::Graph& graph_;
@@ -531,11 +536,15 @@ private:
     std::map<std::string, bool> history_, pendingHistory_;
     std::map<std::string, SVInt> samples_;
     std::map<std::string, SVInt> heldSamples_;
-    const sim::SinkSchedule* schedule_ = nullptr;
+    const sim::CommitSchedule* schedule_ = nullptr;
     bool preserveUnknowns_ = false;
     std::string phase_;
     bool samplingEvents_ = false;
-    std::set<::wolvrix::lib::core::OperationId, bool(*)(::wolvrix::lib::core::OperationId, ::wolvrix::lib::core::OperationId)> deferred_{[](auto a, auto b) { return a.index < b.index; }};
+    ::wolvrix::lib::core::OperationId monitorSite_;
+    std::vector<SVInt> monitorValues_;
+    bool monitorPending_ = false;
+    std::vector<::wolvrix::lib::core::OperationId> strobes_;
+    std::unordered_set<::wolvrix::lib::core::OperationId, ::wolvrix::lib::core::OperationIdHash> initialTasks_;
     std::unordered_set<::wolvrix::lib::core::OperationId, ::wolvrix::lib::core::OperationIdHash> executed_;
     std::vector<std::string> effects_;
     uint64_t random_ = 417, evaluations_ = 0;

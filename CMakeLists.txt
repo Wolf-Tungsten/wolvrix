@@ -159,10 +159,10 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/expr_opt.cpp
     lib/transform/used_bits.cpp
     lib/transform/split_nodes.cpp
-    lib/transform/grhsim/split-event-and-output.cpp
-    lib/transform/grhsim/split-nonsink-and-sink.cpp
-    lib/transform/grhsim/partition-nonsink.cpp
-    lib/transform/grhsim/partition-sink.cpp
+    lib/transform/grhsim/split-event-output.cpp
+    lib/transform/grhsim/split-compute-commit.cpp
+    lib/transform/grhsim/partition-compute.cpp
+    lib/transform/grhsim/partition-commit.cpp
     lib/transform/demo_stats.cpp
     lib/transform/const_fold.cpp
     lib/transform/redundant_elim.cpp
@@ -252,6 +252,8 @@ target_compile_definitions(wolvrix-lib
     PRIVATE
         WOLVRIX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
+set_source_files_properties(lib/transform/grhsim/partition-compute.cpp
+    PROPERTIES COMPILE_DEFINITIONS "WOLVRIX_GIT_SHA=\"${WOLVRIX_GIT_SHA}\"")
 set_target_properties(wolvrix-lib PROPERTIES
     BUILD_RPATH "$ORIGIN"
     INSTALL_RPATH "$ORIGIN"
@@ -483,11 +485,11 @@ target_compile_definitions(grhsim-firrtl-nodes PRIVATE
     WOLVRIX_GRHSIM_PARTITION_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partitions/firrtl")
 register_test_exe(grhsim-firrtl-nodes)
 
-add_executable(grhsim-sink-schedule-tests tests/transform/test_grhsim_sink_schedule.cpp)
-target_link_libraries(grhsim-sink-schedule-tests PRIVATE wolvrix-lib)
-target_compile_definitions(grhsim-sink-schedule-tests PRIVATE
-    WOLVRIX_GRHSIM_PARTITION_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partitions/sink")
-register_test_exe(grhsim-sink-schedule-tests)
+add_executable(grhsim-commit-schedule-tests tests/transform/test_grhsim_commit_schedule.cpp)
+target_link_libraries(grhsim-commit-schedule-tests PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-commit-schedule-tests PRIVATE
+    WOLVRIX_GRHSIM_PARTITION_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partitions/commit")
+register_test_exe(grhsim-commit-schedule-tests)
 
 add_executable(grhsim-cpu-st-cpp-tests tests/emit/test_grhsim_cpu_st_cpp.cpp)
 target_link_libraries(grhsim-cpu-st-cpp-tests PRIVATE wolvrix-lib)

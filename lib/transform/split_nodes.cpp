@@ -113,6 +113,15 @@ bool scalarUnsignedLogic(const Graph& graph, ValueId value)
     return type.kind == ValueType::Logic && type.shape.empty() && !type.isSigned && type.width > 0;
 }
 
+slang::SVInt readLogicBits(std::string_view literal, int32_t width)
+{
+    if (literal == "x" || literal == "'x") return slang::SVInt::createFillX(width, false);
+    if (literal == "z" || literal == "'z") return slang::SVInt::createFillZ(width, false);
+    if (literal == "'1") return ~slang::SVInt(width, 0, false);
+    if (literal == "'0") return slang::SVInt(width, 0, false);
+    return slang::SVInt::fromString(literal).resize(width);
+}
+
 bool splitEligibleKind(OperationKind kind)
 {
     switch (kind) {
@@ -1955,7 +1964,7 @@ private:
             // Random initialization has a stream identity. Independent member
             // generators do not preserve the original deterministic stream.
             if (init.size() != 1 || init.front().kind != ::wolvrix::lib::dialect::grh::InitKind::Constant) continue;
-            auto initial = slang::SVInt::fromString(init.front().value).resize(family.type.width);
+            auto initial = readLogicBits(init.front().value, family.type.width);
             if (twoState_ || family.type.domain == LogicDomain::TwoState) initial.flattenUnknowns();
             std::vector<Range> ranges;
             for (auto first = family.cuts.begin(), last = std::next(first); last != family.cuts.end(); ++first, ++last)
@@ -2346,7 +2355,7 @@ private:
                     auto type = graph_.valueLogicalType(value);
                     type.width = static_cast<int32_t>(width);
                     result = cloneOperation(producer, {}, type);
-                    auto bits = slang::SVInt::fromString(*literal).resize(graph_.valueWidth(value));
+                    auto bits = readLogicBits(*literal, graph_.valueWidth(value));
                     if (twoState_ || type.domain == LogicDomain::TwoState) bits.flattenUnknowns();
                     bits = bits.slice(low + width - 1, low);
                     graph_.setAttr(graph_.valueDef(result), "constValue",

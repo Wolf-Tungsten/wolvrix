@@ -30,7 +30,7 @@ with wolvrix.Session() as sess:
 | Pass | Purpose | Typical Use |
 | --- | --- | --- |
 | [`blackbox-guard`](blackbox-guard.md) | Create stub graphs for unresolved black boxes | importing incomplete designs |
-| [`activity-schedule`](activity-schedule.md) | build the retained ordinary-GRH activity analysis | schedule analysis; not the production CPU emitter's SinkSchedule |
+| [`activity-schedule`](activity-schedule.md) | build ordinary-GRH activity analysis | schedule analysis |
 | [`comb-loop-elim`](comb-loop-elim.md) | detect and optionally repair combinational loops | loop cleanup and diagnostics |
 | [`hier-flatten`](hier-flatten.md) | flatten hierarchy | later optimization or verification |
 | [`instance-inline`](instance-inline.md) | inline a selected instance path | local expansion after partitioning |
@@ -45,7 +45,7 @@ with wolvrix.Session() as sess:
 | [`memory-init-check`](memory-init-check.md) | validate memory initialization consistency | memory checking |
 | [`repcut`](repcut.md) | partition one graph with RepCut | large-graph partitioning |
 | [`simplify`](simplify.md) | run standard IR simplifications | general cleanup and optimization |
-| [`grhsim-dialect-translate`](grhsim-transforms.md) | convert writes, events and calls on the same Wolvrix IR graph | flat, unpartitioned simulation graph |
+| [`grh-to-grhsim`](grhsim-transforms.md) | convert writes, events and calls on the same Wolvrix IR graph | flat, unpartitioned simulation graph |
 | [`expr-opt`](grhsim-transforms.md#expr-opt) | GSIM-compatible expression-tree cleanup | after external DCE, before conversion |
 | [`used-bits`](grhsim-transforms.md#used-bits) | backward used-bit analysis and width narrowing | after expression cleanup, before conversion |
 | [`split-nodes`](grhsim-transforms.md#split-nodes) | split independently used static bit ranges in scalar GRH expressions | after used-bit narrowing, before the second external DCE |
@@ -53,10 +53,10 @@ with wolvrix.Session() as sess:
 | [`alias-analysis`](grhsim-transforms.md#alias-analysis) | redirect identity scalar views to their source values | after constant propagation, before pattern detection |
 | [`pattern-detect`](grhsim-transforms.md#pattern-detect) | expose safe concat/equality patterns | after alias analysis, before common-expression sharing |
 | [`common-expr`](grhsim-transforms.md#common-expr) | share repeated pure scalar expression trees | before the final explicit DCE and conversion |
-| [`split-event-and-output`](grhsim-transforms.md) | extract Event/Output closures and histories | first simulation owners |
-| [`split-nonsink-and-sink`](grhsim-transforms.md) | classify General work and state writes by total size | NonSink, SmallSink and LargeSink |
-| [`partition-nonsink`](grhsim-transforms.md#activity-partitioning) | form activity supernodes and leaves | activation granularity |
-| [`partition-sink`](grhsim-transforms.md#sink-groups-and-sinkschedule) | preserve ordered writer runs and publish SinkSchedule | current CPU emission |
+| [`split-event-output`](grhsim-transforms.md#phase-extraction-and-partitioning) | extract Event and Output cones | phase owners |
+| [`split-compute-commit`](grhsim-transforms.md#phase-extraction-and-partitioning) | move design state writes to Commit | Compute and Commit owners |
+| [`partition-compute`](grhsim-transforms.md#phase-extraction-and-partitioning) | group SemanticTree Nodes into SuperNodes | activation and execution order |
+| [`partition-commit`](grhsim-transforms.md#phase-extraction-and-partitioning) | group writers by priority and edges | CommitSchedule for CPU emission |
 | [`stats`](stats.md) | collect design statistics | analysis and debugging |
 
 ## Internal Passes Used By `simplify`

@@ -1,7 +1,7 @@
 # Wolvrix IR JSON 规范（StoreJson）
 
 GRH 和 GRHSIM 方言共用本格式。JSON 保存注册的 op 名称、完整类型和图属性。
-仿真图的虚拟归属保存在 op 属性中。SinkSchedule 和 emitter 私有计划在加载图后
+仿真图的虚拟归属保存在 op 属性中。CommitSchedule 和 emitter 私有布局在加载图后
 重新构建，见 [仿真流程](../grhsim.md#python-and-checkpoints)。
 
 StoreJson 输出 Wolvrix IR 设计的紧凑 JSON 表示，供 CLI 和测试使用。默认写入 `grh.json`（位于 `StoreOptions::outputDir`，缺省为当前工作目录），并通过 `StoreOptions::jsonMode` 控制排版：

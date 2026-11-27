@@ -4,7 +4,6 @@
 #include "../transform/grhsim_oracle.hpp"
 #include "transform/pass_factory.hpp"
 #include "transform/semantic_exchange.hpp"
-#include "emit/grhsim/cpu-st-cpp.hpp"
 #include "emit/system_verilog.hpp"
 
 #include <array>
@@ -183,10 +182,9 @@ void chirrtlLaneWriters() {
     require(cycle(0, 0, 0, 0, 15) == 0x67b, "mport modified an inactive row");
 }
 
-void unsupportedConsumersRejectBeforeMutation() {
-    namespace emit = wolvrix::lib::emit;
+void simulationConversionPreservesArrayUpdate() {
     for (const bool annotations : {false, true}) {
-        const auto name = std::string("array-update-unsupported-") + (annotations ? "tree" : "plain");
+        const auto name = std::string("array-update-conversion-") + (annotations ? "tree" : "plain");
         auto result = text(name, R"FIR(    input a : UInt<4>[2]
     input i : UInt<2>
     input d : UInt<4>
@@ -198,31 +196,16 @@ void unsupportedConsumersRejectBeforeMutation() {
         auto& design = *result.design;
         const auto& graph = *design.findGraph("top");
         require(bool(graph.semanticTree()) == annotations && updates(graph).size() == 1,
-                "unsupported-consumer fixture has the wrong tree/operation boundary");
+                "array-update fixture has the wrong tree/operation boundary");
         run(design, std::make_unique<tx::GrhVerifyPass>());
         const auto before = wolvrix::lib::core::StoreJson{}.storeToString(design);
         require(before.has_value(), "unsupported-consumer snapshot failed");
-        ::wolvrix::lib::core::PassManager manager;
-        std::string error;
-        auto conversion = tx::makePass("grhsim-dialect-translate", {}, error);
-        require(bool(conversion), error);
-        manager.addPass(std::move(conversion));
-        ::wolvrix::lib::core::PassDiagnostics rejected;
-        const auto outcome = manager.run(design, rejected);
-        require(!outcome.success && !outcome.changed && outcome.stages.empty(),
-                "unsupported conversion executed before preflight rejection");
-        constexpr std::string_view expected = "grh.combArrayUpdate";
-        require(std::any_of(rejected.messages().begin(), rejected.messages().end(), [&](const auto& entry) {
-            return entry.message.find(expected) != std::string::npos &&
-                entry.passName == "grhsim-dialect-translate";
-        }), "unsupported conversion lacks its preflight diagnostic");
-        require(wolvrix::lib::core::StoreJson{}.storeToString(design) == before,
-                "unsupported conversion mutated the source graph");
-
-        const auto rejectEmitter = [&](auto& emitter, auto& diagnostics, std::string_view backend) {
-            const auto output = artifact("firrtl-array-update") / name / backend;
+        {
+            const auto output = artifact("firrtl-array-update") / name / "sv";
             std::filesystem::remove_all(output);
             ::wolvrix::lib::core::EmitOptions options;
+            ::wolvrix::lib::core::EmitDiagnostics diagnostics;
+            wolvrix::lib::emit::EmitSystemVerilog emitter(&diagnostics);
             options.outputDir = output.string();
             const auto emitted = emitter.emit(design, options);
             require(!emitted.success && emitted.artifacts.empty() && !std::filesystem::exists(output),
@@ -232,13 +215,13 @@ void unsupportedConsumersRejectBeforeMutation() {
             }), "unsupported emitter lacks the grh.combArrayUpdate diagnostic");
             require(wolvrix::lib::core::StoreJson{}.storeToString(design) == before,
                     "unsupported emitter changed the source graph");
-        };
-        ::wolvrix::lib::core::EmitDiagnostics svDiagnostics;
-        emit::EmitSystemVerilog sv(&svDiagnostics);
-        rejectEmitter(sv, svDiagnostics, "sv");
-        ::wolvrix::lib::core::EmitDiagnostics simDiagnostics;
-        emit::GrhSimCpuStCpp sim(&simDiagnostics);
-        rejectEmitter(sim, simDiagnostics, "grhsim");
+        }
+        const auto operations = updates(graph);
+        std::string error;
+        auto conversion = tx::makePass("grh-to-grhsim", {}, error);
+        require(bool(conversion), error);
+        run(design, std::move(conversion));
+        require(updates(graph) == operations, "GRHSIM conversion changed the ordinary array update identity");
     }
 }
 
@@ -393,7 +376,7 @@ int main() {
         mixedRanksAndFinalConnectivity();
         wideIndexAndSingleBatch();
         chirrtlLaneWriters();
-        unsupportedConsumersRejectBeforeMutation();
+        simulationConversionPreservesArrayUpdate();
         sharedOraclePreservesKnownLanesWithUnknownWrites();
         rawIngestStaticProjectionsAndStateRanges();
         return 0;

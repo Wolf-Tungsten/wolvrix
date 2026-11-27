@@ -6,10 +6,6 @@
 #include "dialect/grh/ops.hpp"
 #include "transform/pass_factory.hpp"
 #include "transform/grhsim/grh-to-grhsim.hpp"
-#include "transform/grhsim/partition-nonsink.hpp"
-#include "transform/grhsim/partition-sink.hpp"
-#include "transform/grhsim/split-event-and-output.hpp"
-#include "transform/grhsim/split-nonsink-and-sink.hpp"
 #include "transform/verify.hpp"
 #include "grhsim_oracle.hpp"
 
@@ -129,15 +125,15 @@ struct Fixture {
     }
     void convert() {
         run(design, "common-expr", session);
-        run(design, "grhsim-dialect-translate", session);
+        run(design, "grh-to-grhsim", session);
     }
-    void split() { run(design, "split-event-and-output", session); run(design, "split-nonsink-and-sink", session); }
-    void partition() { run(design, "partition-nonsink", session); run(design, "partition-sink", session); }
+    void split() { run(design, "split-event-output", session); run(design, "split-compute-commit", session); }
+    void partition() { run(design, "partition-compute", session); run(design, "partition-commit", session); }
 };
 
 inline void compare(const ::wolvrix::lib::core::Design& reference, const ::wolvrix::lib::core::Design& candidate,
                     const std::vector<std::string>& probes, const std::vector<std::map<std::string, uint64_t>>& inputs,
-                    std::string_view label, const sim::SinkSchedule* schedule = nullptr) {
+                    std::string_view label, const sim::CommitSchedule* schedule = nullptr) {
     grhsim_test::Oracle before(*reference.findGraph("top"), probes);
     grhsim_test::Oracle after(*candidate.findGraph("top"), probes, schedule);
     checkpoint(reference, std::string(label) + "-reference");

@@ -477,7 +477,7 @@ void testGrhToGrhsimSemanticTree() {
     plain.output("out", plainRead);
     plain.write(::wolvrix::lib::dialect::grh::op::registerWritePort, plainState, {plainEnable, plainData, plainClk});
     convert(plain.design);
-    require(!plain.graph.semanticTree(), "grhsim-dialect-translate created a SemanticTree for a plain graph");
+    require(!plain.graph.semanticTree(), "grh-to-grhsim created a SemanticTree for a plain graph");
     for (const auto op : plain.graph.operations())
         require(plain.graph.opSemanticIds(op).empty(), "plain conversion invented operation SemanticIds");
     for (const auto value : plain.graph.values())

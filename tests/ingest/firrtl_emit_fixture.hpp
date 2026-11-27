@@ -14,7 +14,7 @@ inline void requireCombArrayUpdateConversionRejected(::wolvrix::lib::core::Desig
     require(before.has_value(), "F30 conversion preflight snapshot failed");
     ::wolvrix::lib::core::PassManager manager;
     std::string error;
-    auto conversion = tx::makePass("grhsim-dialect-translate", {}, error);
+    auto conversion = tx::makePass("grh-to-grhsim", {}, error);
     require(bool(conversion), error);
     manager.addPass(std::move(conversion));
     ::wolvrix::lib::core::PassDiagnostics rejected;
@@ -22,7 +22,7 @@ inline void requireCombArrayUpdateConversionRejected(::wolvrix::lib::core::Desig
     require(!outcome.success && !outcome.changed && outcome.stages.empty(),
             "F30 conversion did not fail before executing the unsupported pass");
     require(std::any_of(rejected.messages().begin(), rejected.messages().end(), [](const auto& entry) {
-        return entry.passName == "grhsim-dialect-translate" && entry.message.find("grh.combArrayUpdate") != std::string::npos;
+        return entry.passName == "grh-to-grhsim" && entry.message.find("grh.combArrayUpdate") != std::string::npos;
     }), "F30 conversion failed without the explicit preflight diagnostic");
     require(wolvrix::lib::core::StoreJson{}.storeToString(design) == before,
             "F30 conversion preflight changed the graph");
@@ -43,8 +43,10 @@ inline void pass(::wolvrix::lib::core::Design& design, ::wolvrix::lib::core::Ses
 inline void generate(::wolvrix::lib::core::Design& design, const std::filesystem::path& path, std::string_view driverText,
                      std::initializer_list<std::string_view> partitionOptions = {}) {
     ::wolvrix::lib::core::SessionStore session;
-    for (const auto name : {"grhsim-dialect-translate", "split-event-and-output", "split-nonsink-and-sink", "partition-nonsink", "partition-sink"})
-        pass(design, session, name, std::string_view(name) == "partition-nonsink" ? partitionOptions : std::initializer_list<std::string_view>{});
+    for (const auto name : {"grh-to-grhsim", "split-event-output", "split-compute-commit"})
+        pass(design, session, name);
+    pass(design, session, "partition-compute", partitionOptions);
+    pass(design, session, "partition-commit");
     valid(design);
     std::filesystem::remove_all(path); std::filesystem::create_directories(path);
     namespace emit = wolvrix::lib::emit;

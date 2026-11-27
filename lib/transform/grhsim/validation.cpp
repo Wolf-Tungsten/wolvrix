@@ -5,7 +5,6 @@
 #include "dialect/grhsim/ops.hpp"
 
 #include <algorithm>
-#include <functional>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -20,7 +19,6 @@ namespace {
     const bool registeredWorkflowKeys = [] {
         constexpr std::string_view keys[]{
             "grhsim.effectOrder",
-            "grhsim.hoistEnable",
             "grhsim.nodeClone",
             kPartition,
         };
@@ -56,7 +54,7 @@ namespace {
         return result;
     }
 
-    std::string partitionTopology(const Graph& graph)
+    std::string partitionTopology(const Graph& graph, bool partitionedCompute)
     {
         const auto operations = graph.operations();
         uint32_t last = 0;
@@ -65,12 +63,10 @@ namespace {
         std::vector<StringListView> owners;
         owners.reserve(operations.size());
         std::map<int64_t, std::size_t> effects;
-        bool hasSupernodes = false;
         for (const auto op : graph.operations()) {
             positions[op.index] = owners.size();
             const auto owner = ownerAttribute(graph, op);
             owners.push_back(owner.value_or(StringListView{}));
-            hasSupernodes |= owner && owner->size() == 4 && (*owner)[1] == "nonsink";
             if (const auto order = core::readAttribute<int64_t>(graph, op, "grhsim.effectOrder")) effects.emplace(*order, positions[op.index]);
         }
         std::vector<std::pair<std::size_t, std::size_t>> edges;
@@ -108,20 +104,42 @@ namespace {
             return ready.size() == count;
         };
         if (!acyclic(owners.size(), edges)) return "Cyclic computation or effect-order dependencies";
-        for (const bool supernodes : {false, true}) {
-            // Without a collapsible owner, both quotient graphs are identical.
-            if (supernodes && !hasSupernodes) break;
-            std::map<Owner, std::size_t> indices;
-            std::vector<std::size_t> quotient(owners.size());
-            for (std::size_t i = 0; i < owners.size(); ++i) {
-                auto key = copyOwner(owners[i]);
-                if (supernodes && key.size() == 4 && key[1] == "nonsink") key.resize(3);
-                quotient[i] = indices.emplace(std::move(key), indices.size()).first->second;
-            }
-            std::vector<std::pair<std::size_t, std::size_t>> links;
-            for (const auto& [source, target] : edges)
-                if (quotient[source] != quotient[target]) links.emplace_back(quotient[source], quotient[target]);
-            if (!acyclic(indices.size(), links)) return "Cyclic virtual partition dependencies";
+        if (!partitionedCompute) return {};
+
+        std::map<Owner, std::size_t> indices;
+        std::vector<std::size_t> quotient(owners.size());
+        for (std::size_t i = 0; i < owners.size(); ++i)
+            quotient[i] = indices.emplace(copyOwner(owners[i]), indices.size()).first->second;
+        std::vector<std::pair<std::size_t, std::size_t>> links;
+        for (const auto& [source, target] : edges)
+            if (quotient[source] != quotient[target]) links.emplace_back(quotient[source], quotient[target]);
+        if (!acyclic(indices.size(), links)) return "Cyclic virtual partition dependencies";
+
+        const auto metadata = graph.metadata(kComputePartitionOrder);
+        const auto* order = metadata ? std::get_if<std::vector<std::string>>(&*metadata) : nullptr;
+        if (!order) return "Partitioned Compute requires its ordered supernodes";
+        std::unordered_map<std::string_view, std::size_t> ordinals;
+        ordinals.reserve(order->size());
+        for (std::size_t ordinal = 0; ordinal < order->size(); ++ordinal)
+            if (!ordinals.emplace((*order)[ordinal], ordinal).second)
+                return "Duplicate Compute supernode in partition order";
+        std::vector<bool> used(order->size());
+        const auto noOrdinal = order->size();
+        std::vector<std::size_t> opOrdinals(owners.size(), noOrdinal);
+        for (std::size_t i = 0; i < owners.size(); ++i) {
+            if (owners[i].size() != 3 || owners[i][0] != "compute") continue;
+            const auto found = ordinals.find(owners[i][1]);
+            if (found == ordinals.end())
+                return "Compute supernode missing from partition order: " + std::string(owners[i][1]);
+            opOrdinals[i] = found->second;
+            used[found->second] = true;
+        }
+        if (std::ranges::find(used, false) != used.end())
+            return "Unknown Compute supernode in partition order";
+        for (const auto& [source, target] : edges) {
+            const auto from = opOrdinals[source], to = opOrdinals[target];
+            if (from != noOrdinal && to != noOrdinal && from > to)
+                return "Compute partition order contradicts a dependency";
         }
         return {};
     }
@@ -131,10 +149,10 @@ namespace {
 std::string simulationStage(const core::Graph& graph)
 {
     if (graph.metadata(kExecutionFailed)) throw std::invalid_argument("Incomplete GrhSIM execution transformation");
-    if (graph.metadata("grhsim.sinkConfig")) return "sink-partitioned";
-    if (graph.metadata("grhsim.nonsinkConfig")) return "nonsink-partitioned";
-    if (graph.metadata("grhsim.memMinBytes")) return "nonsink-sink-split";
-    if (graph.metadata("grhsim.effectPolicy")) return "event-output-split";
+    if (graph.metadata("grhsim.commitPartitioned")) return "commit-partitioned";
+    if (graph.metadata("grhsim.computePartitioned")) return "compute-partitioned";
+    if (graph.metadata("grhsim.computeCommitSplit")) return "compute-commit-split";
+    if (graph.metadata("grhsim.eventOutputSplit")) return "event-output-split";
     if (graph.metadata("grhsim.logicDomain")) return "converted";
     return {};
 }
@@ -153,11 +171,12 @@ std::string verifyGraph(const core::Graph& graph)
     } catch (const std::invalid_argument& error) {
         return error.what();
     }
-    if (stage.empty()) return "Run grhsim-dialect-translate before simulation optimizations";
+    if (stage.empty()) return "Run grh-to-grhsim before simulation optimizations";
     std::set<Owner> leaves;
     std::unordered_map<OperationId, std::unordered_set<int64_t>, OperationIdHash> writerOrders;
-    std::map<OperationId, uint32_t, std::function<bool(OperationId, OperationId)>> historyWriters(
-        [](OperationId a, OperationId b) { return a.index < b.index; });
+    const bool splitCommit = stage == "compute-commit-split" ||
+                             stage == "compute-partitioned" || stage == "commit-partitioned";
+    const bool partitionedCompute = stage == "compute-partitioned" || stage == "commit-partitioned";
     std::set<int64_t> effectOrders;
     const auto pathOf = [&](OperationId op) {
         return ownerAttribute(graph, op).value_or(StringListView{});
@@ -169,8 +188,7 @@ std::string verifyGraph(const core::Graph& graph)
     {
         const OperationKind kind = graph.opKind(op);
         const auto* definition = findOpDefinition(kind);
-        if (!definition || (definition->dialect != "grh" && definition->dialect != "grhsim") ||
-            kind == ::wolvrix::lib::dialect::grh::op::combArrayUpdate)
+        if (!definition || (definition->dialect != "grh" && definition->dialect != "grhsim"))
             return "Simulation pipeline cannot process " + std::string(toString(kind));
         if (kind != dialect::grhsim::op::systemTask && has(op, dialect::grhsim::kLiteralFormat))
             return "Literal task format belongs only to grhsim.systemTask";
@@ -194,91 +212,53 @@ std::string verifyGraph(const core::Graph& graph)
                 return "Duplicate writerOrder for state '" + graph.operationDisplayName(target) + "'";
         }
         const auto owner = ownerAttribute(graph, op);
-        if (stage == "converted" && owner) return "Converted graph must not contain virtual partitions";
-        if (stage == "converted" && (kind == dialect::grhsim::op::historyWrite || has(op, "grhsim.history") ||
-            has(op, "grhsim.timeslot") || has(op, "grhsim.sampleBoundary")))
-            return "Converted graph must not contain extraction histories or boundaries";
-        if (stage != "converted" && !declaration && (!owner || owner->empty())) return "Partitioned graph has an executable op without an owner";
+        if (stage == "converted" && owner) return "Converted graph already has partition owners";
+        if (stage != "converted" && !declaration && (!owner || owner->empty()))
+            return "Partitioned graph has an executable op without an owner";
         if (owner)
         {
-            if (declaration) return "Shared declarations must not have a virtual partition";
-            if (owner->empty() || ((*owner)[0] != "general" && (*owner)[0] != "event" && (*owner)[0] != "output"))
+            if (declaration) return "Shared declarations have no partition owner";
+            const auto root = (*owner)[0];
+            const bool compute = root == "compute";
+            if (!compute && root != "event" && root != "output" && root != "commit")
                 return "Unknown virtual partition root";
-            if (stage == "event-output-split" && owner->size() != 1) return "Premature partition refinement";
-            if (((*owner)[0] == "event" || (*owner)[0] == "output") && owner->size() != 1)
-                return "Event and Output are not refined by General partition passes";
-            if (stage == "nonsink-sink-split" && (*owner)[0] == "general" && owner->size() != 2)
-                return "Premature General partition refinement";
-            if (stage == "nonsink-partitioned" && (*owner)[0] == "general" &&
-                owner->size() > 2 && (*owner)[1] != "nonsink")
-                return "Premature sink partition refinement";
-            if (stage != "event-output-split" && (*owner)[0] == "general" &&
-                (owner->size() < 2 || ((*owner)[1] != "nonsink" && (*owner)[1] != "small-sink" && (*owner)[1] != "large-sink")))
-                return "Invalid General partition path";
-            for (const auto& component : *owner) if (component.empty()) return "Empty virtual partition key";
+            const std::size_t ownerSize = compute && partitionedCompute ? 3 : 1;
+            if (owner->size() != ownerSize)
+                return "Invalid partition owner depth";
+            for (const auto component : *owner)
+                if (component.empty()) return "Empty virtual partition key";
             leaves.insert(copyOwner(*owner));
-            if (stage == "nonsink-partitioned" || stage == "sink-partitioned")
-                if ((*owner)[0] == "general" && (*owner)[1] == "nonsink" && owner->size() != 4)
-                    return "Nonsink requires supernode and node ownership";
-            if (stage == "sink-partitioned" && (*owner)[0] == "general" && (*owner)[1] != "nonsink" && owner->size() != 3)
-                return "Sink requires complete group ownership";
-            if (kind == dialect::grhsim::op::edgeDetect && !sameOwner(*owner, Owner{"event"})) return "edge-detect must belong to Event";
-            if (kind == dialect::grhsim::op::historyWrite) {
-                if (!sameOwner(*owner, Owner{"output"})) return "History writes must belong to Output";
-                ++historyWriters[dialect::grhsim::writerTarget(graph, op)];
-            }
-            if (kind == dialect::grhsim::op::systemTask) {
-                const auto name = core::readAttribute<std::string>(graph, op, "name").value();
-                const auto timeslot = core::readAttribute<std::string>(graph, op, "grhsim.timeslot");
-                if (name == "monitor" || name == "strobe") {
-                    if (!sameOwner(*owner, Owner{"output"}) || !timeslot ||
-                        *timeslot != (core::readAttribute<bool>(graph, op, "eventDriven").value() ? "event" : "change"))
-                        return "Timeslot task requires Output and explicit event/change semantics";
-                } else if ((*owner)[0] != "general") return "Ordinary task must belong to General";
-            }
-            if (kind == dialect::grhsim::op::dpiCall || (kind == dialect::grhsim::op::systemFunction && operationEffect(graph, op) != OpEffect::Pure))
-                if ((*owner)[0] != "general") return "Effectful samples must execute in General";
-            if (dialect::grhsim::isWriter(kind)) {
-                if ((*owner)[0] != "general") return "Ordinary writer must belong to General";
-                if (core::readAttribute<std::string>(graph, dialect::grhsim::writerTarget(graph, op), "grhsim.history") == "output-end")
-                    return "Output history cannot have an ordinary writer";
-                if (stage != "event-output-split" && (*owner)[1] !=
-                    core::readAttribute<std::string>(graph, dialect::grhsim::writerTarget(graph, op), "grhsim.statePolicy").value_or(""))
-                    return "Writer sink ownership disagrees with state policy";
-            }
+
+            if (kind == dialect::grhsim::op::edgeDetect && root != "event")
+                return "edgeDetect must belong to Event";
+            const bool writer = dialect::grhsim::isWriter(kind);
+            if (root == "commit" && (!splitCommit || !writer))
+                return "Commit accepts only design state writes";
+            if (writer && root != (splitCommit ? "commit" : "compute"))
+                return "Design state writer has the wrong phase owner";
+
+            const bool external = operationEffect(graph, op) == OpEffect::External;
+            const bool sample = core::readAttribute<bool>(graph, op, "grhsim.sampleBoundary").value_or(false);
             const auto effectOrder = core::readAttribute<int64_t>(graph, op, "grhsim.effectOrder");
-            if (operationEffect(graph, op) == OpEffect::External && (*owner)[0] == "general" && !effectOrder)
-                return "General effects require explicit ordering";
-            if (operationEffect(graph, op) == OpEffect::External && (*owner)[0] == "general" &&
-                owner->size() > 1 && (*owner)[1] != "nonsink")
-                return "General effects must remain in nonsink";
-            if (effectOrder)
-                if (*effectOrder < 0 || operationEffect(graph, op) != OpEffect::External ||
-                    (*owner)[0] != "general" || !effectOrders.insert(*effectOrder).second)
-                    return "Invalid effect ordering annotation";
-            if (core::readAttribute<bool>(graph, op, "grhsim.sampleBoundary").value_or(false) &&
-                (operationEffect(graph, op) != OpEffect::External || (*owner)[0] != "general"))
-                return "Sample boundary requires an effectful General producer";
+            if (external && (!compute || !effectOrder))
+                return "External effects require an ordered Compute owner";
+            if (effectOrder && (*effectOrder < 0 || !external || !effectOrders.insert(*effectOrder).second))
+                return "Invalid effect ordering annotation";
+            if (sample && (!external || graph.opResults(op).empty()))
+                return "Sample boundary requires an effectful Compute result";
+
             for (const auto input : graph.opOperands(op)) {
                 const auto producer = graph.valueDef(input);
                 if (!producer) continue;
-                const auto& source = pathOf(producer);
+                const auto source = pathOf(producer);
                 if (source.empty()) return "Executable value depends on an unowned producer";
-                if (source[0] != (*owner)[0]) {
-                    const bool pulse = source[0] == "event" && dialect::grhsim::isFire(graph, input);
-                    const bool sample = source[0] == "general" &&
-                        core::readAttribute<bool>(graph, producer, "grhsim.sampleBoundary").value_or(false) &&
-                        operationEffect(graph, producer) == OpEffect::External;
-                    if (!pulse && !sample) return "Ordinary computation/read crosses Event/General/Output extraction boundary";
-                } else if (source[0] == "general" && source.size() > 1 && owner->size() > 1 &&
-                           source[1] != "nonsink" && !sameOwner(source, *owner))
-                    return "Sink computation escapes its private partition";
-            }
-        }
-        if (stage != "converted" && declaration && (kind == ::wolvrix::lib::dialect::grh::op::registerDecl || kind == ::wolvrix::lib::dialect::grh::op::latch)) {
-            if (stage != "event-output-split") {
-                const auto policy = core::readAttribute<std::string>(graph, op, "grhsim.statePolicy");
-                if (!policy || (*policy != "small-sink" && *policy != "large-sink")) return "State has no small/large policy";
+                if (source[0] == root) continue;
+                if (source[0] == "event" && dialect::grhsim::isFire(graph, input)) continue;
+                if (source[0] == "compute" && root == "commit") continue;
+                if (source[0] == "compute" &&
+                    core::readAttribute<bool>(graph, producer, "grhsim.sampleBoundary").value_or(false))
+                    continue;
+                return "Invalid dependency between simulation phases";
             }
         }
         if (definition->dialect == "grhsim")
@@ -302,13 +282,7 @@ std::string verifyGraph(const core::Graph& graph)
         for (const auto& port : graph.outputPorts()) if (!validOutput(port.value)) return "Top output was not extracted to Output";
         for (const auto& port : graph.inoutPorts())
             if (!validOutput(port.out) || !validOutput(port.oe)) return "Top inout was not extracted to Output";
-        for (const auto op : graph.operations()) {
-            if (core::readAttribute<std::string>(graph, op, "grhsim.history") == "output-end") {
-                if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::registerDecl) return "Output history must be a register declaration";
-                if (historyWriters[op] != 1) return "Output history must have exactly one output-end writer";
-            }
-        }
-        if (const auto problem = partitionTopology(graph); !problem.empty()) return problem;
+        if (const auto problem = partitionTopology(graph, partitionedCompute); !problem.empty()) return problem;
     }
     return {};
 }

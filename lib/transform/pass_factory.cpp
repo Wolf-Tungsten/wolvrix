@@ -12,10 +12,10 @@
 #include "transform/grhsim/grh-to-grhsim.hpp"
 #include "transform/expr_opt.hpp"
 #include "transform/used_bits.hpp"
-#include "transform/grhsim/split-event-and-output.hpp"
-#include "transform/grhsim/split-nonsink-and-sink.hpp"
-#include "transform/grhsim/partition-nonsink.hpp"
-#include "transform/grhsim/partition-sink.hpp"
+#include "transform/grhsim/split-event-output.hpp"
+#include "transform/grhsim/split-compute-commit.hpp"
+#include "transform/grhsim/partition-compute.hpp"
+#include "transform/grhsim/partition-commit.hpp"
 #include "transform/instance_inline.hpp"
 #include "transform/latch_transparent_read.hpp"
 #include "transform/memory_init_check.hpp"
@@ -69,11 +69,11 @@ namespace wolvrix::lib::transform
             "alias-analysis",
             "pattern-detect",
             "common-expr",
-            "grhsim-dialect-translate",
-            "split-event-and-output",
-            "split-nonsink-and-sink",
-            "partition-nonsink",
-            "partition-sink",
+            "grh-to-grhsim",
+            "split-event-output",
+            "split-compute-commit",
+            "partition-compute",
+            "partition-commit",
             "latch-transparent-read",
             "memory-read-retime",
             "slice-index-const",
@@ -98,60 +98,50 @@ namespace wolvrix::lib::transform
                                    std::string &error)
     {
         std::string normalized = normalizePassName(name);
-        if (normalized == "split-event-and-output" || normalized == "split-nonsink-and-sink" ||
-            normalized == "partition-nonsink" || normalized == "partition-sink")
+        if (normalized == "split-event-output" || normalized == "split-compute-commit" ||
+            normalized == "partition-compute" || normalized == "partition-commit")
         {
-            grhsim::SplitEventAndOutputOptions eventOptions;
-            grhsim::SplitNonsinkAndSinkOptions splitOptions;
-            grhsim::PartitionNonsinkOptions nonsinkOptions;
-            grhsim::PartitionSinkOptions sinkOptions;
-            std::unordered_set<std::string> seen;
+            grhsim::PartitionComputeOptions computeOptions;
+            std::unordered_set<std::string_view> seen;
             for (const auto argument : args)
             {
                 const auto separator = argument.find('=');
                 if (separator == std::string_view::npos) { error = "Expected -key=value"; return nullptr; }
-                const auto key = argument.substr(0, separator), value = argument.substr(separator + 1);
+                const auto key = argument.substr(0, separator);
+                const auto value = argument.substr(separator + 1);
                 if (!seen.emplace(key).second) { error = "Duplicate partition option"; return nullptr; }
-                if (key == "-top")
-                {
-                    if (value.empty()) { error = "Empty top graph"; return nullptr; }
-                    eventOptions.top = splitOptions.top = nonsinkOptions.top = sinkOptions.top = value;
+                if (key == "-top" && !value.empty()) {
+                    computeOptions.top = value;
                     continue;
                 }
-                if (normalized == "partition-nonsink") {
-                    if (key == "-firrtl-nodes" && (value == "off" || value == "prefer" || value == "auto")) {
-                        nonsinkOptions.firrtlNodes = value; continue;
+                if (normalized == "partition-compute") {
+                    if (key == "-merge-trace" && !value.empty()) {
+                        computeOptions.trace = value;
+                        continue;
                     }
-                    if (key == "-cost-model" && (value == "legacy" || value == "bytes")) {
-                        nonsinkOptions.costModel = value; continue;
+                    uint32_t number = 0;
+                    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
+                    if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size()) {
+                        if (key == "-max-supernode-nodes" && number > 0) {
+                            computeOptions.maxSupernodeNodes = number;
+                            continue;
+                        }
+                        if (key == "-merge-when-size") {
+                            computeOptions.mergeWhenSize = number;
+                            continue;
+                        }
                     }
-                    if (key == "-report" && !value.empty()) { nonsinkOptions.report = value; continue; }
                 }
-                uint64_t number = 0;
-                const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
-                if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size())
-                { error = "Partition options require unsigned integers or 0/1 booleans"; return nullptr; }
-                if (normalized == "split-nonsink-and-sink" && key == "-mem-min-bytes" && number <= INT64_MAX)
-                    splitOptions.memMinBytes = number;
-                else if (normalized == "partition-sink" && key == "-enable-guard-min-size" && number <= UINT32_MAX)
-                    sinkOptions.enableGuardMinSize = number;
-                else if (normalized == "partition-nonsink" && number <= UINT32_MAX)
-                {
-                    if (key == "-max-supernode-nodes" && number) nonsinkOptions.maxSupernodeNodes = number;
-                    else if (key == "-segment-penalty") nonsinkOptions.segmentPenalty = number;
-                    else if (key == "-semantic-nodes" && number <= 1) nonsinkOptions.semanticNodes = number;
-                    else if (key == "-clone-shared" && number <= 1) nonsinkOptions.cloneShared = number;
-                    else if (key == "-clone-max-fanout" && number) nonsinkOptions.cloneMaxFanout = number;
-                    else if (key == "-max-clones") nonsinkOptions.maxClones = number;
-                    else if (key == "-clone-lossy-compare" && number <= 1) nonsinkOptions.cloneLossyCompare = number;
-                    else { error = "Invalid activity partition option: " + std::string(key); return nullptr; }
-                }
-                else { error = "Invalid " + normalized + " option: " + std::string(key); return nullptr; }
+                error = "Invalid " + normalized + " option: " + std::string(key);
+                return nullptr;
             }
-            if (normalized == "split-event-and-output") return std::make_unique<grhsim::SplitEventAndOutputPass>(eventOptions);
-            if (normalized == "split-nonsink-and-sink") return std::make_unique<grhsim::SplitNonsinkAndSinkPass>(splitOptions);
-            if (normalized == "partition-nonsink") return std::make_unique<grhsim::PartitionNonsinkPass>(nonsinkOptions);
-            return std::make_unique<grhsim::PartitionSinkPass>(sinkOptions);
+            if (normalized == "split-event-output")
+                return std::make_unique<grhsim::SplitEventOutputPass>(grhsim::SplitEventOutputOptions{computeOptions.top});
+            if (normalized == "split-compute-commit")
+                return std::make_unique<grhsim::SplitComputeCommitPass>(grhsim::SplitComputeCommitOptions{computeOptions.top});
+            if (normalized == "partition-compute")
+                return std::make_unique<grhsim::PartitionComputePass>(std::move(computeOptions));
+            return std::make_unique<grhsim::PartitionCommitPass>(grhsim::PartitionCommitOptions{computeOptions.top});
         }
         if (normalized == "expr-opt" || normalized == "used-bits" || normalized == "split-nodes" || normalized == "constant-analysis" ||
             normalized == "alias-analysis" || normalized == "pattern-detect" || normalized == "common-expr")
@@ -183,7 +173,7 @@ namespace wolvrix::lib::transform
             if (normalized == "common-expr") return std::make_unique<CommonExprPass>(CommonExprOptions{top});
             throw std::logic_error("unreachable GRH transform factory branch");
         }
-        if (normalized == "grhsim-dialect-translate")
+        if (normalized == "grh-to-grhsim")
         {
             grhsim::GrhToGrhsimOptions options;
             for (const auto argument : args)
@@ -193,7 +183,7 @@ namespace wolvrix::lib::transform
                 else if (argument == "-logic-domain=4state") options.logicDomain = wolvrix::lib::core::LogicDomain::FourState;
                 else
                 {
-                    error = "grhsim-dialect-translate accepts -top=<graph> and -logic-domain=2state|4state";
+                    error = "grh-to-grhsim accepts -top=<graph> and -logic-domain=2state|4state";
                     return nullptr;
                 }
             }

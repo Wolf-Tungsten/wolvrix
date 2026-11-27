@@ -86,23 +86,26 @@ void testRegisteredNames()
         {::wolvrix::lib::dialect::grh::op::xmrWrite, "grh.xmrWrite"},
         {::wolvrix::lib::dialect::grh::op::combArrayUpdate, "grh.combArrayUpdate"},
         {grhsim::op::edgeDetect, "grhsim.edgeDetect"},
-        {grhsim::op::write, "grhsim.write"},
-        {grhsim::op::writeMask, "grhsim.writeMask"},
-        {grhsim::op::writeArray, "grhsim.writeArray"},
-        {grhsim::op::writeArrayMask, "grhsim.writeArrayMask"},
-        {grhsim::op::fill, "grhsim.fill"},
-        {grhsim::op::latchWrite, "grhsim.latchWrite"},
+        {grhsim::op::registerWritePort, "grhsim.registerWritePort"},
+        {grhsim::op::registerWriteMaskPort, "grhsim.registerWriteMaskPort"},
+        {grhsim::op::registerWriteArrayPort, "grhsim.registerWriteArrayPort"},
+        {grhsim::op::registerWriteArrayMaskPort, "grhsim.registerWriteArrayMaskPort"},
+        {grhsim::op::registerFillPort, "grhsim.registerFillPort"},
+        {grhsim::op::latchWritePort, "grhsim.latchWritePort"},
         {grhsim::op::systemTask, "grhsim.systemTask"},
         {grhsim::op::systemFunction, "grhsim.systemFunction"},
-        {grhsim::op::dpiCall, "grhsim.dpiCall"},
-        {grhsim::op::bitSelect, "grhsim.bitSelect"},
-        {grhsim::op::prioritySelect, "grhsim.prioritySelect"},
-        {grhsim::op::historyWrite, "grhsim.historyWrite"},
-        {grhsim::op::maskedOr, "grhsim.cpu.maskedOr"},
+        {grhsim::op::dpicCall, "grhsim.dpicCall"},
     };
     for (const auto& [kind, name] : names) {
         require(::wolvrix::lib::core::toString(kind) == name, "Wrong registered name for " + std::string(name));
         require(::wolvrix::lib::core::parseOperationKind(name) == kind, "Wrong registered kind for " + std::string(name));
+    }
+    for (const std::string_view removed : {
+             "grhsim.write", "grhsim.writeMask", "grhsim.writeArray", "grhsim.writeArrayMask",
+             "grhsim.fill", "grhsim.latchWrite", "grhsim.dpiCall", "grhsim.bitSelect",
+             "grhsim.prioritySelect", "grhsim.historyWrite", "grhsim.cpu.maskedOr", "grhsim.xmrWrite"}) {
+        require(!::wolvrix::lib::core::parseOperationKind(removed),
+                "Unexpected registered name " + std::string(removed));
     }
 }
 
@@ -159,7 +162,7 @@ void testContractsAndCheckpoint()
     const auto one = constant(graph, bit, "1'h1");
     const auto data = constant(graph, byte, "8'h42");
     const auto index = constant(graph, bit, "1'h0");
-    const auto write = graph.createOperation(grhsim::op::writeArray);
+    const auto write = graph.createOperation(grhsim::op::registerWriteArrayPort);
     for (const auto operand : {fire, one, index, data}) graph.addOperand(write, operand);
     graph.setAttr(write, "regSymbol", std::string("memory"));
     graph.setAttr(write, "writerOrder", int64_t{0});
@@ -214,7 +217,7 @@ void testContractsAndCheckpoint()
                                 "grhsim.edge-detect", "grhsim.system-task", "grhsim.system-function",
                                 "grhsim.dpi-call", "grhsim.history-write"}) {
             auto invalid = *json;
-            constexpr std::string_view originalName = "grhsim.writeArray";
+            constexpr std::string_view originalName = "grhsim.registerWriteArrayPort";
             const auto kind = invalid.find(originalName);
             require(kind != std::string::npos, "checkpoint is missing the array writer");
             invalid.replace(kind, originalName.size(), name);
@@ -244,7 +247,7 @@ void testDpiContract()
     graph.setAttr(imported, "returnWidth", int64_t{8});
     const auto one = constant(graph, bit, "1'h1");
     const auto data = constant(graph, byte, "8'h42");
-    const auto call = graph.createOperation(grhsim::op::dpiCall);
+    const auto call = graph.createOperation(grhsim::op::dpicCall);
     graph.setAttr(call, "eventDriven", false);
     for (const auto value : {one, one, data, data}) graph.addOperand(call, value);
     for (int i = 0; i < 3; ++i) graph.addResult(call, graph.createValue(byte));
@@ -322,7 +325,7 @@ void testDpiTypeNames()
     graph.setAttr(imported, "returnType", std::string("longint"));
     graph.setAttr(imported, "returnWidth", int64_t{64});
     graph.setAttr(imported, "returnSigned", true);
-    const auto call = graph.createOperation(grhsim::op::dpiCall);
+    const auto call = graph.createOperation(grhsim::op::dpicCall);
     const auto one = constant(graph, bit, "1'h1");
     const auto argument = constant(graph, word, "64'hfedcba9876543210");
     for (const auto value : {one, one, argument}) graph.addOperand(call, value);

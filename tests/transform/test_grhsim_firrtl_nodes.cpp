@@ -1,544 +1,298 @@
-#include "transform/pass_factory.hpp"
 #include "grhsim_partition_fixture.hpp"
+
 #include "dialect/grh/ops.hpp"
+#include "ingest/firrtl.hpp"
+
+#include <algorithm>
+#include <iterator>
+#include <sstream>
 
 namespace {
 using namespace partition_test;
-void tag(::wolvrix::lib::core::Graph& graph, ::wolvrix::lib::core::OperationId op,
-         std::initializer_list<std::string_view> names, std::string_view instance = {}) {
-    auto& tree = graph.getOrCreateSemanticTree("test", "top", "top");
-    const auto parent = instance.empty() ? tree.root() : tree.addPath(tree.root(), instance);
-    std::vector<::wolvrix::lib::core::SemanticId> members;
-    for (const auto name : names) {
-        auto id = tree.findNode(parent, name);
-        if (!id) id = tree.addNode(parent, name);
-        members.push_back(id);
+namespace core = wolvrix::lib::core;
+namespace op = wolvrix::lib::dialect::grh::op;
+
+void tag(Fixture& fixture, std::string_view name, std::initializer_list<core::ValueId> values) {
+    auto& tree = fixture.graph.getOrCreateSemanticTree("partition-fixture.fir", "top", "top");
+    auto node = tree.findNode(tree.root(), name);
+    if (!node) node = tree.addNode(tree.root(), name);
+    for (const auto value : values) {
+        fixture.graph.setOpSemanticIds(fixture.graph.valueDef(value), std::array{node});
     }
-    graph.setOpSemanticIds(op, members);
+    fixture.graph.setValueSemanticIds(*(values.end() - 1), std::array{node});
 }
-uint64_t stat(const ::wolvrix::lib::core::Graph& graph, std::string_view key) {
-    const auto values = std::get<std::vector<std::string>>(graph.metadata("grhsim.nonsinkHintStats").value());
-    for (const auto& value : values) if (value.starts_with(std::string(key) + "=")) return std::stoull(value.substr(key.size() + 1));
-    throw std::runtime_error("Missing statistic: " + std::string(key));
-}
-void capacity(const ::wolvrix::lib::core::Graph& graph, unsigned limit) {
-    std::map<Owner, std::set<std::string>> nodes;
-    for (const auto op : graph.operations()) {
-        auto path = owner(graph, op);
-        if (path.size() != 4 || path[1] != "nonsink") continue;
-        const auto leaf = path.back(); path.resize(3); nodes[path].insert(leaf);
-    }
-    for (const auto& [path, members] : nodes) require(members.size() <= limit, "supernode exceeded node capacity");
-}
-std::vector<::wolvrix::lib::core::OperationId> computation(const ::wolvrix::lib::core::Graph& graph) {
-    std::vector<::wolvrix::lib::core::OperationId> result;
-    for (const auto op : graph.operations()) if (owner(graph, op) == Owner{"general", "nonsink"} &&
-        graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::constant && ::wolvrix::lib::core::operationEffect(graph, op) == ::wolvrix::lib::core::OpEffect::Pure) result.push_back(op);
+
+Owner path(const Fixture& fixture, core::ValueId value) {
+    const auto result = owner(fixture.graph, fixture.graph.valueDef(value));
+    require(result.size() == 3 && result.front() == "compute", "Compute value has no leaf owner");
     return result;
 }
-void chain(Fixture& fixture, unsigned count) {
-    const auto x = fixture.input("x", 8), y = fixture.input("y", 8), enable = fixture.input("enable");
-    auto value = x;
-    for (unsigned i = 0; i < count; ++i)
-        value = fixture.compute(i % 2 ? ::wolvrix::lib::dialect::grh::op::add : ::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(8), {value, y});
-    fixture.task("display", {enable, value});
-    fixture.convert(); fixture.split();
+
+std::string partition(Fixture& fixture, std::string_view label,
+                      std::string_view whenSize = "-merge-when-size=5") {
+    fixture.convert();
+    fixture.split();
+    const auto trace = artifact(std::string(label) + ".tsv");
+    const auto option = "-merge-trace=" + trace.string();
+    run(fixture.design, "partition-compute", fixture.session,
+        {"-max-supernode-nodes=2", whenSize, option});
+    std::ifstream input(trace);
+    require(input.is_open(), "Compute trace is missing");
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 }
 
-void largeNodes() {
-    for (const unsigned length : {3u, 180u}) for (const bool hints : {false, true}) {
-        Fixture fixture; chain(fixture, length);
-        const auto reference = fixture.design.clone();
-        const auto ops = computation(fixture.graph);
-        require(ops.size() == length, "large chain lost operations");
-        if (hints) {
-            for (const auto op : ops) tag(fixture.graph, op, {"large"});
+void checkReplay(std::string_view content) {
+    std::map<std::string, std::set<std::string>> members;
+    std::set<std::string> stages;
+    std::istringstream lines{std::string(content)};
+    std::string line;
+    bool checkCut = false;
+    while (std::getline(lines, line)) {
+        std::vector<std::string> columns;
+        for (std::size_t begin = 0;;) {
+            const auto end = line.find('\t', begin);
+            columns.emplace_back(line.substr(begin, end - begin));
+            if (end == std::string::npos) break;
+            begin = end + 1;
         }
-        const auto source = json(fixture.design);
-        for (const std::string cost : {"legacy", "bytes"}) {
-            auto candidate = ::wolvrix::lib::core::Design::fromJsonString(source); auto& graph = *candidate.findGraph("top");
-            const auto model = "-cost-model=" + cost;
-            run(candidate, "partition-nonsink", fixture.session,
-                {"-max-supernode-nodes=1", "-clone-shared=0", "-firrtl-nodes=auto", model});
-            const auto first = owner(graph, ops.front());
-            for (const auto op : ops) require(owner(graph, op) == first, "op count split an indivisible node");
-            require(stat(graph, hints ? "firrtl-nodes" : "mffc-nodes") == (hints ? 1 : 2),
-                "chain did not form one node: length=" + std::to_string(length) + " hints=" + std::to_string(hints) +
-                " firrtl=" + std::to_string(stat(graph, "firrtl-nodes")) + " mffc=" + std::to_string(stat(graph, "mffc-nodes")));
-            require(stat(graph, "node-max-work") >= length, "large node was cut by work"); capacity(graph, 1);
-            require(graph.operations().size() == fixture.graph.operations().size(), "node builder created operations");
-            run(candidate, "partition-sink", fixture.session);
-            const auto& schedule = sim::requireSinkSchedule(&fixture.session, graph);
-            compare(reference, candidate, {}, {{{"x", 3}, {"y", 5}, {"enable", 1}}, {{"x", 7}, {"y", 2}, {"enable", 0}}},
-                "large-" + std::to_string(length) + (hints ? "-hint-" : "-mffc-") + cost, &schedule);
+        if (columns[0] == "decision" && columns[5] == "merge") {
+            const auto source = columns[3], target = columns[4];
+            require(source != target && members.contains(source) && members.contains(target),
+                    "Merge trace references a retired or missing group");
+            members[target].merge(members[source]);
+            require(members.at(source).empty(), "Node was present in two groups");
+            members.erase(source);
+        } else if (columns[0] == "super") {
+            std::set<std::string> expected;
+            std::string node;
+            std::istringstream list(columns[5]);
+            while (std::getline(list, node, ',')) expected.insert(node);
+            const auto stage = columns[1], super = columns[3];
+            if (stage == "entry")
+                members.emplace(super, std::move(expected));
+            else
+                require(members.at(super) == expected, "Merge replay disagrees with snapshot");
+            stages.insert(stage);
+        } else if (columns[0] == "cut") {
+            checkCut = true;
         }
     }
+    require(stages.contains("entry") && stages.contains("graphInitPartition") && checkCut,
+            "Trace omitted partition boundaries");
 }
 
-void semanticTreeNodes() {
-    Fixture fixture; chain(fixture, 7);
-    const auto ops = computation(fixture.graph);
-    auto &tree = fixture.graph.getOrCreateSemanticTree("test", "top", "top");
-    const auto node = tree.addNode(tree.root(), "out");
-    for (const auto op : ops) fixture.graph.setOpSemanticIds(op, std::array{node});
-    run(fixture.design, "partition-nonsink", fixture.session,
-        {"-max-supernode-nodes=1", "-clone-shared=0", "-firrtl-nodes=prefer"});
-    const auto first = owner(fixture.graph, ops.front());
-    require(first.size() == 4 && stat(fixture.graph, "covered-ops") == ops.size(),
-            "partition-nonsink did not use SemanticTree membership");
-    for (const auto op : ops) {
-        const auto members = fixture.graph.opSemanticIds(op);
-        require(owner(fixture.graph, op) == first && members.size() == 1 && members[0] == node,
-                "partition-nonsink split an execution node or changed its SemanticTree membership");
-    }
-    require(fixture.graph.validateSemanticTree().empty(), "partition-nonsink invalidated the SemanticTree");
-}
-
-void dagCensus() {
+void semanticTreeMembers() {
     Fixture fixture;
-    const auto x = fixture.input("x", 8), y = fixture.input("y", 8), enable = fixture.input("enable");
-    const auto a = fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(8), {x, y});
-    const auto a2 = fixture.compute(::wolvrix::lib::dialect::grh::op::bitAnd, Fixture::type(8), {x, y});
-    const auto b = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {a, a});
-    const auto c = fixture.compute(::wolvrix::lib::dialect::grh::op::bitOr, Fixture::type(8), {a, a2});
-    const auto d = fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(8), {b, c});
-    fixture.task("display", {enable, d}); fixture.convert(); fixture.split();
-    for (const auto value : {a, a2}) tag(fixture.graph, fixture.graph.valueDef(value), {"a"});
-    for (const auto value : {b, c, d}) tag(fixture.graph, fixture.graph.valueDef(value), {std::to_string(value.index)});
-    run(fixture.design, "partition-nonsink", fixture.session, {"-max-supernode-nodes=1", "-clone-shared=0"});
-    checkpoint(fixture.design, "dag-census");
-    // Translation adds one constant fire operand to the task. Its explicit
-    // node contributes one data edge and one structural value-target pair.
-    require(stat(fixture.graph, "node-data-edges") == 6 && stat(fixture.graph, "supernode-data-edges") == 6,
-        "DAG census counted repeated uses or boundary values as node pairs: node=" +
-        std::to_string(stat(fixture.graph, "node-data-edges")) + " supernode=" +
-        std::to_string(stat(fixture.graph, "supernode-data-edges")));
-    require(stat(fixture.graph, "node-dependency-edges") == 6 && stat(fixture.graph, "supernode-dependency-edges") == 6,
-        "dependency census changed pure data edges");
-    require(stat(fixture.graph, "nonsink-internal-boundary-value-targets") == 7 &&
-            stat(fixture.graph, "nonsink-external-boundary-value-targets") == 3 &&
-            stat(fixture.graph, "nonsink-boundary-value-targets") == 10,
-        "boundary census did not deduplicate (value, target supernode)");
+    const auto a = fixture.input("a", 8);
+    const auto b = fixture.input("b", 8);
+    const auto c = fixture.input("c", 8);
+    const auto enable = fixture.input("enable");
+    const auto clock = fixture.input("clock");
+    const auto first = fixture.compute(op::add, Fixture::type(8), {a, b});
+    const auto second = fixture.compute(op::bitXor, Fixture::type(8), {first, c});
+    tag(fixture, "result", {first, second});
+    fixture.task("display", {enable, second, clock}, {"posedge"});
+
+    const auto trace = partition(fixture, "semantic-members");
+    require(path(fixture, first) == path(fixture, second), "SemanticTree Node split across owners");
+    require(trace.find("\tresult\n") != std::string::npos, "Trace lost the semantic name");
+    require(fixture.graph.validateSemanticTree().empty(), "Compute changed the SemanticTree");
+    checkReplay(trace);
 }
 
-void nodeCountsAndReplay() {
-    for (const unsigned count : {4u, 5u}) {
-        Fixture fixture;
-        const auto x = fixture.input("x", 8), y = fixture.input("y", 8);
-        fixture.convert(); fixture.split();
-        auto value = x;
-        for (unsigned i = 0; i < count; ++i) {
-            value = fixture.compute(i % 2 ? ::wolvrix::lib::dialect::grh::op::add : ::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(8), {value, y});
-            fixture.graph.setAttr(fixture.graph.valueDef(value), sim::kPartition, Owner{"general", "nonsink"});
-        }
-        const auto ops = computation(fixture.graph);
-        for (unsigned i = 0; i < ops.size(); ++i) tag(fixture.graph, ops[i], {"n" + std::to_string(i)});
-        const auto source = json(fixture.design);
-        for (const std::string cost : {"legacy", "bytes"}) {
-            auto candidate = ::wolvrix::lib::core::Design::fromJsonString(source); auto& graph = *candidate.findGraph("top");
-            const auto model = "-cost-model=" + cost;
-            run(candidate, "partition-nonsink", fixture.session,
-                {"-max-supernode-nodes=4", "-clone-shared=0", "-firrtl-nodes=prefer", model});
-            require(stat(graph, "nodes") == count && stat(graph, "firrtl-nodes") == count, "source node count changed");
-            require(stat(graph, "supernodes") == (count + 3) / 4, "K/K+1 capacity is not measured in nodes"); capacity(graph, 4);
-            std::set<Owner> owners;
-            for (const auto op : ops) owners.insert(owner(graph, op));
-            require(owners.size() == count, "supernode merging fused node identities");
-            const auto partitioned = json(candidate);
-            const auto reportPath = artifact("node-count-report.txt"); const auto reportOption = "-report=" + reportPath.string();
-            run(candidate, "partition-nonsink", fixture.session,
-                {"-max-supernode-nodes=4", "-clone-shared=0", "-firrtl-nodes=prefer", model, reportOption});
-            require(json(candidate) == partitioned && std::filesystem::file_size(reportPath) > 0, "replay changed partition or lost report");
-            require(!run(candidate, "partition-nonsink", fixture.session, {"-max-supernode-nodes=3"}, false), "changed capacity resumed checkpoint");
-        }
-    }
-    for (const std::string_view name : {"grhsim-dialect-translate", "split-event-and-output",
-                                        "split-nonsink-and-sink", "partition-nonsink",
-                                        "partition-sink", "common-expr"}) {
-        std::string error;
-        require(static_cast<bool>(tx::makePass(name, {}, error)),
-            "canonical F24 pass name is not registered: " + std::string(name));
-    }
-}
-
-void coarseningOrderGolden() {
-    const auto execution = [](const ::wolvrix::lib::core::Graph& graph, ::wolvrix::lib::core::OperationId op) {
-        auto path = owner(graph, op);
-        require(path.size() == 4, "golden partition lost its node owner");
-        path.resize(3);
-        return path;
-    };
-    const auto separateNodes = [](Fixture& fixture, const std::vector<::wolvrix::lib::core::OperationId>& ops) {
-        for (unsigned i = 0; i < ops.size(); ++i) {
-            fixture.graph.setAttr(ops[i], sim::kPartition, Owner{"general", "nonsink"});
-            tag(fixture.graph, ops[i], {"golden-" + std::to_string(i)});
-        }
-    };
-    {
-        Fixture fixture;
-        const auto x = fixture.input("x", 8), y = fixture.input("y", 8);
-        fixture.convert(); fixture.split();
-        const auto root = fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(8), {x, y});
-        std::vector<::wolvrix::lib::core::OperationId> ops{fixture.graph.valueDef(root)};
-        for (unsigned i = 0; i < 5; ++i) {
-            const auto value = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {root, x});
-            ops.push_back(fixture.graph.valueDef(value));
-        }
-        separateNodes(fixture, ops);
-        run(fixture.design, "partition-nonsink", fixture.session,
-            {"-max-supernode-nodes=2", "-clone-shared=0", "-firrtl-nodes=prefer"});
-        // Equal links merge the first child with root. The remaining equal
-        // predecessor groups fill consecutive pairs; a full anchor advances.
-        for (unsigned i = 0; i < ops.size(); ++i) {
-            const auto first = ops[(i / 2) * 2];
-            require(execution(fixture.graph, ops[i]) == execution(fixture.graph, first),
-                "same-predecessor capacity changed the golden pairs");
-            require(execution(fixture.graph, ops[i]).back() ==
-                "sn_" + std::string(fixture.graph.symbolText(fixture.graph.operationSymbol(first))),
-                "same-predecessor merging changed first-member order");
-        }
-        require(stat(fixture.graph, "nodes") == 6 && stat(fixture.graph, "supernodes") == 3,
-            "same-predecessor capacity changed the golden group count");
-        capacity(fixture.graph, 2);
-    }
-    {
-        Fixture fixture;
-        const auto x = fixture.input("x", 8), y = fixture.input("y", 8);
-        fixture.convert(); fixture.split();
-        const auto a = fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(8), {x, y});
-        const auto b = fixture.compute(::wolvrix::lib::dialect::grh::op::bitAnd, Fixture::type(8), {x, y});
-        const auto c = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {a, b});
-        const std::vector<::wolvrix::lib::core::OperationId> ops{
-            fixture.graph.valueDef(a), fixture.graph.valueDef(b), fixture.graph.valueDef(c)};
-        separateNodes(fixture, ops);
-        run(fixture.design, "partition-nonsink", fixture.session,
-            {"-max-supernode-nodes=2", "-clone-shared=0", "-firrtl-nodes=prefer"});
-        // Pair order chooses A/C before B/C; quotient ordering must then put
-        // B before A/C without changing the first member of the A/C cluster.
-        require(execution(fixture.graph, ops[0]) == execution(fixture.graph, ops[2]) &&
-                execution(fixture.graph, ops[0]) != execution(fixture.graph, ops[1]),
-            "equal-weight link order changed the golden merge");
-        require(execution(fixture.graph, ops[0]).back() ==
-            "sn_" + std::string(fixture.graph.symbolText(fixture.graph.operationSymbol(ops[0]))),
-            "quotient reordering changed merged member order");
-        require(stat(fixture.graph, "nodes") == 3 && stat(fixture.graph, "supernodes") == 2,
-            "quotient reordering changed golden group count");
-        capacity(fixture.graph, 2);
-    }
-}
-
-void groupingAndFallback() {
-    Fixture fixture; chain(fixture, 7); const auto reference = fixture.design.clone();
-    const auto ops = computation(fixture.graph);
-    // Bundle fields belong to one source node; a different instance does not.
-    tag(fixture.graph, ops[0], {"bundle"});
-    tag(fixture.graph, ops[1], {"bundle"});
-    tag(fixture.graph, ops[2], {"bundle"}, "other");
-    const auto source = json(fixture.design);
-    run(fixture.design, "partition-nonsink", fixture.session,
-        {"-max-supernode-nodes=1", "-clone-shared=0", "-firrtl-nodes=prefer"});
-    require(owner(fixture.graph, ops[0]) == owner(fixture.graph, ops[1]), "Bundle fields split source node");
-    require(owner(fixture.graph, ops[1]) != owner(fixture.graph, ops[2]), "distinct instance nodes merged");
-    for (unsigned i = 4; i < ops.size(); ++i) require(owner(fixture.graph, ops[i]) == owner(fixture.graph, ops[3]), "unannotated glue did not form MFFC");
-    require(stat(fixture.graph, "firrtl-nodes") == 2 && stat(fixture.graph, "mffc-nodes") == 2, "mixed node sources missing");
-    auto off = ::wolvrix::lib::core::Design::fromJsonString(source);
-    run(off, "partition-nonsink", fixture.session, {"-max-supernode-nodes=1", "-clone-shared=0", "-firrtl-nodes=off"});
-    require(stat(*off.findGraph("top"), "firrtl-nodes") == 0 && stat(*off.findGraph("top"), "mffc-nodes") == 2, "off did not use MFFC");
-    run(fixture.design, "partition-sink", fixture.session);
-    const auto& schedule = sim::requireSinkSchedule(&fixture.session, fixture.graph);
-    compare(reference, fixture.design, {}, {{{"x", 3}, {"y", 5}, {"enable", 1}}, {{"x", 7}, {"y", 2}, {"enable", 1}}}, "mixed-node-sources", &schedule);
-}
-
-void sharedAndNonconvex() {
-    for (const bool cycle : {false, true}) {
-        Fixture fixture; chain(fixture, 7); const auto reference = fixture.design.clone();
-        const auto ops = computation(fixture.graph);
-        if (cycle) {
-            tag(fixture.graph, ops[0], {"a"}); tag(fixture.graph, ops[2], {"a"});
-            tag(fixture.graph, ops[4], {"valid"}); tag(fixture.graph, ops[5], {"valid"});
-        } else {
-            tag(fixture.graph, ops[0], {"a", "b"}); tag(fixture.graph, ops[1], {"a", "b"});
-            tag(fixture.graph, ops[2], {"a"}); tag(fixture.graph, ops[3], {"a"});
-            tag(fixture.graph, ops[4], {"b"}); tag(fixture.graph, ops[5], {"b"});
-        }
-        const auto count = fixture.graph.operations().size();
-        run(fixture.design, "partition-nonsink", fixture.session,
-            {"-max-supernode-nodes=1", "-clone-shared=0", "-firrtl-nodes=prefer"});
-        require(fixture.graph.operations().size() == count, "source overlap cloned operations"); capacity(fixture.graph, 1);
-        if (cycle) {
-            require(stat(fixture.graph, "hint-conflict-groups") == 1, "nonconvex hint not diagnosed");
-            require(owner(fixture.graph, ops[4]) == owner(fixture.graph, ops[5]), "unrelated valid hint lost during conflict fallback");
-        } else {
-            require(stat(fixture.graph, "shared-nodes") == 1, "shared associations lack unique owner");
-            require(owner(fixture.graph, ops[0]) == owner(fixture.graph, ops[1]), "shared region fragmented");
-            require(owner(fixture.graph, ops[1]) != owner(fixture.graph, ops[2]) && owner(fixture.graph, ops[3]) != owner(fixture.graph, ops[4]), "overlap caused transitive union");
-        }
-        run(fixture.design, "partition-sink", fixture.session);
-        const auto& schedule = sim::requireSinkSchedule(&fixture.session, fixture.graph);
-        compare(reference, fixture.design, {}, {{{"x", 3}, {"y", 5}, {"enable", 1}}, {{"x", 7}, {"y", 2}, {"enable", 1}}}, cycle ? "nonconvex-nodes" : "shared-nodes", &schedule);
-    }
-}
-
-void reconvergentMffc() {
-    Fixture fixture; const auto x = fixture.input("x", 8), y = fixture.input("y", 8), en = fixture.input("enable");
-    const auto shared = fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(8), {x, y});
-    const auto left = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {shared, x});
-    const auto right = fixture.compute(::wolvrix::lib::dialect::grh::op::bitAnd, Fixture::type(8), {shared, y});
-    const auto root = fixture.compute(::wolvrix::lib::dialect::grh::op::bitOr, Fixture::type(8), {left, right});
-    fixture.task("display", {en, root}); fixture.convert(); fixture.split();
-    const auto source = json(fixture.design);
-    run(fixture.design, "partition-nonsink", fixture.session, {"-max-supernode-nodes=1", "-clone-shared=0"});
-    require(stat(fixture.graph, "mffc-nodes") == 2, "reconvergent fanout within cone split MFFC");
-    auto external = ::wolvrix::lib::core::Design::fromJsonString(source); auto& graph = *external.findGraph("top");
-    // A real fanout outside the cone must keep the shared producer separate.
-    const auto sharedOp = graph.valueDef(shared); require(bool(sharedOp), "shared producer missing");
-    const auto branch = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot);
-    graph.addOperand(branch, graph.opResults(sharedOp).front());
-    graph.addResult(branch, graph.createValue(Fixture::type(8)));
-    graph.setAttr(branch, sim::kPartition, Owner{"general", "nonsink"});
-    run(external, "partition-nonsink", fixture.session, {"-max-supernode-nodes=1", "-clone-shared=0"});
-    require(stat(graph, "mffc-nodes") == 4 && owner(graph, sharedOp) != owner(graph, graph.valueDef(root)),
-        "real shared fanout boundary was absorbed");
-}
-
-void cloneIntoExistingNode() {
-    Fixture fixture; const auto x = fixture.input("x", 32), en = fixture.input("enable");
-    const auto inverted = fixture.compute(::wolvrix::lib::dialect::grh::op::bitNot, Fixture::type(32), {x});
-    const auto left = fixture.compute(::wolvrix::lib::dialect::grh::op::mul, Fixture::type(32), {inverted, x});
-    const auto right = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(32), {inverted, x});
-    fixture.task("display", {en, left, right});
-    fixture.convert(); const auto reference = fixture.design.clone(); fixture.split();
-    for (const auto op : computation(fixture.graph)) {
-        const auto name = std::string(fixture.graph.symbolText(fixture.graph.operationSymbol(op)));
-        tag(fixture.graph, op, {name});
-    }
-    run(fixture.design, "partition-nonsink", fixture.session,
-        {"-max-supernode-nodes=1", "-firrtl-nodes=prefer", "-cost-model=bytes", "-max-clones=1"});
-    require(stat(fixture.graph, "clone-ops") == 1 && stat(fixture.graph, "clone-extra-work") == 1,
-        "profitable clone still constrained by op work");
-    require(stat(fixture.graph, "nodes") == stat(fixture.graph, "firrtl-nodes") + stat(fixture.graph, "mffc-nodes") +
-        stat(fixture.graph, "boundary-nodes"), "clone changed node count");
-    capacity(fixture.graph, 1);
-    run(fixture.design, "partition-sink", fixture.session);
-    const auto& schedule = sim::requireSinkSchedule(&fixture.session, fixture.graph);
-    compare(reference, fixture.design, {}, {{{"x", 3}, {"enable", 1}}, {{"x", 7}, {"enable", 1}},
-        {{"x", 7}, {"enable", 0}}}, "node-count-clone", &schedule);
-}
-
-void clockDomainIsolation() {
-    for (const std::string association : {"off", "legacy"}) {
-        Fixture fixture; auto& graph = fixture.graph;
-        const auto clockA = fixture.input("clock_a"), clockB = fixture.input("clock_b");
-        const auto data = fixture.input("data", 8), enable = fixture.input("enable");
-        const auto index = fixture.input("index", 2);
-        const auto state = fixture.state("delayed_data", 8);
-        const auto memory = fixture.state("data_array", 32, {4});
-        const auto read = fixture.read(state), arrayRead = fixture.read(memory, {index});
-        const auto invertedClock = fixture.compute(::wolvrix::lib::dialect::grh::op::bitNot, Fixture::type(1), {clockA});
-        const auto invertedData = fixture.compute(::wolvrix::lib::dialect::grh::op::bitNot, Fixture::type(8), {data});
-        const auto plain = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {read, arrayRead});
-        const auto selected = fixture.compute(::wolvrix::lib::dialect::grh::op::mux, Fixture::type(8), {clockA, invertedData, data});
-        const auto first = fixture.task("display", {enable, selected, plain, clockA, clockB}, {"posedge", "posedge"});
-        const auto second = fixture.task("display", {enable, selected, clockA, clockB}, {"posedge", "posedge"});
-        const auto coldEffect = fixture.task("display", {enable, plain, invertedData});
-        fixture.task("display", {enable, invertedClock});
-        // Reading a state written by a clock must remain a data dependency.
-        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {enable, data, clockA});
-        fixture.convert();
-        const auto fire = graph.opOperands(first)[0];
-        require(graph.opKind(graph.valueDef(fire)) == ::wolvrix::lib::dialect::grh::op::bitOr,
-                "Clock isolation lost its multi-event fire join");
-        const auto alias = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(1), {fire});
-        graph.replaceOperand(first, 0, alias); graph.replaceOperand(second, 0, alias);
-        const auto reference = fixture.design.clone();
-        fixture.split();
-        const std::array sameFamily{graph.valueDef(invertedClock), graph.valueDef(plain), graph.valueDef(alias)};
-        if (association == "legacy") {
-            for (const auto op : sameFamily) tag(graph, op, {"mixed_clock_and_data"});
-            tag(graph, graph.valueDef(invertedData), {"plain_transform"});
-        }
-        const auto source = json(fixture.design);
-        for (const std::string cost : {"legacy", "bytes"}) for (const bool clone : {false, true}) {
-            auto candidate = ::wolvrix::lib::core::Design::fromJsonString(source); auto& partitioned = *candidate.findGraph("top");
-            const auto execution = [&](::wolvrix::lib::core::OperationId op) {
-                auto path = owner(partitioned, op);
-                require(path.size() == 4 && path[1] == "nonsink", "Clock isolation lost a nonsink operation");
-                path.resize(3); return path;
-            };
-            const auto costOption = "-cost-model=" + cost;
-            const auto hintOption = std::string("-firrtl-nodes=") + (association == "off" ? "off" : "prefer");
-            run(candidate, "partition-nonsink", fixture.session,
-                {"-max-supernode-nodes=128", costOption, hintOption, clone ? "-clone-shared=1" : "-clone-shared=0"});
-            const auto clockOwner = execution(partitioned.valueDef(invertedClock));
-            const auto fireOwner = execution(partitioned.valueDef(alias));
-            const auto plainOwner = execution(partitioned.valueDef(plain));
-            require(clockOwner != plainOwner && fireOwner != plainOwner,
-                    "Clock/event source families or packing dragged unrelated data into the same owner");
-            require(execution(partitioned.valueDef(read)) != clockOwner &&
-                    execution(partitioned.valueDef(arrayRead)) != fireOwner,
-                    "State reads inherited a writer's clock domain");
-            require(execution(coldEffect) != clockOwner && execution(coldEffect) != fireOwner,
-                    "Effect-order scheduling arcs propagated the clock domain");
-            for (const auto op : partitioned.operations())
-                if (partitioned.opKind(op) == ::wolvrix::lib::dialect::grh::op::bitNot && partitioned.opOperands(op)[0] == data)
-                    require(execution(op) != execution(partitioned.valueDef(selected)),
-                            "Boundary cloning put a plain data transform back in a clock owner");
-            require(stat(partitioned, "clock-roots") >= 4 && stat(partitioned, "clock-dependent-ops") >= 5 &&
-                    stat(partitioned, "clock-dependent-supernodes") > 0,
-                    "Clock isolation lacks its structural domain census");
-            if (clone) require(stat(partitioned, "clone-skip-clock") > 0,
-                               "Clock isolation fixture did not exercise a rejected cross-domain clone");
-            capacity(partitioned, 128);
-            const auto checkpoint = json(candidate);
-            run(candidate, "partition-nonsink", fixture.session,
-                {"-max-supernode-nodes=128", costOption, hintOption, clone ? "-clone-shared=1" : "-clone-shared=0"});
-            require(json(candidate) == checkpoint, "Clock isolation replay changed the partition");
-            run(candidate, "partition-sink", fixture.session);
-            const auto& schedule = sim::requireSinkSchedule(&fixture.session, partitioned);
-            compare(reference, candidate, {}, {
-                {{"clock_a", 0}, {"clock_b", 0}, {"data", 3}, {"enable", 1}, {"index", 0}},
-                {{"clock_a", 1}, {"clock_b", 0}, {"data", 3}, {"enable", 1}, {"index", 1}},
-                {{"clock_a", 0}, {"clock_b", 1}, {"data", 7}, {"enable", 1}, {"index", 2}},
-                {{"clock_a", 1}, {"clock_b", 1}, {"data", 7}, {"enable", 0}, {"index", 3}}},
-                "clock-isolation-" + association + "-" + cost + (clone ? "-clone" : "-no-clone"), &schedule);
-        }
-    }
-}
-
-void systemTaskCapacity() {
-    const auto execution = [](const ::wolvrix::lib::core::Graph& graph, ::wolvrix::lib::core::OperationId op) {
-        auto path = owner(graph, op);
-        require(path.size() == 4 && path[1] == "nonsink", "Task capacity lost an execution owner");
-        path.resize(3); return path;
-    };
-    const auto weightedCapacity = [](const ::wolvrix::lib::core::Graph& graph, unsigned limit) {
-        std::map<Owner, uint64_t> taskArgs;
-        for (const auto op : graph.operations()) {
-            const auto path = owner(graph, op);
-            if (path.size() != 4 || path[1] != "nonsink") continue;
-            auto& count = taskArgs[path];
-            if (graph.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::systemTask)
-                count += graph.opOperands(op).size() - 2 + bool(graph.getOperation(op).attr(::wolvrix::lib::dialect::grhsim::kLiteralFormat));
-        }
-        std::map<Owner, uint64_t> capacities;
-        for (const auto& [node, args] : taskArgs) {
-            auto execution = node; execution.resize(3);
-            capacities[execution] += std::min<uint64_t>(limit, std::max<uint64_t>(1, args / 16 + (args % 16 != 0)));
-        }
-        for (const auto& [execution, count] : capacities)
-            require(count <= limit, "SystemTask expansion exceeded weighted capacity");
-        capacity(graph, limit);
-    };
-    {
-        Fixture fixture; auto& graph = fixture.graph;
-        const auto enable = fixture.input("enable"), data = fixture.input("data", 8);
-        const std::array<unsigned, 5> counts{0, 16, 17, 33, 257};
-        std::vector<::wolvrix::lib::core::OperationId> tasks;
-        for (const auto count : counts) {
-            const auto task = fixture.task("display", {enable});
-            for (unsigned i = 0; i < count; ++i) graph.addOperand(task, data);
-            tasks.push_back(task);
-        }
-        fixture.convert(); const auto reference = fixture.design.clone(); fixture.split();
-        const auto source = json(fixture.design);
-        const auto operationCount = graph.operations().size();
-        for (const std::string cost : {"legacy", "bytes"}) {
-            auto candidate = ::wolvrix::lib::core::Design::fromJsonString(source); auto& partitioned = *candidate.findGraph("top");
-            const auto model = "-cost-model=" + cost;
-            run(candidate, "partition-nonsink", fixture.session,
-                {"-max-supernode-nodes=4", "-clone-shared=0", model});
-            require(partitioned.operations().size() == operationCount, "Task budget changed the operation inventory");
-            require(stat(partitioned, "nodes") == 6 && stat(partitioned, "task-nodes") == 5 &&
-                    stat(partitioned, "task-args") == 323 && stat(partitioned, "task-weighted-nodes") == 3 &&
-                    stat(partitioned, "task-clamped-nodes") == 1 && stat(partitioned, "node-max-task-args") == 257 &&
-                    stat(partitioned, "node-capacity-units") == 12 && stat(partitioned, "supernode-max-capacity") == 4,
-                    "Task argument boundary or actual-node census changed");
-            weightedCapacity(partitioned, 4);
-            for (unsigned i = 0; i < tasks.size(); ++i) {
-                require(partitioned.opOperands(tasks[i]).size() == counts[i] + 2,
-                        "Task budget changed normalized operands");
-                if (i + 1 < tasks.size())
-                    require(execution(partitioned, tasks[i]) != execution(partitioned, tasks.back()),
-                            "Oversized task was not an indivisible exclusive node");
-            }
-            if (cost == "legacy") require(stat(partitioned, "coarsen-mode0-accepted") > 0,
-                                           "Task budget did not exercise chain coarsening");
-            else require(stat(partitioned, "coarsen-mode0-accepted") == 0 &&
-                         stat(partitioned, "coarsen-mode1-accepted") == 0 &&
-                         stat(partitioned, "coarsen-mode2-accepted") == 0,
-                         "Bytes task budget unexpectedly used greedy coarsening");
-            const auto checkpoint = json(candidate);
-            run(candidate, "partition-nonsink", fixture.session,
-                {"-max-supernode-nodes=4", "-clone-shared=0", model});
-            require(json(candidate) == checkpoint, "Task capacity replay changed its checkpoint");
-            auto restored = ::wolvrix::lib::core::Design::fromJsonString(checkpoint);
-            require(!run(restored, "partition-nonsink", fixture.session,
-                {"-max-supernode-nodes=8", "-clone-shared=0", model}, false),
-                "Partitioned graph accepted a changed capacity");
-            run(candidate, "partition-sink", fixture.session);
-            const auto& schedule = sim::requireSinkSchedule(&fixture.session, partitioned);
-            compare(reference, candidate, {}, {{{"enable", 1}, {"data", 3}},
-                {{"enable", 0}, {"data", 7}}, {{"enable", 1}, {"data", 5}}}, "task-capacity-" + cost, &schedule);
-        }
-    }
-    {
-        // The sole task keeps its original effect order. Pure siblings share
-        // its fire producer, so mode 1 fills that producer and mode 2 must
-        // account for the task's weight when merging the remaining siblings.
-        Fixture fixture; auto& graph = fixture.graph;
-        const auto enable = fixture.input("enable"), data = fixture.input("data", 8);
-        const auto task = fixture.task("display", {enable});
-        for (unsigned i = 0; i < 33; ++i) graph.addOperand(task, data);
-        fixture.convert(); fixture.split();
-        const auto fire = graph.opOperands(task)[0];
-        std::vector<::wolvrix::lib::core::OperationId> pure{graph.valueDef(fire)};
-        for (unsigned i = 0; i < 4; ++i) {
-            const auto value = fixture.compute(::wolvrix::lib::dialect::grh::op::bitNot, Fixture::type(1), {fire});
-            graph.setAttr(graph.valueDef(value), sim::kPartition, Owner{"general", "nonsink"});
-            pure.push_back(graph.valueDef(value));
-        }
-        const auto reference = fixture.design.clone();
-        for (unsigned i = 0; i < pure.size(); ++i) tag(graph, pure[i], {"task-sibling-" + std::to_string(i)});
-        run(fixture.design, "partition-nonsink", fixture.session,
-            {"-max-supernode-nodes=4", "-clone-shared=0", "-firrtl-nodes=prefer"});
-        require(stat(graph, "coarsen-mode1-accepted") > 0 && stat(graph, "coarsen-mode2-accepted") > 0,
-                "Task capacity did not exercise input and sibling coarsening");
-        require(stat(graph, "nodes") == 6 && stat(graph, "task-weighted-nodes") == 1 &&
-                stat(graph, "node-capacity-units") == 8, "Sibling coarsening changed activity nodes");
-        weightedCapacity(graph, 4);
-        require(execution(graph, task) != execution(graph, pure.front()), "Task overflowed its full predecessor cluster");
-        run(fixture.design, "partition-sink", fixture.session);
-        const auto& schedule = sim::requireSinkSchedule(&fixture.session, graph);
-        compare(reference, fixture.design, {}, {{{"enable", 1}, {"data", 3}},
-            {{"enable", 0}, {"data", 7}}}, "task-capacity-siblings", &schedule);
-    }
-}
-
-void arrayAndEffectBoundaries() {
+void sharedSemanticOperationUsesAcyclicOwner() {
     Fixture fixture;
-    const auto x = fixture.graph.createValue(fixture.graph.internSymbol("x"), Fixture::type(32, {4}));
-    const auto y = fixture.graph.createValue(fixture.graph.internSymbol("y"), Fixture::type(32, {4}));
-    fixture.graph.bindInputPort("x", x); fixture.graph.bindInputPort("y", y);
+    const auto a = fixture.input("a", 8);
+    const auto b = fixture.input("b", 8);
+    const auto enable = fixture.input("enable");
+    const auto clock = fixture.input("clock");
+    const auto upstream = fixture.compute(op::add, Fixture::type(8), {a, b});
+    const auto first = fixture.compute(op::bitAnd, Fixture::type(8), {upstream, a});
+    const auto shared = fixture.compute(op::bitXor, Fixture::type(8), {first, b});
+    const auto last = fixture.compute(op::bitOr, Fixture::type(8), {shared, a});
+    tag(fixture, "A", {upstream});
+    tag(fixture, "B", {first, last});
+    const auto& tree = *fixture.graph.semanticTree();
+    const std::array sources{tree.findNode(tree.root(), "A"), tree.findNode(tree.root(), "B")};
+    const auto sharedOp = fixture.graph.valueDef(shared);
+    fixture.graph.setOpSemanticIds(sharedOp, sources);
+    fixture.task("display", {enable, last, clock}, {"posedge"});
+
+    const auto trace = partition(fixture, "shared-semantic-owner");
+    require(path(fixture, upstream).back() != path(fixture, first).back(),
+            "Different source Nodes lost their identities");
+    require(path(fixture, first) == path(fixture, shared) && path(fixture, shared) == path(fixture, last),
+            "Shared operation did not use the acyclic source Node");
+    require(trace.find("\tcyclic-owner\n") == std::string::npos,
+            "Shared operation introduced an avoidable Node fragment");
+    require(std::ranges::equal(fixture.graph.opSemanticIds(sharedOp), sources),
+            "Choosing an execution owner dropped source provenance");
+    checkReplay(trace);
+}
+
+void nonConvexMembers() {
+    Fixture fixture;
+    const auto a = fixture.input("a", 8);
+    const auto b = fixture.input("b", 8);
+    const auto c = fixture.input("c", 8);
+    const auto enable = fixture.input("enable");
+    const auto clock = fixture.input("clock");
+    const auto first = fixture.compute(op::add, Fixture::type(8), {a, b});
+    const auto middle = fixture.compute(op::bitAnd, Fixture::type(8), {first, c});
+    const auto last = fixture.compute(op::bitXor, Fixture::type(8), {middle, b});
+    tag(fixture, "split", {first, last});
+    tag(fixture, "middle", {middle});
+    fixture.task("display", {enable, last, clock}, {"posedge"});
+
+    const auto trace = partition(fixture, "non-convex-members");
+    require(path(fixture, first).back() != path(fixture, last).back(),
+            "Non-convex membership created a Node cycle");
+    require(trace.find("\tcyclic-owner\n") != std::string::npos, "Trace omitted Node fragment");
+    require(fixture.graph.opSemanticIds(fixture.graph.valueDef(first)).front() ==
+            fixture.graph.opSemanticIds(fixture.graph.valueDef(last)).front(),
+            "Node fragments lost common provenance");
+    checkReplay(trace);
+}
+
+void unnamedComputeChainFollowsConsumer() {
+    Fixture fixture;
+    const auto a = fixture.input("a", 8);
+    const auto b = fixture.input("b", 8);
+    const auto enable = fixture.input("enable");
+    const auto clock = fixture.input("clock");
+    const auto first = fixture.compute(op::add, Fixture::type(8), {a, b});
+    const auto second = fixture.compute(op::bitAnd, Fixture::type(8), {first, a});
+    const auto last = fixture.compute(op::bitXor, Fixture::type(8), {second, b});
+    tag(fixture, "result", {last});
+    fixture.task("display", {enable, last, clock}, {"posedge"});
+
+    const auto trace = partition(fixture, "unnamed-compute-chain");
+    require(path(fixture, first) == path(fixture, last) && path(fixture, second) == path(fixture, last),
+            "An unnamed dependency did not follow its named consumer");
+    require(fixture.graph.opSemanticIds(fixture.graph.valueDef(first)).empty() &&
+            fixture.graph.opSemanticIds(fixture.graph.valueDef(second)).empty(),
+            "Compute ownership manufactured source provenance");
+    checkReplay(trace);
+}
+
+void mergeWhenAndDegreeRules() {
+    Fixture fixture;
+    const auto data = fixture.input("data", 8);
+    const auto mask = fixture.input("mask", 8);
+    const auto bit = fixture.input("bit");
+    const auto extra = fixture.input("extra");
+    const auto clock = fixture.input("clock");
+    const auto cond = fixture.compute(op::bitXor, Fixture::type(1), {bit, extra});
+    const auto a = fixture.compute(op::mux, Fixture::type(8), {cond, data, mask});
+    const auto b = fixture.compute(op::mux, Fixture::type(8), {cond, mask, data});
+    const auto tail = fixture.compute(op::bitOr, Fixture::type(8), {a, b});
+    tag(fixture, "cond", {cond});
+    tag(fixture, "a", {a});
+    tag(fixture, "b", {b});
+    tag(fixture, "tail", {tail});
+    fixture.graph.setAttr(fixture.graph.valueDef(a), "firrtl.when", true);
+    fixture.graph.setAttr(fixture.graph.valueDef(b), "firrtl.when", true);
+    const auto task = fixture.task("display", {bit, tail, clock}, {"posedge"});
+
+    const auto trace = partition(fixture, "merge-rules", "-merge-when-size=1");
+    require(path(fixture, a)[1] == path(fixture, b)[1] &&
+            path(fixture, a)[2] != path(fixture, b)[2],
+            "when siblings did not become distinct Nodes in one supernode");
+    require(trace.find("\tmergeWhenNodes\t") != std::string::npos &&
+            trace.find("\tmergeOut1\t") != std::string::npos &&
+            trace.find("\tmergeIn1\t") != std::string::npos, "Trace omitted coarsening decisions");
+    require(owner(fixture.graph, task).back() != path(fixture, tail).back(),
+            "Pure Node absorbed the system task's identity");
+    checkReplay(trace);
+}
+
+void mergeSiblingsWithSharedPredecessors() {
+    Fixture fixture;
+    const auto a = fixture.input("a", 8);
+    const auto b = fixture.input("b", 8);
     const auto en = fixture.input("enable");
-    const auto a = fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(32, {4}), {x, y});
-    const auto b = fixture.compute(::wolvrix::lib::dialect::grh::op::bitAnd, Fixture::type(32, {4}), {a, y});
-    const auto effect = fixture.task("display", {en, b});
-    fixture.convert(); fixture.split();
-    const auto ops = computation(fixture.graph);
-    for (const auto op : ops) tag(fixture.graph, op, {"array"});
-    tag(fixture.graph, effect, {"array"});
-    run(fixture.design, "partition-nonsink", fixture.session,
-        {"-max-supernode-nodes=1", "-clone-shared=0", "-firrtl-nodes=prefer"});
-    require(ops.size() == 2 && owner(fixture.graph, ops[0]) == owner(fixture.graph, ops[1]), "array shape split source node");
-    require(owner(fixture.graph, ops[0]) != owner(fixture.graph, effect) && stat(fixture.graph, "hint-boundary-ops") == 1,
-        "source hint absorbed effect boundary");
-    for (const auto op : ops) require(fixture.graph.valueLogicalType(fixture.graph.opResults(op).front()).shape ==
-        std::vector<int64_t>{4}, "node construction flattened array shape");
-    run(fixture.design, "partition-sink", fixture.session);
+    const auto clock = fixture.input("clock");
+    const auto p = fixture.compute(op::bitOr, Fixture::type(8), {a, b});
+    const auto q = fixture.compute(op::bitAnd, Fixture::type(8), {a, b});
+    const auto x = fixture.compute(op::bitXor, Fixture::type(8), {p, q});
+    const auto y = fixture.compute(op::add, Fixture::type(8), {p, q});
+    tag(fixture, "p", {p});
+    tag(fixture, "q", {q});
+    tag(fixture, "x", {x});
+    tag(fixture, "y", {y});
+    fixture.task("display", {en, x, y, clock}, {"posedge"});
+    fixture.task("display", {en, y, x, clock}, {"posedge"});
+
+    const auto trace = partition(fixture, "merge-siblings");
+    require(path(fixture, x)[1] == path(fixture, y)[1],
+            "Nodes with the same two predecessors did not merge");
+    const auto decision = trace.find("\tmergeSublings\t");
+    require(decision != std::string::npos &&
+            trace.substr(decision, trace.find('\n', decision) - decision).find("\tmerge\t") != std::string::npos,
+            "Trace omitted the sibling contraction");
+    require(trace.find("window\t") != std::string::npos, "Trace omitted initial partition costs");
+    checkReplay(trace);
 }
+
+void firrtlGuardAndResetProvenance() {
+    const auto source = artifact("branch-trace.fir");
+    std::ofstream(source) << R"FIR(FIRRTL version 6.0.0
+circuit top :
+  public module top :
+    input clock : Clock
+    input reset : AsyncReset
+    input select : UInt<1>
+    input x : UInt<8>
+    input y : UInt<8>
+    output q : UInt<8>
+    regreset state : UInt<8>, clock, reset, UInt<8>(0)
+    wire mixed : UInt<8>
+    connect mixed, x
+    when select :
+      connect mixed, y
+    connect state, mixed
+    connect q, state
+)FIR";
+    wolvrix::lib::ingest::IngestRequest request;
+    request.sources.push_back({wolvrix::lib::ingest::SourceLanguage::Firrtl, source, "test"});
+    request.firrtl.nodeAnnotations = true;
+    request.firrtl.invalidPolicy = wolvrix::lib::ingest::FirrtlInvalidPolicy::Zero;
+    auto loaded = wolvrix::lib::ingest::readSources(request);
+    require(loaded.success(), "FIRRTL branch and reset fixture failed to ingest");
+    auto& design = *loaded.design;
+    const auto& graph = *design.findGraph("top");
+    unsigned whens = 0, resets = 0;
+    for (const auto operation : graph.operations()) {
+        whens += core::readAttribute<bool>(graph, operation, "firrtl.when").value_or(false);
+        resets += core::readAttribute<std::string>(graph, operation, "firrtl.resetWriter") == "async";
+    }
+    require(whens == 1 && resets == 1, "FIRRTL lowered branch and reset without their provenance");
+    core::SessionStore session;
+    for (const std::string_view pass : {"grh-to-grhsim", "split-event-output", "split-compute-commit"})
+        run(design, pass, session);
+    const auto trace = artifact("branch-trace.tsv");
+    const auto traceOption = "-merge-trace=" + trace.string();
+    run(design, "partition-compute", session, {traceOption});
+    std::ifstream input(trace);
+    const std::string content{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    require(content.find("reset-writer\t") != std::string::npos, "Trace did not classify the reset Commit writer");
+    require(content.find("\tmixed\n") != std::string::npos, "Trace did not retain the FIRRTL Node");
+    checkReplay(content);
 }
+} // namespace
 
 int main() {
-    try { largeNodes(); semanticTreeNodes(); dagCensus(); nodeCountsAndReplay(); coarseningOrderGolden(); groupingAndFallback(); sharedAndNonconvex(); reconvergentMffc(); cloneIntoExistingNode(); clockDomainIsolation(); systemTaskCapacity(); arrayAndEffectBoundaries(); }
-    catch (const std::exception& error) { std::cerr << "[grhsim-firrtl-nodes] " << error.what() << '\n'; return 1; }
+    try {
+        semanticTreeMembers();
+        sharedSemanticOperationUsesAcyclicOwner();
+        nonConvexMembers();
+        unnamedComputeChainFollowsConsumer();
+        mergeWhenAndDegreeRules();
+        mergeSiblingsWithSharedPredecessors();
+        firrtlGuardAndResetProvenance();
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "[grhsim-firrtl-nodes] " << error.what() << '\n';
+        return 1;
+    }
 }

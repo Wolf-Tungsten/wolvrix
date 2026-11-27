@@ -43,14 +43,9 @@ void test(const std::filesystem::path& input) {
     for (const auto& port : queue.findGraph("top")->outputPorts()) driver += "if(const auto v=expected.find(\"" + port.name + "\");v!=expected.end()&&m." + port.name + "!=v->second)throw std::runtime_error(\"frozen queue compiled mismatch " + port.name + "\");\n";
     driver += "});const auto p=m.perf_counters();std::printf(\"queue epoch=%d eval=%llu rounds=%llu compute=%llu commit=%llu writes=%llu\\n\",epoch,(unsigned long long)p.evalCount,(unsigned long long)p.totalRoundCount,(unsigned long long)p.computeBatchExecCount,(unsigned long long)p.commitBatchExecCount,(unsigned long long)p.touchedWriteCount);}}\n";
     const auto queueSource = queue.clone();
-    generate(queue, output / "queue", driver, {"-clone-shared=0", "-firrtl-nodes=off"});
-    for (const std::string mode : {"prefer", "bytes", "capacity1", "clone"}) {
-        auto candidate = queueSource.clone();
-        generate(candidate, output / ("queue-" + mode), driver, {"-firrtl-nodes=prefer",
-            mode == "bytes" ? "-cost-model=bytes" : "-cost-model=legacy",
-            mode == "capacity1" ? "-max-supernode-nodes=1" : "-max-supernode-nodes=128",
-            mode == "clone" ? "-clone-shared=1" : "-clone-shared=0"});
-    }
+    generate(queue, output / "queue", driver);
+    auto smallPartitions = queueSource.clone();
+    generate(smallPartitions, output / "queue-capacity1", driver, {"-max-supernode-nodes=1"});
     auto sram = restored.clone();
     sram.cloneGraph(request.tops[1], "top");
     for (const auto& name : request.tops) sram.deleteGraph(name);
@@ -116,7 +111,7 @@ m.E=!m.E;m.dft__DOT__cgen=!m.dft__DOT__cgen;m.mbist__DOT__req=!m.mbist__DOT__req
 m.eval();assert(m.out_clock==held);m.clock=0;m.eval();assert(m.out_clock==0);
 }}
 )CPP");
-    std::ofstream(output / "run.mk") << ".PHONY: run queue queue-prefer queue-bytes queue-capacity1 queue-clone sram jtag clockgate jtag-failure\nrun: queue queue-prefer queue-bytes queue-capacity1 queue-clone sram jtag clockgate jtag-failure\nqueue queue-prefer queue-bytes queue-capacity1 queue-clone sram jtag clockgate:\n\t$(MAKE) -C $@ -f run.mk run\njtag-failure: jtag\n\t$(MAKE) -C jtag -f check.mk check\n";
+    std::ofstream(output / "run.mk") << ".PHONY: run queue queue-capacity1 sram jtag clockgate jtag-failure\nrun: queue queue-capacity1 sram jtag clockgate jtag-failure\nqueue queue-capacity1 sram jtag clockgate:\n\t$(MAKE) -C $@ -f run.mk run\njtag-failure: jtag\n\t$(MAKE) -C jtag -f check.mk check\n";
     std::cout << "frozen Queue2/SRAM/Jtag ingest and JSON verified; queue/Jtag ordinary GRH scoreboards verified; compiled drivers generated\n";
 }
 }

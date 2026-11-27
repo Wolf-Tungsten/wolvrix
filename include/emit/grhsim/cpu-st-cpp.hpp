@@ -5,7 +5,7 @@
 
 namespace wolvrix::lib::emit {
 
-// Consumes the ordinary GRH design and the current session's SinkSchedule.
+// Consumes the ordinary GRH design and the current session's CommitSchedule.
 class GrhSimCpuStCpp final : public core::Emit {
 public:
     using core::Emit::Emit;

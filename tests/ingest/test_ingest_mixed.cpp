@@ -984,9 +984,9 @@ circuit actual :
             mixed.design->deleteGraph("top");
             mixed.design->cloneGraph(name, "top"); mixed.design->unmarkAsTop(name); mixed.design->markAsTop("top");
         }
-        auto hinted = mixed.design->clone();
+        auto smallPartitions = mixed.design->clone();
         generate(*mixed.design, output / top, driver);
-        generate(hinted, output / (top + "-hints"), driver, {"-firrtl-nodes=prefer", "-cost-model=bytes", "-max-supernode-nodes=4"});
+        generate(smallPartitions, output / (top + "-capacity4"), driver, {"-max-supernode-nodes=4"});
     }
     const auto parameterPath = output / "parameters.fir";
     std::ofstream(parameterPath) << R"FIR(FIRRTL version 6.0.0
@@ -1211,7 +1211,7 @@ static unsigned calls;
 extern "C" void ingest_capture(std::uint8_t a,std::uint8_t* y){++calls;*y=(a+3)^85;}
 int main(){GrhSIM_top m;m.init();for(unsigned a=0;a<100;++a){m.clk=0;m.a=a;m.eval();const auto before=calls;m.clk=1;m.eval();assert(calls==before+1);assert(m.y==(((a+3)&255)^85));m.eval();assert(calls==before+1);}}
 )CPP");
-    std::ofstream(output / "run.mk") << ".PHONY: run hierarchy cross-source top svtop top-hints svtop-hints parameters abi scalarized-abi inline path resource macro dpi\nrun: hierarchy cross-source top svtop top-hints svtop-hints parameters abi scalarized-abi inline path resource macro dpi\nhierarchy cross-source top svtop top-hints svtop-hints parameters abi scalarized-abi inline path resource macro dpi:\n\t$(MAKE) -C $@ -f run.mk run\n";
+    std::ofstream(output / "run.mk") << ".PHONY: run hierarchy cross-source top svtop top-capacity4 svtop-capacity4 parameters abi scalarized-abi inline path resource macro dpi\nrun: hierarchy cross-source top svtop top-capacity4 svtop-capacity4 parameters abi scalarized-abi inline path resource macro dpi\nhierarchy cross-source top svtop top-capacity4 svtop-capacity4 parameters abi scalarized-abi inline path resource macro dpi:\n\t$(MAKE) -C $@ -f run.mk run\n";
 }
 }
 int main(int argc, char** argv) {

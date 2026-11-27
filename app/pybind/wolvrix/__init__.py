@@ -451,16 +451,10 @@ class Session:
         max_round: int = 100000,
         waveform: bool = False,
         trace_underscore_values: bool = False,
-        mem_write_activate: str = "on-write",
-        mem_enable_bitmap: bool = True,
         execution_counters: bool = False,
-        readable_names: bool = True,
-        source_comments: bool = True,
-        readable_dump: bool = True,
-        readable_frames: bool = True,
         max_output_file_bytes: int = 4 * 1024 * 1024 * 1024,
     ) -> list[dict]:
-        """Emit the ordinary partitioned design with this session's SinkSchedule."""
+        """Emit readable C++ for the partitioned design with this session's CommitSchedule."""
         self._ensure_open()
         if not isinstance(max_output_file_bytes, int) or not 0 < max_output_file_bytes < 2**64:
             raise ValueError("max_output_file_bytes must be a positive uint64")
@@ -469,10 +463,7 @@ class Session:
             max_function_lines=max_function_lines, max_tu_bytes=max_tu_bytes,
             max_round=max_round, waveform=bool(waveform),
             trace_underscore_values=bool(trace_underscore_values),
-            mem_write_activate=mem_write_activate, mem_enable_bitmap=bool(mem_enable_bitmap),
             execution_counters=bool(execution_counters),
-            readable_names=bool(readable_names), source_comments=bool(source_comments),
-            readable_dump=bool(readable_dump), readable_frames=bool(readable_frames),
             max_output_file_bytes=max_output_file_bytes,
         )
         return self._complete_action(
@@ -645,13 +636,11 @@ def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tupl
 
 
 _GRHSIM_PASS_OPTIONS = {
-    "grhsim-dialect-translate": ("top", "logic_domain"),
-    "split-event-and-output": ("top",),
-    "split-nonsink-and-sink": ("top", "mem_min_bytes"),
-    "partition-nonsink": ("top", "max_supernode_nodes", "segment_penalty",
-                           "semantic_nodes", "clone_shared", "clone_max_fanout", "max_clones", "clone_lossy_compare",
-                           "firrtl_nodes", "cost_model", "report"),
-    "partition-sink": ("top", "enable_guard_min_size"),
+    "grh-to-grhsim": ("top", "logic_domain"),
+    "split-event-output": ("top",),
+    "split-compute-commit": ("top",),
+    "partition-compute": ("top", "max_supernode_nodes", "merge_when_size", "merge_trace"),
+    "partition-commit": ("top",),
     "expr-opt": ("top", "semantics"),
     "used-bits": ("top", "semantics"),
     "split-nodes": ("top", "semantics"),

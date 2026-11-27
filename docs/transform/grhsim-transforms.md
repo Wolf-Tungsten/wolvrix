@@ -20,17 +20,17 @@ dead-code-elim (keep_declared_symbols=false)
   → dead-code-elim (keep_declared_symbols=false)
   → alias-analysis → pattern-detect → common-expr
   → dead-code-elim (keep_declared_symbols=false)
-  → grhsim-dialect-translate
-  → split-event-and-output        (first virtual partitions)
-  → split-nonsink-and-sink
-  → partition-nonsink
-  → partition-sink                (first SinkSchedule artifact)
+  → grh-to-grhsim
+  → split-event-output
+  → split-compute-commit
+  → partition-compute
+  → partition-commit
   → emit/grhsim/cpu-st-cpp.cpp
 ```
 
 | Pass | Options | Defaults |
 | --- | --- | --- |
-| `grhsim-dialect-translate` | `-top`, `-logic-domain=2state|4state` | the unique top, 2state |
+| `grh-to-grhsim` | `-top`, `-logic-domain=2state|4state` | the unique top, 2state |
 | `expr-opt` | `-top`, `-semantics=2state|4state` | the unique top; 4state; declaration anchors off |
 | `used-bits` | `-top`, `-semantics=2state|4state` | the unique top; 4state; declaration anchors off |
 | `split-nodes` | `-top`, `-semantics=2state|4state` | the unique top; 4state; declaration anchors off |
@@ -38,18 +38,16 @@ dead-code-elim (keep_declared_symbols=false)
 | `alias-analysis` | `-top` | the unique top; declaration anchors off |
 | `pattern-detect` | `-top`, `-semantics=2state|4state` | the unique top, 4state, declaration anchors off |
 | `common-expr` | `-top` | the unique top; declaration anchors off |
-| `split-event-and-output` | `-top` | the unique top |
-| `split-nonsink-and-sink` | `-top`, `-mem-min-bytes` | the unique top, 64 |
-| `partition-nonsink` | `-top`, `-max-supernode-nodes`, `-segment-penalty`, `-semantic-nodes` | the unique top, 128, 1, 0 |
-| `partition-nonsink` clone options | `-clone-shared`, `-clone-max-fanout`, `-max-clones`, `-clone-lossy-compare` | 1, 8, 250000, 1 |
-| `partition-nonsink` hint/cost options | `-firrtl-nodes=off|prefer|auto`, `-cost-model=legacy|bytes`, `-report` | auto, legacy, no report |
-| `partition-sink` | `-top`, `-enable-guard-min-size` | the unique top, 8 (0 disables hoisting) |
+| `split-event-output` | `-top` | the unique top |
+| `split-compute-commit` | `-top` | the unique top |
+| `partition-compute` | `-top`, `-max-supernode-nodes`, `-merge-when-size`, `-merge-trace` | the unique top, 35, 5, no trace |
+| `partition-commit` | `-top` | the unique top |
 
 Factory arguments use `-key=value`, as with other ordinary passes. An explicitly selected top must
 exist; without `-top` there must be exactly one top. Reports are diagnostics,
 not executable plans.
 
-## grhsim-dialect-translate
+## grh-to-grhsim
 
 Conversion replaces the six writers and task/function/DPI calls in place,
 preserving result identities, declarations, common computation and arrays.
@@ -63,8 +61,7 @@ explicit. Logic-domain selection updates real types/constants/InitSpec rather
 than leaving a hidden emitter projection.
 
 The result records `grhsim.logicDomain` and has no virtual ownership or session
-artifact. Event/Output extraction creates monitor history in the following pass,
-and small/large selection runs after extraction. Repeating conversion on a valid
+artifact. Event/Output extraction keeps system calls in Compute. Repeating conversion on a valid
 converted graph with the same domain is a no-op. Unsupported source contracts
 are checked before mutation. An unexpected failure after mutation records a
 workflow failure, which prevents resumption into optimization or emission.
@@ -72,7 +69,7 @@ workflow failure, which prevents resumption into optimization or emission.
 ## expr-opt
 
 This standalone pass is the GRH counterpart of GSIM's first `ExprOpt`. It
-operates on an unpartitioned ordinary GRH graph before `grhsim-dialect-translate` and
+operates on an unpartitioned ordinary GRH graph before `grh-to-grhsim` and
 performs the same-arm MUX expression rewrite. The caller runs
 `dead-code-elim` before this pass, matching GSIM's explicit
 `RemoveDeadNodes → ExprOpt` boundary. ExprOpt itself does not run DCE or
@@ -362,8 +359,7 @@ Array updates act as value-identity leaves in expression keys. Sharing requires
 a common execution owner and retains the first eligible representative.
 
 These three passes accept unpartitioned SemanticTree and `grh.combArrayUpdate`
-graphs through the fourth explicit DCE. The support gate rejects annotated
-graphs at dialect translation. The F34 Make entry points cover native
+graphs through the fourth explicit DCE. Conversion preserves the SemanticTree. The F34 Make entry points cover native
 regressions, GSIM stops, reference collection, and R0–R4 capture.
 [F34 plan and results](../../../pdocs/firrtl-ingest/F34-post-third-dce-alignment-plan.md)
 
@@ -371,293 +367,32 @@ Bit-level narrowing and structural splitting are performed by the ordinary-GRH
 `used-bits` and `split-nodes` passes before conversion. No converted-graph
 bit-register packing pass is part of this pipeline.
 
-## Region extraction and state sinks
+## Phase extraction and partitioning
 
-`split-event-and-output` requires `converted`. It computes backward
-demands from detectors, output/inout bindings, monitor/strobe and ordinary
-effects. Exclusive pure computations/reads move; computations needed by more
-than one region get one copy per destination. State declarations remain shared,
-including dynamic-address array reads that still refer to their original state.
-The result is `event-output-split`, with owners `[general]`, `[event]`, `[output]`.
+`split-event-output` follows use-def dependencies from the Event and Output
+roots. It moves exclusive computations and makes copies for shared pure/read
+dependencies. State declarations and external call identities remain shared.
+Compute owns system calls, including the scheduling of deferred output.
+`split-compute-commit` moves exactly the design-state write operations to
+Commit. Their data, mask, dynamic index and enable remain pre-commit values.
 
-Detectors and histories are not cloned. General effects have explicit causal
-`grhsim.effectOrder`; pure producers appended by rewrites cannot reorder
-independent calls. Cross-region call/random results use a held
-`grhsim.sampleBoundary`, retaining the original effect/sample identity. Graph
-metadata `grhsim.effectPolicy=single-original-call` records this choice. This
-explicitly differs from the frozen legacy DPI fixture that invokes the same
-call again in Output; it is not evidence of legacy C++ call-count equivalence.
+`partition-compute` uses SemanticTree membership and anchors to build the Node
+graph. It combines Nodes into SuperNodes using the GSIM coarsening and initial
+partition steps, and stores the topological order in the graph. The optional
+`-merge-trace` TSV records semantic members, dependency edges, decisions,
+dynamic-programming windows and stage snapshots. Output and Event owners keep
+one-component paths. Compute ops use `[compute,supernode,node]`.
 
-Event monitor/strobe tasks receive `grhsim.timeslot=event`, requiring sticky
-trigger accumulation throughout an eval. Free tasks receive `timeslot=change`:
-typed zero-initialized history registers, comparisons over callCond/arguments,
-and `grhsim.historyWrite` operations in Output. All history writes commit
-together after Output and outside the General convergence loop.
+`partition-commit` ranks each target's writers by `writerOrder`, then groups
+writers from the whole graph by rank and normalized edge-detector list. Each
+priority level completes before the next begins. Empty edge lists distinguish
+level-sensitive blocks from clocked blocks that cannot fire. The pass publishes
+a revision-local `CommitSchedule` in the session.
 
-`split-nonsink-and-sink` requires `event-output-split`. Logic states with
-`ceil(totalWidth/8) >= mem-min-bytes` use large storage; remaining states and
-Output histories use small storage. Shape does not decide the policy. General
-writers acquire `[general,small-sink]` or `[general,large-sink]`. A pure parameter
-cone moves with a writer only when every use belongs to that one writer;
-cross-writer computations and effects stay `[general,nonsink]`. Large writer
-parameters are sampled in General, then committed later. No schedule, physical
-layout or persistent membership tree is published by either split.
+## Checkpoints and validation
 
-## Activity partitioning
-
-`partition-nonsink` requires `nonsink-sink-split`. It first builds
-execution nodes, then partitions their Node DAG into supernodes. Each nonempty
-node contributes exactly one to `max-supernode-nodes`, regardless of its op
-count, result width or diagnostic work. Node identities survive supernode
-merging. No op/work capacity splits a node.
-
-### Execution node construction
-
-With `firrtl-nodes=prefer|auto`, SemanticTree associations determine hinted
-regions. An operation's direct associations take precedence, with result
-associations as a fallback. Each association uses its SemanticTree node ID.
-Operations implementing the same source expression can share a node ID.
-Independent flattened instances retain different IDs, and arrays retain shape.
-Identical membership sets within one clock-dependency class form one execution
-node. A shared CSE operation with
-multiple families receives one shared owner, distinct from the private
-regions of those families. Overlapping sets do not authorize transitive union
-or reconstruction by cloning.
-
-The provisional quotient includes actual data and ordered-effect arcs. Cyclic
-components identify conflicting/nonconvex groups; only nonsingleton groups in
-those components lose grouping and fall back to MFFC. Unaffected hints remain
-usable. State reads and effectful operations stay explicit boundary nodes.
-
-Remaining operations form maximal fanout-free cones, traversing reverse
-operation topology. An upstream pure operation joins a cone only when all
-its real consumers are already in that same unhinted cone. Fanout that
-reconverges within one cone is allowed; consumers outside it, graph outputs,
-hinted nodes and state/effect boundaries prevent absorption. There is no
-op-count or work cutoff. `semantic-nodes=1` additionally retains declaration
-result anchors as MFFC boundaries, including declarations represented only by
-SemanticIds. Internal operation provenance alone is not a declaration-result
-anchor. `firrtl-nodes=off` uses MFFC for all ordinary
-logic while preserving source attrs.
-
-Simplify/CSE before partitioning remain annotation-transparent. No source
-root is kept alive or recreated. Owners become
-`[general,nonsink,sn_<key>,node_<key>]`; keys retain literal attribute text
-across rename/reindexing. Actual node and supernode quotients must be acyclic.
-Subsequent simplify operates within these actual execution owners.
-
-### Clock-dependent computation
-
-Before building nodes, the partitioner records every EventEdge input clock
-value and output pulse as a root. In nonsink topological order, an operation
-is clock-dependent when a result is a root, an operand is a root, or an operand
-comes from a clock-dependent nonsink producer. This follows real dataflow only:
-neither an ordered-effect arc nor the fact that a register has a clocked writer
-marks an otherwise independent state read. Dynamic read indices still carry
-their ordinary operand dependencies.
-
-The resulting boolean class is a hard boundary in source-family grouping,
-MFFC absorption, all greedy contractions and interval packing. For example,
-`not(input_clock)` and an independent `read(q) + data` cannot share a nonsink
-execution owner even if they have the same SemanticTree family. Similarly,
-an Event pulse OR and unrelated delayed register reads remain separate.
-State subscriptions, ordered-effect arcs and result publication fanout remain
-unchanged; only their destination owner keys change. A data publication still
-activates its real consumers, including a clock-dependent effect when needed;
-it does not activate an unrelated producer in the reverse direction.
-
-This class separates clock-dependent work from independent data. It does not
-separate individual clocks, raw clock levels from pulses, or effects from their
-necessary fire/enable checks. Event-driven DPI/task effects must still run at
-each fresh edge. Shared Or/Assign fire controls require the emitter's direct
-Event-leaf subscriptions so that a held true join does not hide a later edge.
-The partitioner stores its class in local byte vectors and an execution-owner
-lookup; it adds no operation attributes or runtime bitmap.
-
-### Supernode construction
-
-The upper partitioner receives only Node DAG edges and whole-node capacities.
-Legacy mode coarsens chains/inputs/siblings with an acyclic quotient, then
-uses dynamic programming over topological intervals. Both steps refuse a
-merge across clock-dependency classes. Bytes mode skips greedy
-coarsening. Both minimize distinct incoming boundary values plus a per-group
-penalty: `sum(rate * payload) + segment-penalty`. Payload is 1 in legacy
-mode, or actual boundary bytes in bytes mode. A producer's nonnegative integer
-`grhsim.activity` supplies its rate; absent/zero uses 1. Raw inputs and Event
-pulses participate. Cost overflow is diagnosed before mutation. Op work is
-never read by the upper partitioner and firing-times-work is not part of its
-objective. Neither heuristic promises a globally optimal partition.
-
-Greedy ties use descending link weight, then ascending source/target pair.
-Equal predecessor lists merge in node order, advancing the anchor when a
-merge exceeds capacity; member order and topological ready-queue order stay
-deterministic. Sorted quotient edges supply link counts directly, while
-content hashes only look up predecessor groups and never choose merge order.
-`WOLVRIX_SIMPLIFY_PHASE_TIMING` reports quotient, candidate, merge and reorder
-time for each coarsening attempt.
-
-A 180-op FIRRTL node, a 180-op MFFC node and a one-op pure node each cost one
-unit of capacity. A node containing `grhsim.systemTask` instead costs
-`max(1, ceil(totalTaskArgs / 16))`, capped at `max-supernode-nodes` so an
-indivisible large node can occupy a group by itself. `totalTaskArgs` sums each
-task's operand count minus two: operand 0 is the normalized fire, operand 1 is
-the user enable, and operands 2 onward each emit one C++ `TaskArg`. For example,
-`system-task(fire, enable, a)` costs 1, a task with 16 payload operands costs 1,
-and a task with 17 costs 2. Ordinary nodes retain capacity 1. Both greedy
-coarsening (all three modes) and interval segmentation sum these capacities;
-they never split a node, change its operands or reorder its effects.
-
-This bound addresses the measured v5 compile timeout. Clock/data isolation
-placed 128 existing log tasks, with 68,841 expanded `TaskArg` elements, into
-one 13,760,268-byte/400-line function. The same tasks previously occupied 39
-owners, the largest 642,716 bytes. Its TU was the sole unfinished object at
-the 330-second deadline; all other 406 objects completed by 143 seconds.
-At capacity 128 the new budget normally allows about 2,048 payload arguments
-per group; a single task larger than that remains legal and indivisible.
-The source grouping is the strongest explanation for the long tail; no LLVM
-pass timing was measured. Existing emitter line/file limits remain separate.
-
-`nodes`, `supernode-nodes` and `supernode-max-nodes` retain actual node counts.
-`task-args`, `task-nodes`, `task-weighted-nodes`, `task-clamped-nodes` and
-`node-max-task-args` describe the task expansion. `node-capacity-units`,
-`supernode-capacity` and `supernode-max-capacity` report the separate capacity
-budget. `coarsen-mode0-accepted` through `coarsen-mode2-accepted` count accepted
-coarsening attempts, not nodes or merges. The analysis stores one local
-`uint32_t` capacity per node and adds no per-operation attributes.
-
-### Optional cloning and configuration
-
-One bounded optional clone round considers cheap scalar TwoState transforms
-whose varying input already reaches the destination execution group. Eligible
-not/assign and constant xor/add/sub operations, and optionally eq/ne, copy into
-an existing destination node in the same clock-dependency class. In particular,
-a data-only transform is not copied into a clock-dependent owner merely because
-its input is already available there. Supporting constants remain neutral and
-follow an accepted clone. Cloning adds ops,
-not node count; it neither reconstructs FIRRTL expressions nor exceeds the
-separate clone-count/fanout limits. Actual dependency/schedule verification
-still applies. Cross-owner simplify cannot undo execution ownership.
-
-The fields in `grhsim.nonsinkConfig` record the options used for partitioning in order.
-`maxSupernodeNodes/segmentPenalty/semanticNodes/cloneShared/cloneMaxFanout/maxClones/cloneLossyCompare/firrtlNodes/costModel`.
-Python uses `max_supernode_nodes`; Make exposes
-`XS_GRHSIM_MAX_SUPERNODE_NODES` and
-`GRHSIM_REEMIT_MAX_SUPERNODE_NODES`. Defaults are auto/legacy/128 nodes: use
-available hints, otherwise MFFC. Explicit off remains an ablation option.
-
-`grhsim.nonsinkHintStats` and the optional text report are a snapshot after
-partition/clone and before later simplify. They separately report source
-coverage, FIRRTL/shared/MFFC/boundary node counts, cyclic conflict fallback,
-node counts per supernode, actual boundary/consumer bytes and optional clone
-counts. Work totals/maxima are diagnostic only. Boundary census includes
-sink/event/output users. Replay can re-emit the same snapshot; it never
-reinterprets it as the later physical layout. `hint-analysis-us` covers node
-analysis, partitioning and reporting, rather than an isolated indexing timer.
-
-The post-clone report also records `node-data-edges` and
-`supernode-data-edges`: distinct directed producer/consumer pairs within the
-nonsink DAG. Repeated operands and multiple values between the same pair count
-once. `*-dependency-edges` additionally include ordered-effect arcs.
-`nonsink-internal-boundary-value-targets` counts distinct `(value, target
-supernode)` pairs crossing nonsink supernodes; the external counterpart counts
-inputs and values produced outside nonsink. Their sum is
-`nonsink-boundary-value-targets`. These are structural partition snapshots,
-including constant boundaries, before emitter elisions and activation policy.
-They must not be substituted for final runtime change-detection edge counts.
-
-## Sink groups and SinkSchedule
-
-`partition-sink` requires `nonsink-partitioned`. It refines small/large
-sinks by canonical clock/fire signature, per-state priority rank and eligible
-shared enables. Private parameter cones follow their writer. Owners become
-`[general,small-sink,group_<key>]` or the large-sink equivalent.
-
-The pass publishes the first cross-pass artifact in the existing SessionStore:
-`transform/grhsim/sink-schedule.hpp`. `SinkSchedule` has a DesignStamp, sink
-configuration hash, completeness flag, `sinkGroups`, `generalRuns` and
-`largeCommitRuns`. Groups contain their PartitionKey, fire (empty for latch)
-and hoisted guards. Each run contains its PartitionKey, ordered original writer
-IDs and `directNonsinkRoots`. General prerequisites include transitive data and
-effect-order dependencies; large commit runs consume the snapshots already
-sampled in General and have no prerequisite roots.
-
-The schedule stores the prerequisite graph once, rather than copying a full
-ancestor closure into every interleaved writer run:
-
-- `nonsinkKeys[i]` is the unique logical leaf PartitionKey at topological ordinal
-  `i`. It retains all four owner components, including the enclosing supernode
-  and leaf; it is not a GRH OperationId or an emitter execution index.
-- `nonsinkPrerequisiteOffsets` has `nonsinkKeys.size() + 1` entries, starts at zero
-  and ends at `nonsinkPrerequisites.size()`. Its half-open range `[offsets[i],
-  offsets[i+1])` selects leaf `i`'s immediate prerequisites in the CSR edge array.
-- Each `nonsinkPrerequisites[e]` is a leaf ordinal strictly smaller than its
-  target row `i`. Data dependencies and explicit effect-order dependencies both
-  contribute edges.
-- Each run's `directNonsinkRoots` is a sorted unique list of the first nonsink
-  leaves reached from that run's writers through their sink-local parameter
-  cones. It is the input to closure expansion, not a list claiming to contain
-  every required leaf.
-
-For example, keys `[A,B,C]`, offsets `[0,0,1,2]`, and prerequisites `[0,1]` encode
-`B requires A` and `C requires B`. A run with roots `[2]` requires the full ordered
-closure `[0,1,2]`. `requiredNonsinkOrdinals(schedule, run)` returns that complete
-closure in topological leaf order; `requiredNonsinkKeys(schedule, run)` resolves
-the same ordinals to copied keys. Queries expand one run at a time. The stored
-artifact uses space proportional to the shared DAG and direct roots, even when
-many runs share the same long ancestor chain. The readable dump prints this
-same key dictionary, immediate prerequisite rows and per-run roots, with the
-closure rule stated in the dump; it does not repeat every transitive key for
-every run. Schedule verification reconstructs and compares the complete shared
-DAG and canonical roots as well as groups/writer order, rejecting forged edges
-or roots without materializing all run closures.
-
-Explicit `writerOrder` values are preserved across clock groups: A(clock0),
-B(clock1), C(clock0) may require the clock0 group to recur. Groups may not mix
-clocks, priority ranks or hoisted/local guard policies. The schedule holds no
-duplicate writer operands, Output history plan, nonsink execution operations,
-physical layout or chunks. `writerOrder` must be unique within each target state
-write group; ops order, symbol spelling and rename/freeze never decide the winning write.
-
-Keep the same externally owned session through pass and emit. Consumers call
-`requireSinkSchedule(session, graph)`, which verifies slot type, instance/top/
-revision/config and the schedule against current ownership/order/dependencies.
-Missing, forged or stale artifacts are rejected. Publication is atomic after
-final graph verification; a failed sink pass removes the previous slot for that
-design/top. Clearing the session is recoverable by rerunning sink partitioning.
-
-## Checkpoints and reruns
-
-Each completed stage is unified GRH JSON. Owner paths and semantic/configuration
-attributes persist; SinkSchedule and emitter data do not. Store/load and clone
-preserve graph facts but get a new instance identity. Freeze/reindex, rename,
-symbol transfer and any graph mutation invalidate resolved schedules.
-
-Repeating a completed pass with the same configuration verifies and leaves the
-graph unchanged; sink partitioning rebuilds its artifact. A changed state-size
-threshold requires the Event/Output checkpoint, changed activity options require
-the General-split checkpoint, and changed sink options require the nonsink
-checkpoint. Failed partially mutated stages are marked invalid and must restart
-from a completed checkpoint. Dry runs use a cloned design and isolated session.
-
-## Validation
-
-Run `make test_grhsim_transforms` for foundation, dialect, conversion and
-execution-oracle suites. `make test_grhsim_virtual_partitions` or
-`make test_grhsim_sink_schedule` adds both R4 suites; `make test_wolvrix` runs
-the public regression.
-The oracle compares logical outputs, declared-state projections and ordered
-task/DPI/random effects over multiple evals and reinitializations. It compares
-the sequence of projected state changes while permitting unchanged internal
-rounds to disappear after dead-state elimination. R4's candidate
-interpreter consumes the actual owners, leaf dependencies and SinkSchedule,
-while the reference remains unpartitioned. FourState/Real/String history tests
-verify IR/checkpoint contracts; this test interpreter executes the TwoState
-Logic subset. Generated C++ ABI, activation and execution are separately
-tested by `make test_grhsim_cpu_st_cpp`, frozen observations, HDLBits,
-ROB and XS. The [implementation overview](../../../pdocs/grhsim.md)
-describes the current execution model and validation boundaries.
-
-The [implementation overview](../../../pdocs/grhsim.md)
-describes ownership, sink-order and emitter boundaries. Chunking is
-exclusively an emitter function-size option; it is never a virtual partition or
-a parameter to these transforms.
+Wolvrix IR JSON preserves phase owners and the Compute order. After loading a
+completed checkpoint, run `partition-commit` in the current session to resolve
+writer and detector IDs. A changed graph revision invalidates the resolved
+schedule. Passes report malformed local contracts, missing owners, illegal
+cross-phase dependencies or cyclic execution graphs before the emitter runs.

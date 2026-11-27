@@ -7,7 +7,48 @@
 namespace {
 using namespace partition_test;
 
-void testConesHistoriesAndRestart() {
+void testEventOutputDemand() {
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    const auto a = fixture.input("a"), b = fixture.input("b"), clk = fixture.input("clk");
+    const auto enable = fixture.input("enable");
+    const auto eventOnly = fixture.compute(::wolvrix::lib::dialect::grh::op::bitAnd, Fixture::type(1), {a, b});
+    const auto outputOnly = fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(1), {a, b});
+    const auto eventOutput = fixture.compute(::wolvrix::lib::dialect::grh::op::bitOr, Fixture::type(1), {a, b});
+    const auto allRegions = fixture.compute(::wolvrix::lib::dialect::grh::op::bitNot, Fixture::type(1), {a});
+    graph.bindOutputPort("output_only", outputOnly);
+    graph.bindOutputPort("two_regions", eventOutput);
+    graph.bindOutputPort("three_regions", allRegions);
+    const auto q = fixture.state("q", 1);
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, q, {enable, b, eventOnly, eventOutput, allRegions},
+                  {"posedge", "posedge", "posedge"});
+    const auto writer = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, q, {enable, allRegions, clk});
+    fixture.convert();
+    run(fixture.design, "split-event-output", fixture.session);
+
+    using namespace ::wolvrix::lib::dialect::grh;
+    require(count(graph, op::bitAnd) == 1 && owner(graph, graph.valueDef(eventOnly)) == Owner{"event"},
+            "Event-only calculation was not moved to Event");
+    require(count(graph, op::bitXor) == 1 && owner(graph, graph.valueDef(outputOnly)) == Owner{"output"},
+            "Output-only calculation was not moved to Output");
+    // The fire for the three-edge writer adds Event-only OR operations.
+    std::set<Owner> sharedOwners;
+    for (const auto candidate : graph.operations()) {
+        const auto args = graph.opOperands(candidate);
+        if (graph.opKind(candidate) == op::bitOr && args.size() == 2 && args[0] == a && args[1] == b)
+            require(sharedOwners.insert(owner(graph, candidate)).second, "Duplicate Event/Output shared calculation in one region");
+    }
+    require(sharedOwners == std::set<Owner>{{"event"}, {"output"}}, "Event/Output shared calculation leaked into Compute");
+    require(count(graph, op::bitNot) == 3 && count(graph, op::bitNot, {"event"}) == 1 &&
+            count(graph, op::bitNot, {"output"}) == 1 && count(graph, op::bitNot, {"compute"}) == 1,
+            "Three-region calculation did not get one definition per region");
+    require(graph.opOperands(writer)[2] == allRegions && owner(graph, graph.valueDef(allRegions)) == Owner{"compute"},
+            "Write operand stopped referring to the Compute calculation");
+    for (const auto& port : graph.outputPorts())
+        require(owner(graph, graph.valueDef(port.value)) == Owner{"output"}, "Output port was not rebound to its extracted definition");
+}
+
+void testConesAndRestart() {
     Fixture fixture;
     auto& graph = fixture.graph;
     const auto clk = fixture.input("clk"), enable = fixture.input("enable");
@@ -42,10 +83,12 @@ void testConesHistoriesAndRestart() {
     const auto reference = fixture.design.clone();
     const auto detectors = count(graph, ::wolvrix::lib::dialect::grhsim::op::edgeDetect);
     require(fixture.session.empty(), "conversion/simplify published a plan");
-    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-event-output", fixture.session);
     require(count(graph, ::wolvrix::lib::dialect::grh::op::registerReadArrayPort) == 3, "dynamic-address read cone not extracted into all three regions");
     require(count(graph, ::wolvrix::lib::dialect::grhsim::op::edgeDetect) == detectors && count(graph, ::wolvrix::lib::dialect::grhsim::op::edgeDetect, {"event"}) == detectors, "detector/history was copied");
-    require(count(graph, ::wolvrix::lib::dialect::grhsim::op::historyWrite, {"output"}) == 2, "free monitor lacks condition/argument histories");
+    require(count(graph, ::wolvrix::lib::dialect::grh::op::registerDecl) == 2 &&
+            count(graph, ::wolvrix::lib::dialect::grhsim::op::systemTask, {"compute"}) == 2,
+            "Deferred tasks must stay in Compute without introducing design state");
     for (const auto op : graph.operations()) {
         const auto kind = graph.opKind(op);
         if (kind == ::wolvrix::lib::dialect::grh::op::registerDecl || kind == ::wolvrix::lib::dialect::grh::op::dpicImport) require(owner(graph, op).empty(), "declaration acquired an owner");
@@ -63,50 +106,40 @@ void testConesHistoriesAndRestart() {
             require(graph.semanticBindingsForOperation(op) == std::vector{binding},
                     "read replica lost its register-current endpoint");
         }
-        if (kind == ::wolvrix::lib::dialect::grhsim::op::historyWrite) {
+        if (op == monitor) {
             const auto members = graph.opSemanticIds(op);
             require(members.size() == 1 && members.front() == monitorNode,
-                    "output history lost the originating monitor Node");
+                    "monitor lost its originating Node");
         }
     }
     require(graph.validateSemanticTree().empty() && graph.validateSemanticBindings().empty(),
             "event/output split invalidated the SemanticTree");
     const auto checkpoint = json(fixture.design);
-    const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(graph);
-    run(fixture.design, "split-event-and-output", fixture.session);
-    require(checkpoint == json(fixture.design) && stamp.matches(graph), "event split is not idempotent");
     auto candidate = ::wolvrix::lib::core::Design::fromJsonString(checkpoint);
     std::vector<std::map<std::string, uint64_t>> inputs;
     for (unsigned i = 0; i < 64; ++i) inputs.push_back({{"clk", (i / 2) & 1}, {"enable", i % 7 != 0}, {"address", (i / 4) & 3}, {"data", (i * 3) & 255}});
     inputs.push_back(inputs.back()); inputs.push_back(inputs.back());
     compare(reference, candidate, {"memory", "q"}, inputs, "event-output");
-    run(candidate, "split-nonsink-and-sink", fixture.session);
+    run(candidate, "split-compute-commit", fixture.session);
     require(fixture.session.empty(), "split published an extra plan");
-    const auto generalCheckpoint = json(candidate);
-    const auto generalStamp = ::wolvrix::lib::core::DesignStamp::capture(*candidate.findGraph("top"));
-    run(candidate, "split-nonsink-and-sink", fixture.session);
-    require(generalCheckpoint == json(candidate) && generalStamp.matches(*candidate.findGraph("top")), "General split is not idempotent");
     candidate = ::wolvrix::lib::core::Design::fromJsonString(json(candidate));
-    compare(reference, candidate, {"memory", "q"}, inputs, "nonsink-sink");
-    run(candidate, "partition-nonsink", fixture.session, {"-max-supernode-nodes=4"});
+    compare(reference, candidate, {"memory", "q"}, inputs, "compute-commit");
+    run(candidate, "partition-compute", fixture.session, {"-max-supernode-nodes=4"});
     require(fixture.session.empty(), "activity cutter published an extra plan");
     const auto activity = json(candidate);
-    const auto activityStamp = ::wolvrix::lib::core::DesignStamp::capture(*candidate.findGraph("top"));
-    partition_test::checkpoint(candidate, "nonsink-partitioned");
-    run(candidate, "partition-nonsink", fixture.session, {"-max-supernode-nodes=4"});
-    require(activity == json(candidate) && activityStamp.matches(*candidate.findGraph("top")), "activity cutter is not idempotent");
+    partition_test::checkpoint(candidate, "compute-partitioned");
     candidate = ::wolvrix::lib::core::Design::fromJsonString(activity);
-    run(candidate, "partition-sink", fixture.session);
-    const auto& schedule = sim::requireSinkSchedule(&fixture.session, *candidate.findGraph("top"));
-    compare(reference, candidate, {"memory", "q"}, inputs, "sink-schedule", &schedule);
+    run(candidate, "partition-commit", fixture.session);
+    const auto& schedule = sim::requireCommitSchedule(&fixture.session, *candidate.findGraph("top"));
+    compare(reference, candidate, {"memory", "q"}, inputs, "commit-schedule", &schedule);
     auto reloaded = ::wolvrix::lib::core::Design::fromJsonString(json(candidate));
-    rejects([&] { sim::requireSinkSchedule(&fixture.session, *reloaded.findGraph("top")); }, "load reused resolved schedule");
-    run(reloaded, "partition-sink", fixture.session);
-    const auto& rebuilt = sim::requireSinkSchedule(&fixture.session, *reloaded.findGraph("top"));
-    compare(reference, reloaded, {"memory", "q"}, inputs, "sink-restart", &rebuilt);
+    rejects([&] { sim::requireCommitSchedule(&fixture.session, *reloaded.findGraph("top")); }, "load reused resolved schedule");
+    run(reloaded, "partition-commit", fixture.session);
+    const auto& rebuilt = sim::requireCommitSchedule(&fixture.session, *reloaded.findGraph("top"));
+    compare(reference, reloaded, {"memory", "q"}, inputs, "commit-restart", &rebuilt);
 }
 
-void testSizePolicyAndFailures() {
+void testCommitBoundaryAndFailures() {
     Fixture fixture;
     const auto clk = fixture.input("clk"), enable = fixture.input("enable");
     const auto small = fixture.state("smallArray", 32, {4});
@@ -118,22 +151,21 @@ void testSizePolicyAndFailures() {
     const auto largeWrite = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, large, {enable, d512, clk});
     fixture.convert();
     const auto before = json(fixture.design);
-    require(!run(fixture.design, "partition-nonsink", fixture.session, {}, false) && before == json(fixture.design), "out-of-order pass mutated the graph");
+    require(!run(fixture.design, "partition-compute", fixture.session, {}, false) && before == json(fixture.design), "out-of-order pass mutated the graph");
     fixture.split();
-    require(owner(fixture.graph, smallWrite) == Owner{"general", "small-sink"}, "small array classified by shape");
-    require(owner(fixture.graph, largeWrite) == Owner{"general", "large-sink"}, "large scalar classified by shape");
-    const auto split = json(fixture.design);
-    require(!run(fixture.design, "split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=128"}, false) && split == json(fixture.design), "threshold changed without restarting from prior stage");
+    require(owner(fixture.graph, smallWrite) == Owner{"commit"} &&
+            owner(fixture.graph, largeWrite) == Owner{"commit"},
+            "Array and scalar writers must use the same Commit phase");
     auto& graph = fixture.graph;
-    graph.setAttr(smallWrite, sim::kPartition, Owner{"general"});
-    require(!sim::verifyGraph(graph).empty(), "parent container accepted direct member");
-    graph.setAttr(smallWrite, sim::kPartition, Owner{"general", "small-sink"});
+    graph.setAttr(smallWrite, sim::kPartition, Owner{"compute"});
+    require(!sim::verifyGraph(graph).empty(), "Compute accepted a split state writer");
+    graph.setAttr(smallWrite, sim::kPartition, Owner{"commit"});
     const auto input = graph.opOperands(largeWrite)[2];
     const auto def = graph.valueDef(input);
     require(def.valid(), "large data has no computation");
     graph.setAttr(def, sim::kPartition, Owner{"output"});
-    require(!sim::verifyGraph(graph).empty(), "ordinary Output-to-General dependency accepted");
-    for (const std::string_view name : {"split-event-and-output", "split-nonsink-and-sink", "partition-nonsink", "partition-sink"}) {
+    require(!sim::verifyGraph(graph).empty(), "ordinary Output-to-Commit dependency accepted");
+    for (const std::string_view name : {"split-event-output", "split-compute-commit", "partition-compute", "partition-commit"}) {
         std::string error;
         const std::array<std::string_view, 1> lines{"-max-function-lines=4"};
         require(!tx::makePass(name, lines, error), "chunk parameter accepted by partition pass");
@@ -150,8 +182,7 @@ void testActivityAndCloneIsolation() {
     const auto right = fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(8), {inverted, b});
     fixture.task("display", {one, left}); fixture.task("display", {one, right});
     fixture.convert(); const auto reference = fixture.design.clone(); fixture.split();
-    const auto split = json(fixture.design);
-    run(fixture.design, "partition-nonsink", fixture.session, {"-max-supernode-nodes=1"});
+    run(fixture.design, "partition-compute", fixture.session, {"-max-supernode-nodes=1"});
     std::set<Owner> owners;
     std::size_t nots = 0;
     for (const auto op : fixture.graph.operations()) if (fixture.graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::bitNot) {
@@ -160,14 +191,11 @@ void testActivityAndCloneIsolation() {
     }
     require(nots == 1 && owners.size() == 1, "clone introduced an unavailable input activation");
     require(count(fixture.graph, ::wolvrix::lib::dialect::grh::op::bitNot) == 1, "partition simplify changed bounded sharing");
-    run(fixture.design, "partition-sink", fixture.session);
-    const auto& schedule = sim::requireSinkSchedule(&fixture.session, fixture.graph);
+    run(fixture.design, "partition-commit", fixture.session);
+    const auto& schedule = sim::requireCommitSchedule(&fixture.session, fixture.graph);
     std::vector<std::map<std::string, uint64_t>> inputs;
     for (unsigned i = 0; i < 128; ++i) inputs.push_back({{"x", i}, {"a", i * 17}, {"b", i * 11}});
     compare(reference, fixture.design, {}, inputs, "activity-clones", &schedule);
-    auto noClone = ::wolvrix::lib::core::Design::fromJsonString(split);
-    run(noClone, "partition-nonsink", fixture.session, {"-max-supernode-nodes=1", "-clone-shared=0"});
-    require(count(*noClone.findGraph("top"), ::wolvrix::lib::dialect::grh::op::bitNot) == 1, "clone disable option ignored");
 }
 
 void testEffectSampling() {
@@ -187,8 +215,8 @@ void testEffectSampling() {
     fixture.graph.setAttr(fixture.graph.valueDef(random), "name", std::string("random"));
     fixture.graph.bindOutputPort("random", random);
     fixture.convert(); const auto reference = fixture.design.clone(); fixture.split(); fixture.partition();
-    require(count(fixture.graph, ::wolvrix::lib::dialect::grhsim::op::dpiCall) == 1 && count(fixture.graph, ::wolvrix::lib::dialect::grhsim::op::systemFunction) == 1, "effectful call/sample cloned for Output");
-    const auto& schedule = sim::requireSinkSchedule(&fixture.session, fixture.graph);
+    require(count(fixture.graph, ::wolvrix::lib::dialect::grhsim::op::dpicCall) == 1 && count(fixture.graph, ::wolvrix::lib::dialect::grhsim::op::systemFunction) == 1, "effectful call/sample cloned for Output");
+    const auto& schedule = sim::requireCommitSchedule(&fixture.session, fixture.graph);
     compare(reference, fixture.design, {}, {{{"input", 0}}, {{"input", 1}}, {{"input", 1}}, {{"input", 255}}}, "effect-sampling", &schedule);
 }
 
@@ -211,44 +239,29 @@ void testActivityWeightsAndQuotientValidation() {
     const auto c = fixture.compute(::wolvrix::lib::dialect::grh::op::bitNot, Fixture::type(1), {f1});
     for (const auto value : {a, b, c}) fixture.graph.addDeclaredSymbol(fixture.graph.valueSymbol(value));
     fixture.split();
-    const auto checkpoint = json(fixture.design);
-    const auto sameSupernode = [](const ::wolvrix::lib::core::Graph& graph, ::wolvrix::lib::core::ValueId x, ::wolvrix::lib::core::ValueId y) {
-        const auto left = owner(graph, graph.valueDef(x)), right = owner(graph, graph.valueDef(y));
-        return left.size() == 4 && right.size() == 4 && left[2] == right[2];
-    };
-    for (unsigned hot = 0; hot < 2; ++hot) {
-        auto candidate = ::wolvrix::lib::core::Design::fromJsonString(checkpoint);
-        auto& graph = *candidate.findGraph("top");
-        graph.setAttr(detectors[hot], "grhsim.activity", int64_t{100});
-        run(candidate, "partition-nonsink", fixture.session,
-            {"-max-supernode-nodes=2", "-clone-shared=0"});
-        require(sameSupernode(graph, b, hot == 0 ? a : c) && !sameSupernode(graph, a, c),
-                "activity weights did not change the cut at the shared input");
-    }
-    for (const int64_t weight : {int64_t{-1}, INT64_MAX}) {
-        auto invalid = ::wolvrix::lib::core::Design::fromJsonString(checkpoint);
-        auto& invalidGraph = *invalid.findGraph("top");
-        for (const auto detector : detectors) invalidGraph.setAttr(detector, "grhsim.activity", weight);
-        const auto unchanged = json(invalid);
-        require(!run(invalid, "partition-nonsink", fixture.session,
-            {"-max-supernode-nodes=2", "-segment-penalty=2", "-clone-shared=0"}, false) &&
-            unchanged == json(invalid), "invalid/overflowing activity cost mutated the graph");
-    }
     // Acyclic ops can still form a cyclic partition quotient: a -> b -> c
     // cannot put a/c in one leaf or supernode while b belongs to another.
     auto& graph = fixture.graph;
     graph.replaceOperand(graph.valueDef(b), 0, a);
     graph.replaceOperand(graph.valueDef(c), 0, b);
-    graph.setAttr(graph.valueDef(a), sim::kPartition, Owner{"general", "nonsink", "s0", "n0"});
-    graph.setAttr(graph.valueDef(b), sim::kPartition, Owner{"general", "nonsink", "s1", "n1"});
-    graph.setAttr(graph.valueDef(c), sim::kPartition, Owner{"general", "nonsink", "s0", "n0"});
-    graph.setMetadata("grhsim.nonsinkConfig", std::string("fixture"));
+    run(fixture.design, "partition-compute", fixture.session);
+    graph.setAttr(graph.valueDef(a), sim::kPartition, Owner{"compute", "s0", "n0"});
+    graph.setAttr(graph.valueDef(b), sim::kPartition, Owner{"compute", "s1", "n1"});
+    graph.setAttr(graph.valueDef(c), sim::kPartition, Owner{"compute", "s0", "n0"});
     require(sim::verifyGraph(graph).find("Cyclic virtual partition") != std::string::npos, "cyclic leaf quotient accepted");
-    graph.setAttr(graph.valueDef(c), sim::kPartition, Owner{"general", "nonsink", "s0", "n2"});
-    require(sim::verifyGraph(graph).find("Cyclic virtual partition") != std::string::npos, "cyclic supernode quotient accepted");
+    graph.setAttr(graph.valueDef(c), sim::kPartition, Owner{"compute", "s0", "n2"});
+    graph.setMetadata(sim::kComputePartitionOrder, std::vector<std::string>{"s0", "s1"});
+    require(sim::verifyGraph(graph).find("contradicts a dependency") != std::string::npos,
+            "cyclic supernode quotient accepted");
+    graph.setAttr(graph.valueDef(c), sim::kPartition, Owner{"compute", "s2", "n2"});
+    graph.setMetadata(sim::kComputePartitionOrder, std::vector<std::string>{"s0", "s1", "s2"});
+    require(sim::verifyGraph(graph).empty(), "Compute partition order rejected a dependency chain");
+    graph.setMetadata(sim::kComputePartitionOrder, std::vector<std::string>{"s1", "s0", "s2"});
+    require(sim::verifyGraph(graph).find("contradicts a dependency") != std::string::npos,
+            "Compute partition order accepted an inverted dependency");
 }
 
-void testPulseOutputAndFourStateHistories() {
+void testPulseOutputAndFourStateTaskArguments() {
     Fixture pulse;
     const auto clock = pulse.input("clock"), enable = pulse.input("enable"), data = pulse.input("data");
     const auto q = pulse.state("q", 1);
@@ -258,7 +271,7 @@ void testPulseOutputAndFourStateHistories() {
         pulse.graph.bindOutputPort("pulse", pulse.graph.opResults(op)[0]);
     const auto reference = pulse.design.clone();
     pulse.split(); pulse.partition();
-    const auto& schedule = sim::requireSinkSchedule(&pulse.session, pulse.graph);
+    const auto& schedule = sim::requireCommitSchedule(&pulse.session, pulse.graph);
     compare(reference, pulse.design, {"q"}, {{{"clock", 1}, {"enable", 1}, {"data", 1}},
         {{"clock", 0}}, {{"clock", 1}}, {{"clock", 1}}}, "pulse-output", &schedule);
 
@@ -268,24 +281,26 @@ void testPulseOutputAndFourStateHistories() {
     const auto real = fourState.graph.createValue(::wolvrix::lib::core::LogicalType{::wolvrix::lib::core::ValueType::Real, 64, false, ::wolvrix::lib::core::LogicDomain::FourState, {}});
     const auto string = fourState.graph.createValue(::wolvrix::lib::core::LogicalType{::wolvrix::lib::core::ValueType::String, 0, false, ::wolvrix::lib::core::LogicDomain::FourState, {}});
     fourState.graph.bindInputPort("real", real); fourState.graph.bindInputPort("string", string);
-    fourState.task("monitor", {cond, x, real, string});
-    run(fourState.design, "grhsim-dialect-translate", fourState.session, {"-logic-domain=4state"});
+    const auto monitor = fourState.task("monitor", {cond, x, real, string});
+    run(fourState.design, "grh-to-grhsim", fourState.session, {"-logic-domain=4state"});
     fourState.split(); fourState.partition();
-    require(count(fourState.graph, ::wolvrix::lib::dialect::grhsim::op::historyWrite) == 4, "mixed-type monitor did not get complete history");
+    require(fourState.graph.opOperands(monitor).size() == 5 &&
+            fourState.graph.opOperands(monitor)[2] == x &&
+            fourState.graph.opOperands(monitor)[3] == real &&
+            fourState.graph.opOperands(monitor)[4] == string, "Mixed-type monitor lost an argument");
+    require(count(fourState.graph, ::wolvrix::lib::dialect::grh::op::registerDecl) == 0,
+            "Monitor introduced design state");
     require(fourState.graph.valueDomain(x) == ::wolvrix::lib::core::LogicDomain::FourState, "partitioning projected four-state values");
-    for (const auto op : fourState.graph.operations()) if (fourState.graph.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::historyWrite)
-        require(::wolvrix::lib::dialect::grh::stateLogicalType(fourState.graph, ::wolvrix::lib::dialect::grhsim::writerTarget(fourState.graph, op)) ==
-            fourState.graph.valueLogicalType(fourState.graph.opOperands(op)[0]), "history lost its complete type");
     auto restored = ::wolvrix::lib::core::Design::fromJsonString(json(fourState.design));
-    run(restored, "partition-sink", fourState.session);
+    run(restored, "partition-commit", fourState.session);
 }
 }
 
 int main() {
     try {
-        testConesHistoriesAndRestart(); testSizePolicyAndFailures(); testActivityAndCloneIsolation();
+        testEventOutputDemand(); testConesAndRestart(); testCommitBoundaryAndFailures(); testActivityAndCloneIsolation();
         testEffectSampling(); testActivityWeightsAndQuotientValidation();
-        testPulseOutputAndFourStateHistories();
+        testPulseOutputAndFourStateTaskArguments();
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

@@ -37,6 +37,8 @@ const bool attributeKeysRegistered = [] {
         "firrtl.node.rootResults",
         "firrtl.node.roots",
         "firrtl.readUnderWrite",
+        "firrtl.resetWriter",
+        "firrtl.when",
         "ingest.abi.view",
         "ingest.link.kind",
     };

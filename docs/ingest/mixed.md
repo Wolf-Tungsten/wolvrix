@@ -234,7 +234,7 @@ The bringup ordinary GRH pipeline contains exactly nine stages, in order:
 `memory-init-check`. The static array split and independent DCE use
 `keep_declared_symbols=False`; other production passes retain their explicit declaration policy.
 The profile omits ordinary GRH `simplify` and its two surrounding explicit `grh.verify` calls. Conversion still
-runs complete structural verification before and after `grhsim-dialect-translate`; later
+runs complete structural verification before and after `grh-to-grhsim`; later
 GrhSIM optimization, partitioning and emit follow the shared pipeline.
 
 The Make target bounds the complete FIRRTL-to-C++ producer with

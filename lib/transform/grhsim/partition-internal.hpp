@@ -11,9 +11,6 @@
 
 namespace wolvrix::lib::transform::grhsim::detail {
 
-inline constexpr std::string_view kStatePolicy = "grhsim.statePolicy";
-inline constexpr std::string_view kOutputEnd = "grhsim.outputEnd";
-inline constexpr std::string_view kTimeslot = "grhsim.timeslot";
 inline constexpr std::string_view kSampleBoundary = "grhsim.sampleBoundary";
 
 inline bool declaration(const Graph& graph, OperationId op) {
@@ -165,36 +162,6 @@ inline OperationId cloneOperation(Graph& graph, OperationId source,
         }
     }
     return op;
-}
-
-inline bool outputEnd(const Graph& graph, OperationId op) {
-    return core::readAttribute<bool>(graph, op, kOutputEnd).value_or(false);
-}
-
-inline std::vector<OperationId> orderedWriters(const Graph& graph, bool includeOutput = false) {
-    std::vector<OperationId> result;
-    for (const auto op : graph.operations())
-        if (dialect::grhsim::isWriter(graph.opKind(op)) && (includeOutput || !outputEnd(graph, op))) result.push_back(op);
-    const auto original = result;
-    std::map<std::string, std::vector<std::size_t>> byState;
-    for (std::size_t i = 0; i < result.size(); ++i)
-        byState[std::string(graph.getOperation(dialect::grhsim::writerTarget(graph, result[i])).symbolText())].push_back(i);
-    for (const auto& [target, positions] : byState) {
-        auto ordered = positions;
-        std::sort(ordered.begin(), ordered.end(), [&](const std::size_t lhs, const std::size_t rhs) {
-            return core::readAttribute<int64_t>(graph, original[lhs], "writerOrder").value() <
-                core::readAttribute<int64_t>(graph, original[rhs], "writerOrder").value();
-        });
-        for (std::size_t i = 0; i < positions.size(); ++i)
-            result[positions[i]] = original[ordered[i]];
-    }
-    return result;
-}
-
-inline uint64_t configurationHash(std::string_view text) {
-    uint64_t value = 14695981039346656037ull;
-    for (const unsigned char character : text) { value ^= character; value *= 1099511628211ull; }
-    return value;
 }
 
 }

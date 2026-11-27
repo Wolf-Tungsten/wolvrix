@@ -4368,7 +4368,7 @@ private:
     bool handleSystemTaskCall(const slang::ast::CallExpression& call)
     {
         const std::string name = normalizeSystemTaskName(call.getSubroutineName());
-        if (name == "display" || name == "write" || name == "strobe")
+        if (name == "display" || name == "write" || name == "strobe" || name == "monitor")
         {
             return emitDisplayCall(call, name);
         }
@@ -4404,8 +4404,7 @@ private:
         {
             return emitReadmemCall(call, name);
         }
-        if (name == "sdf_annotate" || name == "monitor" || name == "monitoron" ||
-            name == "monitoroff")
+        if (name == "sdf_annotate" || name == "monitoron" || name == "monitoroff")
         {
             if (diagnostics)
             {
@@ -4419,7 +4418,7 @@ private:
 
     bool emitDisplayCall(const slang::ast::CallExpression& call, std::string_view displayKind)
     {
-        if (!ensureTaskContext(call.sourceRange.start(), "display"))
+        if (!ensureTaskContext(call.sourceRange.start(), displayKind))
         {
             return true;
         }
@@ -12605,6 +12604,7 @@ public:
             std::unordered_set<const slang::ast::ValueSymbol*> symbols;
             std::unordered_set<const slang::ast::ValueSymbol*> assignedSymbols;
             bool hasHier = false;
+            bool hasTaskCall = false;
 
             void handle(const slang::ast::NamedValueExpression& expr)
             {
@@ -12696,11 +12696,19 @@ public:
                 collectAssignedSymbol(expr.left());
                 visitDefault(expr);
             }
+
+            void handle(const slang::ast::CallExpression& expr)
+            {
+                hasTaskCall |= expr.type->isVoid();
+                visitDefault(expr);
+            }
         };
 
         InitialSymbolCollector collector;
         block.getBody().visit(collector);
-        if (collector.hasHier)
+        // Script evaluation can accept a task call without emitting its
+        // runtime action. Lower such blocks through the statement visitor.
+        if (collector.hasHier || collector.hasTaskCall)
         {
             return false;
         }

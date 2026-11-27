@@ -242,7 +242,7 @@ The selected invalid-value policy applies where lowering still needs a concrete
 fallback, including fully invalid connections, out-of-bounds reads and division
 by zero. `FirrtlInvalidPolicy::Unknown` yields X and `Zero` yields zero. The graph
 records `firrtl.invalidPolicy` along with the source unit and language version.
-The existing `grhsim-dialect-translate` pass performs the later TwoState projection. Compare
+The existing `grh-to-grhsim` pass performs the later TwoState projection. Compare
 SV and FIRRTL simulation with a fixed, recorded invalid-value policy.
 
 With `nodeAnnotations` enabled, lowering records `firrtl.nodeAnnotations=true`

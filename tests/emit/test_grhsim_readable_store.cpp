@@ -4,7 +4,6 @@
 #include "emit/grhsim/readable-store.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/pass_factory.hpp"
-#include "transform/grhsim/sink-schedule.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -108,36 +107,31 @@ void testReadableSnapshot() {
     contains(*initial, "source: unavailable");
 
     ::wolvrix::lib::core::SessionStore session;
-    run(design, session, "grhsim-dialect-translate");
-    run(design, session, "split-event-and-output");
-    run(design, session, "split-nonsink-and-sink", {"-mem-min-bytes=4"});
-    run(design, session, "partition-nonsink", {"-max-supernode-nodes=4", "-clone-shared=0"});
-    run(design, session, "partition-sink", {"-enable-guard-min-size=2"});
+    run(design, session, "grh-to-grhsim");
+    run(design, session, "split-event-output");
+    run(design, session, "split-compute-commit");
+    run(design, session, "partition-compute", {"-max-supernode-nodes=4"});
+    run(design, session, "partition-commit");
     wolvrix::lib::emit::GrhsimReadableStore readable(nullptr, &session);
     const auto snapshot = readable.storeToString(design);
     require(snapshot.has_value(), "partitioned export failed");
-    contains(*snapshot, "six-phase-model:");
-    contains(*snapshot, "workflow-stage: \"sink-partitioned\"");
-    contains(*snapshot, "status: validated complete=true");
+    contains(*snapshot, "five-phase-model:");
+    contains(*snapshot, "workflow-stage: \"commit-partitioned\"");
+    contains(*snapshot, "commit-schedule:");
+    contains(*snapshot, "block[0] priority=0 event=[");
+    require(snapshot->find("block[1]") == std::string::npos, "Equal priority and edge lists split into separate blocks");
     contains(*snapshot, "logical-partition-tree:");
     contains(*snapshot, "execution-owners:");
-    contains(*snapshot, "requires-logical-roots");
-    contains(*snapshot, "logical-nonsink-dag");
-    contains(*snapshot, "direct-prerequisites");
-    contains(*snapshot, "complete transitive closure");
-    contains(*snapshot, "hoisted-enable");
-    contains(*snapshot, "logical-owner=[\"general\", \"nonsink\",");
+    contains(*snapshot, "logical-owner=[\"compute\",");
+    contains(*snapshot, "logical-owner=[\"commit\"]");
     contains(*snapshot, "origin-set[");
     contains(*snapshot, "CoreTop$core$shared");
-    contains(*snapshot, "kind=grhsim.write");
-    contains(*snapshot, "kind=grhsim.fill");
+    contains(*snapshot, "kind=grhsim.registerWritePort");
+    contains(*snapshot, "kind=grhsim.registerFillPort");
     contains(*snapshot, "operand[0] fire = v");
     contains(*snapshot, "operand[1] enable = v");
     contains(*snapshot, "operand[2] data = v");
     contains(*snapshot, "target-state: op");
-    contains(*snapshot, "writerOrder=");
-    contains(*snapshot, "target-write-rank=");
-    contains(*snapshot, "large-commit-runs");
     require(snapshot == readable.storeToString(design), "repeated export changed a snapshot");
 
     ::wolvrix::lib::core::StoreOptions options;
@@ -154,8 +148,8 @@ void testReadableSnapshot() {
     graph.setMetadata("test.invalidate", true);
     const auto stale = readable.storeToString(design);
     require(stale.has_value(), "stale session should not block graph inspection");
-    contains(*stale, "Missing or stale sink schedule");
-    require(stale->find("status: validated") == std::string::npos, "stale schedule exported as valid");
+    contains(*stale, "Commit schedule is stale.");
+    require(stale->find("block[0]") == std::string::npos, "Stale schedule exported as valid");
 
     ::wolvrix::lib::core::Design noTop;
     noTop.createGraph("unmarked");

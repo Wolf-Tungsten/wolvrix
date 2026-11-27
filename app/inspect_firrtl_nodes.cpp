@@ -17,7 +17,7 @@ namespace core = wolvrix::lib::core;
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 4 && argc != 8) throw std::invalid_argument("usage: inspect-firrtl-nodes INPUT MODULE REPORT [off|prefer|auto legacy|bytes MAX_NODES CLONE]");
+        if (argc != 4 && argc != 5) throw std::invalid_argument("usage: inspect-firrtl-nodes INPUT MODULE REPORT [MAX_SUPERNODE_NODES]");
         const auto started = std::chrono::steady_clock::now();
         core::SessionStore session;
         auto indexed = fi::indexFile(argv[1], "frozen-xs");
@@ -73,30 +73,25 @@ int main(int argc, char** argv) {
             report << "pass-us=" << name << ':' << std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - passStarted).count() << '\n';
             for (const auto& entry : diagnostics.messages())
-                if (entry.message.find("hint-analysis-us=") != std::string::npos) report << entry.message << '\n';
+                if (entry.message.find("compute_nodes=") != std::string::npos) report << entry.message << '\n';
             snapshot(name);
         };
         execute("hier-flatten");
         execute("simplify", {"-semantics=2state"});
-        execute("grhsim-dialect-translate");
-        if (argc == 8) {
-            execute("split-event-and-output");
-            execute("split-nonsink-and-sink");
+        execute("grh-to-grhsim");
+        if (argc == 5) {
+            execute("split-event-output");
+            execute("split-compute-commit");
             const auto split = wolvrix::lib::core::StoreJson{}.storeToString(design);
             if (!split) throw std::invalid_argument("split checkpoint store failed");
             report << "split-checkpoint-bytes=" << split->size() << '\n';
             std::ofstream splitFile(std::string(argv[3]) + ".split.json");
             splitFile << *split;
             if (!splitFile) throw std::invalid_argument("split checkpoint write failed");
-            const std::string hint = "-firrtl-nodes=" + std::string(argv[4]);
-            const std::string cost = "-cost-model=" + std::string(argv[5]);
-            const std::string capacity = "-max-supernode-nodes=" + std::string(argv[6]);
-            const std::string clone = "-clone-shared=" + std::string(argv[7]);
-            execute("partition-nonsink", {hint, cost, capacity, clone});
-            const auto census = graph.metadata("grhsim.nonsinkHintStats");
-            for (const auto& value : std::get<std::vector<std::string>>(*census)) report << value << '\n';
-            report << "partition-report-stage=nonsink-partitioned-before-simplify\n";
-            execute("partition-sink");
+            const std::string capacity = "-max-supernode-nodes=" + std::string(argv[4]);
+            const std::string trace = "-merge-trace=" + std::string(argv[3]) + ".merge.tsv";
+            execute("partition-compute", {capacity, trace});
+            execute("partition-commit");
             // Save the actual schedule/IR checkpoint for review and CPU reemit.
             const auto final = wolvrix::lib::core::StoreJson{}.storeToString(design);
             if (!final) throw std::invalid_argument("partition checkpoint store failed");
@@ -124,7 +119,7 @@ int main(int argc, char** argv) {
         report << "node-serialization-bytes=" << json->size() - stripped->size() << '\n';
         report << "elapsed-ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count() << '\n';
         const auto reportBytes = report.tellp(); report << "report-bytes-before-footer=" << reportBytes << '\n';
-        std::cout << "node-retention=passed module=" << argv[2] << " report=" << argv[4] << '\n';
+        std::cout << "node-retention=passed module=" << argv[2] << " report=" << argv[3] << '\n';
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

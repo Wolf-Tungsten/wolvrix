@@ -138,7 +138,7 @@ void testCompleteConversion()
     const std::array kinds{::wolvrix::lib::dialect::grh::op::registerWritePort, ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort,
         ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort,
         ::wolvrix::lib::dialect::grh::op::registerFillPort, ::wolvrix::lib::dialect::grh::op::latchWritePort};
-    const std::array expected{::wolvrix::lib::dialect::grhsim::op::write, ::wolvrix::lib::dialect::grhsim::op::writeMask, ::wolvrix::lib::dialect::grhsim::op::writeArray, ::wolvrix::lib::dialect::grhsim::op::writeArrayMask, ::wolvrix::lib::dialect::grhsim::op::fill, ::wolvrix::lib::dialect::grhsim::op::latchWrite};
+    const std::array expected{::wolvrix::lib::dialect::grhsim::op::registerWritePort, ::wolvrix::lib::dialect::grhsim::op::registerWriteMaskPort, ::wolvrix::lib::dialect::grhsim::op::registerWriteArrayPort, ::wolvrix::lib::dialect::grhsim::op::registerWriteArrayMaskPort, ::wolvrix::lib::dialect::grhsim::op::registerFillPort, ::wolvrix::lib::dialect::grhsim::op::latchWritePort};
     std::array<::wolvrix::lib::core::OperationId, 6> writers;
     for (std::size_t i = 0; i < kinds.size(); ++i)
     {
@@ -228,7 +228,7 @@ void testCompleteConversion()
     }
     require(count(graph, ::wolvrix::lib::dialect::grh::op::registerDecl) + count(graph, ::wolvrix::lib::dialect::grh::op::latch) == oldStateCount,
             "conversion synthesized monitor/event history declarations");
-    require(graph.opKind(task) == ::wolvrix::lib::dialect::grhsim::op::systemTask && graph.opKind(call) == ::wolvrix::lib::dialect::grhsim::op::dpiCall &&
+    require(graph.opKind(task) == ::wolvrix::lib::dialect::grhsim::op::systemTask && graph.opKind(call) == ::wolvrix::lib::dialect::grhsim::op::dpicCall &&
             graph.opKind(random) == ::wolvrix::lib::dialect::grhsim::op::systemFunction && graph.opKind(pure) == ::wolvrix::lib::dialect::grhsim::op::systemFunction,
             "system/DPI operations were not converted");
     const auto normalizedCondition = graph.opOperands(task)[1];
@@ -382,7 +382,7 @@ void testSharedEventMetadataFanout()
         const auto writer = writers[i];
         const auto node = nextNodes[i];
         const auto uses = graph.semanticBoundaryUsesForNode(node);
-        require(graph.opKind(writer) == ::wolvrix::lib::dialect::grhsim::op::write &&
+        require(graph.opKind(writer) == ::wolvrix::lib::dialect::grhsim::op::registerWritePort &&
                 graph.opOperands(writer).front() == pulse &&
                 !graph.opAttrRange(writer).find("firrtl.clockOperand") &&
                 std::ranges::equal(graph.opSemanticIds(writer), std::array{node}) &&
@@ -421,7 +421,10 @@ void testFourStateAndUndriven()
 
 void testFailuresAndFactory()
 {
-    for (const auto kind : {::wolvrix::lib::dialect::grh::op::instance, ::wolvrix::lib::dialect::grh::op::blackbox, ::wolvrix::lib::dialect::grh::op::xmrRead})
+    for (const auto kind : {::wolvrix::lib::dialect::grh::op::instance,
+                            ::wolvrix::lib::dialect::grh::op::blackbox,
+                            ::wolvrix::lib::dialect::grh::op::xmrRead,
+                            ::wolvrix::lib::dialect::grh::op::xmrWrite})
     {
         ::wolvrix::lib::core::Design design;
         auto& graph = design.createGraph("bad");
@@ -464,9 +467,9 @@ void testFailuresAndFactory()
     }
     std::string error;
     const std::array<std::string_view, 2> args{"-top=bad_event", "-logic-domain=4state"};
-    require(transform::makePass("grhsim-dialect-translate", args, error) != nullptr, "factory registration missing");
+    require(transform::makePass("grh-to-grhsim", args, error) != nullptr, "factory registration missing");
     const std::array<std::string_view, 1> bad{"-logic-domain=invalid"};
-    require(!transform::makePass("grhsim-dialect-translate", bad, error) && !error.empty(), "unknown option accepted");
+    require(!transform::makePass("grh-to-grhsim", bad, error) && !error.empty(), "unknown option accepted");
 }
 
 void testCallPreflightAndNonLogicState()

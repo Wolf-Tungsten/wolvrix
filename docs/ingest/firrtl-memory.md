@@ -93,7 +93,7 @@ an additional frontend comparison. Undefined memories leave these reads ungated,
 backend's safe array-read result is the selected don't-care value. Unknown remains
 FourState GRH X where invalid policy applies; Zero is an explicit deterministic
 policy. `FirrtlInitPolicy` independently controls memory and pipeline startup.
-Both policies persist in graph metadata. The existing `grhsim-dialect-translate` pass
+Both policies persist in graph metadata. The existing `grh-to-grhsim` pass
 performs later explicit TwoState projection. No random initialization is invented.
 
 ## Validation

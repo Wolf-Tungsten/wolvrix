@@ -7,7 +7,6 @@
 #include "transform/grhsim/validation.hpp"
 #include "transform/verify.hpp"
 #include "ingest/node_attributes.hpp"
-#include "../input_validation.hpp"
 
 #include "slang/numeric/SVInt.h"
 
@@ -279,8 +278,6 @@ private:
         }
         if (kind == ::wolvrix::lib::dialect::grh::op::mux && operands.size() == 3)
             return (args[0] ? args[1] : args[2]) & mask(width);
-        if (kind == dialect::grhsim::op::bitSelect && operands.size() == 3)
-            return ((args[0] & args[1]) | (~args[0] & args[2])) & mask(width);
         if (kind == ::wolvrix::lib::dialect::grh::op::sliceStatic && operands.size() == 1)
         {
             const auto start = core::readAttribute<int64_t>(graph_, producer, "sliceStart");
@@ -302,15 +299,15 @@ std::optional<OperationKind> convertedKind(OperationKind kind)
 {
     switch (kind)
     {
-    case ::wolvrix::lib::dialect::grh::op::registerWritePort: return dialect::grhsim::op::write;
-    case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort: return dialect::grhsim::op::writeMask;
-    case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort: return dialect::grhsim::op::writeArray;
-    case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort: return dialect::grhsim::op::writeArrayMask;
-    case ::wolvrix::lib::dialect::grh::op::registerFillPort: return dialect::grhsim::op::fill;
-    case ::wolvrix::lib::dialect::grh::op::latchWritePort: return dialect::grhsim::op::latchWrite;
+    case ::wolvrix::lib::dialect::grh::op::registerWritePort: return dialect::grhsim::op::registerWritePort;
+    case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort: return dialect::grhsim::op::registerWriteMaskPort;
+    case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort: return dialect::grhsim::op::registerWriteArrayPort;
+    case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort: return dialect::grhsim::op::registerWriteArrayMaskPort;
+    case ::wolvrix::lib::dialect::grh::op::registerFillPort: return dialect::grhsim::op::registerFillPort;
+    case ::wolvrix::lib::dialect::grh::op::latchWritePort: return dialect::grhsim::op::latchWritePort;
     case ::wolvrix::lib::dialect::grh::op::systemTask: return dialect::grhsim::op::systemTask;
     case ::wolvrix::lib::dialect::grh::op::systemFunction: return dialect::grhsim::op::systemFunction;
-    case ::wolvrix::lib::dialect::grh::op::dpicCall: return dialect::grhsim::op::dpiCall;
+    case ::wolvrix::lib::dialect::grh::op::dpicCall: return dialect::grhsim::op::dpicCall;
     default: return std::nullopt;
     }
 }
@@ -364,12 +361,7 @@ void inheritSemantic(Graph& graph, OperationId targetOperation, ValueId targetVa
 } // namespace
 
 GrhToGrhsimPass::GrhToGrhsimPass(GrhToGrhsimOptions options)
-    : core::Pass("grhsim-dialect-translate", "grhsim-dialect-translate", "Convert simulation ops on the unpartitioned GRH graph",
-           [](const Graph& graph) -> std::string {
-               return ::wolvrix::lib::transform::detail::unsupportedOperation(graph, [](OperationKind kind) {
-                   return kind != ::wolvrix::lib::dialect::grh::op::combArrayUpdate;
-               });
-           }),
+    : core::Pass("grh-to-grhsim", "grh-to-grhsim", "Convert simulation ops on the unpartitioned GRH graph"),
       options_(std::move(options))
 {}
 
@@ -385,7 +377,7 @@ core::PassResult GrhToGrhsimPass::run()
         const auto now = std::chrono::steady_clock::now();
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - previousPhase).count();
         const auto total = std::chrono::duration_cast<std::chrono::milliseconds>(now - timingStart).count();
-        std::fprintf(stderr, "[grhsim-dialect-translate-phase] phase=%s elapsed_ms=%lld total_ms=%lld operations=%zu values=%zu\n",
+        std::fprintf(stderr, "[grh-to-grhsim-phase] phase=%s elapsed_ms=%lld total_ms=%lld operations=%zu values=%zu\n",
                      name, static_cast<long long>(elapsed), static_cast<long long>(total),
                      graph ? graph->operations().size() : 0, graph ? graph->values().size() : 0);
         previousPhase = now;
@@ -437,7 +429,7 @@ core::PassResult GrhToGrhsimPass::run()
                 throw std::invalid_argument("Base GRH must not carry grhsim.literalFormat");
             if (kind == ::wolvrix::lib::dialect::grh::op::instance || kind == ::wolvrix::lib::dialect::grh::op::blackbox ||
                 kind == ::wolvrix::lib::dialect::grh::op::xmrRead || kind == ::wolvrix::lib::dialect::grh::op::xmrWrite)
-                throw std::invalid_argument("grhsim-dialect-translate requires a fully expanded top graph");
+                throw std::invalid_argument("grh-to-grhsim requires a fully expanded top graph");
             if (::wolvrix::lib::dialect::grh::isRegisterReadPortKind(kind) || kind == ::wolvrix::lib::dialect::grh::op::latchReadPort)
             {
                 const auto target = graph->findOperation(core::readAttribute<std::string>(*graph, op,
@@ -466,7 +458,6 @@ core::PassResult GrhToGrhsimPass::run()
         EventInitialValue initial(*graph, states, domain);
         std::vector<OpConversion> conversions;
         std::unordered_map<std::string, std::unordered_set<int64_t>> usedWriterOrders;
-        int64_t writerOrder = 0;
         for (const auto op : operations)
         {
             const auto kind = convertedKind(graph->opKind(op));
@@ -476,12 +467,12 @@ core::PassResult GrhToGrhsimPass::run()
                     throw std::invalid_argument("Source operation has an unsupported trigger annotation: " + std::string(key));
             if (const auto polarity = core::readAttribute<std::string>(*graph, op, "clkPolarity")) {
                 const auto edges = core::readAttribute<std::vector<std::string>>(*graph, op, "eventEdge").value_or(std::vector<std::string>{});
-                if ((*kind != dialect::grhsim::op::systemTask && *kind != dialect::grhsim::op::dpiCall) || edges.size() != 1 || edges[0] != *polarity)
+                if ((*kind != dialect::grhsim::op::systemTask && *kind != dialect::grhsim::op::dpicCall) || edges.size() != 1 || edges[0] != *polarity)
                     throw std::invalid_argument("Call clkPolarity must agree with its single eventEdge");
             }
             OpConversion conversion{op, *kind, {}};
             const auto args = graph->opOperands(op);
-            if (*kind == dialect::grhsim::op::systemTask || *kind == dialect::grhsim::op::dpiCall)
+            if (*kind == dialect::grhsim::op::systemTask || *kind == dialect::grhsim::op::dpicCall)
             {
                 if (const auto process = core::readAttribute<std::string>(*graph, op, "procKind"); process && process->empty())
                     throw std::invalid_argument("Call process kind must not be empty");
@@ -498,7 +489,7 @@ core::PassResult GrhToGrhsimPass::run()
                     if (const auto text = core::readAttribute<std::string>(*graph, op, key); text && text->empty())
                         throw std::invalid_argument("Function sample identity/scope must not be empty");
             }
-            else if (*kind != dialect::grhsim::op::latchWrite)
+            else if (*kind != dialect::grhsim::op::latchWritePort)
             {
                 const auto edges = core::readAttribute<std::vector<std::string>>(*graph, op, "eventEdge").value_or(std::vector<std::string>{});
                 if (edges.size() >= args.size() || !scalarCondition(*graph, args[0]))
@@ -534,7 +525,7 @@ core::PassResult GrhToGrhsimPass::run()
                         conversion.literalFormatValue = format;
                     }
                 }
-                if (*kind == dialect::grhsim::op::dpiCall) {
+                if (*kind == dialect::grhsim::op::dpicCall) {
                     if (const auto problem = dialect::grhsim::verifyDpiSignature(*graph, op, 1, edges.size(), true); !problem.empty())
                         throw std::invalid_argument(problem);
                     const auto imported = graph->findOperation(core::readAttribute<std::string>(*graph, op, "targetImportSymbol").value());
@@ -558,22 +549,14 @@ core::PassResult GrhToGrhsimPass::run()
             if (dialect::grhsim::isWriter(*kind))
             {
                 const auto target = core::readAttribute<std::string>(*graph, op,
-                    *kind == dialect::grhsim::op::latchWrite ? "latchSymbol" : "regSymbol").value();
+                    *kind == dialect::grhsim::op::latchWritePort ? "latchSymbol" : "regSymbol").value();
                 auto& used = usedWriterOrders[target];
-                if (const auto explicitOrder = core::readAttribute<int64_t>(*graph, op, "writerOrder"))
-                {
-                    if (*explicitOrder < 0) throw std::invalid_argument("Negative writerOrder");
-                    if (!used.insert(*explicitOrder).second)
-                        throw std::invalid_argument("Duplicate writerOrder for state '" + target + "'");
-                    conversion.writerOrder = *explicitOrder;
-                }
-                else
-                {
-                    while (used.contains(writerOrder)) ++writerOrder;
-                    conversion.writerOrder = writerOrder;
-                    used.insert(writerOrder);
-                    ++writerOrder;
-                }
+                const auto order = core::readAttribute<int64_t>(*graph, op, "writerOrder");
+                if (!order || *order < 0)
+                    throw std::invalid_argument("Write requires a nonnegative writerOrder");
+                if (!used.insert(*order).second)
+                    throw std::invalid_argument("Duplicate writerOrder for state '" + target + "'");
+                conversion.writerOrder = *order;
             }
             conversions.push_back(std::move(conversion));
         }
@@ -689,7 +672,7 @@ core::PassResult GrhToGrhsimPass::run()
                     opSource(graph->valueDef(input)); valueSource(input);
                 }
             }
-            std::fprintf(stderr, "[grhsim-dialect-translate-rewrite] census conversions=%zu events=%zu op_ids_sum=%llu max_op_ids=%zu op=%u value_ids_sum=%llu max_value_ids=%zu value=%u origin_paths_sum=%llu max_origin_paths=%zu origin_op=%u\n",
+            std::fprintf(stderr, "[grh-to-grhsim-rewrite] census conversions=%zu events=%zu op_ids_sum=%llu max_op_ids=%zu op=%u value_ids_sum=%llu max_value_ids=%zu value=%u origin_paths_sum=%llu max_origin_paths=%zu origin_op=%u\n",
                 conversions.size(), rewriteStats.events, static_cast<unsigned long long>(rewriteStats.sourceOpIds),
                 rewriteStats.maxOpIds, rewriteStats.maxOp, static_cast<unsigned long long>(rewriteStats.sourceValueIds),
                 rewriteStats.maxValueIds, rewriteStats.maxValue, static_cast<unsigned long long>(rewriteStats.sourceOriginPaths),
@@ -702,7 +685,7 @@ core::PassResult GrhToGrhsimPass::run()
         bool traceRecord = false;
         const auto mark = [&](const char* bucket, const char* state, OperationId target) {
             if (phaseTiming && traceRecord)
-                std::fprintf(stderr, "[grhsim-dialect-translate-rewrite] ordinal=%zu bucket=%s state=%s target=%u elapsed_ms=%llu\n",
+                std::fprintf(stderr, "[grh-to-grhsim-rewrite] ordinal=%zu bucket=%s state=%s target=%u elapsed_ms=%llu\n",
                     rewriteOrdinal, bucket, state, target.index, static_cast<unsigned long long>(nsSince(rewriteStart) / 1000000));
         };
         const auto inheritOriginTimed = [&](OperationId target, std::initializer_list<OperationId> sources) {
@@ -751,7 +734,7 @@ core::PassResult GrhToGrhsimPass::run()
                 // large clock; retain periodic cumulative progress thereafter.
                 if (largeSource) traceRecord |= tracedLargeRecords++ < 32;
                 if (traceRecord)
-                    std::fprintf(stderr, "[grhsim-dialect-translate-rewrite] ordinal=%zu/%zu op=%u events=%zu state=start elapsed_ms=%llu\n",
+                    std::fprintf(stderr, "[grh-to-grhsim-rewrite] ordinal=%zu/%zu op=%u events=%zu state=start elapsed_ms=%llu\n",
                         rewriteOrdinal, conversions.size(), op.index, conversion.events.size(),
                         static_cast<unsigned long long>(nsSince(rewriteStart) / 1000000));
             }
@@ -844,7 +827,7 @@ core::PassResult GrhToGrhsimPass::run()
                 }
                 else fire = pulse;
             }
-            if (conversion.kind != dialect::grhsim::op::latchWrite && conversion.kind != dialect::grhsim::op::systemFunction)
+            if (conversion.kind != dialect::grhsim::op::latchWritePort && conversion.kind != dialect::grhsim::op::systemFunction)
             {
                 for (std::size_t i = 0; i < conversion.events.size(); ++i)
                     graph->eraseOperand(op, graph->opOperands(op).size() - 1);
@@ -874,7 +857,7 @@ core::PassResult GrhToGrhsimPass::run()
             graph->eraseAttr(op, "clkPolarity");
             graph->eraseAttr(op, "firrtl.clockOperand");
             if (dialect::grhsim::isWriter(conversion.kind)) graph->setAttr(op, "writerOrder", conversion.writerOrder);
-            if (conversion.kind == dialect::grhsim::op::systemTask || conversion.kind == dialect::grhsim::op::dpiCall)
+            if (conversion.kind == dialect::grhsim::op::systemTask || conversion.kind == dialect::grhsim::op::dpicCall)
             {
                 graph->setAttr(op, "eventDriven", !conversion.events.empty());
                 if (!graph->getOperation(op).attr("procKind"))
@@ -897,7 +880,7 @@ core::PassResult GrhToGrhsimPass::run()
             if (phaseTiming) rewriteStats.descriptorNs += nsSince(descriptorStart);
             if (phaseTiming && (traceRecord || rewriteOrdinal % 4096 == 0 || rewriteOrdinal == conversions.size())) {
                 const auto totalNs = nsSince(rewriteStart);
-                std::fprintf(stderr, "[grhsim-dialect-translate-rewrite] ordinal=%zu/%zu op=%u state=done total_ms=%llu origin_ms=%llu semantic_ms=%llu descriptor_ms=%llu other_ms=%llu reductions=%zu views=%zu detectors=%zu joins=%zu op_ids_sum=%llu value_ids_sum=%llu origin_paths_sum=%llu max_op_ids=%zu max_op=%u max_value_ids=%zu max_value=%u max_origin_paths=%zu max_origin_op=%u\n",
+                std::fprintf(stderr, "[grh-to-grhsim-rewrite] ordinal=%zu/%zu op=%u state=done total_ms=%llu origin_ms=%llu semantic_ms=%llu descriptor_ms=%llu other_ms=%llu reductions=%zu views=%zu detectors=%zu joins=%zu op_ids_sum=%llu value_ids_sum=%llu origin_paths_sum=%llu max_op_ids=%zu max_op=%u max_value_ids=%zu max_value=%u max_origin_paths=%zu max_origin_op=%u\n",
                     rewriteOrdinal, conversions.size(), op.index, static_cast<unsigned long long>(totalNs / 1000000),
                     static_cast<unsigned long long>(rewriteStats.originNs / 1000000),
                     static_cast<unsigned long long>(rewriteStats.semanticNs / 1000000),

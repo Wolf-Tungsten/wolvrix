@@ -5,7 +5,7 @@
 #include "dialect/grh/ops.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grhsim/ops.hpp"
-#include "transform/grhsim/sink-schedule.hpp"
+#include "transform/grhsim/commit-schedule.hpp"
 #include "transform/grhsim/validation.hpp"
 
 #include <algorithm>
@@ -21,14 +21,14 @@
 namespace wolvrix::lib::emit {
 namespace {
 namespace sim = transform::grhsim;
-using Key = sim::PartitionKey;
+using Key = std::vector<std::string>;
 
 Key owner(const core::Graph& graph, core::OperationId op) {
     return ::wolvrix::lib::core::readAttribute<Key>(graph, op, sim::kPartition).value_or(Key{});
 }
 
 Key executionOwner(Key path) {
-    if (path.size() == 4 && path[0] == "general" && path[1] == "nonsink") path.resize(3);
+    if (path.size() == 3 && path[0] == "compute") path.resize(2);
     return path;
 }
 
@@ -156,7 +156,7 @@ void GrhsimReadableStore::writePartitions(std::ostream& out, const core::Graph& 
     }
     out << "    unowned-ops=" << unowned << " (declarations or not partitioned yet; inspect effect/stage)\n";
     out << "  execution-owners:\n";
-    out << "    # CPU nonsink execution collapses [general,nonsink,supernode,leaf] to the first 3 components.\n";
+    out << "    # Compute schedules [compute,supernode,node] by supernode.\n";
     out << "    # Owner keys below are identities, not emitted sn_N ordinals or C++ chunk boundaries.\n";
     std::map<Key, std::set<Key>> dependencies;
     for (const auto& [path, operations] : execution) {
@@ -194,14 +194,13 @@ GrhsimReadableStore::GrhsimReadableStore(core::StoreDiagnostics* diagnostics,
     : Store(diagnostics), session_(session) {}
 
 void GrhsimReadableStore::writePrelude(std::ostream& out) {
-    out << "six-phase-model:\n";
-    out << "  Input: snapshot public inputs once per eval; activate changed-input consumers.\n";
-    out << "  repeat until Publish reports convergence (a round is not a hardware cycle):\n";
-    out << "    Event: evaluate event cones; update edge history unconditionally; produce round fire pulses.\n";
-    out << "    General: run active nonsink supernodes, then ordered writer runs; update small next and sample large payload.\n";
-    out << "    LargeSink: commit the sampled large-state writer runs in their established order.\n";
-    out << "    Publish: publish small next/current and large dirty/touched activity; choose the next round.\n";
-    out << "  Output: observe converged state once per eval; run timeslot tasks and update history last.\n\n";
+    out << "five-phase-model:\n";
+    out << "  Input: sample public inputs once per eval and activate their readers on change.\n";
+    out << "  Repeat Event, Compute and Commit while Commit requests another round.\n";
+    out << "    Event: sample event cones and publish round edge pulses.\n";
+    out << "    Compute: execute active supernodes and publish boundary values.\n";
+    out << "    Commit: execute write blocks in priority order and activate their readers.\n";
+    out << "  Output: publish final port values and run deferred system tasks.\n\n";
 }
 
 void GrhsimReadableStore::writeGraphDetails(std::ostream& out, const core::Graph& graph) const {
@@ -231,8 +230,8 @@ std::string GrhsimReadableStore::operandRole(const core::Graph& graph, core::Ope
     const auto kind = graph.opKind(op);
     const auto size = graph.opOperands(op).size();
     if (::wolvrix::lib::dialect::grhsim::isWriter(kind)) {
-        const bool latch = kind == ::wolvrix::lib::dialect::grhsim::op::latchWrite;
-        const bool masked = latch || kind == ::wolvrix::lib::dialect::grhsim::op::writeMask || kind == ::wolvrix::lib::dialect::grhsim::op::writeArrayMask;
+        const bool latch = kind == ::wolvrix::lib::dialect::grhsim::op::latchWritePort;
+        const bool masked = latch || kind == ::wolvrix::lib::dialect::grhsim::op::registerWriteMaskPort || kind == ::wolvrix::lib::dialect::grhsim::op::registerWriteArrayMaskPort;
         if (!latch && index == 0) return "fire";
         if (index == (latch ? 0u : 1u)) return "enable";
         if (masked && index + 1 == size) return "mask";
@@ -240,8 +239,7 @@ std::string GrhsimReadableStore::operandRole(const core::Graph& graph, core::Ope
         return "index[" + std::to_string(index - 2) + "]";
     }
     if (kind == ::wolvrix::lib::dialect::grhsim::op::edgeDetect) return "event-value";
-    if (kind == ::wolvrix::lib::dialect::grhsim::op::historyWrite) return "sampled-value";
-    if (kind == ::wolvrix::lib::dialect::grhsim::op::systemTask || kind == ::wolvrix::lib::dialect::grhsim::op::dpiCall)
+    if (kind == ::wolvrix::lib::dialect::grhsim::op::systemTask || kind == ::wolvrix::lib::dialect::grhsim::op::dpicCall)
         return index == 0 ? "fire" : index == 1 ? "call-condition" : "argument[" + std::to_string(index - 2) + "]";
     if (kind == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort) return "index[" + std::to_string(index) + "]";
     if (kind == ::wolvrix::lib::dialect::grh::op::mux) return index == 0 ? "condition" : index == 1 ? "true-value" : "false-value";
@@ -249,79 +247,34 @@ std::string GrhsimReadableStore::operandRole(const core::Graph& graph, core::Ope
 }
 
 void GrhsimReadableStore::writeSchedule(std::ostream& out, const core::Graph& graph) const {
-    out << "  sink-schedule:\n";
-    const sim::SinkSchedule* plan = nullptr;
-    try { plan = &sim::requireSinkSchedule(session_, graph); }
-    catch (const std::exception& error) {
+    out << "  commit-schedule:\n";
+    const sim::CommitSchedule* schedule;
+    try {
+        schedule = &sim::requireCommitSchedule(session_, graph);
+    } catch (const std::exception& error) {
         out << "    status: unavailable ("; writeQuoted(out, error.what()); out << ")\n";
-        out << "    # Rebuild partition-sink in the current session; JSON does not carry resolved schedule IDs.\n";
         return;
     }
-    out << "    status: validated complete=" << (plan->complete ? "true" : "false")
-        << " config-hash=" << plan->partitionConfigHash << '\n';
-    out << "    stamp: instance=" << plan->stamp.instance << " revision=" << plan->stamp.revision
-        << " graph=" << plan->stamp.top.index << '.' << plan->stamp.top.generation << '\n';
-    out << "    # Run prerequisites are the complete transitive closure of requires-logical-roots in this DAG.\n"
-        << "    # Each DAG row lists immediate prerequisites; ordinals increase in topological leaf order.\n"
-        << "    logical-nonsink-dag:\n";
-    for (std::size_t i = 0; i < plan->nonsinkKeys.size(); ++i) {
-        const auto& prerequisite = plan->nonsinkKeys[i];
-        out << "      leaf[" << i << "] owner="; writePath(out, prerequisite);
-        out << " execution-owner="; writePath(out, executionOwner(prerequisite));
-        out << " direct-prerequisites=[";
-        const auto begin = plan->nonsinkPrerequisiteOffsets[i];
-        for (auto edge = begin; edge < plan->nonsinkPrerequisiteOffsets[i + 1]; ++edge) {
-            if (edge != begin) out << ',';
-            out << plan->nonsinkPrerequisites[edge];
+    for (std::size_t i = 0; i < schedule->blocks.size(); ++i) {
+        const auto& block = schedule->blocks[i];
+        out << "    block[" << i << "] priority=" << block.priority << " event=";
+        if (block.levelSensitive) out << "level-sensitive";
+        else if (block.edges.empty()) out << "never";
+        else {
+            out << '[';
+            for (std::size_t edge = 0; edge < block.edges.size(); ++edge) {
+                if (edge) out << ", ";
+                writeValueRef(out, graph, block.edges[edge]);
+            }
+            out << ']';
         }
-        out << "]\n";
-    }
-    std::unordered_map<core::OperationId, std::size_t, core::OperationIdHash> targetRanks, nextRank;
-    for (const auto& run : plan->generalRuns) for (const auto writer : run.orderedWriters)
-        targetRanks.emplace(writer, nextRank[::wolvrix::lib::dialect::grhsim::writerTarget(graph, writer)]++);
-    for (std::size_t i = 0; i < plan->sinkGroups.size(); ++i) {
-        const auto& group = plan->sinkGroups[i];
-        out << "    group[" << i << "] owner="; writePath(out, group.partitionKey); out << " fire=";
-        if (group.fire) writeValueRef(out, graph, group.fire); else out << "level-sensitive";
         out << '\n';
-        for (const auto guard : group.guards) { out << "      hoisted-enable "; writeValueRef(out, graph, guard); out << '\n'; }
-    }
-    const auto runs = [&](std::string_view name, const auto& sequence) {
-        out << "    " << name << ":\n";
-        for (std::size_t i = 0; i < sequence.size(); ++i) {
-            const auto& run = sequence[i];
-            out << "      run[" << i << "] owner="; writePath(out, run.partitionKey); out << '\n';
-            out << "        requires-logical-roots=[";
-            for (std::size_t j = 0; j < run.directNonsinkRoots.size(); ++j) {
-                if (j) out << ',';
-                out << run.directNonsinkRoots[j];
-            }
-            out << "]\n";
-            for (std::size_t j = 0; j < run.orderedWriters.size(); ++j) {
-                const auto writer = run.orderedWriters[j];
-                out << "        writer[" << j << "] "; writeOpRef(out, graph, writer);
-                out << " writerOrder=";
-                if (const auto order = ::wolvrix::lib::core::readAttribute<int64_t>(graph, writer, "writerOrder")) out << *order;
-                else out << "unavailable";
-                out << " target-write-rank=" << targetRanks.at(writer);
-                out << '\n';
-                const auto args = graph.opOperands(writer);
-                const bool latch = graph.opKind(writer) == ::wolvrix::lib::dialect::grhsim::op::latchWrite;
-                out << "          fire=";
-                if (latch) out << "level-sensitive";
-                else if (!args.empty()) writeValueRef(out, graph, args[0]);
-                else out << "unavailable";
-                out << " enable=";
-                if (args.size() > (latch ? 0u : 1u)) writeValueRef(out, graph, args[latch ? 0 : 1]);
-                else out << "unavailable";
-                out << " target="; writeOpRef(out, graph, ::wolvrix::lib::dialect::grhsim::writerTarget(graph, writer)); out << '\n';
-            }
+        for (const auto writer : block.writers) {
+            out << "      writer "; writeOpRef(out, graph, writer);
+            out << " target="; writeOpRef(out, graph, dialect::grhsim::writerTarget(graph, writer));
+            out << '\n';
         }
-    };
-    runs("general-runs (sample small next / large payload)", plan->generalRuns);
-    runs("large-commit-runs (commit previously sampled payload)", plan->largeCommitRuns);
-    out << "    # writerOrder is the explicit priority; target-write-rank counts that state's writers in schedule order.\n";
-    out << "    # Runs preserve ascending writerOrder; a group may occur in several runs. Per-state writerOrder values are unique.\n";
+    }
 }
 
 void GrhsimReadableStore::writeQuoted(std::ostream& out, std::string_view value) {

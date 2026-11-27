@@ -1,6 +1,9 @@
 #include "core/wolvrix.hpp"
 #include "dialect/grh/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
 #include "ingest/node_attributes.hpp"
+#include "transform/grhsim/grh-to-grhsim.hpp"
+#include "transform/hier_flatten.hpp"
 #include "transform/xmr_resolve.hpp"
 #include "core/transform.hpp"
 
@@ -157,6 +160,13 @@ int main()
     const auto latchCond = top.createValue(top.internSymbol("latch_cond"), 1, false);
     const auto latchData = top.createValue(top.internSymbol("latch_data"), 4, false);
     const auto latchMask = top.createValue(top.internSymbol("latch_mask"), 4, false);
+    top.bindInputPort("cond", cond);
+    top.bindInputPort("data", data);
+    top.bindInputPort("mask", mask);
+    top.bindInputPort("clk", clk);
+    top.bindInputPort("latch_cond", latchCond);
+    top.bindInputPort("latch_data", latchData);
+    top.bindInputPort("latch_mask", latchMask);
 
     wolvrix::lib::core::OperationId instOp =
         top.createOperation(::wolvrix::lib::dialect::grh::op::instance,
@@ -298,6 +308,33 @@ int main()
         const auto nodes = top.getOperation(operation).attr("semanticPortNodes");
         if (!names || !nodes || names->size() != 8 || std::get<std::vector<int64_t>>(*nodes).size() != 8)
             return fail("XMR generated ports were not published through explicit formal Node bindings");
+    }
+
+    PassManager flatten;
+    flatten.addPass(std::make_unique<HierFlattenPass>());
+    if (!flatten.run(design, diags).success || diags.hasError())
+        return fail("Could not flatten the resolved XMR storage fixture");
+    const auto* flattened = design.findGraph("top");
+    if (!flattened) return fail("Flattening lost the XMR fixture top");
+    namespace grh = wolvrix::lib::dialect::grh;
+    namespace grhsimDialect = wolvrix::lib::dialect::grhsim;
+    std::vector<OperationId> resolvedWriters;
+    for (const auto op : flattened->operations()) {
+        if (flattened->opKind(op) == grh::op::registerWriteMaskPort)
+            resolvedWriters.push_back(op);
+    }
+    if (resolvedWriters.empty()) return fail("Flattening lost the resolved register writers");
+
+    PassManager convert;
+    convert.addPass(std::make_unique<wolvrix::lib::transform::grhsim::GrhToGrhsimPass>());
+    if (!convert.run(design, diags).success || diags.hasError())
+        return fail("GRHSIM conversion failed after resolving the XMR writers");
+    for (const auto op : resolvedWriters) {
+        if (flattened->opKind(op) != grhsimDialect::op::registerWriteMaskPort)
+            return fail("GRHSIM conversion changed the resolved writer identity or access kind");
+        const auto operands = flattened->opOperands(op);
+        if (operands.size() != 4 || !grhsimDialect::isFire(*flattened, operands.front()))
+            return fail("GRHSIM XMR writer did not preserve the mask and expose its explicit fire");
     }
 
     return 0;

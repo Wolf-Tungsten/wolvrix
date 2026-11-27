@@ -6,10 +6,11 @@
 #include "emit/readmem.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/builders.hpp"
+#include "dialect/grh/comb_array_update.hpp"
 #include "emit/grhsim/readable-store.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim/validation.hpp"
-#include "transform/grhsim/sink-schedule.hpp"
+#include "transform/grhsim/commit-schedule.hpp"
 #include "slang/numeric/SVInt.h"
 #include "slang/text/Json.h"
 
@@ -32,6 +33,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -43,14 +45,13 @@ using core::OperationId;
 using core::OperationKind;
 using core::ValueId;
 using core::LogicalType;
-using Key = sim::PartitionKey;
-const std::vector<std::string> namedStores{
-    "smallSinkStore", "largeSinkStore", "inputStore", "nonSinkBoundaryStore",
-    "smallSinkEnableBoundaryStore", "smallSinkPayloadBoundaryStore",
-    "largeSinkEnableBoundaryStore", "largeSinkPayloadBoundaryStore",
-    "prevEventStore", "eventActStore", "timeslotTriggerStore", "sampledStore",
-    "onceStore", "largeBeforeImageStore", "largeWholeBeforeStore",
-    "largeWholeDirtyStore"};
+using Key = std::vector<std::string>;
+constexpr std::string_view kCommittedState = "committed_state_value";
+constexpr std::string_view kInputSnapshot = "input_port_last_sampled_value";
+constexpr std::string_view kComputeBoundary = "compute_boundary_value";
+constexpr std::string_view kEdgeHistory = "edge_last_sampled_level";
+constexpr std::string_view kEdgeFire = "edge_fired_this_round";
+constexpr std::string_view kSystemState = "system_state_value";
 
 class EmitPhaseTiming {
 public:
@@ -112,13 +113,6 @@ std::size_t option(const core::EmitOptions& options, std::string_view name, std:
         throw std::invalid_argument("Invalid emit option " + std::string(name) + ": " + found->second);
     return result;
 }
-bool enabledOption(const core::EmitOptions& options, std::string_view name, bool fallback = true) {
-    const auto found = options.attributes.find(name);
-    if (found == options.attributes.end()) return fallback;
-    if (found->second != "on" && found->second != "off")
-        throw std::invalid_argument(std::string(name) + " must be on or off");
-    return found->second == "on";
-}
 std::string readableIdentifier(std::string_view text) {
     std::string result;
     uint64_t hash = UINT64_C(14695981039346656037);
@@ -165,7 +159,7 @@ std::string cppType(const LogicalType& type) {
     type.validate();
     if (type.kind == core::ValueType::String) return "std::string";
     if (type.kind == core::ValueType::Real) return "double";
-    if (type.domain != core::LogicDomain::TwoState) throw std::invalid_argument("CPU supports only explicit TwoState Logic; run grhsim-dialect-translate with its 2state policy");
+    if (type.domain != core::LogicDomain::TwoState) throw std::invalid_argument("CPU supports only explicit TwoState Logic; run grh-to-grhsim with its 2state policy");
     const auto width = type.leafWidth();
     std::string result = width == 1 && !type.isSigned ? "bool" : unsignedType(width);
     if (width <= 64 && type.isSigned) result = "std::int" + std::to_string(width <= 8 ? 8 : width <= 16 ? 16 : width <= 32 ? 32 : 64) + "_t";
@@ -237,7 +231,7 @@ std::string literal(const slang::SVInt& value, const LogicalType& type) {
 
 class CpuStEmitContext {
 public:
-    CpuStEmitContext(const core::Graph& graph, const sim::SinkSchedule& schedule, const core::EmitOptions& options,
+    CpuStEmitContext(const core::Graph& graph, const sim::CommitSchedule& schedule, const core::EmitOptions& options,
                      std::string counterSnapshot = {})
         : graph_(graph), schedule_(schedule), options_(options),
           maxLines_(option(options, "max-function-lines", 1024)),
@@ -251,7 +245,7 @@ public:
     std::vector<std::string> generate(const std::filesystem::path& staging);
 private:
     const core::Graph& graph_;
-    const sim::SinkSchedule& schedule_;
+    const sim::CommitSchedule& schedule_;
     const core::EmitOptions& options_;
     std::size_t maxLines_, tuBytes_, maxRounds_;
     std::string prefix_, class_;
@@ -262,7 +256,7 @@ private:
         std::size_t fields = 0;
         for (const auto& [store, members] : fields_) fields += members.size();
         timing_.mark(name, {{"owners", executionKeys_.size()}, {"member_groups", members_.size()},
-            {"nonsinks", nonsink_.size()}, {"fields", fields}, {"storage", storage_.size()},
+            {"compute_owners", computeOwners_.size()}, {"fields", fields}, {"storage", storage_.size()},
             {"operation_names", operationNames_.size()}, {"value_names", valueNames_.size()},
             {"leaf_plans", leafPlans_.size()}, {"identity_elisions", identityElisions_.size()},
             {"leaf_elisions", leafElisions_.size()}, {"root_functions", functionNames_.size()},
@@ -272,70 +266,34 @@ private:
     std::set<Key> executionKeys_;
     std::vector<const Key*> executionOwners_;
     std::map<Key, std::size_t> ordinal_;
-    std::vector<Key> nonsink_;
+    std::vector<Key> computeOwners_;
     std::unordered_map<ValueId, std::string, core::ValueIdHash> storage_;
-    std::unordered_map<ValueId, std::string, core::ValueIdHash> smallEnableBoundary_, smallPayloadBoundary_;
-    std::unordered_map<ValueId, std::size_t, core::ValueIdHash> smallEnableOrdinal_;
     std::unordered_map<ValueId, std::set<std::size_t>, core::ValueIdHash> fanout_;
+    std::unordered_map<ValueId, std::set<std::size_t>, core::ValueIdHash> eventSubscribers_;
     std::unordered_map<OperationId, std::set<std::size_t>, core::OperationIdHash> stateFanout_;
-    // Ordinals identify exact schedule runs, never their shared partition owner.
-    std::vector<std::optional<std::size_t>> sinkRunOrdinal_;
-    struct SinkPackedMask { std::size_t word; std::uint64_t bits; };
-    struct SinkRunFanout {
-        std::vector<SinkPackedMask> masks;
-        std::size_t runCount = 0;
-        void insert(std::size_t ordinal) {
-            const auto word = ordinal / 64;
-            const auto bit = std::uint64_t{1} << (ordinal % 64);
-            // Analysis visits exact runs in ascending ordinal order. Keep only
-            // their packed masks, rather than a second subscriber set per source.
-            if (!masks.empty() && masks.back().word > word)
-                throw std::logic_error("CPU sink activity subscriptions are out of order");
-            if (masks.empty() || masks.back().word != word) masks.push_back({word, 0});
-            if (!(masks.back().bits & bit)) { masks.back().bits |= bit; ++runCount; }
-        }
-        std::size_t size() const { return runCount; }
-    };
-    std::unordered_map<ValueId, SinkRunFanout, core::ValueIdHash> sinkValueFanout_;
-    std::unordered_map<OperationId, SinkRunFanout, core::OperationIdHash> sinkTargetFanout_;
-    std::unordered_map<OperationId, SinkRunFanout, core::OperationIdHash> sinkCurrentStateFanout_;
-    std::map<std::string, std::pair<std::size_t, std::size_t>> sinkRejections_;
-    std::unordered_set<ValueId, core::ValueIdHash> sinkInputSources_, sinkPublicationSources_;
-    std::unordered_set<OperationId, core::OperationIdHash> sinkCurrentStatePublicationSources_;
-    std::size_t sinkActivityRuns_ = 0, sinkActivityWriters_ = 0;
-    std::size_t sinkInputMaskSites_ = 0, sinkPublicationMaskSites_ = 0, sinkShadowMaskSites_ = 0;
-    std::size_t scalarShadowChangeMaskWriterSites_ = 0;
-    std::size_t sinkSmallCurrentPublicationMaskSites_ = 0, sinkLargeCurrentWriteMaskSites_ = 0;
-    std::size_t sinkJoinedFireRuns_ = 0, sinkCurrentStateRuns_ = 0;
-    std::size_t sinkPublicationMaskSitesBeforeGrouping_ = 0;
+    std::unordered_map<ValueId, std::vector<std::size_t>, core::ValueIdHash> writerEnableBits_;
+    std::unordered_map<OperationId, std::size_t, core::OperationIdHash> writerEnableOrdinal_;
+    std::vector<OperationId> deferredTasks_;
+    std::vector<OperationId> sampledFunctions_;
+    std::unordered_map<ValueId, std::vector<OperationId>, core::ValueIdHash> monitorSubscribers_;
+    std::unordered_set<ValueId, core::ValueIdHash> deferredOperands_;
+    std::vector<core::Port> inputs_, outputs_;
+    std::size_t commitEnableSegments_ = 0;
     std::size_t publicationAggregationGroups_ = 0, publicationAggregationSites_ = 0;
-    std::size_t publicationAggregationSinkGroups_ = 0, publicationAggregationSinkSites_ = 0;
-    std::size_t writerBatches_ = 0, writerBatchesAllEligible_ = 0, writerBatchesWithActivityGuard_ = 0;
-    std::size_t writerBatchActivityMaskWords_ = 0, writerBatchActivityMaxMaskWords_ = 0;
-    std::size_t writerDispatchFireGroups_ = 0, writerDispatchFireBatches_ = 0, writerDispatchFireMaxEvents_ = 0;
     static constexpr std::size_t privateMuxNodeLimit_ = 16, privateMuxDepthLimit_ = 8;
     static constexpr std::size_t privateMuxByteLimit_ = 32768;
     std::size_t privateMuxRegions_ = 0, privateMuxFoldedOps_ = 0;
     std::size_t privateMuxMaxNodes_ = 0, privateMuxMaxDepth_ = 0;
     std::unordered_set<ValueId, core::ValueIdHash> changePublications_, pulsePublications_;
     std::unordered_set<OperationId, core::OperationIdHash> statePublications_;
-    std::size_t nonsinkDataEdges_ = 0, nonsinkDependencyEdges_ = 0;
-    std::size_t nonsinkEffectFireOwners_ = 0, nonsinkEffectFireEdges_ = 0;
-    std::unordered_set<OperationId, core::OperationIdHash> stateRound_;
-    std::unordered_map<OperationId, std::size_t, core::OperationIdHash> stateOrdinal_;
-    std::unordered_set<OperationId, core::OperationIdHash> wholeArrayStates_;
-    std::unordered_map<OperationId, std::string, core::OperationIdHash> stateNames_;
-    std::unordered_map<OperationId, std::size_t, core::OperationIdHash> largeWriteOrdinal_;
-    std::unordered_map<OperationId, std::size_t, core::OperationIdHash> largeCommitEnableOrdinal_;
-    std::unordered_map<OperationId, std::vector<std::string>, core::OperationIdHash> largeCaptureLiterals_;
+    std::size_t computeDataEdges_ = 0, computeDependencyEdges_ = 0;
+    std::size_t computeEffectFireOwners_ = 0, computeEffectFireEdges_ = 0;
     std::unordered_map<ValueId, std::string, core::ValueIdHash> fireExpressions_;
     std::unordered_map<ValueId, bool, core::ValueIdHash> viewOnly_;
     std::unordered_map<ValueId, ValueId, core::ValueIdHash> snapshotViews_;
     std::unordered_map<ValueId, std::string, core::ValueIdHash> constantSources_;
-    std::unordered_map<ValueId, std::string, core::ValueIdHash> captureConstantSources_;
     std::unordered_map<ValueId, std::string, core::ValueIdHash> constantStrings_;
     std::unordered_set<ValueId, core::ValueIdHash> publishedConstants_;
-    std::unordered_set<ValueId, core::ValueIdHash> publishedCaptureConstants_;
     std::unordered_set<OperationId, core::OperationIdHash> identityElisions_;
     struct LeafPlan {
         enum class Kind { Source, Constant, Concat, Repeat, Mux };
@@ -346,7 +304,7 @@ private:
     };
     std::unordered_map<OperationId, LeafPlan, core::OperationIdHash> leafPlans_;
     std::unordered_set<OperationId, core::OperationIdHash> leafElisions_;
-    std::vector<OperationId> states_, edges_, histories_;
+    std::vector<OperationId> states_, edges_;
     std::map<std::string, std::vector<Local>> fields_;
     std::map<std::string, std::set<std::string>> fieldDeclarations_;
     std::map<std::string, ValueStructLayout> fieldLayouts_;
@@ -363,32 +321,22 @@ private:
         std::string dirty;
     };
     struct PublicationKey {
-        // Analysis owns these immutable fanouts throughout function emission.
-        const std::set<std::size_t>* nonsinks;
-        std::span<const SinkPackedMask> sinks;
-        bool empty() const { return nonsinks->empty() && sinks.empty(); }
-        bool operator<(const PublicationKey& other) const {
-            if (const auto order = *nonsinks <=> *other.nonsinks; order != 0) return order < 0;
-            return std::lexicographical_compare(sinks.begin(), sinks.end(), other.sinks.begin(), other.sinks.end(),
-                [](const auto& a, const auto& b) { return a.word != b.word ? a.word < b.word : a.bits < b.bits; });
-        }
+        const std::set<std::size_t>* readers;
+        bool operator<(const PublicationKey& other) const { return *readers < *other.readers; }
     };
     bool groupPublications_ = false;
     std::map<PublicationKey, PublicationGroup> publicationGroups_;
-    std::set<ValueId, bool(*)(ValueId, ValueId)> packed_{[](ValueId a, ValueId b) { return a.index < b.index; }};
     std::set<std::string> localNames_;
     std::size_t temporary_ = 0;
-    bool readableNames_ = true;
-    bool sourceComments_ = true;
-    bool readableFrames_ = true;
     OperationId currentOperation_;
+    std::unordered_map<ValueId, core::SemanticId, core::ValueIdHash> valueSourceNodes_;
     mutable std::unordered_map<OperationId, std::string, core::OperationIdHash> operationNames_;
     mutable std::unordered_map<ValueId, std::string, core::ValueIdHash> valueNames_;
     bool waveform_ = false;
     bool hasTasks_ = false;
-    bool activateOnWrite_ = false;
-    bool enableBitmap_ = true;
-    bool specializeLargeCaptures_ = true;
+    bool hasMonitor_ = false;
+    bool hasStrobe_ = false;
+    bool hasRandomState_ = false;
     struct CounterSite { OperationId operation; std::string category, function; };
     std::string counterSnapshot_;
     std::string counterBinding_;
@@ -398,7 +346,7 @@ private:
     std::string counterBinding(const std::filesystem::path& staging) const;
     std::string counterMetadata() const;
     std::string activationStats() const;
-    std::string sinkActivityStats() const;
+    std::string commitStats() const;
     std::string privateMuxStats() const;
     void codeMap(std::ostream& output, const std::vector<WrittenFunctions>& written,
                  const std::map<std::string, std::string>& sources) const;
@@ -414,34 +362,27 @@ private:
     const std::string& name(OperationId op) const;
     const std::string& valueName(ValueId id) const;
     void analyzeNames();
+    core::SemanticId preferredSource(core::SemanticId first, core::SemanticId second) const;
+    std::string semanticValueName(ValueId value) const;
+    std::string operationSourceName(OperationId op) const;
     std::string qualifiedName(OperationId op, std::string semantic) const;
     std::string operationDescription(OperationId op) const;
     std::string valueDescription(ValueId value) const;
     std::string functionDescription(const Function& function, const Key& key) const;
-    std::string captureName(OperationId op, std::optional<std::size_t> operand = {}) const;
     std::string packedPrefix(ValueId id) const {
-        return readableNames_ ? valueName(id) + "_packed_" : "packed" + std::to_string(id.index) + "_";
+        return valueName(id) + "_packed_";
     }
     std::string attr(OperationId op, std::string_view key, std::string fallback = {}) const {
         return ::wolvrix::lib::core::readAttribute<std::string>(graph_, op, key).value_or(std::move(fallback));
     }
-    bool large(OperationId state) const { return attr(state, "grhsim.statePolicy") == "large-sink"; }
-    bool writeActivation(OperationId state) const { return activateOnWrite_ && graph_.opKind(state) != ::wolvrix::lib::dialect::grh::op::latch; }
-    std::string fieldRef(const std::string& store, const std::string& member, std::string_view instance = {}) const {
-        return std::string(instance.empty() ? std::string_view(store) : instance) + "." + fieldLayouts_.at(store).references.at(member);
+    std::string fieldRef(std::string_view store, const std::string& member) const {
+        return std::string(store) + "." + fieldLayouts_.at(std::string(store)).references.at(member);
     }
-    std::string stateRef(OperationId state) const { return fieldRef(large(state) ? "largeSinkStore" : "smallSinkStore", name(state)); }
-    std::string nextStateRef(OperationId state) const { return fieldRef("smallSinkStore", name(state), "smallSinkStoreNext"); }
+    std::string stateRef(OperationId state) const { return fieldRef(kCommittedState, name(state)); }
     std::vector<OperationId> topological(const std::vector<OperationId>& ops) const;
     void analyze();
-    void analyzeNonsinkFireActivity();
-    void analyzeSinkActivity();
-    void analyzeLargeCommitEnables();
-    std::string largeCaptureSource(OperationId op, std::size_t argument) const {
-        if (const auto found = largeCaptureLiterals_.find(op); found != largeCaptureLiterals_.end())
-            if (!found->second.at(argument).empty()) return found->second[argument];
-        return fieldRef("largeSinkPayloadBoundaryStore", captureName(op, argument));
-    }
+    void analyzeEventSubscriptions();
+    void analyzeBoundaries();
     void activateState(std::vector<Code>& code, OperationId state);
     void analyzeSnapshotViews();
     void analyzeLeafPlans();
@@ -449,64 +390,50 @@ private:
                     const LeafPlan& plan, const std::string& offset = "0");
     ValueId arrayView(ValueId value) const;
     bool viewOnly(ValueId value);
-    void field(std::string store, const std::string& type, const std::string& name, std::string comment = {}) {
+    void field(std::string_view store, const std::string& type, const std::string& name, std::string comment = {}) {
         const auto declaration = type + " " + name;
-        if (fieldDeclarations_[store].insert(declaration).second) {
-            if (sourceComments_ && comment.empty()) comment = store + " bookkeeping field";
-            fields_[store].push_back({type, name, "{}", false, sourceComments_ ? std::move(comment) : std::string{}});
+        if (fieldDeclarations_[std::string(store)].insert(declaration).second) {
+            if (comment.empty()) comment = std::string(store) + " bookkeeping field";
+            fields_[std::string(store)].push_back({type, name, "{}", false, std::move(comment)});
         }
     }
-    void field(std::string store, const std::string& type, OperationId op) {
-        field(std::move(store), type, name(op), sourceComments_ ? operationDescription(op) : std::string{});
+    void field(std::string_view store, const std::string& type, OperationId op) {
+        field(store, type, name(op), operationDescription(op));
     }
-    void field(std::string store, const std::string& type, ValueId value) {
-        field(std::move(store), type, valueName(value), sourceComments_ ? valueDescription(value) : std::string{});
+    void field(std::string_view store, const std::string& type, ValueId value) {
+        field(store, type, valueName(value), valueDescription(value));
     }
     std::string local(const std::string& type, const std::string& name, std::string initializer = "{}", std::string comment = {}) {
         if (localNames_.insert(name).second)
-            function_->locals.push_back({type, name, std::move(initializer), false, sourceComments_ ? std::move(comment) : std::string{}});
+            function_->locals.push_back({type, name, std::move(initializer), false, std::move(comment)});
         return "@" + name + "@";
     }
     std::string temporary(const std::string& type, std::string_view role = "scratch", ValueId value = {}) {
         const auto ordinal = temporary_++;
         const auto stem = value ? valueName(value) : currentOperation_ ? name(currentOperation_) :
             "runtime_" + readableIdentifier(function_->name);
-        const auto member = readableNames_ ? stem + "_" + std::string(role) + "_t" + std::to_string(ordinal) :
-            "tmp" + std::to_string(ordinal);
-        auto comment = sourceComments_ ? std::string(role) + "; " +
-            (currentOperation_ ? operationDescription(currentOperation_) : "generated runtime helper in " + function_->name) : std::string{};
+        const auto member = stem + "_" + std::string(role) + "_t" + std::to_string(ordinal);
+        auto comment = std::string(role) + "; " +
+            (currentOperation_ ? operationDescription(currentOperation_) : "generated runtime helper in " + function_->name);
         return local(type, member, "{}", std::move(comment));
     }
-    std::string read(ValueId id, bool payload = false) {
-        if (owner_.size() == 3 && owner_[1] == "small-sink") {
-            if (payload)
-                if (const auto found = smallPayloadBoundary_.find(id); found != smallPayloadBoundary_.end()) return found->second;
-            if (const auto found = smallEnableBoundary_.find(id); found != smallEnableBoundary_.end()) return found->second;
-            if (const auto found = smallPayloadBoundary_.find(id); found != smallPayloadBoundary_.end()) return found->second;
-        }
+    std::string read(ValueId id) {
         if (const auto found = storage_.find(id); found != storage_.end()) return found->second;
-        if (const auto found = snapshotViews_.find(id); found != snapshotViews_.end()) return read(found->second, payload);
+        if (const auto found = snapshotViews_.find(id); found != snapshotViews_.end()) return read(found->second);
         if (const auto found = constantStrings_.find(id); found != constantStrings_.end()) return found->second + "()";
         const auto& member = valueName(id);
         if (localNames_.contains(member)) return "@" + member + "@";
-        return local(cppType(graph_.valueLogicalType(id)), member, "{}",
-                     sourceComments_ ? valueDescription(id) : std::string{});
+        return local(cppType(graph_.valueLogicalType(id)), member, "{}", valueDescription(id));
     }
-    std::string readSource(ValueId id, bool payload = false) {
+    std::string readSource(ValueId id) {
         const auto found = constantSources_.find(id);
-        if (found != constantSources_.end() && owner_.size() == 3 && owner_[0] == "general") {
-            const auto& producer = executionOwner(graph_.valueDef(id));
-            // Only the original defining op is immutable. Do not look through
-            // held samples, role views or assigns. General is topological, and
-            // every nonsink runs before the ordered sink batches after init.
-            // Cross-owner sources must publish before any throwing operation
-            // in that producer: an interrupted owner has consumed its activity
-            // bit, so a later eval may otherwise observe its initial boundary.
-            if (producer == owner_ || (publishedConstants_.contains(id) && ordinal_.contains(producer) &&
-                (!ordinal_.contains(owner_) || ordinal_.at(producer) < ordinal_.at(owner_))))
-                return found->second;
-        }
-        return read(id, payload);
+        if (found == constantSources_.end()) return read(id);
+        const auto& producer = executionOwner(graph_.valueDef(id));
+        const auto order = ordinal_.find(owner_);
+        if (producer == owner_ || (publishedConstants_.contains(id) && ordinal_.contains(producer) &&
+            (order == ordinal_.end() || ordinal_.at(producer) < order->second)))
+            return found->second;
+        return read(id);
     }
     std::string packed(ValueId id, std::vector<Code>& code, bool addressable = false);
     void copy(std::vector<Code>& code, const std::string& destination, const LogicalType& target,
@@ -515,19 +442,13 @@ private:
                 const std::string& scalar, int64_t sourceWidth);
     std::string pack(std::vector<Code>& code, const std::string& source, const LogicalType& type, const std::string& destination);
     void activate(std::vector<Code>& code, const std::set<std::size_t>& fanout, std::optional<std::size_t> current = {});
-    void dirtySinkRuns(std::vector<Code>& code, std::span<const SinkPackedMask> masks, std::size_t& maskSites,
-                       std::string_view changeMask = {});
-    void markState(std::vector<Code>& code, OperationId state, std::string_view changeMask = {});
     bool operationIsElided(OperationId op) const;
     bool scalarPublication(ValueId value) const;
-    PublicationKey publicationKey(ValueId value) {
-        const auto found = sinkValueFanout_.find(value);
-        return {&fanout_[value], found == sinkValueFanout_.end() ? std::span<const SinkPackedMask>{} : found->second.masks};
-    }
+    void publishWriterEnables(std::vector<Code>& code, ValueId id, const std::string& source);
+    void notifyMonitors(std::vector<Code>& code, ValueId id);
     void beginPublications(std::vector<Code>& code, const std::vector<OperationId>& ops);
     void finishPublications(std::vector<Code>& code);
     void publish(std::vector<Code>& code, ValueId value, const std::string& source);
-    void syncSmallBoundary(std::vector<Code>& code, ValueId value, const std::string& source);
     std::string fireExpression(ValueId value);
     using MuxSources = std::unordered_map<ValueId, std::string, core::ValueIdHash>;
     std::string expression(OperationId op, ValueId result, std::vector<Code>& code,
@@ -535,26 +456,30 @@ private:
     void operation(std::vector<Code>& code, OperationId op, const MuxSources* sources = nullptr);
     bool privateScalarMux(OperationId op) const;
     void privateMuxRegion(std::vector<Code>& code, const std::vector<OperationId>& ops);
-    void writer(std::vector<Code>& code, OperationId op, bool commit, bool freshFire = false);
+    void writer(std::vector<Code>& code, OperationId op);
     void dpi(std::vector<Code>& code, OperationId op);
     void task(std::vector<Code>& code, OperationId op);
+    void emitTaskCall(std::vector<Code>& code, OperationId op);
+    static std::string outputTaskName(OperationId op) { return "output_task_" + std::to_string(op.index); }
+    std::string outputTaskAddress(OperationId op) const { return "&" + class_ + "::" + outputTaskName(op); }
     void buildPhases();
+    void buildCommit();
+    void buildOutput();
     void buildInit();
     void buildConstantSources();
     void buildObservers();
     void buildRuntime();
     void addFunction(Function function, bool publicFunction = false) {
-        function.readableFrame = readableFrames_;
-        if (sourceComments_ && function.comment.empty()) function.comment = functionDescription(function, {});
+        if (function.comment.empty()) function.comment = functionDescription(function, {});
         if (publicFunction) publicFunctions_.insert(function.name);
         functionNames_.push_back(function.name);
         writeFunction_(std::move(function));
     }
     void inFunction(Function& function, const Key& key, const std::function<void(std::vector<Code>&)>& action) {
-        function_ = &function; owner_ = key; packed_.clear(); packedNames_.clear(); localNames_.clear();
+        function_ = &function; owner_ = key; packedNames_.clear(); localNames_.clear();
         groupPublications_ = false; publicationGroups_.clear();
         currentOperation_ = {};
-        if (sourceComments_) function.comment = functionDescription(function, key);
+        function.comment = functionDescription(function, key);
         for (const auto& local : function.locals) localNames_.insert(local.name);
         action(function.body); function_ = nullptr;
         groupPublications_ = false; publicationGroups_.clear();
@@ -562,19 +487,70 @@ private:
 };
 
 void CpuStEmitContext::analyzeNames() {
-    readableNames_ = enabledOption(options_, "readable-names");
-    sourceComments_ = enabledOption(options_, "source-comments");
-    readableFrames_ = enabledOption(options_, "readable-frames");
+    if (const auto* tree = graph_.semanticTree()) {
+        for (const auto& binding : graph_.semanticBindings()) {
+            using Role = core::SemanticBindingRole;
+            if (!binding.value || !tree->contains(binding.semantic) ||
+                (binding.role != Role::Value && binding.role != Role::RegisterCurrent))
+                continue;
+            auto& selected = valueSourceNodes_[binding.value];
+            selected = preferredSource(selected, binding.semantic);
+        }
+    }
     // The graph can contain millions of elided operations and values. Cache a
     // name only when the generated source or map references it, and attach
     // comments directly to declarations instead of retaining a second global
     // copy indexed by each long C++ name.
 }
 
+core::SemanticId CpuStEmitContext::preferredSource(core::SemanticId first, core::SemanticId second) const {
+    if (!first) return second;
+    const auto* tree = graph_.semanticTree();
+    const auto score = [&](core::SemanticId id) {
+        const auto name = tree->name(id);
+        const auto leaf = name.substr(tree->namesFlattened() ? name.find_last_of('.') + 1 : 0);
+        return std::tuple(leaf.starts_with('_'), name, id);
+    };
+    return score(second) < score(first) ? second : first;
+}
+
+std::string CpuStEmitContext::semanticValueName(ValueId value) const {
+    const auto* tree = graph_.semanticTree();
+    if (!tree) return {};
+    if (const auto found = valueSourceNodes_.find(value); found != valueSourceNodes_.end())
+        return tree->qualifiedName(found->second);
+    core::SemanticId anchor = 0;
+    for (const auto id : graph_.valueSemanticIds(value))
+        if (tree->contains(id)) anchor = preferredSource(anchor, id);
+    return anchor ? tree->qualifiedName(anchor) : std::string{};
+}
+
+std::string CpuStEmitContext::operationSourceName(OperationId op) const {
+    const auto symbol = graph_.symbolText(graph_.operationSymbol(op));
+    if (graph_.isDeclaredSymbol(graph_.operationSymbol(op)))
+        return qualifiedName(op, std::string(symbol));
+    const auto target = attr(op, "regSymbol", attr(op, "latchSymbol"));
+    if (!target.empty()) return qualifiedName(op, target);
+    if (const auto* tree = graph_.semanticTree()) {
+        for (const auto result : graph_.opResults(op)) {
+            if (auto source = semanticValueName(result); !source.empty()) return source;
+        }
+        const auto owners = graph_.opSemanticIds(op);
+        if (owners.size() == 1 && tree->contains(owners.front()))
+            return tree->qualifiedName(owners.front());
+    }
+    if (!symbol.empty() && !symbol.starts_with('_') && !symbol.starts_with("tmp_op_"))
+        return qualifiedName(op, std::string(symbol));
+    const auto kind = std::string(core::toString(graph_.opKind(op)));
+    const auto label = qualifiedName(op, kind);
+    return label == kind ? "generated_" + kind : label;
+}
+
 std::string CpuStEmitContext::qualifiedName(OperationId op, std::string semantic) const {
     const auto origins = ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph_, op, "originModules");
-    std::string provenance = origins && !origins->empty() ? origins->front() : "generated";
-    if (origins && !origins->empty() && semantic.starts_with(origins->front() + "$"))
+    if (!origins || origins->empty()) return semantic;
+    std::string provenance = origins->front();
+    if (semantic.starts_with(origins->front() + "$"))
         semantic.erase(0, origins->front().size() + 1);
     if (origins && origins->size() > 1) provenance += "_shared" + std::to_string(origins->size());
     return provenance + "_" + semantic;
@@ -582,32 +558,26 @@ std::string CpuStEmitContext::qualifiedName(OperationId op, std::string semantic
 
 const std::string& CpuStEmitContext::name(OperationId op) const {
     if (const auto found = operationNames_.find(op); found != operationNames_.end()) return found->second;
-    std::string result = "s" + std::to_string(op.index);
-    if (readableNames_) {
-        const auto symbol = graph_.symbolText(graph_.operationSymbol(op));
-        const auto kind = std::string(core::toString(graph_.opKind(op)));
-        const auto semantic = graph_.isDeclaredSymbol(graph_.operationSymbol(op)) || (!symbol.empty() && symbol.front() != '_') ?
-            std::string(symbol) : attr(op, "regSymbol", attr(op, "latchSymbol", kind));
-        result = "op_" + readableIdentifier(qualifiedName(op, semantic)) +
-            "_" + readableIdentifier(kind) + "_o" + std::to_string(op.index);
-    }
+    const auto kind = core::toString(graph_.opKind(op));
+    auto result = "op_" + readableIdentifier(operationSourceName(op)) +
+        "_" + readableIdentifier(kind) + "_o" + std::to_string(op.index);
     return operationNames_.emplace(op, std::move(result)).first->second;
 }
 
 const std::string& CpuStEmitContext::valueName(ValueId value) const {
     if (const auto found = valueNames_.find(value); found != valueNames_.end()) return found->second;
-    std::string result = "v" + std::to_string(value.index);
-    if (readableNames_) {
-        const auto symbol = graph_.symbolText(graph_.valueSymbol(value));
-        const auto producer = graph_.valueDef(value);
-        std::string provenance;
-        if (graph_.valueIsInput(value)) provenance = std::string(graph_.symbol()) + "_input_" + std::string(symbol);
-        else if (graph_.isDeclaredSymbol(graph_.valueSymbol(value)))
-            provenance = producer ? qualifiedName(producer, std::string(symbol)) : "generated_unbound_" + std::string(symbol);
-        else if (producer) provenance = name(producer);
-        else provenance = "generated_unbound_" + std::string(symbol);
-        result = "val_" + readableIdentifier(provenance) + "_v" + std::to_string(value.index);
+    const auto symbol = graph_.symbolText(graph_.valueSymbol(value));
+    const auto producer = graph_.valueDef(value);
+    std::string provenance;
+    if (graph_.valueIsInput(value)) provenance = std::string(graph_.symbol()) + "_input_" + std::string(symbol);
+    else if (graph_.isDeclaredSymbol(graph_.valueSymbol(value)))
+        provenance = producer ? qualifiedName(producer, std::string(symbol)) : "generated_unbound_" + std::string(symbol);
+    else {
+        provenance = semanticValueName(value);
+        if (provenance.empty())
+            provenance = producer ? operationSourceName(producer) : "generated_unbound_" + std::string(symbol);
     }
+    auto result = "val_" + readableIdentifier(provenance) + "_v" + std::to_string(value.index);
     return valueNames_.emplace(value, std::move(result)).first->second;
 }
 
@@ -636,13 +606,12 @@ std::string CpuStEmitContext::operationDescription(OperationId op) const {
 
 std::string CpuStEmitContext::functionDescription(const Function& function, const Key& key) const {
     static const std::map<std::string, std::string> phases{
-        {"pInput", "Phase 1 Input: snapshot inputs and activate changed consumers."},
-        {"pEvent", "Phase 2 Event: detect edges from current state; update detector history."},
-        {"pGeneral", "Phase 3 General: execute active nonsinks, then ordered writer sampling runs."},
-        {"pLargeSink", "Phase 4 LargeSink: commit captured payloads in writer order."},
-        {"pPublish", "Phase 5 Publish: publish committed small/large state and schedule another round."},
-        {"pOutput", "Phase 6 Output: refresh observable ports after fixed-point convergence."},
-        {"eval", "Evaluate one timeslot through the six phases until convergence, then Output."},
+        {"p_input", "Phase 1 Input: snapshot inputs and activate changed consumers."},
+        {"p_event", "Phase 2 Event: detect edges and activate event consumers."},
+        {"p_compute", "Phase 3 Compute: execute active supernodes in dependency order."},
+        {"p_commit", "Phase 4 Commit: execute write blocks and decide whether to run another round."},
+        {"p_output", "Phase 5 Output: publish ports and run deferred system tasks."},
+        {"eval", "Evaluate one timeslot until the commit loop converges."},
         {"init", "Initialize model state, named stores and initial activity."}};
     if (const auto found = phases.find(function.name); found != phases.end()) return found->second;
     std::string text = function.name;
@@ -650,22 +619,10 @@ std::string CpuStEmitContext::functionDescription(const Function& function, cons
         text += "; execution owner=";
         for (std::size_t i = 0; i < key.size(); ++i) text += (i ? "/" : "") + key[i];
     }
-    if (function.name.starts_with("writer_run")) text += "; sample writer inputs before large-state commit; preserve schedule order";
-    else if (function.name.starts_with("commit_run")) text += "; commit captured large-state writes in schedule order";
-    else if (function.name.starts_with("sn_")) text += "; active nonsink computation; see code-map.json for original operations";
+    if (function.name.starts_with("commit_block_")) text += "; commit writers with the same priority and edge condition";
+    else if (function.name.starts_with("sn_")) text += "; active compute supernode";
     else text += "; generated scheduling/runtime helper";
     return text;
-}
-
-std::string CpuStEmitContext::captureName(OperationId op, std::optional<std::size_t> operand) const {
-    if (!readableNames_) return "w" + std::to_string(op.index) + (operand ? "_" + std::to_string(*operand) : "");
-    if (!operand) return name(op) + "_captured_enable";
-    const auto args = graph_.opOperands(op);
-    const auto kind = graph_.opKind(op);
-    const bool masked = kind == ::wolvrix::lib::dialect::grhsim::op::latchWrite || kind == ::wolvrix::lib::dialect::grhsim::op::writeMask || kind == ::wolvrix::lib::dialect::grhsim::op::writeArrayMask;
-    const auto data = args.size() - (masked ? 2 : 1);
-    const auto role = *operand == data ? "data" : masked && *operand == args.size() - 1 ? "mask" : "index";
-    return name(op) + "_captured_" + role + "_arg" + std::to_string(*operand);
 }
 
 std::vector<OperationId> CpuStEmitContext::topological(const std::vector<OperationId>& ops) const {
@@ -699,116 +656,98 @@ void CpuStEmitContext::analyze() {
     phase("analyze-start");
     analyzeNames();
     phase("names-options");
-    // requireSinkSchedule already verified this immutable graph and schedule.
-    if (!graph_.inoutPorts().empty()) throw std::invalid_argument("CPU top-level inout ports are not implemented");
     uint32_t lastOperation = 0;
     for (const auto op : graph_.operations()) lastOperation = std::max(lastOperation, op.index);
     executionOwners_.resize(static_cast<std::size_t>(lastOperation) + 1);
     for (const auto op : graph_.operations()) {
-        auto key = ::wolvrix::lib::core::readAttribute<Key>(graph_, op, sim::kPartition).value_or(Key{});
-        // The leaf limits rewrites; execution uses its enclosing supernode.
-        if (key.size() == 4 && key[0] == "general" && key[1] == "nonsink") key.resize(3);
+        auto key = core::readAttribute<Key>(graph_, op, sim::kPartition).value_or(Key{});
+        if (key.size() == 3 && key[0] == "compute") key.resize(2);
         executionOwners_[op.index] = &*executionKeys_.insert(std::move(key)).first;
     }
     phase("execution-owners");
-    if (const auto found = options_.attributes.find("mem-write-activate"); found != options_.attributes.end()) {
-        if (found->second != "on-change" && found->second != "on-write") throw std::invalid_argument("mem-write-activate must be on-change or on-write");
-        activateOnWrite_ = found->second == "on-write";
-    }
-    if (const auto found = options_.attributes.find("mem-enable-bitmap"); found != options_.attributes.end()) {
-        if (found->second != "on" && found->second != "off") throw std::invalid_argument("mem-enable-bitmap must be on or off");
-        enableBitmap_ = found->second == "on";
-    }
-    if (const auto found = options_.attributes.find("large-capture-specialization"); found != options_.attributes.end()) {
-        if (found->second != "on" && found->second != "off")
-            throw std::invalid_argument("large-capture-specialization must be on or off");
-        specializeLargeCaptures_ = found->second == "on";
-    }
-    for (const auto& run : schedule_.largeCommitRuns) for (const auto writer : run.orderedWriters)
-        if (!largeWriteOrdinal_.contains(writer)) largeWriteOrdinal_.emplace(writer, largeWriteOrdinal_.size());
-    if (enableBitmap_ && !largeWriteOrdinal_.empty())
-        field("largeSinkEnableBoundaryStore", "std::array<std::uint64_t," + std::to_string((largeWriteOrdinal_.size() + 63) / 64) + ">", "words");
+
     waveform_ = options_.attributes.contains("waveform") && options_.attributes.at("waveform") != "none";
     for (const auto value : graph_.values()) (void)cppType(graph_.valueLogicalType(value));
-    phase("value-types-checked");
+    inputs_.assign(graph_.inputPorts().begin(), graph_.inputPorts().end());
+    outputs_.assign(graph_.outputPorts().begin(), graph_.outputPorts().end());
+    for (const auto& port : graph_.inoutPorts()) {
+        inputs_.push_back({port.name + "_in", port.in});
+        outputs_.push_back({port.name + "_out", port.out});
+        outputs_.push_back({port.name + "_oe", port.oe});
+    }
     std::set<std::string> ports;
-    const auto bindPort = [&](const core::Port& port, bool input) {
-        const auto sanitized = identifier(port.name);
-        if (!ports.insert(sanitized).second) throw std::invalid_argument("CPU port names collide after C++ sanitization: " + port.name);
-        if (input) {
-            field("inputStore", cppType(graph_.valueLogicalType(port.value)), port.value);
-            storage_[port.value] = "inputStore." + valueName(port.value);
-        }
+    const auto validatePort = [&](const core::Port& port) {
+        if (!ports.insert(identifier(port.name)).second)
+            throw std::invalid_argument("CPU port names collide after C++ sanitization: " + port.name);
     };
-    for (const auto& port : graph_.inputPorts()) bindPort(port, true);
-    for (const auto& port : graph_.outputPorts()) bindPort(port, false);
+    for (const auto& port : inputs_) {
+        validatePort(port);
+        field(kInputSnapshot, cppType(graph_.valueLogicalType(port.value)), port.value);
+        storage_[port.value] = std::string(kInputSnapshot) + "." + valueName(port.value);
+    }
+    for (const auto& port : outputs_) validatePort(port);
+
     for (const auto op : graph_.operations()) {
         if (const auto problem = core::verifyOpDefinition(graph_, op); !problem.empty()) throw std::invalid_argument(problem);
         const auto kind = graph_.opKind(op);
-        if (kind == ::wolvrix::lib::dialect::grh::op::registerDecl || kind == ::wolvrix::lib::dialect::grh::op::latch) {
+        if (kind == dialect::grh::op::registerDecl || kind == dialect::grh::op::latch) {
             const auto type = dialect::grh::stateLogicalType(graph_, op);
-            if (type.kind != core::ValueType::Logic && attr(op, "grhsim.history") != "output-end")
-                throw std::invalid_argument("CPU real/string state is not implemented");
-            (void)cppType(type);
-            if (dialect::grh::stateInitSpec(graph_, op).empty()) throw std::invalid_argument("CPU state initializer is missing");
-            stateOrdinal_.emplace(op, states_.size());
+            if (type.kind != core::ValueType::Logic)
+                throw std::invalid_argument("CPU real/string design state is not implemented");
+            const auto init = dialect::grh::stateInitSpec(graph_, op);
+            if (init.empty()) throw std::invalid_argument("CPU state initializer is missing");
+            for (const auto& step : init)
+                hasRandomState_ |= !step.seed && (step.kind == dialect::grh::InitKind::Random || step.random);
             states_.push_back(op);
-            field(large(op) ? "largeSinkStore" : "smallSinkStore", cppType(type), op);
-            if (large(op) && !writeActivation(op))
-                field("largeBeforeImageStore", "std::map<std::size_t," + cppType(leafType(type)) + ">", op);
+            field(kCommittedState, cppType(type), op);
             continue;
         }
-        if (kind == ::wolvrix::lib::dialect::grh::op::dpicImport) continue;
+        if (kind == dialect::grh::op::dpicImport) continue;
         const auto& key = executionOwner(op);
-        if (key.empty()) throw std::invalid_argument("CPU executable op is missing its virtual partition");
+        if (key.empty()) throw std::invalid_argument("CPU executable op is missing its partition");
         members_[key].push_back(op);
-        if (kind == ::wolvrix::lib::dialect::grhsim::op::edgeDetect) {
-            edges_.push_back(op); field("prevEventStore", "bool", op);
-        }
-        if (kind == ::wolvrix::lib::dialect::grhsim::op::historyWrite) histories_.push_back(op);
-        if (kind == ::wolvrix::lib::dialect::grhsim::op::systemTask) {
+        if (kind == dialect::grhsim::op::edgeDetect) {
+            edges_.push_back(op);
+            field(kEdgeHistory, "bool", op);
+        } else if (kind == dialect::grhsim::op::systemTask) {
             hasTasks_ = true;
-            if (attr(op, "grhsim.timeslot") == "event") field("timeslotTriggerStore", "bool", op);
-            if (attr(op, "procKind") == "initial") field("onceStore", "bool", op);
+            if (attr(op, "procKind") == "initial") field(kSystemState, "bool", op);
+            const auto taskName = attr(op, "name");
+            if (taskName == "monitor" || taskName == "strobe") {
+                deferredTasks_.push_back(op);
+                const auto args = graph_.opOperands(op).subspan(2);
+                deferredOperands_.insert(args.begin(), args.end());
+                if (taskName == "strobe") hasStrobe_ = true;
+                else {
+                    hasMonitor_ = true;
+                    for (const auto arg : args) monitorSubscribers_[arg].push_back(op);
+                }
+            }
+        } else if (kind == dialect::grhsim::op::systemFunction &&
+                   dialect::grh::systemFunctionEffect(graph_, op) != "pure") {
+            sampledFunctions_.push_back(op);
+            field(kSystemState, "bool", op);
+            hasRandomState_ = true;
         }
-        if (kind == ::wolvrix::lib::dialect::grhsim::op::systemFunction && ::wolvrix::lib::dialect::grh::systemFunctionEffect(graph_, op) != "pure") field("sampledStore", "bool", op);
     }
+    if (hasMonitor_) {
+        field(kSystemState, "OutputTask", "active_monitor_site");
+        field(kSystemState, "bool", "monitor_report_pending");
+    }
+    if (hasStrobe_) field(kSystemState, "std::vector<OutputTask>", "pending_strobe_calls");
+    if (hasRandomState_) field(kSystemState, "std::uint64_t", "random_generator");
     phase("operation-members-and-states");
-    // Whole-array writes can use the native std::array assignment route.  A
-    // large on-change state needs one aggregate before-image so the publish
-    // phase can compare the complete write without materializing one map entry
-    // per element.
-    for (const auto op : graph_.operations()) {
-        if (!::wolvrix::lib::dialect::grhsim::isWriter(graph_.opKind(op))) continue;
-        const auto state = ::wolvrix::lib::dialect::grhsim::writerTarget(graph_, op);
-        const auto type = dialect::grh::stateLogicalType(graph_, state);
-        const auto args = graph_.opOperands(op);
-        const bool latch = graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::latchWrite;
-        const bool masked = latch || graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::writeMask || graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::writeArrayMask;
-        const bool indexed = graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::writeArray || graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::writeArrayMask;
-        const auto dataIndex = args.size() - (masked ? 2 : 1);
-        if (type.shape.empty() || indexed || masked || dataIndex >= args.size()) continue;
-        const auto dataType = graph_.valueLogicalType(args[dataIndex]);
-        if ((graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::write || graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::fill) && dataType == type)
-            wholeArrayStates_.insert(state);
-    }
-    for (const auto state : states_) if (wholeArrayStates_.contains(state) && large(state) && !writeActivation(state)) {
-        const auto type = dialect::grh::stateLogicalType(graph_, state);
-        field("largeWholeBeforeStore", cppType(type), state);
-        field("largeWholeDirtyStore", "bool", state);
-    }
-    phase("whole-array-states");
     std::map<Key, std::set<Key>> dependencies;
-    for (const auto& [key, ops] : members_) if (key.size() > 1 && key[0] == "general" && key[1] == "nonsink") {
+    for (const auto& [key, ops] : members_) if (key.size() == 2 && key[0] == "compute") {
         dependencies[key];
         for (const auto op : ops) for (const auto value : graph_.opOperands(op)) {
             const auto producer = graph_.valueDef(value); if (!producer) continue;
             const auto& from = executionOwner(producer);
-            if (from != key && from.size() > 1 && from[0] == "general" && from[1] == "nonsink") dependencies[key].insert(from);
+            if (from != key && from.size() == 2 && from[0] == "compute") dependencies[key].insert(from);
         }
     }
     std::map<int64_t, Key> effects;
-    for (const auto& [key, inputs] : dependencies) nonsinkDataEdges_ += inputs.size();
+    for (const auto& [key, inputs] : dependencies) computeDataEdges_ += inputs.size();
     for (const auto& [key, ops] : members_) for (const auto op : ops)
         if (const auto order = ::wolvrix::lib::core::readAttribute<int64_t>(graph_, op, "grhsim.effectOrder")) effects.emplace(*order, key);
     Key previous;
@@ -816,125 +755,16 @@ void CpuStEmitContext::analyze() {
         if (!previous.empty() && previous != key && dependencies.contains(key) && dependencies.contains(previous)) dependencies[key].insert(previous);
         previous = key;
     }
-    for (const auto& [key, inputs] : dependencies) nonsinkDependencyEdges_ += inputs.size();
-    std::map<Key, std::size_t> dependencyIndex;
-    std::vector<const Key*> keys;
-    for (const auto& [key, inputs] : dependencies) {
-        dependencyIndex.emplace(key, keys.size()); keys.push_back(&key);
+    for (const auto& [key, inputs] : dependencies) computeDependencyEdges_ += inputs.size();
+    const auto order = graph_.metadata(sim::kComputePartitionOrder).value();
+    for (const auto& supernode : std::get<std::vector<std::string>>(order)) {
+        Key key{"compute", supernode};
+        ordinal_.emplace(key, computeOwners_.size());
+        computeOwners_.push_back(std::move(key));
     }
-    std::vector<std::size_t> degree(keys.size());
-    std::vector<std::vector<std::size_t>> successors(keys.size());
-    std::set<std::size_t> ready, nextSweep;
-    for (const auto& [key, inputs] : dependencies) {
-        const auto target = dependencyIndex.at(key);
-        degree[target] = inputs.size();
-        for (const auto& source : inputs) successors[dependencyIndex.at(source)].push_back(target);
-        if (inputs.empty()) ready.insert(target);
-    }
-    // Preserve the previous lexicographic sweep order, visiting only ready
-    // nodes instead of rescanning the whole DAG for every dependency layer.
-    while (!ready.empty()) {
-        const auto current = *ready.begin(); ready.erase(ready.begin());
-        const auto& key = *keys[current];
-        ordinal_[key] = nonsink_.size(); nonsink_.push_back(key);
-        for (const auto target : successors[current]) if (--degree[target] == 0)
-            (target > current ? ready : nextSweep).insert(target);
-        if (ready.empty()) ready.swap(nextSweep);
-    }
-    if (nonsink_.size() != dependencies.size()) throw std::invalid_argument("CPU nonsink virtual partition DAG is cyclic");
     phase("execution-dag-ordered");
-    // Classify crossing values by the consumer cone, not just the producer.
-    // A value shared by enable, payload and nonsink users needs each view.
-    std::unordered_map<ValueId, unsigned, core::ValueIdHash> smallRoles;
-    std::map<Key, std::unordered_map<ValueId, unsigned, core::ValueIdHash>> visitedRoles;
-    std::function<void(ValueId, const Key&, unsigned)> classify = [&](ValueId value, const Key& key, unsigned role) {
-        auto& visited = visitedRoles[key][value];
-        if ((visited & role) || ::wolvrix::lib::dialect::grhsim::isFire(graph_, value)) return;
-        visited |= role;
-        const auto producer = graph_.valueDef(value);
-        if (!producer || executionOwner(producer) != key) { smallRoles[value] |= role; return; }
-        for (const auto arg : graph_.opOperands(producer)) classify(arg, key, role);
-    };
-    for (const auto& run : schedule_.generalRuns) if (run.partitionKey[1] == "small-sink")
-        for (const auto writer : run.orderedWriters) {
-            const auto args = graph_.opOperands(writer);
-            const auto enableIndex = graph_.opKind(writer) == ::wolvrix::lib::dialect::grhsim::op::latchWrite ? 0u : 1u;
-            classify(args[enableIndex], run.partitionKey, 1);
-            for (std::size_t i = enableIndex + 1; i < args.size(); ++i) classify(args[i], run.partitionKey, 2);
-        }
-    timing_.mark("small-roles", {{"crossing_values", smallRoles.size()}, {"visited_groups", visitedRoles.size()}});
-    for (const auto value : graph_.values()) {
-        const auto users = graph_.valueUsers(value);
-        const auto producer = graph_.valueDef(value);
-        const auto role = smallRoles.find(value);
-        if (role != smallRoles.end()) {
-            const auto member = valueName(value), type = cppType(graph_.valueLogicalType(value));
-            if (role->second & 1) {
-                field("smallSinkEnableBoundaryStore", type, value);
-                smallEnableBoundary_[value] = "smallSinkEnableBoundaryStore." + member;
-            }
-            if (role->second & 2) {
-                field("smallSinkPayloadBoundaryStore", type, value);
-                smallPayloadBoundary_[value] = "smallSinkPayloadBoundaryStore." + member;
-            }
-            // Only direct, externally published writer enables are safe to
-            // probe before entering the run. Local enables must be evaluated.
-            if (enableBitmap_ && graph_.valueWidth(value) == 1 &&
-                (!producer || graph_.opKind(producer) != ::wolvrix::lib::dialect::grh::op::constant))
-                for (const auto& user : users) {
-                    const auto& key = executionOwner(user.operation);
-                    if (key.size() == 3 && key[1] == "small-sink" && ::wolvrix::lib::dialect::grhsim::isWriter(graph_.opKind(user.operation)) &&
-                        user.operandIndex == (graph_.opKind(user.operation) == ::wolvrix::lib::dialect::grhsim::op::latchWrite ? 0u : 1u) &&
-                        (!producer || executionOwner(producer) != key)) {
-                        smallEnableOrdinal_.emplace(value, smallEnableOrdinal_.size()); break;
-                    }
-                }
-        }
-        for (const auto& user : users) {
-            const auto& target = executionOwner(user.operation);
-            if (ordinal_.contains(target) && (!producer || executionOwner(producer) != target)) fanout_[value].insert(ordinal_.at(target));
-        }
-        if (graph_.valueIsInput(value)) continue;
-        if (!producer) {
-            if (users.empty() && !graph_.valueIsOutput(value)) continue;
-            throw std::invalid_argument("CPU value has no input or producer");
-        }
-        const auto& key = executionOwner(producer);
-        bool boundary = ::wolvrix::lib::core::readAttribute<bool>(graph_, producer, "grhsim.sampleBoundary").value_or(false);
-        boundary |= waveform_ && graph_.isDeclaredSymbol(graph_.valueSymbol(value));
-        for (const auto& use : users) {
-            const auto& target = executionOwner(use.operation);
-            // Small consumers have dedicated fields. Other crossings and
-            // held/observed values retain their ordinary boundary view.
-            boundary |= target != key && !(target.size() == 3 && target[1] == "small-sink" && role != smallRoles.end());
-        }
-        // Random/DPI results must retain their sample even in an inactive leaf.
-        boundary |= graph_.opKind(producer) == ::wolvrix::lib::dialect::grhsim::op::dpiCall ||
-            (graph_.opKind(producer) == ::wolvrix::lib::dialect::grhsim::op::systemFunction && ::wolvrix::lib::dialect::grh::systemFunctionEffect(graph_, producer) != "pure");
-        if (graph_.opKind(producer) == ::wolvrix::lib::dialect::grhsim::op::edgeDetect) boundary = true;
-        if (boundary) {
-            const std::string store = graph_.opKind(producer) == ::wolvrix::lib::dialect::grhsim::op::edgeDetect ? "eventActStore" : "nonSinkBoundaryStore";
-            storage_[value] = store + "." + valueName(value);
-            field(store, cppType(graph_.valueLogicalType(value)), value);
-        } else if (smallEnableBoundary_.contains(value)) storage_[value] = smallEnableBoundary_.at(value);
-        else if (smallPayloadBoundary_.contains(value)) storage_[value] = smallPayloadBoundary_.at(value);
-    }
-    if (!smallEnableOrdinal_.empty())
-        field("smallSinkEnableBoundaryStore", "std::array<std::uint64_t," + std::to_string((smallEnableOrdinal_.size() + 63) / 64) + ">", "words");
-    phase("value-boundaries-and-fanout");
-    for (const auto op : graph_.operations()) {
-        const auto kind = graph_.opKind(op);
-        if (kind != ::wolvrix::lib::dialect::grh::op::registerReadPort && kind != ::wolvrix::lib::dialect::grh::op::registerReadArrayPort && kind != ::wolvrix::lib::dialect::grh::op::latchReadPort) continue;
-        const auto state = graph_.findOperation(attr(op, kind == ::wolvrix::lib::dialect::grh::op::latchReadPort ? "latchSymbol" : "regSymbol"));
-        if (!state) throw std::invalid_argument("CPU state read target is missing");
-        const auto key = executionOwner(op);
-        if (ordinal_.contains(key)) stateFanout_[state].insert(ordinal_.at(key));
-        // Event-owned reads have no activity bit. Publishing their state must
-        // still run the next detector round to observe NBA-derived edges.
-        else if (key == Key{"event"} || (key.size() == 3 && key[0] == "general")) stateRound_.insert(state);
-    }
-    phase("state-fanout");
-    analyzeNonsinkFireActivity();
+    analyzeBoundaries();
+    analyzeEventSubscriptions();
     analyzeSnapshotViews();
     phase("snapshot-views");
     for (const auto op : graph_.operations()) if (graph_.opKind(op) == ::wolvrix::lib::dialect::grh::op::assign)
@@ -952,7 +782,7 @@ void CpuStEmitContext::analyze() {
             const auto results = graph_.opResults(op);
             if (results.size() != 1) continue;
             const auto id = results[0];
-            if (storage_.contains(id) || smallEnableBoundary_.contains(id) || smallPayloadBoundary_.contains(id) || graph_.valueIsOutput(id)) continue;
+            if (storage_.contains(id) || graph_.valueIsOutput(id)) continue;
             const auto users = graph_.valueUsers(id);
             if (users.empty()) continue;
             bool dead = true;
@@ -975,26 +805,10 @@ void CpuStEmitContext::analyze() {
         else if (type.kind == core::ValueType::Logic && type.shape.empty()) {
             auto text = literal(bits(attr(op, "constValue"), type.width, type.isSigned), type);
             if (type.width <= 64) constantSources_.emplace(id, text);
-            if (specializeLargeCaptures_) captureConstantSources_.emplace(id, std::move(text));
         }
     }
     phase("constant-literals");
-    // Register capture fields before rendering accesses. Every function must
-    // use the same layout regardless of the order in which writers are emitted.
-    for (const auto op : graph_.operations()) if (::wolvrix::lib::dialect::grhsim::isWriter(graph_.opKind(op)) && large(::wolvrix::lib::dialect::grhsim::writerTarget(graph_, op))) {
-        if (!enableBitmap_) field("largeSinkEnableBoundaryStore", "bool", captureName(op),
-                                 sourceComments_ ? "captured writer enable; " + operationDescription(op) : std::string{});
-        const auto args = graph_.opOperands(op);
-        for (std::size_t i = graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::latchWrite ? 1 : 2; i < args.size(); ++i) {
-            field("largeSinkPayloadBoundaryStore", cppType(graph_.valueLogicalType(args[i])),
-                  captureName(op, i), sourceComments_ ? "captured argument " + std::to_string(i) + " from " + valueName(args[i]) +
-                  "; " + operationDescription(op) : std::string{});
-        }
-    }
-    phase("capture-fields");
-    // Named stores expose semantic state and boundary fields directly.  The
-    // indexed layout is reserved for emitter-private chunk frames; sharing it
-    // here turns a store into opaque cells_* arrays and breaks its ABI/readability.
+    // Named stores expose semantic state and boundary fields directly.
     for (const auto& [store, fields] : fields_)
         fieldLayouts_.emplace(store, writeDirectValueLayout(store + "Type", fields));
     phase("field-layouts");
@@ -1003,12 +817,10 @@ void CpuStEmitContext::analyze() {
         reference = fieldRef(reference.substr(0, separator), reference.substr(separator + 1));
     }
     phase("storage-references");
-    analyzeLargeCommitEnables();
-    analyzeSinkActivity();
     phase("analyze-done");
 }
 
-void CpuStEmitContext::analyzeNonsinkFireActivity() {
+void CpuStEmitContext::analyzeEventSubscriptions() {
     // A held Or/Assign may remain true between consecutive edge pulses.
     // Effect owners must subscribe to each leaf pulse, not only changes to
     // the held join. Keep normal value publications and effect order intact.
@@ -1032,196 +844,78 @@ void CpuStEmitContext::analyzeNonsinkFireActivity() {
         }
         return leaves.emplace(value, std::move(result)).first->second;
     };
-    std::vector<bool> effectOwners(nonsink_.size());
-    for (const auto& key : nonsink_) for (const auto op : members_.at(key)) {
+    std::vector<bool> effectOwners(computeOwners_.size());
+    for (const auto& key : computeOwners_) for (const auto op : members_.at(key)) {
         const auto kind = graph_.opKind(op);
-        if (kind != ::wolvrix::lib::dialect::grhsim::op::dpiCall && kind != ::wolvrix::lib::dialect::grhsim::op::systemTask) continue;
+        if (kind != ::wolvrix::lib::dialect::grhsim::op::dpicCall && kind != ::wolvrix::lib::dialect::grhsim::op::systemTask) continue;
         const auto ordinal = ordinal_.at(key);
         const auto& pulses = collect(collect, graph_.opOperands(op)[0]);
         if (!pulses.empty()) effectOwners[ordinal] = true;
         for (const auto pulse : pulses)
-            nonsinkEffectFireEdges_ += fanout_[pulse].insert(ordinal).second;
+            computeEffectFireEdges_ += eventSubscribers_[pulse].insert(ordinal).second;
     }
-    nonsinkEffectFireOwners_ = std::count(effectOwners.begin(), effectOwners.end(), true);
+    computeEffectFireOwners_ = std::count(effectOwners.begin(), effectOwners.end(), true);
 }
 
-void CpuStEmitContext::analyzeSinkActivity() {
-    sinkRunOrdinal_.resize(schedule_.generalRuns.size());
-    std::map<Key, const sim::SinkGroup*> groups;
-    for (const auto& group : schedule_.sinkGroups) groups.emplace(group.partitionKey, &group);
-    struct FireShape { bool grammar = false, hasEdge = false; };
-    std::unordered_map<ValueId, FireShape, core::ValueIdHash> fireShapes;
-    const auto fireShape = [&](auto&& self, ValueId value) -> FireShape {
-        if (const auto found = fireShapes.find(value); found != fireShapes.end()) return found->second;
-        FireShape result;
-        const auto type = graph_.valueLogicalType(value);
+void CpuStEmitContext::analyzeBoundaries() {
+    std::size_t writerCount = 0;
+    for (const auto& block : schedule_.blocks) {
+        for (const auto writer : block.writers) {
+            const bool latch = graph_.opKind(writer) == dialect::grhsim::op::latchWritePort;
+            const auto enable = graph_.opOperands(writer)[latch ? 0 : 1];
+            const auto producer = graph_.valueDef(enable);
+            if (producer && graph_.opKind(producer) == dialect::grh::op::constant) continue;
+            writerEnableOrdinal_.emplace(writer, writerCount);
+            writerEnableBits_[enable].push_back(writerCount++);
+        }
+    }
+    std::unordered_set<ValueId, core::ValueIdHash> outputValues;
+    for (const auto& port : outputs_) outputValues.insert(port.value);
+    for (const auto value : graph_.values()) {
         const auto producer = graph_.valueDef(value);
-        if (producer && type.kind == core::ValueType::Logic && type.width == 1 && type.shape.empty() &&
-            !type.isSigned && type.domain == core::LogicDomain::TwoState) {
-            const auto kind = graph_.opKind(producer);
-            const auto args = graph_.opOperands(producer);
-            if (kind == ::wolvrix::lib::dialect::grhsim::op::edgeDetect) result = {true, true};
-            else if (kind == ::wolvrix::lib::dialect::grh::op::constant) {
-                if (const auto text = ::wolvrix::lib::core::readAttribute<std::string>(graph_, producer, "constValue")) {
-                    const auto literal = slang::SVInt::fromString(*text).resize(1);
-                    result.grammar = !literal.hasUnknown() && literal.getRawPtr()[0] == 0;
-                }
-            } else if ((kind == ::wolvrix::lib::dialect::grh::op::assign && args.size() == 1) ||
-                       (kind == ::wolvrix::lib::dialect::grh::op::bitOr && args.size() == 2)) {
-                result.grammar = true;
-                for (const auto arg : args) {
-                    const auto input = self(self, arg);
-                    result.grammar &= input.grammar;
-                    result.hasEdge |= input.hasEdge;
-                }
-            }
+        const Key noOwner;
+        const auto& producerOwner = producer ? executionOwner(producer) : noOwner;
+        const auto users = graph_.valueUsers(value);
+        bool boundary = deferredOperands_.contains(value) || writerEnableBits_.contains(value);
+        boundary |= waveform_ && graph_.isDeclaredSymbol(graph_.valueSymbol(value));
+        boundary |= outputValues.contains(value) && producerOwner != Key{"output"};
+        for (const auto& user : users) {
+            const auto& target = executionOwner(user.operation);
+            if (target == producerOwner) continue;
+            boundary = true;
+            // Event-driven calls subscribe to their detector pulses directly.
+            // Data users still observe ordinary changes to the same Value.
+            if (producerOwner == Key{"event"} && user.operandIndex == 0 &&
+                (graph_.opKind(user.operation) == dialect::grhsim::op::systemTask ||
+                 graph_.opKind(user.operation) == dialect::grhsim::op::dpicCall) &&
+                core::readAttribute<bool>(graph_, user.operation, "eventDriven").value_or(false))
+                continue;
+            if (const auto found = ordinal_.find(target); found != ordinal_.end()) fanout_[value].insert(found->second);
         }
-        fireShapes.emplace(value, result);
-        return result;
-    };
-    const auto logicValue = [&](ValueId value) {
-        const auto type = graph_.valueLogicalType(value);
-        return type.kind == core::ValueType::Logic && type.domain == core::LogicDomain::TwoState;
-    };
-    for (std::size_t index = 0; index < schedule_.generalRuns.size(); ++index) {
-        const auto& run = schedule_.generalRuns[index];
-        const auto& group = *groups.at(run.partitionKey);
-        std::string rejection;
-        const auto reject = [&](std::string reason) { if (rejection.empty()) rejection = std::move(reason); };
-        if (run.partitionKey.size() != 3 || run.partitionKey[1] != "small-sink") reject("non-small-run");
-        const auto shape = group.fire ? fireShape(fireShape, group.fire) : FireShape{};
-        if (!shape.grammar || !shape.hasEdge) reject("unsupported-fire");
-        std::set<OperationId, bool(*)(OperationId, OperationId)> targets{
-            [](OperationId a, OperationId b) { return a.index < b.index; }};
-        std::set<ValueId, bool(*)(ValueId, ValueId)> frontier{
-            [](ValueId a, ValueId b) { return a.index < b.index; }};
-        std::set<OperationId, bool(*)(OperationId, OperationId)> currentStates{
-            [](OperationId a, OperationId b) { return a.index < b.index; }};
-        std::unordered_set<ValueId, core::ValueIdHash> seen;
-        const auto visit = [&](auto&& self, ValueId value) -> void {
-            if (!rejection.empty() || !seen.insert(value).second) return;
-            if (!logicValue(value)) { reject("nonlogic-value"); return; }
-            const auto fire = fireShape(fireShape, value);
-            if (fire.grammar && fire.hasEdge) { reject("fire-as-data"); return; }
-            const auto producer = graph_.valueDef(value);
-            if (!producer || executionOwner(producer) != run.partitionKey) {
-                // A real snapshot/publication is the only supported invalidation
-                // route. Do not infer one for aliases, saved samples or views.
-                if (!storage_.contains(value) || snapshotViews_.contains(value) ||
-                    (!graph_.valueIsInput(value) && (!producer || !ordinal_.contains(executionOwner(producer)) ||
-                        operationIsElided(producer) || graph_.opResults(producer).size() != 1))) {
-                    reject("unpublished-frontier"); return;
-                }
-                if (producer && (graph_.opKind(producer) == ::wolvrix::lib::dialect::grhsim::op::dpiCall || graph_.opKind(producer) == ::wolvrix::lib::dialect::grhsim::op::systemFunction)) {
-                    reject("sampled-frontier"); return;
-                }
-                frontier.insert(value);
-                return;
-            }
-            const auto effect = core::operationEffect(graph_, producer);
-            if (effect == core::OpEffect::ReadState) {
-                const auto kind = graph_.opKind(producer);
-                if (kind != ::wolvrix::lib::dialect::grh::op::registerReadPort && kind != ::wolvrix::lib::dialect::grh::op::registerReadArrayPort &&
-                    kind != ::wolvrix::lib::dialect::grh::op::latchReadPort) { reject("effectful-local"); return; }
-                const auto state = graph_.findOperation(attr(producer,
-                    kind == ::wolvrix::lib::dialect::grh::op::latchReadPort ? "latchSymbol" : "regSymbol"));
-                if (!state) { reject("unsupported-read-state"); return; }
-                const auto type = dialect::grh::stateLogicalType(graph_, state);
-                if (type.kind != core::ValueType::Logic || type.domain != core::LogicDomain::TwoState ||
-                    !attr(state, "grhsim.history").empty()) { reject("unsupported-read-state"); return; }
-                currentStates.insert(state);
-            } else if (effect != core::OpEffect::Pure || graph_.opKind(producer) == ::wolvrix::lib::dialect::grhsim::op::systemFunction) {
-                reject("effectful-local"); return;
-            }
-            if (identityElisions_.contains(producer) || leafElisions_.contains(producer) || leafPlans_.contains(producer)) {
-                reject("aliased-local"); return;
-            }
-            for (const auto result : graph_.opResults(producer)) {
-                if (!logicValue(result)) { reject("nonlogic-value"); return; }
-                const auto view = viewOnly_.find(result);
-                if (snapshotViews_.contains(result) || (view != viewOnly_.end() && view->second)) {
-                    reject("aliased-local"); return;
-                }
-                if (storage_.contains(result) || smallEnableBoundary_.contains(result) ||
-                    smallPayloadBoundary_.contains(result) || graph_.valueIsOutput(result) ||
-                    (waveform_ && graph_.isDeclaredSymbol(graph_.valueSymbol(result)))) {
-                    reject("observed-local"); return;
-                }
-            }
-            for (const auto arg : graph_.opOperands(producer)) self(self, arg);
-        };
-        for (const auto writer : run.orderedWriters) {
-            if (!rejection.empty()) break;
-            if (graph_.opKind(writer) == ::wolvrix::lib::dialect::grhsim::op::latchWrite) { reject("latch-run"); break; }
-            const auto state = ::wolvrix::lib::dialect::grhsim::writerTarget(graph_, writer);
-            const auto type = dialect::grh::stateLogicalType(graph_, state);
-            if (large(state) || type.kind != core::ValueType::Logic || type.domain != core::LogicDomain::TwoState ||
-                !attr(state, "grhsim.history").empty()) { reject("unsupported-target"); break; }
-            targets.insert(state);
-            const auto args = graph_.opOperands(writer);
-            if (args.empty() || args[0] != group.fire) { reject("writer-fire-mismatch"); break; }
-            for (std::size_t i = 1; i < args.size(); ++i) visit(visit, args[i]);
-        }
-        for (const auto guard : group.guards) visit(visit, guard);
-        if (!rejection.empty()) {
-            auto& counts = sinkRejections_[rejection];
-            ++counts.first; counts.second += run.orderedWriters.size();
+        if (storage_.contains(value)) continue;
+        if (!producer) {
+            if (!users.empty() || outputValues.contains(value)) throw std::invalid_argument("CPU value has no input or producer");
             continue;
         }
-        const auto ordinal = sinkActivityRuns_++;
-        sinkRunOrdinal_[index] = ordinal;
-        sinkActivityWriters_ += run.orderedWriters.size();
-        sinkJoinedFireRuns_ += graph_.opKind(graph_.valueDef(group.fire)) != ::wolvrix::lib::dialect::grhsim::op::edgeDetect;
-        sinkCurrentStateRuns_ += !currentStates.empty();
-        for (const auto value : frontier) sinkValueFanout_[value].insert(ordinal);
-        for (const auto state : targets) sinkTargetFanout_[state].insert(ordinal);
-        for (const auto state : currentStates) sinkCurrentStateFanout_[state].insert(ordinal);
-    }
-    phase("sink-activity-analysis");
-}
-
-void CpuStEmitContext::analyzeLargeCommitEnables() {
-    largeCommitEnableOrdinal_ = largeWriteOrdinal_;
-    if (!enableBitmap_ || !specializeLargeCaptures_) return;
-    const auto stable = [&](ValueId value) {
-        if (!value || !storage_.contains(value)) return false;
-        const auto type = graph_.valueLogicalType(value);
-        if (type.kind != core::ValueType::Logic || !type.shape.empty()) return false;
-        const auto producer = graph_.valueDef(value);
-        if (!producer) return graph_.valueIsInput(value);
-        const auto& key = executionOwner(producer);
-        return key == Key{"event"} || (key.size() == 3 && key[0] == "general" && key[1] == "nonsink");
-    };
-    std::map<Key, const sim::SinkGroup*> groups;
-    for (const auto& group : schedule_.sinkGroups) groups.emplace(group.partitionKey, &group);
-    std::map<std::vector<uint32_t>, std::vector<OperationId>> equivalent;
-    for (const auto& run : schedule_.generalRuns) {
-        if (run.partitionKey[1] != "large-sink") continue;
-        const auto& group = *groups.at(run.partitionKey);
-        if ((group.fire && !stable(group.fire)) ||
-            !std::all_of(group.guards.begin(), group.guards.end(), stable)) continue;
-        for (const auto op : run.orderedWriters) {
-            const auto args = graph_.opOperands(op);
-            const bool latch = graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::latchWrite;
-            const auto controls = latch ? 1u : 2u;
-            if (!std::all_of(args.begin(), args.begin() + controls, stable)) continue;
-            // Include the fresh run fire as well as the held capture operands.
-            // Equal values alone do not prove equal edge-triggered captures.
-            std::vector<uint32_t> signature{uint32_t(latch), group.fire.index};
-            for (std::size_t i = 0; i < controls; ++i) signature.push_back(args[i].index);
-            signature.push_back(uint32_t(group.guards.size()));
-            for (const auto guard : group.guards) signature.push_back(guard.index);
-            equivalent[signature].push_back(op);
+        const auto kind = graph_.opKind(producer);
+        boundary |= core::readAttribute<bool>(graph_, producer, "grhsim.sampleBoundary").value_or(false);
+        boundary |= kind == dialect::grhsim::op::edgeDetect || kind == dialect::grhsim::op::dpicCall ||
+            (kind == dialect::grhsim::op::systemFunction && dialect::grh::systemFunctionEffect(graph_, producer) != "pure");
+        if (boundary) {
+            const auto store = kind == dialect::grhsim::op::edgeDetect ? kEdgeFire : kComputeBoundary;
+            storage_[value] = std::string(store) + "." + valueName(value);
+            field(store, cppType(graph_.valueLogicalType(value)), value);
         }
     }
-    for (const auto& [signature, writers] : equivalent) {
-        if (writers.size() < 2) continue;
-        auto bit = largeWriteOrdinal_.at(writers.front());
-        for (const auto op : writers) bit = std::min(bit, largeWriteOrdinal_.at(op));
-        for (const auto op : writers) largeCommitEnableOrdinal_[op] = bit;
+    for (const auto op : graph_.operations()) {
+        const auto kind = graph_.opKind(op);
+        if (!dialect::grh::isRegisterReadPortKind(kind) && kind != dialect::grh::op::latchReadPort) continue;
+        const auto state = graph_.findOperation(attr(op, kind == dialect::grh::op::latchReadPort ? "latchSymbol" : "regSymbol"));
+        if (!state) throw std::invalid_argument("CPU state read target is missing");
+        if (const auto found = ordinal_.find(executionOwner(op)); found != ordinal_.end())
+            stateFanout_[state].insert(found->second);
     }
-    // Keep every original capture bit and coarse word probe. General must
-    // return before LargeSink runs; a retry clears all bits before recapture.
+    phase("boundary-values-and-fanout");
 }
 
 void CpuStEmitContext::analyzeSnapshotViews() {
@@ -1229,7 +923,7 @@ void CpuStEmitContext::analyzeSnapshotViews() {
     const auto localView = [&](ValueId value, const Key& key) {
         const auto producer = graph_.valueDef(value);
         return producer && executionOwner(producer) == key && !storage_.contains(value) &&
-            !smallEnableBoundary_.contains(value) && !smallPayloadBoundary_.contains(value) && !graph_.valueIsOutput(value);
+            !graph_.valueIsOutput(value);
     };
     for (const auto op : graph_.operations()) {
         if (graph_.opKind(op) != ::wolvrix::lib::dialect::grh::op::arrayCreate) continue;
@@ -1364,7 +1058,7 @@ void CpuStEmitContext::analyzeLeafPlans() {
             }
             const auto producer = graph_.valueDef(value);
             const bool privateValue = producer && executionOwner(producer) == key && !storage_.contains(value) &&
-                !smallEnableBoundary_.contains(value) && !smallPayloadBoundary_.contains(value) && !graph_.valueIsOutput(value);
+                !graph_.valueIsOutput(value);
             if (privateValue) {
                 auto plan = operationPlan(producer, depth);
                 if (plan) { followed.insert(producer); return plan; }
@@ -1538,78 +1232,50 @@ bool CpuStEmitContext::viewOnly(ValueId value) {
 }
 
 void CpuStEmitContext::activate(std::vector<Code>& code, const std::set<std::size_t>& destinations, std::optional<std::size_t> current) {
-    std::map<std::pair<bool, std::size_t>, std::uint32_t> masks;
+    std::map<std::size_t, std::uint32_t> masks;
     for (const auto target : destinations) {
-        const bool next = current && target <= *current;
-        masks[{next, target / 8}] |= std::uint32_t{1} << (target % 8);
+        if (current && target <= *current) throw std::logic_error("CPU activation contradicts Compute topological order");
+        masks[target / 8] |= std::uint32_t{1} << (target % 8);
     }
-    for (const auto& [key, mask] : masks) {
-        const auto flags = key.first ? "activeNext" : "activeCurrent";
-        const auto word = key.second;
-        code.push_back(Code::line(std::string(flags) + "[" + std::to_string(word) + "] |= UINT8_C(" +
+    for (const auto& [word, mask] : masks)
+        code.push_back(Code::line("compute_partition_pending_bits[" + std::to_string(word) + "] |= UINT8_C(" +
             std::to_string(mask) + ");"));
-    }
 }
 
-void CpuStEmitContext::dirtySinkRuns(std::vector<Code>& code, std::span<const SinkPackedMask> masks,
-                                   std::size_t& maskSites, std::string_view changeMask) {
-    for (const auto& [word, bits] : masks) {
-        const auto operand = (changeMask.empty() ? std::string{} : std::string(changeMask) + " & ") +
-            "UINT64_C(" + std::to_string(bits) + ")";
-        code.push_back(Code::line("sinkDirty[" + std::to_string(word) + "] |= " + operand + ";"));
-        ++maskSites;
-    }
-}
-
-void CpuStEmitContext::markState(std::vector<Code>& code, OperationId state, std::string_view changeMask) {
-    if (!changeMask.empty() && large(state))
-        throw std::logic_error("Conditional shadow mask requires small state");
-    const auto ordinal = stateOrdinal_.at(state);
-    const auto stateMask = (changeMask.empty() ? std::string{} :
-        "static_cast<std::uint8_t>(" + std::string(changeMask) + ") & ") +
-        "UINT8_C(" + std::to_string(std::uint32_t{1} << (ordinal % 8)) + ")";
-    code.push_back(Code::line("dirtyStateFlags[" + std::to_string(ordinal / 8) + "] |= " + stateMask + ";"));
-    // Small writers publish actual pending-shadow changes, either through a
-    // changed branch or a zero/all-ones per-writer mask.
-    // Include self: repeated owners contain distinct A/B/A priority runs.
-    if (const auto found = sinkTargetFanout_.find(state); found != sinkTargetFanout_.end())
-        dirtySinkRuns(code, found->second.masks, sinkShadowMaskSites_, changeMask);
-    // Large writes already changed current storage. Invalidate immediately:
-    // a later commit/allocation can interrupt before Publish is reached.
-    // Small writes only changed next, so their readers wait for Publish.
-    if (large(state))
-        if (const auto found = sinkCurrentStateFanout_.find(state); found != sinkCurrentStateFanout_.end()) {
-            dirtySinkRuns(code, found->second.masks, sinkLargeCurrentWriteMaskSites_);
-            sinkCurrentStatePublicationSources_.insert(state);
-        }
-}
 void CpuStEmitContext::activateState(std::vector<Code>& code, OperationId state) {
     statePublications_.insert(state);
-    activate(code, stateFanout_[state], std::numeric_limits<std::size_t>::max());
+    activate(code, stateFanout_[state]);
 }
-void CpuStEmitContext::syncSmallBoundary(std::vector<Code>& code, ValueId id, const std::string& source) {
-    const auto sync = [&](const auto& boundaries) {
-        const auto found = boundaries.find(id);
-        if (found != boundaries.end() && found->second != source)
-            copy(code, found->second, graph_.valueLogicalType(id), source, graph_.valueLogicalType(id));
-    };
-    sync(smallEnableBoundary_);
-    sync(smallPayloadBoundary_);
-    if (const auto found = smallEnableOrdinal_.find(id); found != smallEnableOrdinal_.end()) {
-        const auto bit = found->second;
-        const auto word = "smallSinkEnableBoundaryStore.words[" + std::to_string(bit / 64) + "]";
-        const auto mask = "(UINT64_C(1)<<" + std::to_string(bit % 64) + ")";
-        code.push_back(Code::line(word + " = (" + word + " & ~" + mask + ") | (static_cast<std::uint64_t>(" + source + ") << " + std::to_string(bit % 64) + ");"));
+
+void CpuStEmitContext::publishWriterEnables(std::vector<Code>& code, ValueId id, const std::string& source) {
+    const auto found = writerEnableBits_.find(id);
+    if (found == writerEnableBits_.end()) return;
+    std::map<std::size_t, std::uint64_t> masks;
+    for (const auto bit : found->second) masks[bit / 64] |= std::uint64_t{1} << (bit % 64);
+    for (const auto& [wordIndex, mask] : masks) {
+        const auto word = "writer_enable_words[" + std::to_string(wordIndex) + "]";
+        const auto bits = "UINT64_C(" + std::to_string(mask) + ")";
+        code.push_back(Code::line(word + " = (" + word + " & ~" + bits + ") | (" + source + " ? " + bits + " : UINT64_C(0));"));
     }
 }
+
+void CpuStEmitContext::notifyMonitors(std::vector<Code>& code, ValueId id) {
+    const auto found = monitorSubscribers_.find(id);
+    if (found == monitorSubscribers_.end()) return;
+    const auto active = fieldRef(kSystemState, "active_monitor_site");
+    const auto pending = fieldRef(kSystemState, "monitor_report_pending");
+    for (const auto op : found->second)
+        code.push_back(Code::line(pending + " |= " + active + " == " + outputTaskAddress(op) + ";"));
+}
+
 bool CpuStEmitContext::operationIsElided(OperationId op) const {
     const auto kind = graph_.opKind(op);
-    if (::wolvrix::lib::dialect::grhsim::isWriter(kind) || kind == ::wolvrix::lib::dialect::grhsim::op::historyWrite || identityElisions_.contains(op) || leafElisions_.contains(op)) return true;
+    if (::wolvrix::lib::dialect::grhsim::isWriter(kind) || identityElisions_.contains(op) || leafElisions_.contains(op)) return true;
     const auto results = graph_.opResults(op);
     return kind == ::wolvrix::lib::dialect::grh::op::assign && results.size() == 1 && viewOnly_.at(results[0]);
 }
 bool CpuStEmitContext::scalarPublication(ValueId id) const {
-    if (!storage_.contains(id) || smallEnableOrdinal_.contains(id)) return false;
+    if (!storage_.contains(id) || writerEnableBits_.contains(id) || monitorSubscribers_.contains(id)) return false;
     const auto type = graph_.valueLogicalType(id);
     return type.kind == core::ValueType::Logic && type.domain == core::LogicDomain::TwoState &&
         type.shape.empty() && type.width > 0 && type.width <= 64;
@@ -1626,23 +1292,18 @@ void CpuStEmitContext::beginPublications(std::vector<Code>& code, const std::vec
     }
     groupPublications_ = true;
     // Count actual publication sites, using the same elisions as operation().
-    // Match both fanouts: equal nonsink consumers alone do not establish
-    // equal exact-run invalidation. Borrow analysis storage without copies.
+    // Group only publications with exactly the same Compute subscribers.
     for (const auto op : ops) {
         if (operationIsElided(op)) continue;
         const auto results = graph_.opResults(op);
         if (results.size() == 1 && scalarPublication(results[0]))
-            ++publicationGroups_[publicationKey(results[0])].expected;
+            ++publicationGroups_[{&fanout_[results[0]]}].expected;
     }
     for (auto& [key, group] : publicationGroups_) {
-        if (key.empty() || group.expected < 2) continue;
+        if (key.readers->empty() || group.expected < 2) continue;
         group.dirty = temporary("bool", "publication_changed");
         ++publicationAggregationGroups_;
         publicationAggregationSites_ += group.expected;
-        if (!key.sinks.empty()) {
-            ++publicationAggregationSinkGroups_;
-            publicationAggregationSinkSites_ += group.expected;
-        }
         // This ordered assignment also initializes flags shared by chunks.
         code.push_back(Code::line(group.dirty + " = false;"));
     }
@@ -1654,58 +1315,52 @@ void CpuStEmitContext::finishPublications(std::vector<Code>& code) {
             throw std::logic_error("CPU publication group site count mismatch in " + function_->name);
         if (group.dirty.empty()) continue;
         std::vector<Code> changed;
-        activate(changed, *key.nonsinks, ordinal_.at(owner_));
-        dirtySinkRuns(changed, key.sinks, sinkPublicationMaskSites_);
+        activate(changed, *key.readers, ordinal_.at(owner_));
         code.push_back(Code::block("if (" + group.dirty + ")", std::move(changed)));
     }
 }
 void CpuStEmitContext::publish(std::vector<Code>& code, ValueId id, const std::string& source) {
     const auto destination = storage_.contains(id) ? storage_.at(id) : read(id);
     if (!storage_.contains(id)) { copy(code, destination, graph_.valueLogicalType(id), source, graph_.valueLogicalType(id)); return; }
-    const auto sinkSubscribers = sinkValueFanout_.find(id);
-    if (sinkSubscribers != sinkValueFanout_.end()) {
-        sinkPublicationSources_.insert(id);
-        sinkPublicationMaskSitesBeforeGrouping_ += sinkSubscribers->second.masks.size();
-    }
-    const auto dirtySinks = [&](std::vector<Code>& changed) {
-        if (sinkSubscribers == sinkValueFanout_.end()) return;
-        dirtySinkRuns(changed, sinkSubscribers->second.masks, sinkPublicationMaskSites_);
-    };
     if (owner_ == Key{"event"} && ::wolvrix::lib::dialect::grhsim::isFire(graph_, id)) {
-        if (sinkSubscribers != sinkValueFanout_.end())
-            throw std::logic_error("CPU sink activity subscribed to an event pulse");
-        if (!fanout_[id].empty()) pulsePublications_.insert(id);
         // An event pulse activates its consumers when asserted, including
-        // consecutive asserted rounds. Clearing it is not a data change.
+        // consecutive asserted rounds. Data users observe actual changes.
+        std::vector<Code> changed;
+        notifyMonitors(changed, id);
+        activate(changed, fanout_[id]);
+        if (!fanout_[id].empty()) changePublications_.insert(id);
+        if (!changed.empty()) code.push_back(Code::block("if (" + destination + " != " + source + ")", std::move(changed)));
         copy(code, destination, graph_.valueLogicalType(id), source, graph_.valueLogicalType(id));
-        syncSmallBoundary(code, id, destination);
+        publishWriterEnables(code, id, destination);
         std::vector<Code> triggered;
-        activate(triggered, fanout_[id]);
+        if (const auto subscribers = eventSubscribers_.find(id); subscribers != eventSubscribers_.end()) {
+            pulsePublications_.insert(id);
+            activate(triggered, subscribers->second);
+        }
         if (!triggered.empty()) code.push_back(Code::block("if (" + source + ")", std::move(triggered)));
         return;
     }
     if (!fanout_[id].empty()) changePublications_.insert(id);
     if (groupPublications_ && scalarPublication(id)) {
-        const auto key = publicationKey(id);
+        const PublicationKey key{&fanout_[id]};
         const auto found = publicationGroups_.find(key);
         if (found == publicationGroups_.end())
             throw std::logic_error("CPU publication group has an unexpected site in " + function_->name);
         auto& group = found->second;
         ++group.emitted;
-        if (key.empty() || !group.dirty.empty()) {
-            // Compare before the original-position copy. Both complete
-            // fanouts flush together after this nonthrowing nonsink owner.
+        if (key.readers->empty() || !group.dirty.empty()) {
+            // Compare before the original-position copy, then flush once at
+            // the end of this nonthrowing Compute supernode.
             if (!group.dirty.empty())
                 code.push_back(Code::line(group.dirty + " |= " + destination + " != " + source + ";"));
             copy(code, destination, graph_.valueLogicalType(id), source, graph_.valueLogicalType(id));
-            syncSmallBoundary(code, id, destination);
             return;
         }
     }
     std::vector<Code> changed;
-    dirtySinks(changed);
     copy(changed, destination, graph_.valueLogicalType(id), source, graph_.valueLogicalType(id));
-    syncSmallBoundary(changed, id, destination);
+    publishWriterEnables(changed, id, destination);
+    notifyMonitors(changed, id);
     activate(changed, fanout_[id], ordinal_.contains(owner_) ? std::optional(ordinal_.at(owner_)) : std::nullopt);
     code.push_back(Code::block("if (" + destination + " != " + source + ")", std::move(changed)));
 }
@@ -1751,15 +1406,15 @@ std::string CpuStEmitContext::packed(ValueId id, std::vector<Code>& code, bool a
         // is their original normalized bit pattern, with no signed host cast.
         return literal(bits(attr(producer, "constValue"), type.width, type.isSigned), packedType);
     }
-    if (const auto found = packedNames_.find(id); found != packedNames_.end()) return found->second;
-    // A value can be packed independently in several static sink runs.  The
-    // runs may later be grouped into one writer batch, so value-id-only names
-    // would collide when their locals are merged into that batch Function.
+    // Task arguments are packed inside each call's guard. A later call can
+    // run even when an earlier call did not initialize its packed argument.
+    if (!addressable) {
+        if (const auto found = packedNames_.find(id); found != packedNames_.end()) return found->second;
+    }
+    // Cache the first packed image within the generated function.
     const auto packedName = packedPrefix(id) + std::to_string(temporary_++);
-    const auto destination = local(unsignedType(type.width), packedName, "{}",
-                                   sourceComments_ ? "packed bit image of " + valueName(id) : std::string{});
-    packedNames_.emplace(id, destination);
-    packed_.insert(id);
+    const auto destination = local(unsignedType(type.width), packedName, "{}", "packed bit image of " + valueName(id));
+    if (!addressable) packedNames_.emplace(id, destination);
     pack(code, read(id), type, destination);
     return destination;
 }
@@ -1895,13 +1550,6 @@ std::string CpuStEmitContext::expression(OperationId op, ValueId result, std::ve
         return "(" + condition + " ? " + yes + " : " + no + ")";
     };
     if (kind == ::wolvrix::lib::dialect::grh::op::mux) return select(a(0), c(1), c(2));
-    if (kind == ::wolvrix::lib::dialect::grhsim::op::bitSelect) return "((" + c(0) + "&" + c(1) + ")|(~" + c(0) + "&" + c(2) + "))";
-    if (kind == ::wolvrix::lib::dialect::grhsim::op::prioritySelect) {
-        const auto count = (args.size() - 1) / 2;
-        std::string text = c(args.size() - 1);
-        for (std::size_t i = count; i-- > 0;) text = select(a(i), c(count + i), text);
-        return text;
-    }
     static const std::map<OperationKind, std::string> compare{
         {::wolvrix::lib::dialect::grh::op::eq, "=="}, {::wolvrix::lib::dialect::grh::op::ne, "!="}, {::wolvrix::lib::dialect::grh::op::caseEq, "=="},
         {::wolvrix::lib::dialect::grh::op::caseNe, "!="}, {::wolvrix::lib::dialect::grh::op::wildcardEq, "=="}, {::wolvrix::lib::dialect::grh::op::wildcardNe, "!="},
@@ -2010,30 +1658,6 @@ std::string CpuStEmitContext::expression(OperationId op, ValueId result, std::ve
             "(static_cast<" + unsignedType(container) + ">(" + source + ") >> static_cast<std::size_t>(" + offset + "))";
         return "((" + offset + ") >= " + std::to_string(container) + " ? 0 : " + shifted + ")";
     }
-    if (kind == ::wolvrix::lib::dialect::grhsim::op::maskedOr) {
-        const auto accumulator = temporary(unsignedType(type.width), "packed_bits");
-        code.push_back(Code::line(accumulator + " = 0;"));
-        if (const auto views = ::wolvrix::lib::core::readAttribute<std::vector<int64_t>>(graph_, op, "views")) {
-            for (std::size_t i = 0; i < views->size(); i += 4) {
-                const auto control = staticSlice(args[(*views)[i]], (*views)[i + 1], 1).value();
-                const auto selected = staticSlice(args[(*views)[i + 2]], (*views)[i + 3], type.width);
-                const auto source = selected ? *selected :
-                    clean("(" + a((*views)[i + 2]) + ") >> " + std::to_string((*views)[i + 3]), type);
-                code.push_back(Code::block("if (" + control + ")", {
-                    Code::line(accumulator + " |= " + source + ";")
-                }));
-            }
-        } else {
-            const auto control = a(0), source = readSource(args[1]); const auto dataType = graph_.valueLogicalType(args[1]);
-            const auto i = temporary("std::size_t", "leaf_index");
-            code.push_back(Code::block("for (" + i + " = 0; " + i + " < " + std::to_string(t(0).width) + "; ++" + i + ")", {
-                Code::block("if ((" + control + " >> " + i + ") & 1)", {
-                    Code::line(accumulator + " |= " + row(source, dataType.shape, i) + ";")
-                })
-            }));
-        }
-        return accumulator;
-    }
     throw std::invalid_argument("CPU operation is not implemented: " + std::string(core::toString(kind)) + " at " + std::string(graph_.getOperation(op).symbolText()));
 }
 
@@ -2049,8 +1673,7 @@ bool CpuStEmitContext::privateScalarMux(OperationId op) const {
             type.shape.empty() && type.width > 0 && type.width <= 64;
     };
     const auto result = results[0];
-    if (!scalar(result) || storage_.contains(result) || smallEnableBoundary_.contains(result) ||
-        smallPayloadBoundary_.contains(result) || snapshotViews_.contains(result) ||
+    if (!scalar(result) || storage_.contains(result) || snapshotViews_.contains(result) ||
         graph_.valueIsOutput(result) ||
         (waveform_ && graph_.isDeclaredSymbol(graph_.valueSymbol(result)))) return false;
     return std::all_of(args.begin(), args.end(), scalar);
@@ -2101,8 +1724,7 @@ void CpuStEmitContext::privateMuxRegion(std::vector<Code>& code, const std::vect
             fused.insert(fused.end(), found->second.begin(), found->second.end());
         if (deferred.contains(op)) {
             OperationScope origin(currentOperation_, op);
-            CodeOrigin annotation{code, code.size(), "o" + std::to_string(op.index),
-                sourceComments_ ? operationDescription(op) : std::string{}};
+            CodeOrigin annotation{code, code.size(), "o" + std::to_string(op.index), operationDescription(op)};
             // Execution counts retain the original topological demand point.
             countOperation(code, op);
             const auto first = code.size();
@@ -2147,13 +1769,13 @@ std::string CpuStEmitContext::privateMuxStats() const {
 
 void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op, const MuxSources* sources) {
     OperationScope origin(currentOperation_, op);
-    CodeOrigin annotation{code, code.size(), "o" + std::to_string(op.index), sourceComments_ ? operationDescription(op) : std::string{}};
+    CodeOrigin annotation{code, code.size(), "o" + std::to_string(op.index), operationDescription(op)};
     const auto kind = graph_.opKind(op);
     const auto args = graph_.opOperands(op), results = graph_.opResults(op);
     if (operationIsElided(op)) return;
     countOperation(code, op);
     if (kind == ::wolvrix::lib::dialect::grhsim::op::systemTask) { task(code, op); return; }
-    if (kind == ::wolvrix::lib::dialect::grhsim::op::dpiCall) { dpi(code, op); return; }
+    if (kind == ::wolvrix::lib::dialect::grhsim::op::dpicCall) { dpi(code, op); return; }
     if (results.size() != 1) throw std::invalid_argument("CPU expects one result for compute/read operation");
     const auto id = results[0]; const auto type = graph_.valueLogicalType(id);
     if (const auto source = constantStrings_.find(id); source != constantStrings_.end()) {
@@ -2200,6 +1822,23 @@ void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op, const 
                     convert(sourceType.shape.empty() ? source : row(source, sourceType.shape, i), leafType(sourceType), leafType(type)) + ";")
             })); first += rows;
         }
+    } else if (kind == dialect::grh::op::combArrayUpdate) {
+        const dialect::grh::CombArrayUpdateView updates(graph_, op);
+        code.push_back(Code::line(destination + " = " + read(updates.base()) + ";"));
+        for (const auto update : updates) {
+            std::string condition = readSource(update.enable);
+            std::string target = destination;
+            for (std::size_t axis = 0; axis < update.indices.size(); ++axis) {
+                const auto value = update.indices[axis];
+                const auto index = "static_cast<" + unsignedType(graph_.valueWidth(value)) +
+                    ">(" + readSource(value) + ")";
+                condition += " && " + index + " < " + std::to_string(type.shape[axis]);
+                target += "[static_cast<std::size_t>(" + index + ")]";
+            }
+            code.push_back(Code::block("if (" + condition + ")", {
+                Code::line(target + " = " + readSource(update.data) + ";")
+            }));
+        }
     } else if (kind == ::wolvrix::lib::dialect::grh::op::registerReadPort || kind == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort || kind == ::wolvrix::lib::dialect::grh::op::latchReadPort) {
         const auto state = graph_.findOperation(attr(op, kind == ::wolvrix::lib::dialect::grh::op::latchReadPort ? "latchSymbol" : "regSymbol"));
         auto sourceType = dialect::grh::stateLogicalType(graph_, state);
@@ -2239,7 +1878,7 @@ void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op, const 
         }
         code.push_back(Code::block("if (" + index + " < " + std::to_string(blocks) + ")", std::move(valid)));
     } else if (kind == ::wolvrix::lib::dialect::grhsim::op::edgeDetect) {
-        const auto previous = fieldRef("prevEventStore", name(op)), current = read(args[0]);
+        const auto previous = fieldRef(kEdgeHistory, name(op)), current = read(args[0]);
         const auto mode = attr(op, "edge");
         const auto text = mode == "posedge" ? "(!" + previous + " && " + current + ")" : mode == "negedge" ? "(" + previous + " && !" + current + ")" : "(" + previous + " != " + current + ")";
         code.push_back(Code::line(destination + " = " + text + ";"));
@@ -2251,10 +1890,11 @@ void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op, const 
         // The held result is a semantic sample boundary, independent of chunking.
         std::vector<Code> sample;
         countOperation(sample, op, "effect");
-        sample.push_back(Code::line(destination + " = " + clean("random_next(cpu_rng)", type) + ";"));
+        sample.push_back(Code::line(destination + " = " +
+            clean("random_next(" + fieldRef(kSystemState, "random_generator") + ")", type) + ";"));
         publish(sample, id, destination);
-        sample.push_back(Code::line(fieldRef("sampledStore", this->name(op)) + " = true;"));
-        code.push_back(Code::block("if (!" + fieldRef("sampledStore", this->name(op)) + ")", std::move(sample)));
+        sample.push_back(Code::line(fieldRef(kSystemState, this->name(op)) + " = true;"));
+        code.push_back(Code::block("if (!" + fieldRef(kSystemState, this->name(op)) + ")", std::move(sample)));
         return;
     } else {
         const auto text = expression(op, id, code, sources);
@@ -2268,158 +1908,84 @@ void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op, const 
     if (storage_.contains(id)) publish(code, id, destination);
 }
 
-void CpuStEmitContext::writer(std::vector<Code>& code, OperationId op, bool commit, bool freshFire) {
+void CpuStEmitContext::writer(std::vector<Code>& code, OperationId op) {
     OperationScope origin(currentOperation_, op);
-    CodeOrigin annotation{code, code.size(), "o" + std::to_string(op.index), sourceComments_ ?
-        std::string(commit ? "commit captured writer; " : "sample writer; ") + operationDescription(op) : std::string{}};
-    countOperation(code, op, commit ? "writer-commit" : "writer-sample");
+    CodeOrigin annotation{code, code.size(), "o" + std::to_string(op.index),
+        "commit writer; " + operationDescription(op)};
     const auto kind = graph_.opKind(op);
     const auto args = graph_.opOperands(op);
-    const auto state = ::wolvrix::lib::dialect::grhsim::writerTarget(graph_, op);
+    const auto state = dialect::grhsim::writerTarget(graph_, op);
     const auto type = dialect::grh::stateLogicalType(graph_, state);
-    const bool latch = kind == ::wolvrix::lib::dialect::grhsim::op::latchWrite;
-    const bool masked = latch || kind == ::wolvrix::lib::dialect::grhsim::op::writeMask || kind == ::wolvrix::lib::dialect::grhsim::op::writeArrayMask;
-    const bool indexed = kind == ::wolvrix::lib::dialect::grhsim::op::writeArray || kind == ::wolvrix::lib::dialect::grhsim::op::writeArrayMask;
+    const auto element = leafType(type);
+    const bool latch = kind == dialect::grhsim::op::latchWritePort;
+    const bool masked = latch || kind == dialect::grhsim::op::registerWriteMaskPort ||
+        kind == dialect::grhsim::op::registerWriteArrayMaskPort;
+    const bool indexed = kind == dialect::grhsim::op::registerWriteArrayPort ||
+        kind == dialect::grhsim::op::registerWriteArrayMaskPort;
     const auto dataIndex = args.size() - (masked ? 2 : 1);
-    const auto indexCount = indexed ? dataIndex - 2 : 0;
     const auto dataType = graph_.valueLogicalType(args[dataIndex]);
-    const bool wholeArray = !type.shape.empty() && !indexed && !masked &&
-        (kind == ::wolvrix::lib::dialect::grhsim::op::write || kind == ::wolvrix::lib::dialect::grhsim::op::fill) && dataType == type;
-    const bool inPlace = large(state);
-    if (freshFire && (inPlace || commit || latch))
-        throw std::logic_error("Fresh writer fire requires an eligible clocked small run");
-    const auto bit = inPlace && enableBitmap_ ?
-        (commit ? largeCommitEnableOrdinal_.at(op) : largeWriteOrdinal_.at(op)) : 0;
-    const std::string enableWord = "largeSinkEnableBoundaryStore.words[" + std::to_string(bit / 64) + "]";
-    const std::string enableMask = "(UINT64_C(1)<<" + std::to_string(bit % 64) + ")";
-    const std::string enableSlot = inPlace ? (enableBitmap_ ? "(" + enableWord + " & " + enableMask + ")" :
-        fieldRef("largeSinkEnableBoundaryStore", captureName(op))) : std::string{};
-    if (inPlace && !commit) {
-        // pGeneral resets all enables before its clock-guarded sink runs.
-        std::vector<Code> capture;
-        auto& literals = largeCaptureLiterals_[op];
-        literals.resize(args.size());
-        for (std::size_t i = latch ? 1 : 2; i < args.size(); ++i) {
-            const auto argType = graph_.valueLogicalType(args[i]);
-            if (const auto found = captureConstantSources_.find(args[i]); found != captureConstantSources_.end()) {
-                const auto& producer = executionOwner(graph_.valueDef(args[i]));
-                if (producer == owner_ || (publishedCaptureConstants_.contains(args[i]) && ordinal_.contains(producer))) {
-                    // Record only the literal legal at this original capture.
-                    // Never substitute a held Assign or an interrupted suffix.
-                    literals[i] = found->second;
-                    continue;
-                }
-            }
-            const std::string member = captureName(op, i);
-            copy(capture, fieldRef("largeSinkPayloadBoundaryStore", member), argType, readSource(args[i]), argType);
-        }
-        capture.push_back(Code::line(enableBitmap_ ? enableWord + " |= " + enableMask + ";" : enableSlot + " = true;"));
-        code.push_back(Code::block("if (" + (latch ? readSource(args[0]) : readSource(args[0]) + " && " + readSource(args[1])) + ")", std::move(capture)));
-        return;
-    }
-    const auto value = [&](std::size_t i) {
-        return inPlace ? largeCaptureSource(op, i) : readSource(args[i], true);
-    };
-    // Eligible runs use one fresh EventEdge/Or/Assign interpretation for both
-    // their outer probe and the actual write. A held OR snapshot can be stale.
-    std::string condition = inPlace ? enableSlot : latch ? readSource(args[0]) :
-        "(" + (freshFire ? fireExpression(args[0]) : readSource(args[0])) + " && " + readSource(args[1]) + ")";
+    const auto enable = args[latch ? 0 : 1];
+    const auto value = [&](std::size_t i) { return readSource(args[i]); };
+    std::string condition = readSource(enable);
+    if (const auto bit = writerEnableOrdinal_.find(op); bit != writerEnableOrdinal_.end())
+        condition = "(writer_enable_words[" + std::to_string(bit->second / 64) +
+            "] & UINT64_C(" + std::to_string(std::uint64_t{1} << (bit->second % 64)) + "))";
+
     std::string start = "0";
-    int64_t count = type.width / type.leafWidth();
-    for (std::size_t i = 0; i < indexCount; ++i) {
+    int64_t count = type.width / element.width;
+    for (std::size_t i = 0; indexed && i < dataIndex - 2; ++i) {
         const auto index = "static_cast<" + unsignedType(graph_.valueWidth(args[2 + i])) + ">(" + value(2 + i) + ")";
         condition += " && " + index + " < " + std::to_string(type.shape[i]);
         count /= type.shape[i];
         start = "(" + start + " + static_cast<std::size_t>(" + index + ") * " + std::to_string(count) + ")";
     }
     std::vector<Code> body;
-    body.push_back(Code::line("GRHSIM_PERF_COUNT(commitBatchExecCount);"));
-    const auto element = leafType(type);
-    const auto data = value(dataIndex);
-    const auto dataPacked = dataType.shape.empty() ? data :
-        dataType.leafWidth() == type.leafWidth() ? std::string{} : pack(body, data, dataType, temporary(unsignedType(dataType.width), "packed_data"));
-    std::string maskData, packedMask;
-    LogicalType maskType;
-    if (masked) {
-        maskType = graph_.valueLogicalType(args.back()); maskData = value(args.size() - 1);
-        if (!maskType.shape.empty() && maskType.leafWidth() != element.width)
-            packedMask = pack(body, maskData, maskType, temporary(unsignedType(maskType.width), "packed_mask"));
-    }
-    const auto i = count == 1 ? std::string("0") : temporary("std::size_t", "leaf_index");
-    const auto addressedRow = count == 1 ? start : "(" + start + " + " + i + ")";
-    const auto destination = type.shape.empty() ? (inPlace ? stateRef(state) : nextStateRef(state)) :
-        row(inPlace ? stateRef(state) : nextStateRef(state), type.shape, addressedRow);
-    if (wholeArray) {
-        const auto wholeDestination = inPlace ? stateRef(state) : nextStateRef(state);
-        std::vector<Code> whole;
-        whole.push_back(Code::line("GRHSIM_PERF_COUNT(touchedWriteCount);"));
-        if (!inPlace) {
-            std::vector<Code> changedWrite{Code::line(wholeDestination + " = " + data + ";")};
-            markState(changedWrite, state);
-            whole.push_back(Code::block("if (" + wholeDestination + " != " + data + ")", std::move(changedWrite)));
-        } else if (writeActivation(state)) {
-            whole.push_back(Code::line(wholeDestination + " = " + data + ";"));
-            markState(whole, state);
-        } else {
-            const auto before = fieldRef("largeWholeBeforeStore", name(state));
-            const auto dirty = fieldRef("largeWholeDirtyStore", name(state));
-            std::vector<Code> changedWhole{
-                Code::block("if (!" + dirty + ")", {
-                    Code::line(before + " = " + wholeDestination + ";")
-                }),
-                Code::line(wholeDestination + " = " + data + ";"),
-                Code::line(dirty + " = true;")
-            };
-            markState(changedWhole, state);
-            whole.push_back(Code::block("if (" + data + " != " + wholeDestination + ")", std::move(changedWhole)));
-        }
-        code.push_back(Code::block("if (" + condition + ")", std::move(whole)));
+    countOperation(body, op, "writer-commit");
+    body.push_back(Code::line("GRHSIM_PERF_COUNT(touchedWriteCount);"));
+    const auto target = stateRef(state);
+    const auto notify = [&](std::vector<Code>& destination) {
+        activateState(destination, state);
+        destination.push_back(Code::line("*@needs_next_round@ = true;"));
+    };
+    if (!type.shape.empty() && !indexed && !masked && dataType.width == type.width) {
+        // A packed-to-array copy can take the address of its scalar source.
+        copy(body, target, type, read(args[dataIndex]), dataType);
+        notify(body);
+        code.push_back(Code::block("if (" + condition + ")", std::move(body)));
         return;
     }
-    const auto elementFrom = [&](const std::string& source, const LogicalType& sourceType, const std::string& packedSource, bool broadcast) {
-        if (broadcast) return clean(source, element);
-        if (!sourceType.shape.empty() && sourceType.leafWidth() == element.width) return clean(row(source, sourceType.shape, i), element);
-        if (count == 1) return clean(sourceType.shape.empty() ? source : packedSource, element);
-        return clean("(" + (sourceType.shape.empty() ? source : packedSource) + ") >> (" + i + " * " + std::to_string(element.width) + ")", element);
+
+    const auto i = count == 1 ? std::string("0") : temporary("std::size_t", "leaf_index");
+    const auto destination = type.shape.empty() ? target :
+        row(target, type.shape, count == 1 ? start : "(" + start + " + " + i + ")");
+    const auto elementFrom = [&](const std::string& operand, const LogicalType& operandType, bool broadcast) {
+        if (!operandType.shape.empty() && operandType.leafWidth() == element.width)
+            return clean(row(operand, operandType.shape, broadcast ? "0" : i), element);
+        const auto packed = operandType.shape.empty() ? operand :
+            pack(body, operand, operandType, temporary(unsignedType(operandType.width), "packed_write_operand"));
+        if (broadcast || count == 1) return clean(packed, element);
+        return clean("(" + packed + ") >> (" + i + " * " + std::to_string(element.width) + ")", element);
     };
-    const bool broadcast = kind == ::wolvrix::lib::dialect::grhsim::op::fill && dataType.width == type.leafWidth();
-    const auto payload = elementFrom(data, dataType, dataPacked, broadcast);
-    const auto changed = temporary(cppType(element), "previous_leaf");
-    const auto replacement = masked ? clean("(" + destination + " & ~" + elementFrom(maskData, maskType, packedMask, false) + ") | (" + payload + " & " + elementFrom(maskData, maskType, packedMask, false) + ")", element) : payload;
-    std::vector<Code> write{Code::line(changed + " = " + replacement + ";"), Code::line("GRHSIM_PERF_COUNT(touchedWriteCount);")};
-    if (inPlace) {
-        if (writeActivation(state)) {
-            write.push_back(Code::line(destination + " = " + changed + ";"));
-            markState(write, state);
-        } else {
-            std::vector<Code> changedWrite{
-                Code::line(fieldRef("largeBeforeImageStore", name(state)) + ".try_emplace(" + addressedRow + ", " + destination + ");"),
-                Code::line(destination + " = " + changed + ";")
-            };
-            markState(changedWrite, state);
-            write.push_back(Code::block("if (" + changed + " != " + destination + ")", std::move(changedWrite)));
-        }
-    } else if (freshFire && count == 1 && type.shape.empty() &&
-               type.kind == core::ValueType::Logic && type.domain == core::LogicDomain::TwoState &&
-               type.width > 0 && type.width <= 64) {
-        // Compare against the preceding writer's pending value before storing.
-        // Zero masks retain already dirty bits; every notification stays here.
-        const auto changeMask = temporary("std::uint64_t", "shadow_change_mask");
-        write.push_back(Code::line(changeMask + " = UINT64_C(0) - static_cast<std::uint64_t>(" +
-            changed + " != " + destination + ");"));
-        write.push_back(Code::line(destination + " = " + changed + ";"));
-        markState(write, state, changeMask);
-        ++scalarShadowChangeMaskWriterSites_;
-    } else {
-        // The NBA shadow retains every earlier writer's value. A no-op
-        // against that shadow cannot change publication; a later restoring
-        // write still leaves the dirty bit from the earlier update intact.
-        std::vector<Code> changedWrite{Code::line(destination + " = " + changed + ";")};
-        markState(changedWrite, state);
-        write.push_back(Code::block("if (" + changed + " != " + destination + ")", std::move(changedWrite)));
+    const bool broadcast = kind == dialect::grhsim::op::registerFillPort && dataType.width == element.width;
+    const auto payload = elementFrom(value(dataIndex), dataType, broadcast);
+    auto replacement = payload;
+    if (masked) {
+        const auto mask = elementFrom(value(args.size() - 1), graph_.valueLogicalType(args.back()), false);
+        replacement = clean("(" + destination + " & ~" + mask + ") | (" + payload + " & " + mask + ")", element);
     }
-    if (count == 1) body.insert(body.end(), std::make_move_iterator(write.begin()), std::make_move_iterator(write.end()));
-    else body.push_back(Code::block("for (" + i + " = 0; " + i + " < " + std::to_string(count) + "; ++" + i + ")", std::move(write)));
+    if (type.shape.empty()) {
+        const auto next = temporary(cppType(element), "written_value");
+        body.push_back(Code::line(next + " = " + replacement + ";"));
+        std::vector<Code> changed{Code::line(destination + " = " + next + ";")};
+        changed.push_back(Code::line("GRHSIM_PERF_COUNT(touchedScalarStateCount);"));
+        notify(changed);
+        body.push_back(Code::block("if (" + next + " != " + destination + ")", std::move(changed)));
+    } else {
+        auto write = Code::line(destination + " = " + replacement + ";");
+        if (count == 1) body.push_back(std::move(write));
+        else body.push_back(Code::block("for (" + i + " = 0; " + i + " < " + std::to_string(count) + "; ++" + i + ")", {std::move(write)}));
+        notify(body);
+    }
     code.push_back(Code::block("if (" + condition + ")", std::move(body)));
 }
 
@@ -2481,19 +2047,31 @@ void CpuStEmitContext::dpi(std::vector<Code>& code, OperationId op) {
 void CpuStEmitContext::task(std::vector<Code>& code, OperationId op) {
     const auto name = attr(op, "name");
     static const std::set<std::string> supported{"display", "write", "strobe", "monitor", "fdisplay", "fwrite", "info", "warning", "error", "fatal", "finish", "stop"};
-    if (!supported.contains(name) || attr(op, "procKind") == "final") throw std::invalid_argument("CPU system task is not implemented: " + name);
+    if (!supported.contains(name) || attr(op, "procKind") == "final")
+        throw std::invalid_argument("CPU system task is not implemented: " + name);
     const auto args = graph_.opOperands(op);
-    const bool timeslot = attr(op, "grhsim.timeslot") == "event";
-    std::string condition = (timeslot ? fieldRef("timeslotTriggerStore", this->name(op)) : fireExpression(args[0])) + " && " + readSource(args[1]);
+    std::string condition = fireExpression(args[0]) + " && " + readSource(args[1]);
     const bool once = attr(op, "procKind") == "initial";
-    if (once) condition += " && !" + fieldRef("onceStore", this->name(op));
+    if (once) condition += " && !" + fieldRef(kSystemState, this->name(op));
     std::vector<Code> body;
     countOperation(body, op, "effect");
-    std::string call = "system_task(" + quote(name) + ", {";
-    const auto literalFormat = ::wolvrix::lib::core::readAttribute<std::string>(graph_, op, ::wolvrix::lib::dialect::grhsim::kLiteralFormat);
+    if (name == "monitor") {
+        body.push_back(Code::line(fieldRef(kSystemState, "active_monitor_site") + " = " + outputTaskAddress(op) + ";"));
+        body.push_back(Code::line(fieldRef(kSystemState, "monitor_report_pending") + " = true;"));
+    } else if (name == "strobe") {
+        body.push_back(Code::line(fieldRef(kSystemState, "pending_strobe_calls") + ".push_back(" + outputTaskAddress(op) + ");"));
+    } else {
+        emitTaskCall(body, op);
+    }
+    if (once) body.push_back(Code::line(fieldRef(kSystemState, this->name(op)) + " = true;"));
+    code.push_back(Code::block("if (" + condition + ")", std::move(body)));
+}
+
+void CpuStEmitContext::emitTaskCall(std::vector<Code>& code, OperationId op) {
+    const auto args = graph_.opOperands(op);
+    std::string call = "system_task(" + quote(attr(op, "name")) + ", {";
+    const auto literalFormat = core::readAttribute<std::string>(graph_, op, dialect::grhsim::kLiteralFormat);
     if (literalFormat) {
-        // Legacy constant getters construct std::string from a C string, so
-        // embedded NUL terminates the format even though the IR retains it.
         const auto nul = literalFormat->find('\0');
         const auto length = nul == std::string::npos ? literalFormat->size() : nul;
         call += "TaskArg{'f', " + quote(*literalFormat) + ", " + std::to_string(length) + ", 0, false}";
@@ -2501,66 +2079,71 @@ void CpuStEmitContext::task(std::vector<Code>& code, OperationId op) {
     for (std::size_t i = 2; i < args.size(); ++i) {
         if (i != 2 || literalFormat) call += ",";
         const auto type = scalarType(graph_.valueLogicalType(args[i]));
-        const auto source = packed(args[i], body, true);
+        const auto source = packed(args[i], code, true);
         call += "TaskArg{'" + std::string(type.kind == core::ValueType::Logic ? "l" : type.kind == core::ValueType::Real ? "r" : "s") +
             "', &" + source + ", sizeof(" + source + "), " + std::to_string(type.width) + ", " + (type.isSigned ? "true" : "false") + "}";
     }
-    body.push_back(Code::line(call + "});"));
-    if (once) body.push_back(Code::line(fieldRef("onceStore", this->name(op)) + " = true;"));
-    code.push_back(Code::block("if (" + condition + ")", std::move(body)));
+    code.push_back(Code::line(call + "});"));
 }
 
 void CpuStEmitContext::buildPhases() {
     phase("build-phases-start");
-    Function input{"pInput"};
+    Function input{"p_input"};
     inFunction(input, {}, [&](auto& code) {
-        for (const auto& port : graph_.inputPorts()) {
+        if (hasStrobe_)
+            code.push_back(Code::line(fieldRef(kSystemState, "pending_strobe_calls") + ".clear();"));
+        std::set<std::size_t> sampledOwners;
+        for (const auto op : sampledFunctions_) {
+            code.push_back(Code::line(fieldRef(kSystemState, name(op)) + " = false;"));
+            sampledOwners.insert(ordinal_.at(executionOwner(op)));
+        }
+        activate(code, sampledOwners);
+        for (const auto& port : inputs_) {
             const auto type = graph_.valueLogicalType(port.value);
-            const auto incoming = temporary(cppType(type), "input_snapshot", port.value);
-            if (type.shape.empty()) code.push_back(Code::line(incoming + " = " + clean("this->" + identifier(port.name), type) + ";"));
-            else {
+            const auto inputValue = "this->" + identifier(port.name);
+            const auto snapshot = read(port.value);
+            std::vector<Code> changed;
+            std::string condition;
+            if (type.shape.empty()) {
+                const auto incoming = temporary(cppType(type), "input_sample", port.value);
+                code.push_back(Code::line(incoming + " = " + clean(inputValue, type) + ";"));
+                condition = snapshot + " != " + incoming;
+                changed.push_back(Code::line(snapshot + " = " + incoming + ";"));
+            } else {
+                const auto leaf = leafType(type);
+                const auto incoming = temporary(cppType(leaf), "input_leaf", port.value);
+                condition = temporary("bool", "input_changed", port.value);
                 const auto i = temporary("std::size_t", "leaf_index");
-                code.push_back(Code::block("for (" + i + " = 0; " + i + " < " + std::to_string(type.width / type.leafWidth()) + "; ++" + i + ")", {
-                    Code::line(row(incoming, type.shape, i) + " = " + clean(row("this->" + identifier(port.name), type.shape, i), leafType(type)) + ";")
+                const auto slot = row(snapshot, type.shape, i);
+                code.push_back(Code::line(condition + " = false;"));
+                code.push_back(Code::block("for (" + i + " = 0; " + i + " < " + std::to_string(type.width / leaf.width) + "; ++" + i + ")", {
+                    Code::line(incoming + " = " + clean(row(inputValue, type.shape, i), leaf) + ";"),
+                    Code::line(condition + " |= " + slot + " != " + incoming + ";"),
+                    Code::line(slot + " = " + incoming + ";")
                 }));
             }
-            const auto destination = read(port.value);
-            std::vector<Code> changed{Code::line(destination + " = " + incoming + ";")};
-            if (const auto found = sinkValueFanout_.find(port.value); found != sinkValueFanout_.end()) {
-                sinkInputSources_.insert(port.value);
-                dirtySinkRuns(changed, found->second.masks, sinkInputMaskSites_);
-            }
-            syncSmallBoundary(changed, port.value, destination);
+            publishWriterEnables(changed, port.value, snapshot);
+            notifyMonitors(changed, port.value);
             if (!fanout_[port.value].empty()) changePublications_.insert(port.value);
             activate(changed, fanout_[port.value]);
-            code.push_back(Code::block("if (" + destination + " != " + incoming + ")", std::move(changed)));
+            if (!changed.empty()) code.push_back(Code::block("if (" + condition + ")", std::move(changed)));
         }
     }); addFunction(std::move(input));
     phase("phase-input");
 
-    Function event{"pEvent"};
+    Function event{"p_event"};
     inFunction(event, {"event"}, [&](auto& code) {
         if (members_.contains({"event"})) for (const auto op : topological(members_.at({"event"}))) operation(code, op);
-        // Expand only the verified fire OR/assign grammar here. This samples
-        // sticky triggers each round even if their OR is computed in Output.
-        for (const auto& [key, ops] : members_) for (const auto op : ops)
-            if (attr(op, "grhsim.timeslot") == "event")
-                code.push_back(Code::line(fieldRef("timeslotTriggerStore", name(op)) + " |= " + fireExpression(graph_.opOperands(op)[0]) + ";"));
     }); addFunction(std::move(event));
     phase("phase-event");
 
-    Function general{"pGeneral"};
-    // Keep sink locals in bounded, ordered batches. Merging every run
-    // into pGeneral creates a model-wide frame when line splitting
-    // moves their definitions and uses into separate helpers.
-    general.zeroInitializeLocals = false;
-    if (!largeWriteOrdinal_.empty()) general.body.push_back(Code::line("largeSinkEnableBoundaryStore = {};"));
-    for (std::size_t ordinal = 0; ordinal < nonsink_.size(); ++ordinal) {
+    Function compute{"p_compute"};
+    for (std::size_t ordinal = 0; ordinal < computeOwners_.size(); ++ordinal) {
         if (timing_.enabled() && ordinal % 4096 == 0) {
-            timing_.mark("nonsink-progress", {{"ordinal", ordinal}, {"total", nonsink_.size()}});
-            phase("nonsink-function-totals");
+            timing_.mark("compute-progress", {{"ordinal", ordinal}, {"total", computeOwners_.size()}});
+            phase("compute-function-totals");
         }
-        const auto& key = nonsink_[ordinal];
+        const auto& key = computeOwners_[ordinal];
         Function function{"sn_" + std::to_string(ordinal)};
         inFunction(function, key, [&](auto& code) {
             const auto time = local("std::uint64_t", "start");
@@ -2572,7 +2155,6 @@ void CpuStEmitContext::buildPhases() {
             for (const auto op : ops) {
                 if (nonthrowingPrefix) for (const auto value : graph_.opResults(op)) {
                     if (constantSources_.contains(value)) publishedConstants_.insert(value);
-                    if (captureConstantSources_.contains(value)) publishedCaptureConstants_.insert(value);
                 }
                 const auto effect = core::operationEffect(graph_, op);
                 if ((effect != core::OpEffect::Pure && effect != core::OpEffect::ReadState) ||
@@ -2598,758 +2180,158 @@ void CpuStEmitContext::buildPhases() {
             code.push_back(Code::line("GRHSIM_PERF_COUNT(computeBatchExecCount);"));
         }); addFunction(std::move(function));
     }
-    phase("phase-nonsink-functions");
-    const auto activeWords = (nonsink_.size() + 7) / 8;
+    phase("phase-compute-functions");
+    const auto activeWords = (computeOwners_.size() + 7) / 8;
     // Keep the phase driver small.  A flat byte/bit dispatcher is still
-    // ordered and observes same-round activations, but putting all words
-    // directly in pGeneral would split the driver hundreds of times even
-    // after sink runs have been isolated.  Each helper owns a contiguous
-    // word range, so the call sequence preserves the original scan order.
+    // ordered and observes same-round activations. Each helper owns a
+    // contiguous word range, preserving topological order across calls.
     constexpr std::size_t activeBatchWords = 24;
     std::vector<std::string> activeBatchNames;
     for (std::size_t firstWord = 0, batch = 0; firstWord < activeWords; firstWord += activeBatchWords, ++batch) {
-        Function active{"pGeneral_active_batch" + std::to_string(batch)};
+        Function active{"compute_active_batch_" + std::to_string(batch)};
         active.zeroInitializeLocals = false;
         const auto lastWord = std::min(activeWords, firstWord + activeBatchWords);
         for (std::size_t word = firstWord; word < lastWord; ++word) {
             std::vector<Code> wordBody;
             const auto begin = word * 8;
-            const auto end = std::min(nonsink_.size(), begin + 8);
+            const auto end = std::min(computeOwners_.size(), begin + 8);
             for (std::size_t ordinal = begin; ordinal < end; ++ordinal) {
                 const auto bit = std::uint32_t{1} << (ordinal % 8);
-                wordBody.push_back(Code::block("if (activeCurrent[" + std::to_string(word) + "] & UINT8_C(" +
+                wordBody.push_back(Code::block("if (compute_partition_pending_bits[" + std::to_string(word) + "] & UINT8_C(" +
                     std::to_string(bit) + "))", {
-                    Code::line("activeCurrent[" + std::to_string(word) + "] &= static_cast<std::uint8_t>(~UINT8_C(" +
+                    Code::line("compute_partition_pending_bits[" + std::to_string(word) + "] &= static_cast<std::uint8_t>(~UINT8_C(" +
                         std::to_string(bit) + "));"),
                     Code::line("sn_" + std::to_string(ordinal) + "();")
                 }));
             }
-            active.body.push_back(Code::block("if (activeCurrent[" + std::to_string(word) + "])" , std::move(wordBody)));
+            active.body.push_back(Code::block("if (compute_partition_pending_bits[" + std::to_string(word) + "])" , std::move(wordBody)));
         }
         const auto name = active.name;
         addFunction(std::move(active));
         activeBatchNames.push_back(name);
     }
     phase("phase-active-dispatch");
-    std::map<Key, const sim::SinkGroup*> sinkGroups;
-    for (const auto& group : schedule_.sinkGroups) sinkGroups.emplace(group.partitionKey, &group);
-    using FireKey = std::vector<ValueId>;
-    std::unordered_map<ValueId, std::optional<FireKey>, core::ValueIdHash> fireKeys;
-    const auto collectFireKey = [&](auto&& self, ValueId value) -> const std::optional<FireKey>& {
-        if (const auto found = fireKeys.find(value); found != fireKeys.end()) return found->second;
-        std::optional<FireKey> result;
-        const auto type = graph_.valueLogicalType(value);
-        const auto producer = graph_.valueDef(value);
-        if (producer && type.kind == core::ValueType::Logic && type.domain == core::LogicDomain::TwoState &&
-            type.width == 1 && type.shape.empty() && !type.isSigned) {
-            const auto kind = graph_.opKind(producer);
-            const auto args = graph_.opOperands(producer);
-            if (kind == ::wolvrix::lib::dialect::grhsim::op::edgeDetect && executionOwner(producer) == Key{"event"} && storage_.contains(value))
-                result = FireKey{value};
-            else if (kind == ::wolvrix::lib::dialect::grh::op::constant) {
-                if (const auto text = ::wolvrix::lib::core::readAttribute<std::string>(graph_, producer, "constValue")) {
-                    const auto literal = slang::SVInt::fromString(*text).resize(1);
-                    if (!literal.hasUnknown() && literal.getRawPtr()[0] == 0) result.emplace();
-                }
-            } else if ((kind == ::wolvrix::lib::dialect::grh::op::assign && args.size() == 1) ||
-                       (kind == ::wolvrix::lib::dialect::grh::op::bitOr && args.size() == 2)) {
-                result.emplace();
-                for (const auto arg : args) {
-                    const auto& input = self(self, arg);
-                    if (!input) { result.reset(); break; }
-                    result->insert(result->end(), input->begin(), input->end());
-                }
-                if (result) {
-                    std::sort(result->begin(), result->end(), [](ValueId a, ValueId b) { return a.index < b.index; });
-                    result->erase(std::unique(result->begin(), result->end()), result->end());
-                }
-            }
-        }
-        return fireKeys.emplace(value, std::move(result)).first->second;
-    };
-    // FunctionWriter emits frame/local declarations before the body guard.
-    // Only plain numeric locals may have their entire root call bypassed.
-    const auto trivialLocal = [](const Local& local) {
-        if (local.parameter || local.initializer != "{}") return false;
-        std::string_view type = local.type;
-        const auto decimal = [](std::string_view text) {
-            return !text.empty() && std::all_of(text.begin(), text.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
-        };
-        constexpr std::string_view arrayPrefix = "std::array<";
-        while (type.starts_with(arrayPrefix)) {
-            const auto comma = type.rfind(',');
-            if (!type.ends_with('>') || comma == std::string_view::npos || comma < arrayPrefix.size() ||
-                !decimal(type.substr(comma + 1, type.size() - comma - 2))) return false;
-            type = type.substr(arrayPrefix.size(), comma - arrayPrefix.size());
-        }
-        constexpr std::string_view bitIntPrefix = "unsigned _BitInt(";
-        if (type.starts_with(bitIntPrefix)) {
-            const auto width = type.substr(bitIntPrefix.size(), type.size() - bitIntPrefix.size() - 1);
-            return type.ends_with(')') && decimal(width) && width.find_first_not_of('0') != std::string_view::npos;
-        }
-        return type == "bool" || type == "double" || type == "std::size_t" ||
-            type == "std::uint8_t" || type == "std::uint16_t" || type == "std::uint32_t" || type == "std::uint64_t" ||
-            type == "std::int8_t" || type == "std::int16_t" || type == "std::int32_t" || type == "std::int64_t";
-    };
-    const auto smallEnableBit = [&](OperationId writerOp, const Key& key) -> std::optional<std::size_t> {
-        if (key[1] != "small-sink") return {};
-        const auto args = graph_.opOperands(writerOp);
-        const auto enable = args[graph_.opKind(writerOp) == ::wolvrix::lib::dialect::grhsim::op::latchWrite ? 0 : 1];
-        const auto found = smallEnableOrdinal_.find(enable);
-        const auto producer = graph_.valueDef(enable);
-        if (found == smallEnableOrdinal_.end() || (producer && executionOwner(producer) == key)) return {};
-        return found->second;
-    };
-    const auto smallEnableProbe = [](const std::map<std::size_t, std::uint64_t>& masks) {
-        std::string result;
-        for (const auto& [word, mask] : masks) {
-            if (!result.empty()) result += " | ";
-            result += "(smallSinkEnableBoundaryStore.words[" + std::to_string(word) +
-                "] & UINT64_C(" + std::to_string(mask) + "))";
-        }
-        return "(" + result + ")";
-    };
-    constexpr std::size_t runBatchSize = 128;
-    std::size_t batchIndex = 0, batchRuns = 0;
-    Function runBatch{"writer_run_batch0"};
-    runBatch.zeroInitializeLocals = false;
-    runBatch.localizePrivateNumericSpills = true;
-    std::vector<std::string> writerBatchNames;
-    std::vector<FireKey> writerBatchFireKeys;
-    FireKey batchFireKey;
-    bool batchFireKeyEligible = true;
-    std::set<std::string> batchFires;
-    bool batchUnclocked = false;
-    bool batchAllEligible = true;
-    std::map<std::size_t, std::uint64_t> batchActivityMasks;
-    const auto finishBatch = [&] {
-        if (batchRuns == 0) return;
-        ++writerBatches_;
-        if (batchAllEligible) {
-            ++writerBatchesAllEligible_;
-            std::string condition;
-            for (const auto& [word, mask] : batchActivityMasks) {
-                if (!condition.empty()) condition += " | ";
-                condition += "(sinkDirty[" + std::to_string(word) + "] & UINT64_C(" + std::to_string(mask) + "))";
-            }
-            // If all exact runs are clean, none can execute to dirty a later
-            // one. Read at this batch's original position, never at phase entry.
-            std::vector<Code> guarded;
-            guarded.push_back(Code::block("if (" + condition + ")", std::move(runBatch.body)));
-            runBatch.body = std::move(guarded);
-            ++writerBatchesWithActivityGuard_;
-            writerBatchActivityMaskWords_ += batchActivityMasks.size();
-            writerBatchActivityMaxMaskWords_ = std::max(writerBatchActivityMaxMaskWords_, batchActivityMasks.size());
-        }
-        // Check stable event pulses before entering split writer helpers. A
-        // guard inside every helper still fetches all of those helpers on
-        // falling edges and NBA settling rounds. Never hoist payload enables:
-        // an earlier run may publish a boundary read by a later run.
-        if (!batchUnclocked) {
-            std::string condition;
-            for (const auto& fire : batchFires)
-                condition += std::string(condition.empty() ? "" : " || ") + "(" + fire + ")";
-            std::vector<Code> guarded;
-            guarded.push_back(Code::block("if (" + condition + ")", std::move(runBatch.body)));
-            runBatch.body = std::move(guarded);
-        }
-        const auto batchName = runBatch.name;
-        std::sort(batchFireKey.begin(), batchFireKey.end(), [](ValueId a, ValueId b) { return a.index < b.index; });
-        batchFireKey.erase(std::unique(batchFireKey.begin(), batchFireKey.end()), batchFireKey.end());
-        if (batchUnclocked || !batchFireKeyEligible || !std::all_of(runBatch.locals.begin(), runBatch.locals.end(), trivialLocal))
-            batchFireKey.clear();
-        writerBatchFireKeys.push_back(std::move(batchFireKey));
-        addFunction(std::move(runBatch));
-        writerBatchNames.push_back(batchName);
-        ++batchIndex;
-        batchRuns = 0;
-        batchFires.clear();
-        batchFireKey.clear();
-        batchFireKeyEligible = true;
-        batchUnclocked = false;
-        batchAllEligible = true;
-        batchActivityMasks.clear();
-        runBatch = Function{"writer_run_batch" + std::to_string(batchIndex)};
-        runBatch.zeroInitializeLocals = false;
-        runBatch.localizePrivateNumericSpills = true;
-    };
-    for (std::size_t index = 0; index < schedule_.generalRuns.size(); ++index) {
-        if (timing_.enabled() && index % 16384 == 0) {
-            timing_.mark("writer-run-progress", {{"run", index}, {"total", schedule_.generalRuns.size()}});
-            phase("writer-function-totals");
-        }
-        const auto& run = schedule_.generalRuns[index];
-        const auto batchFire = sinkGroups.at(run.partitionKey)->fire;
-        const auto batchFireExpression = batchFire ? fireExpression(batchFire) : std::string{};
-        if (batchFires.size() == 16 && batchFire && !batchFires.contains(batchFireExpression)) finishBatch();
-        if (batchFire) {
-            batchFires.insert(batchFireExpression);
-            const auto& key = collectFireKey(collectFireKey, batchFire);
-            if (!key) batchFireKeyEligible = false;
-            else batchFireKey.insert(batchFireKey.end(), key->begin(), key->end());
-        }
-        else batchUnclocked = true;
-        if (const auto ordinal = sinkRunOrdinal_.at(index))
-            batchActivityMasks[*ordinal / 64] |= std::uint64_t{1} << (*ordinal % 64);
-        else batchAllEligible = false;
-        Function runFunction{"writer_run" + std::to_string(index)};
-        runFunction.zeroInitializeLocals = false;
-        bool privateNumericAddresses = true;
-        bool hasObservedPayload = false;
-        inFunction(runFunction, run.partitionKey, [&](auto& code) {
-            std::set<uint32_t> seen;
-            std::vector<OperationId> cone;
-            std::function<void(ValueId)> visit = [&](ValueId value) {
-                const auto producer = graph_.valueDef(value);
-                if (!producer || executionOwner(producer) != run.partitionKey || !seen.insert(producer.index).second) return;
-                if (core::operationEffect(graph_, producer) == core::OpEffect::External)
-                    privateNumericAddresses = false;
-                for (const auto arg : graph_.opOperands(producer)) visit(arg);
-                cone.push_back(producer);
-            };
-            const auto& group = *sinkGroups.at(run.partitionKey);
-            for (const auto guard : group.guards) visit(guard);
-            for (const auto op : topological(cone)) operation(code, op);
-            cone.clear();
-            for (const auto writerOp : run.orderedWriters)
-                for (const auto value : graph_.opOperands(writerOp)) visit(value);
-            std::vector<Code> enabled;
-            const auto ordered = topological(cone);
-            using EnableSet = std::map<uint32_t, ValueId>;
-            struct Demand { EnableSet enables; bool unconditional = false; };
-            std::unordered_map<OperationId, Demand, core::OperationIdHash> demand;
-            for (const auto op : ordered) demand.emplace(op, Demand{});
-            const auto require = [&](ValueId value, const Demand& needed) {
-                const auto found = demand.find(graph_.valueDef(value));
-                if (found == demand.end()) return;
-                auto& target = found->second;
-                target.unconditional |= needed.unconditional;
-                target.enables.insert(needed.enables.begin(), needed.enables.end());
-            };
-            for (const auto writerOp : run.orderedWriters) {
-                const auto args = graph_.opOperands(writerOp);
-                const bool latch = graph_.opKind(writerOp) == ::wolvrix::lib::dialect::grhsim::op::latchWrite;
-                const auto enable = args[latch ? 0 : 1];
-                for (std::size_t i = 0; i < args.size(); ++i) {
-                    Demand needed;
-                    needed.enables.emplace(enable.index, enable);
-                    needed.unconditional = i < (latch ? 1u : 2u);
-                    require(args[i], needed);
-                }
-            }
-            for (auto it = ordered.rbegin(); it != ordered.rend(); ++it) {
-                auto& needed = demand.at(*it);
-                for (const auto result : graph_.opResults(*it)) {
-                    const bool observed = storage_.contains(result);
-                    needed.unconditional |= observed;
-                    hasObservedPayload |= observed;
-                }
-                if (needed.enables.empty()) needed.unconditional = true;
-                for (const auto value : graph_.opOperands(*it)) require(value, needed);
-            }
-            for (const auto op : ordered) {
-                const auto& needed = demand.at(op);
-                if (needed.unconditional) operation(enabled, op);
-            }
-            const auto unconditionalPacked = packed_;
-            const auto unconditionalPackedNames = packedNames_;
-            EnableSet payloadEnables;
-            std::vector<Code> sharedPayload;
-            std::vector<OperationId> muxRegion;
-            const auto flushMuxRegion = [&] {
-                privateMuxRegion(sharedPayload, muxRegion);
-                muxRegion.clear();
-            };
-            const auto flushPayload = [&] {
-                flushMuxRegion();
-                if (sharedPayload.empty()) return;
-                std::string condition;
-                for (const auto& [index, enable] : payloadEnables)
-                    condition += (condition.empty() ? "" : " || ") + readSource(enable);
-                enabled.push_back(Code::block("if (" + condition + ")", std::move(sharedPayload)));
-                sharedPayload.clear();
-            };
-            // Demand flows backwards, so every producer's guard contains its
-            // consumer's guards. Keep forward order and guard-local packing.
-            for (const auto op : ordered) {
-                const auto& needed = demand.at(op);
-                if (needed.unconditional) { flushPayload(); continue; }
-                if (needed.enables != payloadEnables) flushPayload();
-                if (sharedPayload.empty() && muxRegion.empty()) {
-                    payloadEnables = needed.enables;
-                    packed_ = unconditionalPacked;
-                    packedNames_ = unconditionalPackedNames;
-                }
-                if (sinkRunOrdinal_.at(index) && privateScalarMux(op)) muxRegion.push_back(op);
-                else {
-                    flushMuxRegion();
-                    operation(sharedPayload, op);
-                }
-            }
-            flushPayload();
-            std::vector<Code> segment;
-            std::map<std::size_t, std::uint64_t> segmentMasks;
-            const auto flushSegment = [&] {
-                if (segment.empty()) return;
-                enabled.push_back(Code::block("if (" + smallEnableProbe(segmentMasks) + ")", std::move(segment)));
-                segment.clear(); segmentMasks.clear();
-            };
-            for (const auto writerOp : run.orderedWriters) {
-                packed_ = unconditionalPacked;
-                packedNames_ = unconditionalPackedNames;
-                const auto args = graph_.opOperands(writerOp);
-                const auto enable = args[graph_.opKind(writerOp) == ::wolvrix::lib::dialect::grhsim::op::latchWrite ? 0 : 1];
-                const auto bit = smallEnableBit(writerOp, run.partitionKey);
-                // Keep probes bounded and never bridge a constant or a local
-                // enable. In particular A/B/A priority runs stay A/B/A.
-                if (!bit || (!segmentMasks.contains(*bit / 64) && segmentMasks.size() == 8)) flushSegment();
-                auto& target = bit ? segment : enabled;
-                if (bit) segmentMasks[*bit / 64] |= std::uint64_t{1} << (*bit % 64);
-                std::vector<Code> payload;
-                writer(payload, writerOp, false, sinkRunOrdinal_.at(index).has_value());
-                if (std::find(group.guards.begin(), group.guards.end(), enable) != group.guards.end()) {
-                    target.insert(target.end(), std::make_move_iterator(payload.begin()), std::make_move_iterator(payload.end()));
-                    continue;
-                }
-                const auto condition = "if (" + readSource(enable) + ")";
-                if (!target.empty() && target.back().scope && target.back().text == condition)
-                    target.back().body.insert(target.back().body.end(), std::make_move_iterator(payload.begin()), std::make_move_iterator(payload.end()));
-                else target.push_back(Code::block(condition, std::move(payload)));
-            }
-            flushSegment();
-            if (group.guards.empty()) code.insert(code.end(), std::make_move_iterator(enabled.begin()), std::make_move_iterator(enabled.end()));
-            else {
-                std::string condition;
-                for (const auto guard : group.guards) condition += (condition.empty() ? "" : " && ") + readSource(guard);
-                code.push_back(Code::block("if (" + condition + ")", std::move(enabled)));
-            }
-        });
-        runBatch.localizePrivateNumericSpills &= privateNumericAddresses;
-        runBatch.locals.insert(runBatch.locals.end(),
-            std::make_move_iterator(runFunction.locals.begin()),
-            std::make_move_iterator(runFunction.locals.end()));
-        auto runBody = std::move(runFunction.body);
-        const auto& group = *sinkGroups.at(run.partitionKey);
-        std::string guard = group.fire ? fireExpression(group.fire) : std::string{};
-        const auto boundaryGuard = [&](ValueId value) {
-            const auto producer = graph_.valueDef(value);
-            return storage_.contains(value) && (!producer || executionOwner(producer) != run.partitionKey);
-        };
-        if (!hasObservedPayload && run.partitionKey[1] == "small-sink") {
-            std::map<std::size_t, std::uint64_t> masks;
-            bool eligible = true;
-            for (const auto writerOp : run.orderedWriters) {
-                const auto bit = smallEnableBit(writerOp, run.partitionKey);
-                if (!bit) { eligible = false; break; }
-                masks[*bit / 64] |= std::uint64_t{1} << (*bit % 64);
-            }
-            if (eligible && masks.size() <= 8) guard += (guard.empty() ? "" : " && ") + smallEnableProbe(masks);
-        }
-        if (std::all_of(group.guards.begin(), group.guards.end(), boundaryGuard))
-            for (const auto value : group.guards) guard += (guard.empty() ? "" : " && ") + storage_.at(value);
-        if (group.guards.empty() && !hasObservedPayload) {
-            const auto enableOf = [&](OperationId writer) {
-                return graph_.opOperands(writer)[graph_.opKind(writer) == ::wolvrix::lib::dialect::grhsim::op::latchWrite ? 0 : 1];
-            };
-            const auto enable = enableOf(run.orderedWriters.front());
-            if (boundaryGuard(enable) && std::all_of(run.orderedWriters.begin(), run.orderedWriters.end(),
-                    [&](OperationId writer) { return enableOf(writer) == enable; }))
-                guard += (guard.empty() ? "" : " && ") + storage_.at(enable);
-            else {
-                // Distinct local enables often share a cheap boundary gate:
-                // gate & wide_bits[index]. Probe their common bool factors
-                // before evaluating any private enable or payload cone. Keep
-                // the probe at this run's original position so earlier runs
-                // can still publish boundary values used by a later run.
-                const auto factors = [&](ValueId root) {
-                    std::map<uint32_t, ValueId> result;
-                    std::set<uint32_t> seen;
-                    const auto visitFactor = [&](auto&& self, ValueId value) -> void {
-                        const auto type = graph_.valueLogicalType(value);
-                        if (type.kind != core::ValueType::Logic || type.domain != core::LogicDomain::TwoState ||
-                            type.width != 1 || !type.shape.empty() || !seen.insert(value.index).second) return;
-                        const auto producer = graph_.valueDef(value);
-                        if (producer && graph_.opKind(producer) == ::wolvrix::lib::dialect::grh::op::constant) return;
-                        if (boundaryGuard(value)) {
-                            result.emplace(value.index, value);
-                            return;
-                        }
-                        if (!producer || executionOwner(producer) != run.partitionKey) return;
-                        const auto kind = graph_.opKind(producer);
-                        if (kind != ::wolvrix::lib::dialect::grh::op::bitAnd && kind != ::wolvrix::lib::dialect::grh::op::logicAnd &&
-                            kind != ::wolvrix::lib::dialect::grh::op::assign) return;
-                        for (const auto value : graph_.opOperands(producer)) self(self, value);
-                    };
-                    visitFactor(visitFactor, root);
-                    return result;
-                };
-                auto common = factors(enable);
-                for (std::size_t writer = 1; writer < run.orderedWriters.size() && !common.empty(); ++writer) {
-                    const auto next = factors(enableOf(run.orderedWriters[writer]));
-                    std::erase_if(common, [&](const auto& factor) { return !next.contains(factor.first); });
-                }
-                for (const auto& [index, factor] : common)
-                    guard += (guard.empty() ? "" : " && ") + storage_.at(factor);
-            }
-        }
-        if (const auto ordinal = sinkRunOrdinal_.at(index)) {
-            const auto bit = std::uint64_t{1} << (*ordinal % 64);
-            const auto word = "sinkDirty[" + std::to_string(*ordinal / 64) + "]";
-            // Only successful completion establishes the fixed-bit transfer's
-            // clean invariant. An original fire/enable probe never clears it.
-            runBody.push_back(Code::line(word + " &= ~UINT64_C(" + std::to_string(bit) + ");"));
-            std::vector<Code> dirtyBody;
-            dirtyBody.push_back(Code::block("if (" + word + " & UINT64_C(" + std::to_string(bit) + "))", std::move(runBody)));
-            runBody = std::move(dirtyBody);
-        }
-        if (guard.empty()) runBatch.body.insert(runBatch.body.end(),
-            std::make_move_iterator(runBody.begin()), std::make_move_iterator(runBody.end()));
-        else {
-            const auto condition = "if (" + guard + ")";
-            if (!runBatch.body.empty() && runBatch.body.back().scope && runBatch.body.back().text == condition)
-                runBatch.body.back().body.insert(runBatch.body.back().body.end(),
-                    std::make_move_iterator(runBody.begin()), std::make_move_iterator(runBody.end()));
-            else runBatch.body.push_back(Code::block(condition, std::move(runBody)));
-        }
-        if (++batchRuns == runBatchSize) finishBatch();
-    }
-    finishBatch();
-    // Keep pGeneral itself a small phase driver.  A direct call per batch
-    // is a valid sequence, but a large generated list would itself exceed
-    // max-function-lines and make the writer create pGeneral_chunkN with
-    // an empty frame.  The initializer-list loop preserves the exact
-    // static order while keeping the driver at a constant size.
-    const auto appendDispatch = [&](std::vector<Code>& body, std::span<const std::string> names) {
-        if (names.empty()) return;
-        std::string header = "for (const auto phase : {";
-        for (std::size_t i = 0; i < names.size(); ++i) {
-            if (i) header += ",";
-            header += "&" + class_ + "::" + names[i];
-        }
-        header += "})";
-        body.push_back(Code::block(header, {Code::line("(this->*phase)();")}));
-    };
-    const auto activeCount = activeBatchNames.size();
-    activeBatchNames.insert(activeBatchNames.end(), writerBatchNames.begin(), writerBatchNames.end());
-    const std::span<const std::string> dispatchNames = activeBatchNames;
-    std::size_t pending = 0;
-    for (std::size_t first = 0; first < writerBatchNames.size();) {
-        const auto& key = writerBatchFireKeys[first];
-        auto last = first + 1;
-        if (!key.empty())
-            while (last < writerBatchNames.size() && writerBatchFireKeys[last] == key) ++last;
-        if (!key.empty() && last - first >= 2) {
-            const auto begin = activeCount + first;
-            appendDispatch(general.body, dispatchNames.subspan(pending, begin - pending));
-            std::string condition;
-            for (const auto leaf : key)
-                condition += std::string(condition.empty() ? "" : " || ") + "(" + fireExpression(leaf) + ")";
-            std::vector<Code> calls;
-            appendDispatch(calls, dispatchNames.subspan(begin, last - first));
-            // Fresh event fields stay stable through General. Probe here,
-            // after the active prefix and every preceding writer root.
-            general.body.push_back(Code::block("if (" + condition + ")", std::move(calls)));
-            ++writerDispatchFireGroups_;
-            writerDispatchFireBatches_ += last - first;
-            writerDispatchFireMaxEvents_ = std::max(writerDispatchFireMaxEvents_, key.size());
-            pending = activeCount + last;
-        }
-        first = last;
-    }
-    appendDispatch(general.body, dispatchNames.subspan(pending));
-    addFunction(std::move(general));
-    phase("phase-general-writers");
-
-    Function largeCommit{"pLargeSink"};
-    // Keep commit locals in bounded batches as well, so pLargeSink
-    // remains an ordered driver without a model-wide spill frame.
-    largeCommit.zeroInitializeLocals = false;
-    constexpr std::size_t commitBatchSize = 128;
-    std::size_t commitBatchIndex = 0, commitBatchRuns = 0;
-    Function commitBatch{"commit_run_batch0"};
-    commitBatch.zeroInitializeLocals = false;
-    // Writer commits copy numeric values into owned stores and map entries.
-    commitBatch.localizePrivateNumericSpills = true;
-    std::vector<std::string> commitBatchNames;
-    std::set<std::size_t> commitBatchWords;
-    const auto finishCommitBatch = [&] {
-        if (commitBatchRuns == 0) return;
-        if (enableBitmap_) {
-            std::string condition;
-            for (const auto word : commitBatchWords)
-                condition += std::string(condition.empty() ? "" : " | ") +
-                    "largeSinkEnableBoundaryStore.words[" + std::to_string(word) + "]";
-            std::vector<Code> guarded;
-            guarded.push_back(Code::block("if (" + condition + ")", std::move(commitBatch.body)));
-            commitBatch.body = std::move(guarded);
-        }
-        const auto batchName = commitBatch.name;
-        addFunction(std::move(commitBatch));
-        commitBatchNames.push_back(batchName);
-        ++commitBatchIndex;
-        commitBatchRuns = 0;
-        commitBatchWords.clear();
-        commitBatch = Function{"commit_run_batch" + std::to_string(commitBatchIndex)};
-        commitBatch.zeroInitializeLocals = false;
-        commitBatch.localizePrivateNumericSpills = true;
-    };
-    for (std::size_t index = 0; index < schedule_.largeCommitRuns.size(); ++index) {
-        if (timing_.enabled() && index % 16384 == 0)
-            timing_.mark("commit-run-progress", {{"run", index}, {"total", schedule_.largeCommitRuns.size()}});
-        const auto& run = schedule_.largeCommitRuns[index];
-        std::set<std::size_t> runWords;
-        for (const auto writerOp : run.orderedWriters) runWords.insert(largeWriteOrdinal_.at(writerOp) / 64);
-        if (enableBitmap_ && commitBatchRuns != 0) {
-            auto combinedWords = commitBatchWords;
-            combinedWords.insert(runWords.begin(), runWords.end());
-            if (combinedWords.size() > 8) finishCommitBatch();
-        }
-        commitBatchWords.insert(runWords.begin(), runWords.end());
-        Function runFunction{"commit_run" + std::to_string(index)};
-        runFunction.zeroInitializeLocals = false;
-        inFunction(runFunction, run.partitionKey, [&](auto& code) {
-            for (const auto writerOp : run.orderedWriters) {
-                std::vector<Code> committed;
-                writer(committed, writerOp, true);
-                if (enableBitmap_) {
-                    const auto word = largeWriteOrdinal_.at(writerOp) / 64;
-                    const auto condition = "if (largeSinkEnableBoundaryStore.words[" + std::to_string(word) + "] != 0)";
-                    if (!code.empty() && code.back().scope && code.back().text == condition)
-                        code.back().body.insert(code.back().body.end(), std::make_move_iterator(committed.begin()), std::make_move_iterator(committed.end()));
-                    else code.push_back(Code::block(condition, std::move(committed)));
-                } else code.insert(code.end(), std::make_move_iterator(committed.begin()), std::make_move_iterator(committed.end()));
-            }
-        });
-        commitBatch.locals.insert(commitBatch.locals.end(),
-            std::make_move_iterator(runFunction.locals.begin()),
-            std::make_move_iterator(runFunction.locals.end()));
-        auto runBody = std::move(runFunction.body);
-        auto* dispatch = &commitBatch.body;
-        const auto fire = sinkGroups.at(run.partitionKey)->fire;
-        if (fire) {
-            const auto condition = "if (" + fireExpression(fire) + ")";
-            if (dispatch->empty() || !dispatch->back().scope || dispatch->back().text != condition)
-                dispatch->push_back(Code::block(condition, {}));
-            dispatch = &dispatch->back().body;
-        }
-        const auto firstWord = largeWriteOrdinal_.at(run.orderedWriters.front()) / 64;
-        const auto lastWord = largeWriteOrdinal_.at(run.orderedWriters.back()) / 64;
-        if (enableBitmap_ && firstWord == lastWord) {
-            const auto condition = "if (largeSinkEnableBoundaryStore.words[" + std::to_string(firstWord) + "] != 0)";
-            if (!dispatch->empty() && dispatch->back().scope && dispatch->back().text == condition)
-                dispatch->back().body.insert(dispatch->back().body.end(),
-                    std::make_move_iterator(runBody.begin()), std::make_move_iterator(runBody.end()));
-            else dispatch->push_back(Code::block(condition, std::move(runBody)));
-        } else dispatch->insert(dispatch->end(), std::make_move_iterator(runBody.begin()),
-            std::make_move_iterator(runBody.end()));
-        if (++commitBatchRuns == commitBatchSize) finishCommitBatch();
-    }
-    finishCommitBatch();
-    if (!commitBatchNames.empty()) {
-        std::string header = "for (const auto phase : {";
-        for (std::size_t i = 0; i < commitBatchNames.size(); ++i) {
-            if (i) header += ",";
-            header += "&" + class_ + "::" + commitBatchNames[i];
-        }
-        header += "})";
-        largeCommit.body.push_back(Code::block(header, {Code::line("(this->*phase)();")}));
-    }
-    addFunction(std::move(largeCommit));
-    phase("phase-large-commit");
-
-    Function publishState{"pPublish"};
-    publishState.body.push_back(Code::line("pending_ = false;"));
-    // Keep cold state-publish bodies behind a compact dirty-byte probe.
-    // Splitting one model-wide publish function otherwise calls every chunk
-    // each round, even when almost all of their state bytes are clean.
-    constexpr std::size_t publishBatchWords = 16;
-    const auto dirtyWords = (states_.size() + 7) / 8;
-    for (std::size_t firstWord = 0, batch = 0; firstWord < dirtyWords; firstWord += publishBatchWords, ++batch) {
-        const auto lastWord = std::min(dirtyWords, firstWord + publishBatchWords);
-        Function dirtyBatch{"pPublish_dirty_batch" + std::to_string(batch)};
-        dirtyBatch.zeroInitializeLocals = false;
-        inFunction(dirtyBatch, {}, [&](auto& code) {
-            std::array<bool, publishBatchWords> snapshotWords;
-            snapshotWords.fill(true);
-            for (std::size_t ordinal = firstWord * 8; ordinal < std::min(states_.size(), lastWord * 8); ++ordinal) {
-                const auto type = dialect::grh::stateLogicalType(graph_, states_[ordinal]);
-                if (type.kind != core::ValueType::Logic && type.kind != core::ValueType::Real)
-                    snapshotWords[ordinal / 8 - firstWord] = false;
-            }
-            std::vector<std::pair<std::size_t, std::vector<Code>>> dirtyCases;
-            for (std::size_t ordinal = firstWord * 8; ordinal < std::min(states_.size(), lastWord * 8); ++ordinal) {
-                const auto state = states_[ordinal];
-                OperationScope origin(currentOperation_, state);
-                const auto index = stateOrdinal_.at(state);
-                const bool snapshotWord = snapshotWords[index / 8 - firstWord];
-                if (attr(state, "grhsim.history") == "output-end") {
-                    // Keep the ordinal table dense.  Output-end history states do
-                    // not publish, but their reserved bit still has to be
-                    // consumed by the packed scan if a writer ever marks it.
-                    std::vector<Code> body;
-                    if (!snapshotWord) body.push_back(Code::line(
-                        "dirtyStateFlags[" + std::to_string(index / 8) + "] &= static_cast<std::uint8_t>(~UINT8_C(" +
-                        std::to_string(std::uint32_t{1} << (index % 8)) + "));"));
-                    dirtyCases.emplace_back(index, std::move(body));
-                    continue;
-                }
-                std::vector<Code> body;
-                if (!snapshotWord) body.push_back(Code::line("dirtyStateFlags[" + std::to_string(index / 8) + "] &= static_cast<std::uint8_t>(~UINT8_C(" +
-                    std::to_string(std::uint32_t{1} << (index % 8)) + "));"));
-                const bool observed = !stateFanout_[state].empty() || stateRound_.contains(state) ||
-                    sinkCurrentStateFanout_.contains(state);
-                // A write-activated memory is an observable scheduling event even
-                // when this particular state currently has no value fanout.  Keep
-                // the extra fixed-point round so the activation semantics remain
-                // stable as readers are added or optimized away.
-                const bool requiresRound = observed || writeActivation(state);
-                const auto changed = [&] {
-                    std::vector<Code> result{Code::line("GRHSIM_PERF_COUNT(touchedStateShadowCount);")};
-                    if (requiresRound) {
-                        result.push_back(Code::line("pending_ = true;"));
-                        activateState(result, state);
-                    }
-                    return result;
-                };
-                if (large(state)) {
-                    const auto type = dialect::grh::stateLogicalType(graph_, state);
-                    if (writeActivation(state)) {
-                        auto stateChanged = changed();
-                        body.insert(body.end(), std::make_move_iterator(stateChanged.begin()),
-                            std::make_move_iterator(stateChanged.end()));
-                    } else {
-                        const auto before = fieldRef("largeBeforeImageStore", name(state));
-                        if (wholeArrayStates_.contains(state)) {
-                            const auto wholeBefore = fieldRef("largeWholeBeforeStore", name(state));
-                            const auto wholeDirty = fieldRef("largeWholeDirtyStore", name(state));
-                            body.push_back(Code::block("if (" + wholeDirty + ")", {
-                                Code::block("if (" + stateRef(state) + " != " + wholeBefore + ")", changed()),
-                                Code::line(wholeDirty + " = false;")
-                            }));
-                        }
-                        const auto iterator = temporary("std::map<std::size_t," + cppType(leafType(type)) + ">::const_iterator", "before_image_iterator");
-                        const auto cell = type.shape.empty() ? stateRef(state) : row(stateRef(state), type.shape, iterator + "->first");
-                        body.push_back(Code::block("for (" + iterator + " = " + before + ".begin(); " + iterator + " != " + before + ".end(); ++" + iterator + ")", {
-                            Code::block("if (" + cell + " != " + iterator + "->second)", changed())
-                        }));
-                        body.push_back(Code::line(before + ".clear();"));
-                    }
-                } else {
-                    auto stateChanged = changed();
-                    stateChanged.push_back(Code::line(stateRef(state) + " = " + nextStateRef(state) + ";"));
-                    // Current-state readers invalidate only after the actual
-                    // publication, independently of pending-shadow competition.
-                    if (const auto found = sinkCurrentStateFanout_.find(state); found != sinkCurrentStateFanout_.end()) {
-                        dirtySinkRuns(stateChanged, found->second.masks, sinkSmallCurrentPublicationMaskSites_);
-                        sinkCurrentStatePublicationSources_.insert(state);
-                    }
-                    body.push_back(Code::block("if (" + stateRef(state) + " != " + nextStateRef(state) + ")", std::move(stateChanged)));
-                }
-                CodeOrigin{body, 0, "o" + std::to_string(state.index), sourceComments_ ?
-                    "publish dirty state; " + operationDescription(state) : std::string{}};
-                dirtyCases.emplace_back(index, std::move(body));
-            }
-            // State dirty bits use the same flag-only discipline as gsim's
-            // activity bitmap. Publish cannot set dirty bits. Logic/Real state
-            // publications cannot throw, so consume their byte once and test a
-            // local snapshot. String copies keep per-state clears so an exception
-            // preserves the unprocessed suffix. State ordinal order is unchanged.
-            for (std::size_t word = firstWord; word < lastWord; ++word) {
-                std::vector<Code> wordBody;
-                const auto flags = "dirtyStateFlags[" + std::to_string(word) + "]";
-                std::string probe = flags;
-                if (snapshotWords[word - firstWord]) {
-                    probe = temporary("std::uint8_t", "dirty_flags");
-                    wordBody.push_back(Code::line(probe + " = " + flags + ";"));
-                    wordBody.push_back(Code::line(flags + " = 0;"));
-                }
-                const auto begin = word * 8;
-                const auto end = std::min(states_.size(), begin + 8);
-                for (std::size_t ordinal = begin; ordinal < end; ++ordinal) {
-                    auto body = std::move(dirtyCases[ordinal - firstWord * 8].second);
-                    if (body.empty()) continue;
-                    const auto bit = std::uint32_t{1} << (ordinal % 8);
-                    wordBody.push_back(Code::block("if (" + probe + " & UINT8_C(" +
-                        std::to_string(bit) + "))", std::move(body)));
-                }
-                code.push_back(Code::block("if (" + flags + ")", std::move(wordBody)));
-            }
-        });
-        const auto batchName = dirtyBatch.name;
-        addFunction(std::move(dirtyBatch));
-        std::string probe;
-        for (std::size_t word = firstWord; word < lastWord; ++word) {
-            if (!probe.empty()) probe += " | ";
-            probe += "dirtyStateFlags[" + std::to_string(word) + "]";
-        }
-        publishState.body.push_back(Code::block("if (" + probe + ")", {Code::line(batchName + "();")}));
-    }
-    // pGeneral consumes all current activity bits.  Move the deferred
-    // bitmap into the next round and leave its source clear.  The byte
-    // scan keeps this transfer proportional to the bitmap words and does
-    // not construct an activation queue.
-    publishState.body.push_back(Code::block("for (std::size_t activeWord = 0; activeWord < activeCurrent.size(); ++activeWord)", {
-        Code::line("activeCurrent[activeWord] = activeNext[activeWord];"),
-        Code::line("activeNext[activeWord] = 0;"),
-        Code::line("pending_ |= activeCurrent[activeWord] != 0;")
-    }));
-    addFunction(std::move(publishState));
-    phase("phase-publish-state");
-
-    Function output{"pOutput"};
-    inFunction(output, {"output"}, [&](auto& code) {
-        if (members_.contains({"output"})) for (const auto op : topological(members_.at({"output"}))) operation(code, op);
-        for (const auto& port : graph_.outputPorts()) copy(code, "this->" + identifier(port.name), graph_.valueLogicalType(port.value), read(port.value), graph_.valueLogicalType(port.value));
-        std::vector<std::pair<OperationId, std::string>> staged;
-        for (const auto op : histories_) {
-            OperationScope origin(currentOperation_, op);
-            CodeOrigin annotation{code, code.size(), "o" + std::to_string(op.index), sourceComments_ ?
-                "snapshot history after all output observations; " + operationDescription(op) : std::string{}};
-            countOperation(code, op, "history-write");
-            const auto state = ::wolvrix::lib::dialect::grhsim::writerTarget(graph_, op);
-            const auto type = dialect::grh::stateLogicalType(graph_, state);
-            const auto snapshot = temporary(cppType(type), "history_snapshot");
-            copy(code, snapshot, type, read(graph_.opOperands(op)[0]), type);
-            staged.emplace_back(op, snapshot);
-        }
-        for (const auto& [op, snapshot] : staged) {
-            const auto state = ::wolvrix::lib::dialect::grhsim::writerTarget(graph_, op);
-            CodeOrigin annotation{code, code.size(), "o" + std::to_string(op.index), sourceComments_ ?
-                "commit staged history; " + operationDescription(op) : std::string{}};
-            code.push_back(Code::line(stateRef(state) + " = " + snapshot + ";"));
-            if (!large(state)) code.push_back(Code::line(nextStateRef(state) + " = " + snapshot + ";"));
-        }
-    }); addFunction(std::move(output));
-    phase("phase-output");
+    for (const auto& name : activeBatchNames) compute.body.push_back(Code::line(name + "();"));
+    addFunction(std::move(compute));
+    buildCommit();
+    buildOutput();
 
     Function eval{"eval"};
     inFunction(eval, {}, [&](auto& code) {
         if (!counterSnapshot_.empty()) code.push_back(Code::line("++opExecEvals_;"));
-        code.push_back(Code::line("sampledStore = {};"));
-        code.push_back(Code::line("timeslotTriggerStore = {};"));
         code.push_back(Code::line("GRHSIM_PERF_COUNT(evalCount);"));
-        for (std::size_t ordinal = 0; ordinal < nonsink_.size(); ++ordinal) {
-            const auto& ops = members_.at(nonsink_[ordinal]);
-            if (std::any_of(ops.begin(), ops.end(), [&](OperationId op) {
-                    return graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::systemFunction && ::wolvrix::lib::dialect::grh::systemFunctionEffect(graph_, op) != "pure";
-                }))
-                activate(code, {ordinal});
-        }
-        code.push_back(Code::line("pInput();"));
+        code.push_back(Code::line("p_input();"));
         const auto round = local("std::size_t", "round");
-        code.push_back(Code::line(round + " = 0;"));
-        code.push_back(Code::line("pending_ = true;"));
-        code.push_back(Code::block("while (pending_)", {
+        code.push_back(Code::doWhile({
             Code::line("if (++" + round + " > " + std::to_string(maxRounds_) + ") throw std::runtime_error(\"grhsim fixed-point round limit exceeded\");"),
-            Code::line("pEvent();"), Code::line("pGeneral();"), Code::line("pLargeSink();"), Code::line("pPublish();"),
+            Code::line("p_event();"),
+            Code::line("p_compute();"),
             Code::line("GRHSIM_PERF_COUNT(totalRoundCount);")
-        }));
+        }, "p_commit()"));
         code.push_back(Code::line("if (" + round + " == 1) GRHSIM_PERF_COUNT(round1Count);"));
         code.push_back(Code::line("if (" + round + " == 2) GRHSIM_PERF_COUNT(round2Count);"));
-        code.push_back(Code::line("pOutput();"));
+        code.push_back(Code::line("p_output();"));
         if (waveform_) code.push_back(Code::line("dump_waveform();"));
     }); addFunction(std::move(eval), true);
     phase("build-phases-done");
+}
+
+void CpuStEmitContext::buildCommit() {
+    Function commit{"p_commit", "", "bool"};
+    inFunction(commit, {"commit"}, [&](auto& code) {
+        local("bool", "nextRound");
+        code.push_back(Code::line("@nextRound@ = false;"));
+        for (std::size_t index = 0; index < schedule_.blocks.size(); ++index) {
+            const auto& block = schedule_.blocks[index];
+            if (!block.levelSensitive && block.edges.empty()) continue;
+            const auto functionName = "commit_block_" + std::to_string(index);
+            const auto dispatchLine = Code::line(functionName + "(&@nextRound@);");
+            if (block.levelSensitive) code.push_back(dispatchLine);
+            else {
+                std::string condition;
+                for (const auto edge : block.edges) {
+                    if (!condition.empty()) condition += " || ";
+                    condition += fireExpression(edge);
+                }
+                code.push_back(Code::block("if (" + condition + ")", {dispatchLine}));
+            }
+        }
+        code.push_back(Code::line("return @nextRound@;", true));
+    });
+
+    for (std::size_t index = 0; index < schedule_.blocks.size(); ++index) {
+        const auto& block = schedule_.blocks[index];
+        if (!block.levelSensitive && block.edges.empty()) continue;
+        Function function{"commit_block_" + std::to_string(index), "bool* needs_next_round"};
+        function.locals.push_back({"bool*", "needs_next_round", "{}", true});
+        inFunction(function, {"commit"}, [&](auto& code) {
+            code.push_back(Code::line("GRHSIM_PERF_COUNT(commitBatchExecCount);"));
+            std::vector<Code> segment;
+            std::size_t word = 0;
+            std::uint64_t mask = 0;
+            const auto finishSegment = [&] {
+                if (!mask) return;
+                const auto flags = "writer_enable_words[" + std::to_string(word) + "]";
+                const auto enabled = "(" + flags + " & UINT64_C(" + std::to_string(mask) + "))";
+                code.push_back(Code::line("if constexpr (WOLVRIX_GRHSIM_PERF) perf_.commitEnableWordSkips += !" + enabled + ";"));
+                code.push_back(Code::block("if (" + enabled + ")", std::move(segment)));
+                ++commitEnableSegments_;
+                segment.clear();
+                mask = 0;
+            };
+            for (const auto op : block.writers) {
+                const auto bit = writerEnableOrdinal_.find(op);
+                if (bit == writerEnableOrdinal_.end()) {
+                    finishSegment();
+                    writer(code, op);
+                } else {
+                    if (mask && word != bit->second / 64) finishSegment();
+                    word = bit->second / 64;
+                    mask |= std::uint64_t{1} << (bit->second % 64);
+                    writer(segment, op);
+                }
+            }
+            finishSegment();
+        });
+        addFunction(std::move(function));
+    }
+    addFunction(std::move(commit));
+}
+
+void CpuStEmitContext::buildOutput() {
+    for (const auto op : deferredTasks_) {
+        Function call{outputTaskName(op)};
+        inFunction(call, {"output"}, [&](auto& code) {
+            OperationScope origin(currentOperation_, op);
+            CodeOrigin annotation{code, code.size(), "o" + std::to_string(op.index), operationDescription(op)};
+            countOperation(code, op, "deferred-effect");
+            emitTaskCall(code, op);
+        });
+        addFunction(std::move(call));
+    }
+    Function output{"p_output"};
+    inFunction(output, {"output"}, [&](auto& code) {
+        if (members_.contains({"output"})) for (const auto op : topological(members_.at({"output"}))) operation(code, op);
+        for (const auto& port : outputs_)
+            copy(code, "this->" + identifier(port.name), graph_.valueLogicalType(port.value), read(port.value), graph_.valueLogicalType(port.value));
+        if (hasMonitor_) {
+            const auto active = fieldRef(kSystemState, "active_monitor_site");
+            const auto pending = fieldRef(kSystemState, "monitor_report_pending");
+            code.push_back(Code::block("if (" + pending + ")", {
+                Code::line("(this->*" + active + ")();"),
+                Code::line(pending + " = false;")
+            }));
+        }
+        if (hasStrobe_) {
+            const auto queue = fieldRef(kSystemState, "pending_strobe_calls");
+            const auto index = local("std::size_t", "strobeIndex");
+            code.push_back(Code::block("for (" + index + " = 0; " + index + " < " + queue + ".size(); ++" + index + ")", {
+                Code::line("(this->*" + queue + "[" + index + "])();")
+            }));
+            code.push_back(Code::line(queue + ".clear();"));
+        }
+    });
+    addFunction(std::move(output));
 }
 
 void CpuStEmitContext::buildConstantSources() {
@@ -3365,8 +2347,9 @@ void CpuStEmitContext::buildConstantSources() {
             Code::line("static const std::string value(" + quote(attr(op, "constValue")) + ");"),
             Code::line("return value;", true)
         };
-        CodeOrigin{function.body, 0, "o" + std::to_string(op.index),
-            sourceComments_ ? operationDescription(op) : std::string{}};
+        {
+            const CodeOrigin origin{function.body, 0, "o" + std::to_string(op.index), operationDescription(op)};
+        }
         addFunction(std::move(function));
     }
 }
@@ -3378,33 +2361,27 @@ void CpuStEmitContext::buildInit() {
             code.push_back(Code::line("opExecCounts_.fill(0);"));
             code.push_back(Code::line("opExecEvals_ = 0;"));
         }
-        code.push_back(Code::line("cpu_rng = UINT64_C(0x6a09e667f3bcc909);"));
         code.push_back(Code::line("perf_ = {};"));
         code.push_back(Code::line("snTimeTicks_.fill(0);"));
         code.push_back(Code::line("snTimeFires_.fill(0);"));
-        code.push_back(Code::line("activeCurrent.fill(0);"));
-        code.push_back(Code::line("activeNext.fill(0);"));
-        for (std::size_t ordinal = 0; ordinal < nonsink_.size(); ++ordinal) {
-            const auto word = ordinal / 8;
-            const auto bit = std::uint32_t{1} << (ordinal % 8);
-            code.push_back(Code::line("activeCurrent[" + std::to_string(word) + "] |= UINT8_C(" +
-                std::to_string(bit) + ");"));
-        }
-        code.push_back(Code::line("dirtyStateFlags.fill(0);"));
-        code.push_back(Code::line("sinkDirty.fill(UINT64_MAX);"));
-        code.push_back(Code::line("sampledStore = {};"));
-        code.push_back(Code::line("timeslotTriggerStore = {};"));
-        code.push_back(Code::line("onceStore = {};"));
+        code.push_back(Code::line("compute_partition_pending_bits.fill(UINT8_MAX);"));
+        if (const auto tail = computeOwners_.size() % 8)
+            code.push_back(Code::line("compute_partition_pending_bits.back() = UINT8_C(" +
+                std::to_string((std::uint32_t{1} << tail) - 1) + ");"));
+        code.push_back(Code::line("writer_enable_words.fill(0);"));
+        if (fields_.contains(std::string(kSystemState))) code.push_back(Code::line(std::string(kSystemState) + " = {};"));
+        if (hasRandomState_)
+            code.push_back(Code::line(fieldRef(kSystemState, "random_generator") + " = UINT64_C(0x6a09e667f3bcc909);"));
         const auto resetPort = [&](const core::Port& port) {
             const auto target = "this->" + identifier(port.name);
             if (graph_.valueType(port.value) == core::ValueType::String)
                 code.push_back(Code::line(target + ".clear();"));
             else code.push_back(Code::line("std::memset(&" + target + ", 0, sizeof(" + target + "));"));
         };
-        for (const auto& port : graph_.inputPorts()) resetPort(port);
-        for (const auto& port : graph_.outputPorts()) resetPort(port);
+        for (const auto& port : inputs_) resetPort(port);
+        for (const auto& port : outputs_) resetPort(port);
         for (const auto& [store, fields] : fields_) {
-            if (store == "smallSinkStore" || store == "largeSinkStore" || store == "prevEventStore" || store == "largeBeforeImageStore") continue;
+            if (store == kCommittedState || store == kEdgeHistory || store == kSystemState) continue;
             for (const auto& field : fieldLayouts_.at(store).physicalFields) {
                 const auto target = store + "." + field.name;
                 if (field.type == "std::string") code.push_back(Code::line(target + ".clear();"));
@@ -3414,18 +2391,12 @@ void CpuStEmitContext::buildInit() {
         }
         for (const auto state : states_) {
             OperationScope origin(currentOperation_, state);
-            CodeOrigin annotation{code, code.size(), "o" + std::to_string(state.index), sourceComments_ ?
-                "initialize state; " + operationDescription(state) : std::string{}};
+            CodeOrigin annotation{code, code.size(), "o" + std::to_string(state.index),
+                "initialize state; " + operationDescription(state)};
             const auto type = dialect::grh::stateLogicalType(graph_, state);
             const auto element = leafType(type);
             const auto slot = stateRef(state);
-            if (type.kind != core::ValueType::Logic) {
-                if (attr(state, "grhsim.history") != "output-end") throw std::invalid_argument("Unsupported non-Logic initializer");
-                code.push_back(Code::line(slot + " = {};")); continue;
-            }
             code.push_back(Code::line("std::memset(&" + slot + ", 0, sizeof(" + slot + "));"));
-            if (large(state) && !writeActivation(state))
-                code.push_back(Code::line(fieldRef("largeBeforeImageStore", name(state)) + ".clear();"));
             const auto rows = type.width / element.width;
             std::vector<std::pair<int64_t, int64_t>> covered;
             bool dirty = false;
@@ -3449,11 +2420,11 @@ void CpuStEmitContext::buildInit() {
                     if (!random && value == 0 && !dirty) continue;
                     const auto index = temporary("std::size_t", "leaf_index");
                     const auto cell = type.shape.empty() ? slot : row(slot, type.shape, index);
-                    std::string rng = "cpu_rng";
+                    std::string rng;
                     if (step.seed) {
                         rng = temporary("std::uint64_t", "initial_rng");
                         code.push_back(Code::line(rng + " = UINT64_C(" + std::to_string(uint64_t(*step.seed)) + ");"));
-                    }
+                    } else if (random) rng = fieldRef(kSystemState, "random_generator");
                     std::vector<Code> fill;
                     if (random && element.width > 64) {
                         fill.push_back(Code::line(cell + " = 0;"));
@@ -3505,11 +2476,10 @@ void CpuStEmitContext::buildInit() {
             for (const auto& [first, last] : covered) { if (first > end) break; end = std::max(end, last); }
             if (end != rows) throw std::invalid_argument("CPU initializer leaves uncovered rows: " + std::string(graph_.getOperation(state).symbolText()));
         }
-        code.push_back(Code::line("smallSinkStoreNext = smallSinkStore;"));
         for (const auto edge : edges_) {
-            CodeOrigin annotation{code, code.size(), "o" + std::to_string(edge.index), sourceComments_ ?
-                "initialize edge detector history; " + operationDescription(edge) : std::string{}};
-            code.push_back(Code::line(fieldRef("prevEventStore", name(edge)) + " = " +
+            CodeOrigin annotation{code, code.size(), "o" + std::to_string(edge.index),
+                "initialize edge detector history; " + operationDescription(edge)};
+            code.push_back(Code::line(fieldRef(kEdgeHistory, name(edge)) + " = " +
                 (bits(attr(edge, "prevInit"), 1, false).getRawPtr()[0] ? "true" : "false") + ";"));
         }
         if (waveform_) code.push_back(Code::line("waveform_time_ = 0;"));
@@ -3715,8 +2685,8 @@ void CpuStEmitContext::buildObservers() {
             }
             body.push_back(Code::line("std::fputc('\\n', @stream@);"));
         };
-        for (const auto& port : graph_.inputPorts()) dumpValue("input/" + port.name, "this->" + identifier(port.name), graph_.valueLogicalType(port.value));
-        for (const auto& port : graph_.outputPorts()) dumpValue("output/" + port.name, "this->" + identifier(port.name), graph_.valueLogicalType(port.value));
+        for (const auto& port : inputs_) dumpValue("input/" + port.name, "this->" + identifier(port.name), graph_.valueLogicalType(port.value));
+        for (const auto& port : outputs_) dumpValue("output/" + port.name, "this->" + identifier(port.name), graph_.valueLogicalType(port.value));
         for (const auto state : states_) dumpValue("state/" + std::string(graph_.getOperation(state).symbolText()), stateRef(state), dialect::grh::stateLogicalType(graph_, state));
         code.push_back(Code::block("if (@stream@)", std::move(body)));
     }); addFunction(std::move(dump), true);
@@ -3732,7 +2702,7 @@ void CpuStEmitContext::buildObservers() {
         Code::line("std::fprintf(@out@, \"supernode_id\\tphase\\tfires\\t\" GRHSIM_PROFILE_UNIT \"\\n\");"),
         Code::block("for (@i@ = 0; @i@ < snTimeFires_.size(); ++@i@)", {
             Code::block("if (snTimeFires_[@i@])", {
-                Code::line("std::fprintf(@out@, \"%llu\\tGeneral\\t%llu\\t%llu\\n\", static_cast<unsigned long long>(@i@), static_cast<unsigned long long>(snTimeFires_[@i@]), static_cast<unsigned long long>(snTimeTicks_[@i@]));")
+                Code::line("std::fprintf(@out@, \"%llu\\tCompute\\t%llu\\t%llu\\n\", static_cast<unsigned long long>(@i@), static_cast<unsigned long long>(snTimeFires_[@i@]), static_cast<unsigned long long>(snTimeTicks_[@i@]));")
             })
         }), Code::line("if (@out@ != stderr) std::fclose(@out@);"), Code::line("if (@out@ == stderr) std::fflush(@out@);")
     };
@@ -3906,7 +2876,7 @@ void CpuStEmitContext::codeMap(std::ostream& output, const std::vector<WrittenFu
     json.startObject();
     text("schema", "grhsim-code-map.v1"); text("top", graph_.symbol());
     text("identity_scope", "op/value IDs identify this frozen graph only; full symbols and origin sets are in grhsim.txt");
-    json.writeProperty("readable_names"); json.writeValue(readableNames_);
+    json.writeProperty("readable_names"); json.writeValue(true);
     std::map<std::vector<std::string>, std::size_t> originSets;
     for (const auto op : graph_.operations()) {
         const auto origins = ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph_, op, "originModules").value_or(std::vector<std::string>{});
@@ -3929,8 +2899,6 @@ void CpuStEmitContext::codeMap(std::ostream& output, const std::vector<WrittenFu
         location(graph_.valueSrcLoc(value));
         json.writeProperty("storage"); json.startArray();
         if (const auto found = storage_.find(value); found != storage_.end()) reference("primary", found->second);
-        if (const auto found = smallEnableBoundary_.find(value); found != smallEnableBoundary_.end()) reference("small-sink-enable", found->second);
-        if (const auto found = smallPayloadBoundary_.find(value); found != smallPayloadBoundary_.end()) reference("small-sink-payload", found->second);
         if (const auto found = snapshotViews_.find(value); found != snapshotViews_.end()) {
             auto source = found->second;
             while (snapshotViews_.contains(source)) source = snapshotViews_.at(source);
@@ -3939,9 +2907,6 @@ void CpuStEmitContext::codeMap(std::ostream& output, const std::vector<WrittenFu
         json.endArray();
         if (const auto found = snapshotViews_.find(value); found != snapshotViews_.end())
             text("snapshot_source", "v" + std::to_string(found->second.index));
-        if (const auto found = smallEnableOrdinal_.find(value); found != smallEnableOrdinal_.end()) {
-            json.writeProperty("enable_bit"); json.writeValue(uint64_t(found->second));
-        }
         json.endObject();
     }
     json.endArray();
@@ -3962,51 +2927,26 @@ void CpuStEmitContext::codeMap(std::ostream& output, const std::vector<WrittenFu
         const bool elided = identityElisions_.contains(op) || leafElisions_.contains(op) ||
             (graph_.opKind(op) == ::wolvrix::lib::dialect::grh::op::assign && graph_.opResults(op).size() == 1 && viewOnly_.at(graph_.opResults(op)[0]));
         json.writeProperty("elided"); json.writeValue(elided);
-        if (const auto ordinal = stateOrdinal_.find(op); ordinal != stateOrdinal_.end()) {
+        const auto kind = graph_.opKind(op);
+        if (kind == dialect::grh::op::registerDecl || kind == dialect::grh::op::latch)
             text("state_reference", stateRef(op));
-            if (!large(op)) text("next_reference", nextStateRef(op));
-        }
-        if (const auto bit = largeWriteOrdinal_.find(op); bit != largeWriteOrdinal_.end()) {
+        if (const auto bit = writerEnableOrdinal_.find(op); bit != writerEnableOrdinal_.end()) {
             json.writeProperty("enable_bit"); json.writeValue(uint64_t(bit->second));
-            json.writeProperty("commit_enable_bit"); json.writeValue(uint64_t(largeCommitEnableOrdinal_.at(op)));
-            json.writeProperty("captures"); json.startArray();
-            for (std::size_t i = graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::latchWrite ? 1 : 2; i < graph_.opOperands(op).size(); ++i)
-                reference("argument-" + std::to_string(i), largeCaptureSource(op, i));
-            json.endArray();
         }
         json.writeProperty("storage"); json.startArray();
-        for (const auto& [store, layout] : fieldLayouts_) {
+        for (const auto& [store, layout] : fieldLayouts_)
             if (layout.references.contains(name(op))) reference(store, fieldRef(store, name(op)));
-            if (store == "smallSinkStore" && layout.references.contains(name(op)))
-                reference("smallSinkStoreNext", nextStateRef(op));
-        }
-        if (largeWriteOrdinal_.contains(op)) {
-            if (enableBitmap_) {
-                const auto bit = largeWriteOrdinal_.at(op);
-                reference("captured-enable", "(largeSinkEnableBoundaryStore.words[" + std::to_string(bit / 64) +
-                    "] & (UINT64_C(1)<<" + std::to_string(bit % 64) + "))");
-                const auto commitBit = largeCommitEnableOrdinal_.at(op);
-                reference("captured-commit-enable", "(largeSinkEnableBoundaryStore.words[" + std::to_string(commitBit / 64) +
-                    "] & (UINT64_C(1)<<" + std::to_string(commitBit % 64) + "))");
-            } else reference("captured-enable", fieldRef("largeSinkEnableBoundaryStore", captureName(op)));
-            for (std::size_t i = graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::latchWrite ? 1 : 2; i < graph_.opOperands(op).size(); ++i)
-                reference("captured-argument-" + std::to_string(i), largeCaptureSource(op, i));
-        }
         json.endArray();
         json.endObject();
     }
     json.endArray();
     json.writeProperty("stores"); json.startArray();
-    auto storeInstances = namedStores;
-    storeInstances.push_back("smallSinkStoreNext");
-    for (const auto& instance : storeInstances) {
-        const auto store = instance == "smallSinkStoreNext" ? "smallSinkStore" : instance;
-        json.startObject(); text("name", instance); text("type", store + "Type");
-        if (instance != store) text("layout", store);
+    for (const auto& [store, fields] : fields_) {
+        json.startObject(); text("name", store); text("type", store + "Type");
         json.writeProperty("fields"); json.startArray();
         if (const auto found = fields_.find(store); found != fields_.end()) for (const auto& field : found->second) {
             json.startObject(); text("name", field.name); text("type", field.type);
-            text("reference", fieldRef(store, field.name, instance)); json.endObject();
+            text("reference", fieldRef(store, field.name)); json.endObject();
         }
         json.endArray(); json.endObject();
     }
@@ -4023,97 +2963,25 @@ void CpuStEmitContext::codeMap(std::ostream& output, const std::vector<WrittenFu
         json.endArray(); json.endObject();
     }
     json.endArray();
-    json.writeProperty("nonsink_functions"); json.startArray();
-    for (std::size_t i = 0; i < nonsink_.size(); ++i) {
-        json.startObject(); text("name", "sn_" + std::to_string(i)); strings("execution_owner", nonsink_[i]); json.endObject();
+    json.writeProperty("compute_functions"); json.startArray();
+    for (std::size_t i = 0; i < computeOwners_.size(); ++i) {
+        json.startObject(); text("name", "sn_" + std::to_string(i)); strings("execution_owner", computeOwners_[i]); json.endObject();
     }
     json.endArray(); json.endObject();
     output.put('\n');
 }
 
-std::string CpuStEmitContext::sinkActivityStats() const {
-    std::size_t valuePairs = 0, targetPairs = 0, maxValueFanout = 0, maxTargetFanout = 0;
-    std::size_t maxValueMasks = 0, maxTargetMasks = 0, rejectedRuns = 0, rejectedWriters = 0;
-    std::size_t currentPairs = 0, currentMaskWords = 0, maxCurrentFanout = 0, maxCurrentMasks = 0;
-    std::size_t smallCurrentStates = 0, largeCurrentStates = 0;
-    for (const auto& [value, targets] : sinkValueFanout_) {
-        if (!sinkInputSources_.contains(value) && !sinkPublicationSources_.contains(value))
-            throw std::logic_error("CPU sink activity frontier has no emitted change route for v" + std::to_string(value.index));
-        valuePairs += targets.size();
-        maxValueFanout = std::max(maxValueFanout, targets.size());
-        maxValueMasks = std::max(maxValueMasks, targets.masks.size());
-    }
-    for (const auto& [state, targets] : sinkTargetFanout_) {
-        targetPairs += targets.size();
-        maxTargetFanout = std::max(maxTargetFanout, targets.size());
-        maxTargetMasks = std::max(maxTargetMasks, targets.masks.size());
-    }
-    for (const auto& [state, targets] : sinkCurrentStateFanout_) {
-        currentPairs += targets.size();
-        currentMaskWords += targets.masks.size();
-        maxCurrentFanout = std::max(maxCurrentFanout, targets.size());
-        maxCurrentMasks = std::max(maxCurrentMasks, targets.masks.size());
-        (large(state) ? largeCurrentStates : smallCurrentStates)++;
-    }
-    for (const auto& [reason, counts] : sinkRejections_) {
-        rejectedRuns += counts.first; rejectedWriters += counts.second;
-    }
-    const auto words = (sinkActivityRuns_ + 63) / 64;
+std::string CpuStEmitContext::commitStats() const {
+    std::size_t writerCount = 0;
+    for (const auto& block : schedule_.blocks) writerCount += block.writers.size();
     std::ostringstream out;
-    out << "{\n  \"schema\": \"grhsim-sink-activity-stats.v1\",\n  \"graph\": " << quote(graph_.symbol())
-        << ",\n  \"eligible_runs\": " << sinkActivityRuns_
-        << ",\n  \"eligible_writers\": " << sinkActivityWriters_
-        << ",\n  \"eligible_joined_fire_runs\": " << sinkJoinedFireRuns_
-        << ",\n  \"eligible_current_state_runs\": " << sinkCurrentStateRuns_
-        << ",\n  \"rejected_runs\": " << rejectedRuns
-        << ",\n  \"rejected_writers\": " << rejectedWriters
-        << ",\n  \"subscribed_values\": " << sinkValueFanout_.size()
-        << ",\n  \"unique_value_run_pairs\": " << valuePairs
-        << ",\n  \"subscribed_targets\": " << sinkTargetFanout_.size()
-        << ",\n  \"unique_target_run_pairs\": " << targetPairs
-        << ",\n  \"max_value_fanout\": " << maxValueFanout
-        << ",\n  \"max_target_fanout\": " << maxTargetFanout
-        << ",\n  \"max_value_mask_words\": " << maxValueMasks
-        << ",\n  \"max_target_mask_words\": " << maxTargetMasks
-        << ",\n  \"subscribed_current_states\": " << sinkCurrentStateFanout_.size()
-        << ",\n  \"subscribed_small_current_states\": " << smallCurrentStates
-        << ",\n  \"subscribed_large_current_states\": " << largeCurrentStates
-        << ",\n  \"unique_current_state_run_pairs\": " << currentPairs
-        << ",\n  \"current_state_mask_words\": " << currentMaskWords
-        << ",\n  \"max_current_state_fanout\": " << maxCurrentFanout
-        << ",\n  \"max_current_state_mask_words\": " << maxCurrentMasks
-        << ",\n  \"current_state_change_sources\": " << sinkCurrentStatePublicationSources_.size()
-        << ",\n  \"small_current_publication_mask_sites\": " << sinkSmallCurrentPublicationMaskSites_
-        << ",\n  \"large_current_write_mask_sites\": " << sinkLargeCurrentWriteMaskSites_
-        << ",\n  \"input_change_sources\": " << sinkInputSources_.size()
-        << ",\n  \"publication_change_sources\": " << sinkPublicationSources_.size()
-        << ",\n  \"input_change_mask_sites\": " << sinkInputMaskSites_
-        << ",\n  \"publication_change_mask_sites_before_grouping\": " << sinkPublicationMaskSitesBeforeGrouping_
-        << ",\n  \"publication_change_mask_sites\": " << sinkPublicationMaskSites_
+    out << "{\n  \"graph\": " << quote(graph_.symbol())
+        << ",\n  \"commit_blocks\": " << schedule_.blocks.size()
+        << ",\n  \"writers\": " << writerCount
+        << ",\n  \"bitmapped_writers\": " << writerEnableOrdinal_.size()
+        << ",\n  \"enable_word_probes\": " << commitEnableSegments_
         << ",\n  \"publication_aggregation_groups\": " << publicationAggregationGroups_
-        << ",\n  \"publication_aggregation_sites\": " << publicationAggregationSites_
-        << ",\n  \"publication_aggregation_sink_groups\": " << publicationAggregationSinkGroups_
-        << ",\n  \"publication_aggregation_sink_sites\": " << publicationAggregationSinkSites_
-        << ",\n  \"shadow_change_mask_sites\": " << sinkShadowMaskSites_
-        << ",\n  \"scalar_shadow_change_mask_writer_sites\": " << scalarShadowChangeMaskWriterSites_
-        << ",\n  \"writer_batches\": " << writerBatches_
-        << ",\n  \"writer_batches_all_eligible\": " << writerBatchesAllEligible_
-        << ",\n  \"writer_batches_with_activity_guard\": " << writerBatchesWithActivityGuard_
-        << ",\n  \"writer_batch_activity_mask_words\": " << writerBatchActivityMaskWords_
-        << ",\n  \"writer_batch_activity_max_mask_words\": " << writerBatchActivityMaxMaskWords_
-        << ",\n  \"writer_dispatch_fire_groups\": " << writerDispatchFireGroups_
-        << ",\n  \"writer_dispatch_fire_batches\": " << writerDispatchFireBatches_
-        << ",\n  \"writer_dispatch_fire_max_events\": " << writerDispatchFireMaxEvents_
-        << ",\n  \"bitmap_words\": " << words
-        << ",\n  \"bitmap_bytes\": " << words * sizeof(std::uint64_t)
-        << ",\n  \"rejections\": {";
-    bool first = true;
-    for (const auto& [reason, counts] : sinkRejections_) {
-        out << (first ? "\n" : ",\n") << "    " << quote(reason) << ": {\"runs\": " << counts.first
-            << ", \"writers\": " << counts.second << '}';
-        first = false;
-    }
-    out << "\n  }\n}\n";
+        << ",\n  \"publication_aggregation_sites\": " << publicationAggregationSites_ << "\n}\n";
     return out.str();
 }
 
@@ -4135,26 +3003,26 @@ std::string CpuStEmitContext::activationStats() const {
             }
         }
     }
-    for (const auto value : pulsePublications_) pulseEdges += fanout_.at(value).size();
+    for (const auto value : pulsePublications_) pulseEdges += eventSubscribers_.at(value).size();
     for (const auto state : statePublications_) {
         const auto found = stateFanout_.find(state);
         if (found == stateFanout_.end()) continue;
-        if (writeActivation(state)) stateWriteEdges += found->second.size();
+        if (!dialect::grh::stateLogicalType(graph_, state).shape.empty()) stateWriteEdges += found->second.size();
         else stateChangeEdges += found->second.size();
     }
     std::ostringstream out;
     out << "{\n  \"schema\": \"grhsim-activation-stats.v1\",\n  \"graph\": " << quote(graph_.symbol())
-        << ",\n  \"compute_supernodes\": " << nonsink_.size()
-        << ",\n  \"compute_data_dag_edges\": " << nonsinkDataEdges_
-        << ",\n  \"compute_dependency_dag_edges\": " << nonsinkDependencyEdges_
+        << ",\n  \"compute_supernodes\": " << computeOwners_.size()
+        << ",\n  \"compute_data_dag_edges\": " << computeDataEdges_
+        << ",\n  \"compute_dependency_dag_edges\": " << computeDependencyEdges_
         << ",\n  \"value_change_activation_edges\": " << valueEdges
         << ",\n  \"input_change_activation_edges\": " << inputEdges
         << ",\n  \"constant_change_activation_edges\": " << constantEdges
         << ",\n  \"compute_compute_change_activation_edges\": " << computeEdges
         << ",\n  \"unique_compute_compute_change_activation_edges\": " << computePairs.size()
         << ",\n  \"event_pulse_activation_edges\": " << pulseEdges
-        << ",\n  \"event_effect_owners\": " << nonsinkEffectFireOwners_
-        << ",\n  \"additional_effect_fire_activation_edges\": " << nonsinkEffectFireEdges_
+        << ",\n  \"event_effect_owners\": " << computeEffectFireOwners_
+        << ",\n  \"additional_effect_fire_activation_edges\": " << computeEffectFireEdges_
         << ",\n  \"state_change_activation_edges\": " << stateChangeEdges
         << ",\n  \"state_write_activation_edges\": " << stateWriteEdges
         << ",\n  \"total_activation_edges\": " << valueEdges + pulseEdges + stateChangeEdges + stateWriteEdges
@@ -4232,7 +3100,8 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
         << "#else\n#define GRHSIM_PROFILE_CLOCK(aux) static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count())\n#define GRHSIM_PROFILE_UNIT \"nanoseconds\"\n#endif\n"
         << "static_assert(sizeof(unsigned _BitInt(65)) == 16 && alignof(unsigned _BitInt(65)) == 8);\n"
         << "class " << class_ << " {\npublic:\n";
-    std::set<std::string> memberNames{class_, "PerfCounters", "TaskArg", "activeCurrent", "activeNext", "dirtyStateFlags", "sinkDirty", "pending_", "cpu_rng", "perf_", "profileEnabled_", "snTimeTicks_", "snTimeFires_", "numeric_select"};
+    std::set<std::string> memberNames{class_, "PerfCounters", "TaskArg", "compute_partition_pending_bits", "writer_enable_words", "perf_", "profileEnabled_", "snTimeTicks_", "snTimeFires_", "numeric_select"};
+    if (!deferredTasks_.empty()) memberNames.insert("OutputTask");
     if (!counterSnapshot_.empty()) { memberNames.insert("opExecCounts_"); memberNames.insert("opExecEvals_"); }
     for (const auto& [store, fields] : fields_) memberNames.insert(store);
     for (const auto& name : functionNames_) memberNames.insert(name);
@@ -4241,12 +3110,12 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
         if (!memberNames.insert(name).second) throw std::invalid_argument("CPU port collides with a generated member: " + name);
         header << "    " << cppType(graph_.valueLogicalType(port.value)) << ' ' << name << "{};\n";
     };
-    for (const auto& input : graph_.inputPorts()) port(input);
-    for (const auto& output : graph_.outputPorts()) port(output);
+    for (const auto& input : inputs_) port(input);
+    for (const auto& output : outputs_) port(output);
     header << "    " << class_ << "() = default;\n"
         << "    " << class_ << "(const " << class_ << "&) = delete;\n"
         << "    " << class_ << "& operator=(const " << class_ << "&) = delete;\n"
-        << "    struct PerfCounters {\n        std::uint64_t evalCount=0, round1Count=0, round2Count=0, totalRoundCount=0, computeBatchExecCount=0, commitBatchExecCount=0, touchedStateShadowCount=0, touchedWriteCount=0;\n    };\n";
+        << "    struct PerfCounters {\n        std::uint64_t evalCount=0, round1Count=0, round2Count=0, totalRoundCount=0, computeBatchExecCount=0, commitBatchExecCount=0, touchedScalarStateCount=0, touchedWriteCount=0, commitEnableWordSkips=0;\n    };\n";
     for (std::size_t i = 0; i < functionNames_.size(); ++i) if (publicFunctions_.contains(functionNames_[i])) header << written[i].functions[0].declaration;
     header << "private:\n";
     // Both scalar operands are already available under the consumer's guard.
@@ -4254,21 +3123,17 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     header << "    template<class T> static T numeric_select(bool condition, T yes, T no) noexcept {\n"
         << "        return __builtin_unpredictable(condition) ? yes : no;\n    }\n";
     header << "    struct TaskArg { char kind; const void *data; std::size_t bytes; std::size_t width; bool isSigned; };\n";
-    for (const auto& store : namedStores) {
-        const auto layout = fieldLayouts_.find(store);
-        if (layout == fieldLayouts_.end()) header << writeValueStruct(store + "Type", {});
-        else { header << layout->second.declaration; std::string().swap(layout->second.declaration); }
+    if (!deferredTasks_.empty()) header << "    using OutputTask = void (" << class_ << "::*)();\n";
+    for (auto& [store, layout] : fieldLayouts_) {
+        header << layout.declaration;
+        std::string().swap(layout.declaration);
         header << "    " << store << "Type " << store << "{};\n";
     }
-    const auto activeWords = std::max<std::size_t>(1, (nonsink_.size() + 7) / 8);
-    const auto dirtyWords = std::max<std::size_t>(1, (states_.size() + 7) / 8);
-    header << "    smallSinkStoreType smallSinkStoreNext{};\n"
-        << "    std::array<std::uint8_t," << activeWords << "> activeCurrent{}, activeNext{};\n"
-        << "    std::array<std::uint8_t," << dirtyWords << "> dirtyStateFlags{};\n"
-        << "    std::array<std::uint64_t," << (sinkActivityRuns_ + 63) / 64 << "> sinkDirty{};\n"
-        << "    bool pending_ = false;\n    std::uint64_t cpu_rng = UINT64_C(0x6a09e667f3bcc909);\n"
+    const auto activeWords = (computeOwners_.size() + 7) / 8;
+    header << "    std::array<std::uint8_t," << activeWords << "> compute_partition_pending_bits{};\n"
+        << "    std::array<std::uint64_t," << (writerEnableOrdinal_.size() + 63) / 64 << "> writer_enable_words{};\n"
         << "    PerfCounters perf_{};\n    bool profileEnabled_ = WOLVRIX_GRHSIM_SN_TIMING;\n"
-        << "    std::array<std::uint64_t,(WOLVRIX_GRHSIM_SN_TIMING ? " << nonsink_.size() << " : 0)> snTimeTicks_{}, snTimeFires_{};\n";
+        << "    std::array<std::uint64_t,(WOLVRIX_GRHSIM_SN_TIMING ? " << computeOwners_.size() << " : 0)> snTimeTicks_{}, snTimeFires_{};\n";
     if (!counterSnapshot_.empty()) header << "    std::array<std::uint64_t," << counterSites_.size() << "> opExecCounts_{};\n    std::uint64_t opExecEvals_ = 0;\n";
     if (waveform_) header << "    struct WaveEntry { const void *data; std::size_t bytes; std::uint32_t width; bool real; fstHandle handle; std::vector<unsigned char> previous; bool valid; };\n"
         << "    fstWriterContext *waveform_ctx_ = nullptr;\n    std::vector<WaveEntry> waveform_entries_;\n"
@@ -4298,9 +3163,8 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     std::string unitPath;
     std::ostringstream manifest;
     manifest << "{\n  \"emitter\": \"grhsim-cpu-st-cpp\",\n  \"top\": " << quote(graph_.symbol())
-        << ",\n  \"code_map\": \"code-map.json\",\n  \"activation_stats\": \"activation-stats.json\",\n  \"sink_activity_stats\": \"sink-activity-stats.json\",\n  \"private_mux_stats\": \"private-mux-stats.json\",\n  \"readable_names\": " << (readableNames_ ? "true" : "false")
-        << ",\n  \"source_comments\": " << (sourceComments_ ? "true" : "false")
-        << ",\n  \"readable_frames\": " << (readableFrames_ ? "true" : "false")
+        << ",\n  \"code_map\": \"code-map.json\",\n  \"activation_stats\": \"activation-stats.json\",\n  \"commit_stats\": \"commit-stats.json\",\n  \"private_mux_stats\": \"private-mux-stats.json\""
+        << ",\n  \"readable_names\": true,\n  \"source_comments\": true,\n  \"readable_frames\": true"
         << ",\n  \"max_function_lines\": " << maxLines_ << ",\n  \"max_tu_bytes\": " << tuBytes_
         << ",\n  \"array_view_elisions\": " << std::count_if(viewOnly_.begin(), viewOnly_.end(), [](const auto& entry) { return entry.second; })
         << ",\n  \"functions\": [\n";
@@ -4366,12 +3230,10 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     manifest << "],\n  \"readmem_fnv1a64\": {";
     first = true;
     for (const auto& [file, hash] : initFiles_) { manifest << (first ? "" : ",") << quote(file) << ':' << quote(hash); first = false; }
-    manifest << "},\n  \"profile_time_unit\": \"cycles-on-x86_64-nanoseconds-elsewhere\",\n  \"mem_write_activate\": " << quote(activateOnWrite_ ? "on-write" : "on-change")
-        << ",\n  \"mem_enable_bitmap\": " << (enableBitmap_ ? "true" : "false")
-        << ",\n  \"large_capture_specialization\": " << (specializeLargeCaptures_ ? "true" : "false")
-        << ",\n  \"nonsink_functions\": [";
-    for (std::size_t ordinal = 0; ordinal < nonsink_.size(); ++ordinal) {
-        const auto& key = nonsink_[ordinal];
+    manifest << "},\n  \"profile_time_unit\": \"cycles-on-x86_64-nanoseconds-elsewhere\""
+        << ",\n  \"compute_functions\": [";
+    for (std::size_t ordinal = 0; ordinal < computeOwners_.size(); ++ordinal) {
+        const auto& key = computeOwners_[ordinal];
         manifest << (ordinal ? "," : "") << "{\"ordinal\":" << ordinal << ",\"partition\":[";
         for (std::size_t i = 0; i < key.size(); ++i) manifest << (i ? "," : "") << quote(key[i]);
         manifest << "],\"operation_symbols\":[";
@@ -4391,7 +3253,7 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     }
     manifest << "\n}\n";
     save("activation-stats.json", activationStats());
-    save("sink-activity-stats.json", sinkActivityStats());
+    save("commit-stats.json", commitStats());
     save("private-mux-stats.json", privateMuxStats());
     save("manifest.json", manifest.str());
     phase("manifest-and-activation-written");
@@ -4427,14 +3289,9 @@ core::EmitResult GrhSimCpuStCpp::emitImpl(const core::Design& design, std::span<
     try {
         if (tops.size() != 1) throw std::invalid_argument("grhsim-cpu-st-cpp requires exactly one flattened top graph");
         const auto& graph = *tops[0];
-        for (const auto operation : graph.operations()) {
-            if (graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate)
-                throw std::invalid_argument("GRHSIM CPU emission does not support grh.combArrayUpdate");
-        }
         timing.mark("schedule-verification-start");
-        const auto& schedule = sim::requireSinkSchedule(options.session, graph);
-        timing.mark("schedule-verified", {{"dag_nodes", schedule.nonsinkKeys.size()},
-            {"dag_edges", schedule.nonsinkPrerequisites.size()}, {"runs", schedule.generalRuns.size()}});
+        const auto& schedule = sim::requireCommitSchedule(options.session, graph);
+        timing.mark("schedule-verified", {{"commit_blocks", schedule.blocks.size()}});
         const auto destination = resolveOutputDir(options);
         if (std::filesystem::exists(destination) && !std::filesystem::is_empty(destination))
             throw std::invalid_argument("grhsim-cpu-st-cpp output directory must be empty: " + destination.string());
@@ -4463,7 +3320,7 @@ core::EmitResult GrhSimCpuStCpp::emitImpl(const core::Design& design, std::span<
             files = context.generate(staging);
         }
         timing.mark("context-released", {{"files", files.size()}});
-        if (enabledOption(options, "readable-dump")) {
+        {
             timing.mark("readable-dump-start");
             GrhsimReadableStore serializer(nullptr, options.session);
             core::StoreOptions snapshotOptions;

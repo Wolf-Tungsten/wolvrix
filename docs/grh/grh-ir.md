@@ -580,7 +580,7 @@ Graph 额外维护 **Generate Group** 列表（`generateGroups()`），作为 De
 
 **转换为仿真方言后的去向**：
 
-`grhsim-dialect-translate` 在同一个 Wolvrix IR Graph 上替换写口、事件和调用。
+`grh-to-grhsim` 在同一个 Wolvrix IR Graph 上替换写口、事件和调用。
 declaredSymbols、generateGroups、完整类型和来源继续使用原有结构。
 状态打包保留原声明的 typed view，合并计算的来源采用
 有序去重 union，不能覆盖已有来源。统一 JSON 保存这些图事实，FST 和模块归属

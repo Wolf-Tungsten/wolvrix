@@ -104,7 +104,7 @@ void checkBits(const Graph& graph, const std::string& pattern, const std::string
     }
 }
 
-void splitUnknownLiteral(bool nodes, bool state, const std::string& pattern)
+void splitUnknownLiteral(bool nodes, bool state, const std::string& pattern, bool defaultInit = false)
 {
     Fixture fixture(nodes);
     auto& graph = fixture.graph;
@@ -115,7 +115,8 @@ void splitUnknownLiteral(bool nodes, bool state, const std::string& pattern)
     if (state) {
         declaration = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol("held"));
         ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, declaration, fixture.type(8));
-        ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, declaration, {{::wolvrix::lib::dialect::grh::InitKind::Constant, literal}});
+        if (!defaultInit)
+            ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, declaration, {{::wolvrix::lib::dialect::grh::InitKind::Constant, literal}});
         const auto read = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort);
         graph.setAttr(read, "regSymbol", std::string("held"));
         source = fixture.result(read, 8);
@@ -164,6 +165,12 @@ void splitUnknownLiteral(bool nodes, bool state, const std::string& pattern)
 int main()
 {
     bool failed = false;
+    try {
+        splitUnknownLiteral(true, true, "xxxxxxxx", true);
+    } catch (const std::exception& error) {
+        std::cerr << "default four-state register initialization: " << error.what() << '\n';
+        failed = true;
+    }
     for (const bool nodes : {false, true}) for (const bool state : {false, true})
         for (const std::string pattern : {"1z01x010", "z01001x1"}) {
             const auto name = std::string(state ? "state" : "constant") + " nodes=" +

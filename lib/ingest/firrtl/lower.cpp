@@ -214,7 +214,7 @@ private:
     ValueId read(ValueId base, std::span<const ExprId> indices, Range range);
     ValueId stateRead(const Driver& driver, std::span<const ExprId> indices, Range range);
     void stateWrite(const Driver& driver, const Declaration::Register& state, ValueId enable,
-                    const std::vector<ValueId>& indices, ValueId data, Range range);
+                    const std::vector<ValueId>& indices, ValueId data, Range range, bool resetWriter = false);
     ValueId expression(ExprId id, const std::vector<std::string>& fields = {},
                        core::SemanticId* directSource = nullptr);
     ValueId primitive(ExprId id, const LogicalType& type);
@@ -618,7 +618,7 @@ ValueId Lowerer::stateRead(const Driver& driver, std::span<const ExprId> indices
     return valid ? op(::wolvrix::lib::dialect::grh::op::mux, type, {valid, result, invalid(type, range)}, range) : result;
 }
 void Lowerer::stateWrite(const Driver& driver, const Declaration::Register& state, ValueId enable,
-                         const std::vector<ValueId>& indices, ValueId data, Range range) {
+                         const std::vector<ValueId>& indices, ValueId data, Range range, bool resetWriter) {
     SemanticScope scope(currentSemantic_, driver.nextSemantic);
     const auto writer = graph_.createTemporaryOperation(indices.empty() ? ::wolvrix::lib::dialect::grh::op::registerWritePort : ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort);
     graph_.addOperand(writer, enable);
@@ -629,9 +629,11 @@ void Lowerer::stateWrite(const Driver& driver, const Declaration::Register& stat
     graph_.addOperand(writer, clock);
     graph_.setAttr(writer, "firrtl.clockOperand", static_cast<int64_t>(clockOperand));
     std::vector<std::string> edges{"posedge"};
-    if (state.reset && semantics_.resolvedKind(semantics_.expressions[*state.reset]) == TypeKind::AsyncReset) {
+    const bool asynchronous = state.reset && semantics_.resolvedKind(semantics_.expressions[*state.reset]) == TypeKind::AsyncReset;
+    if (asynchronous) {
         graph_.addOperand(writer, expression(*state.reset)); edges.push_back("posedge");
     }
+    if (resetWriter) graph_.setAttr(writer, "firrtl.resetWriter", std::string(asynchronous ? "async" : "sync"));
     graph_.setAttr(writer, "regSymbol", driver.regSymbol); graph_.setAttr(writer, "eventEdge", edges);
     writerOrder_.assign(graph_, writer, driver.regSymbol);
     graph_.setOpSrcLocView(writer, location(range));
@@ -967,7 +969,13 @@ void Lowerer::connect(const Connection& connection) {
             }
             partType.width = static_cast<int32_t>(piece.end - at->first);
             const auto incoming = slice(part, at->first - offset, partType.width, false, connection.range);
-            piece.value = previous ? op(::wolvrix::lib::dialect::grh::op::mux, partType, {enable, incoming, piece.value}, connection.range) : incoming;
+            if (previous) {
+                piece.value = op(::wolvrix::lib::dialect::grh::op::mux, partType,
+                    {enable, incoming, piece.value}, connection.range);
+                graph_.setAttr(graph_.valueDef(piece.value), "firrtl.when", true);
+            } else {
+                piece.value = incoming;
+            }
             piece.definedGuard = connection.invalid ? 0 : semantics_.guards.disjunction(previous, connection.guard);
         }
         materializePieces();
@@ -994,6 +1002,7 @@ void Lowerer::connect(const Connection& connection) {
                 op(::wolvrix::lib::dialect::grh::op::concat, partType, priorParts, connection.range);
             part = op(::wolvrix::lib::dialect::grh::op::mux, partType,
                 {enable, part, prior}, connection.range);
+            graph_.setAttr(graph_.valueDef(part), "firrtl.when", true);
         }
         replacePieceRange(part);
         data = driver.current;
@@ -1001,6 +1010,7 @@ void Lowerer::connect(const Connection& connection) {
     if (!(staticWrite && !path.indices.empty())) {
         driver.current = wholeConnect ? data :
             op(::wolvrix::lib::dialect::grh::op::mux, fullType, {enable, data, view(current, fullType, connection.range)}, connection.range);
+        if (!wholeConnect) graph_.setAttr(graph_.valueDef(driver.current), "firrtl.when", true);
         driver.pieces = std::make_unique<DriverPieces>();
         driver.pieces->emplace(0, DriverPiece{fullType.width, view(driver.current, flatType, connection.range)});
     }
@@ -1690,7 +1700,7 @@ ModuleSignature Lowerer::run() {
             if (!driver.value) continue;
             SemanticScope scope(currentSemantic_, driver.nextSemantic);
             const auto data = adapt(expression(*declaration.state->initial, leaf.fields), logical(leaf), declaration.range);
-            stateWrite(driver, *declaration.state, expression(*declaration.state->reset), {}, data, declaration.range);
+            stateWrite(driver, *declaration.state, expression(*declaration.state->reset), {}, data, declaration.range, true);
         }
     }
     memories();

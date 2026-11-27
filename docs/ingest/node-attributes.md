@@ -64,8 +64,8 @@ dead/constant/alias/shared/fragment identities, missing roots and key bytes.
 Missing identities are diagnostic and never keep computation alive or fail a
 legal optimization. Categories overlap.
 
-[Nonsink partitioning](../transform/grhsim-transforms.md#firrtl-soft-hints)
-uses current members after simplify.
+[Compute partitioning](../transform/grhsim-transforms.md#phase-extraction-and-partitioning)
+uses the surviving SemanticTree members after optimization and phase extraction.
 
 Playground validation targets: `test_firrtl_node_attributes`,
 `test_wolvrix`. Transparency tests optimize annotated and stripped copies of

@@ -4,12 +4,12 @@ The GRHSIM dialect shares Wolvrix IR's Design, Graph, Operation, Value,
 LogicalType, use-def and JSON infrastructure with the GRH dialect.
 `include/dialect/grhsim/ops.hpp` declares its operation kinds, and
 `lib/dialect/grhsim/ops.cpp` provides one `OpDefination` subclass for each.
-`grhsim.cpu.maskedOr` belongs to GRHSIM.
 
-Conversion, unpartitioned optimizations, Event/Output extraction, activity/
-sink partitioning and the C++ emitter form the production route. The independent
-IR and its APIs have been removed. See the [simulation workflow](../grhsim.md)
-for entry points and the distinction between GRH type support and CPU execution.
+The production route converts an expanded GRH graph, extracts Event and Output,
+and partitions Compute and Commit for C++ emission. Resolve cross-module
+references and flatten the hierarchy before translation. For each GRH operation
+that consumes events at this boundary, GRHSIM uses the same name suffix and
+expresses its event condition as a `fire` operand. See the [F38 scheduling plan](../../../pdocs/firrtl-ingest/F38-grhsim-scheduling-plan.md).
 
 ## Events and independent write ports
 
@@ -23,12 +23,12 @@ the semantics before Event partitions exist.
 
 | Operation | Ordered operands | Result |
 | --- | --- | --- |
-| `grhsim.write` | fire, enable, data | none |
-| `grhsim.writeMask` | fire, enable, data, mask | none |
-| `grhsim.writeArray` | fire, enable, index0 … indexK-1, data | none |
-| `grhsim.writeArrayMask` | fire, enable, index0 … indexK-1, data, mask | none |
-| `grhsim.fill` | fire, enable, data | none |
-| `grhsim.latchWrite` | enable, data, mask | none |
+| `grhsim.registerWritePort` | fire, enable, data | none |
+| `grhsim.registerWriteMaskPort` | fire, enable, data, mask | none |
+| `grhsim.registerWriteArrayPort` | fire, enable, index0 … indexK-1, data | none |
+| `grhsim.registerWriteArrayMaskPort` | fire, enable, index0 … indexK-1, data, mask | none |
+| `grhsim.registerFillPort` | fire, enable, data | none |
+| `grhsim.latchWritePort` | enable, data, mask | none |
 
 Clocked writes reference the original register through `regSymbol`; latch
 writes use `latchSymbol`. Every writer has a unique nonnegative `writerOrder`
@@ -46,17 +46,16 @@ changing the state or source type. State reads and declarations remain GRH ops.
 
 ```text
 Before:
-  registerWritePort @q(enable, data, clk) {eventEdge=[posedge]}
-After grhsim-dialect-translate, still without partitions:
+  grh.registerWritePort @q(enable, data, clk) {eventEdge=[posedge]}
+After grh-to-grhsim, still without partitions:
   fire = grhsim.edgeDetect(clk) {
       edge=posedge, prevInit=1'h0,
       sampleScope=event-round, historyUpdate=unconditional
   }
-  grhsim.write @q(fire, enable, data) {writerOrder=0}
+  grhsim.registerWritePort @q(fire, enable, data) {writerOrder=0}
 ```
 
-The base GRH write/call contracts keep their raw event operands. They do not gain
-TriggerSpec, pulse mode or simulation phase attributes.
+The base GRH write/call contracts keep their raw event operands.
 
 ## Tasks, functions and DPI
 
@@ -64,7 +63,7 @@ TriggerSpec, pulse mode or simulation phase attributes.
 | --- | --- | --- |
 | `grhsim.systemTask` | fire, callCond, arguments; no result | name, procKind, hasTiming, eventDriven |
 | `grhsim.systemFunction` | arguments; one original typed result | name, effect; sampleId/sampleScope for non-pure functions |
-| `grhsim.dpiCall` | fire, callCond, input arguments, inout inputs; return, output arguments, inout outputs | targetImportSymbol, procKind, hasTiming, eventDriven |
+| `grhsim.dpicCall` | fire, callCond, input arguments, inout inputs; return, output arguments, inout outputs | targetImportSymbol, procKind, hasTiming, eventDriven |
 
 Arguments/results within each DPI direction retain their import declaration
 order. A return precedes output results. Counts, kind, scalar width and
@@ -79,7 +78,7 @@ present, it supplies the logical first formatting argument; all operands after
 empty format from a task with no formatting argument. The ordinary String
 operand form remains valid, including dynamic and aliased formats.
 
-`grhsim-dialect-translate` extracts only a direct scalar String `constant` in that first
+`grh-to-grhsim` extracts only a direct scalar String `constant` in that first
 argument position. Base GRH and SV emission retain the original representation:
 
 ```text
@@ -88,7 +87,7 @@ Before (base GRH):
   systemTask(enable, fmt, value, clk) {
       name=write, firrtl.effectKind=printf, eventEdge=[posedge]
   }
-After grhsim-dialect-translate:
+After grh-to-grhsim:
   grhsim.systemTask(fire, enable, value) {
       name=write, firrtl.effectKind=printf,
       grhsim.literalFormat="value=%0d\\n", ...
@@ -104,108 +103,49 @@ keep their original arguments.
 Known pure system functions can fold/CSE. Random functions have `effect=random`;
 other non-pure functions have `effect=external`. Explicit `hasSideEffects=true`
 prevents a normally pure function from being treated as pure. Non-pure functions
-retain their sample identity/scope and cannot be removed or merged as ordinary
-computation. Monitor/strobe are converted here; their Output extraction/history
-construction belongs to the later split pass.
+retain their sample identity and scope across partitioning.
 
-## Output histories and effect boundaries
+## Deferred tasks and effect boundaries
 
-`grhsim.historyWrite(data)` has one operand, no result and History effect. It
-requires `regSymbol` referring to a shared GRH register declaration with
-`grhsim.history=output-end`, plus `grhsim.outputEnd=true`. Data and declaration
-must have the same complete LogicalType. The op belongs to `[output]`, cannot
-be cloned/CSE'd, and has no ordinary fire/enable or writerOrder. Each history
-has exactly one history-write and cannot have an ordinary General writer.
+`$monitor` and `$strobe` use `grhsim.systemTask`. An actual monitor call
+registers the active monitor. Each strobe call enqueues a request for Output.
+Compute publishes the displayed operands, and Output reads their final values
+after convergence. The per-instance system state retains the active monitor,
+any pending report, and the ordered strobe requests.
 
-`split-event-and-output` creates these histories for free monitor/strobe
-tasks. A change in the original callCond or arguments enables the task when its
-original callCond is true. Logic uses case-inequality (so X/Z changes count);
-Real/String use their defined inequality. History registers initialize to typed
-zero/empty, and all writes commit together after all Output observations.
-
-For `monitor(1, q)`, a simplified result is:
-
-```text
-shared: @previousCond : bit = 0; @previousQ : type(q) = 0
-[output]:
-    oldCond = read @previousCond
-    oldQ = read @previousQ
-    changed = caseNe(1, oldCond) | caseNe(q, oldQ)
-    grhsim.systemTask(1, 1 && changed, q) {name=monitor, grhsim.timeslot=change, ...}
-    grhsim.historyWrite(1) {regSymbol=previousCond, grhsim.outputEnd=true}
-    grhsim.historyWrite(q) {regSymbol=previousQ, grhsim.outputEnd=true}
-```
-
-Event-driven monitor/strobe instead carry `grhsim.timeslot=event`. Their fire
-is accumulated across every Event round in an eval; Output observes the sticky
-trigger even if the last round's pulse is zero. Output-end writes never enter
-the General convergence loop.
-
-General external effects carry unique nonnegative `grhsim.effectOrder` after
-extraction, preserving causal call order independently of pure-op placement.
-An effectful result used by Event/Output is marked `grhsim.sampleBoundary=true`
-on its General producer and consumed as a held sample. Pure/read cones are
-extracted separately; an original DPI/random operation is not duplicated.
-`grhsim.effectPolicy=single-original-call` graph metadata records this explicit
-policy. One frozen legacy fixture duplicates a DPI call in Output; current
-emission deliberately retains the single original call site. See the
-[implementation overview](../../../pdocs/grhsim.md) for phase and call semantics.
-
-## Optimization operations
-
-`grhsim.bitSelect(mask, whenSet, whenClear)` selects each bit separately:
-`(mask & whenSet) | (~mask & whenClear)`. All operands and the result have the
-same complete scalar TwoState Logic type, currently 1–64 bits. This is distinct
-from a whole-value mux.
-
-`grhsim.prioritySelect(c0 … cN-1, a0 … aN-1, default)` chooses the first true
-condition, or default. N is 3–64. Conditions are unsigned scalar TwoState bits;
-arms/results are scalar TwoState Logic of 1–64 bits, with the existing mux
-normalization of a selected arm to its result type. Simplify only folds mux
-chains whose link/result types and visibility permit this replacement.
-
-`grhsim.cpu.maskedOr(mask, dataArray)` ORs every selected array element. For N
-terms of W bits, mask is scalar width N, data has width N×W and shape `[N]`.
-The `views` form uses explicit `(maskOperand, maskBit, dataOperand, dataLow)`
-tuples referencing ordinary GRH values. Every offset is checked; the operation
-does not contain a separate computation graph. Operands/results use TwoState
-Logic. These operations are owned by their dialects, not base GRH.
+Compute retains external calls in execution order. Event and Output can read
+previously published call results as held samples. The Compute producer owns
+the actual call. Pure bitwise selection, prioritized selection and masked OR
+use GRH bitwise operations, muxes and slices.
 
 ## Graph stages and validity
 
-`grhsim-dialect-translate` records the selected `grhsim.logicDomain`. The converted graph
+`grh-to-grhsim` records the selected `grhsim.logicDomain`. The converted graph
 has explicit state types/InitSpec, no raw write/call ops, no hierarchy and
 **no `grhsim.partition` attributes**. Optimizations preserve this.
 
-GRH discovers dialects from their registered op kinds. The GRH verifier checks
-graph structure and op contracts, including each registered op's local
-verifier. The simulation pipeline checks its own execution invariants.
-It derives its resume point from the logic-domain, effect-policy and partition
-configuration metadata produced by the passes.
+Wolvrix IR discovers dialects from their registered op kinds. Its verifier
+checks graph structure and each operation's local contract. The simulation
+pipeline validates its phase boundaries and dependencies.
 
 The split/partition passes assign string-vector `grhsim.partition` owner paths:
 
 | Stage | Complete executable owner paths |
 | --- | --- |
 | `converted` | none |
-| `event-output-split` | `[general]`, `[event]`, `[output]` |
-| `nonsink-sink-split` | General becomes `[general,nonsink|small-sink|large-sink]` |
-| `nonsink-partitioned` | nonsink becomes `[general,nonsink,supernodeKey,nodeKey]` |
-| `sink-partitioned` | sinks become `[general,small-sink|large-sink,groupKey]` |
+| `event-output-split` | `[compute]`, `[event]`, `[output]` |
+| `compute-commit-split` | Design state writes move from `[compute]` to `[commit]`. |
+| `compute-partitioned` | Compute ops gain `[compute,supernodeKey,nodeKey]`, and the graph records the SuperNode order. |
+| `commit-partitioned` | `partition-commit` publishes ordered Commit blocks in the transformation session. |
 
-Event/Output remain single leaves. Shared declarations remain outside ownership.
-Every executable op has exactly one complete leaf owner; a parent container
-cannot directly own ops. Detectors belong to Event, ordinary effects to General
-nonsink, timeslot/history operations to Output. Pure/read dependencies do not
-cross Event/General/Output; explicit Event pulses and held General samples are
-the checked exceptions. Sink-private computations cannot escape their owner.
-Operation, leaf and supernode dependency graphs include effect-order arcs and
-must be acyclic. Top outputs/inout bindings refer to extracted Output values,
-raw inputs, Event pulses or marked held samples.
+Event and Output each form a single owner. Design state declarations and DPI
+imports remain shared. Every executable op belongs to one owner. Event provides
+edge pulses, Compute provides ordinary values and held samples, and Commit
+consumes its pre-commit operands. Output executes delayed effects using the
+final Compute values. Same-phase dependency graphs include effect-order arcs
+and must be acyclic.
 
-separately. Bare IDs and SymbolIds are not durable keys across freeze/load.
-Owner key strings are stored facts and survive symbol renaming; resolved IDs
-are valid only for the current instance/top/revision. Store/load preserves graph
-stages, types, configuration and attributes; SinkSchedule is rebuilt by
-`partition-sink`. See [transforms](../transform/grhsim-transforms.md) for
-pass options, checkpoint reruns and the schedule API.
+Store/load preserves string owner paths, types and graph attributes. The
+resolved operation IDs in a Commit schedule belong to the current graph
+instance and revision. Run `partition-commit` after loading a partitioned
+graph to get a schedule for that instance.

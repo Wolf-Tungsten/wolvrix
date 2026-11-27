@@ -12,79 +12,58 @@ The playground's `scripts/grhsim_flow.py` owns the shared flow used by XS,
 HDLBits, bugcases and checkpoint re-emission. The XS frontend first resolves
 hierarchy, recovers aggregate reads/writes, normalizes writes, flattens,
 eliminates combinational loops, verifies and simplifies ordinary GRH.
-The simulation stages then operate on that same design:
+The simulation stages operate on the same Wolvrix IR design after the ordinary
+GRH optimizations.
 
 | Step | Result |
 | --- | --- |
-| `grhsim-dialect-translate` | Explicit logic domain, edge detectors and simulation writers/calls; no partitions |
-| `dead-code-elim` → `expr-opt` → `used-bits` → `split-nodes` → `dead-code-elim` → `constant-analysis` → `dead-code-elim` → `alias-analysis` → `pattern-detect` → `common-expr` → `dead-code-elim` | GSIM-aligned ordinary-GRH liveness, expression cleanup, used-bit narrowing, scalar splitting, constant propagation, aliasing, pattern detection and common-expression sharing before `grhsim-dialect-translate`; declaration anchors are off by default |
-| `split-event-and-output` | Event, General and Output owners |
-| `split-nonsink-and-sink` | General becomes NonSink, SmallSink and LargeSink |
-| `partition-nonsink` | Activity partitions and complete leaf owners |
-| `partition-sink` | Ordered sink groups/runs and a typed `SinkSchedule` in the session |
+| `grh-to-grhsim` | Explicit edge detectors and same-named simulation writers and calls |
+| `split-event-output` | Event and Output dependency cones, with surviving Compute owners |
+| `split-compute-commit` | Design-state writes owned by Commit |
+| `partition-compute` | SemanticTree Nodes, a SuperNode DAG and its execution order |
+| `partition-commit` | Globally prioritized writer blocks in the session's `CommitSchedule` |
 | `emit_grhsim_cpu_st_cpp` | C++ sources, header, Makefile and manifest |
 
-Pass options and their contracts are specified in [GrhSIM transforms](transform/grhsim-transforms.md).
-Work limits control activity partitions; function line limits control emitted
-C++ functions. Nonsink `firrtl-nodes=off|prefer|auto` consumes current op
-associations as optional hints (default off); `cost-model=bytes` and leaf
-fusion are separate experiments.
+See [GRHSIM transforms](transform/grhsim-transforms.md) for pass options.
 
 ## Python and checkpoints
 
-Simulation uses an ordinary `design` session key and `Session.run_pass`.
-For a completed checkpoint:
+Simulation uses an ordinary design session key. Load a completed graph and
+rebuild its revision-local Commit schedule before emission.
 
 ```python
 import wolvrix
 
 with wolvrix.Session() as session:
     session.read_json_file("ptmp/model.json", out_design="design.main")
-    # Use the checkpoint's stored sink configuration when rebuilding its schedule.
-    info = session.graph_metadata(design="design.main", top="top")
-    guard = int(info["metadata"]["grhsim.sinkConfig"])
-    session.run_pass("partition-sink", design="design.main", top="top",
-                     enable_guard_min_size=guard)
+    session.run_pass("partition-commit", design="design.main", top="top")
     session.emit_grhsim_cpu_st_cpp(design="design.main", top=["top"],
-                                 output="ptmp/model", max_function_lines=1024)
+                                  output="ptmp/model", max_function_lines=1024)
 ```
 
-An earlier checkpoint resumes the remaining stages through the shared flow.
-`make reemit_grhsim` is the supported playground entry for this operation.
-
-Each completed stage uses Wolvrix IR JSON. Types, InitSpec, declaration and
-generate metadata, owner paths, and partition configuration survive store and
-load. Loading or cloning creates a new design instance. Rebuild SinkSchedule
-in that session before emission and after mutations that invalidate it.
-Graph-local IDs and SemanticTree node IDs reference entities in the current
-Graph. [Wolvrix IR JSON specification](grh/grh-json-spec.md)
-
-The removed Python APIs are `lower_grhsim`, `run_grhsim_pass`,
-`run_grhsim_pipeline`, `load_grhsim`, `store_grhsim` and
-`list_grhsim_passes`; there is no `grhsim-model` session category. Diagnostics
-may read frozen historical records, but those records cannot execute through
-the current compiler.
+Use `make reemit_grhsim` to resume earlier checkpoints and emit. JSON preserves
+ownership and Compute order, and the session resolves current graph IDs.
+[Wolvrix IR JSON specification](grh/grh-json-spec.md)
 
 ## Execution and supported boundaries
 
-An eval captures inputs once, iterates Event → General → LargeSink → Publish
-to convergence, then computes Output once. The default limit is 100000
-rounds; exceeding it fails the eval. Small states use current/next storage.
-Large-state fire, enable, indices, data and masks are sampled before ordered
-in-place commits. Output histories commit after all output observations.
-This preserves old-value reads and overlapping writer precedence. See the
-[emitter specification](emit/grhsim-cpu-st-cpp.md) for the six phases, ABI,
-function splitting and diagnostics.
+Each eval captures inputs once, iterates Event → Compute → Commit while
+Commit requests another round, then publishes Output once. Every writer reads
+its pre-commit operands. Scalar writes activate readers on a change at each
+write. Valid array writes activate all readers of that array. The next round
+sees the state after all priority blocks finish. Monitor reports and strobe
+requests use the converged boundary values in Output.
+[Emitter specification](emit/grhsim-cpu-st-cpp.md)
 
 | Area | Supported contract and rejection boundary |
 | --- | --- |
-| Logic types | GRH/JSON and transforms represent TwoState/FourState, signedness and multidimensional shape. The CPU emitter requires explicit TwoState Logic and rejects FourState rather than projecting it silently. `grhsim-dialect-translate` performs the selected projection. |
+| Logic types | GRH/JSON and transforms represent TwoState/FourState, signedness and multidimensional shape. The CPU emitter requires explicit TwoState Logic and rejects FourState rather than projecting it silently. `grh-to-grhsim` performs the selected projection. |
 | Arrays | Width is total width; shape is outermost-first. `arrayCreate(a,b)` puts a at element 0/low bits, unlike `concat(a,b)`. Full, partial and dynamic access, masked/whole/fill writes and alias-safe snapshots follow the GRH contracts. Invalid shape, domain mismatch, overflowing geometry and unequal-width assign are rejected. |
 | Host ABI | Little-endian Clang with `_BitInt` support; Logic up to 64 bits uses integer containers, wider leaves use native unsigned `_BitInt` with width masking. Arrays use caller-owned nested storage; ABI/helper boundaries use explicit buffers. Real/String are scalar `double`/`std::string`. |
-| Calls and tasks | Guarded DPI input/output/inout and held results, original effect order, monitor/strobe history, supported formatting/file tasks and finish/error behavior are executed. A live unsupported system function/task fails emission; runtime random supports the no-argument scalar `$random` form up to 32 bits with one held sample per eval. |
+| Calls and tasks | Guarded DPI input/output/inout and held results, original effect order, deferred monitor/strobe output, supported formatting/file tasks and finish/error behavior are executed. A live unsupported system function/task fails emission; runtime random supports the no-argument scalar `$random` form up to 32 bits with one held sample per eval. |
 | Initialization | Constant/fill/readmem/random InitSpec, first eval and repeated init are covered. Unsupported timed initial behavior or invalid file/initialization contracts fail; this is not a full SystemVerilog time-wheel simulator. |
 | Effects | One original call is retained; Event/Output consume held samples. The 18 frozen DPI differences approved during migration remain explicit exceptions, with no general exemption for changed arguments, triggers or results. |
-| Partition/session | Each executable op has one complete owner; data/effect DAGs and writer order are checked. Wrong instance/top/revision/configuration or malformed owners reject reuse. |
+| Partition/session | Each executable op has one complete owner; data/effect DAGs and writer order are checked. Wrong instance/top/revision or malformed owners reject reuse. |
 | Function budgets | Every generated function includes scaffolding in the actual line budget. Locals crossing chunks use the source function's chunkFrame; changing the budget cannot change graph owners or writer ordering. An unsatisfiable budget fails before publishing output. |
 | Observability | Declared FST values, phase/supernode profiles and optional native execution counters retain graph/source identity. Native counts price surviving final-graph operations; unavailable original packed members remain unpriced. |
 
@@ -117,8 +96,7 @@ compile commands, core/binding symbols and optionally a generated model.
 uses the `grhsim` route directly; retired optimization options fail
 explicitly, including when set to zero or an empty string.
 
-The [implementation overview](../../pdocs/grhsim.md)
-describes all six phases, transform passes, dialect operations and emitter layout. The
-[retired documentation](history/grhsim-ir/overview.md) records the old design;
-it does not define current APIs or production behavior. S9 array optimization
-starts from the accepted R7/R8 version and is a separate task.
+The [implementation and performance record](../../pdocs/grhsim.md) links the
+five-phase flow to its F38 validation and preserves earlier performance data.
+The [migration archive](history/grhsim-ir/overview.md) describes the earlier
+independent simulation IR.

@@ -35,7 +35,7 @@ zero. The graph records `firrtl.initPolicy` independently of `firrtl.invalidPoli
 A regreset's reset value is not its simulation initial value. Invalidation and
 out-of-bounds reads follow invalidPolicy; out-of-bounds writes do nothing.
 Initial GRH values and state retain FourState regardless of either choice.
-The existing `grhsim-dialect-translate` pass performs its explicit TwoState projection,
+The existing `grh-to-grhsim` pass performs its explicit TwoState projection,
 where X becomes zero. These FIRRTL options do not modify SV input behavior.
 
 The XiangShan FIRRTL pipeline runs `remove-singleton-state-axis` after

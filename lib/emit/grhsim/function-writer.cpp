@@ -8,11 +8,17 @@ namespace wolvrix::lib::emit::grhsim_detail {
 
 Code Code::line(std::string text, bool terminal) {
     if (text.find('\n') != std::string::npos) throw std::invalid_argument("C++ statement contains a newline");
-    return {std::move(text), {}, false, terminal, {}, {}, {}};
+    return {std::move(text), {}, false, terminal, {}, {}, {}, {}};
 }
 Code Code::block(std::string header, std::vector<Code> body) {
     if (header.find('\n') != std::string::npos) throw std::invalid_argument("C++ scope contains a newline");
-    return {std::move(header), std::move(body), true, false, {}, {}, {}};
+    return {std::move(header), std::move(body), true, false, {}, {}, {}, {}};
+}
+Code Code::doWhile(std::vector<Code> body, std::string condition) {
+    if (condition.find('\n') != std::string::npos) throw std::invalid_argument("C++ condition contains a newline");
+    auto code = block("do", std::move(body));
+    code.suffix = " while (" + std::move(condition) + ");";
+    return code;
 }
 Code Code::commented(Code code, std::string comment) {
     code.comment = std::move(comment);
@@ -140,18 +146,20 @@ void render(const std::vector<Code>& body, std::string& output, std::size_t inde
             inlineComment(statement.comment) + "\n";
         if (statement.scope) {
             render(statement.body, output, indent + 4, names, helper, returnsValue, returnControl);
-            output += std::string(indent, ' ') + "}\n";
+            output += std::string(indent, ' ') + "}" + replace(statement.suffix, names) + "\n";
         }
     }
 }
 void references(const Code& statement, const LocalIndex& locals,
                 std::set<std::string>& result) {
-    placeholders(statement.text, [&](std::string_view name, std::size_t, std::size_t) {
+    const auto localUse = [&](std::string_view name, std::size_t, std::size_t) {
         const auto found = locals.find(name);
         if (found == locals.end()) return false;
         result.insert(found->first);
         return true;
-    });
+    };
+    placeholders(statement.text, localUse);
+    placeholders(statement.suffix, localUse);
     for (const auto& child : statement.body) references(child, locals, result);
 }
 void references(const std::vector<Code>& body, const LocalIndex& locals,
@@ -322,7 +330,8 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
                     if (returnsValue) source.locals.push_back({source.result, "chunk_result"});
                     returnControl = true;
                 }
-                const bool repeated = parts[index].repeated || scope.text.starts_with("for (") || scope.text.starts_with("while (");
+                const bool repeated = parts[index].repeated || scope.text == "do" ||
+                    scope.text.starts_with("for (") || scope.text.starts_with("while (");
                 std::vector<Code> inner = std::move(scope.body);
                 auto sourceOperations = parts[index].sourceOperations;
                 sourceOperations.insert(scope.sourceOperations.begin(), scope.sourceOperations.end());
@@ -384,17 +393,12 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
     // state object.  A frame is present only when liveness (or chunk return
     // control) found state that must survive a helper call.
     const bool hasFrame = !shared.empty();
-    ValueStructLayout layout;
     if (hasFrame) {
         std::vector<Local> fields;
         for (const auto& local : source.locals) if (shared.contains(local.name))
             fields.push_back(local);
-        layout = source.readableFrame ? writeDirectValueLayout(frameType, fields) : writeValueLayout(frameType, fields);
-        result.frameDeclaration = std::move(layout.declaration);
-        // Only physical references are needed after the declaration is written.
-        std::vector<Local>().swap(layout.physicalFields);
+        result.frameDeclaration = writeValueStruct(frameType, fields);
     }
-    std::vector<ValueStructLayout> localLayouts(parts.size());
     std::vector<std::string> localInstances(parts.size());
     for (std::size_t i = 0; i < parts.size(); ++i) if (!localFrameRefs[i].empty()) {
         std::vector<Local> fields;
@@ -405,10 +409,7 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
         fields.reserve(indices.size());
         for (const auto index : indices) fields.push_back(source.locals[index]);
         const auto type = "localFrame_" + parts[i].name;
-        auto& localLayout = localLayouts[i];
-        localLayout = source.readableFrame ? writeDirectValueLayout(type, fields) : writeValueLayout(type, fields);
-        result.frameDeclaration += localLayout.declaration;
-        std::vector<Local>().swap(localLayout.physicalFields);
+        result.frameDeclaration += writeValueStruct(type, fields);
         auto& instance = localInstances[i];
         instance = "localFrame";
         while (localIndex.contains(instance)) instance += '_';
@@ -452,7 +453,7 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
         Replacements names;
         for (const auto index : sharedParameters) if (i == 0) {
             const auto& local = source.locals[index];
-            const auto reference = "chunkFrame." + layout.references.at(local.name);
+            const auto reference = "chunkFrame." + local.name;
             // A helper-only parameter still occurs in this root's frame setup.
             // Include that emitted reference even without a root body use.
             names[local.name] = reference;
@@ -463,8 +464,8 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
         std::sort(usedLocals.begin(), usedLocals.end());
         for (const auto index : usedLocals) {
             const auto& local = source.locals[index];
-            names[local.name] = shared.contains(local.name) ? "chunkFrame." + layout.references.at(local.name) :
-                localFrameRefs[i].contains(local.name) ? localInstances[i] + "." + localLayouts[i].references.at(local.name) : local.name;
+            names[local.name] = shared.contains(local.name) ? "chunkFrame." + local.name :
+                localFrameRefs[i].contains(local.name) ? localInstances[i] + "." + local.name : local.name;
             if (!shared.contains(local.name) && !localFrameRefs[i].contains(local.name) && !local.parameter)
                 function.definition += "    " + local.type + " " + local.name +
                     (!source.zeroInitializeLocals && local.initializer == "{}" ? "" : local.initializer) +
@@ -472,7 +473,7 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
         }
         std::set<std::string> controls;
         controlReferences(part.body, i != 0, returnsValue, returnControl, controls);
-        for (const auto& name : controls) names[name] = "chunkFrame." + layout.references.at(name);
+        for (const auto& name : controls) names[name] = "chunkFrame." + name;
         for (const auto& [name, reference] : names)
             function.localTypes.emplace(name, source.locals[localIndex.at(name)].type);
         render(part.body, function.definition, 4, names, i != 0, returnsValue, returnControl);
@@ -508,37 +509,6 @@ std::string writeValueStruct(std::string_view name, const std::vector<Local>& fi
             (field.initializer == "{}" ? "" : field.initializer) +
             ";" + inlineComment(field.comment) + "\n";
     return result + "    };\n";
-}
-
-ValueStructLayout writeValueLayout(std::string_view name, const std::vector<Local>& fields) {
-    ValueStructLayout result;
-    if (fields.size() <= 1024) {
-        return writeDirectValueLayout(name, fields);
-    }
-    struct Group { std::string type, name; std::size_t count = 0; };
-    std::map<std::string, std::size_t> indices;
-    std::vector<Group> groups;
-    std::set<std::string> names;
-    for (const auto& field : fields) names.insert(field.name);
-    std::vector<Local> declarations;
-    for (const auto& field : fields) {
-        if (field.initializer != "{}" || field.name == "chunk_returned" || field.name == "chunk_result") {
-            declarations.push_back(field); result.references.emplace(field.name, field.name); continue;
-        }
-        const auto [it, fresh] = indices.emplace(field.type, groups.size());
-        if (fresh) {
-            auto member = "cells_" + std::to_string(groups.size());
-            while (names.contains(member)) member += '_';
-            names.insert(member); groups.push_back({field.type, std::move(member)});
-        }
-        auto& group = groups[it->second];
-        result.references.emplace(field.name, group.name + '[' + std::to_string(group.count++) + ']');
-    }
-    for (const auto& group : groups)
-        declarations.push_back({"std::array<" + group.type + "," + std::to_string(group.count) + ">", group.name});
-    result.declaration = writeValueStruct(name, declarations);
-    result.physicalFields = std::move(declarations);
-    return result;
 }
 
 ValueStructLayout writeDirectValueLayout(std::string_view name, const std::vector<Local>& fields) {

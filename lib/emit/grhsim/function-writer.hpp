@@ -22,8 +22,10 @@ struct Code {
     std::string sourceOperation;
     // Operations folded into this statement still belong to its split helper.
     std::vector<std::string> sourceOperations;
+    std::string suffix;
     static Code line(std::string text, bool terminal = false);
     static Code block(std::string header, std::vector<Code> body);
+    static Code doWhile(std::vector<Code> body, std::string condition);
     // Documentation stays attached to the statement and does not affect its
     // line cost, local references, or extraction boundaries.
     static Code commented(Code code, std::string comment);
@@ -49,13 +51,7 @@ struct ValueStructLayout {
     std::vector<Local> physicalFields;
 };
 
-// Large frames use typed arrays instead of millions of distinct C++ members.
-// Explicit initializers keep their own member and initialization.
-ValueStructLayout writeValueLayout(std::string_view name, const std::vector<Local>& fields);
-
-// Named stores are part of the generated model ABI. Keep every semantic field
-// as a direct member so store layout remains inspectable and independent from
-// the spill layout used by chunk frames.
+// Named stores expose each semantic field as a direct member.
 ValueStructLayout writeDirectValueLayout(std::string_view name, const std::vector<Local>& fields);
 
 struct Function {
@@ -69,7 +65,6 @@ struct Function {
     // including across guarded chunks. Explicit initializers still apply.
     bool zeroInitializeLocals = true;
     std::string comment;
-    bool readableFrame = false;
     // The producer guarantees that private numeric local addresses never escape
     // their executing part. Single-part declaration spills may then use a local
     // aggregate; shared/repeated locals retain the source-function lifetime.

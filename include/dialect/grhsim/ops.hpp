@@ -10,19 +10,15 @@ namespace wolvrix::lib::dialect::grhsim {
 
 namespace op {
 inline constexpr auto edgeDetect = static_cast<core::OperationKind>(0x10000);
-inline constexpr auto write = static_cast<core::OperationKind>(0x10001);
-inline constexpr auto writeMask = static_cast<core::OperationKind>(0x10002);
-inline constexpr auto writeArray = static_cast<core::OperationKind>(0x10003);
-inline constexpr auto writeArrayMask = static_cast<core::OperationKind>(0x10004);
-inline constexpr auto fill = static_cast<core::OperationKind>(0x10005);
-inline constexpr auto latchWrite = static_cast<core::OperationKind>(0x10006);
+inline constexpr auto registerWritePort = static_cast<core::OperationKind>(0x10001);
+inline constexpr auto registerWriteMaskPort = static_cast<core::OperationKind>(0x10002);
+inline constexpr auto registerWriteArrayPort = static_cast<core::OperationKind>(0x10003);
+inline constexpr auto registerWriteArrayMaskPort = static_cast<core::OperationKind>(0x10004);
+inline constexpr auto registerFillPort = static_cast<core::OperationKind>(0x10005);
+inline constexpr auto latchWritePort = static_cast<core::OperationKind>(0x10006);
 inline constexpr auto systemTask = static_cast<core::OperationKind>(0x10007);
 inline constexpr auto systemFunction = static_cast<core::OperationKind>(0x10008);
-inline constexpr auto dpiCall = static_cast<core::OperationKind>(0x10009);
-inline constexpr auto bitSelect = static_cast<core::OperationKind>(0x1000a);
-inline constexpr auto prioritySelect = static_cast<core::OperationKind>(0x1000b);
-inline constexpr auto historyWrite = static_cast<core::OperationKind>(0x1000c);
-inline constexpr auto maskedOr = static_cast<core::OperationKind>(0x20000);
+inline constexpr auto dpicCall = static_cast<core::OperationKind>(0x10009);
 } // namespace op
 
 inline constexpr std::string_view kLiteralFormat = "grhsim.literalFormat";

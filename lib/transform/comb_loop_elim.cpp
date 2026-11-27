@@ -1,7 +1,10 @@
 #include "transform/comb_loop_elim.hpp"
+#include "core/detail/rewrite_provenance.hpp"
+#include "dialect/grh/ops.hpp"
+#include "input_validation.hpp"
 
-#include "core/comb_array_update.hpp"
-#include "core/grh.hpp"
+#include "dialect/grh/comb_array_update.hpp"
+#include "core/wolvrix.hpp"
 #include "core/transform.hpp"
 #include "constant_index.hpp"
 #include "transform/node_evolution.hpp"
@@ -33,15 +36,15 @@ namespace wolvrix::lib::transform
 
     namespace
     {
-        using wolvrix::lib::grh::Graph;
-        using wolvrix::lib::grh::Operation;
-        using wolvrix::lib::grh::OperationId;
-        using wolvrix::lib::grh::OperationIdHash;
-        using wolvrix::lib::grh::OperationKind;
-        using wolvrix::lib::grh::SrcLoc;
-        using wolvrix::lib::grh::Value;
-        using wolvrix::lib::grh::ValueId;
-        using wolvrix::lib::grh::ValueIdHash;
+        using wolvrix::lib::core::Graph;
+        using wolvrix::lib::core::Operation;
+        using wolvrix::lib::core::OperationId;
+        using wolvrix::lib::core::OperationIdHash;
+        using wolvrix::lib::core::OperationKind;
+        using wolvrix::lib::core::SrcLoc;
+        using wolvrix::lib::core::Value;
+        using wolvrix::lib::core::ValueId;
+        using wolvrix::lib::core::ValueIdHash;
 
         // CSR successor graph over live values, keyed by ValueId.index slots
         // (1-based within one graph; identical per-value edge order to the
@@ -90,7 +93,7 @@ namespace wolvrix::lib::transform
                 for (const auto value : loop.loopValues)
                 {
                     const auto ids = graph.valueSemanticIds(value);
-                    anchors_.emplace_back(value, std::vector<wolvrix::lib::grh::SemanticId>(ids.begin(), ids.end()));
+                    anchors_.emplace_back(value, std::vector<wolvrix::lib::core::SemanticId>(ids.begin(), ids.end()));
                     for (const auto& use : graph.semanticBoundaryUsesForValue(value)) preserveReferences(use.target);
                 }
             }
@@ -132,15 +135,15 @@ namespace wolvrix::lib::transform
                 return operation;
             }
 
-            ValueId createValue(int32_t width, bool isSigned, wolvrix::lib::grh::ValueType type,
-                                std::span<const int64_t> shape, wolvrix::lib::grh::LogicDomain domain)
+            ValueId createValue(int32_t width, bool isSigned, wolvrix::lib::core::ValueType type,
+                                std::span<const int64_t> shape, wolvrix::lib::core::LogicDomain domain)
             {
                 const auto value = graph_.createValue(width, isSigned, type, shape, domain);
                 values_.push_back(value);
                 return value;
             }
 
-            void externalUse(wolvrix::lib::grh::ValueUser user, ValueId original)
+            void externalUse(wolvrix::lib::core::ValueUser user, ValueId original)
             {
                 externalUsers_.emplace_back(user, original);
             }
@@ -178,7 +181,7 @@ namespace wolvrix::lib::transform
             std::span<const ValueId> createdValues() const { return values_; }
 
         private:
-            void preserveReferences(wolvrix::lib::grh::SemanticId target)
+            void preserveReferences(wolvrix::lib::core::SemanticId target)
             {
                 if (!references_.contains(target)) references_.emplace(target, graph_.semanticBoundaryUsesForNode(target));
             }
@@ -186,12 +189,12 @@ namespace wolvrix::lib::transform
             std::vector<Operation> originals_;
             std::vector<OperationId> operations_;
             std::vector<ValueId> values_, bindingSources_, bindingTargets_;
-            std::vector<std::pair<ValueId, std::vector<wolvrix::lib::grh::SemanticId>>> anchors_;
-            std::vector<std::pair<wolvrix::lib::grh::ValueUser, ValueId>> externalUsers_;
-            std::vector<wolvrix::lib::grh::Port> inputPorts_, outputPorts_;
-            std::vector<wolvrix::lib::grh::InoutPort> inoutPorts_;
-            std::unordered_map<wolvrix::lib::grh::SemanticId,
-                std::vector<wolvrix::lib::grh::SemanticBoundaryUse>> references_;
+            std::vector<std::pair<ValueId, std::vector<wolvrix::lib::core::SemanticId>>> anchors_;
+            std::vector<std::pair<wolvrix::lib::core::ValueUser, ValueId>> externalUsers_;
+            std::vector<wolvrix::lib::core::Port> inputPorts_, outputPorts_;
+            std::vector<wolvrix::lib::core::InoutPort> inoutPorts_;
+            std::unordered_map<wolvrix::lib::core::SemanticId,
+                std::vector<wolvrix::lib::core::SemanticBoundaryUse>> references_;
             bool committed_ = false, bindingsRemapped_ = false;
         };
 
@@ -222,7 +225,7 @@ namespace wolvrix::lib::transform
             std::string graphName;
             ValueId sourceValue = ValueId::invalid();
             OperationId sourceOperation = OperationId::invalid();
-            std::vector<wolvrix::lib::grh::SemanticId> sourceSemantics;
+            std::vector<wolvrix::lib::core::SemanticId> sourceSemantics;
             ValueId fragmentValue = ValueId::invalid();
             BitRange range;
         };
@@ -274,11 +277,11 @@ namespace wolvrix::lib::transform
         {
             switch (kind)
             {
-            case OperationKind::kConstant:
-            case OperationKind::kRegisterReadPort:
-            case OperationKind::kRegisterReadArrayPort:
-            case OperationKind::kLatchReadPort:
-            case OperationKind::kDpicCall:
+            case ::wolvrix::lib::dialect::grh::op::constant:
+            case ::wolvrix::lib::dialect::grh::op::registerReadPort:
+            case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::latchReadPort:
+            case ::wolvrix::lib::dialect::grh::op::dpicCall:
                 return true;
             default:
                 return false;
@@ -288,21 +291,21 @@ namespace wolvrix::lib::transform
         // stage-07: ops without a bit-level copy map are rewritten
         // monolithically when splitting a false loop — the result stays one
         // whole fragment (no cut points) and operands are reassembled as full
-        // views. kRegisterReadArrayPort joins here (not via boundary skip): a
+        // views. grh.registerReadArrayPort joins here (not via boundary skip): a
         // state read cannot be fragmented, but its index operand is ordinary
         // combinational input that must keep its (reassembled) cone.
         bool isMonolithicLoopOp(OperationKind kind)
         {
             switch (kind)
             {
-            case OperationKind::kSub:
-            case OperationKind::kMul:
-            case OperationKind::kDiv:
-            case OperationKind::kMod:
-            case OperationKind::kShl:
-            case OperationKind::kLShr:
-            case OperationKind::kAShr:
-            case OperationKind::kRegisterReadArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::sub:
+            case ::wolvrix::lib::dialect::grh::op::mul:
+            case ::wolvrix::lib::dialect::grh::op::div:
+            case ::wolvrix::lib::dialect::grh::op::mod:
+            case ::wolvrix::lib::dialect::grh::op::shl:
+            case ::wolvrix::lib::dialect::grh::op::lShr:
+            case ::wolvrix::lib::dialect::grh::op::aShr:
+            case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
                 return true;
             default:
                 return false;
@@ -600,7 +603,7 @@ namespace wolvrix::lib::transform
             }
             switch (graph.opKind(defId))
             {
-            case OperationKind::kConstant:
+            case ::wolvrix::lib::dialect::grh::op::constant:
             {
                 for (const auto &attr : graph.opAttrRange(defId))
                 {
@@ -621,7 +624,7 @@ namespace wolvrix::lib::transform
                 }
                 return std::nullopt;
             }
-            case OperationKind::kAssign:
+            case ::wolvrix::lib::dialect::grh::op::assign:
             {
                 const auto operands = graph.opOperands(defId);
                 if (operands.size() != 1 || !operands[0].valid())
@@ -630,7 +633,7 @@ namespace wolvrix::lib::transform
                 }
                 return getConstUintValue(graph, operands[0], depth - 1);
             }
-            case OperationKind::kSliceStatic:
+            case ::wolvrix::lib::dialect::grh::op::sliceStatic:
             {
                 const auto operands = graph.opOperands(defId);
                 if (operands.size() != 1 || !operands[0].valid())
@@ -659,8 +662,8 @@ namespace wolvrix::lib::transform
                 const uint64_t mask = (uint64_t(1) << static_cast<uint64_t>(width)) - 1u;
                 return shifted & mask;
             }
-            case OperationKind::kConcat:
-            case OperationKind::kArrayCreate:
+            case ::wolvrix::lib::dialect::grh::op::concat:
+            case ::wolvrix::lib::dialect::grh::op::arrayCreate:
             {
                 const auto operands = graph.opOperands(defId);
                 if (operands.empty())
@@ -671,7 +674,7 @@ namespace wolvrix::lib::transform
                 int totalWidth = 0;
                 for (std::size_t i = 0; i < operands.size(); ++i)
                 {
-                    const ValueId operand = operands[graph.opKind(defId) == OperationKind::kArrayCreate
+                    const ValueId operand = operands[graph.opKind(defId) == ::wolvrix::lib::dialect::grh::op::arrayCreate
                         ? operands.size() - 1 - i : i];
                     if (!operand.valid())
                     {
@@ -712,7 +715,7 @@ namespace wolvrix::lib::transform
             return static_cast<int64_t>(*value);
         }
 
-        // Geometry of a kSliceArray op (stage-02 semantics: operands
+        // Geometry of a grh.sliceArray op (stage-02 semantics: operands
         // [array, i0..ik-1], no attrs; row-major flat layout over the base
         // shape). `selectable` is true when every index resolved to an
         // in-bounds constant, in which case `offset`/`subVolume` give the
@@ -729,7 +732,7 @@ namespace wolvrix::lib::transform
 
         std::optional<SliceArrayGeometry> getSliceArrayGeometry(const Graph &graph, const Operation &op)
         {
-            if (op.kind() != OperationKind::kSliceArray)
+            if (op.kind() != ::wolvrix::lib::dialect::grh::op::sliceArray)
             {
                 return std::nullopt;
             }
@@ -930,7 +933,7 @@ namespace wolvrix::lib::transform
         {
             try
             {
-                const wolvrix::lib::grh::CombArrayUpdateView view(graph, operation);
+                const ::wolvrix::lib::dialect::grh::CombArrayUpdateView view(graph, operation);
                 CombArrayUpdatePlan plan;
                 plan.base = view.base();
                 const auto type = graph.valueLogicalType(plan.base);
@@ -1189,7 +1192,7 @@ namespace wolvrix::lib::transform
                 int64_t cursor = totalWidth;
                 for (std::size_t i = 0; i < operands.size(); ++i)
                 {
-                    const std::size_t slot = op.kind() == OperationKind::kArrayCreate ? operands.size() - 1 - i : i;
+                    const std::size_t slot = op.kind() == ::wolvrix::lib::dialect::grh::op::arrayCreate ? operands.size() - 1 - i : i;
                     const int64_t width = widths[slot];
                     const int64_t hi = cursor - 1;
                     const int64_t lo = cursor - width;
@@ -1219,13 +1222,13 @@ namespace wolvrix::lib::transform
                              RangeSuccMap &succ,
                              std::vector<RangeNode> &nodes,
                              bool &uncertain,
-                             wolvrix::lib::grh::OperationId *bailOp = nullptr)
+                             wolvrix::lib::core::OperationId *bailOp = nullptr)
         {
             RangeNodeSet nodeSet;
             std::unordered_set<ValueId, ValueIdHash> loopSet(loop.loopValues.begin(), loop.loopValues.end());
 
             // stage-05: arrays read through a dynamic (or out-of-bounds)
-            // kSliceArray index may touch any element, so for analysis the
+            // grh.sliceArray index may touch any element, so for analysis the
             // base value collapses to a single whole-array interval. Collect
             // those bases up front so every range node of the same value is
             // normalized consistently below.
@@ -1239,7 +1242,7 @@ namespace wolvrix::lib::transform
                         continue;
                     }
                     const Operation op = graph.getOperation(opId);
-                    if (op.kind() != OperationKind::kSliceArray)
+                    if (op.kind() != ::wolvrix::lib::dialect::grh::op::sliceArray)
                     {
                         continue;
                     }
@@ -1277,7 +1280,7 @@ namespace wolvrix::lib::transform
                 // behind the boundary classification (the state content itself
                 // never participates in the graph).
                 if (isBoundaryOp(op.kind()) &&
-                    op.kind() != OperationKind::kRegisterReadArrayPort)
+                    op.kind() != ::wolvrix::lib::dialect::grh::op::registerReadArrayPort)
                 {
                     continue;
                 }
@@ -1290,7 +1293,7 @@ namespace wolvrix::lib::transform
 
                 switch (op.kind())
                 {
-                case OperationKind::kCombArrayUpdate:
+                case ::wolvrix::lib::dialect::grh::op::combArrayUpdate:
                 {
                     const auto plan = planCombArrayUpdate(graph, opId);
                     if (!plan || results.size() != 1) { uncertain = true; return false; }
@@ -1302,7 +1305,7 @@ namespace wolvrix::lib::transform
                                          {result, dependency.targetRange});
                     break;
                 }
-                case OperationKind::kRegisterReadArrayPort:
+                case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
                 {
                     if (operands.size() != 1 || results.size() != 1)
                     {
@@ -1332,7 +1335,7 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kSliceStatic:
+                case ::wolvrix::lib::dialect::grh::op::sliceStatic:
                 {
                     if (operands.size() != 1 || results.size() != 1)
                     {
@@ -1382,14 +1385,14 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kConcat:
-                case OperationKind::kArrayCreate:
+                case ::wolvrix::lib::dialect::grh::op::concat:
+                case ::wolvrix::lib::dialect::grh::op::arrayCreate:
                     if (!mapConcatRanges(graph, op, loopSet, succ, nodeSet, uncertain))
                     {
                         return false;
                     }
                     break;
-                case OperationKind::kSliceDynamic:
+                case ::wolvrix::lib::dialect::grh::op::sliceDynamic:
                 {
                     if (operands.size() < 2 || results.size() != 1)
                     {
@@ -1424,7 +1427,7 @@ namespace wolvrix::lib::transform
                         // Dynamic index: the selected window is unknown, so model
                         // the read conservatively as depending on the whole base
                         // (and on the index value itself) instead of giving up on
-                        // the range graph. This mirrors the kSliceArray dynamic
+                        // the range graph. This mirrors the grh.sliceArray dynamic
                         // read handling below and lets the range SCC decide
                         // whether the cycle is real.
                         const bool baseInLoop = loopSet.find(base) != loopSet.end();
@@ -1475,7 +1478,7 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kSliceArray:
+                case ::wolvrix::lib::dialect::grh::op::sliceArray:
                 {
                     // stage-05: array element reads are no longer an analysis
                     // black hole. Constant in-bounds indices map to an exact
@@ -1560,7 +1563,7 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kAssign:
+                case ::wolvrix::lib::dialect::grh::op::assign:
                 {
                     if (operands.size() != 1 || results.size() != 1)
                     {
@@ -1729,7 +1732,7 @@ namespace wolvrix::lib::transform
             RangeSuccMap rangeSucc;
             std::vector<RangeNode> rangeNodes;
             bool uncertain = false;
-            wolvrix::lib::grh::OperationId bailOp{};
+            wolvrix::lib::core::OperationId bailOp{};
             if (!buildRangeGraph(loop, graph, options, rangeSucc, rangeNodes, uncertain, &bailOp))
             {
                 analysisIncomplete = true;
@@ -1893,7 +1896,7 @@ namespace wolvrix::lib::transform
                 name = "op#" + std::to_string(opId.index);
             }
             name.append("(");
-            name.append(std::string(wolvrix::lib::grh::toString(op.kind())));
+            name.append(std::string(wolvrix::lib::core::toString(op.kind())));
             name.append(")");
             return name;
         }
@@ -2013,9 +2016,9 @@ namespace wolvrix::lib::transform
                              SemanticNodeEvolution* nodeTrace)
         {
             const OperationKind opKind = graph.opKind(opId);
-            if (opKind != OperationKind::kSliceStatic &&
-                opKind != OperationKind::kSliceDynamic &&
-                opKind != OperationKind::kSliceArray)
+            if (opKind != ::wolvrix::lib::dialect::grh::op::sliceStatic &&
+                opKind != ::wolvrix::lib::dialect::grh::op::sliceDynamic &&
+                opKind != ::wolvrix::lib::dialect::grh::op::sliceArray)
             {
                 return false;
             }
@@ -2030,16 +2033,16 @@ namespace wolvrix::lib::transform
             {
                 return false;
             }
-            if (opKind == OperationKind::kSliceStatic && operands.size() != 1)
+            if (opKind == ::wolvrix::lib::dialect::grh::op::sliceStatic && operands.size() != 1)
             {
                 return false;
             }
-            if (opKind == OperationKind::kSliceDynamic && (operands.size() < 2 || !operands[1].valid()))
+            if (opKind == ::wolvrix::lib::dialect::grh::op::sliceDynamic && (operands.size() < 2 || !operands[1].valid()))
             {
                 return false;
             }
             std::optional<SliceArrayGeometry> arrayGeometry;
-            if (opKind == OperationKind::kSliceArray)
+            if (opKind == ::wolvrix::lib::dialect::grh::op::sliceArray)
             {
                 arrayGeometry = getSliceArrayGeometry(graph, graph.getOperation(opId));
                 // A dynamic or otherwise non-selectable array read cannot be
@@ -2062,14 +2065,14 @@ namespace wolvrix::lib::transform
             // assign->concat chain can be reduced all the way to the selected
             // concat operand.
             if (loopSet.find(base) == loopSet.end() &&
-                (opKind != OperationKind::kSliceArray ||
+                (opKind != ::wolvrix::lib::dialect::grh::op::sliceArray ||
                  loopSet.find(resultId) == loopSet.end()))
             {
                 return false;
             }
             int64_t low = 0;
             int64_t high = -1;
-            if (opKind == OperationKind::kSliceStatic)
+            if (opKind == ::wolvrix::lib::dialect::grh::op::sliceStatic)
             {
                 auto startOpt = getIntAttr(graph, opId, "sliceStart");
                 auto endOpt = getIntAttr(graph, opId, "sliceEnd");
@@ -2080,7 +2083,7 @@ namespace wolvrix::lib::transform
                 low = *startOpt;
                 high = *endOpt;
             }
-            else if (opKind == OperationKind::kSliceDynamic)
+            else if (opKind == ::wolvrix::lib::dialect::grh::op::sliceDynamic)
             {
                 auto widthOpt = getIntAttr(graph, opId, "sliceWidth");
                 auto indexOpt = getConstIntValue(graph, operands[1]);
@@ -2107,11 +2110,11 @@ namespace wolvrix::lib::transform
                 return false;
             }
             const OperationKind baseDefKind = graph.opKind(baseDefId);
-            const bool bitProjection = opKind == OperationKind::kSliceStatic &&
+            const bool bitProjection = opKind == ::wolvrix::lib::dialect::grh::op::sliceStatic &&
                 !getIntAttr(graph, opId, "firrtl.retargetedArrayReadOffset");
 
             auto foldArrayReadInFalseLoop = [&]() {
-                if (opKind != OperationKind::kSliceArray ||
+                if (opKind != ::wolvrix::lib::dialect::grh::op::sliceArray ||
                     loopSet.find(base) == loopSet.end() ||
                     loopSet.find(resultId) == loopSet.end())
                 {
@@ -2124,7 +2127,7 @@ namespace wolvrix::lib::transform
                     {
                         graph.eraseOperand(opId, graph.opOperands(opId).size() - 1);
                     }
-                    graph.setOpKind(opId, OperationKind::kSliceStatic);
+                    graph.setOpKind(opId, ::wolvrix::lib::dialect::grh::op::sliceStatic);
                     graph.setAttr(opId, "sliceStart", low);
                     graph.setAttr(opId, "sliceEnd", high);
                 }
@@ -2137,7 +2140,7 @@ namespace wolvrix::lib::transform
                 return true;
             };
 
-            if (baseDefKind == OperationKind::kAssign)
+            if (baseDefKind == ::wolvrix::lib::dialect::grh::op::assign)
             {
                 // A bit projection must keep its selected array read so that
                 // static array splitting can reconnect it to the named member.
@@ -2169,14 +2172,14 @@ namespace wolvrix::lib::transform
                 const auto newDefinition = graph.valueDef(newBase);
                 if (bitProjection && low == 0 && high + 1 < baseWidth &&
                     graph.valueShape(base).empty() && graph.sameValueType(base, newBase) &&
-                    newDefinition && graph.opKind(newDefinition) == OperationKind::kMux &&
+                    newDefinition && graph.opKind(newDefinition) == ::wolvrix::lib::dialect::grh::op::mux &&
                     !graph.valueSemanticIds(base).empty())
                 {
                     // A named scalar Mux can supply this low slice after the
                     // array read that closes the false loop is resolved.
                     return false;
                 }
-                if (opKind == OperationKind::kSliceArray)
+                if (opKind == ::wolvrix::lib::dialect::grh::op::sliceArray)
                 {
                     const auto baseShape = graph.valueShape(base);
                     const auto newBaseShape = graph.valueShape(newBase);
@@ -2195,15 +2198,15 @@ namespace wolvrix::lib::transform
                 }
                 catch (const std::exception &ex)
                 {
-                    onError(graph.getOperation(baseDefId), std::string("Failed to retarget slice through kAssign: ") + ex.what());
+                    onError(graph.getOperation(baseDefId), std::string("Failed to retarget slice through grh.assign: ") + ex.what());
                     return false;
                 }
                 ++retargeted;
                 return true;
             }
 
-            if (baseDefKind == OperationKind::kSliceStatic &&
-                opKind != OperationKind::kSliceArray)
+            if (baseDefKind == ::wolvrix::lib::dialect::grh::op::sliceStatic &&
+                opKind != ::wolvrix::lib::dialect::grh::op::sliceArray)
             {
                 const auto baseOps = graph.opOperands(baseDefId);
                 if (baseOps.size() != 1)
@@ -2245,7 +2248,7 @@ namespace wolvrix::lib::transform
                 bool changed = false;
                 try
                 {
-                    if (nodeTrace && (newBase != base || opKind == OperationKind::kSliceDynamic ||
+                    if (nodeTrace && (newBase != base || opKind == ::wolvrix::lib::dialect::grh::op::sliceDynamic ||
                                       newLow != low || newHigh != high)) nodeTrace->touchOperation(opId, false);
                     if (newBase != base)
                     {
@@ -2256,9 +2259,9 @@ namespace wolvrix::lib::transform
                     // slice. Preserve the combined offset by making this a
                     // static slice; sliceStart/End do not affect a dynamic
                     // slice while its old index operand remains attached.
-                    if (opKind == OperationKind::kSliceDynamic)
+                    if (opKind == ::wolvrix::lib::dialect::grh::op::sliceDynamic)
                     {
-                        graph.setOpKind(opId, OperationKind::kSliceStatic);
+                        graph.setOpKind(opId, ::wolvrix::lib::dialect::grh::op::sliceStatic);
                         while (graph.opOperands(opId).size() > 1)
                         {
                             graph.eraseOperand(opId, graph.opOperands(opId).size() - 1);
@@ -2266,12 +2269,12 @@ namespace wolvrix::lib::transform
                         graph.eraseAttr(opId, "sliceWidth");
                         changed = true;
                     }
-                    if (newLow != low || opKind == OperationKind::kSliceDynamic)
+                    if (newLow != low || opKind == ::wolvrix::lib::dialect::grh::op::sliceDynamic)
                     {
                         graph.setAttr(opId, "sliceStart", newLow);
                         changed = true;
                     }
-                    if (newHigh != high || opKind == OperationKind::kSliceDynamic)
+                    if (newHigh != high || opKind == ::wolvrix::lib::dialect::grh::op::sliceDynamic)
                     {
                         graph.setAttr(opId, "sliceEnd", newHigh);
                         changed = true;
@@ -2279,7 +2282,7 @@ namespace wolvrix::lib::transform
                 }
                 catch (const std::exception &ex)
                 {
-                    onError(graph.getOperation(baseDefId), std::string("Failed to retarget slice through kSliceStatic: ") + ex.what());
+                    onError(graph.getOperation(baseDefId), std::string("Failed to retarget slice through grh.sliceStatic: ") + ex.what());
                     return false;
                 }
                 if (changed)
@@ -2289,7 +2292,7 @@ namespace wolvrix::lib::transform
                 return changed;
             }
 
-            if (baseDefKind == OperationKind::kConcat)
+            if (baseDefKind == ::wolvrix::lib::dialect::grh::op::concat)
             {
                 const auto concatOps = graph.opOperands(baseDefId);
                 if (concatOps.empty())
@@ -2354,7 +2357,7 @@ namespace wolvrix::lib::transform
                     // operand. Selecting it directly preserves the same
                     // dependency even when a different bit range feeds back.
                     if (newBase == resultId ||
-                        (opKind != OperationKind::kSliceArray &&
+                        (opKind != ::wolvrix::lib::dialect::grh::op::sliceArray &&
                          dependsTransitivelyOn(graph, newBase, resultId, depScratch)))
                     {
                         return false;
@@ -2377,7 +2380,7 @@ namespace wolvrix::lib::transform
                              getIntAttr(graph, selectedDef, "firrtl.retargetedArrayReadOffset"));
                         if (newLow == 0 && newHigh + 1 == operandWidth && !preserveProjection)
                         {
-                            graph.setOpKind(opId, OperationKind::kAssign);
+                            graph.setOpKind(opId, ::wolvrix::lib::dialect::grh::op::assign);
                             while (graph.opOperands(opId).size() > 1)
                             {
                                 graph.eraseOperand(opId, graph.opOperands(opId).size() - 1);
@@ -2387,7 +2390,7 @@ namespace wolvrix::lib::transform
                             graph.eraseAttr(opId, "sliceWidth");
                             changed = true;
                         }
-                        else if (opKind == OperationKind::kSliceStatic)
+                        else if (opKind == ::wolvrix::lib::dialect::grh::op::sliceStatic)
                         {
                             if (newLow != low)
                             {
@@ -2402,7 +2405,7 @@ namespace wolvrix::lib::transform
                         }
                         else
                         {
-                            graph.setOpKind(opId, OperationKind::kSliceStatic);
+                            graph.setOpKind(opId, ::wolvrix::lib::dialect::grh::op::sliceStatic);
                             while (graph.opOperands(opId).size() > 1)
                             {
                                 graph.eraseOperand(opId, graph.opOperands(opId).size() - 1);
@@ -2415,7 +2418,7 @@ namespace wolvrix::lib::transform
                     }
                     catch (const std::exception &ex)
                     {
-                        onError(graph.getOperation(baseDefId), std::string("Failed to retarget slice through kConcat: ") + ex.what());
+                        onError(graph.getOperation(baseDefId), std::string("Failed to retarget slice through grh.concat: ") + ex.what());
                         return false;
                     }
                     if (changed)
@@ -2450,7 +2453,7 @@ namespace wolvrix::lib::transform
                         continue;
                     }
                     std::optional<int64_t> namedReadOffset;
-                    if (graph.semanticTree() && graph.opKind(opId) == OperationKind::kSliceArray &&
+                    if (graph.semanticTree() && graph.opKind(opId) == ::wolvrix::lib::dialect::grh::op::sliceArray &&
                         !getIntAttr(graph, opId, "firrtl.retargetedArrayReadOffset")) {
                         const auto geometry = getSliceArrayGeometry(graph, graph.getOperation(opId));
                         // Static array splitting can restore named scalar reads only for one-bit members.
@@ -2494,16 +2497,16 @@ namespace wolvrix::lib::transform
         {
             switch (kind)
             {
-            case OperationKind::kEq:
-            case OperationKind::kNe:
-            case OperationKind::kCaseEq:
-            case OperationKind::kCaseNe:
-            case OperationKind::kWildcardEq:
-            case OperationKind::kWildcardNe:
-            case OperationKind::kLt:
-            case OperationKind::kLe:
-            case OperationKind::kGt:
-            case OperationKind::kGe:
+            case ::wolvrix::lib::dialect::grh::op::eq:
+            case ::wolvrix::lib::dialect::grh::op::ne:
+            case ::wolvrix::lib::dialect::grh::op::caseEq:
+            case ::wolvrix::lib::dialect::grh::op::caseNe:
+            case ::wolvrix::lib::dialect::grh::op::wildcardEq:
+            case ::wolvrix::lib::dialect::grh::op::wildcardNe:
+            case ::wolvrix::lib::dialect::grh::op::lt:
+            case ::wolvrix::lib::dialect::grh::op::le:
+            case ::wolvrix::lib::dialect::grh::op::gt:
+            case ::wolvrix::lib::dialect::grh::op::ge:
                 return true;
             default:
                 return false;
@@ -2540,7 +2543,7 @@ namespace wolvrix::lib::transform
                 }
                 switch (op.kind())
                 {
-                case OperationKind::kCombArrayUpdate:
+                case ::wolvrix::lib::dialect::grh::op::combArrayUpdate:
                 {
                     const auto plan = planCombArrayUpdate(graph, opId);
                     if (!plan) return false;
@@ -2551,7 +2554,7 @@ namespace wolvrix::lib::transform
                                              dependency.targetRange.high - dependency.targetRange.low + 1});
                     break;
                 }
-                case OperationKind::kAssign:
+                case ::wolvrix::lib::dialect::grh::op::assign:
                 {
                     if (operands.size() != 1 || !operands[0].valid())
                     {
@@ -2565,7 +2568,7 @@ namespace wolvrix::lib::transform
                     edges.push_back(MappingEdge{operands[0], resultId, 0, 0, resultWidth});
                     break;
                 }
-                case OperationKind::kSliceStatic:
+                case ::wolvrix::lib::dialect::grh::op::sliceStatic:
                 {
                     if (operands.size() != 1 || !operands[0].valid())
                     {
@@ -2591,7 +2594,7 @@ namespace wolvrix::lib::transform
                     edges.push_back(MappingEdge{operands[0], resultId, sliceLow, 0, sliceWidth});
                     break;
                 }
-                case OperationKind::kSliceDynamic:
+                case ::wolvrix::lib::dialect::grh::op::sliceDynamic:
                 {
                     if (operands.size() < 2 || !operands[0].valid() || !operands[1].valid())
                     {
@@ -2622,7 +2625,7 @@ namespace wolvrix::lib::transform
                     edges.push_back(MappingEdge{operands[0], resultId, sliceLow, 0, sliceWidth});
                     break;
                 }
-                case OperationKind::kSliceArray:
+                case ::wolvrix::lib::dialect::grh::op::sliceArray:
                 {
                     // stage-05: constant in-bounds indices are a plain copy
                     // edge from the selected base range. A dynamic index has
@@ -2641,8 +2644,8 @@ namespace wolvrix::lib::transform
                                                 geometry->subVolume});
                     break;
                 }
-                case OperationKind::kConcat:
-                case OperationKind::kArrayCreate:
+                case ::wolvrix::lib::dialect::grh::op::concat:
+                case ::wolvrix::lib::dialect::grh::op::arrayCreate:
                 {
                     if (operands.empty())
                     {
@@ -2672,7 +2675,7 @@ namespace wolvrix::lib::transform
                     int64_t cursor = totalWidth;
                     for (std::size_t i = 0; i < operands.size(); ++i)
                     {
-                        const std::size_t slot = op.kind() == OperationKind::kArrayCreate ? operands.size() - 1 - i : i;
+                        const std::size_t slot = op.kind() == ::wolvrix::lib::dialect::grh::op::arrayCreate ? operands.size() - 1 - i : i;
                         const int64_t width = widths[slot];
                         const int64_t hi = cursor - 1;
                         const int64_t lo = cursor - width;
@@ -2681,7 +2684,7 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kReplicate:
+                case ::wolvrix::lib::dialect::grh::op::replicate:
                 {
                     if (operands.size() != 1 || !operands[0].valid())
                     {
@@ -2705,12 +2708,12 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kAnd:
-                case OperationKind::kOr:
-                case OperationKind::kXor:
-                case OperationKind::kXnor:
-                case OperationKind::kLogicAnd:
-                case OperationKind::kLogicOr:
+                case ::wolvrix::lib::dialect::grh::op::bitAnd:
+                case ::wolvrix::lib::dialect::grh::op::bitOr:
+                case ::wolvrix::lib::dialect::grh::op::bitXor:
+                case ::wolvrix::lib::dialect::grh::op::bitXnor:
+                case ::wolvrix::lib::dialect::grh::op::logicAnd:
+                case ::wolvrix::lib::dialect::grh::op::logicOr:
                 {
                     if (operands.size() < 2)
                     {
@@ -2731,8 +2734,8 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kNot:
-                case OperationKind::kLogicNot:
+                case ::wolvrix::lib::dialect::grh::op::bitNot:
+                case ::wolvrix::lib::dialect::grh::op::logicNot:
                 {
                     if (operands.size() != 1 || !operands[0].valid())
                     {
@@ -2746,7 +2749,7 @@ namespace wolvrix::lib::transform
                     edges.push_back(MappingEdge{operands[0], resultId, 0, 0, resultWidth});
                     break;
                 }
-                case OperationKind::kMux:
+                case ::wolvrix::lib::dialect::grh::op::mux:
                 {
                     if (operands.size() != 3 ||
                         !operands[0].valid() || !operands[1].valid() || !operands[2].valid())
@@ -2774,7 +2777,7 @@ namespace wolvrix::lib::transform
             return true;
         }
 
-        // `unsplittable` values (e.g. results of dynamic-index kSliceArray
+        // `unsplittable` values (e.g. results of dynamic-index grh.sliceArray
         // reads) are defined monolithically and must stay a single
         // whole-value fragment; no cut points are ever inserted into them.
         bool buildLoopPartitions(const Graph &graph,
@@ -2916,8 +2919,8 @@ namespace wolvrix::lib::transform
             struct ValueOrigin
             {
                 OperationId sourceOperation = OperationId::invalid();
-                std::vector<wolvrix::lib::grh::SemanticId> semantics;
-                std::vector<wolvrix::lib::grh::SemanticId> anchors;
+                std::vector<wolvrix::lib::core::SemanticId> semantics;
+                std::vector<wolvrix::lib::core::SemanticId> anchors;
                 std::vector<std::string> origins;
             };
             std::unordered_map<ValueId, ValueOrigin, ValueIdHash> loopValueOrigins;
@@ -2930,7 +2933,7 @@ namespace wolvrix::lib::transform
                 {
                     const auto opSemantics = graph.opSemanticIds(origin.sourceOperation);
                     origin.semantics.assign(opSemantics.begin(), opSemantics.end());
-                    if (const auto origins = getOriginModules(graph, origin.sourceOperation))
+                    if (const auto origins = core::detail::getOriginModules(graph, origin.sourceOperation))
                     {
                         origin.origins = *origins;
                     }
@@ -2947,7 +2950,7 @@ namespace wolvrix::lib::transform
                 return it == loopValueOrigins.end() ? computeValueOrigin(valueId) : it->second;
             };
             OperationId currentSourceOp = OperationId::invalid();
-            std::unordered_map<OperationId, std::vector<wolvrix::lib::grh::SemanticBoundaryUse>, OperationIdHash>
+            std::unordered_map<OperationId, std::vector<wolvrix::lib::core::SemanticBoundaryUse>, OperationIdHash>
                 originalReferences;
             for (const auto operation : loop.loopOps)
                 originalReferences.emplace(operation, graph.semanticBoundaryUsesForOperation(operation));
@@ -2960,7 +2963,7 @@ namespace wolvrix::lib::transform
 
             std::unordered_set<ValueId, ValueIdHash> loopSet(loop.loopValues.begin(), loop.loopValues.end());
 
-            // stage-05: results of dynamic-index kSliceArray reads are defined
+            // stage-05: results of dynamic-index grh.sliceArray reads are defined
             // monolithically (the selected element is not statically known),
             // so they must stay one whole fragment. stage-07: the same holds
             // for monolithic loop ops (shifts, arithmetic, register-array
@@ -2973,7 +2976,7 @@ namespace wolvrix::lib::transform
                     continue;
                 }
                 const Operation op = graph.getOperation(opId);
-                if (op.kind() == OperationKind::kSliceArray)
+                if (op.kind() == ::wolvrix::lib::dialect::grh::op::sliceArray)
                 {
                     const auto &results = op.results();
                     if (results.size() != 1 || !results[0].valid() ||
@@ -3023,7 +3026,7 @@ namespace wolvrix::lib::transform
             std::unordered_map<OperationId, CombArrayUpdatePlan, OperationIdHash> arrayUpdatePlans;
             for (const auto operation : loop.loopOps)
             {
-                if (graph.opKind(operation) != OperationKind::kCombArrayUpdate) continue;
+                if (graph.opKind(operation) != ::wolvrix::lib::dialect::grh::op::combArrayUpdate) continue;
                 const auto results = graph.opResults(operation);
                 if (results.size() != 1 || !loopSet.contains(results.front())) continue;
                 auto plan = planCombArrayUpdate(graph, operation);
@@ -3079,7 +3082,7 @@ namespace wolvrix::lib::transform
                         return false;
                     }
                     // A fragment that still covers a shaped value as a whole
-                    // keeps the array shape (e.g. as a kSliceArray result or
+                    // keeps the array shape (e.g. as a grh.sliceArray result or
                     // base); sub-range fragments are plain scalar views.
                     const bool coversWholeValue =
                         range.low == 0 && range.high + 1 == baseValue.width();
@@ -3132,7 +3135,7 @@ namespace wolvrix::lib::transform
             auto stampOrigins = [&](OperationId opId, OperationId sourceOp)
             {
                 const auto semantics = graph.opSemanticIds(sourceOp);
-                const std::vector<wolvrix::lib::grh::SemanticId> copied(
+                const std::vector<wolvrix::lib::core::SemanticId> copied(
                     semantics.begin(), semantics.end());
                 graph.setOpSemanticIds(opId, copied);
                 if (const auto found = originalReferences.find(sourceOp); found != originalReferences.end())
@@ -3157,9 +3160,9 @@ namespace wolvrix::lib::transform
                             }
                         }
                     }
-                if (const auto origins = getOriginModules(graph, sourceOp))
+                if (const auto origins = core::detail::getOriginModules(graph, sourceOp))
                 {
-                    graph.setAttr(opId, kOriginModulesKey, *origins);
+                    graph.setAttr(opId, core::detail::kOriginModulesKey, *origins);
                 }
             };
             auto stampViewOrigins = [&](OperationId opId, ValueId sourceValue, bool completeView = false)
@@ -3174,7 +3177,7 @@ namespace wolvrix::lib::transform
                     origin.semantics.assign(semantics.begin(), semantics.end());
                     if (origin.origins.empty())
                     {
-                        if (const auto origins = getOriginModules(graph, currentSourceOp))
+                        if (const auto origins = core::detail::getOriginModules(graph, currentSourceOp))
                         {
                             origin.origins = *origins;
                         }
@@ -3183,7 +3186,7 @@ namespace wolvrix::lib::transform
                 graph.setOpSemanticIds(opId, origin.semantics);
                 if (!origin.origins.empty())
                 {
-                    graph.setAttr(opId, kOriginModulesKey, origin.origins);
+                    graph.setAttr(opId, core::detail::kOriginModulesKey, origin.origins);
                 }
             };
             std::unordered_set<ValueId, ValueIdHash> partialViews;
@@ -3229,7 +3232,7 @@ namespace wolvrix::lib::transform
                             }
                             const int64_t localLow = range.low - seg.low;
                             const int64_t localHigh = range.high - seg.low;
-                            OperationId sliceOp = transaction.createOperation(OperationKind::kSliceStatic);
+                            OperationId sliceOp = transaction.createOperation(::wolvrix::lib::dialect::grh::op::sliceStatic);
                             graph.addOperand(sliceOp, segFragIt->second);
                             graph.setAttr(sliceOp, "sliceStart", localLow);
                             graph.setAttr(sliceOp, "sliceEnd", localHigh);
@@ -3266,7 +3269,7 @@ namespace wolvrix::lib::transform
                 {
                     return std::nullopt;
                 }
-                OperationId sliceOp = transaction.createOperation(OperationKind::kSliceStatic);
+                OperationId sliceOp = transaction.createOperation(::wolvrix::lib::dialect::grh::op::sliceStatic);
                 graph.addOperand(sliceOp, valueId);
                 graph.setAttr(sliceOp, "sliceStart", range.low);
                 graph.setAttr(sliceOp, "sliceEnd", range.high);
@@ -3323,7 +3326,7 @@ namespace wolvrix::lib::transform
                     fullViewCache.emplace(valueId, ordered.front().second);
                     return ordered.front().second;
                 }
-                OperationId concatOp = transaction.createOperation(OperationKind::kConcat);
+                OperationId concatOp = transaction.createOperation(::wolvrix::lib::dialect::grh::op::concat);
                 for (const auto &entry : ordered)
                 {
                     graph.addOperand(concatOp, entry.second);
@@ -3468,17 +3471,17 @@ namespace wolvrix::lib::transform
                 const auto &resultSegments = segIt->second;
                 switch (op.kind())
                 {
-                case OperationKind::kCombArrayUpdate:
+                case ::wolvrix::lib::dialect::grh::op::combArrayUpdate:
                 {
                     const auto foundPlan = arrayUpdatePlans.find(opId);
                     if (foundPlan == arrayUpdatePlans.end()) return false;
                     const auto* plan = &foundPlan->second;
                     const auto resultType = graph.valueLogicalType(resultId);
                     const auto makeConstant = [&](int32_t width, uint64_t number,
-                                                  wolvrix::lib::grh::LogicDomain domain) {
+                                                  wolvrix::lib::core::LogicDomain domain) {
                         const auto value = transaction.createValue(width, false,
-                            wolvrix::lib::grh::ValueType::Logic, {}, domain);
-                        const auto constant = transaction.createOperation(OperationKind::kConstant);
+                            wolvrix::lib::core::ValueType::Logic, {}, domain);
+                        const auto constant = transaction.createOperation(::wolvrix::lib::dialect::grh::op::constant);
                         graph.addResult(constant, value);
                         graph.setAttr(constant, "constValue", std::to_string(width) + "'d" + std::to_string(number));
                         stampOrigins(constant, opId);
@@ -3487,9 +3490,9 @@ namespace wolvrix::lib::transform
                         return value;
                     };
                     const auto emit = [&](OperationKind kind, const std::vector<ValueId>& args,
-                                          int32_t width, wolvrix::lib::grh::LogicDomain domain) -> std::optional<ValueId> {
+                                          int32_t width, wolvrix::lib::core::LogicDomain domain) -> std::optional<ValueId> {
                         const auto value = transaction.createValue(width, false,
-                            wolvrix::lib::grh::ValueType::Logic, {}, domain);
+                            wolvrix::lib::core::ValueType::Logic, {}, domain);
                         if (!createOp(kind, args, value, op.srcLoc(), opId)) return std::nullopt;
                         return value;
                     };
@@ -3510,7 +3513,7 @@ namespace wolvrix::lib::transform
                         }
                         if (covered != range.high - range.low + 1 || pieces.empty()) return std::nullopt;
                         if (pieces.size() == 1) return pieces.front();
-                        return emit(OperationKind::kConcat, pieces, static_cast<int32_t>(covered),
+                        return emit(::wolvrix::lib::dialect::grh::op::concat, pieces, static_cast<int32_t>(covered),
                                     graph.valueDomain(source));
                     };
                     for (const auto& segment : resultSegments)
@@ -3572,17 +3575,17 @@ namespace wolvrix::lib::transform
                                     const auto width = std::max(graph.valueWidth(*index),
                                         static_cast<int32_t>(std::max<uint64_t>(1, std::bit_width(static_cast<uint64_t>(plan->shape[axis] - 1)))));
                                     if (graph.valueWidth(*index) != width)
-                                        index = emit(OperationKind::kAssign, {*index}, width, graph.valueDomain(*index));
+                                        index = emit(::wolvrix::lib::dialect::grh::op::assign, {*index}, width, graph.valueDomain(*index));
                                     if (!index) return false;
                                     const auto coordinateValue = makeConstant(width, static_cast<uint64_t>(coordinate),
                                                                              graph.valueDomain(*index));
-                                    auto equal = emit(OperationKind::kEq, {*index, coordinateValue}, 1, resultType.domain);
+                                    auto equal = emit(::wolvrix::lib::dialect::grh::op::eq, {*index, coordinateValue}, 1, resultType.domain);
                                     if (!equal) return false;
-                                    match = match ? emit(OperationKind::kAnd, {*match, *equal}, 1, resultType.domain) : equal;
+                                    match = match ? emit(::wolvrix::lib::dialect::grh::op::bitAnd, {*match, *equal}, 1, resultType.domain) : equal;
                                     if (!match) return false;
                                 }
                                 if (!match) continue;
-                                selected = emit(OperationKind::kMux, {*match, at->data, *selected},
+                                selected = emit(::wolvrix::lib::dialect::grh::op::mux, {*match, at->data, *selected},
                                                 static_cast<int32_t>(piece.high - piece.low + 1), resultType.domain);
                                 if (!selected) return false;
                             }
@@ -3593,14 +3596,14 @@ namespace wolvrix::lib::transform
                         std::reverse(pieces.begin(), pieces.end());
                         std::optional<ValueId> selected = pieces.size() == 1 ?
                             std::optional<ValueId>(pieces.front()) :
-                            emit(OperationKind::kConcat, pieces, static_cast<int32_t>(segment.high - segment.low + 1),
+                            emit(::wolvrix::lib::dialect::grh::op::concat, pieces, static_cast<int32_t>(segment.high - segment.low + 1),
                                  resultType.domain);
                         const auto destination = getFragment(resultId, segment);
                         if (!selected || !destination || !addPair(opId, *selected, *destination)) return false;
                     }
                     break;
                 }
-                case OperationKind::kAssign:
+                case ::wolvrix::lib::dialect::grh::op::assign:
                 {
                     if (operands.size() != 1 || !operands[0].valid())
                     {
@@ -3617,7 +3620,7 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kSliceStatic:
+                case ::wolvrix::lib::dialect::grh::op::sliceStatic:
                 {
                     if (operands.size() != 1 || !operands[0].valid())
                     {
@@ -3643,7 +3646,7 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kSliceDynamic:
+                case ::wolvrix::lib::dialect::grh::op::sliceDynamic:
                 {
                     if (operands.size() < 2 || !operands[0].valid() || !operands[1].valid())
                     {
@@ -3683,7 +3686,7 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kSliceArray:
+                case ::wolvrix::lib::dialect::grh::op::sliceArray:
                 {
                     // stage-05: constant in-bounds indices behave like a
                     // static slice at the selected element range. A dynamic
@@ -3763,8 +3766,8 @@ namespace wolvrix::lib::transform
                                                           op.srcLoc()});
                     break;
                 }
-                case OperationKind::kConcat:
-                case OperationKind::kArrayCreate:
+                case ::wolvrix::lib::dialect::grh::op::concat:
+                case ::wolvrix::lib::dialect::grh::op::arrayCreate:
                 {
                     if (operands.empty())
                     {
@@ -3790,7 +3793,7 @@ namespace wolvrix::lib::transform
                     int64_t cursor = totalWidth;
                     for (std::size_t i = 0; i < operands.size(); ++i)
                     {
-                        const std::size_t slot = op.kind() == OperationKind::kArrayCreate ? operands.size() - 1 - i : i;
+                        const std::size_t slot = op.kind() == ::wolvrix::lib::dialect::grh::op::arrayCreate ? operands.size() - 1 - i : i;
                         const int64_t width = widths[slot];
                         const int64_t hi = cursor - 1;
                         const int64_t lo = cursor - width;
@@ -3816,7 +3819,7 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kReplicate:
+                case ::wolvrix::lib::dialect::grh::op::replicate:
                 {
                     if (operands.size() != 1 || !operands[0].valid())
                     {
@@ -3858,10 +3861,10 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kAnd:
-                case OperationKind::kOr:
-                case OperationKind::kXor:
-                case OperationKind::kXnor:
+                case ::wolvrix::lib::dialect::grh::op::bitAnd:
+                case ::wolvrix::lib::dialect::grh::op::bitOr:
+                case ::wolvrix::lib::dialect::grh::op::bitXor:
+                case ::wolvrix::lib::dialect::grh::op::bitXnor:
                 {
                     if (operands.size() < 2)
                     {
@@ -3909,8 +3912,8 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kLogicAnd:
-                case OperationKind::kLogicOr:
+                case ::wolvrix::lib::dialect::grh::op::logicAnd:
+                case ::wolvrix::lib::dialect::grh::op::logicOr:
                 {
                     if (operands.size() < 2)
                     {
@@ -3962,7 +3965,7 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kNot:
+                case ::wolvrix::lib::dialect::grh::op::bitNot:
                 {
                     if (operands.size() != 1 || !operands[0].valid())
                     {
@@ -3989,7 +3992,7 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kLogicNot:
+                case ::wolvrix::lib::dialect::grh::op::logicNot:
                 {
                     if (operands.size() != 1 || !operands[0].valid())
                     {
@@ -4020,12 +4023,12 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kReduceAnd:
-                case OperationKind::kReduceOr:
-                case OperationKind::kReduceXor:
-                case OperationKind::kReduceNor:
-                case OperationKind::kReduceNand:
-                case OperationKind::kReduceXnor:
+                case ::wolvrix::lib::dialect::grh::op::reduceAnd:
+                case ::wolvrix::lib::dialect::grh::op::reduceOr:
+                case ::wolvrix::lib::dialect::grh::op::reduceXor:
+                case ::wolvrix::lib::dialect::grh::op::reduceNor:
+                case ::wolvrix::lib::dialect::grh::op::reduceNand:
+                case ::wolvrix::lib::dialect::grh::op::reduceXnor:
                 {
                     if (operands.size() != 1 || !operands[0].valid())
                     {
@@ -4066,7 +4069,7 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kMux:
+                case ::wolvrix::lib::dialect::grh::op::mux:
                 {
                     if (operands.size() != 3 || !operands[0].valid() || !operands[1].valid() || !operands[2].valid())
                     {
@@ -4112,7 +4115,7 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kAdd:
+                case ::wolvrix::lib::dialect::grh::op::add:
                 {
                     if (operands.size() != 2 || !operands[0].valid() || !operands[1].valid())
                     {
@@ -4134,16 +4137,16 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kEq:
-                case OperationKind::kNe:
-                case OperationKind::kCaseEq:
-                case OperationKind::kCaseNe:
-                case OperationKind::kWildcardEq:
-                case OperationKind::kWildcardNe:
-                case OperationKind::kLt:
-                case OperationKind::kLe:
-                case OperationKind::kGe:
-                case OperationKind::kGt:
+                case ::wolvrix::lib::dialect::grh::op::eq:
+                case ::wolvrix::lib::dialect::grh::op::ne:
+                case ::wolvrix::lib::dialect::grh::op::caseEq:
+                case ::wolvrix::lib::dialect::grh::op::caseNe:
+                case ::wolvrix::lib::dialect::grh::op::wildcardEq:
+                case ::wolvrix::lib::dialect::grh::op::wildcardNe:
+                case ::wolvrix::lib::dialect::grh::op::lt:
+                case ::wolvrix::lib::dialect::grh::op::le:
+                case ::wolvrix::lib::dialect::grh::op::ge:
+                case ::wolvrix::lib::dialect::grh::op::gt:
                 {
                     if (operands.size() != 2 || !operands[0].valid() || !operands[1].valid())
                     {
@@ -4187,14 +4190,14 @@ namespace wolvrix::lib::transform
                                                           op.srcLoc()});
                     break;
                 }
-                case OperationKind::kSub:
-                case OperationKind::kMul:
-                case OperationKind::kDiv:
-                case OperationKind::kMod:
-                case OperationKind::kShl:
-                case OperationKind::kLShr:
-                case OperationKind::kAShr:
-                case OperationKind::kRegisterReadArrayPort:
+                case ::wolvrix::lib::dialect::grh::op::sub:
+                case ::wolvrix::lib::dialect::grh::op::mul:
+                case ::wolvrix::lib::dialect::grh::op::div:
+                case ::wolvrix::lib::dialect::grh::op::mod:
+                case ::wolvrix::lib::dialect::grh::op::shl:
+                case ::wolvrix::lib::dialect::grh::op::lShr:
+                case ::wolvrix::lib::dialect::grh::op::aShr:
+                case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
                 {
                     // Monolithic rewrite: the result is a single whole-value
                     // fragment (unsplittable, see splitFalseLoop's cut
@@ -4258,7 +4261,7 @@ namespace wolvrix::lib::transform
                 try
                 {
                     const bool preserveProjection = arrayBitProjections.contains(opId);
-                    graph.setOpKind(opId, preserveProjection ? OperationKind::kSliceStatic : OperationKind::kAssign);
+                    graph.setOpKind(opId, preserveProjection ? ::wolvrix::lib::dialect::grh::op::sliceStatic : ::wolvrix::lib::dialect::grh::op::assign);
                     if (op.operands().empty())
                     {
                         graph.addOperand(opId, firstSrc);
@@ -4308,7 +4311,7 @@ namespace wolvrix::lib::transform
                 for (std::size_t i = 1; i < pairs.size(); ++i)
                 {
                     const auto &pair = pairs[i];
-                    OperationId newOp = transaction.createOperation(wolvrix::lib::grh::OperationKind::kAssign);
+                    OperationId newOp = transaction.createOperation(::wolvrix::lib::dialect::grh::op::assign);
                     graph.addOperand(newOp, pair.first);
                     graph.addResult(newOp, pair.second);
                     stampOrigins(newOp, opId);
@@ -4389,10 +4392,10 @@ namespace wolvrix::lib::transform
                 const OperationId opId = entry.first;
                 currentSourceOp = opId;
                 const auto &custom = entry.second;
-                if (isCompareOp(custom.kind) || custom.kind == OperationKind::kSliceArray ||
+                if (isCompareOp(custom.kind) || custom.kind == ::wolvrix::lib::dialect::grh::op::sliceArray ||
                     isMonolithicLoopOp(custom.kind))
                 {
-                    // kSliceArray (dynamic index), compares, and monolithic
+                    // grh.sliceArray (dynamic index), compares, and monolithic
                     // loop ops share the "rewrite in place with reassembled
                     // operands" shape.
                     auto dstFrag = getFragment(custom.result, custom.resultSegments.front());
@@ -4406,7 +4409,7 @@ namespace wolvrix::lib::transform
                     }
                     continue;
                 }
-                if (custom.kind != OperationKind::kAdd)
+                if (custom.kind != ::wolvrix::lib::dialect::grh::op::add)
                 {
                     return false;
                 }
@@ -4440,8 +4443,8 @@ namespace wolvrix::lib::transform
                     {
                         return false;
                     }
-                    auto xor1 = emitNewBinary(OperationKind::kXor, *lhsBit, *rhsBit);
-                    auto and1 = emitNewBinary(OperationKind::kAnd, *lhsBit, *rhsBit);
+                    auto xor1 = emitNewBinary(::wolvrix::lib::dialect::grh::op::bitXor, *lhsBit, *rhsBit);
+                    auto and1 = emitNewBinary(::wolvrix::lib::dialect::grh::op::bitAnd, *lhsBit, *rhsBit);
                     if (!xor1 || !and1)
                     {
                         return false;
@@ -4449,13 +4452,13 @@ namespace wolvrix::lib::transform
                     ValueId sumBit = *xor1;
                     if (carryBit)
                     {
-                        auto xor2 = emitNewBinary(OperationKind::kXor, *xor1, *carryBit);
-                        auto and2 = emitNewBinary(OperationKind::kAnd, *xor1, *carryBit);
+                        auto xor2 = emitNewBinary(::wolvrix::lib::dialect::grh::op::bitXor, *xor1, *carryBit);
+                        auto and2 = emitNewBinary(::wolvrix::lib::dialect::grh::op::bitAnd, *xor1, *carryBit);
                         if (!xor2 || !and2)
                         {
                             return false;
                         }
-                        auto carryNext = emitNewBinary(OperationKind::kOr, *and1, *and2);
+                        auto carryNext = emitNewBinary(::wolvrix::lib::dialect::grh::op::bitOr, *and1, *and2);
                         if (!carryNext)
                         {
                             return false;
@@ -4497,12 +4500,12 @@ namespace wolvrix::lib::transform
                     {
                         if (segBits.size() == 1)
                         {
-                            if (!rewriteOp(opId, OperationKind::kAssign, std::vector<ValueId>{segBits.front()}, *dstFrag))
+                            if (!rewriteOp(opId, ::wolvrix::lib::dialect::grh::op::assign, std::vector<ValueId>{segBits.front()}, *dstFrag))
                             {
                                 return false;
                             }
                         }
-                        else if (!rewriteOp(opId, OperationKind::kConcat, segBits, *dstFrag))
+                        else if (!rewriteOp(opId, ::wolvrix::lib::dialect::grh::op::concat, segBits, *dstFrag))
                         {
                             return false;
                         }
@@ -4510,12 +4513,12 @@ namespace wolvrix::lib::transform
                     }
                     else if (segBits.size() == 1)
                     {
-                        if (!createOp(OperationKind::kAssign, std::vector<ValueId>{segBits.front()}, *dstFrag, custom.srcLoc, opId))
+                        if (!createOp(::wolvrix::lib::dialect::grh::op::assign, std::vector<ValueId>{segBits.front()}, *dstFrag, custom.srcLoc, opId))
                         {
                             return false;
                         }
                     }
-                    else if (!createOp(OperationKind::kConcat, segBits, *dstFrag, custom.srcLoc, opId))
+                    else if (!createOp(::wolvrix::lib::dialect::grh::op::concat, segBits, *dstFrag, custom.srcLoc, opId))
                     {
                         return false;
                     }
@@ -4540,7 +4543,7 @@ namespace wolvrix::lib::transform
                     const auto producer = graph.valueDef(values[index]);
                     if (!producer) continue;
                     const auto kind = graph.opKind(producer);
-                    if (isBoundaryOp(kind) && kind != OperationKind::kRegisterReadArrayPort) continue;
+                    if (isBoundaryOp(kind) && kind != ::wolvrix::lib::dialect::grh::op::registerReadArrayPort) continue;
                     for (const auto operand : graph.opOperands(producer))
                         if (const auto found = local.find(operand); found != local.end())
                         {
@@ -4596,13 +4599,13 @@ namespace wolvrix::lib::transform
                 }
                 else
                 {
-                    OperationId concatOp = transaction.createOperation(OperationKind::kConcat);
+                    OperationId concatOp = transaction.createOperation(::wolvrix::lib::dialect::grh::op::concat);
                     for (const auto &entry : ordered)
                     {
                         graph.addOperand(concatOp, entry.second);
                     }
                     // Keep the original array shape on the reassembled view so
-                    // downstream shape-aware users (kSliceArray, ports) stay
+                    // downstream shape-aware users (grh.sliceArray, ports) stay
                     // verifier-legal.
                     viewValue = transaction.createValue(value.width(), value.isSigned(), value.type(),
                                                   value.shape(), value.domain());
@@ -4645,7 +4648,7 @@ namespace wolvrix::lib::transform
                     continue;
                 }
                 const ValueId viewValue = viewIt->second;
-                std::vector<wolvrix::lib::grh::ValueUser> users(value.users().begin(), value.users().end());
+                std::vector<wolvrix::lib::core::ValueUser> users(value.users().begin(), value.users().end());
                 for (const auto &user : users)
                 {
                     if (!user.operation.valid())
@@ -4672,7 +4675,7 @@ namespace wolvrix::lib::transform
             }
 
             transaction.ports();
-            const auto inputPorts = std::vector<wolvrix::lib::grh::Port>(graph.inputPorts().begin(),
+            const auto inputPorts = std::vector<wolvrix::lib::core::Port>(graph.inputPorts().begin(),
                                                                          graph.inputPorts().end());
             for (const auto &port : inputPorts)
             {
@@ -4682,7 +4685,7 @@ namespace wolvrix::lib::transform
                     graph.bindInputPort(port.name, it->second);
                 }
             }
-            const auto outputPorts = std::vector<wolvrix::lib::grh::Port>(graph.outputPorts().begin(),
+            const auto outputPorts = std::vector<wolvrix::lib::core::Port>(graph.outputPorts().begin(),
                                                                           graph.outputPorts().end());
             for (const auto &port : outputPorts)
             {
@@ -4692,7 +4695,7 @@ namespace wolvrix::lib::transform
                     graph.bindOutputPort(port.name, it->second);
                 }
             }
-            const auto inoutPorts = std::vector<wolvrix::lib::grh::InoutPort>(graph.inoutPorts().begin(),
+            const auto inoutPorts = std::vector<wolvrix::lib::core::InoutPort>(graph.inoutPorts().begin(),
                                                                               graph.inoutPorts().end());
             for (const auto &port : inoutPorts)
             {
@@ -4769,7 +4772,7 @@ namespace wolvrix::lib::transform
         }
 
         void writeFragmentMap(const std::string &path,
-                              wolvrix::lib::grh::Design &design,
+                              wolvrix::lib::core::Design &design,
                               std::vector<FragmentRecord> records)
         {
             std::unordered_map<ValueId, uint32_t, ValueIdHash> serializedValues;
@@ -4853,22 +4856,22 @@ namespace wolvrix::lib::transform
     }
 
     CombLoopElimPass::CombLoopElimPass()
-        : Pass("comb-loop-elim", "comb-loop-elim",
-               "Detect combinational loops and record reports"),
+        : core::Pass("comb-loop-elim", "comb-loop-elim",
+               "Detect combinational loops and record reports", detail::validateRtlInput),
           options_({})
     {
     }
 
     CombLoopElimPass::CombLoopElimPass(CombLoopElimOptions options)
-        : Pass("comb-loop-elim", "comb-loop-elim",
-               "Detect combinational loops and record reports"),
+        : core::Pass("comb-loop-elim", "comb-loop-elim",
+               "Detect combinational loops and record reports", detail::validateRtlInput),
           options_(options)
     {
     }
 
-    PassResult CombLoopElimPass::run()
+    core::PassResult CombLoopElimPass::run()
     {
-        PassResult result;
+        core::PassResult result;
         logDebug("begin graphs=" + std::to_string(design().graphs().size()));
         std::size_t totalLoopsDetected = 0;
         std::size_t totalTrueLoops = 0;
@@ -4940,8 +4943,8 @@ namespace wolvrix::lib::transform
                     trackEndpoints(operands, results);
                     const OperationKind opKind = graph.opKind(opId);
                     if ((isBoundaryOp(opKind) &&
-                         opKind != OperationKind::kRegisterReadArrayPort) ||
-                        (options_.treatInstancesAsBoundary && opKind == OperationKind::kInstance))
+                         opKind != ::wolvrix::lib::dialect::grh::op::registerReadArrayPort) ||
+                        (options_.treatInstancesAsBoundary && opKind == ::wolvrix::lib::dialect::grh::op::instance))
                     {
                         continue;
                     }
@@ -4965,8 +4968,8 @@ namespace wolvrix::lib::transform
                 {
                     const OperationKind opKind = graph.opKind(opId);
                     if ((isBoundaryOp(opKind) &&
-                         opKind != OperationKind::kRegisterReadArrayPort) ||
-                        (options_.treatInstancesAsBoundary && opKind == OperationKind::kInstance))
+                         opKind != ::wolvrix::lib::dialect::grh::op::registerReadArrayPort) ||
+                        (options_.treatInstancesAsBoundary && opKind == ::wolvrix::lib::dialect::grh::op::instance))
                     {
                         continue;
                     }
@@ -5030,7 +5033,7 @@ namespace wolvrix::lib::transform
                 }
             };
 
-            auto emitLoopDiagnostic = [&](PassDiagnosticKind kind,
+            auto emitLoopDiagnostic = [&](core::PassDiagnosticKind kind,
                                           const LoopInfo &loop,
                                           const std::string &message) {
                 for (ValueId valueId : loop.loopValues)
@@ -5038,7 +5041,7 @@ namespace wolvrix::lib::transform
                     const Value value = graph.getValue(valueId);
                     if (value.srcLoc())
                     {
-                        if (kind == PassDiagnosticKind::Info)
+                        if (kind == core::PassDiagnosticKind::Info)
                         {
                             info(graph, value, message);
                         }
@@ -5058,7 +5061,7 @@ namespace wolvrix::lib::transform
                     const Operation op = graph.getOperation(opId);
                     if (op.srcLoc())
                     {
-                        if (kind == PassDiagnosticKind::Info)
+                        if (kind == core::PassDiagnosticKind::Info)
                         {
                             info(graph, op, message);
                         }
@@ -5069,7 +5072,7 @@ namespace wolvrix::lib::transform
                         return;
                     }
                 }
-                if (kind == PassDiagnosticKind::Info)
+                if (kind == core::PassDiagnosticKind::Info)
                 {
                     info(graph, message);
                 }
@@ -5118,7 +5121,7 @@ namespace wolvrix::lib::transform
                         report.description.append("\n  note=false loop candidate; fix disabled");
                     }
                 }
-                emitLoopDiagnostic(PassDiagnosticKind::Warning, loop, report.description);
+                emitLoopDiagnostic(core::PassDiagnosticKind::Warning, loop, report.description);
                 if (!options_.outputKey.empty())
                 {
                     sessionReports.push_back(std::move(report));
@@ -5177,14 +5180,14 @@ namespace wolvrix::lib::transform
                     // by any of the loop repair iterations.
                     for (const auto op : graph.operations())
                     {
-                        if (graph.opKind(op) != OperationKind::kSliceStatic) continue;
+                        if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::sliceStatic) continue;
                         const auto operands = graph.opOperands(op);
                         const auto results = graph.opResults(op);
                         if (operands.size() != 1 || results.size() != 1 ||
                             graph.valueWidth(results.front()) != 1 || graph.valueWidth(operands.front()) <= 1)
                             continue;
                         const auto source = graph.valueDef(operands.front());
-                        if (source && graph.opKind(source) == OperationKind::kSliceArray)
+                        if (source && graph.opKind(source) == ::wolvrix::lib::dialect::grh::op::sliceArray)
                             arrayBitProjections.insert(op);
                     }
                 }
@@ -5381,11 +5384,11 @@ namespace wolvrix::lib::transform
         result.graphData = GraphLoopResult{totalLoopsDetected, totalTrueLoops, totalFalseLoops,
             totalFalseLoopsFixed, totalDynArrayLoops, totalFragCapped,
             std::move(fragmentRecords), std::move(sessionReports)};
-        if (!graphKernel()) finishGraphKernels(std::span<const PassResult>(&result, 1));
+        if (!graphKernel()) finishGraphKernels(std::span<const core::PassResult>(&result, 1));
         return result;
     }
 
-    void CombLoopElimPass::finishGraphKernels(std::span<const PassResult> results)
+    void CombLoopElimPass::finishGraphKernels(std::span<const core::PassResult> results)
     {
         std::size_t totalLoopsDetected = 0, totalTrueLoops = 0, totalFalseLoops = 0,
             totalFalseLoopsFixed = 0, totalDynArrayLoops = 0, totalFragCapped = 0;

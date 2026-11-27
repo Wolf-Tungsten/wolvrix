@@ -15,7 +15,7 @@ namespace wolvrix::lib::transform
         bool dropDisabledFirrtlAssertions = false;
     };
 
-    class DeadCodeElimPass : public Pass
+    class DeadCodeElimPass : public core::Pass
     {
     public:
         struct Stats
@@ -42,7 +42,7 @@ namespace wolvrix::lib::transform
         DeadCodeElimPass();
         explicit DeadCodeElimPass(DeadCodeElimOptions options);
 
-        PassResult run() override;
+        core::PassResult run() override;
 
         const Stats& stats() const noexcept { return stats_; }
 

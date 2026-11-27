@@ -1,4 +1,5 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "transform/verify.hpp"
 #include "transform/const_fold.hpp"
@@ -81,7 +82,7 @@ int testFieldWiseStructArray(const std::filesystem::path& sourcePath) {
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
     if (!driver.diagnostics().empty()) {
         std::ostringstream out;
         for (const auto& message : driver.diagnostics().messages()) {
@@ -90,7 +91,7 @@ int testFieldWiseStructArray(const std::filesystem::path& sourcePath) {
         return fail("Unexpected ingest diagnostics: " + out.str());
     }
 
-    const wolvrix::lib::grh::Graph* graph =
+    const wolvrix::lib::core::Graph* graph =
         design.findGraph("ingest_struct_array_fieldwise");
     if (!graph) {
         return fail("Missing ingest_struct_array_fieldwise graph after ingest");
@@ -99,8 +100,8 @@ int testFieldWiseStructArray(const std::filesystem::path& sourcePath) {
     bool sawPerLeafReplicate = false;
     bool sawBankSlice = false;
     bool sawWaySlice = false;
-    for (const wolvrix::lib::grh::ValueId valueId : graph->values()) {
-        const wolvrix::lib::grh::Value value = graph->getValue(valueId);
+    for (const wolvrix::lib::core::ValueId valueId : graph->values()) {
+        const wolvrix::lib::core::Value value = graph->getValue(valueId);
         const int64_t width = value.width();
         if (width > kMaxLeafValueWidth) {
             return fail("Value wider than the per-leaf bound " +
@@ -111,14 +112,14 @@ int testFieldWiseStructArray(const std::filesystem::path& sourcePath) {
             return fail("Whole-array struct value materialized: width=" + std::to_string(width));
         }
     }
-    for (const wolvrix::lib::grh::OperationId opId : graph->operations()) {
-        const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-        if ((op.kind() == wolvrix::lib::grh::OperationKind::kSliceDynamic ||
-             op.kind() == wolvrix::lib::grh::OperationKind::kSliceArray) &&
+    for (const wolvrix::lib::core::OperationId opId : graph->operations()) {
+        const wolvrix::lib::core::Operation op = graph->getOperation(opId);
+        if ((op.kind() == ::wolvrix::lib::dialect::grh::op::sliceDynamic ||
+             op.kind() == ::wolvrix::lib::dialect::grh::op::sliceArray) &&
             op.operands().size() == 2 && op.results().size() == 1) {
             const int64_t baseWidth = graph->getValue(op.operands().front()).width();
             const int64_t resultWidth = graph->getValue(op.results().front()).width();
-            if (op.kind() == wolvrix::lib::grh::OperationKind::kSliceDynamic &&
+            if (op.kind() == ::wolvrix::lib::dialect::grh::op::sliceDynamic &&
                 baseWidth == 2048 && resultWidth == 256) {
                 sawBankSlice = true;
                 if (graph->getValue(op.operands()[1]).width() < 11) {
@@ -128,16 +129,16 @@ int testFieldWiseStructArray(const std::filesystem::path& sourcePath) {
             if (baseWidth == 256 && resultWidth == 64) {
                 sawWaySlice = true;
                 const int64_t minIndexWidth =
-                    op.kind() == wolvrix::lib::grh::OperationKind::kSliceDynamic ? 8 : 2;
+                    op.kind() == ::wolvrix::lib::dialect::grh::op::sliceDynamic ? 8 : 2;
                 if (graph->getValue(op.operands()[1]).width() < minIndexWidth) {
                     return fail("Way index cannot address all four entries");
                 }
             }
         }
-        if (op.kind() != wolvrix::lib::grh::OperationKind::kReplicate) {
+        if (op.kind() != ::wolvrix::lib::dialect::grh::op::replicate) {
             continue;
         }
-        for (const wolvrix::lib::grh::ValueId result : op.results()) {
+        for (const wolvrix::lib::core::ValueId result : op.results()) {
             if (graph->getValue(result).width() == kPerLeafRepWidth) {
                 sawPerLeafReplicate = true;
             }
@@ -156,7 +157,7 @@ int testFieldWiseStructArray(const std::filesystem::path& sourcePath) {
         const int64_t operandWidth = graph->getValue(op.operands().front()).width();
         const int64_t resultWidth = graph->getValue(op.results().front()).width();
         if (resultWidth != *rep * operandWidth) {
-            return fail("kReplicate width mismatch: result=" + std::to_string(resultWidth) +
+            return fail("grh.replicate width mismatch: result=" + std::to_string(resultWidth) +
                         " rep=" + std::to_string(*rep) +
                         " operand=" + std::to_string(operandWidth));
         }
@@ -189,10 +190,10 @@ int testPartialStructWrites(const std::filesystem::path& sourcePath) {
     unsigned concats = 0;
     for (const auto id : graph->operations()) {
         const auto op = graph->getOperation(id);
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kRegister) {
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::registerDecl) {
             ++registers;
         }
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kConcat) {
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::concat) {
             ++concats;
             // The largest leaf is four 8-bit masks. No partial update may
             // concatenate a complete leaf in place of one addressed element.
@@ -217,16 +218,16 @@ int testArrayConstruction(const std::filesystem::path& sourcePath) {
     wolvrix::lib::ingest::ConvertDriver driver;
     auto design = driver.convert(bundle->compilation->getRoot());
     if (driver.diagnostics().hasError()) return fail("Array construction ingest failed");
-    wolvrix::lib::transform::PassManager verifier;
+    ::wolvrix::lib::core::PassManager verifier;
     verifier.addPass(std::make_unique<wolvrix::lib::transform::GrhVerifyPass>());
-    wolvrix::lib::transform::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     if (!verifier.run(design, diagnostics).success) return fail("Raw array constructor contract is invalid");
     const auto *graph = design.findGraph("ingest_array_create");
     if (!graph) return fail("Missing array construction graph");
     unsigned scalarArrays = 0, nestedArrays = 0, singletons = 0;
     for (const auto id : graph->operations()) {
         const auto op = graph->getOperation(id);
-        if (op.kind() != wolvrix::lib::grh::OperationKind::kArrayCreate) continue;
+        if (op.kind() != ::wolvrix::lib::dialect::grh::op::arrayCreate) continue;
         const auto value = graph->getValue(op.results()[0]);
         scalarArrays += value.shape().size() == 1 && value.shape()[0] == 4;
         nestedArrays += value.shape().size() == 2 && value.shape()[0] == 2 && value.shape()[1] == 2;
@@ -236,7 +237,7 @@ int testArrayConstruction(const std::filesystem::path& sourcePath) {
         return fail("Raw ingest lost struct, range-direction, pattern or sub-array construction: scalar=" +
                     std::to_string(scalarArrays) + " nested=" + std::to_string(nestedArrays) +
                     " singleton=" + std::to_string(singletons));
-    wolvrix::lib::transform::PassManager folder;
+    ::wolvrix::lib::core::PassManager folder;
     folder.addPass(std::make_unique<wolvrix::lib::transform::ConstantFoldPass>());
     if (!folder.run(design, diagnostics).success) return fail("Array order fixture failed to fold");
     for (const char *name : {"descending_bits", "ascending_bits", "nested_bits", "pattern_bits", "singleton_bits", "mixed_bits"}) {
@@ -244,7 +245,7 @@ int testArrayConstruction(const std::filesystem::path& sourcePath) {
         bool found = false;
         for (unsigned depth = 0; depth < 32; ++depth) {
             const auto op = graph->getOperation(graph->valueDef(value));
-            if (op.kind() == wolvrix::lib::grh::OperationKind::kConstant) {
+            if (op.kind() == ::wolvrix::lib::dialect::grh::op::constant) {
                 const auto literal = std::get<std::string>(*op.attr("constValue"));
                 const auto expected = std::string_view(name) == "singleton_bits" ? UINT64_C(0x11) :
                     std::string_view(name) == "mixed_bits" ? UINT64_C(0x443322112211) : UINT64_C(0x44332211);
@@ -253,7 +254,7 @@ int testArrayConstruction(const std::filesystem::path& sourcePath) {
                 found = true;
                 break;
             }
-            if ((op.kind() != wolvrix::lib::grh::OperationKind::kAssign) || op.operands().size() != 1)
+            if ((op.kind() != ::wolvrix::lib::dialect::grh::op::assign) || op.operands().size() != 1)
                 return fail("Array order fixture did not fold: " + std::string(name));
             value = op.operands()[0];
         }

@@ -6,17 +6,17 @@
 namespace wolvrix::lib::transform
 {
 
-    class MemoryReadRetimePass : public Pass
+    class MemoryReadRetimePass : public core::Pass
     {
     public:
         MemoryReadRetimePass();
 
-        PassResult run() override;
-        bool preservesDialects() const noexcept override { return true; }
-        std::unique_ptr<Pass> cloneGraphKernel() const override {
+        core::PassResult run() override;
+        bool allowsFusedGraphPipeline() const noexcept override { return true; }
+        std::unique_ptr<core::Pass> cloneGraphKernel() const override {
             return std::make_unique<MemoryReadRetimePass>();
         }
-        void finishGraphKernels(std::span<const PassResult> results) override;
+        void finishGraphKernels(std::span<const core::PassResult> results) override;
     };
 
 } // namespace wolvrix::lib::transform

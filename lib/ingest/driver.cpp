@@ -1,6 +1,9 @@
 #include "ingest/ingest.hpp"
+#include "core/detail/attribute_keys.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include "ingest/firrtl.hpp"
+#include "ingest/node_attributes.hpp"
 #include "ingest/sv.hpp"
 #include "mixed.hpp"
 #include "core/transform.hpp"
@@ -18,47 +21,80 @@
 
 namespace wolvrix::lib::ingest {
 
+namespace {
+
+const bool attributeKeysRegistered = [] {
+    constexpr std::string_view keys[]{
+        "firrtl.effectKind",
+        "firrtl.effectLabel",
+        "firrtl.line",
+        "firrtl.memory",
+        "firrtl.memoryClockHistory",
+        "firrtl.memoryCollision",
+        "firrtl.memoryPipeline",
+        "firrtl.node.members",
+        "firrtl.node.origins",
+        "firrtl.node.rootResults",
+        "firrtl.node.roots",
+        "firrtl.readUnderWrite",
+        "ingest.abi.view",
+        "ingest.link.kind",
+    };
+    core::detail::registerAttributeKeys(keys);
+    return true;
+}();
+
+} // namespace
+
 namespace detail {
 IngestResult completePipeline(IngestResult result, const IngestRequest& request) {
     if (request.pipeline == IngestPipeline::Ingest || !result.success()) return result;
     namespace transform = wolvrix::lib::transform;
     result.ingestDiagnosticCount = result.diagnostics.size();
     const auto started = std::chrono::steady_clock::now();
-    transform::PassManagerOptions options;
+    core::PassManagerOptions options;
+    node::configureRetention(options);
     options.graphThreads = std::max(std::size_t{1}, request.firrtl.lowerThreads);
     options.keepDeclaredSymbols = true;
     options.logLevel = request.logLevel;
     if (request.logSink) options.logSink = [&](auto level, auto tag, auto message) {
         request.logSink({level, std::string(tag), std::string(message)});
     };
-    transform::PassDiagnostics diagnostics;
+    core::PassDiagnostics diagnostics;
     bool success = true;
-    const auto append = [&](transform::PassManagerResult stages) {
+    std::size_t reported = 0;
+    const auto convertDiagnostic = [](const core::PassDiagnostic& entry) {
+        const auto kind = entry.kind == core::DiagnosticKind::Error ? IngestSeverity::Error :
+            entry.kind == core::DiagnosticKind::Warning ? IngestSeverity::Warning :
+            entry.kind == core::DiagnosticKind::Info ? IngestSeverity::Info : IngestSeverity::Debug;
+        std::optional<SourcePosition> position;
+        if (entry.sourcePosition) position = SourcePosition{{}, entry.sourcePosition->file,
+            entry.sourcePosition->line, entry.sourcePosition->column, {}, {}};
+        return IngestDiagnostic{kind, entry.message, entry.context, entry.passName,
+            entry.originSymbol, std::move(position)};
+    };
+    const auto append = [&](core::PassManagerResult stages) {
         success &= stages.success;
         for (auto& item : stages.stages) {
             IngestPrefixStage stage{item.pass, {}, item.wallSeconds, item.workerSeconds, item.overlapped};
-            for (const auto& entry : item.diagnostics) {
-                const auto kind = entry.kind == diag::DiagnosticKind::Error ? IngestSeverity::Error :
-                    entry.kind == diag::DiagnosticKind::Warning ? IngestSeverity::Warning :
-                    entry.kind == diag::DiagnosticKind::Info ? IngestSeverity::Info : IngestSeverity::Debug;
-                std::optional<SourcePosition> position;
-                if (entry.sourcePosition) position = SourcePosition{{}, entry.sourcePosition->file,
-                    entry.sourcePosition->line, entry.sourcePosition->column, {}, {}};
-                stage.diagnostics.push_back({kind, entry.message, entry.context, entry.passName,
-                    entry.originSymbol, std::move(position)});
-            }
+            for (const auto& entry : item.diagnostics)
+                stage.diagnostics.push_back(convertDiagnostic(entry));
             result.diagnostics.insert(result.diagnostics.end(), stage.diagnostics.begin(), stage.diagnostics.end());
+            reported += stage.diagnostics.size();
             result.prefixStages.push_back(std::move(stage));
         }
+        const auto messages = diagnostics.messages();
+        for (; reported < messages.size(); ++reported)
+            result.diagnostics.push_back(convertDiagnostic(messages[reported]));
     };
     // XMR can create cross-graph ports and writers. The local normalization
     // kernels must observe those changes, so publication is a real barrier.
     try {
-    transform::PassManager crossGraph(options);
+    core::PassManager crossGraph(options);
     crossGraph.addPass(std::make_unique<transform::XmrResolvePass>());
     append(crossGraph.run(*result.design, diagnostics));
     if (success) {
-        transform::PassManager local(options);
+        core::PassManager local(options);
         local.addPass(std::make_unique<transform::MuxTreeFoldPass>());
         local.addPass(std::make_unique<transform::RegisterWriteNormalizePass>(true));
         local.addPass(std::make_unique<transform::MuxTreeFoldPass>(true));
@@ -68,7 +104,7 @@ IngestResult completePipeline(IngestResult result, const IngestRequest& request)
     if (success) {
         // Inout drive summaries and blackbox stub publication depend on the
         // complete catalog. Keep their original ordering between local chains.
-        transform::PassManager guards(options);
+        core::PassManager guards(options);
         guards.addPass(std::make_unique<transform::MultiDrivenGuardPass>());
         guards.addPass(std::make_unique<transform::BlackboxGuardPass>());
         append(guards.run(*result.design, diagnostics));
@@ -76,7 +112,7 @@ IngestResult completePipeline(IngestResult result, const IngestRequest& request)
     if (success) {
         // Flatten imports source columns directly; its callers do not need a
         // source-ID remap or a separate catalog scan before the final kernel.
-        transform::PassManager tail(options);
+        core::PassManager tail(options);
         tail.addPass(std::make_unique<transform::LatchTransparentReadPass>());
         append(tail.runGraphPipeline(*result.design, diagnostics));
     }
@@ -140,7 +176,7 @@ IngestResult readSources(const IngestRequest& request) {
         // request-level lists while preserving every graph's values and ops.
         auto& design = *result.design;
         design.sortGraphOrder();
-        std::vector<grh::SymbolId> declared(design.declaredSymbols().begin(), design.declaredSymbols().end());
+        std::vector<core::SymbolId> declared(design.declaredSymbols().begin(), design.declaredSymbols().end());
         std::sort(declared.begin(), declared.end(), [&](auto left, auto right) {
             return design.symbolText(left) < design.symbolText(right);
         });
@@ -172,7 +208,7 @@ IngestResult specializeModule(const IngestRequest& request,
 
 IngestResult linkModules(const IngestRequest& request, std::vector<IngestResult> modules) {
     IngestResult result;
-    grh::Design design;
+    core::Design design;
     bool failed = modules.empty();
     for (const IngestResult& module : modules) {
         result.sourceOwners.insert(result.sourceOwners.end(),
@@ -199,7 +235,7 @@ IngestResult linkModules(const IngestRequest& request, std::vector<IngestResult>
         const auto& graph = *design.findGraph(name);
         for (const auto op : graph.operations()) {
             const auto operation = graph.getOperation(op);
-            if (graph.opKind(op) != grh::OperationKind::kInstance) continue;
+            if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::instance) continue;
             const auto module = operation.attr("moduleName");
             if (!module || !std::holds_alternative<std::string>(*module) || !design.findGraph(std::get<std::string>(*module))) {
                 result.diagnostics.push_back({IngestSeverity::Error, "unresolved linked instance in " + name, name, "ingest-link"}); failed = true;

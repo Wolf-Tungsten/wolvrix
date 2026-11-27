@@ -1,4 +1,6 @@
 #include "transform/repcut.hpp"
+#include "dialect/grh/ops.hpp"
+#include "input_validation.hpp"
 #include "transform/repcut_boundary_bundle.hpp"
 #include "transform/repcut_partition_set.hpp"
 
@@ -189,9 +191,9 @@ namespace wolvrix::lib::transform
         using PartitionSet = wolvrix::lib::transform::detail::PartitionSet;
 
         template <typename T>
-        std::optional<T> getAttr(const wolvrix::lib::grh::Operation &op, std::string_view key)
+        std::optional<T> getAttr(const wolvrix::lib::core::Operation &op, std::string_view key)
         {
-            std::optional<wolvrix::lib::grh::AttributeValue> attr = op.attr(key);
+            std::optional<wolvrix::lib::core::AttributeValue> attr = op.attr(key);
             if (!attr)
             {
                 return std::nullopt;
@@ -203,135 +205,135 @@ namespace wolvrix::lib::transform
             return std::nullopt;
         }
 
-        std::optional<std::vector<std::string>> getAttrStrings(const wolvrix::lib::grh::Operation &op,
+        std::optional<std::vector<std::string>> getAttrStrings(const wolvrix::lib::core::Operation &op,
                                                                std::string_view key)
         {
             return getAttr<std::vector<std::string>>(op, key);
         }
 
-        std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation &op, std::string_view key)
+        std::optional<std::string> getAttrString(const wolvrix::lib::core::Operation &op, std::string_view key)
         {
             return getAttr<std::string>(op, key);
         }
 
-        wolvrix::lib::grh::OperationId findMatchingDpicImport(const wolvrix::lib::grh::Graph &graph,
-                                                              const wolvrix::lib::grh::Operation &dpiCall)
+        wolvrix::lib::core::OperationId findMatchingDpicImport(const wolvrix::lib::core::Graph &graph,
+                                                              const wolvrix::lib::core::Operation &dpiCall)
         {
-            if (dpiCall.kind() != wolvrix::lib::grh::OperationKind::kDpicCall)
+            if (dpiCall.kind() != ::wolvrix::lib::dialect::grh::op::dpicCall)
             {
-                return wolvrix::lib::grh::OperationId::invalid();
+                return wolvrix::lib::core::OperationId::invalid();
             }
             const auto importSym = getAttrString(dpiCall, "targetImportSymbol");
             if (!importSym || importSym->empty())
             {
-                return wolvrix::lib::grh::OperationId::invalid();
+                return wolvrix::lib::core::OperationId::invalid();
             }
-            const wolvrix::lib::grh::OperationId importOpId = graph.findOperation(*importSym);
+            const wolvrix::lib::core::OperationId importOpId = graph.findOperation(*importSym);
             if (!importOpId.valid())
             {
-                return wolvrix::lib::grh::OperationId::invalid();
+                return wolvrix::lib::core::OperationId::invalid();
             }
-            if (graph.opKind(importOpId) != wolvrix::lib::grh::OperationKind::kDpicImport)
+            if (graph.opKind(importOpId) != ::wolvrix::lib::dialect::grh::op::dpicImport)
             {
-                return wolvrix::lib::grh::OperationId::invalid();
+                return wolvrix::lib::core::OperationId::invalid();
             }
             return importOpId;
         }
 
-        std::optional<bool> getAttrBool(const wolvrix::lib::grh::Operation &op, std::string_view key)
+        std::optional<bool> getAttrBool(const wolvrix::lib::core::Operation &op, std::string_view key)
         {
             return getAttr<bool>(op, key);
         }
 
-        bool opHasEvents(const wolvrix::lib::grh::Operation &op)
+        bool opHasEvents(const wolvrix::lib::core::Operation &op)
         {
             auto edges = getAttrStrings(op, "eventEdge");
             return edges && !edges->empty();
         }
 
-        bool opHasReturnedEffectValue(const wolvrix::lib::grh::Operation &op)
+        bool opHasReturnedEffectValue(const wolvrix::lib::core::Operation &op)
         {
             if (!getAttrBool(op, "hasReturn").value_or(false))
             {
                 return false;
             }
-            return op.kind() == wolvrix::lib::grh::OperationKind::kDpicCall ||
-                   op.kind() == wolvrix::lib::grh::OperationKind::kSystemTask;
+            return op.kind() == ::wolvrix::lib::dialect::grh::op::dpicCall ||
+                   op.kind() == ::wolvrix::lib::dialect::grh::op::systemTask;
         }
 
-        bool isEffectSinkOpKind(wolvrix::lib::grh::OperationKind kind)
+        bool isEffectSinkOpKind(wolvrix::lib::core::OperationKind kind)
         {
             switch (kind)
             {
-            case wolvrix::lib::grh::OperationKind::kSystemTask:
+            case ::wolvrix::lib::dialect::grh::op::systemTask:
                 return true;
             default:
                 return false;
             }
         }
 
-        bool isEffectSinkOp(const wolvrix::lib::grh::Operation &op)
+        bool isEffectSinkOp(const wolvrix::lib::core::Operation &op)
         {
             if (isEffectSinkOpKind(op.kind()))
             {
                 return !opHasReturnedEffectValue(op);
             }
-            return op.kind() == wolvrix::lib::grh::OperationKind::kDpicCall &&
+            return op.kind() == ::wolvrix::lib::dialect::grh::op::dpicCall &&
                    !opHasReturnedEffectValue(op);
         }
 
-        bool isSinkOpKind(wolvrix::lib::grh::OperationKind kind)
+        bool isSinkOpKind(wolvrix::lib::core::OperationKind kind)
         {
             switch (kind)
             {
-            case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayMaskPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterFillPort:
-            case wolvrix::lib::grh::OperationKind::kLatchWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerFillPort:
+            case ::wolvrix::lib::dialect::grh::op::latchWritePort:
                 return true;
             default:
                 return isEffectSinkOpKind(kind);
             }
         }
 
-        bool isSinkOp(const wolvrix::lib::grh::Operation &op)
+        bool isSinkOp(const wolvrix::lib::core::Operation &op)
         {
-            if (op.kind() == wolvrix::lib::grh::OperationKind::kDpicCall ||
-                op.kind() == wolvrix::lib::grh::OperationKind::kSystemTask)
+            if (op.kind() == ::wolvrix::lib::dialect::grh::op::dpicCall ||
+                op.kind() == ::wolvrix::lib::dialect::grh::op::systemTask)
             {
                 return !opHasReturnedEffectValue(op);
             }
             return isSinkOpKind(op.kind()) || isEffectSinkOp(op);
         }
 
-        bool isHierOpKind(wolvrix::lib::grh::OperationKind kind)
+        bool isHierOpKind(wolvrix::lib::core::OperationKind kind)
         {
             switch (kind)
             {
-            case wolvrix::lib::grh::OperationKind::kInstance:
-            case wolvrix::lib::grh::OperationKind::kBlackbox:
+            case ::wolvrix::lib::dialect::grh::op::instance:
+            case ::wolvrix::lib::dialect::grh::op::blackbox:
                 return true;
             default:
                 return false;
             }
         }
 
-        bool isSourceOpKind(wolvrix::lib::grh::OperationKind kind)
+        bool isSourceOpKind(wolvrix::lib::core::OperationKind kind)
         {
             switch (kind)
             {
-            case wolvrix::lib::grh::OperationKind::kConstant:
-            case wolvrix::lib::grh::OperationKind::kRegisterReadPort:
-            case wolvrix::lib::grh::OperationKind::kLatchReadPort:
+            case ::wolvrix::lib::dialect::grh::op::constant:
+            case ::wolvrix::lib::dialect::grh::op::registerReadPort:
+            case ::wolvrix::lib::dialect::grh::op::latchReadPort:
                 return true;
             default:
                 return false;
             }
         }
 
-        bool isCombOp(const wolvrix::lib::grh::Operation &op)
+        bool isCombOp(const wolvrix::lib::core::Operation &op)
         {
             if (opHasEvents(op))
             {
@@ -340,49 +342,49 @@ namespace wolvrix::lib::transform
 
             switch (op.kind())
             {
-            case wolvrix::lib::grh::OperationKind::kConstant:
-            case wolvrix::lib::grh::OperationKind::kAdd:
-            case wolvrix::lib::grh::OperationKind::kSub:
-            case wolvrix::lib::grh::OperationKind::kMul:
-            case wolvrix::lib::grh::OperationKind::kDiv:
-            case wolvrix::lib::grh::OperationKind::kMod:
-            case wolvrix::lib::grh::OperationKind::kEq:
-            case wolvrix::lib::grh::OperationKind::kNe:
-            case wolvrix::lib::grh::OperationKind::kCaseEq:
-            case wolvrix::lib::grh::OperationKind::kCaseNe:
-            case wolvrix::lib::grh::OperationKind::kWildcardEq:
-            case wolvrix::lib::grh::OperationKind::kWildcardNe:
-            case wolvrix::lib::grh::OperationKind::kLt:
-            case wolvrix::lib::grh::OperationKind::kLe:
-            case wolvrix::lib::grh::OperationKind::kGt:
-            case wolvrix::lib::grh::OperationKind::kGe:
-            case wolvrix::lib::grh::OperationKind::kAnd:
-            case wolvrix::lib::grh::OperationKind::kOr:
-            case wolvrix::lib::grh::OperationKind::kXor:
-            case wolvrix::lib::grh::OperationKind::kXnor:
-            case wolvrix::lib::grh::OperationKind::kNot:
-            case wolvrix::lib::grh::OperationKind::kLogicAnd:
-            case wolvrix::lib::grh::OperationKind::kLogicOr:
-            case wolvrix::lib::grh::OperationKind::kLogicNot:
-            case wolvrix::lib::grh::OperationKind::kReduceAnd:
-            case wolvrix::lib::grh::OperationKind::kReduceOr:
-            case wolvrix::lib::grh::OperationKind::kReduceXor:
-            case wolvrix::lib::grh::OperationKind::kReduceNor:
-            case wolvrix::lib::grh::OperationKind::kReduceNand:
-            case wolvrix::lib::grh::OperationKind::kReduceXnor:
-            case wolvrix::lib::grh::OperationKind::kShl:
-            case wolvrix::lib::grh::OperationKind::kLShr:
-            case wolvrix::lib::grh::OperationKind::kAShr:
-            case wolvrix::lib::grh::OperationKind::kMux:
-            case wolvrix::lib::grh::OperationKind::kAssign:
-            case wolvrix::lib::grh::OperationKind::kConcat:
-            case wolvrix::lib::grh::OperationKind::kReplicate:
-            case wolvrix::lib::grh::OperationKind::kSliceStatic:
-            case wolvrix::lib::grh::OperationKind::kSliceDynamic:
-            case wolvrix::lib::grh::OperationKind::kSliceArray:
-            case wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::constant:
+            case ::wolvrix::lib::dialect::grh::op::add:
+            case ::wolvrix::lib::dialect::grh::op::sub:
+            case ::wolvrix::lib::dialect::grh::op::mul:
+            case ::wolvrix::lib::dialect::grh::op::div:
+            case ::wolvrix::lib::dialect::grh::op::mod:
+            case ::wolvrix::lib::dialect::grh::op::eq:
+            case ::wolvrix::lib::dialect::grh::op::ne:
+            case ::wolvrix::lib::dialect::grh::op::caseEq:
+            case ::wolvrix::lib::dialect::grh::op::caseNe:
+            case ::wolvrix::lib::dialect::grh::op::wildcardEq:
+            case ::wolvrix::lib::dialect::grh::op::wildcardNe:
+            case ::wolvrix::lib::dialect::grh::op::lt:
+            case ::wolvrix::lib::dialect::grh::op::le:
+            case ::wolvrix::lib::dialect::grh::op::gt:
+            case ::wolvrix::lib::dialect::grh::op::ge:
+            case ::wolvrix::lib::dialect::grh::op::bitAnd:
+            case ::wolvrix::lib::dialect::grh::op::bitOr:
+            case ::wolvrix::lib::dialect::grh::op::bitXor:
+            case ::wolvrix::lib::dialect::grh::op::bitXnor:
+            case ::wolvrix::lib::dialect::grh::op::bitNot:
+            case ::wolvrix::lib::dialect::grh::op::logicAnd:
+            case ::wolvrix::lib::dialect::grh::op::logicOr:
+            case ::wolvrix::lib::dialect::grh::op::logicNot:
+            case ::wolvrix::lib::dialect::grh::op::reduceAnd:
+            case ::wolvrix::lib::dialect::grh::op::reduceOr:
+            case ::wolvrix::lib::dialect::grh::op::reduceXor:
+            case ::wolvrix::lib::dialect::grh::op::reduceNor:
+            case ::wolvrix::lib::dialect::grh::op::reduceNand:
+            case ::wolvrix::lib::dialect::grh::op::reduceXnor:
+            case ::wolvrix::lib::dialect::grh::op::shl:
+            case ::wolvrix::lib::dialect::grh::op::lShr:
+            case ::wolvrix::lib::dialect::grh::op::aShr:
+            case ::wolvrix::lib::dialect::grh::op::mux:
+            case ::wolvrix::lib::dialect::grh::op::assign:
+            case ::wolvrix::lib::dialect::grh::op::concat:
+            case ::wolvrix::lib::dialect::grh::op::replicate:
+            case ::wolvrix::lib::dialect::grh::op::sliceStatic:
+            case ::wolvrix::lib::dialect::grh::op::sliceDynamic:
+            case ::wolvrix::lib::dialect::grh::op::sliceArray:
+            case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
                 return true;
-            case wolvrix::lib::grh::OperationKind::kSystemFunction:
+            case ::wolvrix::lib::dialect::grh::op::systemFunction:
             {
                 auto sideEffects = getAttrBool(op, "hasSideEffects");
                 return !sideEffects || !*sideEffects;
@@ -392,34 +394,34 @@ namespace wolvrix::lib::transform
             }
         }
 
-        bool isAscConeTraversalOp(const wolvrix::lib::grh::Operation &op)
+        bool isAscConeTraversalOp(const wolvrix::lib::core::Operation &op)
         {
             return isCombOp(op) || opHasReturnedEffectValue(op);
         }
 
-        bool isSourceValue(const wolvrix::lib::grh::Graph &graph,
-                           wolvrix::lib::grh::ValueId value,
-                           const std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> &inoutInputValues)
+        bool isSourceValue(const wolvrix::lib::core::Graph &graph,
+                           wolvrix::lib::core::ValueId value,
+                           const std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> &inoutInputValues)
         {
             if (graph.valueIsInput(value) || inoutInputValues.find(value) != inoutInputValues.end())
             {
                 return true;
             }
 
-            const wolvrix::lib::grh::OperationId defOp = graph.valueDef(value);
+            const wolvrix::lib::core::OperationId defOp = graph.valueDef(value);
             if (!defOp.valid())
             {
                 return true;
             }
 
-            const wolvrix::lib::grh::Operation op = graph.getOperation(defOp);
+            const wolvrix::lib::core::Operation op = graph.getOperation(defOp);
             return isSourceOpKind(op.kind());
         }
 
         struct PhaseAData
         {
-            std::unordered_map<wolvrix::lib::grh::OperationId, NodeId, wolvrix::lib::grh::OperationIdHash> opToNode;
-            std::vector<wolvrix::lib::grh::OperationId> nodeToOp;
+            std::unordered_map<wolvrix::lib::core::OperationId, NodeId, wolvrix::lib::core::OperationIdHash> opToNode;
+            std::vector<wolvrix::lib::core::OperationId> nodeToOp;
             std::vector<std::vector<NodeId>> inNeighbors;
             std::vector<std::vector<NodeId>> outNeighbors;
         };
@@ -433,8 +435,8 @@ namespace wolvrix::lib::transform
             };
 
             Kind kind = Kind::Operation;
-            wolvrix::lib::grh::OperationId op = wolvrix::lib::grh::OperationId::invalid();
-            wolvrix::lib::grh::ValueId value = wolvrix::lib::grh::ValueId::invalid();
+            wolvrix::lib::core::OperationId op = wolvrix::lib::core::OperationId::invalid();
+            wolvrix::lib::core::ValueId value = wolvrix::lib::core::ValueId::invalid();
         };
 
         struct AscInfo
@@ -470,9 +472,9 @@ namespace wolvrix::lib::transform
 
         struct StorageInfo
         {
-            wolvrix::lib::grh::OperationId declOp = wolvrix::lib::grh::OperationId::invalid();
-            std::vector<wolvrix::lib::grh::OperationId> readPorts;
-            std::vector<wolvrix::lib::grh::OperationId> writePorts;
+            wolvrix::lib::core::OperationId declOp = wolvrix::lib::core::OperationId::invalid();
+            std::vector<wolvrix::lib::core::OperationId> readPorts;
+            std::vector<wolvrix::lib::core::OperationId> writePorts;
         };
 
         struct ValueInfo
@@ -480,8 +482,8 @@ namespace wolvrix::lib::transform
             std::string symbol;
             int32_t width = 0;
             bool isSigned = false;
-            wolvrix::lib::grh::ValueType type = wolvrix::lib::grh::ValueType::Logic;
-            std::optional<wolvrix::lib::grh::SrcLoc> srcLoc;
+            wolvrix::lib::core::ValueType type = wolvrix::lib::core::ValueType::Logic;
+            std::optional<wolvrix::lib::core::SrcLoc> srcLoc;
         };
 
         struct BoundaryPortGroupKey
@@ -510,7 +512,7 @@ namespace wolvrix::lib::transform
             uint32_t ownerPart = 0;
             std::vector<uint32_t> dstParts;
             std::string dstSignature;
-            std::vector<wolvrix::lib::grh::ValueId> members;
+            std::vector<wolvrix::lib::core::ValueId> members;
             int64_t totalWidth = 0;
         };
 
@@ -523,7 +525,7 @@ namespace wolvrix::lib::transform
 
         struct CrossPartitionValue
         {
-            wolvrix::lib::grh::ValueId value = wolvrix::lib::grh::ValueId::invalid();
+            wolvrix::lib::core::ValueId value = wolvrix::lib::core::ValueId::invalid();
             uint32_t srcPart = 0;
             uint32_t dstPart = 0;
             bool requiresPort = false;
@@ -532,11 +534,11 @@ namespace wolvrix::lib::transform
 
         struct ForbiddenCrossSample
         {
-            wolvrix::lib::grh::ValueId value = wolvrix::lib::grh::ValueId::invalid();
-            wolvrix::lib::grh::OperationId defOp = wolvrix::lib::grh::OperationId::invalid();
-            wolvrix::lib::grh::OperationKind defKind = wolvrix::lib::grh::OperationKind::kConstant;
+            wolvrix::lib::core::ValueId value = wolvrix::lib::core::ValueId::invalid();
+            wolvrix::lib::core::OperationId defOp = wolvrix::lib::core::OperationId::invalid();
+            wolvrix::lib::core::OperationKind defKind = ::wolvrix::lib::dialect::grh::op::constant;
             bool defKindKnown = false;
-            wolvrix::lib::grh::OperationId useOp = wolvrix::lib::grh::OperationId::invalid();
+            wolvrix::lib::core::OperationId useOp = wolvrix::lib::core::OperationId::invalid();
             uint32_t srcPart = 0;
             uint32_t dstPart = 0;
         };
@@ -572,14 +574,14 @@ namespace wolvrix::lib::transform
             return out;
         }
 
-        std::string formatValueId(wolvrix::lib::grh::ValueId id)
+        std::string formatValueId(wolvrix::lib::core::ValueId id)
         {
             std::ostringstream oss;
             oss << "v" << id.index << "g" << id.generation;
             return oss.str();
         }
 
-        std::string formatOperationRef(const wolvrix::lib::grh::Graph &graph, wolvrix::lib::grh::OperationId opId)
+        std::string formatOperationRef(const wolvrix::lib::core::Graph &graph, wolvrix::lib::core::OperationId opId)
         {
             if (!opId.valid())
             {
@@ -588,12 +590,12 @@ namespace wolvrix::lib::transform
             const auto op = graph.getOperation(opId);
             std::ostringstream oss;
             oss << "o" << opId.index << "g" << opId.generation
-                << ":" << wolvrix::lib::grh::toString(op.kind())
+                << ":" << wolvrix::lib::core::toString(op.kind())
                 << ":" << op.symbolText();
             return oss.str();
         }
 
-        ValueInfo captureValueInfo(const wolvrix::lib::grh::Graph &graph, wolvrix::lib::grh::ValueId valueId)
+        ValueInfo captureValueInfo(const wolvrix::lib::core::Graph &graph, wolvrix::lib::core::ValueId valueId)
         {
             const auto value = graph.getValue(valueId);
             ValueInfo info;
@@ -607,7 +609,7 @@ namespace wolvrix::lib::transform
 
         std::string normalizePortBase(std::string_view text, std::string_view fallback)
         {
-            std::string normalized = wolvrix::lib::grh::Graph::normalizeComponent(text);
+            std::string normalized = wolvrix::lib::core::Graph::normalizeComponent(text);
             if (normalized.empty())
             {
                 normalized = std::string(fallback);
@@ -659,7 +661,7 @@ namespace wolvrix::lib::transform
             }
         }
 
-        std::string uniqueGraphName(wolvrix::lib::grh::Design &design, std::string base)
+        std::string uniqueGraphName(wolvrix::lib::core::Design &design, std::string base)
         {
             std::string candidate = std::move(base);
             const std::string root = candidate;
@@ -695,10 +697,10 @@ namespace wolvrix::lib::transform
             return out;
         }
 
-        wolvrix::lib::grh::OperationId findUniqueInstance(const wolvrix::lib::grh::Graph &graph,
+        wolvrix::lib::core::OperationId findUniqueInstance(const wolvrix::lib::core::Graph &graph,
                                                           std::string_view instanceName)
         {
-            wolvrix::lib::grh::OperationId found = wolvrix::lib::grh::OperationId::invalid();
+            wolvrix::lib::core::OperationId found = wolvrix::lib::core::OperationId::invalid();
             for (const auto opId : graph.operations())
             {
                 if (!opId.valid())
@@ -706,7 +708,7 @@ namespace wolvrix::lib::transform
                     continue;
                 }
                 const auto op = graph.getOperation(opId);
-                if (op.kind() != wolvrix::lib::grh::OperationKind::kInstance)
+                if (op.kind() != ::wolvrix::lib::dialect::grh::op::instance)
                 {
                     continue;
                 }
@@ -717,14 +719,14 @@ namespace wolvrix::lib::transform
                 }
                 if (found.valid())
                 {
-                    return wolvrix::lib::grh::OperationId::invalid();
+                    return wolvrix::lib::core::OperationId::invalid();
                 }
                 found = opId;
             }
             return found;
         }
 
-        std::optional<std::string> resolveTargetGraphName(wolvrix::lib::grh::Design &design,
+        std::optional<std::string> resolveTargetGraphName(wolvrix::lib::core::Design &design,
                                                           std::string_view path,
                                                           std::string &error)
         {
@@ -775,7 +777,7 @@ namespace wolvrix::lib::transform
             return current->symbol();
         }
 
-        wolvrix::lib::grh::SymbolId internUniqueSymbol(wolvrix::lib::grh::Graph &graph, std::string base)
+        wolvrix::lib::core::SymbolId internUniqueSymbol(wolvrix::lib::core::Graph &graph, std::string base)
         {
             if (base.empty())
             {
@@ -786,7 +788,7 @@ namespace wolvrix::lib::transform
             int suffix = 0;
             while (true)
             {
-                const wolvrix::lib::grh::SymbolId sym = graph.internSymbol(candidate);
+                const wolvrix::lib::core::SymbolId sym = graph.internSymbol(candidate);
                 if (sym.valid() && !graph.findValue(sym).valid() && !graph.findOperation(sym).valid())
                 {
                     return sym;
@@ -795,17 +797,17 @@ namespace wolvrix::lib::transform
             }
         }
 
-        wolvrix::lib::grh::OperationId buildInstance(
-            wolvrix::lib::grh::Graph &parent,
+        wolvrix::lib::core::OperationId buildInstance(
+            wolvrix::lib::core::Graph &parent,
             std::string_view moduleName,
             std::string_view instanceBase,
-            const wolvrix::lib::grh::Graph &target,
-            const std::unordered_map<std::string, wolvrix::lib::grh::ValueId> &inputMapping,
-            const std::unordered_map<std::string, wolvrix::lib::grh::ValueId> &outputMapping)
+            const wolvrix::lib::core::Graph &target,
+            const std::unordered_map<std::string, wolvrix::lib::core::ValueId> &inputMapping,
+            const std::unordered_map<std::string, wolvrix::lib::core::ValueId> &outputMapping)
         {
             const std::string opBase = std::string("inst_") + std::string(instanceBase);
-            const wolvrix::lib::grh::SymbolId opSym = internUniqueSymbol(parent, opBase);
-            const wolvrix::lib::grh::OperationId inst = parent.createOperation(wolvrix::lib::grh::OperationKind::kInstance, opSym);
+            const wolvrix::lib::core::SymbolId opSym = internUniqueSymbol(parent, opBase);
+            const wolvrix::lib::core::OperationId inst = parent.createOperation(::wolvrix::lib::dialect::grh::op::instance, opSym);
             parent.setAttr(inst, "moduleName", std::string(moduleName));
 
             std::vector<std::string> inputNames;
@@ -899,11 +901,11 @@ namespace wolvrix::lib::transform
             std::vector<uint32_t> rank_;
         };
 
-        PhaseAData buildPhaseAData(const wolvrix::lib::grh::Graph &graph)
+        PhaseAData buildPhaseAData(const wolvrix::lib::core::Graph &graph)
         {
             PhaseAData data;
 
-            const std::span<const wolvrix::lib::grh::OperationId> ops = graph.operations();
+            const std::span<const wolvrix::lib::core::OperationId> ops = graph.operations();
             data.nodeToOp.reserve(ops.size());
 
             for (const auto opId : ops)
@@ -921,10 +923,10 @@ namespace wolvrix::lib::transform
 
             for (NodeId node = 0; node < data.nodeToOp.size(); ++node)
             {
-                const wolvrix::lib::grh::Operation op = graph.getOperation(data.nodeToOp[node]);
+                const wolvrix::lib::core::Operation op = graph.getOperation(data.nodeToOp[node]);
                 for (const auto operand : op.operands())
                 {
-                    const wolvrix::lib::grh::OperationId predOp = graph.valueDef(operand);
+                    const wolvrix::lib::core::OperationId predOp = graph.valueDef(operand);
                     if (!predOp.valid())
                     {
                         continue;
@@ -959,14 +961,14 @@ namespace wolvrix::lib::transform
             return data;
         }
 
-        std::vector<SinkRef> collectSinks(const wolvrix::lib::grh::Graph &graph)
+        std::vector<SinkRef> collectSinks(const wolvrix::lib::core::Graph &graph)
         {
             std::vector<SinkRef> sinks;
             sinks.reserve(graph.operations().size() + graph.outputPorts().size() + graph.inoutPorts().size() * 2);
 
             for (const auto opId : graph.operations())
             {
-                const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
+                const wolvrix::lib::core::Operation op = graph.getOperation(opId);
                 if (!isSinkOp(op))
                 {
                     continue;
@@ -1030,10 +1032,10 @@ namespace wolvrix::lib::transform
             std::vector<uint8_t> nodeState;
         };
 
-        const std::vector<uint32_t> &collectNodeMemSymbolIds(const wolvrix::lib::grh::Graph &graph,
+        const std::vector<uint32_t> &collectNodeMemSymbolIds(const wolvrix::lib::core::Graph &graph,
                                                               const PhaseAData &phaseA,
                                                               NodeId node,
-                                                              const std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> &inoutInputValues,
+                                                              const std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> &inoutInputValues,
                                                               MemSymbolIntern &intern,
                                                               MemSymbolMemo &memo,
                                                               MemSymbolCollectStats &stats)
@@ -1059,9 +1061,9 @@ namespace wolvrix::lib::transform
             std::vector<uint32_t> &result = memo.nodeToMemSymbolIds[node];
             result.clear();
 
-            const wolvrix::lib::grh::OperationId opId = phaseA.nodeToOp[node];
-            const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-            if (op.kind() == wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort)
+            const wolvrix::lib::core::OperationId opId = phaseA.nodeToOp[node];
+            const wolvrix::lib::core::Operation op = graph.getOperation(opId);
+            if (op.kind() == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort)
             {
                 if (auto sym = getAttrString(op, "regSymbol"))
                 {
@@ -1078,7 +1080,7 @@ namespace wolvrix::lib::transform
                     {
                         continue;
                     }
-                    const wolvrix::lib::grh::OperationId predOp = graph.valueDef(operand);
+                    const wolvrix::lib::core::OperationId predOp = graph.valueDef(operand);
                     if (!predOp.valid())
                     {
                         continue;
@@ -1109,22 +1111,22 @@ namespace wolvrix::lib::transform
             return result;
         }
 
-        void collectConeMemSymbolIds(const wolvrix::lib::grh::Graph &graph,
+        void collectConeMemSymbolIds(const wolvrix::lib::core::Graph &graph,
                                      const PhaseAData &phaseA,
                                      const SinkRef &sink,
-                                     const std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> &inoutInputValues,
+                                     const std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> &inoutInputValues,
                                      MemSymbolIntern &intern,
                                      MemSymbolMemo &memo,
                                      std::unordered_set<uint32_t> &memSymbolIds,
                                      MemSymbolCollectStats &stats)
         {
-            auto collectFromValue = [&](wolvrix::lib::grh::ValueId value) {
+            auto collectFromValue = [&](wolvrix::lib::core::ValueId value) {
                 if (isSourceValue(graph, value, inoutInputValues))
                 {
                     return;
                 }
 
-                const wolvrix::lib::grh::OperationId defOp = graph.valueDef(value);
+                const wolvrix::lib::core::OperationId defOp = graph.valueDef(value);
                 if (!defOp.valid())
                 {
                     return;
@@ -1147,7 +1149,7 @@ namespace wolvrix::lib::transform
 
             if (sink.kind == SinkRef::Kind::Operation)
             {
-                const wolvrix::lib::grh::Operation op = graph.getOperation(sink.op);
+                const wolvrix::lib::core::Operation op = graph.getOperation(sink.op);
                 for (const auto operand : op.operands())
                 {
                     collectFromValue(operand);
@@ -1167,20 +1169,20 @@ namespace wolvrix::lib::transform
 
         struct ReturnedEffectMemo
         {
-            std::vector<std::vector<wolvrix::lib::grh::OperationId>> nodeToReturnedEffectOps;
+            std::vector<std::vector<wolvrix::lib::core::OperationId>> nodeToReturnedEffectOps;
             std::vector<uint8_t> nodeState;
         };
 
-        const std::vector<wolvrix::lib::grh::OperationId> &
+        const std::vector<wolvrix::lib::core::OperationId> &
         collectNodeReturnedEffectOps(
-            const wolvrix::lib::grh::Graph &graph,
+            const wolvrix::lib::core::Graph &graph,
             const PhaseAData &phaseA,
             NodeId node,
-            const std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> &inoutInputValues,
+            const std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> &inoutInputValues,
             ReturnedEffectMemo &memo,
             ReturnedEffectCollectStats &stats)
         {
-            static const std::vector<wolvrix::lib::grh::OperationId> kEmpty;
+            static const std::vector<wolvrix::lib::core::OperationId> kEmpty;
             if (node >= memo.nodeToReturnedEffectOps.size() || node >= memo.nodeState.size())
             {
                 return kEmpty;
@@ -1198,11 +1200,11 @@ namespace wolvrix::lib::transform
 
             state = 1;
             ++stats.visitedNodes;
-            std::vector<wolvrix::lib::grh::OperationId> &result = memo.nodeToReturnedEffectOps[node];
+            std::vector<wolvrix::lib::core::OperationId> &result = memo.nodeToReturnedEffectOps[node];
             result.clear();
 
-            const wolvrix::lib::grh::OperationId opId = phaseA.nodeToOp[node];
-            const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
+            const wolvrix::lib::core::OperationId opId = phaseA.nodeToOp[node];
+            const wolvrix::lib::core::Operation op = graph.getOperation(opId);
             if (opHasReturnedEffectValue(op))
             {
                 ++stats.returnedEffectHits;
@@ -1217,7 +1219,7 @@ namespace wolvrix::lib::transform
                     {
                         continue;
                     }
-                    const wolvrix::lib::grh::OperationId predOp = graph.valueDef(operand);
+                    const wolvrix::lib::core::OperationId predOp = graph.valueDef(operand);
                     if (!predOp.valid())
                     {
                         continue;
@@ -1237,7 +1239,7 @@ namespace wolvrix::lib::transform
             {
                 std::sort(result.begin(),
                           result.end(),
-                          [](wolvrix::lib::grh::OperationId lhs, wolvrix::lib::grh::OperationId rhs) {
+                          [](wolvrix::lib::core::OperationId lhs, wolvrix::lib::core::OperationId rhs) {
                               if (lhs.index != rhs.index)
                               {
                                   return lhs.index < rhs.index;
@@ -1252,21 +1254,21 @@ namespace wolvrix::lib::transform
         }
 
         void collectConeReturnedEffectOps(
-            const wolvrix::lib::grh::Graph &graph,
+            const wolvrix::lib::core::Graph &graph,
             const PhaseAData &phaseA,
             const SinkRef &sink,
-            const std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> &inoutInputValues,
+            const std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> &inoutInputValues,
             ReturnedEffectMemo &memo,
-            std::unordered_set<wolvrix::lib::grh::OperationId, wolvrix::lib::grh::OperationIdHash> &returnedEffectOps,
+            std::unordered_set<wolvrix::lib::core::OperationId, wolvrix::lib::core::OperationIdHash> &returnedEffectOps,
             ReturnedEffectCollectStats &stats)
         {
-            auto collectFromValue = [&](wolvrix::lib::grh::ValueId value) {
+            auto collectFromValue = [&](wolvrix::lib::core::ValueId value) {
                 if (isSourceValue(graph, value, inoutInputValues))
                 {
                     return;
                 }
 
-                const wolvrix::lib::grh::OperationId defOp = graph.valueDef(value);
+                const wolvrix::lib::core::OperationId defOp = graph.valueDef(value);
                 if (!defOp.valid())
                 {
                     return;
@@ -1284,7 +1286,7 @@ namespace wolvrix::lib::transform
 
             if (sink.kind == SinkRef::Kind::Operation)
             {
-                const wolvrix::lib::grh::Operation op = graph.getOperation(sink.op);
+                const wolvrix::lib::core::Operation op = graph.getOperation(sink.op);
                 for (const auto operand : op.operands())
                 {
                     collectFromValue(operand);
@@ -1296,23 +1298,23 @@ namespace wolvrix::lib::transform
             }
         }
 
-        void collectAscCone(const wolvrix::lib::grh::Graph &graph,
+        void collectAscCone(const wolvrix::lib::core::Graph &graph,
                             const PhaseAData &phaseA,
                             const std::vector<SinkRef> &sinks,
-                            const std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> &inoutInputValues,
+                            const std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> &inoutInputValues,
                             std::vector<uint32_t> &visitStamp,
                             const uint32_t visitEpoch,
                             AscInfo &asc)
         {
             asc.combOps.clear();
 
-            auto pushFromValue = [&](std::vector<NodeId> &stack, wolvrix::lib::grh::ValueId value) {
+            auto pushFromValue = [&](std::vector<NodeId> &stack, wolvrix::lib::core::ValueId value) {
                 if (isSourceValue(graph, value, inoutInputValues))
                 {
                     return;
                 }
 
-                const wolvrix::lib::grh::OperationId defOp = graph.valueDef(value);
+                const wolvrix::lib::core::OperationId defOp = graph.valueDef(value);
                 if (!defOp.valid())
                 {
                     return;
@@ -1344,7 +1346,7 @@ namespace wolvrix::lib::transform
                 const SinkRef &sink = sinks[sinkIndex];
                 if (sink.kind == SinkRef::Kind::Operation)
                 {
-                    const wolvrix::lib::grh::Operation op = graph.getOperation(sink.op);
+                    const wolvrix::lib::core::Operation op = graph.getOperation(sink.op);
                     for (const auto operand : op.operands())
                     {
                         pushFromValue(stack, operand);
@@ -1361,7 +1363,7 @@ namespace wolvrix::lib::transform
                 const NodeId node = stack.back();
                 stack.pop_back();
 
-                const wolvrix::lib::grh::Operation op = graph.getOperation(phaseA.nodeToOp[node]);
+                const wolvrix::lib::core::Operation op = graph.getOperation(phaseA.nodeToOp[node]);
                 if (isSourceOpKind(op.kind()))
                 {
                     continue;
@@ -1384,9 +1386,9 @@ namespace wolvrix::lib::transform
             }
         }
 
-        PhaseBData buildAscs(const wolvrix::lib::grh::Graph &graph,
+        PhaseBData buildAscs(const wolvrix::lib::core::Graph &graph,
                              const PhaseAData &phaseA,
-                             const std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> &inoutInputValues,
+                             const std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> &inoutInputValues,
                              const ProgressLogger &progressLogger)
         {
             const auto phaseStart = std::chrono::steady_clock::now();
@@ -1433,25 +1435,25 @@ namespace wolvrix::lib::transform
                     }
                     continue;
                 }
-                const wolvrix::lib::grh::Operation op = graph.getOperation(sink.op);
+                const wolvrix::lib::core::Operation op = graph.getOperation(sink.op);
                 switch (op.kind())
                 {
-                case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
-                case wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort:
+                case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+                case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
                     if (auto sym = getAttrString(op, "regSymbol"))
                     {
                         regWriteSinks[*sym].push_back(i);
                     }
                     break;
-                case wolvrix::lib::grh::OperationKind::kLatchWritePort:
+                case ::wolvrix::lib::dialect::grh::op::latchWritePort:
                     if (auto sym = getAttrString(op, "latchSymbol"))
                     {
                         latchWriteSinks[*sym].push_back(i);
                     }
                     break;
-                case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayPort:
-                case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayMaskPort:
-                case wolvrix::lib::grh::OperationKind::kRegisterFillPort:
+                case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+                case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+                case ::wolvrix::lib::dialect::grh::op::registerFillPort:
                     // Indexed/fill writes constrain partitions through the
                     // same memory-cone machinery the retired kMemory write
                     // ports used.
@@ -1596,7 +1598,7 @@ namespace wolvrix::lib::transform
             ReturnedEffectMemo effectMemo;
             effectMemo.nodeToReturnedEffectOps.resize(phaseA.nodeToOp.size());
             effectMemo.nodeState.resize(phaseA.nodeToOp.size(), 0);
-            std::unordered_map<wolvrix::lib::grh::OperationId, size_t, wolvrix::lib::grh::OperationIdHash>
+            std::unordered_map<wolvrix::lib::core::OperationId, size_t, wolvrix::lib::core::OperationIdHash>
                 firstSinkByReturnedEffect;
             if (progressLogger)
             {
@@ -1607,12 +1609,12 @@ namespace wolvrix::lib::transform
             uint64_t batchReturnedVisitedNodes = 0;
             uint64_t batchReturnedEffectHits = 0;
             uint64_t batchReturnedDsuUnions = 0;
-            std::unordered_set<wolvrix::lib::grh::OperationId, wolvrix::lib::grh::OperationIdHash>
+            std::unordered_set<wolvrix::lib::core::OperationId, wolvrix::lib::core::OperationIdHash>
                 batchUniqueReturnedEffects;
             for (size_t i = 0; i < data.sinks.size(); ++i)
             {
                 ReturnedEffectCollectStats sinkStats;
-                std::unordered_set<wolvrix::lib::grh::OperationId, wolvrix::lib::grh::OperationIdHash>
+                std::unordered_set<wolvrix::lib::core::OperationId, wolvrix::lib::core::OperationIdHash>
                     sinkReturnedEffects;
                 collectConeReturnedEffectOps(graph,
                                              phaseA,
@@ -2153,10 +2155,10 @@ namespace wolvrix::lib::transform
         }
 
         bool validateHyperNodeAndHyperSinkTypes(
-            const wolvrix::lib::grh::Graph &graph,
+            const wolvrix::lib::core::Graph &graph,
             const PhaseAData &phaseA,
             const PhaseBData &phaseB,
-            const std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> &inoutOutputValues,
+            const std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> &inoutOutputValues,
             std::string &errorMessage)
         {
             constexpr std::size_t kGuardDiagLimit = 24;
@@ -2209,14 +2211,14 @@ namespace wolvrix::lib::transform
                                      " op=" + formatOperationRef(graph, sink.op));
                             continue;
                         }
-                        const wolvrix::lib::grh::Operation op = graph.getOperation(sink.op);
+                        const wolvrix::lib::core::Operation op = graph.getOperation(sink.op);
                         if (!isSinkOp(op))
                         {
                             addIssue("hypersink operation kind invalid: asc=" + std::to_string(aid) +
                                      " sink_pos=" + std::to_string(sinkPos) +
                                      " sink_index=" + std::to_string(sinkIndex) +
                                      " op=" + formatOperationRef(graph, sink.op) +
-                                     " expected_sink_kind={kRegisterWritePort|kRegisterWriteMaskPort|kRegisterWriteArrayPort|kRegisterWriteArrayMaskPort|kRegisterFillPort|kLatchWritePort|kDpicCall(no-return)|kSystemTask(no-return)}");
+                                     " expected_sink_kind={grh.registerWritePort|grh.registerWriteMaskPort|grh.registerWriteArrayPort|grh.registerWriteArrayMaskPort|grh.registerFillPort|grh.latchWritePort|grh.dpicCall(no-return)|grh.systemTask(no-return)}");
                         }
                     }
                     else
@@ -2232,7 +2234,7 @@ namespace wolvrix::lib::transform
                         const bool isInoutOut = inoutOutputValues.find(sink.value) != inoutOutputValues.end();
                         if (!isOutput && !isInoutOut)
                         {
-                            const wolvrix::lib::grh::Value value = graph.getValue(sink.value);
+                            const wolvrix::lib::core::Value value = graph.getValue(sink.value);
                             addIssue("hypersink output value kind invalid: asc=" + std::to_string(aid) +
                                      " sink_pos=" + std::to_string(sinkPos) +
                                      " sink_index=" + std::to_string(sinkIndex) +
@@ -2253,14 +2255,14 @@ namespace wolvrix::lib::transform
                                  " node_count=" + std::to_string(phaseA.nodeToOp.size()));
                         continue;
                     }
-                    const wolvrix::lib::grh::OperationId opId = phaseA.nodeToOp[node];
+                    const wolvrix::lib::core::OperationId opId = phaseA.nodeToOp[node];
                     if (!opId.valid())
                     {
                         addIssue("hypernode comb node has invalid op id: asc=" + std::to_string(aid) +
                                  " node=" + std::to_string(node));
                         continue;
                     }
-                    const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
+                    const wolvrix::lib::core::Operation op = graph.getOperation(opId);
                     if (!isAscConeTraversalOp(op))
                     {
                         addIssue("hypernode comb node kind invalid: asc=" + std::to_string(aid) +
@@ -2286,7 +2288,7 @@ namespace wolvrix::lib::transform
             return true;
         }
 
-        int32_t safeValueWidth(const wolvrix::lib::grh::Graph &graph, wolvrix::lib::grh::ValueId value)
+        int32_t safeValueWidth(const wolvrix::lib::core::Graph &graph, wolvrix::lib::core::ValueId value)
         {
             if (!value.valid())
             {
@@ -2296,7 +2298,7 @@ namespace wolvrix::lib::transform
             return width > 0 ? width : 1;
         }
 
-        int32_t getResultWidth(const wolvrix::lib::grh::Graph &graph, const wolvrix::lib::grh::Operation &op)
+        int32_t getResultWidth(const wolvrix::lib::core::Graph &graph, const wolvrix::lib::core::Operation &op)
         {
             if (op.results().empty())
             {
@@ -2310,7 +2312,7 @@ namespace wolvrix::lib::transform
             return maxWidth;
         }
 
-        int32_t getMaxOperandWidth(const wolvrix::lib::grh::Graph &graph, const wolvrix::lib::grh::Operation &op)
+        int32_t getMaxOperandWidth(const wolvrix::lib::core::Graph &graph, const wolvrix::lib::core::Operation &op)
         {
             int32_t maxWidth = 1;
             for (const auto operand : op.operands())
@@ -2320,8 +2322,8 @@ namespace wolvrix::lib::transform
             return maxWidth;
         }
 
-        int32_t getOperandWidth(const wolvrix::lib::grh::Graph &graph,
-                                const wolvrix::lib::grh::Operation &op,
+        int32_t getOperandWidth(const wolvrix::lib::core::Graph &graph,
+                                const wolvrix::lib::core::Operation &op,
                                 size_t operandIndex)
         {
             if (operandIndex >= op.operands().size())
@@ -2331,7 +2333,7 @@ namespace wolvrix::lib::transform
             return safeValueWidth(graph, op.operands()[operandIndex]);
         }
 
-        uint32_t calculateNodeWeight(const wolvrix::lib::grh::Graph &graph,
+        uint32_t calculateNodeWeight(const wolvrix::lib::core::Graph &graph,
                                      const PhaseAData &phaseA,
                                      NodeId node,
                                      std::vector<uint32_t> &nodeWeights)
@@ -2345,89 +2347,89 @@ namespace wolvrix::lib::transform
                 return nodeWeights[node];
             }
 
-            const wolvrix::lib::grh::Operation op = graph.getOperation(phaseA.nodeToOp[node]);
+            const wolvrix::lib::core::Operation op = graph.getOperation(phaseA.nodeToOp[node]);
             uint32_t weight = 1;
             switch (op.kind())
             {
-            case wolvrix::lib::grh::OperationKind::kConstant:
+            case ::wolvrix::lib::dialect::grh::op::constant:
                 weight = 1;
                 break;
-            case wolvrix::lib::grh::OperationKind::kAdd:
-            case wolvrix::lib::grh::OperationKind::kSub:
+            case ::wolvrix::lib::dialect::grh::op::add:
+            case ::wolvrix::lib::dialect::grh::op::sub:
                 weight = 2;
                 break;
-            case wolvrix::lib::grh::OperationKind::kMul:
+            case ::wolvrix::lib::dialect::grh::op::mul:
                 weight = 4;
                 break;
-            case wolvrix::lib::grh::OperationKind::kDiv:
-            case wolvrix::lib::grh::OperationKind::kMod:
+            case ::wolvrix::lib::dialect::grh::op::div:
+            case ::wolvrix::lib::dialect::grh::op::mod:
                 weight = 6;
                 break;
-            case wolvrix::lib::grh::OperationKind::kEq:
-            case wolvrix::lib::grh::OperationKind::kNe:
-            case wolvrix::lib::grh::OperationKind::kCaseEq:
-            case wolvrix::lib::grh::OperationKind::kCaseNe:
-            case wolvrix::lib::grh::OperationKind::kWildcardEq:
-            case wolvrix::lib::grh::OperationKind::kWildcardNe:
-            case wolvrix::lib::grh::OperationKind::kLt:
-            case wolvrix::lib::grh::OperationKind::kLe:
-            case wolvrix::lib::grh::OperationKind::kGt:
-            case wolvrix::lib::grh::OperationKind::kGe:
+            case ::wolvrix::lib::dialect::grh::op::eq:
+            case ::wolvrix::lib::dialect::grh::op::ne:
+            case ::wolvrix::lib::dialect::grh::op::caseEq:
+            case ::wolvrix::lib::dialect::grh::op::caseNe:
+            case ::wolvrix::lib::dialect::grh::op::wildcardEq:
+            case ::wolvrix::lib::dialect::grh::op::wildcardNe:
+            case ::wolvrix::lib::dialect::grh::op::lt:
+            case ::wolvrix::lib::dialect::grh::op::le:
+            case ::wolvrix::lib::dialect::grh::op::gt:
+            case ::wolvrix::lib::dialect::grh::op::ge:
                 weight = 2;
                 break;
-            case wolvrix::lib::grh::OperationKind::kShl:
-            case wolvrix::lib::grh::OperationKind::kLShr:
-            case wolvrix::lib::grh::OperationKind::kAShr:
+            case ::wolvrix::lib::dialect::grh::op::shl:
+            case ::wolvrix::lib::dialect::grh::op::lShr:
+            case ::wolvrix::lib::dialect::grh::op::aShr:
                 weight = 2;
                 break;
-            case wolvrix::lib::grh::OperationKind::kAnd:
-            case wolvrix::lib::grh::OperationKind::kOr:
-            case wolvrix::lib::grh::OperationKind::kXor:
-            case wolvrix::lib::grh::OperationKind::kXnor:
-            case wolvrix::lib::grh::OperationKind::kNot:
-            case wolvrix::lib::grh::OperationKind::kLogicAnd:
-            case wolvrix::lib::grh::OperationKind::kLogicOr:
-            case wolvrix::lib::grh::OperationKind::kLogicNot:
-            case wolvrix::lib::grh::OperationKind::kReduceAnd:
-            case wolvrix::lib::grh::OperationKind::kReduceOr:
-            case wolvrix::lib::grh::OperationKind::kReduceXor:
-            case wolvrix::lib::grh::OperationKind::kReduceNor:
-            case wolvrix::lib::grh::OperationKind::kReduceNand:
-            case wolvrix::lib::grh::OperationKind::kReduceXnor:
+            case ::wolvrix::lib::dialect::grh::op::bitAnd:
+            case ::wolvrix::lib::dialect::grh::op::bitOr:
+            case ::wolvrix::lib::dialect::grh::op::bitXor:
+            case ::wolvrix::lib::dialect::grh::op::bitXnor:
+            case ::wolvrix::lib::dialect::grh::op::bitNot:
+            case ::wolvrix::lib::dialect::grh::op::logicAnd:
+            case ::wolvrix::lib::dialect::grh::op::logicOr:
+            case ::wolvrix::lib::dialect::grh::op::logicNot:
+            case ::wolvrix::lib::dialect::grh::op::reduceAnd:
+            case ::wolvrix::lib::dialect::grh::op::reduceOr:
+            case ::wolvrix::lib::dialect::grh::op::reduceXor:
+            case ::wolvrix::lib::dialect::grh::op::reduceNor:
+            case ::wolvrix::lib::dialect::grh::op::reduceNand:
+            case ::wolvrix::lib::dialect::grh::op::reduceXnor:
                 weight = (static_cast<uint32_t>(getResultWidth(graph, op)) + 63u) / 64u;
                 weight = std::max(weight, 1u);
                 break;
-            case wolvrix::lib::grh::OperationKind::kMux:
+            case ::wolvrix::lib::dialect::grh::op::mux:
             {
                 const uint32_t nWords = (static_cast<uint32_t>(getResultWidth(graph, op)) + 63u) / 64u;
                 weight = std::max(1u, nWords * 6u);
                 break;
             }
-            case wolvrix::lib::grh::OperationKind::kConcat:
+            case ::wolvrix::lib::dialect::grh::op::concat:
                 weight = std::max<uint32_t>(1u, static_cast<uint32_t>(op.operands().size()));
                 break;
-            case wolvrix::lib::grh::OperationKind::kReplicate:
+            case ::wolvrix::lib::dialect::grh::op::replicate:
                 weight = 2;
                 break;
-            case wolvrix::lib::grh::OperationKind::kSliceStatic:
-            case wolvrix::lib::grh::OperationKind::kSliceDynamic:
-            case wolvrix::lib::grh::OperationKind::kSliceArray:
+            case ::wolvrix::lib::dialect::grh::op::sliceStatic:
+            case ::wolvrix::lib::dialect::grh::op::sliceDynamic:
+            case ::wolvrix::lib::dialect::grh::op::sliceArray:
                 weight = 1;
                 break;
-            case wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
                 weight = 4;
                 break;
-            case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort:
-            case wolvrix::lib::grh::OperationKind::kLatchWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::latchWritePort:
             {
                 const uint32_t nWords = (static_cast<uint32_t>(getOperandWidth(graph, op, 1)) + 63u) / 64u;
                 weight = std::max(2u, nWords + 1u);
                 break;
             }
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayMaskPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterFillPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerFillPort:
             {
                 const uint32_t wrEnWords = (static_cast<uint32_t>(getOperandWidth(graph, op, 0)) + 63u) / 64u;
                 const uint32_t wrDataWords = (static_cast<uint32_t>(getOperandWidth(graph, op, 1)) + 63u) / 64u;
@@ -2449,7 +2451,7 @@ namespace wolvrix::lib::transform
             }
             }
 
-            auto getResultFanout = [&](const wolvrix::lib::grh::Operation &curOp) -> std::size_t {
+            auto getResultFanout = [&](const wolvrix::lib::core::Operation &curOp) -> std::size_t {
                 std::size_t totalFanout = 0;
                 for (const auto resultValue : curOp.results())
                 {
@@ -2462,34 +2464,34 @@ namespace wolvrix::lib::transform
                 return totalFanout;
             };
 
-            auto isWideLogicSensitiveKind = [](wolvrix::lib::grh::OperationKind kind) noexcept {
+            auto isWideLogicSensitiveKind = [](wolvrix::lib::core::OperationKind kind) noexcept {
                 switch (kind)
                 {
-                case wolvrix::lib::grh::OperationKind::kEq:
-                case wolvrix::lib::grh::OperationKind::kNe:
-                case wolvrix::lib::grh::OperationKind::kCaseEq:
-                case wolvrix::lib::grh::OperationKind::kCaseNe:
-                case wolvrix::lib::grh::OperationKind::kWildcardEq:
-                case wolvrix::lib::grh::OperationKind::kWildcardNe:
-                case wolvrix::lib::grh::OperationKind::kLt:
-                case wolvrix::lib::grh::OperationKind::kLe:
-                case wolvrix::lib::grh::OperationKind::kGt:
-                case wolvrix::lib::grh::OperationKind::kGe:
-                case wolvrix::lib::grh::OperationKind::kAnd:
-                case wolvrix::lib::grh::OperationKind::kOr:
-                case wolvrix::lib::grh::OperationKind::kXor:
-                case wolvrix::lib::grh::OperationKind::kXnor:
-                case wolvrix::lib::grh::OperationKind::kNot:
-                case wolvrix::lib::grh::OperationKind::kLogicAnd:
-                case wolvrix::lib::grh::OperationKind::kLogicOr:
-                case wolvrix::lib::grh::OperationKind::kLogicNot:
-                case wolvrix::lib::grh::OperationKind::kReduceAnd:
-                case wolvrix::lib::grh::OperationKind::kReduceOr:
-                case wolvrix::lib::grh::OperationKind::kReduceXor:
-                case wolvrix::lib::grh::OperationKind::kReduceNor:
-                case wolvrix::lib::grh::OperationKind::kReduceNand:
-                case wolvrix::lib::grh::OperationKind::kReduceXnor:
-                case wolvrix::lib::grh::OperationKind::kMux:
+                case ::wolvrix::lib::dialect::grh::op::eq:
+                case ::wolvrix::lib::dialect::grh::op::ne:
+                case ::wolvrix::lib::dialect::grh::op::caseEq:
+                case ::wolvrix::lib::dialect::grh::op::caseNe:
+                case ::wolvrix::lib::dialect::grh::op::wildcardEq:
+                case ::wolvrix::lib::dialect::grh::op::wildcardNe:
+                case ::wolvrix::lib::dialect::grh::op::lt:
+                case ::wolvrix::lib::dialect::grh::op::le:
+                case ::wolvrix::lib::dialect::grh::op::gt:
+                case ::wolvrix::lib::dialect::grh::op::ge:
+                case ::wolvrix::lib::dialect::grh::op::bitAnd:
+                case ::wolvrix::lib::dialect::grh::op::bitOr:
+                case ::wolvrix::lib::dialect::grh::op::bitXor:
+                case ::wolvrix::lib::dialect::grh::op::bitXnor:
+                case ::wolvrix::lib::dialect::grh::op::bitNot:
+                case ::wolvrix::lib::dialect::grh::op::logicAnd:
+                case ::wolvrix::lib::dialect::grh::op::logicOr:
+                case ::wolvrix::lib::dialect::grh::op::logicNot:
+                case ::wolvrix::lib::dialect::grh::op::reduceAnd:
+                case ::wolvrix::lib::dialect::grh::op::reduceOr:
+                case ::wolvrix::lib::dialect::grh::op::reduceXor:
+                case ::wolvrix::lib::dialect::grh::op::reduceNor:
+                case ::wolvrix::lib::dialect::grh::op::reduceNand:
+                case ::wolvrix::lib::dialect::grh::op::reduceXnor:
+                case ::wolvrix::lib::dialect::grh::op::mux:
                     return true;
                 default:
                     return false;
@@ -2524,7 +2526,7 @@ namespace wolvrix::lib::transform
             return nodeWeights[node];
         }
 
-        uint32_t calculatePieceWeight(const wolvrix::lib::grh::Graph &graph,
+        uint32_t calculatePieceWeight(const wolvrix::lib::core::Graph &graph,
                                       const PhaseAData &phaseA,
                                       const PhaseBData &phaseB,
                                       PieceId pid,
@@ -2635,29 +2637,29 @@ namespace wolvrix::lib::transform
             std::size_t stateBoundaryWords = 0;
         };
 
-        bool isStateBoundaryDefKind(wolvrix::lib::grh::OperationKind kind) noexcept
+        bool isStateBoundaryDefKind(wolvrix::lib::core::OperationKind kind) noexcept
         {
             switch (kind)
             {
-            case wolvrix::lib::grh::OperationKind::kRegisterReadPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort:
-            case wolvrix::lib::grh::OperationKind::kLatchReadPort:
+            case ::wolvrix::lib::dialect::grh::op::registerReadPort:
+            case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::latchReadPort:
                 return true;
             default:
                 return false;
             }
         }
 
-        bool isStateBoundaryUserKind(wolvrix::lib::grh::OperationKind kind) noexcept
+        bool isStateBoundaryUserKind(wolvrix::lib::core::OperationKind kind) noexcept
         {
             switch (kind)
             {
-            case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayMaskPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterFillPort:
-            case wolvrix::lib::grh::OperationKind::kLatchWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerFillPort:
+            case ::wolvrix::lib::dialect::grh::op::latchWritePort:
                 return true;
             default:
                 return false;
@@ -2682,7 +2684,7 @@ namespace wolvrix::lib::transform
             return values[index];
         }
 
-        PieceCommStats calculatePieceCommStats(const wolvrix::lib::grh::Graph &graph,
+        PieceCommStats calculatePieceCommStats(const wolvrix::lib::core::Graph &graph,
                                                const PhaseAData &phaseA,
                                                const PhaseBData &phaseB,
                                                PieceId pid)
@@ -2699,7 +2701,7 @@ namespace wolvrix::lib::transform
                 return stats;
             }
 
-            std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> pieceResults;
+            std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> pieceResults;
             for (const NodeId node : piece)
             {
                 if (node >= phaseA.nodeToOp.size())
@@ -2862,20 +2864,20 @@ namespace wolvrix::lib::transform
             std::array<std::size_t, 8> widthBucketCounts{};
         };
 
-        bool belongsToGraph(const wolvrix::lib::grh::Graph &graph, wolvrix::lib::grh::OperationId opId) noexcept
+        bool belongsToGraph(const wolvrix::lib::core::Graph &graph, wolvrix::lib::core::OperationId opId) noexcept
         {
             return opId.valid() && opId.graph == graph.id();
         }
 
-        bool belongsToGraph(const wolvrix::lib::grh::Graph &graph, wolvrix::lib::grh::ValueId valueId) noexcept
+        bool belongsToGraph(const wolvrix::lib::core::Graph &graph, wolvrix::lib::core::ValueId valueId) noexcept
         {
             return valueId.valid() && valueId.graph == graph.id();
         }
 
         std::vector<PartitionStaticFeatureRecord> buildPartitionStaticFeatureRecords(
-            const wolvrix::lib::grh::Graph &graph,
+            const wolvrix::lib::core::Graph &graph,
             const PhaseAData &phaseA,
-            const std::vector<std::unordered_set<wolvrix::lib::grh::OperationId, wolvrix::lib::grh::OperationIdHash>> &partitionOps,
+            const std::vector<std::unordered_set<wolvrix::lib::core::OperationId, wolvrix::lib::core::OperationIdHash>> &partitionOps,
             const std::vector<CrossPartitionValue> &crossValues,
             const std::vector<std::size_t> &partitionWeights)
         {
@@ -2899,7 +2901,7 @@ namespace wolvrix::lib::transform
                     ++record.opCount;
                     record.operandCount += op.operands().size();
                     record.resultCount += op.results().size();
-                    record.opKindCounts[std::string(wolvrix::lib::grh::toString(op.kind()))] += 1;
+                    record.opKindCounts[std::string(wolvrix::lib::core::toString(op.kind()))] += 1;
                     if (isCombOp(op))
                     {
                         ++record.combOpCount;
@@ -2977,7 +2979,7 @@ namespace wolvrix::lib::transform
             return records;
         }
 
-        HyperGraph buildHyperGraph(const wolvrix::lib::grh::Graph &graph,
+        HyperGraph buildHyperGraph(const wolvrix::lib::core::Graph &graph,
                                    const PhaseAData &phaseA,
                                    const PhaseBData &phaseB,
                                    std::vector<uint32_t> &nodeWeights,
@@ -3730,16 +3732,16 @@ namespace wolvrix::lib::transform
             return nullptr;
         }
 
-        void collectStorageInfos(const wolvrix::lib::grh::Graph &graph,
+        void collectStorageInfos(const wolvrix::lib::core::Graph &graph,
                                  std::unordered_map<std::string, StorageInfo> &regInfos,
                                  std::unordered_map<std::string, StorageInfo> &latchInfos)
         {
             for (const auto opId : graph.operations())
             {
-                const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
+                const wolvrix::lib::core::Operation op = graph.getOperation(opId);
                 switch (op.kind())
                 {
-                case wolvrix::lib::grh::OperationKind::kRegister:
+                case ::wolvrix::lib::dialect::grh::op::registerDecl:
                 {
                     const std::string symbol(op.symbolText());
                     if (!symbol.empty())
@@ -3748,24 +3750,24 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case wolvrix::lib::grh::OperationKind::kRegisterReadPort:
-                case wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort:
+                case ::wolvrix::lib::dialect::grh::op::registerReadPort:
+                case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
                     if (auto sym = getAttrString(op, "regSymbol"))
                     {
                         regInfos[*sym].readPorts.push_back(opId);
                     }
                     break;
-                case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
-                case wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort:
-                case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayPort:
-                case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayMaskPort:
-                case wolvrix::lib::grh::OperationKind::kRegisterFillPort:
+                case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+                case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+                case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+                case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+                case ::wolvrix::lib::dialect::grh::op::registerFillPort:
                     if (auto sym = getAttrString(op, "regSymbol"))
                     {
                         regInfos[*sym].writePorts.push_back(opId);
                     }
                     break;
-                case wolvrix::lib::grh::OperationKind::kLatch:
+                case ::wolvrix::lib::dialect::grh::op::latch:
                 {
                     const std::string symbol(op.symbolText());
                     if (!symbol.empty())
@@ -3774,13 +3776,13 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case wolvrix::lib::grh::OperationKind::kLatchReadPort:
+                case ::wolvrix::lib::dialect::grh::op::latchReadPort:
                     if (auto sym = getAttrString(op, "latchSymbol"))
                     {
                         latchInfos[*sym].readPorts.push_back(opId);
                     }
                     break;
-                case wolvrix::lib::grh::OperationKind::kLatchWritePort:
+                case ::wolvrix::lib::dialect::grh::op::latchWritePort:
                     if (auto sym = getAttrString(op, "latchSymbol"))
                     {
                         latchInfos[*sym].writePorts.push_back(opId);
@@ -3795,8 +3797,8 @@ namespace wolvrix::lib::transform
         void assignStorageOpsToPartition(
             const std::unordered_map<std::string, StorageInfo> &infos,
             const std::unordered_map<std::string, uint32_t> &partitionBySymbol,
-            std::unordered_map<wolvrix::lib::grh::OperationId, uint32_t, wolvrix::lib::grh::OperationIdHash> &opPartition,
-            std::unordered_map<wolvrix::lib::grh::OperationId, PartitionSet, wolvrix::lib::grh::OperationIdHash> &opPartitionSet)
+            std::unordered_map<wolvrix::lib::core::OperationId, uint32_t, wolvrix::lib::core::OperationIdHash> &opPartition,
+            std::unordered_map<wolvrix::lib::core::OperationId, PartitionSet, wolvrix::lib::core::OperationIdHash> &opPartitionSet)
         {
             for (const auto &[symbol, partId] : partitionBySymbol)
             {
@@ -3825,9 +3827,9 @@ namespace wolvrix::lib::transform
         }
 
         std::optional<uint32_t> inferStoragePartitionFromReadUsers(
-            const wolvrix::lib::grh::Graph &graph,
+            const wolvrix::lib::core::Graph &graph,
             const StorageInfo &info,
-            const std::unordered_map<wolvrix::lib::grh::OperationId, PartitionSet, wolvrix::lib::grh::OperationIdHash>
+            const std::unordered_map<wolvrix::lib::core::OperationId, PartitionSet, wolvrix::lib::core::OperationIdHash>
                 &opPartitionSet)
         {
             std::unordered_map<uint32_t, std::size_t> scoreByPart;
@@ -3837,14 +3839,14 @@ namespace wolvrix::lib::transform
                 {
                     continue;
                 }
-                const wolvrix::lib::grh::Operation readOp = graph.getOperation(readOpId);
+                const wolvrix::lib::core::Operation readOp = graph.getOperation(readOpId);
                 for (const auto resultValue : readOp.results())
                 {
                     if (!resultValue.valid())
                     {
                         continue;
                     }
-                    const wolvrix::lib::grh::Value value = graph.getValue(resultValue);
+                    const wolvrix::lib::core::Value value = graph.getValue(resultValue);
                     for (const auto &user : value.users())
                     {
                         auto it = opPartitionSet.find(user.operation);
@@ -3877,10 +3879,10 @@ namespace wolvrix::lib::transform
         }
 
         std::size_t inferMissingStoragePartitions(
-            const wolvrix::lib::grh::Graph &graph,
+            const wolvrix::lib::core::Graph &graph,
             const std::unordered_map<std::string, StorageInfo> &infos,
             std::unordered_map<std::string, uint32_t> &partitionBySymbol,
-            const std::unordered_map<wolvrix::lib::grh::OperationId, PartitionSet, wolvrix::lib::grh::OperationIdHash>
+            const std::unordered_map<wolvrix::lib::core::OperationId, PartitionSet, wolvrix::lib::core::OperationIdHash>
                 &opPartitionSet)
         {
             std::size_t assignedCount = 0;
@@ -3904,20 +3906,20 @@ namespace wolvrix::lib::transform
     } // namespace
 
     RepcutPass::RepcutPass()
-        : Pass("repcut", "repcut", "Partition a single graph via RepCut hypergraph partitioning"),
+        : core::Pass("repcut", "repcut", "Partition a single graph via RepCut hypergraph partitioning", detail::validateRtlInputWithoutSemanticPartitions),
           options_({})
     {
     }
 
     RepcutPass::RepcutPass(RepcutOptions options)
-        : Pass("repcut", "repcut", "Partition a single graph via RepCut hypergraph partitioning"),
+        : core::Pass("repcut", "repcut", "Partition a single graph via RepCut hypergraph partitioning", detail::validateRtlInputWithoutSemanticPartitions),
           options_(std::move(options))
     {
     }
 
-    PassResult RepcutPass::run()
+    core::PassResult RepcutPass::run()
     {
-        PassResult result;
+        core::PassResult result;
         const auto totalStart = std::chrono::steady_clock::now();
         const auto msSince = [&](const std::chrono::steady_clock::time_point &start) -> uint64_t {
             return static_cast<uint64_t>(
@@ -3958,7 +3960,7 @@ namespace wolvrix::lib::transform
             return result;
         }
 
-        wolvrix::lib::grh::Graph *graph = design().findGraph(*targetGraphName);
+        wolvrix::lib::core::Graph *graph = design().findGraph(*targetGraphName);
         if (!graph)
         {
             error("repcut target graph not found: " + *targetGraphName);
@@ -3983,13 +3985,13 @@ namespace wolvrix::lib::transform
 
         for (const auto opId : graph->operations())
         {
-            const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
+            const wolvrix::lib::core::Operation op = graph->getOperation(opId);
             if (isHierOpKind(op.kind()))
             {
                 error(*graph,
                       op,
                       "repcut guard: target graph must not contain hierarchical ops before partition kind=" +
-                          std::string(wolvrix::lib::grh::toString(op.kind())));
+                          std::string(wolvrix::lib::core::toString(op.kind())));
                 result.failed = true;
             }
         }
@@ -4001,8 +4003,8 @@ namespace wolvrix::lib::transform
         const auto phaseAStart = std::chrono::steady_clock::now();
         const PhaseAData data = buildPhaseAData(*graph);
 
-        std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> inoutInputValues;
-        std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> inoutOutputValues;
+        std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> inoutInputValues;
+        std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> inoutOutputValues;
         for (const auto &port : graph->inoutPorts())
         {
             inoutInputValues.insert(port.in);
@@ -4017,7 +4019,7 @@ namespace wolvrix::lib::transform
 
         for (const auto opId : graph->operations())
         {
-            const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
+            const wolvrix::lib::core::Operation op = graph->getOperation(opId);
             if (isSinkOp(op))
             {
                 ++sinkOpCount;
@@ -4259,7 +4261,7 @@ namespace wolvrix::lib::transform
             return result;
         }
 
-        const std::string graphBase = wolvrix::lib::grh::Graph::normalizeComponent(graph->symbol());
+        const std::string graphBase = wolvrix::lib::core::Graph::normalizeComponent(graph->symbol());
         const std::string stem = graphBase + "_repcut_k" + std::to_string(options_.partitionCount);
         const std::filesystem::path hmetisPath = outputDir / (stem + ".hgr");
         const std::filesystem::path partitionPath = std::filesystem::path(hmetisPath.string() + ".part" +
@@ -4379,13 +4381,13 @@ namespace wolvrix::lib::transform
 
         const auto phaseEStart = std::chrono::steady_clock::now();
         const auto phaseEMapStart = std::chrono::steady_clock::now();
-        std::unordered_map<wolvrix::lib::grh::OperationId, uint32_t, wolvrix::lib::grh::OperationIdHash> opPartition;
-        std::unordered_map<wolvrix::lib::grh::OperationId, PartitionSet, wolvrix::lib::grh::OperationIdHash>
+        std::unordered_map<wolvrix::lib::core::OperationId, uint32_t, wolvrix::lib::core::OperationIdHash> opPartition;
+        std::unordered_map<wolvrix::lib::core::OperationId, PartitionSet, wolvrix::lib::core::OperationIdHash>
             opPartitionSet;
         opPartition.reserve(data.nodeToOp.size());
         opPartitionSet.reserve(data.nodeToOp.size());
 
-        auto assignOpPartition = [&](wolvrix::lib::grh::OperationId opId, uint32_t partId) {
+        auto assignOpPartition = [&](wolvrix::lib::core::OperationId opId, uint32_t partId) {
             if (!opId.valid())
             {
                 return;
@@ -4431,7 +4433,7 @@ namespace wolvrix::lib::transform
                 {
                     continue;
                 }
-                const wolvrix::lib::grh::Operation op = graph->getOperation(sink.op);
+                const wolvrix::lib::core::Operation op = graph->getOperation(sink.op);
                 if (auto sym = getAttrString(op, "regSymbol"))
                 {
                     regPartition[*sym] = partId;
@@ -4462,13 +4464,13 @@ namespace wolvrix::lib::transform
         assignStorageOpsToPartition(latchInfos, latchPartition, opPartition, opPartitionSet);
         const uint64_t phaseEMapMs = msSince(phaseEMapStart);
 
-        std::unordered_map<wolvrix::lib::grh::ValueId, uint32_t, wolvrix::lib::grh::ValueIdHash> valueDefPartition;
-        std::unordered_map<wolvrix::lib::grh::ValueId, PartitionSet, wolvrix::lib::grh::ValueIdHash> valueDefPartSet;
+        std::unordered_map<wolvrix::lib::core::ValueId, uint32_t, wolvrix::lib::core::ValueIdHash> valueDefPartition;
+        std::unordered_map<wolvrix::lib::core::ValueId, PartitionSet, wolvrix::lib::core::ValueIdHash> valueDefPartSet;
         valueDefPartition.reserve(graph->values().size());
         valueDefPartSet.reserve(graph->values().size());
         for (const auto &[opId, pid] : opPartition)
         {
-            const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
+            const wolvrix::lib::core::Operation op = graph->getOperation(opId);
             for (const auto resultValue : op.results())
             {
                 valueDefPartition.emplace(resultValue, pid);
@@ -4476,7 +4478,7 @@ namespace wolvrix::lib::transform
         }
         for (const auto &[opId, partSet] : opPartitionSet)
         {
-            const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
+            const wolvrix::lib::core::Operation op = graph->getOperation(opId);
             for (const auto resultValue : op.results())
             {
                 valueDefPartSet[resultValue].merge(partSet);
@@ -4495,7 +4497,7 @@ namespace wolvrix::lib::transform
         bool hasForbiddenCross = false;
         std::size_t forbiddenMemoryReadCrossCount = 0;
         std::size_t forbiddenCrossCount = 0;
-        std::unordered_map<wolvrix::lib::grh::OperationKind, std::size_t> forbiddenCrossByDefKind;
+        std::unordered_map<wolvrix::lib::core::OperationKind, std::size_t> forbiddenCrossByDefKind;
         std::vector<ForbiddenCrossSample> forbiddenCrossSamples;
         forbiddenCrossSamples.reserve(kForbiddenCrossDiagLimit);
         const auto phaseECrossStart = std::chrono::steady_clock::now();
@@ -4513,14 +4515,14 @@ namespace wolvrix::lib::transform
                 defPart = *firstPart;
             }
 
-            const wolvrix::lib::grh::Value val = graph->getValue(value);
-            const wolvrix::lib::grh::OperationId defOpId = val.definingOp();
-            wolvrix::lib::grh::OperationKind defKind = wolvrix::lib::grh::OperationKind::kConstant;
+            const wolvrix::lib::core::Value val = graph->getValue(value);
+            const wolvrix::lib::core::OperationId defOpId = val.definingOp();
+            wolvrix::lib::core::OperationKind defKind = ::wolvrix::lib::dialect::grh::op::constant;
             bool defKindKnown = false;
             bool defIsAllowedEffectSink = false;
             if (defOpId.valid())
             {
-                const wolvrix::lib::grh::Operation defOp = graph->getOperation(defOpId);
+                const wolvrix::lib::core::Operation defOp = graph->getOperation(defOpId);
                 defKind = defOp.kind();
                 defIsAllowedEffectSink = isEffectSinkOp(defOp);
                 defKindKnown = true;
@@ -4544,17 +4546,17 @@ namespace wolvrix::lib::transform
                     bool requiresPort = false;
                     if (defKindKnown)
                     {
-                        if (defKind == wolvrix::lib::grh::OperationKind::kRegisterReadPort ||
-                            defKind == wolvrix::lib::grh::OperationKind::kLatchReadPort)
+                        if (defKind == ::wolvrix::lib::dialect::grh::op::registerReadPort ||
+                            defKind == ::wolvrix::lib::dialect::grh::op::latchReadPort)
                         {
                             allowCross = true;
                             requiresPort = true;
                         }
-                        else if (defKind == wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort)
+                        else if (defKind == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort)
                         {
                             allowCross = false;
                         }
-                        else if (defKind == wolvrix::lib::grh::OperationKind::kConstant)
+                        else if (defKind == ::wolvrix::lib::dialect::grh::op::constant)
                         {
                             allowCross = true;
                             requiresPort = false;
@@ -4583,7 +4585,7 @@ namespace wolvrix::lib::transform
                         {
                             forbiddenCrossByDefKind[defKind] += 1;
                         }
-                        if (defKindKnown && defKind == wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort)
+                        if (defKindKnown && defKind == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort)
                         {
                             ++forbiddenMemoryReadCrossCount;
                         }
@@ -4613,8 +4615,8 @@ namespace wolvrix::lib::transform
         }
         const uint64_t phaseECrossMs = msSince(phaseECrossStart);
 
-        std::unordered_map<wolvrix::lib::grh::ValueId, uint32_t, wolvrix::lib::grh::ValueIdHash> firstInputOwner;
-        std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> sourceInputValues =
+        std::unordered_map<wolvrix::lib::core::ValueId, uint32_t, wolvrix::lib::core::ValueIdHash> firstInputOwner;
+        std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> sourceInputValues =
             inoutInputValues;
         for (const auto &port : graph->inputPorts())
         {
@@ -4622,7 +4624,7 @@ namespace wolvrix::lib::transform
         }
         for (const auto valueId : sourceInputValues)
         {
-            const wolvrix::lib::grh::Value val = graph->getValue(valueId);
+            const wolvrix::lib::core::Value val = graph->getValue(valueId);
             for (const auto &user : val.users())
             {
                 auto itUserSet = opPartitionSet.find(user.operation);
@@ -4657,7 +4659,7 @@ namespace wolvrix::lib::transform
             });
         }
 
-        std::vector<std::unordered_set<wolvrix::lib::grh::OperationId, wolvrix::lib::grh::OperationIdHash>>
+        std::vector<std::unordered_set<wolvrix::lib::core::OperationId, wolvrix::lib::core::OperationIdHash>>
             partitionOps(partitionCount);
         for (const auto &[opId, partSet] : opPartitionSet)
         {
@@ -4681,7 +4683,7 @@ namespace wolvrix::lib::transform
 
             if (!forbiddenCrossByDefKind.empty())
             {
-                std::vector<std::pair<wolvrix::lib::grh::OperationKind, std::size_t>> kindCounts;
+                std::vector<std::pair<wolvrix::lib::core::OperationKind, std::size_t>> kindCounts;
                 kindCounts.reserve(forbiddenCrossByDefKind.size());
                 for (const auto &[kind, count] : forbiddenCrossByDefKind)
                 {
@@ -4702,7 +4704,7 @@ namespace wolvrix::lib::transform
                 for (std::size_t i = 0; i < limit; ++i)
                 {
                     kinds << (i == 0 ? " " : ", ")
-                          << wolvrix::lib::grh::toString(kindCounts[i].first)
+                          << wolvrix::lib::core::toString(kindCounts[i].first)
                           << "=" << kindCounts[i].second;
                 }
                 logInfo(kinds.str());
@@ -4717,7 +4719,7 @@ namespace wolvrix::lib::transform
                        << " value=" << formatValueId(sample.value)
                        << " value_symbol=" << value.symbolText()
                        << " def_kind="
-                       << (sample.defKindKnown ? std::string(wolvrix::lib::grh::toString(sample.defKind))
+                       << (sample.defKindKnown ? std::string(wolvrix::lib::core::toString(sample.defKind))
                                                : std::string("<unknown>"))
                        << " src_part=" << sample.srcPart
                        << " dst_part=" << sample.dstPart
@@ -4790,7 +4792,7 @@ namespace wolvrix::lib::transform
         };
 
         const auto values = graph->values();
-        std::unordered_map<wolvrix::lib::grh::ValueId, ValueInfo, wolvrix::lib::grh::ValueIdHash> valueInfos;
+        std::unordered_map<wolvrix::lib::core::ValueId, ValueInfo, wolvrix::lib::core::ValueIdHash> valueInfos;
         valueInfos.reserve(values.size());
         for (const auto valueId : values)
         {
@@ -4802,14 +4804,14 @@ namespace wolvrix::lib::transform
 
         for (const auto opId : graph->operations())
         {
-            const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-            if (op.kind() != wolvrix::lib::grh::OperationKind::kConstant)
+            const wolvrix::lib::core::Operation op = graph->getOperation(opId);
+            if (op.kind() != ::wolvrix::lib::dialect::grh::op::constant)
             {
                 continue;
             }
             for (const auto resultValue : op.results())
             {
-                const wolvrix::lib::grh::Value value = graph->getValue(resultValue);
+                const wolvrix::lib::core::Value value = graph->getValue(resultValue);
                 for (const auto &user : value.users())
                 {
                     auto itUserSet = opPartitionSet.find(user.operation);
@@ -4835,8 +4837,8 @@ namespace wolvrix::lib::transform
         std::size_t dpicImportMisses = 0;
         for (const auto opId : graph->operations())
         {
-            const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-            if (op.kind() != wolvrix::lib::grh::OperationKind::kDpicCall)
+            const wolvrix::lib::core::Operation op = graph->getOperation(opId);
+            if (op.kind() != ::wolvrix::lib::dialect::grh::op::dpicCall)
             {
                 continue;
             }
@@ -4846,7 +4848,7 @@ namespace wolvrix::lib::transform
                 continue;
             }
 
-            const wolvrix::lib::grh::OperationId importOpId = findMatchingDpicImport(*graph, op);
+            const wolvrix::lib::core::OperationId importOpId = findMatchingDpicImport(*graph, op);
             if (!importOpId.valid())
             {
                 ++dpicImportMisses;
@@ -4871,13 +4873,13 @@ namespace wolvrix::lib::transform
                 " missing=" + std::to_string(dpicImportMisses) +
                 " elapsed_ms=" + std::to_string(msSince(phaseERebuildStart)));
 
-        std::unordered_map<wolvrix::lib::grh::ValueId, DefInfo, wolvrix::lib::grh::ValueIdHash> defInfo;
+        std::unordered_map<wolvrix::lib::core::ValueId, DefInfo, wolvrix::lib::core::ValueIdHash> defInfo;
         defInfo.reserve(values.size());
         for (std::size_t p = 0; p < partitionOps.size(); ++p)
         {
             for (const auto opId : partitionOps[p])
             {
-                const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
+                const wolvrix::lib::core::Operation op = graph->getOperation(opId);
                 for (const auto resultValue : op.results())
                 {
                     if (!resultValue.valid())
@@ -4902,8 +4904,8 @@ namespace wolvrix::lib::transform
                 std::to_string(defInfo.size()) +
                 " elapsed_ms=" + std::to_string(msSince(phaseERebuildStart)));
 
-        std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> origInputs;
-        std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> origOutputs;
+        std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> origInputs;
+        std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> origOutputs;
         for (const auto &port : graph->inputPorts())
         {
             origInputs.insert(port.value);
@@ -4934,12 +4936,12 @@ namespace wolvrix::lib::transform
         }
 
         auto isValueDefinedInPartition =
-            [&](wolvrix::lib::grh::ValueId valueId, std::size_t partId) -> bool {
+            [&](wolvrix::lib::core::ValueId valueId, std::size_t partId) -> bool {
                 if (!valueId.valid() || partId >= partitionOps.size())
                 {
                     return false;
                 }
-                const wolvrix::lib::grh::OperationId defOp = graph->valueDef(valueId);
+                const wolvrix::lib::core::OperationId defOp = graph->valueDef(valueId);
                 if (!defOp.valid())
                 {
                     return false;
@@ -4953,7 +4955,7 @@ namespace wolvrix::lib::transform
             };
 
         auto primaryOwnerOfValue =
-            [&](wolvrix::lib::grh::ValueId valueId) -> std::optional<uint32_t> {
+            [&](wolvrix::lib::core::ValueId valueId) -> std::optional<uint32_t> {
             auto it = defInfo.find(valueId);
             if (it != defInfo.end() &&
                 it->second.owner != std::numeric_limits<uint32_t>::max())
@@ -4961,7 +4963,7 @@ namespace wolvrix::lib::transform
                 return it->second.owner;
             }
 
-            const wolvrix::lib::grh::OperationId defOp = graph->valueDef(valueId);
+            const wolvrix::lib::core::OperationId defOp = graph->valueDef(valueId);
             if (!defOp.valid())
             {
                 return std::nullopt;
@@ -4980,9 +4982,9 @@ namespace wolvrix::lib::transform
             partitionOpMemberships += opsInPart.size();
         }
 
-        std::vector<std::vector<wolvrix::lib::grh::ValueId>> partRequiredValueCandidates(partitionOps.size());
-        std::vector<std::vector<wolvrix::lib::grh::ValueId>> partInputValueCandidates(partitionOps.size());
-        std::vector<std::vector<wolvrix::lib::grh::ValueId>> partOutputValueCandidates(partitionOps.size());
+        std::vector<std::vector<wolvrix::lib::core::ValueId>> partRequiredValueCandidates(partitionOps.size());
+        std::vector<std::vector<wolvrix::lib::core::ValueId>> partInputValueCandidates(partitionOps.size());
+        std::vector<std::vector<wolvrix::lib::core::ValueId>> partOutputValueCandidates(partitionOps.size());
         for (std::size_t p = 0; p < partitionOps.size(); ++p)
         {
             const std::size_t sourceOpCount = partitionOps[p].size();
@@ -4999,10 +5001,10 @@ namespace wolvrix::lib::transform
             }
             ++stamp;
         };
-        auto appendUniqueValue = [](std::vector<wolvrix::lib::grh::ValueId> &list,
+        auto appendUniqueValue = [](std::vector<wolvrix::lib::core::ValueId> &list,
                                     std::vector<uint32_t> &marks,
                                     uint32_t stamp,
-                                    wolvrix::lib::grh::ValueId valueId) {
+                                    wolvrix::lib::core::ValueId valueId) {
             if (!valueId.valid())
             {
                 return;
@@ -5020,7 +5022,7 @@ namespace wolvrix::lib::transform
         uint32_t scanRequiredValueStamp = 0;
         uint32_t scanInputValueStamp = 0;
 
-        std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> usedByOther;
+        std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> usedByOther;
         const std::size_t usedScanProgressEvery = 250000;
         std::size_t usedScanVisited = 0;
         const auto usedByOtherStart = std::chrono::steady_clock::now();
@@ -5038,7 +5040,7 @@ namespace wolvrix::lib::transform
                             " current_part=" + std::to_string(p) +
                             " elapsed_ms=" + std::to_string(msSince(usedByOtherStart)));
                 }
-                const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
+                const wolvrix::lib::core::Operation op = graph->getOperation(opId);
                 for (const auto operand : op.operands())
                 {
                     if (!operand.valid())
@@ -5066,7 +5068,7 @@ namespace wolvrix::lib::transform
                                           scanInputValueMarks,
                                           scanInputValueStamp,
                                           operand);
-                        const wolvrix::lib::grh::OperationId operandDef = graph->valueDef(operand);
+                        const wolvrix::lib::core::OperationId operandDef = graph->valueDef(operand);
                         if (operandDef.valid())
                         {
                             usedByOther.insert(operand);
@@ -5109,7 +5111,7 @@ namespace wolvrix::lib::transform
                 " elapsed_ms=" + std::to_string(msSince(usedByOtherStart)) +
                 " total_elapsed_ms=" + std::to_string(msSince(phaseERebuildStart)));
 
-        std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> boundaryValues;
+        std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> boundaryValues;
         boundaryValues.reserve(usedByOther.size() + origOutputs.size() + 1024);
         for (const auto valueId : usedByOther)
         {
@@ -5130,10 +5132,10 @@ namespace wolvrix::lib::transform
             }
         }
 
-        std::unordered_map<wolvrix::lib::grh::ValueId, uint32_t, wolvrix::lib::grh::ValueIdHash> ownerByValue;
-        std::unordered_map<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::OperationId, wolvrix::lib::grh::ValueIdHash>
+        std::unordered_map<wolvrix::lib::core::ValueId, uint32_t, wolvrix::lib::core::ValueIdHash> ownerByValue;
+        std::unordered_map<wolvrix::lib::core::ValueId, wolvrix::lib::core::OperationId, wolvrix::lib::core::ValueIdHash>
             defOpByValue;
-        std::unordered_map<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::OperationKind, wolvrix::lib::grh::ValueIdHash>
+        std::unordered_map<wolvrix::lib::core::ValueId, wolvrix::lib::core::OperationKind, wolvrix::lib::core::ValueIdHash>
             defKindByValue;
         ownerByValue.reserve(boundaryValues.size());
         defOpByValue.reserve(boundaryValues.size());
@@ -5145,7 +5147,7 @@ namespace wolvrix::lib::transform
                 ownerByValue.emplace(valueId, *owner);
             }
 
-            const wolvrix::lib::grh::OperationId defOp = graph->valueDef(valueId);
+            const wolvrix::lib::core::OperationId defOp = graph->valueDef(valueId);
             if (!defOp.valid())
             {
                 continue;
@@ -5154,7 +5156,7 @@ namespace wolvrix::lib::transform
             defKindByValue.emplace(valueId, graph->getOperation(defOp).kind());
         }
 
-        std::unordered_map<wolvrix::lib::grh::ValueId, PartitionSet, wolvrix::lib::grh::ValueIdHash> consumerPartsByValue;
+        std::unordered_map<wolvrix::lib::core::ValueId, PartitionSet, wolvrix::lib::core::ValueIdHash> consumerPartsByValue;
         consumerPartsByValue.reserve(usedByOther.size() + 1024);
         for (std::size_t p = 0; p < partInputValueCandidates.size(); ++p)
         {
@@ -5174,7 +5176,7 @@ namespace wolvrix::lib::transform
         }
 
         std::unordered_map<BoundaryPortGroupKey,
-                           std::vector<wolvrix::lib::grh::ValueId>,
+                           std::vector<wolvrix::lib::core::ValueId>,
                            BoundaryPortGroupKeyHash>
             boundaryGroupMembersByKey;
         std::unordered_map<BoundaryPortGroupKey,
@@ -5211,7 +5213,7 @@ namespace wolvrix::lib::transform
                 continue;
             }
             std::sort(members.begin(), members.end(),
-                      [](wolvrix::lib::grh::ValueId lhs, wolvrix::lib::grh::ValueId rhs) {
+                      [](wolvrix::lib::core::ValueId lhs, wolvrix::lib::core::ValueId rhs) {
                           return lhs.index < rhs.index;
                       });
             BoundaryPortGroup group;
@@ -5252,7 +5254,7 @@ namespace wolvrix::lib::transform
                       return lhsFirst < rhsFirst;
                   });
 
-        std::unordered_map<wolvrix::lib::grh::ValueId, BoundaryPortGroupMemberInfo, wolvrix::lib::grh::ValueIdHash>
+        std::unordered_map<wolvrix::lib::core::ValueId, BoundaryPortGroupMemberInfo, wolvrix::lib::core::ValueIdHash>
             groupedValueMembers;
         groupedValueMembers.reserve(boundaryValues.size());
         std::vector<std::vector<std::size_t>> partInputGroups(partitionOps.size());
@@ -5302,10 +5304,10 @@ namespace wolvrix::lib::transform
 
         struct PartitionGraphInfo
         {
-            wolvrix::lib::grh::Graph *graph = nullptr;
+            wolvrix::lib::core::Graph *graph = nullptr;
             std::string name;
-            std::unordered_map<wolvrix::lib::grh::ValueId, std::string, wolvrix::lib::grh::ValueIdHash> inputPortByValue;
-            std::unordered_map<wolvrix::lib::grh::ValueId, std::string, wolvrix::lib::grh::ValueIdHash> outputPortByValue;
+            std::unordered_map<wolvrix::lib::core::ValueId, std::string, wolvrix::lib::core::ValueIdHash> inputPortByValue;
+            std::unordered_map<wolvrix::lib::core::ValueId, std::string, wolvrix::lib::core::ValueIdHash> outputPortByValue;
             std::unordered_map<std::size_t, std::string> inputPortByGroup;
             std::unordered_map<std::size_t, std::string> outputPortByGroup;
         };
@@ -5334,14 +5336,14 @@ namespace wolvrix::lib::transform
                     std::to_string(p + 1) + "/" + std::to_string(partitionOps.size()) +
                     " source_ops=" + std::to_string(partitionOps[p].size()));
             const auto &sourceOpsInPart = partitionOps[p];
-            std::vector<wolvrix::lib::grh::OperationId> sourceOps;
+            std::vector<wolvrix::lib::core::OperationId> sourceOps;
             sourceOps.reserve(sourceOpsInPart.size());
             for (const auto opId : sourceOpsInPart)
             {
                 sourceOps.push_back(opId);
             }
             std::sort(sourceOps.begin(), sourceOps.end(),
-                      [](wolvrix::lib::grh::OperationId lhs, wolvrix::lib::grh::OperationId rhs) {
+                      [](wolvrix::lib::core::OperationId lhs, wolvrix::lib::core::OperationId rhs) {
                           return lhs.index < rhs.index;
                       });
 
@@ -5349,18 +5351,18 @@ namespace wolvrix::lib::transform
             resetStampVector(inputValueMarks, inputValueStamp);
             resetStampVector(outputValueMarks, outputValueStamp);
 
-            std::vector<wolvrix::lib::grh::ValueId> sourceValues;
+            std::vector<wolvrix::lib::core::ValueId> sourceValues;
             sourceValues.reserve(partRequiredValueCandidates[p].size() +
                                  partInputValueCandidates[p].size() +
                                  partOutputValueCandidates[p].size());
-            std::vector<wolvrix::lib::grh::ValueId> inputList;
+            std::vector<wolvrix::lib::core::ValueId> inputList;
             inputList.reserve(partInputValueCandidates[p].size());
-            std::vector<wolvrix::lib::grh::ValueId> outputList;
+            std::vector<wolvrix::lib::core::ValueId> outputList;
             outputList.reserve(partOutputValueCandidates[p].size());
             std::vector<std::size_t> inputGroupIds = partInputGroups[p];
             std::vector<std::size_t> outputGroupIds = partOutputGroups[p];
-            std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> groupedInputValues;
-            std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> groupedOutputValues;
+            std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> groupedInputValues;
+            std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> groupedOutputValues;
             for (const std::size_t groupId : inputGroupIds)
             {
                 if (groupId >= boundaryGroups.size())
@@ -5410,37 +5412,37 @@ namespace wolvrix::lib::transform
             }
 
             std::sort(sourceValues.begin(), sourceValues.end(),
-                      [](wolvrix::lib::grh::ValueId lhs, wolvrix::lib::grh::ValueId rhs) {
+                      [](wolvrix::lib::core::ValueId lhs, wolvrix::lib::core::ValueId rhs) {
                           return lhs.index < rhs.index;
                       });
             std::sort(inputList.begin(), inputList.end(),
-                      [](wolvrix::lib::grh::ValueId lhs, wolvrix::lib::grh::ValueId rhs) {
+                      [](wolvrix::lib::core::ValueId lhs, wolvrix::lib::core::ValueId rhs) {
                           return lhs.index < rhs.index;
                       });
             std::sort(outputList.begin(), outputList.end(),
-                      [](wolvrix::lib::grh::ValueId lhs, wolvrix::lib::grh::ValueId rhs) {
+                      [](wolvrix::lib::core::ValueId lhs, wolvrix::lib::core::ValueId rhs) {
                           return lhs.index < rhs.index;
                       });
 
             const std::string partName =
                 uniqueGraphName(design(), graph->symbol() + "_repcut_part" + std::to_string(p));
-            wolvrix::lib::grh::Graph &partGraph = design().createGraph(partName);
+            wolvrix::lib::core::Graph &partGraph = design().createGraph(partName);
             const std::size_t symbolReserveCount = sourceValues.size() + sourceOps.size() + 32;
             partGraph.reserveSymbolCapacity(symbolReserveCount);
             partGraph.reserveDeclaredSymbolCapacity(symbolReserveCount);
             partGraph.reserveValueCapacity(sourceValues.size());
             partGraph.reserveOperationCapacity(sourceOps.size());
 
-            std::unordered_map<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash>
+            std::unordered_map<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash>
                 valueMap;
             valueMap.reserve(sourceValues.size());
-            std::unordered_map<uint32_t, wolvrix::lib::grh::SymbolId> symbolMap;
+            std::unordered_map<uint32_t, wolvrix::lib::core::SymbolId> symbolMap;
             symbolMap.reserve(symbolReserveCount);
 
-            auto mapSymbol = [&](wolvrix::lib::grh::SymbolId srcSym) -> wolvrix::lib::grh::SymbolId {
+            auto mapSymbol = [&](wolvrix::lib::core::SymbolId srcSym) -> wolvrix::lib::core::SymbolId {
                 if (!srcSym.valid())
                 {
-                    return wolvrix::lib::grh::SymbolId::invalid();
+                    return wolvrix::lib::core::SymbolId::invalid();
                 }
                 auto it = symbolMap.find(srcSym.value);
                 if (it != symbolMap.end())
@@ -5452,7 +5454,7 @@ namespace wolvrix::lib::transform
                 {
                     throw std::runtime_error("repcut phase-e rebuild: source symbol text is empty");
                 }
-                wolvrix::lib::grh::SymbolId dstSym = partGraph.lookupSymbol(text);
+                wolvrix::lib::core::SymbolId dstSym = partGraph.lookupSymbol(text);
                 if (!dstSym.valid())
                 {
                     dstSym = partGraph.internSymbol(text);
@@ -5471,9 +5473,9 @@ namespace wolvrix::lib::transform
 
             for (const auto sourceValueId : sourceValues)
             {
-                const wolvrix::lib::grh::Value srcValue = graph->getValue(sourceValueId);
-                const wolvrix::lib::grh::SymbolId dstSym = mapSymbol(srcValue.symbol());
-                const wolvrix::lib::grh::ValueId dstValue =
+                const wolvrix::lib::core::Value srcValue = graph->getValue(sourceValueId);
+                const wolvrix::lib::core::SymbolId dstSym = mapSymbol(srcValue.symbol());
+                const wolvrix::lib::core::ValueId dstValue =
                     partGraph.createValue(dstSym, srcValue.width(), srcValue.isSigned(), srcValue.type());
                 if (srcValue.srcLoc())
                 {
@@ -5503,7 +5505,7 @@ namespace wolvrix::lib::transform
                     return result;
                 }
 
-                wolvrix::lib::grh::ValueId bundleValue = wolvrix::lib::grh::ValueId::invalid();
+                wolvrix::lib::core::ValueId bundleValue = wolvrix::lib::core::ValueId::invalid();
                 if (group.members.size() == 1)
                 {
                     const auto valueId = group.members.front();
@@ -5531,7 +5533,7 @@ namespace wolvrix::lib::transform
                     bundleValue = partGraph.createValue(sym,
                                                         static_cast<int32_t>(group.totalWidth),
                                                         false,
-                                                        wolvrix::lib::grh::ValueType::Logic);
+                                                        wolvrix::lib::core::ValueType::Logic);
                     for (const auto valueId : group.members)
                     {
                         auto memberIt = groupedValueMembers.find(valueId);
@@ -5547,7 +5549,7 @@ namespace wolvrix::lib::transform
                             "repcut_in_slice_" + normalizePortBase(vinfo.symbol,
                                                                    std::string("value") + std::to_string(valueId.index)));
                         const auto sliceOp =
-                            partGraph.createOperation(wolvrix::lib::grh::OperationKind::kSliceStatic, sliceSym);
+                            partGraph.createOperation(::wolvrix::lib::dialect::grh::op::sliceStatic, sliceSym);
                         partGraph.addOperand(sliceOp, bundleValue);
                         partGraph.setAttr(sliceOp, "sliceStart", memberInfo.sliceStart);
                         partGraph.setAttr(sliceOp, "sliceEnd", memberInfo.sliceEnd);
@@ -5572,9 +5574,9 @@ namespace wolvrix::lib::transform
 
             for (const auto sourceOpId : sourceOps)
             {
-                const wolvrix::lib::grh::Operation srcOp = graph->getOperation(sourceOpId);
-                const wolvrix::lib::grh::SymbolId dstSym = mapSymbol(srcOp.symbol());
-                const wolvrix::lib::grh::OperationId dstOp = partGraph.createOperation(srcOp.kind(), dstSym);
+                const wolvrix::lib::core::Operation srcOp = graph->getOperation(sourceOpId);
+                const wolvrix::lib::core::SymbolId dstSym = mapSymbol(srcOp.symbol());
+                const wolvrix::lib::core::OperationId dstOp = partGraph.createOperation(srcOp.kind(), dstSym);
                 partGraph.reserveOpOperandCapacity(dstOp, srcOp.operands().size());
                 partGraph.reserveOpResultCapacity(dstOp, srcOp.results().size());
                 partGraph.reserveOpAttrCapacity(dstOp, srcOp.attrs().size());
@@ -5673,7 +5675,7 @@ namespace wolvrix::lib::transform
                     return result;
                 }
 
-                wolvrix::lib::grh::ValueId bundleValue = wolvrix::lib::grh::ValueId::invalid();
+                wolvrix::lib::core::ValueId bundleValue = wolvrix::lib::core::ValueId::invalid();
                 if (group.members.size() == 1)
                 {
                     auto it = valueMap.find(group.members.front());
@@ -5693,7 +5695,7 @@ namespace wolvrix::lib::transform
                                            "repcut_out_bundle_" + std::to_string(group.ownerPart) +
                                                "_to_" + group.dstSignature);
                     const auto concatOp =
-                        partGraph.createOperation(wolvrix::lib::grh::OperationKind::kConcat, concatSym);
+                        partGraph.createOperation(::wolvrix::lib::dialect::grh::op::concat, concatSym);
                     for (const auto valueId : group.members)
                     {
                         auto it = valueMap.find(valueId);
@@ -5712,7 +5714,7 @@ namespace wolvrix::lib::transform
                     bundleValue = partGraph.createValue(bundleSym,
                                                         static_cast<int32_t>(group.totalWidth),
                                                         false,
-                                                        wolvrix::lib::grh::ValueType::Logic);
+                                                        wolvrix::lib::core::ValueType::Logic);
                     partGraph.addResult(concatOp, bundleValue);
                 }
 
@@ -5746,15 +5748,15 @@ namespace wolvrix::lib::transform
         struct PortSnapshot
         {
             std::string name;
-            wolvrix::lib::grh::ValueId value;
+            wolvrix::lib::core::ValueId value;
             ValueInfo info;
         };
         struct InoutSnapshot
         {
             std::string name;
-            wolvrix::lib::grh::ValueId in;
-            wolvrix::lib::grh::ValueId out;
-            wolvrix::lib::grh::ValueId oe;
+            wolvrix::lib::core::ValueId in;
+            wolvrix::lib::core::ValueId out;
+            wolvrix::lib::core::ValueId oe;
             ValueInfo infoIn;
             ValueInfo infoOut;
             ValueInfo infoOe;
@@ -5814,16 +5816,16 @@ namespace wolvrix::lib::transform
                 " aliases=" + std::to_string(topAliases.size()) +
                 " was_top=" + std::string(wasTop ? "true" : "false"));
         design().deleteGraph(topName);
-        wolvrix::lib::grh::Graph &newTop = design().createGraph(topName);
+        wolvrix::lib::core::Graph &newTop = design().createGraph(topName);
 
-        std::unordered_map<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash>
+        std::unordered_map<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash>
             topValueBySource;
 
         for (const auto &port : inputSnapshot)
         {
             const std::string base = normalizePortBase(port.info.symbol, "in");
-            const wolvrix::lib::grh::SymbolId sym = internUniqueSymbol(newTop, base);
-            const wolvrix::lib::grh::ValueId value =
+            const wolvrix::lib::core::SymbolId sym = internUniqueSymbol(newTop, base);
+            const wolvrix::lib::core::ValueId value =
                 newTop.createValue(sym, port.info.width, port.info.isSigned, port.info.type);
             if (port.info.srcLoc)
             {
@@ -5833,9 +5835,9 @@ namespace wolvrix::lib::transform
             topValueBySource.emplace(port.value, value);
         }
 
-        std::unordered_map<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash>
+        std::unordered_map<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash>
             linkValues;
-        std::unordered_map<std::size_t, wolvrix::lib::grh::ValueId> groupLinkValues;
+        std::unordered_map<std::size_t, wolvrix::lib::core::ValueId> groupLinkValues;
         groupLinkValues.reserve(boundaryGroups.size());
         for (std::size_t groupId = 0; groupId < boundaryGroups.size(); ++groupId)
         {
@@ -5848,7 +5850,7 @@ namespace wolvrix::lib::transform
                 return result;
             }
 
-            wolvrix::lib::grh::ValueId linkVal = wolvrix::lib::grh::ValueId::invalid();
+            wolvrix::lib::core::ValueId linkVal = wolvrix::lib::core::ValueId::invalid();
             if (group.members.size() == 1)
             {
                 const auto valueId = group.members.front();
@@ -5877,7 +5879,7 @@ namespace wolvrix::lib::transform
                 linkVal = newTop.createValue(sym,
                                              static_cast<int32_t>(group.totalWidth),
                                              false,
-                                             wolvrix::lib::grh::ValueType::Logic);
+                                             wolvrix::lib::core::ValueType::Logic);
             }
             groupLinkValues.emplace(groupId, linkVal);
         }
@@ -5898,8 +5900,8 @@ namespace wolvrix::lib::transform
             }
             const ValueInfo &vinfo = vinfoIt->second;
             const std::string base = normalizePortBase(vinfo.symbol, "link");
-            const wolvrix::lib::grh::SymbolId sym = internUniqueSymbol(newTop, "repcut_link_" + base);
-            const wolvrix::lib::grh::ValueId linkVal =
+            const wolvrix::lib::core::SymbolId sym = internUniqueSymbol(newTop, "repcut_link_" + base);
+            const wolvrix::lib::core::ValueId linkVal =
                 newTop.createValue(sym, vinfo.width, vinfo.isSigned, vinfo.type);
             if (vinfo.srcLoc)
             {
@@ -5912,10 +5914,10 @@ namespace wolvrix::lib::transform
                 " grouped_links=" + std::to_string(groupLinkValues.size()) +
                 " elapsed_ms=" + std::to_string(msSince(phaseERebuildStart)));
 
-        std::unordered_map<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash>
+        std::unordered_map<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash>
             groupedTopSlices;
         auto getTopValueForSource =
-            [&](wolvrix::lib::grh::ValueId sourceValue) -> std::optional<wolvrix::lib::grh::ValueId> {
+            [&](wolvrix::lib::core::ValueId sourceValue) -> std::optional<wolvrix::lib::core::ValueId> {
             if (auto it = topValueBySource.find(sourceValue); it != topValueBySource.end())
             {
                 return it->second;
@@ -5937,7 +5939,7 @@ namespace wolvrix::lib::transform
                     return std::nullopt;
                 }
                 const BoundaryPortGroup &group = boundaryGroups[memberInfo.groupIndex];
-                wolvrix::lib::grh::ValueId value = wolvrix::lib::grh::ValueId::invalid();
+                wolvrix::lib::core::ValueId value = wolvrix::lib::core::ValueId::invalid();
                 if (group.members.size() == 1)
                 {
                     value = linkIt->second;
@@ -5955,7 +5957,7 @@ namespace wolvrix::lib::transform
                         "repcut_link_slice_" +
                             normalizePortBase(vinfo.symbol, std::string("value") + std::to_string(sourceValue.index)));
                     const auto sliceOp =
-                        newTop.createOperation(wolvrix::lib::grh::OperationKind::kSliceStatic, sliceSym);
+                        newTop.createOperation(::wolvrix::lib::dialect::grh::op::sliceStatic, sliceSym);
                     newTop.addOperand(sliceOp, linkIt->second);
                     newTop.setAttr(sliceOp, "sliceStart", memberInfo.sliceStart);
                     newTop.setAttr(sliceOp, "sliceEnd", memberInfo.sliceEnd);
@@ -5997,8 +5999,8 @@ namespace wolvrix::lib::transform
             }
 
             const std::string base = normalizePortBase(port.info.symbol, "out");
-            const wolvrix::lib::grh::SymbolId sym = internUniqueSymbol(newTop, base);
-            const wolvrix::lib::grh::ValueId value =
+            const wolvrix::lib::core::SymbolId sym = internUniqueSymbol(newTop, base);
+            const wolvrix::lib::core::ValueId value =
                 newTop.createValue(sym, port.info.width, port.info.isSigned, port.info.type);
             if (port.info.srcLoc)
             {
@@ -6010,22 +6012,22 @@ namespace wolvrix::lib::transform
 
         for (const auto &port : inoutSnapshot)
         {
-            const wolvrix::lib::grh::SymbolId inSym = internUniqueSymbol(newTop, normalizePortBase(port.infoIn.symbol, "in"));
-            const wolvrix::lib::grh::ValueId inVal =
+            const wolvrix::lib::core::SymbolId inSym = internUniqueSymbol(newTop, normalizePortBase(port.infoIn.symbol, "in"));
+            const wolvrix::lib::core::ValueId inVal =
                 newTop.createValue(inSym, port.infoIn.width, port.infoIn.isSigned, port.infoIn.type);
             if (port.infoIn.srcLoc)
             {
                 newTop.setValueSrcLoc(inVal, *port.infoIn.srcLoc);
             }
 
-            wolvrix::lib::grh::ValueId outVal;
+            wolvrix::lib::core::ValueId outVal;
             if (auto mapped = getTopValueForSource(port.out))
             {
                 outVal = *mapped;
             }
             else
             {
-                const wolvrix::lib::grh::SymbolId outSym = internUniqueSymbol(newTop, normalizePortBase(port.infoOut.symbol, "out"));
+                const wolvrix::lib::core::SymbolId outSym = internUniqueSymbol(newTop, normalizePortBase(port.infoOut.symbol, "out"));
                 outVal = newTop.createValue(outSym, port.infoOut.width, port.infoOut.isSigned, port.infoOut.type);
                 if (port.infoOut.srcLoc)
                 {
@@ -6033,14 +6035,14 @@ namespace wolvrix::lib::transform
                 }
             }
 
-            wolvrix::lib::grh::ValueId oeVal;
+            wolvrix::lib::core::ValueId oeVal;
             if (auto mapped = getTopValueForSource(port.oe))
             {
                 oeVal = *mapped;
             }
             else
             {
-                const wolvrix::lib::grh::SymbolId oeSym = internUniqueSymbol(newTop, normalizePortBase(port.infoOe.symbol, "oe"));
+                const wolvrix::lib::core::SymbolId oeSym = internUniqueSymbol(newTop, normalizePortBase(port.infoOe.symbol, "oe"));
                 oeVal = newTop.createValue(oeSym, port.infoOe.width, port.infoOe.isSigned, port.infoOe.type);
                 if (port.infoOe.srcLoc)
                 {
@@ -6054,10 +6056,10 @@ namespace wolvrix::lib::transform
             topValueBySource.emplace(port.oe, oeVal);
         }
 
-        std::unordered_map<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash>
+        std::unordered_map<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash>
             undrivenTopValues;
         auto mapUndrivenInputToTop =
-            [&](wolvrix::lib::grh::ValueId sourceValue) -> std::optional<wolvrix::lib::grh::ValueId> {
+            [&](wolvrix::lib::core::ValueId sourceValue) -> std::optional<wolvrix::lib::core::ValueId> {
             if (auto it = undrivenTopValues.find(sourceValue); it != undrivenTopValues.end())
             {
                 return it->second;
@@ -6074,8 +6076,8 @@ namespace wolvrix::lib::transform
 
             const ValueInfo &vinfo = infoIt->second;
             const std::string base = normalizePortBase(vinfo.symbol, "undriven");
-            const wolvrix::lib::grh::SymbolId sym = internUniqueSymbol(newTop, "repcut_undriven_" + base);
-            const wolvrix::lib::grh::ValueId value = newTop.createValue(sym, vinfo.width, vinfo.isSigned, vinfo.type);
+            const wolvrix::lib::core::SymbolId sym = internUniqueSymbol(newTop, "repcut_undriven_" + base);
+            const wolvrix::lib::core::ValueId value = newTop.createValue(sym, vinfo.width, vinfo.isSigned, vinfo.type);
             if (vinfo.srcLoc)
             {
                 newTop.setValueSrcLoc(value, *vinfo.srcLoc);
@@ -6093,8 +6095,8 @@ namespace wolvrix::lib::transform
                 continue;
             }
 
-            std::unordered_map<std::string, wolvrix::lib::grh::ValueId> inputMapping;
-            std::unordered_map<std::string, wolvrix::lib::grh::ValueId> outputMapping;
+            std::unordered_map<std::string, wolvrix::lib::core::ValueId> inputMapping;
+            std::unordered_map<std::string, wolvrix::lib::core::ValueId> outputMapping;
 
             for (const auto &[sourceValue, portName] : part.inputPortByValue)
             {
@@ -6177,7 +6179,7 @@ namespace wolvrix::lib::transform
                     auto ownerIt = ownerByValue.find(sourceValue);
                     const std::optional<uint32_t> owner =
                         (ownerIt == ownerByValue.end()) ? std::nullopt : std::optional<uint32_t>(ownerIt->second);
-                    wolvrix::lib::grh::OperationId defOp = wolvrix::lib::grh::OperationId::invalid();
+                    wolvrix::lib::core::OperationId defOp = wolvrix::lib::core::OperationId::invalid();
                     if (auto defOpIt = defOpByValue.find(sourceValue); defOpIt != defOpByValue.end())
                     {
                         defOp = defOpIt->second;
@@ -6185,7 +6187,7 @@ namespace wolvrix::lib::transform
                     std::string defKindText = "<none>";
                     if (auto defKindIt = defKindByValue.find(sourceValue); defKindIt != defKindByValue.end())
                     {
-                        defKindText = std::string(wolvrix::lib::grh::toString(defKindIt->second));
+                        defKindText = std::string(wolvrix::lib::core::toString(defKindIt->second));
                     }
                     const ValueInfo &vinfo = valueInfos.at(sourceValue);
 
@@ -6260,7 +6262,7 @@ namespace wolvrix::lib::transform
                     auto ownerIt = ownerByValue.find(sourceValue);
                     const std::optional<uint32_t> owner =
                         (ownerIt == ownerByValue.end()) ? std::nullopt : std::optional<uint32_t>(ownerIt->second);
-                    wolvrix::lib::grh::OperationId defOp = wolvrix::lib::grh::OperationId::invalid();
+                    wolvrix::lib::core::OperationId defOp = wolvrix::lib::core::OperationId::invalid();
                     if (auto defOpIt = defOpByValue.find(sourceValue); defOpIt != defOpByValue.end())
                     {
                         defOp = defOpIt->second;
@@ -6268,7 +6270,7 @@ namespace wolvrix::lib::transform
                     std::string defKindText = "<none>";
                     if (auto defKindIt = defKindByValue.find(sourceValue); defKindIt != defKindByValue.end())
                     {
-                        defKindText = std::string(wolvrix::lib::grh::toString(defKindIt->second));
+                        defKindText = std::string(wolvrix::lib::core::toString(defKindIt->second));
                     }
                     const ValueInfo &vinfo = valueInfos.at(sourceValue);
 
@@ -6549,7 +6551,7 @@ namespace wolvrix::lib::transform
             " phase_d=" + std::to_string(phaseDMs) +
             " phase_e=" + std::to_string(phaseEMs));
 
-        if (verbosity() == PassVerbosity::Debug)
+        if (verbosity() == core::PassVerbosity::Debug)
         {
             debug("repcut phase-a: M0 index/adjacency ready");
             debug("repcut phase-a: M1 sink/source/comb classification ready");

@@ -199,7 +199,7 @@ int testPorts(const std::filesystem::path& sourcePath) {
     }
 
     wolvrix::lib::ingest::ConvertDiagnostics diagnostics;
-    wolvrix::lib::Logger logger;
+    wolvrix::lib::core::Logger logger;
     wolvrix::lib::ingest::PlanCache planCache;
     wolvrix::lib::ingest::PlanTaskQueue planQueue;
     planQueue.reset();
@@ -248,7 +248,7 @@ int testSignals(const std::filesystem::path& sourcePath) {
     }
 
     wolvrix::lib::ingest::ConvertDiagnostics diagnostics;
-    wolvrix::lib::Logger logger;
+    wolvrix::lib::core::Logger logger;
     wolvrix::lib::ingest::PlanCache planCache;
     wolvrix::lib::ingest::PlanTaskQueue planQueue;
     planQueue.reset();
@@ -287,7 +287,7 @@ int testInstances(const std::filesystem::path& sourcePath) {
     }
 
     wolvrix::lib::ingest::ConvertDiagnostics diagnostics;
-    wolvrix::lib::Logger logger;
+    wolvrix::lib::core::Logger logger;
     wolvrix::lib::ingest::PlanCache planCache;
     wolvrix::lib::ingest::PlanTaskQueue planQueue;
     planQueue.reset();

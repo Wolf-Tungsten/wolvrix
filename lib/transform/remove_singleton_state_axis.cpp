@@ -1,6 +1,8 @@
 #include "transform/remove_singleton_state_axis.hpp"
+#include "dialect/grh/ops.hpp"
+#include "input_validation.hpp"
 
-#include "core/state.hpp"
+#include "dialect/grh/builders.hpp"
 
 #include <slang/numeric/SVInt.h>
 
@@ -11,7 +13,7 @@
 namespace wolvrix::lib::transform {
 namespace {
 
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 
 struct State {
     LogicalType scalarType;
@@ -22,7 +24,7 @@ struct State {
 bool isZero(const Graph& graph, ValueId index)
 {
     const auto definition = graph.valueDef(index);
-    if (!definition || graph.opKind(definition) != OperationKind::kConstant) return false;
+    if (!definition || graph.opKind(definition) != ::wolvrix::lib::dialect::grh::op::constant) return false;
     const auto attr = graph.opAttrRange(definition).find("constValue");
     if (!attr) return false;
     const auto literal = attr->value().get<std::string>();
@@ -45,7 +47,7 @@ ValueId createValueOp(Graph& graph, OperationKind kind, const LogicalType& type,
 
 ValueId constant(Graph& graph, const LogicalType& type, char digit, OperationId source)
 {
-    const auto value = createValueOp(graph, OperationKind::kConstant, type, {}, source);
+    const auto value = createValueOp(graph, ::wolvrix::lib::dialect::grh::op::constant, type, {}, source);
     graph.setAttr(graph.valueDef(value), "constValue",
                   std::to_string(type.width) + (type.isSigned ? "'sb" : "'b") + digit);
     return value;
@@ -55,7 +57,7 @@ ValueId isValidIndex(Graph& graph, ValueId index, OperationId source)
 {
     const auto zero = constant(graph, graph.valueLogicalType(index), '0', source);
     const LogicalType bit{ValueType::Logic, 1, false, graph.valueDomain(index)};
-    return createValueOp(graph, OperationKind::kCaseEq, bit, std::array{index, zero}, source);
+    return createValueOp(graph, ::wolvrix::lib::dialect::grh::op::caseEq, bit, std::array{index, zero}, source);
 }
 
 // This slot denotes the original FIRRTL element, even though the physical
@@ -73,7 +75,7 @@ void rewriteRead(Graph& graph, OperationId port, const LogicalType& type, const 
     const auto index = args.empty() ? ValueId{} : args.front();
     if (index && isZero(graph, index)) {
         graph.eraseOperand(port, 0);
-        graph.setOpKind(port, OperationKind::kRegisterReadPort);
+        graph.setOpKind(port, ::wolvrix::lib::dialect::grh::op::registerReadPort);
         auto bindings = graph.semanticBindingsForValue(oldValue);
         for (auto& binding : bindings)
             if (binding.operation == port && binding.role == SemanticBindingRole::RegisterCurrent)
@@ -82,7 +84,7 @@ void rewriteRead(Graph& graph, OperationId port, const LogicalType& type, const 
         return;
     }
 
-    const auto scalar = createValueOp(graph, OperationKind::kRegisterReadPort, type, {}, port);
+    const auto scalar = createValueOp(graph, ::wolvrix::lib::dialect::grh::op::registerReadPort, type, {}, port);
     const auto read = graph.valueDef(scalar);
     graph.setAttr(read, "regSymbol", symbol);
     graph.copyValueSrcLoc(scalar, graph, oldValue);
@@ -97,7 +99,7 @@ void rewriteRead(Graph& graph, OperationId port, const LogicalType& type, const 
 
     graph.eraseAttr(port, "regSymbol");
     if (!index) {
-        graph.setOpKind(port, OperationKind::kArrayCreate);
+        graph.setOpKind(port, ::wolvrix::lib::dialect::grh::op::arrayCreate);
         graph.addOperand(port, scalar);
         return;
     }
@@ -113,7 +115,7 @@ void rewriteRead(Graph& graph, OperationId port, const LogicalType& type, const 
     }
     const auto invalid = constant(graph, type, 'x', port);
     graph.eraseOperand(port, 0);
-    graph.setOpKind(port, OperationKind::kMux);
+    graph.setOpKind(port, ::wolvrix::lib::dialect::grh::op::mux);
     graph.addOperand(port, valid);
     graph.addOperand(port, scalar);
     graph.addOperand(port, invalid);
@@ -123,20 +125,20 @@ void rewriteWrite(Graph& graph, OperationId port, const LogicalType& type,
                   std::vector<SemanticBinding> bindings)
 {
     const auto kind = graph.opKind(port);
-    const bool indexed = kind == OperationKind::kRegisterWriteArrayPort ||
-                         kind == OperationKind::kRegisterWriteArrayMaskPort;
-    const bool masked = kind == OperationKind::kRegisterWriteMaskPort ||
-                        kind == OperationKind::kRegisterWriteArrayMaskPort;
+    const bool indexed = kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort ||
+                         kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort;
+    const bool masked = kind == ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort ||
+                        kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort;
     const auto input = graph.opOperands(port)[indexed ? 2 : 1];
     auto data = input;
     if (!indexed) {
-        data = createValueOp(graph, OperationKind::kAssign, type, std::array{input}, port);
+        data = createValueOp(graph, ::wolvrix::lib::dialect::grh::op::assign, type, std::array{input}, port);
         graph.replaceOperand(port, 1, data);
         if (masked) {
             const auto mask = graph.opOperands(port)[2];
             auto maskType = graph.valueLogicalType(mask);
             maskType.shape.clear();
-            const auto scalar = createValueOp(graph, OperationKind::kAssign, maskType, std::array{mask}, port);
+            const auto scalar = createValueOp(graph, ::wolvrix::lib::dialect::grh::op::assign, maskType, std::array{mask}, port);
             graph.replaceOperand(port, 2, scalar);
         }
     } else {
@@ -150,15 +152,15 @@ void rewriteWrite(Graph& graph, OperationId port, const LogicalType& type,
                 use.operandIndex = 0;
                 graph.addSemanticBoundaryUse(std::move(use));
             }
-            const auto guarded = createValueOp(graph, OperationKind::kAnd, graph.valueLogicalType(enable),
+            const auto guarded = createValueOp(graph, ::wolvrix::lib::dialect::grh::op::bitAnd, graph.valueLogicalType(enable),
                                                std::array{enable, valid}, port);
             graph.replaceOperand(port, 0, guarded);
         }
         graph.eraseOperand(port, 1);
         if (const auto clock = graph.opAttrRange(port).find("firrtl.clockOperand"))
             graph.setAttr(port, "firrtl.clockOperand", clock->value().asInt() - 1);
-        graph.setOpKind(port, masked ? OperationKind::kRegisterWriteMaskPort
-                                     : OperationKind::kRegisterWritePort);
+        graph.setOpKind(port, masked ? ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort
+                                     : ::wolvrix::lib::dialect::grh::op::registerWritePort);
     }
 
     for (auto& binding : bindings) {
@@ -175,7 +177,7 @@ std::size_t removeSingletonAxes(Graph& graph)
     std::unordered_map<OperationId, State, OperationIdHash> states;
     std::vector<OperationId> declarations;
     for (const auto operation : graph.operations()) {
-        if (graph.opKind(operation) != OperationKind::kRegister) continue;
+        if (graph.opKind(operation) != ::wolvrix::lib::dialect::grh::op::registerDecl) continue;
         const auto attrs = graph.opAttrRange(operation);
         const auto shape = attrs.find("shape");
         if (!shape) continue;
@@ -184,10 +186,10 @@ std::size_t removeSingletonAxes(Graph& graph)
             attrs.find("firrtl.memory") || attrs.find("firrtl.memoryPipeline")) continue;
         const auto source = graph.opSrcLoc(operation);
         if (!source || source->pass != "ingest-firrtl") continue;
-        auto type = stateLogicalType(graph, operation);
+        auto type = ::wolvrix::lib::dialect::grh::stateLogicalType(graph, operation);
         if (type.kind != ValueType::Logic) continue;
-        const auto init = stateInitSpec(graph, operation);
-        if (std::ranges::any_of(init, [](const InitStep& step) { return step.kind != InitKind::Constant; }))
+        const auto init = ::wolvrix::lib::dialect::grh::stateInitSpec(graph, operation);
+        if (std::ranges::any_of(init, [](const ::wolvrix::lib::dialect::grh::InitStep& step) { return step.kind != ::wolvrix::lib::dialect::grh::InitKind::Constant; }))
             continue;
         type.shape.clear();
         states.emplace(operation, State{std::move(type), {}});
@@ -204,8 +206,8 @@ std::size_t removeSingletonAxes(Graph& graph)
         if (found == states.end()) continue;
         auto& state = found->second;
         const auto kind = graph.opKind(operation);
-        if (isRegisterReadPortKind(kind) ||
-            (isRegisterWritePortKind(kind) && kind != OperationKind::kRegisterFillPort))
+        if (::wolvrix::lib::dialect::grh::isRegisterReadPortKind(kind) ||
+            (::wolvrix::lib::dialect::grh::isRegisterWritePortKind(kind) && kind != ::wolvrix::lib::dialect::grh::op::registerFillPort))
             state.ports.push_back(operation);
         else
             state.supported = false;
@@ -213,7 +215,7 @@ std::size_t removeSingletonAxes(Graph& graph)
 
     std::unordered_map<OperationId, std::vector<SemanticBinding>, OperationIdHash> writerBindings;
     for (const auto& binding : graph.semanticBindings()) {
-        if (!binding.operation || !isRegisterWritePortKind(graph.opKind(binding.operation))) continue;
+        if (!binding.operation || !::wolvrix::lib::dialect::grh::isRegisterWritePortKind(graph.opKind(binding.operation))) continue;
         const auto ref = graph.opAttrRange(binding.operation).find("regSymbol");
         if (!ref) continue;
         const auto symbol = ref->value().get<std::string>();
@@ -226,9 +228,9 @@ std::size_t removeSingletonAxes(Graph& graph)
         const auto& state = states.at(declaration);
         if (!state.supported) continue;
         const auto symbol = std::string(graph.symbolText(graph.operationSymbol(declaration)));
-        setStateLogicalType(graph, declaration, state.scalarType);
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, declaration, state.scalarType);
         for (const auto port : state.ports) {
-            if (isRegisterReadPortKind(graph.opKind(port)))
+            if (::wolvrix::lib::dialect::grh::isRegisterReadPortKind(graph.opKind(port)))
                 rewriteRead(graph, port, state.scalarType, symbol);
             else if (const auto found = writerBindings.find(port); found != writerBindings.end())
                 rewriteWrite(graph, port, state.scalarType, std::move(found->second));
@@ -243,17 +245,17 @@ std::size_t removeSingletonAxes(Graph& graph)
 } // namespace
 
 RemoveSingletonStateAxisPass::RemoveSingletonStateAxisPass()
-    : Pass("remove-singleton-state-axis", "remove-singleton-state-axis",
-           "Remove the sole axis of single-element internal FIRRTL register arrays")
+    : core::Pass("remove-singleton-state-axis", "remove-singleton-state-axis",
+           "Remove the sole axis of single-element internal FIRRTL register arrays", detail::validateRtlInput)
 {
 }
 
-PassResult RemoveSingletonStateAxisPass::run()
+core::PassResult RemoveSingletonStateAxisPass::run()
 {
     std::size_t count = 0;
     for (auto* graph : graphs()) count += removeSingletonAxes(*graph);
     logInfo("scalarized registers=" + std::to_string(count));
-    return PassResult{.changed = count != 0};
+    return core::PassResult{.changed = count != 0};
 }
 
 } // namespace wolvrix::lib::transform

@@ -1,7 +1,7 @@
 #ifndef WOLVRIX_INGEST_INGEST_HPP
 #define WOLVRIX_INGEST_INGEST_HPP
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 #include "core/logging.hpp"
 
 #include <cstddef>
@@ -70,7 +70,7 @@ struct PortLeafSignature {
     std::string name;
     std::vector<std::string> fieldPath;
     LeafDirection direction = LeafDirection::Input;
-    grh::ValueType valueType = grh::ValueType::Logic;
+    core::ValueType valueType = core::ValueType::Logic;
     int32_t elementWidth = 0;
     bool isSigned = false;
     std::vector<int64_t> shape;
@@ -142,8 +142,8 @@ struct IngestRequest {
     std::vector<std::string> slangArgs;
     FirrtlOptions firrtl;
     std::vector<ExternalBinding> externalBindings;
-    LogLevel logLevel = LogLevel::Info;
-    Logger::Sink logSink;
+    core::LogLevel logLevel = core::LogLevel::Info;
+    core::Logger::Sink logSink;
     // Explicit endpoint selection. The default returns the historical ingest
     // graph; GrhPreFlatten additionally runs the production prefix, with
     // cross-graph barriers followed by fused graph-local worker chains.
@@ -175,7 +175,7 @@ struct IngestPrefixStage {
 struct IngestResult {
     // Declared first so the design and diagnostics are destroyed before their sources.
     SourceOwners sourceOwners;
-    std::optional<grh::Design> design;
+    std::optional<core::Design> design;
     std::vector<ModuleSignature> modules;
     std::vector<IngestDiagnostic> diagnostics;
     // Canonical source identities, preprocessing inputs and specialization keys.

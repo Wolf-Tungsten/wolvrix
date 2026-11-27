@@ -13,12 +13,11 @@ struct SplitNodesOptions {
 // Split independent static bit ranges in ordinary GRH expressions.  This is
 // deliberately a standalone structural pass: liveness cleanup remains the
 // caller's explicit dead-code-elim stage.
-class SplitNodesPass final : public Pass {
+class SplitNodesPass final : public core::Pass {
 public:
     explicit SplitNodesPass(SplitNodesOptions options = {});
 
-    PassResult run() override;
-    bool supportsDialect(std::string_view dialect) const noexcept override;
+    core::PassResult run() override;
 
 private:
     SplitNodesOptions options_;

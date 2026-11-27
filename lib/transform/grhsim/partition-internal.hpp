@@ -2,6 +2,7 @@
 #define WOLVRIX_TRANSFORM_GRHSIM_PARTITION_INTERNAL_HPP
 
 #include "rewrite.hpp"
+#include "transform/grhsim/validation.hpp"
 #include "transform/verify.hpp"
 
 #include <functional>
@@ -19,27 +20,26 @@ inline bool declaration(const Graph& graph, OperationId op) {
     return operationEffect(graph, op) == OpEffect::Declaration;
 }
 
-inline std::string stage(const Graph& graph) {
-    return std::get<std::string>(graph.metadata(kStage).value());
-}
-
 inline Graph& partitionGraph(Design& design, std::string_view top) {
     Graph& graph = selectGraph(design, top);
-    PassManager verifier;
+    core::PassManager verifier;
     verifier.addPass(std::make_unique<GrhVerifyPass>());
-    PassDiagnostics diagnostics;
+    core::PassDiagnostics diagnostics;
     if (!verifier.run(design, diagnostics).success) {
         std::string message = "Invalid input graph";
         for (const auto& diagnostic : diagnostics.messages()) message += "; " + diagnostic.message;
         throw std::invalid_argument(message);
     }
+    if (const auto problem = verifyGraph(graph); !problem.empty()) throw std::invalid_argument(problem);
+    if (const auto errors = graph.validateSemanticBindings(); !errors.empty()) throw std::invalid_argument(errors.front());
     return graph;
 }
 
 inline void verifyPartitionResult(const Graph& graph) {
     if (const auto problem = verifyGraph(graph); !problem.empty()) throw std::logic_error(problem);
     for (const auto op : graph.operations())
-        if (const auto problem = verifyOpDescriptor(graph, op); !problem.empty()) throw std::logic_error(problem);
+        if (const auto problem = verifyOpDefinition(graph, op); !problem.empty()) throw std::logic_error(problem);
+    if (const auto errors = graph.validateSemanticBindings(); !errors.empty()) throw std::logic_error(errors.front());
 }
 
 // IDs are local tie breakers only; persisted keys are independent text attrs.
@@ -67,7 +67,7 @@ inline std::vector<OperationId> topological(const Graph& graph,
         }
     std::map<int64_t, OperationId> effects;
     for (const auto op : operations) if (included[op.index])
-        if (const auto order = attribute<int64_t>(graph, op, "grhsim.effectOrder")) {
+        if (const auto order = core::readAttribute<int64_t>(graph, op, "grhsim.effectOrder")) {
             if (*order < 0 || !effects.emplace(*order, op).second)
                 throw std::invalid_argument("Invalid or duplicate effect order");
         }
@@ -95,9 +95,46 @@ inline std::vector<OperationId> topological(const Graph& graph,
     return result;
 }
 
+inline void remapOperandBinding(const Graph& graph, SemanticBinding& binding,
+                                std::span<const ValueId> before, std::span<const ValueId> after) {
+    if (binding.role == SemanticBindingRole::RegisterNext) {
+        if (const auto data = dialect::grhsim::writerDataOperandIndex(graph.opKind(binding.operation), before.size());
+            data && binding.value == before[*data])
+            binding.value = after[*data];
+    } else if (binding.role == SemanticBindingRole::MemoryReadAddress) {
+        const auto found = std::find(before.begin(), before.end(), binding.value);
+        if (found != before.end()) binding.value = after[found - before.begin()];
+    }
+}
+
+inline void rewirePartitionOperands(Graph& graph, OperationId op, std::span<const ValueId> operands) {
+    const auto current = graph.opOperands(op);
+    if (std::equal(current.begin(), current.end(), operands.begin(), operands.end())) return;
+    auto bindings = graph.semanticBindingsForOperation(op);
+    for (auto& binding : bindings) remapOperandBinding(graph, binding, current, operands);
+    for (std::size_t i = 0; i < operands.size(); ++i)
+        if (operands[i] != graph.opOperands(op)[i]) graph.replaceOperand(op, i, operands[i]);
+    if (!bindings.empty()) graph.replaceSemanticBindingsForOperation(op, bindings, true);
+}
+
+inline void rewirePartitionOperand(Graph& graph, OperationId op, std::size_t slot, ValueId value) {
+    auto bindings = graph.semanticBindingsForOperation(op);
+    if (bindings.empty()) {
+        graph.replaceOperand(op, slot, value);
+        return;
+    }
+    const auto operands = graph.opOperands(op);
+    std::vector<ValueId> replacements(operands.begin(), operands.end());
+    replacements[slot] = value;
+    for (auto& binding : bindings) remapOperandBinding(graph, binding, operands, replacements);
+    graph.replaceOperand(op, slot, value);
+    graph.replaceSemanticBindingsForOperation(op, bindings, true);
+}
+
 inline OperationId cloneOperation(Graph& graph, OperationId source,
                                   std::span<const ValueId> operands, const Owner& destination) {
     const Operation old = graph.getOperation(source);
+    const auto bindings = graph.semanticBindingsForOperation(source);
     const auto op = graph.createOperation(old.kind());
     for (const auto& attr : old.attrs()) graph.setAttr(op, attr.key, attr.value);
     graph.mergeOpSemanticIds(op, source);
@@ -111,26 +148,42 @@ inline OperationId cloneOperation(Graph& graph, OperationId source,
         if (const auto location = graph.getValue(value).srcLoc()) graph.setValueSrcLoc(result, *location);
         graph.addResult(op, result);
     }
+    if (graph.semanticTree()) {
+        for (auto use : graph.semanticBoundaryUsesForOperation(source)) {
+            use.user = op;
+            if (use.operandIndex != std::numeric_limits<uint32_t>::max())
+                use.value = operands[use.operandIndex];
+            graph.addSemanticBoundaryUse(std::move(use));
+        }
+        const auto results = graph.opResults(op);
+        for (auto binding : bindings) {
+            remapOperandBinding(graph, binding, old.operands(), operands);
+            const auto result = std::find(old.results().begin(), old.results().end(), binding.value);
+            if (result != old.results().end()) binding.value = results[result - old.results().begin()];
+            binding.operation = op;
+            graph.addSemanticBinding(std::move(binding));
+        }
+    }
     return op;
 }
 
 inline bool outputEnd(const Graph& graph, OperationId op) {
-    return attribute<bool>(graph, op, kOutputEnd).value_or(false);
+    return core::readAttribute<bool>(graph, op, kOutputEnd).value_or(false);
 }
 
 inline std::vector<OperationId> orderedWriters(const Graph& graph, bool includeOutput = false) {
     std::vector<OperationId> result;
     for (const auto op : graph.operations())
-        if (isWriter(graph.opKind(op)) && (includeOutput || !outputEnd(graph, op))) result.push_back(op);
+        if (dialect::grhsim::isWriter(graph.opKind(op)) && (includeOutput || !outputEnd(graph, op))) result.push_back(op);
     const auto original = result;
     std::map<std::string, std::vector<std::size_t>> byState;
     for (std::size_t i = 0; i < result.size(); ++i)
-        byState[std::string(graph.getOperation(writerTarget(graph, result[i])).symbolText())].push_back(i);
+        byState[std::string(graph.getOperation(dialect::grhsim::writerTarget(graph, result[i])).symbolText())].push_back(i);
     for (const auto& [target, positions] : byState) {
         auto ordered = positions;
         std::sort(ordered.begin(), ordered.end(), [&](const std::size_t lhs, const std::size_t rhs) {
-            return attribute<int64_t>(graph, original[lhs], "writerOrder").value() <
-                attribute<int64_t>(graph, original[rhs], "writerOrder").value();
+            return core::readAttribute<int64_t>(graph, original[lhs], "writerOrder").value() <
+                core::readAttribute<int64_t>(graph, original[rhs], "writerOrder").value();
         });
         for (std::size_t i = 0; i < positions.size(); ++i)
             result[positions[i]] = original[ordered[i]];

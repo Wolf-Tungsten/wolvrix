@@ -1,4 +1,5 @@
 #include "emit/verilator_repcut_package.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,7 +26,7 @@ namespace wolvrix::lib::emit
     namespace
     {
         template <typename T>
-        std::optional<T> getAttribute(const wolvrix::lib::grh::Operation &op, std::string_view key)
+        std::optional<T> getAttribute(const wolvrix::lib::core::Operation &op, std::string_view key)
         {
             const auto attr = op.attr(key);
             if (!attr)
@@ -39,8 +40,8 @@ namespace wolvrix::lib::emit
             return std::nullopt;
         }
 
-        std::string graphSymbolRequired(const wolvrix::lib::grh::Graph &graph,
-                                        wolvrix::lib::grh::SymbolId symbol,
+        std::string graphSymbolRequired(const wolvrix::lib::core::Graph &graph,
+                                        wolvrix::lib::core::SymbolId symbol,
                                         std::string_view context)
         {
             if (!symbol.valid())
@@ -55,27 +56,27 @@ namespace wolvrix::lib::emit
             return text;
         }
 
-        std::string opSymbolRequired(const wolvrix::lib::grh::Graph &graph,
-                                     wolvrix::lib::grh::OperationId opId)
+        std::string opSymbolRequired(const wolvrix::lib::core::Graph &graph,
+                                     wolvrix::lib::core::OperationId opId)
         {
             const auto text = graph.operationDisplayName(opId);
             if (text.empty()) throw std::runtime_error("Operation missing symbol");
             return text;
         }
 
-        std::string valueSymbolRequired(const wolvrix::lib::grh::Graph &graph,
-                                        wolvrix::lib::grh::ValueId valueId)
+        std::string valueSymbolRequired(const wolvrix::lib::core::Graph &graph,
+                                        wolvrix::lib::core::ValueId valueId)
         {
             const auto text = graph.valueDisplayName(valueId);
             if (text.empty()) throw std::runtime_error("Value missing symbol");
             return text;
         }
 
-        std::vector<const wolvrix::lib::grh::Graph *> graphsInDesignOrder(
-            const wolvrix::lib::grh::Design &design,
+        std::vector<const wolvrix::lib::core::Graph *> graphsInDesignOrder(
+            const wolvrix::lib::core::Design &design,
             const std::unordered_set<std::string> &symbols)
         {
-            std::vector<const wolvrix::lib::grh::Graph *> graphs;
+            std::vector<const wolvrix::lib::core::Graph *> graphs;
             graphs.reserve(symbols.size());
             for (const auto &graphSymbol : design.graphOrder())
             {
@@ -92,12 +93,12 @@ namespace wolvrix::lib::emit
             return graphs;
         }
 
-        std::vector<const wolvrix::lib::grh::Graph *> reachableGraphsFromTops(
-            const wolvrix::lib::grh::Design &design,
-            std::span<const wolvrix::lib::grh::Graph *const> topGraphs)
+        std::vector<const wolvrix::lib::core::Graph *> reachableGraphsFromTops(
+            const wolvrix::lib::core::Design &design,
+            std::span<const wolvrix::lib::core::Graph *const> topGraphs)
         {
             std::unordered_set<std::string> reachableSymbols;
-            std::vector<const wolvrix::lib::grh::Graph *> worklist;
+            std::vector<const wolvrix::lib::core::Graph *> worklist;
             worklist.reserve(topGraphs.size());
 
             for (const auto *graph : topGraphs)
@@ -122,8 +123,8 @@ namespace wolvrix::lib::emit
                 for (const auto opId : graph->operations())
                 {
                     const auto kind = graph->opKind(opId);
-                    if (kind != wolvrix::lib::grh::OperationKind::kInstance &&
-                        kind != wolvrix::lib::grh::OperationKind::kBlackbox)
+                    if (kind != ::wolvrix::lib::dialect::grh::op::instance &&
+                        kind != ::wolvrix::lib::dialect::grh::op::blackbox)
                     {
                         continue;
                     }
@@ -216,7 +217,7 @@ namespace wolvrix::lib::emit
         struct EdgeKey
         {
             std::string kind;
-            wolvrix::lib::grh::ValueId valueId;
+            wolvrix::lib::core::ValueId valueId;
 
             bool operator==(const EdgeKey &other) const noexcept
             {
@@ -229,7 +230,7 @@ namespace wolvrix::lib::emit
             std::size_t operator()(const EdgeKey &key) const noexcept
             {
                 std::size_t seed = std::hash<std::string>{}(key.kind);
-                seed ^= wolvrix::lib::grh::ValueIdHash{}(key.valueId) + 0x9e3779b9u + (seed << 6u) + (seed >> 2u);
+                seed ^= wolvrix::lib::core::ValueIdHash{}(key.valueId) + 0x9e3779b9u + (seed << 6u) + (seed >> 2u);
                 return seed;
             }
         };
@@ -248,13 +249,13 @@ namespace wolvrix::lib::emit
         {
             std::string instanceName;
             std::vector<std::string> inputNames;
-            std::vector<wolvrix::lib::grh::ValueId> operands;
+            std::vector<wolvrix::lib::core::ValueId> operands;
         };
 
         struct AliasAssign
         {
-            wolvrix::lib::grh::ValueId src;
-            wolvrix::lib::grh::ValueId dst;
+            wolvrix::lib::core::ValueId src;
+            wolvrix::lib::core::ValueId dst;
         };
 
         struct CppSignalDesc
@@ -423,7 +424,7 @@ namespace wolvrix::lib::emit
             return out.str();
         }
 
-        UnitShimInfo buildUnitShim(const wolvrix::lib::grh::Graph &unitGraph,
+        UnitShimInfo buildUnitShim(const wolvrix::lib::core::Graph &unitGraph,
                                    std::string_view emittedModuleName,
                                    const std::filesystem::path &emittedSvPath,
                                    std::string_view wrapperModuleName)
@@ -460,9 +461,9 @@ namespace wolvrix::lib::emit
                                          unitGraph.symbol());
             }
 
-            std::unordered_map<std::string, const wolvrix::lib::grh::Port *> graphInputsByName;
-            std::unordered_map<std::string, const wolvrix::lib::grh::Port *> graphOutputsByName;
-            std::unordered_map<std::string, const wolvrix::lib::grh::InoutPort *> graphInoutsByName;
+            std::unordered_map<std::string, const wolvrix::lib::core::Port *> graphInputsByName;
+            std::unordered_map<std::string, const wolvrix::lib::core::Port *> graphOutputsByName;
+            std::unordered_map<std::string, const wolvrix::lib::core::InoutPort *> graphInoutsByName;
             graphInputsByName.reserve(unitGraph.inputPorts().size());
             graphOutputsByName.reserve(unitGraph.outputPorts().size());
             graphInoutsByName.reserve(unitGraph.inoutPorts().size());
@@ -690,11 +691,11 @@ namespace wolvrix::lib::emit
             return out.str();
         }
 
-        std::optional<std::string> findConstValue(const wolvrix::lib::grh::Graph &graph,
-                                                  wolvrix::lib::grh::ValueId valueId)
+        std::optional<std::string> findConstValue(const wolvrix::lib::core::Graph &graph,
+                                                  wolvrix::lib::core::ValueId valueId)
         {
             const auto def = graph.valueDef(valueId);
-            if (!def.valid() || graph.opKind(def) != wolvrix::lib::grh::OperationKind::kConstant)
+            if (!def.valid() || graph.opKind(def) != ::wolvrix::lib::dialect::grh::op::constant)
             {
                 return std::nullopt;
             }
@@ -2037,11 +2038,11 @@ namespace wolvrix::lib::emit
 
     } // namespace
 
-    EmitResult EmitVerilatorRepCutPackage::emitImpl(const wolvrix::lib::grh::Design &design,
-                                                    std::span<const wolvrix::lib::grh::Graph *const> topGraphs,
-                                                    const EmitOptions &options)
+    core::EmitResult EmitVerilatorRepCutPackage::emitImpl(const wolvrix::lib::core::Design &design,
+                                                    std::span<const wolvrix::lib::core::Graph *const> topGraphs,
+                                                    const core::EmitOptions &options)
     {
-        EmitResult result;
+        core::EmitResult result;
         if (topGraphs.size() != 1 || topGraphs.front() == nullptr)
         {
             reportError("emitVerilatorRepCutPackage expects exactly one top graph");
@@ -2049,19 +2050,19 @@ namespace wolvrix::lib::emit
             return result;
         }
 
-        const wolvrix::lib::grh::Graph &topGraph = *topGraphs.front();
+        const wolvrix::lib::core::Graph &topGraph = *topGraphs.front();
         const std::filesystem::path packageDir = resolveOutputDir(options);
         const std::filesystem::path svDir = packageDir / "sv";
 
         EmitSystemVerilog svEmitter(diagnostics());
-        EmitOptions svOptions = options;
+        core::EmitOptions svOptions = options;
         svOptions.outputDir = svDir.string();
         svOptions.outputFilename = std::nullopt;
         svOptions.splitModules = true;
         svOptions.topOverrides.clear();
         svOptions.topOverrides.push_back(topGraph.symbol());
 
-        const EmitResult svResult = svEmitter.emit(design, svOptions);
+        const core::EmitResult svResult = svEmitter.emit(design, svOptions);
         if (!svResult.success)
         {
             result.success = false;
@@ -2069,7 +2070,7 @@ namespace wolvrix::lib::emit
         }
         result.artifacts = svResult.artifacts;
 
-        const std::vector<const wolvrix::lib::grh::Graph *> emittedGraphs =
+        const std::vector<const wolvrix::lib::core::Graph *> emittedGraphs =
             reachableGraphsFromTops(design, topGraphs);
         if (emittedGraphs.size() != svResult.artifacts.size())
         {
@@ -2116,7 +2117,7 @@ namespace wolvrix::lib::emit
             });
         }
 
-        std::unordered_map<wolvrix::lib::grh::ValueId, DriverDesc, wolvrix::lib::grh::ValueIdHash> drivers;
+        std::unordered_map<wolvrix::lib::core::ValueId, DriverDesc, wolvrix::lib::core::ValueIdHash> drivers;
         std::unordered_map<EdgeKey, std::size_t, EdgeKeyHash> edgeIndex;
         drivers.reserve(topGraph.values().size());
 
@@ -2126,7 +2127,7 @@ namespace wolvrix::lib::emit
         }
         for (const auto opId : topGraph.operations())
         {
-            if (topGraph.opKind(opId) != wolvrix::lib::grh::OperationKind::kConstant)
+            if (topGraph.opKind(opId) != ::wolvrix::lib::dialect::grh::op::constant)
             {
                 continue;
             }
@@ -2146,7 +2147,7 @@ namespace wolvrix::lib::emit
         }
 
         auto appendSink = [&](std::string kind,
-                              wolvrix::lib::grh::ValueId signalValue,
+                              wolvrix::lib::core::ValueId signalValue,
                               const DriverDesc &driver,
                               SinkDesc sink)
         {
@@ -2181,7 +2182,7 @@ namespace wolvrix::lib::emit
         for (const auto opId : topGraph.operations())
         {
             const auto kind = topGraph.opKind(opId);
-            if (kind == wolvrix::lib::grh::OperationKind::kAssign)
+            if (kind == ::wolvrix::lib::dialect::grh::op::assign)
             {
                 const auto operands = topGraph.opOperands(opId);
                 const auto results = topGraph.opResults(opId);
@@ -2191,8 +2192,8 @@ namespace wolvrix::lib::emit
                 }
                 continue;
             }
-            if (kind != wolvrix::lib::grh::OperationKind::kInstance &&
-                kind != wolvrix::lib::grh::OperationKind::kBlackbox)
+            if (kind != ::wolvrix::lib::dialect::grh::op::instance &&
+                kind != ::wolvrix::lib::dialect::grh::op::blackbox)
             {
                 continue;
             }
@@ -2317,7 +2318,7 @@ namespace wolvrix::lib::emit
             pendingUnitInputs.push_back(PendingUnitInputs{
                 instanceName,
                 std::move(mappedInputNames),
-                std::vector<wolvrix::lib::grh::ValueId>(operands.begin(), operands.begin() + inputNames->size()),
+                std::vector<wolvrix::lib::core::ValueId>(operands.begin(), operands.begin() + inputNames->size()),
             });
         }
 
@@ -2428,7 +2429,7 @@ namespace wolvrix::lib::emit
                 return result;
             }
 
-            const std::array<const wolvrix::lib::grh::Graph *, 1> unitTopGraphs = {unitGraph};
+            const std::array<const wolvrix::lib::core::Graph *, 1> unitTopGraphs = {unitGraph};
             const auto reachableForUnit = reachableGraphsFromTops(design, unitTopGraphs);
             const std::filesystem::path fileListPath = packageDir / "verilate" / (unit.instanceName + ".f");
             auto fileListStream = openOutputFile(fileListPath);

@@ -105,8 +105,8 @@ In this example, `stats.dut` is produced by one native stage and then consumed b
 ## Core Workflow
 
 Simulation follows this same workflow on an ordinary `design` key. Use
-`run_pass("grh-to-grhsim", ...)`, the simulation transforms and
-`emit_grhsim_cpu_st_cpp(...)` in the same session. `grhsim-partition-sink`
+`run_pass("grhsim-dialect-translate", ...)`, the simulation transforms and
+`emit_grhsim_cpu_st_cpp(...)` in the same session. `partition-sink`
 publishes a typed SinkSchedule bound to the current design/top/revision;
 load, clone or mutation requires rebuilding it. It is not a separate model
 category and is not stored in JSON. The independent `lower_grhsim`,

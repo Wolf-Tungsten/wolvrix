@@ -12,15 +12,15 @@
 
 | 类别 | 运算 |
 |------|------|
-| 算术 | `kAdd`, `kSub`, `kMul`, `kDiv`, `kMod` |
-| 比较 | `kEq`, `kNe`, `kCaseEq`, `kCaseNe`, `kWildcardEq`, `kWildcardNe`, `kLt`, `kLe`, `kGt`, `kGe` |
-| 位运算 | `kAnd`, `kOr`, `kXor`, `kXnor`, `kNot` |
-| 逻辑运算 | `kLogicAnd`, `kLogicOr`, `kLogicNot` |
-| 归约运算 | `kReduceAnd`, `kReduceOr`, `kReduceXor`, `kReduceNor`, `kReduceNand`, `kReduceXnor` |
-| 移位运算 | `kShl`, `kLShr`, `kAShr` |
-| 数据选择 | `kMux` |
-| 位操作 | `kConcat`, `kReplicate`, `kSliceStatic`, `kSliceDynamic`, `kSliceArray` |
-| 其他 | `kAssign`, `kSystemFunction` |
+| 算术 | `grh.add`, `grh.sub`, `grh.mul`, `grh.div`, `grh.mod` |
+| 比较 | `grh.eq`, `grh.ne`, `grh.caseEq`, `grh.caseNe`, `grh.wildcardEq`, `grh.wildcardNe`, `grh.lt`, `grh.le`, `grh.gt`, `grh.ge` |
+| 位运算 | `grh.bitAnd`, `grh.bitOr`, `grh.bitXor`, `grh.bitXnor`, `grh.bitNot` |
+| 逻辑运算 | `grh.logicAnd`, `grh.logicOr`, `grh.logicNot` |
+| 归约运算 | `grh.reduceAnd`, `grh.reduceOr`, `grh.reduceXor`, `grh.reduceNor`, `grh.reduceNand`, `grh.reduceXnor` |
+| 移位运算 | `grh.shl`, `grh.lShr`, `grh.aShr` |
+| 数据选择 | `grh.mux` |
+| 位操作 | `grh.concat`, `grh.replicate`, `grh.sliceStatic`, `grh.sliceDynamic`, `grh.sliceArray` |
+| 其他 | `grh.assign`, `grh.systemFunction` |
 
 ### 优化步骤
 

@@ -1,9 +1,10 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <iostream>
 #include <string>
 
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -84,23 +85,23 @@ int main()
         src.bindOutputPort("packed_out", packedOut);
         src.bindInoutPort("io", ioIn, ioOut, ioOe);
 
-        OperationId add = src.createOperation(OperationKind::kAdd, symAdd);
+        OperationId add = src.createOperation(::wolvrix::lib::dialect::grh::op::add, symAdd);
         src.addOperand(add, a);
         src.addOperand(add, b);
         src.addResult(add, sum);
         src.setAttr(add, "delay", AttributeValue(int64_t(3)));
         src.setAttr(add, "label", AttributeValue(std::string("fast")));
 
-        OperationId assign = src.createOperation(OperationKind::kAssign, symAssign);
+        OperationId assign = src.createOperation(::wolvrix::lib::dialect::grh::op::assign, symAssign);
         src.addOperand(assign, sum);
         src.addResult(assign, out);
 
-        OperationId packedConcat = src.createOperation(OperationKind::kConcat, src.internSymbol("packed_concat"));
+        OperationId packedConcat = src.createOperation(::wolvrix::lib::dialect::grh::op::concat, src.internSymbol("packed_concat"));
         src.addOperand(packedConcat, lane1);
         src.addOperand(packedConcat, lane0);
         src.addResult(packedConcat, packed);
 
-        OperationId packedSlice = src.createOperation(OperationKind::kSliceArray, src.internSymbol("packed_slice"));
+        OperationId packedSlice = src.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray, src.internSymbol("packed_slice"));
         src.addOperand(packedSlice, packed);
         src.addOperand(packedSlice, packedIndex);
         src.addResult(packedSlice, packedOut);

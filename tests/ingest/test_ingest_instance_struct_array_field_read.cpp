@@ -1,4 +1,5 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -57,7 +58,7 @@ int testInstanceStructArrayFieldRead(const std::filesystem::path& sourcePath) {
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
     if (!driver.diagnostics().empty()) {
         std::string messages;
         for (const auto& diagnostic : driver.diagnostics().messages()) {
@@ -66,16 +67,16 @@ int testInstanceStructArrayFieldRead(const std::filesystem::path& sourcePath) {
         return fail("Unexpected ingest diagnostics: " + messages);
     }
 
-    const wolvrix::lib::grh::Graph* graph =
+    const wolvrix::lib::core::Graph* graph =
         design.findGraph("ingest_instance_struct_array_field_read");
     if (!graph) {
         return fail("Missing parent graph");
     }
 
     bool found = false;
-    for (const wolvrix::lib::grh::OperationId opId : graph->operations()) {
-        const wolvrix::lib::grh::Operation instance = graph->getOperation(opId);
-        if (instance.kind() != wolvrix::lib::grh::OperationKind::kInstance) {
+    for (const wolvrix::lib::core::OperationId opId : graph->operations()) {
+        const wolvrix::lib::core::Operation instance = graph->getOperation(opId);
+        if (instance.kind() != ::wolvrix::lib::dialect::grh::op::instance) {
             continue;
         }
         const auto module = instance.attr("moduleName");
@@ -95,16 +96,16 @@ int testInstanceStructArrayFieldRead(const std::filesystem::path& sourcePath) {
                 continue;
             }
             sawAddress = true;
-            const wolvrix::lib::grh::Value value = graph->getValue(instance.operands()[i]);
+            const wolvrix::lib::core::Value value = graph->getValue(instance.operands()[i]);
             if (value.width() != 24 || !value.definingOp().valid()) {
                 return fail("Packed address port is not 24 bits");
             }
-            const wolvrix::lib::grh::Operation concat = graph->getOperation(value.definingOp());
-            if (concat.kind() != wolvrix::lib::grh::OperationKind::kConcat ||
+            const wolvrix::lib::core::Operation concat = graph->getOperation(value.definingOp());
+            if (concat.kind() != ::wolvrix::lib::dialect::grh::op::concat ||
                 concat.operands().size() != 4) {
                 return fail("Packed address port must concatenate four field reads");
             }
-            for (const wolvrix::lib::grh::ValueId lane : concat.operands()) {
+            for (const wolvrix::lib::core::ValueId lane : concat.operands()) {
                 if (graph->getValue(lane).width() != 6) {
                     return fail("Struct-array field read lost address bits");
                 }

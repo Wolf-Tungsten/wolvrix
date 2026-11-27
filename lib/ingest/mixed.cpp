@@ -1,4 +1,5 @@
 #include "mixed.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include "ingest/firrtl.hpp"
 #include "ingest/sv.hpp"
@@ -95,10 +96,10 @@ std::string identifier(std::string_view name) {
 std::string identity(std::string_view text) {
     return sourceIdentity(text);
 }
-std::string metadata(const grh::Graph& graph, std::string_view name) {
+std::string metadata(const core::Graph& graph, std::string_view name) {
     const auto value = graph.metadata(name); return value ? std::get<std::string>(*value) : std::string{};
 }
-std::string attribute(const grh::Graph& graph, grh::OperationId op, std::string_view name) {
+std::string attribute(const core::Graph& graph, core::OperationId op, std::string_view name) {
     for (const auto& entry : graph.opAttrRange(op))
         if (entry.key() == name) return std::string(entry.value().asString());
     return {};
@@ -128,7 +129,7 @@ struct FirrtlEntry {
     std::string graph;
 };
 struct PreloweredFirrtl {
-    std::unique_ptr<grh::Graph> graph;
+    std::unique_ptr<core::Graph> graph;
     ModuleSignature signature;
     std::exception_ptr failure;
     std::vector<std::string> dependencies;
@@ -242,7 +243,7 @@ private:
     const IngestRequest& request_;
     IngestRequest sv_;
     IngestResult result_;
-    grh::Design design_;
+    core::Design design_;
     std::map<std::string, FirrtlEntry> firrtl_;
     std::map<ParsedModuleKey, std::shared_ptr<const firrtl::ModuleBody>> parsedModules_;
     std::map<std::string, ModuleSignature> interfaces_;
@@ -270,7 +271,7 @@ private:
     std::string importSv(IngestResult parsed, const std::string& top);
     std::string adapter(const ModuleSignature& source, const std::string& target,
                         const std::vector<PortBinding>& bindings);
-    void bindDeclarations(grh::Graph& graph);
+    void bindDeclarations(core::Graph& graph);
     void canonicalizeGeneratedLocations();
     void checkHierarchy();
     std::string prototypes(const std::vector<std::string>& names);
@@ -526,8 +527,8 @@ void Transaction::resolveFirrtlInterfaces(const std::vector<std::string>& tops) 
         }
         if (++round > firrtl_.size() * 2 + 1)
             throw std::invalid_argument("hierarchical FIRRTL width inference did not converge");
-        if (request_.logSink && request_.logLevel <= LogLevel::Info)
-            request_.logSink({LogLevel::Info, "ingest-firrtl", "hierarchical interface inference round=" + std::to_string(round) +
+        if (request_.logSink && request_.logLevel <= core::LogLevel::Info)
+            request_.logSink({core::LogLevel::Info, "ingest-firrtl", "hierarchical interface inference round=" + std::to_string(round) +
                 " modules=" + std::to_string(states.size()) + " changed=" + (changed ? "1" : "0")});
         firstRound = false;
         dirtyModules.clear();
@@ -587,7 +588,7 @@ void Transaction::prepareFirrtlLowering(const std::vector<std::string>& roots) {
     // Allocate graphs with their final owner and IDs on the coordinator.
     // Defer catalog insertion until serial publication; hash table traversal
     // order also affects verification diagnostics.
-    std::vector<std::pair<std::string, std::unique_ptr<grh::Graph>>> graphs;
+    std::vector<std::pair<std::string, std::unique_ptr<core::Graph>>> graphs;
     graphs.reserve(reachable.size());
     for (const auto& name : reachable) {
         graphs.emplace_back(name, design_.createUnpublishedGraph(name));
@@ -643,8 +644,8 @@ void Transaction::prepareFirrtlLowering(const std::vector<std::string>& roots) {
         for (auto& [name, future] : pending)
             prelowered_.insert_or_assign(name, future.get());
     }
-    if (request_.logSink && request_.logLevel <= LogLevel::Info)
-        request_.logSink({LogLevel::Info, "ingest-firrtl",
+    if (request_.logSink && request_.logLevel <= core::LogLevel::Info)
+        request_.logSink({core::LogLevel::Info, "ingest-firrtl",
             "parallel FIRRTL lowering threads=" + std::to_string(workers) +
             " modules=" + std::to_string(prelowered_.size()) +
             " prepare_s=" + std::to_string(std::chrono::duration<double>(
@@ -681,7 +682,7 @@ std::string Transaction::adapter(const ModuleSignature& source, const std::strin
     const auto name = "__firrtl_abi_" + identity(source.sourceUnit + "/" + source.name + "/" + target);
     if (design_.findGraph(name)) return name;
     auto& graph = design_.createGraph(name);
-    const auto instance = graph.createOperation(grh::OperationKind::kInstance);
+    const auto instance = graph.createOperation(::wolvrix::lib::dialect::grh::op::instance);
     graph.setAttr(instance, "moduleName", target);
     graph.setAttr(instance, "instanceName", std::string("implementation"));
     graph.setMetadata("ingest.link.kind", std::string("adapter"));
@@ -690,15 +691,15 @@ std::string Transaction::adapter(const ModuleSignature& source, const std::strin
     if (const auto original = child->metadata("ingest.sourceModule"))
         if (const auto module = std::get_if<std::string>(&*original)) implementation = *module;
     graph.setMetadata("ingest.link.implementationModule", std::move(implementation));
-    grh::SemanticTree* semanticTree = nullptr;
-    std::unordered_map<std::string_view, grh::SemanticId> semanticPorts;
+    core::SemanticTree* semanticTree = nullptr;
+    std::unordered_map<std::string_view, core::SemanticId> semanticPorts;
     std::vector<std::string> semanticPortNames;
     std::vector<int64_t> semanticPortNodes;
-    std::vector<grh::SemanticId> transportNodes;
+    std::vector<core::SemanticId> transportNodes;
     if (request_.firrtl.nodeAnnotations) {
         semanticTree = &graph.getOrCreateSemanticTree(source.sourceUnit,
             std::string(firrtl_.at(source.name).source->circuit()), name);
-        std::map<std::pair<grh::SemanticPathId, std::string>, grh::SemanticPathId> paths;
+        std::map<std::pair<core::SemanticPathId, std::string>, core::SemanticPathId> paths;
         for (const auto& port : source.ports) {
             if (port.fieldPath.empty()) throw std::invalid_argument("missing FIRRTL ABI field path: " + port.name);
             auto parent = semanticTree->root();
@@ -717,7 +718,7 @@ std::string Transaction::adapter(const ModuleSignature& source, const std::strin
         graph.setMetadata("firrtl.semanticPortNodes", semanticPortNodes);
         graph.setOpSemanticIds(instance, transportNodes);
     }
-    grh::SrcLoc sourceLocation;
+    core::SrcLoc sourceLocation;
     if (source.location) {
         sourceLocation.file = source.location->file.generic_string();
         sourceLocation.line = static_cast<uint32_t>(source.location->line);
@@ -726,18 +727,18 @@ std::string Transaction::adapter(const ModuleSignature& source, const std::strin
     sourceLocation.pass = "ingest-firrtl-abi";
     sourceLocation.note = "implementation boundary";
     graph.setOpSrcLoc(instance, sourceLocation);
-    const auto markValue = [&](grh::ValueId value, const PortLeafSignature& port) {
+    const auto markValue = [&](core::ValueId value, const PortLeafSignature& port) {
         auto location = sourceLocation;
         location.note = port.name;
         graph.setValueSrcLoc(value, std::move(location));
     };
-    const auto markOperation = [&](grh::OperationId operation, const PortLeafSignature& port) {
+    const auto markOperation = [&](core::OperationId operation, const PortLeafSignature& port) {
         auto location = sourceLocation;
         location.note = port.name;
         graph.setOpSrcLoc(operation, std::move(location));
         if (semanticTree) {
             const auto node = semanticPorts.at(port.name);
-            graph.setOpSemanticIds(operation, std::span<const grh::SemanticId>(&node, 1));
+            graph.setOpSemanticIds(operation, std::span<const core::SemanticId>(&node, 1));
         }
     };
     std::vector<std::string> inputs, outputs;
@@ -750,7 +751,7 @@ std::string Transaction::adapter(const ModuleSignature& source, const std::strin
             std::any_of(child->inoutPorts().begin(), child->inoutPorts().end(), [&](const auto& port) { return port.name == name; });
     };
     const auto connect = [&](const PortLeafSignature& port, const std::string& targetPort,
-                             grh::ValueId value, bool scalarized = false) {
+                             core::ValueId value, bool scalarized = false) {
         const auto expected = port.direction == LeafDirection::Input ? child->inputPortValue(targetPort) : child->outputPortValue(targetPort);
         if (!expected || !used.insert(targetPort).second) throw std::invalid_argument("missing, duplicate or wrong-direction implementation port: " + source.name + "." + targetPort);
         const auto targetType = child->valueLogicalType(expected);
@@ -767,7 +768,7 @@ std::string Transaction::adapter(const ModuleSignature& source, const std::strin
             outputs.push_back(targetPort); graph.addResult(instance, bridge);
         }
         if (bridge != value) {
-            const auto assign = graph.createTemporaryOperation(grh::OperationKind::kAssign);
+            const auto assign = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
             graph.setAttr(assign, "ingest.abi.view", true);
             graph.addOperand(assign, port.direction == LeafDirection::Input ? value : bridge);
             graph.addResult(assign, port.direction == LeafDirection::Input ? bridge : value);
@@ -790,12 +791,12 @@ std::string Transaction::adapter(const ModuleSignature& source, const std::strin
                 targetPort += field;
             }
         }
-        const grh::LogicalType sourceType{port.valueType, flatWidth(port), port.isSigned, grh::LogicDomain::FourState, port.shape};
+        const core::LogicalType sourceType{port.valueType, flatWidth(port), port.isSigned, core::LogicDomain::FourState, port.shape};
         const auto value = graph.createValue(graph.internSymbol(port.name), sourceType);
         markValue(value, port);
         if (semanticTree) {
             const auto node = semanticPorts.at(port.name);
-            graph.setValueSemanticIds(value, std::span<const grh::SemanticId>(&node, 1));
+            graph.setValueSemanticIds(value, std::span<const core::SemanticId>(&node, 1));
         }
         if (port.direction == LeafDirection::Input) graph.bindInputPort(port.name, value);
         else graph.bindOutputPort(port.name, value);
@@ -822,7 +823,7 @@ std::string Transaction::adapter(const ModuleSignature& source, const std::strin
             }
             return name;
         };
-        const auto split = [&](auto&& self, std::size_t dimension, grh::ValueId aggregate) -> void {
+        const auto split = [&](auto&& self, std::size_t dimension, core::ValueId aggregate) -> void {
             if (dimension == port.shape.size()) {
                 connect(port, scalarName(), aggregate, true);
                 return;
@@ -830,18 +831,18 @@ std::string Transaction::adapter(const ModuleSignature& source, const std::strin
             auto elementType = graph.valueLogicalType(aggregate);
             elementType.width /= elementType.shape.front();
             elementType.shape.erase(elementType.shape.begin());
-            std::vector<grh::ValueId> elements;
+            std::vector<core::ValueId> elements;
             for (int64_t index = 0; index < port.shape[dimension]; ++index) {
                 const auto element = graph.createTemporaryValue(elementType);
                 markValue(element, port);
                 if (port.direction == LeafDirection::Input) {
                     const auto offset = graph.createTemporaryValue(
-                        grh::LogicalType{grh::ValueType::Logic, 32, false, grh::LogicDomain::FourState, {}});
-                    const auto constant = graph.createTemporaryOperation(grh::OperationKind::kConstant);
+                        core::LogicalType{core::ValueType::Logic, 32, false, core::LogicDomain::FourState, {}});
+                    const auto constant = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
                     graph.setAttr(constant, "constValue", "32'd" + std::to_string(index)); graph.addResult(constant, offset);
                     markValue(offset, port);
                     markOperation(constant, port);
-                    const auto slice = graph.createTemporaryOperation(grh::OperationKind::kSliceArray);
+                    const auto slice = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::sliceArray);
                     graph.addOperand(slice, aggregate); graph.addOperand(slice, offset); graph.addResult(slice, element);
                     markOperation(slice, port);
                 }
@@ -849,7 +850,7 @@ std::string Transaction::adapter(const ModuleSignature& source, const std::strin
                 elements.push_back(element);
             }
             if (port.direction == LeafDirection::Output) {
-                const auto create = graph.createTemporaryOperation(grh::OperationKind::kArrayCreate);
+                const auto create = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::arrayCreate);
                 for (const auto element : elements) graph.addOperand(create, element);
                 graph.addResult(create, aggregate);
                 markOperation(create, port);
@@ -873,7 +874,7 @@ std::string Transaction::adapter(const ModuleSignature& source, const std::strin
             if (operation == instance && transportNodes.empty()) continue;
             if (graph.opSemanticIds(operation).empty())
                 throw std::invalid_argument("FIRRTL ABI operation has no Node membership: " +
-                    std::string(grh::toString(graph.opKind(operation))) + " id=" + std::to_string(operation.index));
+                    std::string(core::toString(graph.opKind(operation))) + " id=" + std::to_string(operation.index));
         }
     }
     return name;
@@ -950,7 +951,7 @@ std::string Transaction::ensureFirrtl(const std::string& name) {
             for (const auto& position : covers)
                 result_.diagnostics.push_back({IngestSeverity::Warning, "FIRRTL cover uses a simulation hit trace; no formal coverage model is generated",
                     name, "ingest-firrtl", name, position});
-            for (const auto op : graph.operations()) if (graph.opKind(op) == grh::OperationKind::kInstance)
+            for (const auto op : graph.operations()) if (graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::instance)
                 graph.setAttr(op, "moduleName", targets.at(attribute(graph, op, "moduleName")));
             // Binding module names and importing annotations above only change
             // attributes/provenance, so the lowerer's edge proof still holds.
@@ -975,11 +976,11 @@ std::string Transaction::ensureImplementation(const ModuleSpecialization& specia
         throw std::invalid_argument("FIRRTL module implementations do not accept specialization parameters");
     return ensureFirrtl(specialization.implementationName);
 }
-void Transaction::bindDeclarations(grh::Graph& graph) {
+void Transaction::bindDeclarations(core::Graph& graph) {
     for (const auto op : graph.operations()) {
         if (attribute(graph, op, "ingest.link.kind") != "declaration") continue;
         const auto target = ensureFirrtl(attribute(graph, op, "moduleName"));
-        graph.setOpKind(op, grh::OperationKind::kInstance); graph.setAttr(op, "moduleName", target);
+        graph.setOpKind(op, ::wolvrix::lib::dialect::grh::op::instance); graph.setAttr(op, "moduleName", target);
         graph.eraseAttr(op, "ingest.link.kind");
     }
 }
@@ -1003,7 +1004,7 @@ std::string Transaction::importSv(IngestResult parsed, const std::string& top) {
     for (const auto& name : added) {
         auto& graph = *design_.findGraph(name);
         for (const auto op : graph.operations()) {
-            if (graph.opKind(op) != grh::OperationKind::kInstance) continue;
+            if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::instance) continue;
             const auto module = attribute(graph, op, "moduleName");
             if (!names.contains(module)) throw std::invalid_argument("unresolved SV implementation: " + module);
             graph.setAttr(op, "moduleName", names.at(module));
@@ -1052,7 +1053,7 @@ std::string Transaction::ensureSv(const ModuleSpecialization& specialization) {
     }), wrapper);
     std::string target;
     const auto& graph = *design_.findGraph(wrapperGraph);
-    for (const auto op : graph.operations()) if (graph.opKind(op) == grh::OperationKind::kInstance) {
+    for (const auto op : graph.operations()) if (graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::instance) {
         if (!target.empty()) throw std::runtime_error("specialization wrapper has multiple implementations");
         target = attribute(graph, op, "moduleName");
     }
@@ -1076,8 +1077,8 @@ void Transaction::checkHierarchy() {
         const auto* graph = design_.findGraph(name); if (!graph) throw std::invalid_argument("unresolved linked module: " + name);
         for (const auto op : graph->operations()) {
             if (attribute(*graph, op, "ingest.link.kind") == "declaration") throw std::invalid_argument("unbound interface declaration");
-            if (graph->opKind(op) == grh::OperationKind::kBlackbox) throw std::invalid_argument("unresolved external module: " + attribute(*graph, op, "moduleName"));
-            if (graph->opKind(op) == grh::OperationKind::kInstance) visit(attribute(*graph, op, "moduleName"));
+            if (graph->opKind(op) == ::wolvrix::lib::dialect::grh::op::blackbox) throw std::invalid_argument("unresolved external module: " + attribute(*graph, op, "moduleName"));
+            if (graph->opKind(op) == ::wolvrix::lib::dialect::grh::op::instance) visit(attribute(*graph, op, "moduleName"));
         }
         colors[name] = 2;
     };
@@ -1232,7 +1233,7 @@ std::string sourceIdentity(std::string_view text) {
     return out.str();
 }
 
-bool verifyLinkedDesign(grh::Design& design, std::vector<IngestDiagnostic>& diagnostics, std::size_t threads) {
+bool verifyLinkedDesign(core::Design& design, std::vector<IngestDiagnostic>& diagnostics, std::size_t threads) {
     try {
         std::map<std::string, unsigned> states;
         std::function<void(const std::string&)> visit = [&](const std::string& name) {
@@ -1244,9 +1245,9 @@ bool verifyLinkedDesign(grh::Design& design, std::vector<IngestDiagnostic>& diag
             for (const auto op : graph->operations()) {
                 if (attribute(*graph, op, "ingest.link.kind") == "declaration")
                     throw std::invalid_argument("unbound interface declaration in " + name);
-                if (graph->opKind(op) == grh::OperationKind::kBlackbox)
+                if (graph->opKind(op) == ::wolvrix::lib::dialect::grh::op::blackbox)
                     throw std::invalid_argument("unresolved external module in " + name);
-                if (graph->opKind(op) != grh::OperationKind::kInstance) continue;
+                if (graph->opKind(op) != ::wolvrix::lib::dialect::grh::op::instance) continue;
                 const auto target = attribute(*graph, op, "moduleName");
                 const auto* child = design.findGraph(target);
                 if (!child) throw std::invalid_argument("unresolved linked instance: " + target);
@@ -1256,7 +1257,7 @@ bool verifyLinkedDesign(grh::Design& design, std::vector<IngestDiagnostic>& diag
                     const auto names = attr ? attr->value().get<std::vector<std::string>>() : std::nullopt;
                     if (!names || names->size() != ports.size() || values.size() != ports.size())
                         throw std::invalid_argument("linked instance port count differs: " + target + "." + std::string(key));
-                    std::unordered_map<std::string_view, grh::ValueId> portValues;
+                    std::unordered_map<std::string_view, core::ValueId> portValues;
                     portValues.reserve(ports.size());
                     for (const auto& port : ports) portValues.emplace(port.name, port.value);
                     std::set<std::string> used;
@@ -1281,11 +1282,11 @@ bool verifyLinkedDesign(grh::Design& design, std::vector<IngestDiagnostic>& diag
         diagnostics.push_back({IngestSeverity::Error, failure.what(), {}, "ingest-link"});
         return false;
     }
-    transform::PassManagerOptions managerOptions;
+    core::PassManagerOptions managerOptions;
     managerOptions.graphThreads = std::max(std::size_t{1}, threads);
-    transform::PassManager manager(managerOptions);
+    core::PassManager manager(managerOptions);
     manager.addPass(std::make_unique<transform::GrhVerifyPass>());
-    transform::PassDiagnostics verification;
+    core::PassDiagnostics verification;
     StageTimer verifyPassesTimer("firrtl_linked_verify_passes");
     const auto verifyResult = manager.run(design, verification);
     if (stageProfileEnabled()) {
@@ -1299,7 +1300,7 @@ bool verifyLinkedDesign(grh::Design& design, std::vector<IngestDiagnostic>& diag
     for (const auto& entry : verification.messages()) {
         std::optional<SourcePosition> position;
         if (entry.sourcePosition) position = SourcePosition{{}, entry.sourcePosition->file, entry.sourcePosition->line, entry.sourcePosition->column, {}, {}};
-        diagnostics.push_back({entry.kind == diag::DiagnosticKind::Error ? IngestSeverity::Error : IngestSeverity::Warning,
+        diagnostics.push_back({entry.kind == core::DiagnosticKind::Error ? IngestSeverity::Error : IngestSeverity::Warning,
             entry.message, entry.context, entry.passName, entry.originSymbol, std::move(position)});
     }
     return success;

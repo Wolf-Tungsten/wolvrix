@@ -1,4 +1,5 @@
-#include "core/state.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "transform/dead_code_elim.hpp"
 #include "transform/verify.hpp"
@@ -15,7 +16,7 @@
 #include <vector>
 
 namespace {
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 using namespace wolvrix::lib::transform;
 unsigned activeCase = 0;
 
@@ -89,7 +90,7 @@ struct Fixture {
     }
     ValueId assign(ValueId value, const std::vector<SemanticId> &owners, const std::string &name) {
         const auto result = graph.createValue(graph.internSymbol(name), graph.valueLogicalType(value));
-        const auto operation = graph.createOperation(OperationKind::kAssign, graph.internSymbol(name + "_op"));
+        const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign, graph.internSymbol(name + "_op"));
         graph.addOperand(operation, value);
         graph.addResult(operation, result);
         graph.setOpSemanticIds(operation, owners);
@@ -98,7 +99,7 @@ struct Fixture {
     ValueId mux(ValueId select, ValueId yes, ValueId no, const std::vector<SemanticId> &owners,
                 const std::string &name) {
         const auto result = graph.createValue(graph.internSymbol(name), graph.valueLogicalType(yes));
-        const auto operation = graph.createOperation(OperationKind::kMux, graph.internSymbol(name + "_op"));
+        const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::mux, graph.internSymbol(name + "_op"));
         for (const auto operand : {select, yes, no}) graph.addOperand(operation, operand);
         graph.addResult(operation, result); graph.setOpSemanticIds(operation, owners);
         return result;
@@ -106,7 +107,7 @@ struct Fixture {
     ValueId slice(ValueId value, int32_t width, const std::string &name,
                   const std::vector<SemanticId> &owners = {}) {
         const auto result = graph.createValue(graph.internSymbol(name), width, false);
-        const auto operation = graph.createOperation(OperationKind::kSliceStatic, graph.internSymbol(name + "_op"));
+        const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceStatic, graph.internSymbol(name + "_op"));
         graph.addOperand(operation, value);
         graph.addResult(operation, result);
         graph.setAttr(operation, "sliceStart", int64_t{0});
@@ -121,11 +122,11 @@ struct Fixture {
     }
     SemanticId otherStorage() {
         const auto owner = node("other_storage");
-        const auto declaration = graph.createOperation(OperationKind::kRegister, graph.internSymbol("q_other"));
-        setStateLogicalType(graph, declaration, {ValueType::Logic, 16, false, LogicDomain::FourState, {}});
+        const auto declaration = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol("q_other"));
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, declaration, {ValueType::Logic, 16, false, LogicDomain::FourState, {}});
         graph.setOpSemanticIds(declaration, {&owner, 1});
         const auto output = graph.createValue(graph.internSymbol("other_output"), 16, false);
-        const auto read = graph.createOperation(OperationKind::kRegisterReadPort, graph.internSymbol("other_read"));
+        const auto read = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort, graph.internSymbol("other_read"));
         graph.addResult(read, output); graph.setAttr(read, "regSymbol", std::string("q_other"));
         graph.setOpSemanticIds(read, {&owner, 1}); graph.setValueSemanticIds(output, {&owner, 1});
         graph.bindOutputPort("other_out", output);
@@ -145,7 +146,7 @@ struct Fixture {
         auto index = indexed ? input("index", 2) : ValueId{};
         auto alternate = withMux && mode != Case::User0PartialGroup ? input("alternate", 16) : ValueId{};
         packed = graph.createValue(graph.internSymbol("packed"), 16, false);
-        const auto concat = graph.createOperation(OperationKind::kConcat, graph.internSymbol("pack"));
+        const auto concat = graph.createOperation(::wolvrix::lib::dialect::grh::op::concat, graph.internSymbol("pack"));
         graph.addOperand(concat, high); graph.addOperand(concat, low); graph.addResult(concat, packed);
         graph.setOpSemanticIds(concat, helperOwners);
         helpers.push_back(concat);
@@ -156,7 +157,7 @@ struct Fixture {
         }
         if (mode == Case::User0PartialGroup) {
             alternate = graph.createValue(graph.internSymbol("literal"), 16, false);
-            const auto literal = graph.createOperation(OperationKind::kConstant, graph.internSymbol("literal_op"));
+            const auto literal = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant, graph.internSymbol("literal_op"));
             graph.addResult(literal, alternate); graph.setAttr(literal, "constValue", std::string("16'h55aa"));
             graph.setOpSemanticIds(literal, helperOwners);
         }
@@ -170,19 +171,19 @@ struct Fixture {
         if (mode == Case::EnableUse || mode == Case::User0EnableUse) enable = slice(packed, 1, "derived_enable");
         if (mode == Case::ClockUse || mode == Case::User0ClockUse) clock = slice(packed, 1, "derived_clock");
         if (mode == Case::IndexUse || mode == Case::User0IndexUse) index = slice(packed, 2, "derived_index");
-        const auto declaration = graph.createOperation(OperationKind::kRegister, graph.internSymbol("q"));
-        setStateLogicalType(graph, declaration,
+        const auto declaration = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol("q"));
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, declaration,
             {ValueType::Logic, indexed ? 64 : 16, false, LogicDomain::FourState, indexed ? std::vector<int64_t>{4} : std::vector<int64_t>{}});
         graph.setOpSemanticIds(declaration, {&current, 1});
         const auto output = graph.createValue(graph.internSymbol("output"), 16, false);
-        const auto read = graph.createOperation(indexed ? OperationKind::kRegisterReadArrayPort : OperationKind::kRegisterReadPort,
+        const auto read = graph.createOperation(indexed ? ::wolvrix::lib::dialect::grh::op::registerReadArrayPort : ::wolvrix::lib::dialect::grh::op::registerReadPort,
             graph.internSymbol("read"));
         if (indexed) graph.addOperand(read, index);
         graph.addResult(read, output); graph.setAttr(read, "regSymbol", std::string("q"));
         graph.setOpSemanticIds(read, {&current, 1}); graph.setValueSemanticIds(output, {&current, 1});
         if (mode == Case::User0StateRead) graph.setOpSemanticIds(read, std::array{current, next});
         graph.bindOutputPort("out", output);
-        writer = graph.createOperation(indexed ? OperationKind::kRegisterWriteArrayPort : OperationKind::kRegisterWritePort,
+        writer = graph.createOperation(indexed ? ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort : ::wolvrix::lib::dialect::grh::op::registerWritePort,
             graph.internSymbol("write"));
         graph.addOperand(writer, enable);
         if (indexed) graph.addOperand(writer, index);
@@ -212,7 +213,7 @@ struct Fixture {
         }
         if (mode == Case::OtherConsumer) {
             const auto other = node("second_consumer");
-            const auto otherWriter = graph.createOperation(OperationKind::kRegisterWritePort, graph.internSymbol("other_write"));
+            const auto otherWriter = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort, graph.internSymbol("other_write"));
             for (const auto operand : {enable, packed, clock}) graph.addOperand(otherWriter, operand);
             graph.setAttr(otherWriter, "regSymbol", std::string("q"));
             graph.setAttr(otherWriter, "writerOrder", int64_t{1});
@@ -226,7 +227,7 @@ struct Fixture {
             const auto other = mode == Case::User0ForeignWriterBinding ? node("other_writer_owner") : next;
             const std::string symbol = mode == Case::User0OtherFamily ? "q_other" : "q";
             if (mode == Case::User0OtherFamily) otherStorage();
-            extraWriter = graph.createOperation(OperationKind::kRegisterWritePort, graph.internSymbol("extra_write"));
+            extraWriter = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort, graph.internSymbol("extra_write"));
             for (const auto operand : {enable, alternate, clock}) graph.addOperand(extraWriter, operand);
             graph.setAttr(extraWriter, "regSymbol", symbol); graph.setAttr(extraWriter, "writerOrder", int64_t{1});
             graph.setAttr(extraWriter, "eventEdge", std::vector<std::string>{"negedge"});

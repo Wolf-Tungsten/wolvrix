@@ -1,8 +1,10 @@
 #include "native/module/methods.hpp"
 
 #include "core/transform.hpp"
+#include "ingest/node_attributes.hpp"
 #include "native/diagnostics/to_python.hpp"
 #include "native/session/storage.hpp"
+#include "transform/pass_factory.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -64,15 +66,16 @@ namespace wolvrix::app::pybind
                 throw std::runtime_error("cannot write native stage event");
         }
 
-        void configureManager(wolvrix::lib::transform::PassManager& manager,
-                              SessionHandle& session, wolvrix::lib::LogLevel level, bool keepDeclared)
+        void configureManager(wolvrix::lib::core::PassManager& manager,
+                              SessionHandle& session, wolvrix::lib::core::LogLevel level, bool keepDeclared)
         {
             auto& options = manager.options();
+            wolvrix::lib::ingest::node::configureRetention(options);
             options.logLevel = level;
             options.keepDeclaredSymbols = keepDeclared;
             options.session = &session.nativeValues;
-            if (level != wolvrix::lib::LogLevel::Off)
-                options.logSink = [](wolvrix::lib::LogLevel, std::string_view tag, std::string_view message) {
+            if (level != wolvrix::lib::core::LogLevel::Off)
+                options.logSink = [](wolvrix::lib::core::LogLevel, std::string_view tag, std::string_view message) {
                     std::string out;
                     if (!tag.empty()) { out.append(tag); out.append(": "); }
                     out.append(message);
@@ -126,7 +129,7 @@ namespace wolvrix::app::pybind
             keepDeclaredSymbols = (name == "dead-code-elim" || name == "split-static-array" ||
                                    name == "expr-opt" || name == "used-bits" || name == "split-nodes" ||
                                    name == "constant-analysis" || name == "alias-analysis" ||
-                                   name == "pattern-detect" || name == "common-expr" || name == "comm-expr") ? 0 : 1;
+                                   name == "pattern-detect" || name == "common-expr") ? 0 : 1;
         }
         auto *design = sessionDesign(*session, designKey);
         if (!design)
@@ -136,7 +139,7 @@ namespace wolvrix::app::pybind
         }
 
         bool ok = false;
-        const wolvrix::lib::LogLevel logLevel = parseLogLevel(logLevelText, ok);
+        const wolvrix::lib::core::LogLevel logLevel = parseLogLevel(logLevelText, ok);
         if (!ok)
         {
             PyErr_SetString(PyExc_ValueError, "unknown log_level");
@@ -164,8 +167,8 @@ namespace wolvrix::app::pybind
             return nullptr;
         }
 
-        wolvrix::lib::transform::PassDiagnostics diagnostics;
-        wolvrix::lib::transform::PassManager manager;
+        wolvrix::lib::core::PassDiagnostics diagnostics;
+        wolvrix::lib::core::PassManager manager;
         configureManager(manager, *session, logLevel, keepDeclaredSymbols != 0);
         auto &options = manager.options();
         options.session = dryrun ? nullptr : &session->nativeValues;
@@ -180,12 +183,12 @@ namespace wolvrix::app::pybind
         }
         manager.addPass(std::move(pass));
 
-        wolvrix::lib::transform::PassManagerResult result;
+        wolvrix::lib::core::PassManagerResult result;
         try
         {
             if (dryrun)
             {
-                wolvrix::lib::grh::Design tempDesign = design->clone();
+                wolvrix::lib::core::Design tempDesign = design->clone();
                 auto tempSession = cloneSessionStore(session->nativeValues);
                 options.session = &tempSession;
                 result = manager.run(tempDesign, diagnostics);
@@ -277,15 +280,15 @@ namespace wolvrix::app::pybind
         }
         struct Member {
             SessionHandle* session;
-            wolvrix::lib::grh::Design* design;
-            std::unique_ptr<wolvrix::lib::transform::PassManager> manager;
-            wolvrix::lib::transform::PassDiagnostics diagnostics;
-            wolvrix::lib::transform::PassManagerResult result;
+            wolvrix::lib::core::Design* design;
+            std::unique_ptr<wolvrix::lib::core::PassManager> manager;
+            wolvrix::lib::core::PassDiagnostics diagnostics;
+            wolvrix::lib::core::PassManagerResult result;
         };
         std::vector<std::unique_ptr<Member>> members;
         members.reserve(static_cast<std::size_t>(count));
         std::set<SessionHandle*> handles;
-        std::set<wolvrix::lib::grh::Design*> designs;
+        std::set<wolvrix::lib::core::Design*> designs;
         try {
             for (Py_ssize_t index = 0; index < count; ++index) {
                 auto* session = getSessionHandle(PySequence_Fast_GET_ITEM(sequence, index));
@@ -306,7 +309,7 @@ namespace wolvrix::app::pybind
                 auto member = std::make_unique<Member>();
                 member->session = session;
                 member->design = design;
-                member->manager = std::make_unique<wolvrix::lib::transform::PassManager>();
+                member->manager = std::make_unique<wolvrix::lib::core::PassManager>();
                 configureManager(*member->manager, *session, level, keepDeclared != 0);
                 member->manager->addPass(std::move(pass));
                 members.push_back(std::move(member));

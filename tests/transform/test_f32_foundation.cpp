@@ -1,5 +1,7 @@
-#include "core/comb_array_update.hpp"
-#include "core/semantic_exchange.hpp"
+#include "dialect/grh/comb_array_update.hpp"
+#include "dialect/grh/ops.hpp"
+#include "transform/pass_factory.hpp"
+#include "transform/semantic_exchange.hpp"
 #include "core/transform.hpp"
 #include "transform/grhsim/expr-opt.hpp"
 #include "transform/verify.hpp"
@@ -15,7 +17,7 @@
 
 namespace {
 using namespace wolvrix::lib;
-using namespace grh;
+using namespace wolvrix::lib::core;
 
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -60,7 +62,7 @@ struct Fixture {
         return id;
     }
     void run(bool twoState = false, bool factory = false) {
-        transform::PassManager manager;
+        ::wolvrix::lib::core::PassManager manager;
         if (factory) {
             const std::array<std::string_view, 1> args{twoState ? "-semantics=2state" : "-semantics=4state"};
             std::string error;
@@ -72,7 +74,7 @@ struct Fixture {
                 transform::grhsim::ExprOptOptions{"", twoState}));
         }
         manager.addPass(std::make_unique<transform::GrhVerifyPass>());
-        transform::PassDiagnostics diagnostics;
+        ::wolvrix::lib::core::PassDiagnostics diagnostics;
         const auto result = manager.run(design, diagnostics);
         for (const auto& message : diagnostics.messages())
             if (!result.success) std::cerr << message.message << '\n';
@@ -83,9 +85,9 @@ struct Fixture {
 void originalIdentitiesAndBoundaries() {
     Fixture f;
     const auto input = f.input("input", f.type(8)), condition = f.input("condition", f.type(1));
-    const auto left = f.op(OperationKind::kNot, f.type(8), {input});
-    const auto right = f.op(OperationKind::kNot, f.type(8), {input});
-    const auto mux = f.op(OperationKind::kMux, f.type(8), {condition, left, right});
+    const auto left = f.op(::wolvrix::lib::dialect::grh::op::bitNot, f.type(8), {input});
+    const auto right = f.op(::wolvrix::lib::dialect::grh::op::bitNot, f.type(8), {input});
+    const auto mux = f.op(::wolvrix::lib::dialect::grh::op::mux, f.type(8), {condition, left, right});
     f.graph.bindOutputPort("out", mux);
     const auto conditionNode = f.node("condition", condition), leftNode = f.node("left", left);
     const auto rightNode = f.node("right", right), muxNode = f.node("out", mux);
@@ -95,7 +97,7 @@ void originalIdentitiesAndBoundaries() {
     f.graph.addSemanticBoundaryUse({rightNode, muxNode, right, muxOp, 2, "dependency"});
     const auto originalBindings = std::vector<SemanticBinding>(f.graph.semanticBindings().begin(), f.graph.semanticBindings().end());
     f.run();
-    require(f.graph.opKind(muxOp) == OperationKind::kAssign, "equal arms not folded");
+    require(f.graph.opKind(muxOp) == ::wolvrix::lib::dialect::grh::op::assign, "equal arms not folded");
     require(f.graph.semanticTree()->size() == 4, "ExprOpt performed implicit Node DCE");
     require(f.graph.valueSemanticIds(mux).size() == 1 && f.graph.valueSemanticIds(mux).front() == muxNode,
             "mux identity was merged with its arm");
@@ -111,12 +113,12 @@ void distinctInputsAreNotEqual() {
     Fixture f;
     const auto a = f.input("a", f.type(8)), b = f.input("b", f.type(8));
     const auto condition = f.input("condition", f.type(1));
-    const auto mux = f.op(OperationKind::kMux, f.type(8), {condition, a, b});
+    const auto mux = f.op(::wolvrix::lib::dialect::grh::op::mux, f.type(8), {condition, a, b});
     f.graph.bindOutputPort("out", mux);
     f.node("out", mux);
     const auto operation = f.graph.valueDef(mux);
     f.run();
-    require(f.graph.opKind(operation) == OperationKind::kMux, "different inputs were treated as equal null definitions");
+    require(f.graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::mux, "different inputs were treated as equal null definitions");
 }
 
 void constantLiteralSpelling() {
@@ -135,11 +137,11 @@ void constantLiteralSpelling() {
         const auto condition = f.input("condition", f.type(1));
         auto type = f.type(8);
         type.domain = domain;
-        const auto left = f.op(OperationKind::kConstant, type, {});
-        const auto right = f.op(OperationKind::kConstant, type, {});
+        const auto left = f.op(::wolvrix::lib::dialect::grh::op::constant, type, {});
+        const auto right = f.op(::wolvrix::lib::dialect::grh::op::constant, type, {});
         f.graph.setAttr(f.graph.valueDef(left), "constValue", std::string(item.left));
         f.graph.setAttr(f.graph.valueDef(right), "constValue", std::string(item.right));
-        const auto mux = f.op(OperationKind::kMux, type, {condition, left, right});
+        const auto mux = f.op(::wolvrix::lib::dialect::grh::op::mux, type, {condition, left, right});
         f.graph.bindOutputPort("out", mux);
         f.node("out", mux);
         const auto operation = f.graph.valueDef(mux);
@@ -147,7 +149,7 @@ void constantLiteralSpelling() {
         f.run(twoState, factory);
         const bool effectiveTwoState = twoState || domain == LogicDomain::TwoState;
         const bool equivalent = effectiveTwoState ? item.twoStateEqual : item.fourStateEqual;
-        require(f.graph.opKind(operation) == (equivalent ? OperationKind::kAssign : OperationKind::kMux),
+        require(f.graph.opKind(operation) == (equivalent ? ::wolvrix::lib::dialect::grh::op::assign : ::wolvrix::lib::dialect::grh::op::mux),
                 "constant equality ignored the selected simulation semantics");
         require(f.graph.valueLogicalType(mux) == type,
                 "explicit simulation semantics relabeled the source type");
@@ -177,33 +179,33 @@ void deepSharedSubtrees() {
     // Each subtree is shared twice at every level. Equality must remain
     // bounded in DAG size and avoid the native call stack.
     for (int depth = 0; depth < 4096; ++depth) {
-        left = f.op(OperationKind::kXor, f.type(8), {left, left});
-        right = f.op(OperationKind::kXor, f.type(8), {right, right});
+        left = f.op(::wolvrix::lib::dialect::grh::op::bitXor, f.type(8), {left, left});
+        right = f.op(::wolvrix::lib::dialect::grh::op::bitXor, f.type(8), {right, right});
     }
-    const auto mux = f.op(OperationKind::kMux, f.type(8), {condition, left, right});
+    const auto mux = f.op(::wolvrix::lib::dialect::grh::op::mux, f.type(8), {condition, left, right});
     f.graph.bindOutputPort("out", mux);
     f.node("out", mux);
     const auto operation = f.graph.valueDef(mux);
     f.run();
-    require(f.graph.opKind(operation) == OperationKind::kAssign,
+    require(f.graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::assign,
             "deep shared equivalent subtrees were not folded");
 }
 
 void differentSliceGeometry() {
     Fixture f;
     const auto input = f.input("input", f.type(8)), condition = f.input("condition", f.type(1));
-    const auto left = f.op(OperationKind::kSliceStatic, f.type(4), {input});
-    const auto right = f.op(OperationKind::kSliceStatic, f.type(4), {input});
+    const auto left = f.op(::wolvrix::lib::dialect::grh::op::sliceStatic, f.type(4), {input});
+    const auto right = f.op(::wolvrix::lib::dialect::grh::op::sliceStatic, f.type(4), {input});
     for (const auto [value, start] : {std::pair{left, int64_t{0}}, std::pair{right, int64_t{1}}}) {
         f.graph.setAttr(f.graph.valueDef(value), "sliceStart", start);
         f.graph.setAttr(f.graph.valueDef(value), "sliceEnd", start + 3);
     }
-    const auto mux = f.op(OperationKind::kMux, f.type(4), {condition, left, right});
+    const auto mux = f.op(::wolvrix::lib::dialect::grh::op::mux, f.type(4), {condition, left, right});
     f.graph.bindOutputPort("out", mux);
     f.node("out", mux);
     const auto operation = f.graph.valueDef(mux);
     f.run();
-    require(f.graph.opKind(operation) == OperationKind::kMux,
+    require(f.graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::mux,
             "equal-width slices with different source intervals were conflated");
 }
 
@@ -214,17 +216,17 @@ void orderedUpdates() {
         const auto enable = f.input("enable", f.type(1)), index = f.input("index", f.type(4));
         const auto a = f.input("a", f.type(8)), b = f.input("b", f.type(8));
         const std::array indices{index};
-        const CombArrayUpdateEntry first{enable, indices, a}, second{enable, indices, b};
+        const ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry first{enable, indices, a}, second{enable, indices, b};
         const std::array leftEntries{first, second};
         const std::array rightEntries{reverse ? second : first, reverse ? first : second};
-        const auto left = f.graph.createCombArrayUpdate(base, leftEntries);
-        const auto right = f.graph.createCombArrayUpdate(base, rightEntries);
-        const auto mux = f.op(OperationKind::kMux, f.type(16, {2}), {enable, left, right});
+        const auto left = ::wolvrix::lib::dialect::grh::createCombArrayUpdate(f.graph, base, leftEntries);
+        const auto right = ::wolvrix::lib::dialect::grh::createCombArrayUpdate(f.graph, base, rightEntries);
+        const auto mux = f.op(::wolvrix::lib::dialect::grh::op::mux, f.type(16, {2}), {enable, left, right});
         f.graph.bindOutputPort("out", mux);
         f.node("left", left); f.node("right", right); f.node("out", mux);
         const auto operation = f.graph.valueDef(mux);
         f.run();
-        require(f.graph.opKind(operation) == (reverse ? OperationKind::kMux : OperationKind::kAssign),
+        require(f.graph.opKind(operation) == (reverse ? ::wolvrix::lib::dialect::grh::op::mux : ::wolvrix::lib::dialect::grh::op::assign),
                 "ordered array update equality ignored update order");
     }
 }
@@ -232,7 +234,7 @@ void orderedUpdates() {
 void bitProjectionAndAtomicReplacement() {
     Fixture f;
     const auto input = f.input("input", f.type(8));
-    const auto value = f.op(OperationKind::kAssign, f.type(8), {input});
+    const auto value = f.op(::wolvrix::lib::dialect::grh::op::assign, f.type(8), {input});
     const auto parent = f.node("parent", value);
     auto original = f.graph.semanticBindingsForValue(value);
     auto invalid = original;
@@ -247,7 +249,7 @@ void bitProjectionAndAtomicReplacement() {
     narrowedType.width = 3;
     f.graph.setValueLogicalType(value, narrowedType);
     const auto operation = f.graph.valueDef(value);
-    f.graph.setOpKind(operation, OperationKind::kSliceStatic);
+    f.graph.setOpKind(operation, ::wolvrix::lib::dialect::grh::op::sliceStatic);
     f.graph.setAttr(operation, "sliceStart", int64_t{2});
     f.graph.setAttr(operation, "sliceEnd", int64_t{4});
     f.graph.replaceSemanticBindingsForValue(value, narrowed);
@@ -267,7 +269,7 @@ void bitProjectionAndAtomicReplacement() {
 }
 
 bool bindingProblem(const Graph& graph, std::string_view needle) {
-    const auto stamp = transform::DesignStamp::capture(graph);
+    const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(graph);
     const auto problems = graph.validateSemanticBindings();
     require(stamp.matches(graph), "read-only binding validation changed DesignStamp");
     return std::any_of(problems.begin(), problems.end(), [&](const std::string& problem) {
@@ -291,7 +293,7 @@ void readOnlyBindingGeometryValidation() {
         require(bindingProblem(f.graph, explicitInterval ? "physical scalar width" : "represented source width"),
                 "binding validation missed stale explicit/default scalar width");
         require(f.graph.validateSemanticTree().empty(), "F32 binding validation changed the legacy tree contract");
-        const auto stamp = transform::DesignStamp::capture(f.graph);
+        const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(f.graph);
         rejects([&] { f.graph.replaceSemanticBindingsForValue(value, bindings); });
         require(stamp.matches(f.graph), "rejected endpoint replacement changed DesignStamp");
     }
@@ -322,19 +324,19 @@ void readOnlyBindingGeometryValidation() {
 }
 
 void readOnlyStateEndpointValidation() {
-    for (const auto kind : {OperationKind::kRegisterWritePort, OperationKind::kRegisterWriteMaskPort,
-            OperationKind::kRegisterWriteArrayPort, OperationKind::kRegisterWriteArrayMaskPort,
-            OperationKind::kRegisterFillPort}) {
+    for (const auto kind : {::wolvrix::lib::dialect::grh::op::registerWritePort, ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort,
+            ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort,
+            ::wolvrix::lib::dialect::grh::op::registerFillPort}) {
         Fixture f;
         const auto enable = f.input("enable", f.type(1)), clock = f.input("clock", f.type(1));
         const auto data = f.input("data", f.type(8)), other = f.input("other", f.type(8));
         const auto index = f.input("index", f.type(8)), mask = f.input("mask", f.type(8));
         const auto writer = f.graph.createOperation(kind);
         f.graph.addOperand(writer, enable);
-        const bool array = kind == OperationKind::kRegisterWriteArrayPort ||
-                           kind == OperationKind::kRegisterWriteArrayMaskPort;
-        const bool masked = kind == OperationKind::kRegisterWriteMaskPort ||
-                            kind == OperationKind::kRegisterWriteArrayMaskPort;
+        const bool array = kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort ||
+                           kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort;
+        const bool masked = kind == ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort ||
+                            kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort;
         if (array) f.graph.addOperand(writer, index);
         const std::size_t dataSlot = f.graph.opOperands(writer).size();
         f.graph.addOperand(writer, data);
@@ -349,7 +351,7 @@ void readOnlyStateEndpointValidation() {
         require(!bindingProblem(f.graph, "writer data"), "actual writer data slot was rejected");
         f.graph.replaceOperand(writer, dataSlot, other);
         require(bindingProblem(f.graph, "writer data operand"), "stale sampled writer RHS was not diagnosed");
-        const auto stamp = transform::DesignStamp::capture(f.graph);
+        const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(f.graph);
         rejects([&] { f.graph.replaceSemanticBindingsForOperation(writer, bindings, true); });
         require(stamp.matches(f.graph), "rejected writer endpoint replacement changed DesignStamp");
         bindings.front().value = other;
@@ -362,8 +364,8 @@ void readOnlyStateEndpointValidation() {
         require(f.graph.validateSemanticBindings().empty(), "value endpoint context was confused with a definition");
     }
     Fixture f;
-    const auto first = f.op(OperationKind::kRegisterReadPort, f.type(8), {});
-    const auto second = f.op(OperationKind::kRegisterReadPort, f.type(8), {});
+    const auto first = f.op(::wolvrix::lib::dialect::grh::op::registerReadPort, f.type(8), {});
+    const auto second = f.op(::wolvrix::lib::dialect::grh::op::registerReadPort, f.type(8), {});
     const auto current = f.node("current", first);
     auto binding = f.graph.semanticBindingsForNode(current);
     binding.front().role = SemanticBindingRole::RegisterCurrent;

@@ -1,6 +1,6 @@
 #include "core/store.hpp"
-#include "core/op_descriptor.hpp"
-#include "core/serialization_ids.hpp"
+#include "core/detail/serialization_ids.hpp"
+#include "core/op_definition.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,7 +25,7 @@
 #include "slang/numeric/SVInt.h"
 #include "slang/text/Json.h"
 
-namespace wolvrix::lib::store
+namespace wolvrix::lib::core
 {
 
     namespace
@@ -715,9 +715,9 @@ namespace wolvrix::lib::store
             return bits;
         }
 
-        std::vector<const wolvrix::lib::grh::Graph *> graphsSortedByName(const wolvrix::lib::grh::Design &design)
+        std::vector<const Graph *> graphsSortedByName(const Design &design)
         {
-            std::vector<const wolvrix::lib::grh::Graph *> graphs;
+            std::vector<const Graph *> graphs;
             graphs.reserve(design.graphs().size());
             for (const auto &symbol : design.graphOrder())
             {
@@ -729,12 +729,12 @@ namespace wolvrix::lib::store
             return graphs;
         }
 
-        std::string serializeWithJsonWriter(const wolvrix::lib::grh::Design &design,
-                                            std::span<const wolvrix::lib::grh::Graph *const> topGraphs,
+        std::string serializeWithJsonWriter(const Design &design,
+                                            std::span<const Graph *const> topGraphs,
                                             const StoreOptions &options,
                                             bool pretty)
         {
-            auto collectAliases = [&](const wolvrix::lib::grh::Design &source)
+            auto collectAliases = [&](const Design &source)
                 -> std::vector<std::pair<std::string, std::string>> {
                 std::vector<std::pair<std::string, std::string>> result;
                 for (const auto &graphSymbol : source.graphOrder())
@@ -752,13 +752,10 @@ namespace wolvrix::lib::store
             slang::JsonWriter writer;
             writer.setPrettyPrint(pretty);
             writer.startObject();
-            writer.writeProperty("formatVersion");
-            writer.writeValue(int64_t{5});
-
             const bool timingEnabled = jsonTimingEnabled();
             writer.writeProperty("graphs");
             writer.startArray();
-            for (const wolvrix::lib::grh::Graph *graph : graphsSortedByName(design))
+            for (const Graph *graph : graphsSortedByName(design))
             {
                 TimingClock::time_point graphStart;
                 if (timingEnabled)
@@ -805,7 +802,7 @@ namespace wolvrix::lib::store
 
             writer.writeProperty("tops");
             writer.startArray();
-            for (const wolvrix::lib::grh::Graph *graph : topGraphs)
+            for (const Graph *graph : topGraphs)
             {
                 writer.writeValue(graph->symbol());
             }
@@ -846,7 +843,7 @@ namespace wolvrix::lib::store
         }
 
         void writeDebugInline(JsonOutput &out, JsonPrintMode mode,
-                              const std::optional<wolvrix::lib::grh::SrcLoc> &debugInfo)
+                              const std::optional<SrcLoc> &debugInfo)
         {
             writeInlineObject(out, mode, [&](auto &&prop)
                               {
@@ -893,7 +890,7 @@ namespace wolvrix::lib::store
                               });
         }
 
-        std::string formatSrcAttribute(const std::optional<wolvrix::lib::grh::SrcLoc> &srcLoc)
+        std::string formatSrcAttribute(const std::optional<SrcLoc> &srcLoc)
         {
             if (!srcLoc || srcLoc->file.empty() || srcLoc->line == 0)
             {
@@ -950,7 +947,7 @@ namespace wolvrix::lib::store
             return oss.str();
         }
 
-        std::string_view graphSymbolRequired(const wolvrix::lib::grh::Graph &graph, wolvrix::lib::grh::SymbolId sym, std::string_view context)
+        std::string_view graphSymbolRequired(const Graph &graph, SymbolId sym, std::string_view context)
         {
             if (!sym.valid())
             {
@@ -964,7 +961,7 @@ namespace wolvrix::lib::store
             throw std::runtime_error(std::string(context) + " symbol is empty during emit");
         }
 
-        std::string valueSymbolRequired(const wolvrix::lib::grh::Graph &graph, wolvrix::lib::grh::ValueId value)
+        std::string valueSymbolRequired(const Graph &graph, ValueId value)
         {
             if (graph.valueSymbol(value).valid()) return std::string(graph.symbolText(graph.valueSymbol(value)));
             const auto name = graph.valueDisplayName(value);
@@ -972,7 +969,7 @@ namespace wolvrix::lib::store
             return name;
         }
 
-        std::string opSymbolRequired(const wolvrix::lib::grh::Graph &graph, wolvrix::lib::grh::OperationId op)
+        std::string opSymbolRequired(const Graph &graph, OperationId op)
         {
             if (graph.operationSymbol(op).valid()) return std::string(graph.symbolText(graph.operationSymbol(op)));
             const auto name = graph.operationDisplayName(op);
@@ -980,7 +977,7 @@ namespace wolvrix::lib::store
             return name;
         }
 
-        void validateGraphSymbols(const wolvrix::lib::grh::Graph &graph)
+        void validateGraphSymbols(const Graph &graph)
         {
             if (graph.symbol().empty())
             {
@@ -1028,7 +1025,7 @@ namespace wolvrix::lib::store
             std::vector<uint32_t> values;
             std::vector<uint32_t> operations;
 
-            explicit GraphLocalIds(const wolvrix::lib::grh::Graph &graph)
+            explicit GraphLocalIds(const Graph &graph)
             {
                 uint32_t maxValueIndex = 0;
                 for (const auto id : graph.values()) maxValueIndex = std::max(maxValueIndex, id.index);
@@ -1036,22 +1033,22 @@ namespace wolvrix::lib::store
                 for (const auto id : graph.operations()) maxOperationIndex = std::max(maxOperationIndex, id.index);
                 values.assign(static_cast<std::size_t>(maxValueIndex) + 1, 0);
                 operations.assign(static_cast<std::size_t>(maxOperationIndex) + 1, 0);
-                wolvrix::lib::grh::forEachSerializedValue(graph, [&](uint32_t serialized, auto id) {
+                detail::forEachSerializedValue(graph, [&](uint32_t serialized, auto id) {
                     values[id.index] = serialized;
                 });
-                wolvrix::lib::grh::forEachSerializedOperation(graph, [&](uint32_t serialized, auto id) {
+                detail::forEachSerializedOperation(graph, [&](uint32_t serialized, auto id) {
                     operations[id.index] = serialized;
                 });
             }
 
-            uint32_t value(wolvrix::lib::grh::ValueId id) const
+            uint32_t value(ValueId id) const
             {
                 if (id.index >= values.size() || values[id.index] == 0)
                     throw std::runtime_error("JSON value reference is not a live graph value");
                 return values[id.index];
             }
 
-            uint32_t operation(wolvrix::lib::grh::OperationId id) const
+            uint32_t operation(OperationId id) const
             {
                 if (id.index >= operations.size() || operations[id.index] == 0)
                     throw std::runtime_error("JSON operation reference is not a live graph operation");
@@ -1060,12 +1057,12 @@ namespace wolvrix::lib::store
         };
 
         void writeUsersInline(JsonOutput &out,
-                              const wolvrix::lib::grh::Graph &graph,
+                              const Graph &graph,
                               const GraphLocalIds &ids,
-                              std::span<const wolvrix::lib::grh::ValueUser> users,
+                              std::span<const ValueUser> users,
                               JsonPrintMode mode)
         {
-            std::vector<wolvrix::lib::grh::ValueUser> ordered(users.begin(), users.end());
+            std::vector<ValueUser> ordered(users.begin(), users.end());
             std::sort(ordered.begin(), ordered.end(), [&](const auto &a, const auto &b) {
                 // Use-list order is a graph-structural property.  Sorting by
                 // display text makes temporary names (which are generated at
@@ -1102,24 +1099,23 @@ namespace wolvrix::lib::store
             out.push_back(']');
         }
 
-        wolvrix::lib::grh::AttrRef attributeRef(const wolvrix::lib::grh::AttrKV &attr)
+        AttrRef attributeRef(const AttrKV &attr)
         {
-            return wolvrix::lib::grh::AttrRef(attr.key, &attr.value);
+            return AttrRef(attr.key, &attr.value);
         }
 
-        wolvrix::lib::grh::AttrRef attributeRef(const wolvrix::lib::grh::AttrKV *attr)
+        AttrRef attributeRef(const AttrKV *attr)
         {
             return attributeRef(*attr);
         }
 
-        wolvrix::lib::grh::AttrRef attributeRef(wolvrix::lib::grh::AttrRef attr)
+        AttrRef attributeRef(AttrRef attr)
         {
             return attr;
         }
 
-        void writeAttributeInline(JsonOutput &out, wolvrix::lib::grh::AttrValueView value, JsonPrintMode mode)
+        void writeAttributeInline(JsonOutput &out, AttrValueView value, JsonPrintMode mode)
         {
-            using wolvrix::lib::grh::AttrValueKind;
             const char *comma = commaToken(mode);
             writeInlineObject(out, mode, [&](auto &&prop)
             {
@@ -1192,9 +1188,9 @@ namespace wolvrix::lib::store
         }
 
         void writeValueInline(JsonOutput &out,
-                              const wolvrix::lib::grh::Graph &graph,
+                              const Graph &graph,
                               const GraphLocalIds &ids,
-                              wolvrix::lib::grh::ValueId value,
+                              ValueId value,
                               JsonPrintMode mode,
                               const StoreOptions &options)
         {
@@ -1211,9 +1207,9 @@ namespace wolvrix::lib::store
                                   prop("sgn", [&]
                                        { out.append(graph.valueSigned(value) ? "true" : "false"); });
                                   prop("type", [&]
-                                       { appendQuotedString(out, wolvrix::lib::grh::toString(graph.valueType(value))); });
+                                       { appendQuotedString(out, toString(graph.valueType(value))); });
                                   prop("domain", [&]
-                                       { appendQuotedString(out, wolvrix::lib::grh::toString(graph.valueDomain(value))); });
+                                       { appendQuotedString(out, toString(graph.valueDomain(value))); });
                                   prop("in", [&]
                                        { out.append(graph.valueIsInput(value) ? "true" : "false"); });
                                   prop("out", [&]
@@ -1273,9 +1269,9 @@ namespace wolvrix::lib::store
         }
 
         void writeOperationInline(JsonOutput &out,
-                                  const wolvrix::lib::grh::Graph &graph,
+                                  const Graph &graph,
                                   const GraphLocalIds &ids,
-                                  wolvrix::lib::grh::OperationId op,
+                                  OperationId op,
                                   JsonPrintMode mode,
                                   const StoreOptions &options)
         {
@@ -1288,7 +1284,12 @@ namespace wolvrix::lib::store
                                            { appendQuotedString(out, opSymbolRequired(graph, op)); });
                                   }
                                   prop("kind", [&]
-                                       { appendQuotedString(out, wolvrix::lib::grh::toString(graph.opKind(op))); });
+                                       {
+                                           const auto* definition = findOpDefinition(graph.opKind(op));
+                                           if (!definition)
+                                               throw std::runtime_error("Cannot store an unknown operation kind");
+                                           appendQuotedString(out, definition->name);
+                                       });
                                   prop("in", [&]
                                        {
                                            out.push_back('[');
@@ -1358,9 +1359,9 @@ namespace wolvrix::lib::store
         }
 
         void writePortsPrettyCompact(JsonOutput &out,
-                                     const wolvrix::lib::grh::Graph &graph,
+                                     const Graph &graph,
                                      const GraphLocalIds &ids,
-                                     std::span<const wolvrix::lib::grh::Port> ports,
+                                     std::span<const Port> ports,
                                      JsonPrintMode mode,
                                      int indent)
         {
@@ -1388,9 +1389,9 @@ namespace wolvrix::lib::store
         }
 
         void writeInoutPortsPrettyCompact(JsonOutput &out,
-                                          const wolvrix::lib::grh::Graph &graph,
+                                          const Graph &graph,
                                           const GraphLocalIds &ids,
-                                          std::span<const wolvrix::lib::grh::InoutPort> ports,
+                                          std::span<const InoutPort> ports,
                                           JsonPrintMode mode,
                                           int indent)
         {
@@ -1431,10 +1432,10 @@ namespace wolvrix::lib::store
         }
 
         void writeGenerateGroupsInline(JsonOutput &out,
-                                       const wolvrix::lib::grh::Graph &graph,
+                                       const Graph &graph,
                                        int indent)
         {
-            auto symbolTextRequired = [&](wolvrix::lib::grh::SymbolId sym) -> std::string_view
+            auto symbolTextRequired = [&](SymbolId sym) -> std::string_view
             {
                 std::string_view text = graph.symbolText(sym);
                 if (text.empty())
@@ -1484,7 +1485,7 @@ namespace wolvrix::lib::store
         }
 
         void writeSemanticTreePrettyCompact(JsonOutput &out,
-                                            const wolvrix::lib::grh::Graph &graph,
+                                            const Graph &graph,
                                             const GraphLocalIds &ids,
                                             int indent)
         {
@@ -1602,7 +1603,7 @@ namespace wolvrix::lib::store
         }
 
         void writeGraphPrettyCompact(JsonOutput &out,
-                                     const wolvrix::lib::grh::Graph &graph,
+                                     const Graph &graph,
                                      int baseIndent,
                                      const StoreOptions &options,
                                      GraphWriteStats *stats,
@@ -1630,19 +1631,6 @@ namespace wolvrix::lib::store
             appendQuotedString(out, graph.symbol());
             out.push_back(',');
 
-            appendNewlineAndIndent(out, indent);
-            appendQuotedString(out, "dialects");
-            out.append(": {");
-            bool firstDialect = true;
-            for (const auto& [dialect, version] : wolvrix::lib::grh::requiredDialects(graph))
-            {
-                if (!firstDialect) out.append(", ");
-                appendQuotedString(out, dialect);
-                out.append(": ");
-                out.append(std::to_string(version));
-                firstDialect = false;
-            }
-            out.append("},");
             if (graph.semanticTree())
             {
                 appendNewlineAndIndent(out, indent);
@@ -1654,7 +1642,7 @@ namespace wolvrix::lib::store
             appendNewlineAndIndent(out, indent);
             appendQuotedString(out, "metadata");
             out.append(": ");
-            std::vector<const wolvrix::lib::grh::AttrKV *> metadata;
+            std::vector<const AttrKV *> metadata;
             metadata.reserve(graph.metadata().size());
             for (const auto &attr : graph.metadata()) metadata.push_back(&attr);
             std::sort(metadata.begin(), metadata.end(), [](const auto *a, const auto *b) { return a->key < b->key; });
@@ -1670,7 +1658,7 @@ namespace wolvrix::lib::store
             appendQuotedString(out, "declaredSymbols");
             out.append(": ");
             writeInlineArray(out, JsonPrintMode::PrettyCompact, indent + 1, graph.declaredSymbols(),
-                             [&](const wolvrix::lib::grh::SymbolId sym)
+                             [&](const SymbolId sym)
                              {
                                  std::string_view text = graph.symbolText(sym);
                                  if (text.empty())
@@ -1841,7 +1829,7 @@ namespace wolvrix::lib::store
         }
 
         void writeUsersInlineIr(JsonOutput &out,
-                                std::span<const wolvrix::lib::grh::ValueUser> users,
+                                std::span<const ValueUser> users,
                                 const std::vector<std::string> &opNames,
                                 JsonPrintMode mode)
         {
@@ -1867,8 +1855,8 @@ namespace wolvrix::lib::store
             out.push_back(']');
         }
 
-        void serializePrettyCompact(JsonOutput &out, const wolvrix::lib::grh::Design &design,
-                                    std::span<const wolvrix::lib::grh::Graph *const> topGraphs,
+        void serializePrettyCompact(JsonOutput &out, const Design &design,
+                                    std::span<const Graph *const> topGraphs,
                                     const StoreOptions &options)
         {
             int indent = 0;
@@ -1876,10 +1864,6 @@ namespace wolvrix::lib::store
             out.push_back('{');
             indent = 1;
             appendNewlineAndIndent(out, indent);
-            appendQuotedString(out, "formatVersion");
-            out.append(": 5,");
-            appendNewlineAndIndent(out, indent);
-
             appendQuotedString(out, "graphs");
             out.append(": [");
 
@@ -1889,7 +1873,7 @@ namespace wolvrix::lib::store
             if (!graphs.empty())
             {
                 bool first = true;
-                for (const wolvrix::lib::grh::Graph *graph : graphs)
+                for (const Graph *graph : graphs)
                 {
                     TimingClock::time_point graphStart;
                     if (timingEnabled)
@@ -1995,7 +1979,7 @@ namespace wolvrix::lib::store
             if (!topGraphs.empty())
             {
                 bool firstTop = true;
-                for (const wolvrix::lib::grh::Graph *graph : topGraphs)
+                for (const Graph *graph : topGraphs)
                 {
                     if (!firstTop)
                     {
@@ -2013,8 +1997,8 @@ namespace wolvrix::lib::store
             out.push_back('}');
         }
 
-        std::string serializeDesignJson(const wolvrix::lib::grh::Design &design,
-                                         std::span<const wolvrix::lib::grh::Graph *const> topGraphs,
+        std::string serializeDesignJson(const Design &design,
+                                         std::span<const Graph *const> topGraphs,
                                          const StoreOptions &options)
         {
             switch (options.jsonMode)
@@ -2053,7 +2037,7 @@ namespace wolvrix::lib::store
         }
     }
 
-    bool Store::validateTopGraphs(const std::vector<const wolvrix::lib::grh::Graph *> &topGraphs) const
+    bool Store::validateTopGraphs(const std::vector<const Graph *> &topGraphs) const
     {
         if (topGraphs.empty())
         {
@@ -2063,10 +2047,10 @@ namespace wolvrix::lib::store
         return true;
     }
 
-    std::vector<const wolvrix::lib::grh::Graph *> Store::resolveTopGraphs(const wolvrix::lib::grh::Design &design,
+    std::vector<const Graph *> Store::resolveTopGraphs(const Design &design,
                                                            const StoreOptions &options) const
     {
-        std::vector<const wolvrix::lib::grh::Graph *> result;
+        std::vector<const Graph *> result;
         std::unordered_set<std::string> seen;
 
         auto tryAdd = [&](std::string_view name)
@@ -2076,7 +2060,7 @@ namespace wolvrix::lib::store
                 return;
             }
 
-            const wolvrix::lib::grh::Graph *graph = design.findGraph(name);
+            const Graph *graph = design.findGraph(name);
             if (graph == nullptr)
             {
                 reportError("Top graph not found", std::string(name));
@@ -2148,11 +2132,11 @@ namespace wolvrix::lib::store
         return stream;
     }
 
-    StoreResult Store::store(const wolvrix::lib::grh::Design &design, const StoreOptions &options)
+    StoreResult Store::store(const Design &design, const StoreOptions &options)
     {
         StoreResult result;
 
-        std::vector<const wolvrix::lib::grh::Graph *> topGraphs = resolveTopGraphs(design, options);
+        std::vector<const Graph *> topGraphs = resolveTopGraphs(design, options);
         if (!validateTopGraphs(topGraphs))
         {
             result.success = false;
@@ -2167,9 +2151,9 @@ namespace wolvrix::lib::store
         return result;
     }
 
-    std::optional<std::string> StoreJson::storeToString(const wolvrix::lib::grh::Design &design, const StoreOptions &options)
+    std::optional<std::string> StoreJson::storeToString(const Design &design, const StoreOptions &options)
     {
-        std::vector<const wolvrix::lib::grh::Graph *> topGraphs = resolveTopGraphs(design, options);
+        std::vector<const Graph *> topGraphs = resolveTopGraphs(design, options);
         if (!validateTopGraphs(topGraphs))
         {
             return std::nullopt;
@@ -2186,8 +2170,8 @@ namespace wolvrix::lib::store
         }
     }
 
-    StoreResult StoreJson::storeImpl(const wolvrix::lib::grh::Design &design,
-                                  std::span<const wolvrix::lib::grh::Graph *const> topGraphs,
+    StoreResult StoreJson::storeImpl(const Design &design,
+                                  std::span<const Graph *const> topGraphs,
                                   const StoreOptions &options)
     {
         StoreResult result;
@@ -2268,4 +2252,4 @@ namespace wolvrix::lib::store
         return result;
     }
 
-} // namespace wolvrix::lib::store
+} // namespace wolvrix::lib::core

@@ -1,7 +1,10 @@
 #include "firrtl_emit_fixture.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "../transform/grhsim_oracle.hpp"
 #include "ingest/sv.hpp"
 #include "../../lib/ingest/mixed.hpp"
+#include "transform/pass_factory.hpp"
 #include "transform/hier_flatten.hpp"
 
 #include <tuple>
@@ -19,6 +22,7 @@ int main() {
 }
 )CPP";
 void explicitPrefix(ingest::IngestRequest request) {
+    request.firrtl.nodeAnnotations = false;
     request.firrtl.lowerThreads = 1;
     auto baseline = ingest::readSources(request);
     require(baseline.success(), diagnostics(baseline));
@@ -32,8 +36,8 @@ void explicitPrefix(ingest::IngestRequest request) {
     };
     std::map<std::string, std::vector<std::string>> topPorts;
     for (const auto& top : baseline.design->topGraphs()) topPorts.emplace(top, portOrder(*baseline.design->findGraph(top)));
-    tx::PassManagerOptions options; options.keepDeclaredSymbols = true;
-    tx::PassManager manager(options);
+    ::wolvrix::lib::core::PassManagerOptions options; options.keepDeclaredSymbols = true;
+    ::wolvrix::lib::core::PassManager manager(options);
     const auto add = [&](std::string_view name, std::initializer_list<std::string_view> arguments = {}) {
         std::string error;
         auto pass = tx::makePass(name, std::span(arguments.begin(), arguments.size()), error);
@@ -44,9 +48,14 @@ void explicitPrefix(ingest::IngestRequest request) {
     add("mux-tree-fold", {"-guarded-writes=2state"});
     add("memory-read-retime"); add("multidriven-guard");
     add("blackbox-guard"); add("latch-transparent-read"); add("hier-flatten");
-    tx::PassDiagnostics expected;
-    require(manager.run(*baseline.design, expected).success, "serial production prefix failed");
-    wolvrix::lib::store::StoreJson store;
+    ::wolvrix::lib::core::PassDiagnostics expected;
+    if (!manager.run(*baseline.design, expected).success) {
+        std::string message = "serial production prefix failed";
+        for (const auto& entry : expected.messages())
+            message += "\n" + entry.passName + " " + entry.context + " " + entry.message;
+        throw std::runtime_error(message);
+    }
+    wolvrix::lib::core::StoreJson store;
     const auto json = store.storeToString(*baseline.design);
     require(json.has_value(), "serial prefix could not be serialized");
     for (const std::size_t threads : {1, 2, 4, 10}) {
@@ -58,9 +67,9 @@ void explicitPrefix(ingest::IngestRequest request) {
             "explicit prefix lost its raw endpoint boundary or production stages");
         for (const auto& [top, order] : topPorts)
             require(portOrder(*fused.design->findGraph(top)) == order, "explicit prefix sorted observable top-level port order");
-        tx::PassManager flatten(options);
+        ::wolvrix::lib::core::PassManager flatten(options);
         std::string error; flatten.addPass(tx::makePass("hier-flatten", {}, error));
-        tx::PassDiagnostics flatDiagnostics;
+        ::wolvrix::lib::core::PassDiagnostics flatDiagnostics;
         require(flatten.run(*fused.design, flatDiagnostics).success, "flatten after explicit prefix failed");
         const auto actual = store.storeToString(*fused.design);
         require(actual.has_value(), "explicit worker prefix could not be serialized");
@@ -101,8 +110,8 @@ void prefixPreservesSourceStorage() {
     const auto z = child.createValue(child.internSymbol("z"), 8, false);
     const auto a = child.createValue(child.internSymbol("a"), 8, false);
     const auto y = child.createValue(child.internSymbol("y"), 8, false);
-    const auto holeOp = child.createOperation(OperationKind::kConstant, child.internSymbol("hole_op"));
-    const auto operation = child.createOperation(OperationKind::kNot, child.internSymbol("not"));
+    const auto holeOp = child.createOperation(::wolvrix::lib::dialect::grh::op::constant, child.internSymbol("hole_op"));
+    const auto operation = child.createOperation(::wolvrix::lib::dialect::grh::op::bitNot, child.internSymbol("not"));
     child.addOperand(operation, z); child.addResult(operation, y);
     child.bindInputPort("z", z); child.bindInputPort("a", a); child.bindOutputPort("y", y);
     require(child.eraseValue(holeValue) && child.eraseOp(holeOp), "prefix fixture did not create source holes");
@@ -110,13 +119,13 @@ void prefixPreservesSourceStorage() {
     const auto topA = top.createValue(top.internSymbol("a"), 8, false);
     const auto topY = top.createValue(top.internSymbol("y"), 8, false);
     top.bindInputPort("z", topZ); top.bindInputPort("a", topA); top.bindOutputPort("y", topY);
-    const auto instance = top.createOperation(OperationKind::kInstance, top.internSymbol("u"));
+    const auto instance = top.createOperation(::wolvrix::lib::dialect::grh::op::instance, top.internSymbol("u"));
     top.addOperand(instance, topZ); top.addOperand(instance, topA); top.addResult(instance, topY);
     top.setAttr(instance, "moduleName", std::string("child"));
     top.setAttr(instance, "inputPortName", std::vector<std::string>{"z", "a"});
     top.setAttr(instance, "outputPortName", std::vector<std::string>{"y"});
-    const auto beforeValues = std::vector<grh::ValueId>(child.values().begin(), child.values().end());
-    const auto beforeOps = std::vector<grh::OperationId>(child.operations().begin(), child.operations().end());
+    const auto beforeValues = std::vector<::wolvrix::lib::core::ValueId>(child.values().begin(), child.values().end());
+    const auto beforeOps = std::vector<::wolvrix::lib::core::OperationId>(child.operations().begin(), child.operations().end());
     require(z.index > 1 && operation.index > 1 && !child.frozen(), "prefix source fixture was already dense/frozen");
     for (const std::size_t threads : {1, 4}) {
         // A move retains the original source IDs; cloning would compact the
@@ -124,15 +133,15 @@ void prefixPreservesSourceStorage() {
         ingest::IngestRequest request;
         request.pipeline = ingest::IngestPipeline::GrhPreFlatten;
         request.firrtl.lowerThreads = threads;
-        request.logLevel = wolvrix::lib::LogLevel::Off;
+        request.logLevel = wolvrix::lib::core::LogLevel::Off;
         input.prefixStages.clear();
         input = ingest::detail::completePipeline(std::move(input), request);
         require(input.success(), diagnostics(input));
         require(input.prefixStages.size() == 8, "production prefix did not run all stages");
         auto& source = *input.design->findGraph("child");
         require(!source.frozen() && !source.consumePreparedFlattenFreeze(), "production prefix compacted/prepared a raw source");
-        require(std::vector<grh::ValueId>(source.values().begin(), source.values().end()) == beforeValues &&
-                std::vector<grh::OperationId>(source.operations().begin(), source.operations().end()) == beforeOps,
+        require(std::vector<::wolvrix::lib::core::ValueId>(source.values().begin(), source.values().end()) == beforeValues &&
+                std::vector<::wolvrix::lib::core::OperationId>(source.operations().begin(), source.operations().end()) == beforeOps,
                 "production prefix remapped sparse source IDs");
         require(source.findValue("z") == z && source.findValue("a") == a && source.findValue("y") == y &&
                 source.findOperation("not") == operation,
@@ -211,7 +220,7 @@ circuit External :
     owners.insert(owners.end(), second.sourceOwners.begin(), second.sourceOwners.end());
     auto cloned = first.design->clone(); first = {}; second = {};
     require(!ingest::svSourceManager(owners), "multiple SV SourceManagers must not alias their buffer IDs");
-    tx::SessionStore session; pass(cloned, session, "hier-flatten");
+    ::wolvrix::lib::core::SessionStore session; pass(cloned, session, "hier-flatten");
     const auto& flattened = *cloned.findGraph("top");
     require(flattened.semanticTree(), "cloned mixed source lost its SemanticTree");
     require(std::any_of(flattened.operations().begin(), flattened.operations().end(), [&](const auto operation) {
@@ -227,7 +236,7 @@ circuit External :
     ingest::IngestResult cyclic;
     cyclic.design.emplace();
     auto& graph = cyclic.design->createGraph("cycle"); cyclic.design->markAsTop("cycle");
-    const auto call = graph.createOperation(OperationKind::kInstance);
+    const auto call = graph.createOperation(::wolvrix::lib::dialect::grh::op::instance);
     graph.setAttr(call, "moduleName", std::string("cycle"));
     graph.setAttr(call, "inputPortName", std::vector<std::string>{});
     graph.setAttr(call, "outputPortName", std::vector<std::string>{});
@@ -275,10 +284,10 @@ circuit top :
     hierarchical.sources = {{ingest::SourceLanguage::Firrtl, path, "fixture"}};
     hierarchical.tops = {"top"};
     explicitPrefix(hierarchical);
-    tx::SessionStore session; pass(*result.design, session, "hier-flatten");
+    ::wolvrix::lib::core::SessionStore session; pass(*result.design, session, "hier-flatten");
     const auto& graph = *result.design->findGraph("top");
     bool async = false;
-    for (const auto op : graph.operations()) if (grh::isRegisterWritePortKind(graph.opKind(op)))
+    for (const auto op : graph.operations()) if (::wolvrix::lib::dialect::grh::isRegisterWritePortKind(graph.opKind(op)))
         async |= std::get<std::vector<std::string>>(*graph.getOperation(op).attr("eventEdge")).size() == 2;
     require(async, "parent AsyncReset did not propagate through abstract child ports");
     grhsim_test::Oracle oracle(graph);
@@ -360,7 +369,7 @@ endmodule
         require(port != signature->ports.end() && port->sourceType == kind && !port->requiresTypeResolution,
             "external Reset signature ignored its parent constraints");
     }
-    tx::SessionStore session; pass(*result.design, session, "hier-flatten");
+    ::wolvrix::lib::core::SessionStore session; pass(*result.design, session, "hier-flatten");
     grhsim_test::Oracle oracle(*result.design->findGraph("top"));
     oracle.eval({{"clk", 0}, {"rst", 0}, {"arst", 0}, {"d", 99}});
     oracle.eval({{"clk", 1}});
@@ -409,7 +418,7 @@ circuit top :
     connect z, wide.y
 )FIR";
     auto result = read(path); require(result.success(), diagnostics(result));
-    tx::SessionStore session; pass(*result.design, session, "hier-flatten");
+    ::wolvrix::lib::core::SessionStore session; pass(*result.design, session, "hier-flatten");
     const auto& graph = *result.design->findGraph("top");
     Oracle oracle(graph);
     for (unsigned value = 0; value < 256; ++value) {
@@ -446,7 +455,7 @@ circuit top :
     request.sources = {{ingest::SourceLanguage::Firrtl, path, "fixture"}};
     request.tops = {"top"};
     explicitPrefix(request);
-    tx::SessionStore session;
+    ::wolvrix::lib::core::SessionStore session;
     pass(*result.design, session, "hier-flatten");
     pass(*result.design, session, "comb-loop-elim", {"-fail-on-true-loop"});
     Oracle oracle(*result.design->findGraph("top"));
@@ -475,7 +484,7 @@ circuit top :
 )FIR";
     std::ofstream(path) << source;
     auto result = read(path); require(result.success(), diagnostics(result));
-    tx::SessionStore session; pass(*result.design, session, "hier-flatten");
+    ::wolvrix::lib::core::SessionStore session; pass(*result.design, session, "hier-flatten");
     Oracle oracle(*result.design->findGraph("top"));
     for (unsigned sel = 0; sel < 2; ++sel) for (unsigned choose = 0; choose < 2; ++choose)
         for (unsigned a = 0; a < 256; ++a)
@@ -545,7 +554,7 @@ assign plainY_1_1 = plain_0_0 ^ 8'h80;
 endmodule
 )SV";
     std::ofstream(sv) << implementation;
-    ingest::IngestRequest request; request.logLevel = wolvrix::lib::LogLevel::Off;
+    ingest::IngestRequest request; request.logLevel = wolvrix::lib::core::LogLevel::Off;
     request.sources = {{ingest::SourceLanguage::Firrtl, fir, "fir"}, {ingest::SourceLanguage::SystemVerilog, sv, "sv"}};
     auto scanRequest = request; scanRequest.sources.pop_back();
     const auto scan = ingest::scanInterfaces(scanRequest);
@@ -564,20 +573,20 @@ endmodule
         const auto& graph = *result.design->findGraph(name);
         if (!graph.metadata("ingest.link.kind")) continue;
         if (graph.inputPortValue("r__DOT__enable")) {
-            require(graph.metadata("ingest.link.implementationModule") == grh::AttributeValue(std::string("single")),
+            require(graph.metadata("ingest.link.implementationModule") == ::wolvrix::lib::core::AttributeValue(std::string("single")),
                 "ABI adapter lost its actual SV implementation module");
-            require(graph.metadata("ingest.link.sourceModule") == grh::AttributeValue(std::string("Single")),
+            require(graph.metadata("ingest.link.sourceModule") == ::wolvrix::lib::core::AttributeValue(std::string("Single")),
                 "ABI adapter lost its original FIRRTL external module");
             require(std::ranges::equal(graph.valueShape(graph.inputPortValue("r__DOT__enable")), single.shape),
                 "scalarized binding erased the singleton array shape");
             ++adapters;
         }
         if (graph.inputPortValue("io__DOT__data")) {
-            require(graph.metadata("ingest.link.implementationModule") == grh::AttributeValue(std::string("nested")),
+            require(graph.metadata("ingest.link.implementationModule") == ::wolvrix::lib::core::AttributeValue(std::string("nested")),
                 "nested ABI adapter lost its actual implementation module");
             require(std::ranges::equal(graph.valueShape(graph.inputPortValue("io__DOT__data")), nested.shape),
                 "scalarized binding erased the multidimensional array shape");
-            require(count(graph, OperationKind::kSliceArray) && count(graph, OperationKind::kArrayCreate),
+            require(count(graph, ::wolvrix::lib::dialect::grh::op::sliceArray) && count(graph, ::wolvrix::lib::dialect::grh::op::arrayCreate),
                 "scalarized boundary lacks array extraction/reassembly");
             ++adapters;
         }
@@ -618,7 +627,7 @@ circuit Collision :
     require(!badCollision.success() && !badCollision.design && diagnostics(badCollision).find("duplicate or wrong-direction") != std::string::npos,
         "scalar array element and named port shared an implementation port");
     std::ofstream(sv) << implementation;
-    tx::SessionStore session; pass(*result.design, session, "hier-flatten");
+    ::wolvrix::lib::core::SessionStore session; pass(*result.design, session, "hier-flatten");
     generate(*result.design, output / "scalarized-abi", R"CPP(#include "model/grhsim_top.hpp"
 #include <cassert>
 int main(){GrhSIM_top m;m.init();for(unsigned a=0;a<256;++a)for(unsigned b:{0U,1U,3U,17U,128U,255U}){
@@ -631,15 +640,15 @@ assert(m.nestedData==nested);assert(m.plainData==plain);}}
 void semanticAbi() {
     const auto fixtures = std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR);
     ingest::IngestRequest request;
-    request.logLevel = wolvrix::lib::LogLevel::Off;
+    request.logLevel = wolvrix::lib::core::LogLevel::Off;
     request.firrtl.nodeAnnotations = true;
     request.sources = {{ingest::SourceLanguage::Firrtl, fixtures / "f28-abi-ports.fir", "f28-abi"},
                        {ingest::SourceLanguage::SystemVerilog, fixtures / "f28-abi-ports.sv", "f28-sv"}};
     auto result = ingest::readSources(request);
     require(result.success(), diagnostics(result));
-    const auto nodeNamed = [](const grh::Graph& graph, std::string_view name) {
+    const auto nodeNamed = [](const ::wolvrix::lib::core::Graph& graph, std::string_view name) {
         require(graph.semanticTree(), "ABI graph has no SemanticTree");
-        grh::SemanticId found = 0;
+        ::wolvrix::lib::core::SemanticId found = 0;
         for (const auto id : graph.semanticTree()->nodeIds()) {
             if (graph.semanticTree()->qualifiedName(id) != name) continue;
             require(!found, "ABI boundary Node was duplicated");
@@ -648,21 +657,21 @@ void semanticAbi() {
         require(found, "missing ABI boundary Node: " + std::string(name));
         return found;
     };
-    const auto roundtrip = [](const grh::Design& design) {
-        wolvrix::lib::store::StoreOptions options;
-        options.jsonMode = wolvrix::lib::store::JsonPrintMode::PrettyCompact;
+    const auto roundtrip = [](const ::wolvrix::lib::core::Design& design) {
+        wolvrix::lib::core::StoreOptions options;
+        options.jsonMode = wolvrix::lib::core::JsonPrintMode::PrettyCompact;
         options.emitSourceLocations = true;
-        wolvrix::lib::store::StoreJson store;
+        wolvrix::lib::core::StoreJson store;
         const auto json = store.storeToString(design, options);
         require(json.has_value(), "ABI SemanticTree store failed");
-        auto restored = grh::Design::fromJsonString(*json);
+        auto restored = ::wolvrix::lib::core::Design::fromJsonString(*json);
         const auto second = store.storeToString(restored, options);
         require(second && *second == *json, "ABI SemanticTree v5 roundtrip changed references");
         return restored;
     };
     std::size_t adapters = 0, implementations = 0;
     for (const auto& [name, graph] : result.design->graphs()) {
-        if (graph->metadata("ingest.sourceModule") == grh::AttributeValue(std::string("F28ScalarImplementation"))) {
+        if (graph->metadata("ingest.sourceModule") == ::wolvrix::lib::core::AttributeValue(std::string("F28ScalarImplementation"))) {
             ++implementations;
             require(!graph->semanticTree(), "SV implementation acquired a FIRRTL SemanticTree");
             for (const auto operation : graph->operations())
@@ -670,7 +679,7 @@ void semanticAbi() {
             for (const auto value : graph->values())
                 require(graph->valueSemanticIds(value).empty(), "SV implementation value acquired FIRRTL anchors");
         }
-        if (graph->metadata("ingest.link.kind") != grh::AttributeValue(std::string("adapter"))) continue;
+        if (graph->metadata("ingest.link.kind") != ::wolvrix::lib::core::AttributeValue(std::string("adapter"))) continue;
         ++adapters;
         require(graph->validateSemanticTree().empty() && graph->semanticTree()->size() == 4,
                 "ABI adapter does not have exactly its declared FIRRTL port Nodes");
@@ -679,13 +688,13 @@ void semanticAbi() {
         require(names && nodes && std::get<std::vector<std::string>>(*names).size() == 4 &&
                 std::get<std::vector<int64_t>>(*nodes).size() == 4,
                 "ABI formal map omitted an elided endpoint");
-        std::map<std::string, grh::SemanticId> byPort;
+        std::map<std::string, ::wolvrix::lib::core::SemanticId> byPort;
         for (std::size_t i = 0; i < 4; ++i)
             byPort.emplace(std::get<std::vector<std::string>>(*names)[i],
-                           static_cast<grh::SemanticId>(std::get<std::vector<int64_t>>(*nodes)[i]));
+                           static_cast<::wolvrix::lib::core::SemanticId>(std::get<std::vector<int64_t>>(*nodes)[i]));
         for (const auto& port : {"r__DOT__data", "r__DOT__reply"}) {
             const auto value = graph->findValue(port);
-            require(value.valid() && graph->semanticNodeAnchors(byPort.at(port)) == std::vector<grh::ValueId>{value},
+            require(value.valid() && graph->semanticNodeAnchors(byPort.at(port)) == std::vector<::wolvrix::lib::core::ValueId>{value},
                     "ABI Node anchor is not exactly the actual FIRRTL formal value");
         }
         for (const auto& port : {"ignored", "empty"})
@@ -695,15 +704,15 @@ void semanticAbi() {
         for (const auto value : graph->values())
             if (value != graph->findValue("r__DOT__data") && value != graph->findValue("r__DOT__reply"))
                 require(graph->valueSemanticIds(value).empty(), "ABI internal physical value became a formal anchor");
-        require(count(*graph, OperationKind::kConstant) == 1 && count(*graph, OperationKind::kSliceArray) == 1 &&
-                count(*graph, OperationKind::kArrayCreate) == 1 && count(*graph, OperationKind::kAssign) == 2,
+        require(count(*graph, ::wolvrix::lib::dialect::grh::op::constant) == 1 && count(*graph, ::wolvrix::lib::dialect::grh::op::sliceArray) == 1 &&
+                count(*graph, ::wolvrix::lib::dialect::grh::op::arrayCreate) == 1 && count(*graph, ::wolvrix::lib::dialect::grh::op::assign) == 2,
                 "ABI fixture does not exercise singleton split/reassembly and both signed views");
         for (const auto operation : graph->operations()) {
             const auto owners = graph->opSemanticIds(operation);
             const auto source = graph->opSrcLoc(operation);
             require(!owners.empty() && source && source->line && source->pass == "ingest-firrtl-abi",
                     "ABI helper/transport lacks native membership or source location");
-            if (graph->opKind(operation) == OperationKind::kInstance)
+            if (graph->opKind(operation) == ::wolvrix::lib::dialect::grh::op::instance)
                 require(owners.size() == 2 &&
                         std::find(owners.begin(), owners.end(), byPort.at("r__DOT__data")) != owners.end() &&
                         std::find(owners.begin(), owners.end(), byPort.at("r__DOT__reply")) != owners.end(),
@@ -726,7 +735,7 @@ void semanticAbi() {
         const auto& top = *design.findGraph("F28AbiPorts");
         require(top.validateSemanticTree().empty() && top.semanticTree()->isFlat() && top.semanticTree()->size() == 16,
                 "ABI flatten duplicated placeholders or retained wrapper-only Nodes");
-        std::unordered_set<grh::SemanticId> endpoints;
+        std::unordered_set<::wolvrix::lib::core::SemanticId> endpoints;
         for (const auto& instance : {"first", "second", "third"}) {
             for (const auto& port : {"r.data", "r.reply", "ignored", "empty"}) {
                 const auto node = nodeNamed(top, std::string(instance) + "." + port);
@@ -758,7 +767,7 @@ void semanticAbi() {
         require(externalNodes.has_value(), "ABI flatten lost the exact external port IDs");
         const auto& portIds = std::get<std::vector<int64_t>>(*externalNodes);
         require(portIds.size() == endpoints.size() && std::ranges::all_of(portIds, [&](const auto id) {
-                    return endpoints.contains(static_cast<grh::SemanticId>(id));
+                    return endpoints.contains(static_cast<::wolvrix::lib::core::SemanticId>(id));
                 }) && std::unordered_set<int64_t>(portIds.begin(), portIds.end()).size() == endpoints.size(),
                 "ABI flatten failed to relocate external port identities to distinct actual endpoints");
         require(external && modules && lines && std::get<std::vector<std::string>>(*external).size() == 3 &&
@@ -796,7 +805,7 @@ circuit F28EmptyAbi :
     require(emptyResult.success(), diagnostics(emptyResult));
     bool emptyAdapter = false;
     for (const auto& [name, graph] : emptyResult.design->graphs()) {
-        if (graph->metadata("ingest.link.kind") != grh::AttributeValue(std::string("adapter"))) continue;
+        if (graph->metadata("ingest.link.kind") != ::wolvrix::lib::core::AttributeValue(std::string("adapter"))) continue;
         emptyAdapter = true;
         require(graph->validateSemanticTree().empty() && graph->semanticTree()->size() == 2,
                 "entirely elided ABI lost its declared Nodes");
@@ -804,7 +813,7 @@ circuit F28EmptyAbi :
             require(graph->semanticNodeOperations(node).empty() && graph->semanticNodeAnchors(node).empty(),
                     "entirely elided ABI fabricated a physical member");
         for (const auto operation : graph->operations())
-            require(graph->opKind(operation) == OperationKind::kInstance && graph->opSemanticIds(operation).empty(),
+            require(graph->opKind(operation) == ::wolvrix::lib::dialect::grh::op::instance && graph->opSemanticIds(operation).empty(),
                     "entirely elided ABI fabricated transport membership");
     }
     require(emptyAdapter, "entirely elided ABI did not produce its adapter");
@@ -839,7 +848,7 @@ void parallelSvPublication(const std::filesystem::path& output) {
     source << "module top(input [7:0] a,output [127:0] y);\n";
     for (unsigned i = 0; i < 16; ++i) source << "child" << i << " u" << i << "(a,y[" << i * 8 << "+:8]);\n";
     source << "endmodule\n"; source.close();
-    ingest::IngestRequest request; request.tops = {"top"}; request.logLevel = wolvrix::lib::LogLevel::Off;
+    ingest::IngestRequest request; request.tops = {"top"}; request.logLevel = wolvrix::lib::core::LogLevel::Off;
     request.sources = {{ingest::SourceLanguage::SystemVerilog, path, "sv"}};
     const auto snapshot = [](const ingest::IngestDiagnostic& entry) {
         const ingest::SourcePosition empty;
@@ -856,7 +865,7 @@ void parallelSvPublication(const std::filesystem::path& output) {
         require(!parsed.diagnostics.empty(), "parallel SV fixture did not exercise diagnostics");
         std::vector<decltype(snapshot(ingest::IngestDiagnostic{}))> actualDiagnostics;
         for (const auto& entry : parsed.diagnostics) actualDiagnostics.push_back(snapshot(entry));
-        wolvrix::lib::store::StoreJson store;
+        wolvrix::lib::core::StoreJson store;
         auto json = store.storeToString(*parsed.design); require(json.has_value(), "parallel SV graph store failed");
         if (!run) { expectedJson = *json; expectedDiagnostics = actualDiagnostics; }
         require(*json == *expectedJson && actualDiagnostics == expectedDiagnostics,
@@ -890,7 +899,7 @@ circuit top :
 )FIR";
     auto result = read(path); require(result.success(), diagnostics(result));
     require(result.design->graphs().size()==2, "hierarchy dependency was not lowered");
-    tx::SessionStore session; pass(*result.design, session, "hier-flatten");
+    ::wolvrix::lib::core::SessionStore session; pass(*result.design, session, "hier-flatten");
     const auto& flattened = *result.design->findGraph("top");
     require(flattened.semanticTree(), "hierarchy lost its SemanticTree");
     require(std::any_of(flattened.operations().begin(), flattened.operations().end(), [&](const auto operation) {
@@ -929,12 +938,12 @@ module svtop(input logic [7:0] a, output logic [7:0] y);
     top child(.a(a), .y(y));
 endmodule
 )SV";
-    ingest::IngestRequest good; good.logLevel = wolvrix::lib::LogLevel::Off; good.tops = {"top"};
+    ingest::IngestRequest good; good.logLevel = wolvrix::lib::core::LogLevel::Off; good.tops = {"top"};
     good.sources = {{ingest::SourceLanguage::Firrtl, mixedPath, "fir"}, {ingest::SourceLanguage::SystemVerilog, svPath, "sv"}};
     {
         auto queued = good;
         queued.firrtl.lowerThreads = 4;
-        queued.logLevel = wolvrix::lib::LogLevel::Info;
+        queued.logLevel = wolvrix::lib::core::LogLevel::Info;
         std::size_t batches = 0;
         queued.logSink = [&](const auto& event) {
             if (event.message.starts_with("parallel FIRRTL lowering threads=")) ++batches;
@@ -961,14 +970,14 @@ circuit actual :
     crossSourceBinding.implementation = {ingest::SourceLanguage::Firrtl, "other", "actual", {}};
     crossSourceRequest.externalBindings.push_back(crossSourceBinding);
     auto crossSource = ingest::readSources(crossSourceRequest); require(crossSource.success(), diagnostics(crossSource));
-    tx::SessionStore crossSourceSession; pass(*crossSource.design, crossSourceSession, "hier-flatten");
+    ::wolvrix::lib::core::SessionStore crossSourceSession; pass(*crossSource.design, crossSourceSession, "hier-flatten");
     generate(*crossSource.design, output / "cross-source", driver);
     for (const std::string top : {"top", "svtop"}) {
-        ingest::IngestRequest request; request.logLevel = wolvrix::lib::LogLevel::Off; request.tops = {top};
+        ingest::IngestRequest request; request.logLevel = wolvrix::lib::core::LogLevel::Off; request.tops = {top};
         request.sources = {{ingest::SourceLanguage::Firrtl, mixedPath, "fir"}, {ingest::SourceLanguage::SystemVerilog, svPath, "sv"}};
         auto mixed = ingest::readSources(request); require(mixed.success(), diagnostics(mixed));
         require(mixed.sourceOwners.size()>=2, "mixed request lost source owners");
-        tx::SessionStore mixedSession; pass(*mixed.design, mixedSession, "hier-flatten");
+        ::wolvrix::lib::core::SessionStore mixedSession; pass(*mixed.design, mixedSession, "hier-flatten");
         if (mixed.design->topGraphs().front() != "top") {
             const auto name = mixed.design->topGraphs().front();
             // The fixture generator has a fixed model basename.
@@ -1012,14 +1021,14 @@ circuit top :
     assign y = a + N;
 endmodule
 )SV";
-    ingest::IngestRequest parameterRequest; parameterRequest.logLevel = wolvrix::lib::LogLevel::Off;
+    ingest::IngestRequest parameterRequest; parameterRequest.logLevel = wolvrix::lib::core::LogLevel::Off;
     parameterRequest.sources = {{ingest::SourceLanguage::Firrtl, parameterPath, "fir"}, {ingest::SourceLanguage::SystemVerilog, parameterSv, "sv"}};
     auto parameters = ingest::readSources(parameterRequest); require(parameters.success(), diagnostics(parameters));
     unsigned implementations = 0;
     for (const auto& name : parameters.design->graphOrder())
-        if (parameters.design->findGraph(name)->metadata("ingest.sourceModule") == grh::AttributeValue(std::string("adder"))) ++implementations;
+        if (parameters.design->findGraph(name)->metadata("ingest.sourceModule") == ::wolvrix::lib::core::AttributeValue(std::string("adder"))) ++implementations;
     require(implementations==2, "typed parameter specialization was merged or duplicated");
-    tx::SessionStore parameterSession; pass(*parameters.design, parameterSession, "hier-flatten");
+    ::wolvrix::lib::core::SessionStore parameterSession; pass(*parameters.design, parameterSession, "hier-flatten");
     generate(*parameters.design, output / "parameters", R"CPP(#include "model/grhsim_top.hpp"
 #include <cassert>
 int main(){GrhSIM_top m;m.init();for(unsigned a=0;a<256;++a){m.a=a;m.eval();assert(m.y==((a+3)&255));assert(m.z==((a+9)&255));}}
@@ -1068,7 +1077,7 @@ module arrays(input logic [7:0] a[0:0][0:1], output logic [7:0] y[0:0][0:1]);
 assign y[0][0] = a[0][1]; assign y[0][1] = a[0][0];
 endmodule
 )SV";
-    ingest::IngestRequest abiRequest; abiRequest.logLevel = wolvrix::lib::LogLevel::Off;
+    ingest::IngestRequest abiRequest; abiRequest.logLevel = wolvrix::lib::core::LogLevel::Off;
     abiRequest.sources = {{ingest::SourceLanguage::Firrtl, abiFir, "fir"}, {ingest::SourceLanguage::SystemVerilog, abiSv, "sv"}};
     auto abi = ingest::readSources(abiRequest); require(abi.success(), diagnostics(abi));
     const auto conflictingShape = output / "conflicting-shape.sv";
@@ -1084,9 +1093,9 @@ endmodule
     require(!shapeFailure.success() && !shapeFailure.design &&
         diagnostics(shapeFailure).find("incompatible boundary ABI") != std::string::npos,
         "equal-width incompatible array shapes were accepted: " + diagnostics(shapeFailure));
-    wolvrix::lib::store::StoreJson abiStore;
+    wolvrix::lib::core::StoreJson abiStore;
     std::ofstream(output / "abi-linked.json") << *abiStore.storeToString(*abi.design);
-    tx::SessionStore abiSession; pass(*abi.design, abiSession, "hier-flatten");
+    ::wolvrix::lib::core::SessionStore abiSession; pass(*abi.design, abiSession, "hier-flatten");
     generate(*abi.design, output / "abi", R"CPP(#include "model/grhsim_top.hpp"
 #include <cassert>
 int main(){GrhSIM_top m;m.init();for(unsigned a=0;a<256;++a){for(unsigned b:{0U,1U,127U,255U}){m.a=a;m.b=b;m.eval();assert((m.flat&255)==(a^165));assert(m.aggregate==((a<<8)|b));assert(m.array==((a<<8)|b));}}}
@@ -1116,12 +1125,12 @@ circuit top :
         if (kind == "path") record += "PathAnno\",\"target\":\"~|External\",\"path\":\"resources/implementation.sv\"}";
         if (kind == "resource") record += "ResourceAnno\",\"target\":\"~|External\",\"resourceId\":\"/implementation.sv\"}";
         std::ofstream(annotation) << '[' << record << (kind == "inline" ? "," + record : "") << ']';
-        ingest::IngestRequest request; request.logLevel = wolvrix::lib::LogLevel::Off; request.inputRoot = output;
+        ingest::IngestRequest request; request.logLevel = wolvrix::lib::core::LogLevel::Off; request.inputRoot = output;
         request.sources = {{ingest::SourceLanguage::Firrtl, sourceFir, "fir"}};
         request.firrtl.annotationFiles = {annotation.string()}; request.firrtl.resourceRoots = {"resources"};
         auto parsed = ingest::readSources(request); require(parsed.success(), diagnostics(parsed));
         auto repeated = ingest::readSources(request); require(repeated.success(), diagnostics(repeated));
-        wolvrix::lib::store::StoreJson identityStore;
+        wolvrix::lib::core::StoreJson identityStore;
         const auto originalJson = identityStore.storeToString(*parsed.design);
         const auto repeatedJson = identityStore.storeToString(*repeated.design);
         require(originalJson && repeatedJson && *originalJson == *repeatedJson,
@@ -1129,7 +1138,7 @@ circuit top :
         require(originalJson->find("transactions/") == std::string::npos,
                 "published mixed graph retained a request-local source path");
         require(std::any_of(parsed.dependencies.begin(), parsed.dependencies.end(), [](const auto& entry){return entry.starts_with("annotation:");}), "missing sidecar dependency");
-        tx::SessionStore session; pass(*parsed.design, session, "hier-flatten");
+        ::wolvrix::lib::core::SessionStore session; pass(*parsed.design, session, "hier-flatten");
         generate(*parsed.design, output / kind, driver);
     }
     const auto macroFir = output / "macro.fir";
@@ -1157,7 +1166,7 @@ module macro_impl #(parameter int W=4, N=1, parameter string LABEL="", parameter
 assign y = (a + N + int'(SCALE) + (LABEL == "eight" ? 0 : 1)) ^ 8'd85;
 endmodule
 )SV";
-    ingest::IngestRequest macroRequest; macroRequest.logLevel = wolvrix::lib::LogLevel::Off;
+    ingest::IngestRequest macroRequest; macroRequest.logLevel = wolvrix::lib::core::LogLevel::Off;
     macroRequest.sources = {{ingest::SourceLanguage::Firrtl,macroFir,"fir"},{ingest::SourceLanguage::SystemVerilog,macroSv,"sv"}};
     macroRequest.slangArgs = {"-I"+output.string(), "-DINCREMENT=2"};
     ingest::ExternalBinding macroBinding; macroBinding.moduleName = "External";
@@ -1166,7 +1175,7 @@ endmodule
     macroRequest.externalBindings = {macroBinding};
     auto macro = ingest::readSources(macroRequest); require(macro.success(), diagnostics(macro));
     require(std::any_of(macro.dependencies.begin(),macro.dependencies.end(),[](const auto& dep){return dep.find("constants.svh")!=std::string::npos;}), "include dependency missing");
-    tx::SessionStore macroSession; pass(*macro.design, macroSession, "hier-flatten");
+    ::wolvrix::lib::core::SessionStore macroSession; pass(*macro.design, macroSession, "hier-flatten");
     generate(*macro.design, output / "macro", driver);
     const auto dpiFir = output / "dpi.fir";
     std::ofstream(dpiFir) << R"FIR(FIRRTL version 6.0.0
@@ -1191,11 +1200,11 @@ module dpi_impl(input logic clk,input logic [7:0] a,output byte unsigned y);
 always @(posedge clk) ingest_capture(a,y);
 endmodule
 )SV";
-    ingest::IngestRequest dpiRequest; dpiRequest.logLevel = wolvrix::lib::LogLevel::Off;
+    ingest::IngestRequest dpiRequest; dpiRequest.logLevel = wolvrix::lib::core::LogLevel::Off;
     dpiRequest.sources = {{ingest::SourceLanguage::Firrtl,dpiFir,"fir"},{ingest::SourceLanguage::SystemVerilog,dpiSv,"sv"}};
     auto dpi = ingest::readSources(dpiRequest); require(dpi.success(), diagnostics(dpi));
-    tx::SessionStore dpiSession; pass(*dpi.design,dpiSession,"hier-flatten");
-    require(count(*dpi.design->findGraph("top"),OperationKind::kDpicCall)==1,"external implementation lost DPI effect");
+    ::wolvrix::lib::core::SessionStore dpiSession; pass(*dpi.design,dpiSession,"hier-flatten");
+    require(count(*dpi.design->findGraph("top"),::wolvrix::lib::dialect::grh::op::dpicCall)==1,"external implementation lost DPI effect");
     generate(*dpi.design,output / "dpi",R"CPP(#include "model/grhsim_top.hpp"
 #include <cassert>
 static unsigned calls;

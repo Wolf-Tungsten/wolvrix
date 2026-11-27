@@ -9,14 +9,14 @@ using PartitionKey = std::vector<std::string>;
 
 struct SinkGroup {
     PartitionKey partitionKey;
-    grh::ValueId fire; // Empty for level-sensitive writers.
-    std::vector<grh::ValueId> guards;
+    core::ValueId fire; // Empty for level-sensitive writers.
+    std::vector<core::ValueId> guards;
     friend bool operator==(const SinkGroup&, const SinkGroup&) = default;
 };
 
 struct SinkRun {
     PartitionKey partitionKey;
-    std::vector<grh::OperationId> orderedWriters;
+    std::vector<core::OperationId> orderedWriters;
     // Sorted unique direct dependencies in SinkSchedule's topological DAG.
     // These are roots of the complete prerequisite closure, not the closure.
     std::vector<uint32_t> directNonsinkRoots;
@@ -24,7 +24,7 @@ struct SinkRun {
 };
 
 struct SinkSchedule {
-    DesignStamp stamp;
+    core::DesignStamp stamp;
     uint64_t partitionConfigHash = 0;
     bool complete = false;
     // Each logical leaf key is stored once. The CSR row for ordinal i holds
@@ -41,9 +41,9 @@ struct SinkSchedule {
 // Results retain the schedule's complete topological leaf order.
 std::vector<uint32_t> requiredNonsinkOrdinals(const SinkSchedule& schedule, const SinkRun& run);
 std::vector<PartitionKey> requiredNonsinkKeys(const SinkSchedule& schedule, const SinkRun& run);
-std::string sinkScheduleKey(const grh::Graph& graph);
-const SinkSchedule& requireSinkSchedule(const SessionStore* session, const grh::Graph& graph);
-std::string verifySinkSchedule(const grh::Graph& graph, const SinkSchedule& schedule);
+std::string sinkScheduleKey(const core::Graph& graph);
+const SinkSchedule& requireSinkSchedule(const core::SessionStore* session, const core::Graph& graph);
+std::string verifySinkSchedule(const core::Graph& graph, const SinkSchedule& schedule);
 
 }
 #endif

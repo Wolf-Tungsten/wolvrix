@@ -19,11 +19,10 @@ struct PartitionNonsinkOptions {
     std::string report;
 };
 
-class PartitionNonsinkPass final : public Pass {
+class PartitionNonsinkPass final : public core::Pass {
 public:
     explicit PartitionNonsinkPass(PartitionNonsinkOptions options = {});
-    bool supportsDialect(std::string_view dialect) const noexcept override;
-    PassResult run() override;
+    core::PassResult run() override;
 private:
     PartitionNonsinkOptions options_;
 };

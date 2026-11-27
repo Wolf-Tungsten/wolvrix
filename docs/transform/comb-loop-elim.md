@@ -43,7 +43,7 @@ At a high level, the pass:
 
 1. builds a dependency graph over values
 2. runs Tarjan SCC detection
-3. treats constants, register read ports (including `kRegisterReadArrayPort`), latch read ports, and DPI-C calls as boundaries
+3. treats constants, register read ports (including `grh.registerReadArrayPort`), latch read ports, and DPI-C calls as boundaries
 4. performs a finer-grained bit-range analysis for possible false loops
 
 If the apparent loop is only caused by non-overlapping bit usage, the pass can split values and repair it. That is considered a false loop.
@@ -54,11 +54,11 @@ Array values (values with a non-empty `shape`) participate in loops like any
 other value: shape is a pure structural view, so the bit-range machinery works
 on the flattened bits. The array-specific rules are:
 
-- `kSliceArray` with constant in-bounds indices is analyzed exactly: the
+- `grh.sliceArray` with constant in-bounds indices is analyzed exactly: the
   selected element/sub-array maps to a row-major bit range of the base value,
   so cross-element false loops such as `a[i] -> b[i] -> a[j]` (with disjoint
   elements) are classified and repaired like scalar bit-slice false loops.
-- `kSliceArray` with a dynamic (or out-of-bounds) index is modeled
+- `grh.sliceArray` with a dynamic (or out-of-bounds) index is modeled
   conservatively: the read may touch **any** element, so the base array
   collapses to a single whole-array interval in the range analysis. A loop
   that still shows a range-level cycle under this model is reported as
@@ -75,12 +75,12 @@ Fragmentation details:
   element boundaries of arrays simply become cut points
 - a fragment that still covers a shaped value as a whole keeps the array
   shape, and reassembled full-view values inherit the original shape, so
-  downstream `kSliceArray` users and port bindings stay verifier-legal
+  downstream `grh.sliceArray` users and port bindings stay verifier-legal
 - `max-fragments-per-value` (default 4096) bounds fragmentation; a loop that
   would exceed the cap is left intact and reported unresolved
   (`frag-capped=N` in the stats line)
 - `-no-array-fragmentation` restores the pre-stage-05 behavior (any
-  `kSliceArray` aborts the loop analysis as incomplete);
+  `grh.sliceArray` aborts the loop analysis as incomplete);
   `-no-fix-dynamic-array-loops` keeps the analysis but never rewrites loops
   that contain a dynamic array read
 
@@ -90,7 +90,7 @@ reported as a true loop per `-fail-on-true-loop`.
 
 ## Ordered Array Updates (F30)
 
-`kCombArrayUpdate(base, enable, indices..., data, ...) {indexCounts=[...]}` is a
+`grh.combArrayUpdate(base, enable, indices..., data, ...) {indexCounts=[...]}` is a
 pure combinational value. Each group selects an array prefix, writes its scalar
 element or suffix subarray when enabled, and leaves other elements unchanged.
 Groups run in operand order; a later enabled group overwrites an earlier one.
@@ -120,7 +120,7 @@ endpoints. It uses `enable & (index == coordinate)` and ordinary four-state mux
 semantics, retaining X/Z uncertainty and ordered overwrite behavior. It never
 implements these writes with packed whole-array shifts and masks.
 
-Acyclic updates retain their original `kCombArrayUpdate`. SCC projection cuts at
+Acyclic updates retain their original `grh.combArrayUpdate`. SCC projection cuts at
 update region boundaries; a suffix subarray with a common select stays one
 region instead of being expanded into individual scalar leaves. The existing
 `max-fragments-per-value` cap also bounds these projected regions and is checked
@@ -141,16 +141,16 @@ The pass now repairs false loops in two stages:
 
 The first stage handles slice-like entrances in an already identified false loop:
 
-- `kSliceStatic`
-- `kSliceDynamic` with a constant index
-- `kSliceArray` with in-bounds constant indices
-- retarget through `kAssign`
-- retarget through `kConcat`
+- `grh.sliceStatic`
+- `grh.sliceDynamic` with a constant index
+- `grh.sliceArray` with in-bounds constant indices
+- retarget through `grh.assign`
+- retarget through `grh.concat`
 
 When the selected slice fully covers a concat operand, the pass can rewrite:
 
-- to `kAssign` if the whole operand is selected
-- to `kSliceStatic` if only part of the operand is selected
+- to `grh.assign` if the whole operand is selected
+- to `grh.sliceStatic` if only part of the operand is selected
 
 For static and dynamic bit slices, retargeting rejects a concat operand that
 already depends on the result. A constant array read may select such an operand:
@@ -158,10 +158,10 @@ the dependency was already present through the concat, so selecting the same
 element directly does not add one. A direct self-assignment is still rejected.
 
 For example, if `a` has shape `[2]` and contains two 6-bit elements,
-`a = concat(hi, lo)`, then `kSliceArray(a, 1)` selects bits `[11:6]` and can
-become `kAssign(hi)`. If an intervening `kAssign` connects `a` to a flat
+`a = concat(hi, lo)`, then `grh.sliceArray(a, 1)` selects bits `[11:6]` and can
+become `grh.assign(hi)`. If an intervening `grh.assign` connects `a` to a flat
 12-bit value without the same shape, the array read keeps `a` as its base and
-becomes `kSliceStatic(a, 6, 11)` inside this false-loop repair. This local
+becomes `grh.sliceStatic(a, 6, 11)` inside this false-loop repair. This local
 fallback does not change dynamic array reads or normalize constant array
 reads elsewhere in the graph.
 
@@ -522,8 +522,8 @@ This is mainly for later inspection or debugging. The primary output of the pass
 | `-fix-false-loops` / `-no-fix-false-loops` | true | whether to repair resolvable false loops |
 | `-max-fix-iterations` | `100` | maximum repair iterations |
 | `-fail-on-true-loop` | false | treat true loops as pass failure |
-| `-enable-array-fragmentation` / `-no-array-fragmentation` | true | array-aware loop analysis (`kSliceArray`); off restores the legacy "uncertain" behavior |
-| `-fix-dynamic-array-loops` / `-no-fix-dynamic-array-loops` | true | attempt whole-fragment repair of loops containing a dynamic-index `kSliceArray`; off reports them as undecidable |
+| `-enable-array-fragmentation` / `-no-array-fragmentation` | true | array-aware loop analysis (`grh.sliceArray`); off restores the legacy "uncertain" behavior |
+| `-fix-dynamic-array-loops` / `-no-fix-dynamic-array-loops` | true | attempt whole-fragment repair of loops containing a dynamic-index `grh.sliceArray`; off reports them as undecidable |
 | `-max-fragments-per-value` | `4096` | fragment cap per value while splitting; `0` means unlimited; capped loops are left intact |
 | `-output-key` | empty | session key for an explicit loop report |
 | `-fragment-map-path` | empty | export original-value to fragment mappings as JSON |

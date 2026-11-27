@@ -11,15 +11,15 @@ namespace wolvrix::lib::transform
     // (ExpandSubaccesses). Three patterns are folded per rank-1 array register:
     //
     //   read mux tree:   idx==c0 ? arr[c0] : (idx==c1 ? arr[c1] : ... arr[cN-1])
-    //                    -> kRegisterReadArrayPort(arr, idx)   (full coverage)
+    //                    -> grh.registerReadArrayPort(arr, idx)   (full coverage)
     //   write decoder:   per-entry writes arr[e] <= (hitP ? dP : ... : arr[e])
     //                    with hitI = enI & (ptrI == e)
-    //                    -> one kRegisterWriteArrayPort(enI, ptrI, dI) per source
+    //                    -> one grh.registerWriteArrayPort(enI, ptrI, dI) per source
     //                    (priority = chain nesting order, op declaration order),
-    //                    const-default tails become a low-priority kRegisterFillPort
+    //                    const-default tails become a low-priority grh.registerFillPort
     //                    and uniform const reset writes a top-priority fill.
-    //   padded read:     kSliceArray(concat(replicate(arr[p]), arr...), idx)
-    //                    -> kRegisterReadArrayPort(arr, idx < N ? idx : p)
+    //   padded read:     grh.sliceArray(concat(replicate(arr[p]), arr...), idx)
+    //                    -> grh.registerReadArrayPort(arr, idx < N ? idx : p)
     //
     // With guardedWrites enabled (two-state only), also merge multi-write
     // guarded decoders after register-write-normalize. Whole/dynamic writes
@@ -29,14 +29,14 @@ namespace wolvrix::lib::transform
     // Rewritten cones are swept locally (dead ops removed even when their wire
     // values carry declared symbols — the fold retires those wires; runs after
     // xmr-resolve so no cross-module reference can point into them).
-    class MuxTreeFoldPass : public Pass
+    class MuxTreeFoldPass : public core::Pass
     {
     public:
         explicit MuxTreeFoldPass(bool guardedWrites = false);
 
-        PassResult run() override;
-        bool preservesDialects() const noexcept override { return true; }
-        std::unique_ptr<Pass> cloneGraphKernel() const override {
+        core::PassResult run() override;
+        bool allowsFusedGraphPipeline() const noexcept override { return true; }
+        std::unique_ptr<core::Pass> cloneGraphKernel() const override {
             return std::make_unique<MuxTreeFoldPass>(guardedWrites_);
         }
 

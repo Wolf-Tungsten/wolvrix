@@ -1,5 +1,6 @@
 #include "core/load.hpp"
-#include "core/op_descriptor.hpp"
+#include "core/detail/json_attributes.hpp"
+#include "core/op_definition.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -26,25 +28,11 @@
 #include <variant>
 #include <vector>
 
-namespace wolvrix::lib::load
+namespace wolvrix::lib::core
 {
 
     namespace
     {
-
-        using wolvrix::lib::grh::AttributeValue;
-        using wolvrix::lib::grh::Graph;
-        using wolvrix::lib::grh::Design;
-        using wolvrix::lib::grh::OperationId;
-        using wolvrix::lib::grh::OperationKind;
-        using wolvrix::lib::grh::Port;
-        using wolvrix::lib::grh::InoutPort;
-        using wolvrix::lib::grh::SymbolId;
-        using wolvrix::lib::grh::Value;
-        using wolvrix::lib::grh::ValueId;
-        using wolvrix::lib::grh::attributeValueIsJsonSerializable;
-        using wolvrix::lib::grh::parseOperationKind;
-        using wolvrix::lib::grh::SrcLoc;
 
         using TimingClock = std::chrono::steady_clock;
 
@@ -925,7 +913,7 @@ namespace wolvrix::lib::load
 
             auto validateAndReturn = [](AttributeValue attr) -> AttributeValue
             {
-                if (!attributeValueIsJsonSerializable(attr))
+                if (!detail::attributeValueIsJsonSerializable(attr))
                 {
                     throw std::runtime_error("Attribute value is not JSON serializable");
                 }
@@ -1018,6 +1006,14 @@ namespace wolvrix::lib::load
             throw std::runtime_error("Unhandled attribute kind");
         }
 
+        void checkFields(const JsonValue::Object& object, std::string_view context,
+                         std::initializer_list<std::string_view> fields)
+        {
+            for (const auto& entry : object)
+                if (std::find(fields.begin(), fields.end(), entry.first) == fields.end())
+                    throw std::runtime_error(std::string(context) + ": unknown field " + entry.first);
+        }
+
         std::optional<SrcLoc> parseSrcLoc(const JsonValue &json, std::string_view context)
         {
             const auto &object = json.asObject(context);
@@ -1081,7 +1077,7 @@ namespace wolvrix::lib::load
                 if (key != "sourceUnit" && key != "circuit" && key != "rootPath" &&
                     key != "namesFlattened" && key != "nextNodeId" && key != "paths" && key != "nodes" &&
                     key != "boundaryUses")
-                    throw std::runtime_error("Unknown SemanticTree v5 field: " + key);
+                    throw std::runtime_error("Unknown SemanticTree field: " + key);
             }
             const auto parseId = [](const JsonValue &entry, std::string_view context, bool allowZero = false) {
                 const int64_t value = entry.asInt(context);
@@ -1145,16 +1141,14 @@ namespace wolvrix::lib::load
                     (void)anchors->second.asArray("semanticTree.node.anchors");
             }
             auto& tree = *graph.semanticTree();
-            const auto next = object.find("nextNodeId");
-            tree.setNextNodeId(next == object.end() ? tree.nextNodeId() :
-                              parseId(next->second, "semanticTree.nextNodeId"));
+            tree.setNextNodeId(parseId(object.at("nextNodeId"), "semanticTree.nextNodeId"));
             tree.setNamesFlattened(object.at("namesFlattened").asBool("semanticTree.namesFlattened"));
         }
 
     } // namespace
 
     template<typename Parse>
-    static wolvrix::lib::grh::Design loadDesignJson(Parse &&parse, uint64_t bytes)
+    static Design loadDesignJson(Parse &&parse, uint64_t bytes)
     {
         const bool timingEnabled = jsonTimingEnabled();
         const std::size_t progressStep = timingEnabled ? jsonTimingStep() : 0;
@@ -1178,10 +1172,7 @@ namespace wolvrix::lib::load
             logJsonTiming("load_json.parse", toMillis(parseEnd - parseStart), details.str());
         }
         const auto &rootObj = root.asObject("design");
-        const auto formatVersion = rootObj.find("formatVersion");
-        if (formatVersion == rootObj.end() || formatVersion->second.asInt("design.formatVersion") != 5)
-            throw std::runtime_error("Unsupported GRH JSON; expected formatVersion 5; regenerate the checkpoint from source");
-
+        checkFields(rootObj, "design", {"graphs", "aliases", "declaredSymbols", "tops"});
         Design design;
         auto graphsIt = rootObj.find("graphs");
         if (graphsIt == rootObj.end())
@@ -1213,24 +1204,8 @@ namespace wolvrix::lib::load
                 graphStart = TimingClock::now();
             }
             const auto &graphObj = graphValue.asObject("graph");
-            if (graphObj.find("formatVersion") != graphObj.end())
-                throw std::runtime_error("Graph formatVersion is not part of GRH JSON v5");
-            if (graphObj.contains("semanticBindings"))
-                throw std::runtime_error("GRH JSON v5 does not accept legacy semanticBindings; regenerate from source");
-            std::unordered_map<std::string, uint32_t> dialects;
-            if (const auto declared = graphObj.find("dialects"); declared != graphObj.end())
-            {
-                for (const auto& [name, entry] : declared->second.asObject("graph.dialects"))
-                {
-                    const auto supported = wolvrix::lib::grh::dialectVersion(name);
-                    const auto version = entry.asInt("dialect version");
-                    if (!supported || (version != *supported && !(name == "grh" && (version == 2 || version == 3))))
-                        throw std::runtime_error("Unsupported GRH dialect/version: " + name);
-                    dialects.emplace(name, static_cast<uint32_t>(version));
-                }
-            }
-            if (!dialects.contains("grh"))
-                throw std::runtime_error("GRH JSON v5 requires its dialect version");
+            checkFields(graphObj, "graph", {"symbol", "semanticTree", "metadata", "declaredSymbols",
+                                            "generateGroups", "vals", "ports", "ops"});
             auto symbolIt = graphObj.find("symbol");
             if (symbolIt == graphObj.end())
             {
@@ -1364,8 +1339,7 @@ namespace wolvrix::lib::load
             std::unordered_set<uint32_t> declaredInouts;
             std::unordered_map<uint32_t, ValueId> valueIds;
             std::unordered_map<uint32_t, OperationId> operationIds;
-            std::unordered_map<OperationId, uint32_t, wolvrix::lib::grh::OperationIdHash> operationLocalIds;
-            std::vector<OperationId> semanticPortMapOperations;
+            std::unordered_map<OperationId, uint32_t, OperationIdHash> operationLocalIds;
             valueIds.reserve(valuesArray.size() * 2 + 1);
             operationIds.reserve(opReserve * 2 + 1);
             operationLocalIds.reserve(opReserve * 2 + 1);
@@ -1408,6 +1382,8 @@ namespace wolvrix::lib::load
             for (const auto &valueEntry : valuesArray)
             {
                 const auto &valueObj = valueEntry.asObject("value");
+                checkFields(valueObj, "value", {"id", "sym", "w", "sgn", "domain", "type", "shape", "in",
+                                                "out", "inout", "def", "users", "loc"});
                 const auto symIt = valueObj.find("sym");
                 const auto idIt = valueObj.find("id");
                 const auto widthIt = valueObj.find("w");
@@ -1419,9 +1395,6 @@ namespace wolvrix::lib::load
                 {
                     throw std::runtime_error("Value entry missing required fields");
                 }
-                if (valueObj.find("tmp") != valueObj.end())
-                    throw std::runtime_error("GRH JSON v5 value must not contain tmp marker");
-
                 std::string symbol;
                 if (symIt != valueObj.end())
                 {
@@ -1433,19 +1406,19 @@ namespace wolvrix::lib::load
                 if (width < std::numeric_limits<int32_t>::min() || width > std::numeric_limits<int32_t>::max())
                     throw std::runtime_error("Value width exceeds int32 capacity");
                 bool isSigned = signIt->second.asBool("value.sgn");
-                auto domain = wolvrix::lib::grh::LogicDomain::FourState;
+                auto domain = LogicDomain::FourState;
                 if (const auto entry = valueObj.find("domain"); entry != valueObj.end())
                 {
-                    const auto parsed = wolvrix::lib::grh::parseLogicDomain(entry->second.asString("value.domain"));
+                    const auto parsed = parseLogicDomain(entry->second.asString("value.domain"));
                     if (!parsed) throw std::runtime_error("Unknown value domain");
                     domain = *parsed;
                 }
-                else throw std::runtime_error("GRH JSON v5 value is missing domain");
-                wolvrix::lib::grh::ValueType valueType = wolvrix::lib::grh::ValueType::Logic;
+                else throw std::runtime_error("Value is missing domain");
+                ValueType valueType = ValueType::Logic;
                 if (auto typeIt = valueObj.find("type"); typeIt != valueObj.end())
                 {
                     const std::string &typeName = typeIt->second.asString("value.type");
-                    if (auto parsed = wolvrix::lib::grh::parseValueType(typeName))
+                    if (auto parsed = parseValueType(typeName))
                     {
                         valueType = *parsed;
                     }
@@ -1541,8 +1514,6 @@ namespace wolvrix::lib::load
                         ++valuesLocCount;
                     }
                 }
-                if (valueObj.contains("semanticIds"))
-                    throw std::runtime_error("GRH JSON v5 stores memberships in semanticTree Nodes, not value semanticIds");
                 ++valuesCount;
                 if (progressStep > 0 && (valuesCount % progressStep) == 0)
                 {
@@ -1841,34 +1812,22 @@ namespace wolvrix::lib::load
                 for (const auto &opEntry : *opsArray)
                 {
                     const auto &opObj = opEntry.asObject("operation");
+                    checkFields(opObj, "operation", {"id", "kind", "sym", "in", "out", "attrs", "loc"});
                     auto kindIt = opObj.find("kind");
                     if (kindIt == opObj.end())
                     {
                         throw std::runtime_error("Operation missing kind");
                     }
                     const auto& kindName = kindIt->second.asString("operation.kind");
-                    const bool legacyArrayUpdate = kindName == "kArrayUpdate" && dialects.at("grh") == 3;
-                    auto kind = legacyArrayUpdate ? std::optional{OperationKind::kCombArrayUpdate} : parseOperationKind(kindName);
+                    const auto kind = parseOperationKind(kindName);
                     if (!kind)
                     {
-                        const std::string& name = kindIt->second.asString("operation.kind");
-                        if (name == "kAssignAs")
-                            throw std::runtime_error("kAssignAs was removed; regenerate the checkpoint from SV");
-                        throw std::runtime_error("Unknown operation kind: " + name);
+                        throw std::runtime_error("Unknown operation kind: " + kindName);
                     }
-
-                    const auto* descriptor = wolvrix::lib::grh::findOpDescriptor(*kind);
-                    if (descriptor->dialect == "grh" && descriptor->version > dialects.at("grh") && !legacyArrayUpdate)
-                        throw std::runtime_error("Operation requires newer GRH dialect version: " +
-                                                 std::string(descriptor->name));
-                    if (descriptor->dialect != "grh" && !dialects.contains(std::string(descriptor->dialect)))
-                        throw std::runtime_error("Dialect operation requires an explicit format/dialect version");
 
                     auto symIt = opObj.find("sym");
                     const auto idIt = opObj.find("id");
                     if (idIt == opObj.end()) throw std::runtime_error("Operation entry missing id");
-                    if (opObj.find("tmp") != opObj.end())
-                        throw std::runtime_error("GRH JSON v5 operation must not contain tmp marker");
 
                     std::string opSymbol;
                     if (symIt != opObj.end())
@@ -1964,9 +1923,6 @@ namespace wolvrix::lib::load
                         opsOutputsMs += toMillis(now - opOutputsStart);
                     }
 
-                    if (opObj.contains("semanticIds"))
-                        throw std::runtime_error("GRH JSON v5 stores memberships in semanticTree Nodes, not operation semanticIds");
-
                     if (auto attrsIt = opObj.find("attrs"); attrsIt != opObj.end())
                     {
                         TimingClock::time_point opAttrsStart;
@@ -1975,8 +1931,6 @@ namespace wolvrix::lib::load
                             opAttrsStart = TimingClock::now();
                         }
                         const auto &attrsObj = attrsIt->second.asObject("operation.attrs");
-                        if (attrsObj.contains("semanticPortNames") || attrsObj.contains("semanticPortNodes"))
-                            semanticPortMapOperations.push_back(opId);
                         graph.reserveOpAttrCapacity(opId, attrsObj.size());
                         for (const auto &[attrName, attrValue] : attrsObj)
                         {
@@ -2007,10 +1961,6 @@ namespace wolvrix::lib::load
                             opsLocMs += toMillis(now - opLocStart);
                         }
                     }
-                    if (*kind == OperationKind::kCombArrayUpdate) {
-                        const auto problem = wolvrix::lib::grh::verifyOpDescriptor(graph, opId);
-                        if (!problem.empty()) throw std::runtime_error("Invalid kCombArrayUpdate: " + problem);
-                    }
                     ++opsCount;
                     if (progressStep > 0 && (opsCount % progressStep) == 0)
                     {
@@ -2026,12 +1976,12 @@ namespace wolvrix::lib::load
 
             if (const auto tree = graphObj.find("semanticTree"); tree != graphObj.end()) {
                 struct Membership {
-                    wolvrix::lib::grh::SemanticId node;
+                    SemanticId node;
                     uint32_t next;
                 };
                 std::vector<uint32_t> operationHeads(opsCount + 1), valueHeads(valuesCount + 1);
                 std::vector<Membership> memberships(1);
-                const auto append = [&](auto &heads, uint32_t index, wolvrix::lib::grh::SemanticId node) {
+                const auto append = [&](auto &heads, uint32_t index, SemanticId node) {
                     if (memberships.size() >= std::numeric_limits<uint32_t>::max())
                         throw std::runtime_error("Too many SemanticTree memberships");
                     if (index >= heads.size()) heads.resize(static_cast<std::size_t>(index) + 1);
@@ -2060,7 +2010,7 @@ namespace wolvrix::lib::load
                 }
                 // A shared op can belong to many Nodes. Publish each complete
                 // reverse row once, instead of repeatedly copying its prefix.
-                std::vector<wolvrix::lib::grh::SemanticId> ids;
+                std::vector<SemanticId> ids;
                 const auto collect = [&](const auto &heads, uint32_t index) {
                     ids.clear();
                     for (auto member = index < heads.size() ? heads[index] : 0; member; member = memberships[member].next)
@@ -2079,7 +2029,7 @@ namespace wolvrix::lib::load
                 if (const auto references = treeObject.find("boundaryUses"); references != treeObject.end()) {
                     for (const auto &entry : references->second.asArray("semanticTree.boundaryUses")) {
                         const auto &reference = entry.asObject("semanticTree.boundaryUses[]");
-                        wolvrix::lib::grh::SemanticBoundaryUse use;
+                        SemanticBoundaryUse use;
                         use.source = parseLocalId(reference.at("source"), "boundaryUse.source");
                         use.target = parseLocalId(reference.at("target"), "boundaryUse.target");
                         if (reference.at("value").asInt("boundaryUse.value") != 0)
@@ -2098,48 +2048,7 @@ namespace wolvrix::lib::load
                 if (!errors.empty()) throw std::runtime_error("Invalid SemanticTree: " + errors.front());
             }
 
-            const auto validatePortMap = [&](const std::optional<AttributeValue> &names,
-                                             const std::optional<AttributeValue> &nodes,
-                                             std::string_view context, OperationId instance = {}) {
-                if (!names && !nodes) return;
-                const std::string label(context);
-                if (!names || !nodes) throw std::runtime_error(label + ": missing names or Nodes");
-                const auto *portNames = std::get_if<std::vector<std::string>>(&*names);
-                const auto *portNodes = std::get_if<std::vector<int64_t>>(&*nodes);
-                if (!portNames || !portNodes || portNames->size() != portNodes->size())
-                    throw std::runtime_error(label + ": expected equally sized string[] and int[]");
-                const auto *tree = graph.semanticTree();
-                if (!tree) throw std::runtime_error(label + ": no SemanticTree");
-                std::unordered_set<std::string_view> seen;
-                std::unordered_set<wolvrix::lib::grh::SemanticId> owners;
-                if (instance) {
-                    const auto kind = graph.opKind(instance);
-                    if (kind != OperationKind::kInstance && kind != OperationKind::kBlackbox)
-                        throw std::runtime_error(label + ": port map belongs to a non-instance/blackbox operation");
-                    const auto ids = graph.opSemanticIds(instance);
-                    owners.insert(ids.begin(), ids.end());
-                }
-                for (std::size_t i = 0; i < portNames->size(); ++i) {
-                    const auto &name = (*portNames)[i];
-                    if (name.empty() || !seen.insert(name).second)
-                        throw std::runtime_error(label + ": empty or duplicate port name");
-                    const auto id = (*portNodes)[i];
-                    if (id <= 0 || static_cast<uint64_t>(id) > std::numeric_limits<wolvrix::lib::grh::SemanticId>::max() ||
-                        !tree->contains(static_cast<wolvrix::lib::grh::SemanticId>(id)))
-                        throw std::runtime_error(label + ": invalid Node ID");
-                    if (instance && !owners.contains(static_cast<wolvrix::lib::grh::SemanticId>(id)))
-                        throw std::runtime_error(label + ": Node is not an instance operation member");
-                }
-            };
-            validatePortMap(graph.metadata("firrtl.semanticPortNames"), graph.metadata("firrtl.semanticPortNodes"),
-                            "graph formal semantic port map");
-            for (const auto op : semanticPortMapOperations) {
-                const auto operation = graph.getOperation(op);
-                validatePortMap(operation.attr("semanticPortNames"), operation.attr("semanticPortNodes"),
-                                "instance actual semantic port map", op);
-            }
-
-            // v5 keeps def/use lists as redundant, checkable topology facts.
+            // Def/use lists are redundant, checkable topology facts.
             // Operation edges are authoritative for rebuilding the graph.
             {
                 for (const auto &valueEntry : valuesArray)
@@ -2289,7 +2198,7 @@ namespace wolvrix::lib::load
                 {
                     throw std::runtime_error("Design alias target is empty");
                 }
-                wolvrix::lib::grh::Graph *graph = design.findGraph(target);
+                Graph *graph = design.findGraph(target);
                 if (!graph)
                 {
                     throw std::runtime_error("Design alias target graph not found: " + target);
@@ -2309,6 +2218,28 @@ namespace wolvrix::lib::load
             }
         }
 
+        for (const auto &[name, graph] : design.graphs())
+        {
+            for (const auto op : graph->operations())
+            {
+                auto problem = verifyOpDefinition(*graph, op);
+                if (problem.empty())
+                {
+                    const auto* definition = findOpDefinition(graph->opKind(op));
+                    try
+                    {
+                        problem = definition->verifyInGraph(design, *graph, op);
+                    }
+                    catch (const std::exception& error)
+                    {
+                        problem = error.what();
+                    }
+                }
+                if (!problem.empty())
+                    throw std::runtime_error(name + ": " + graph->operationDisplayName(op) + ": " + problem);
+            }
+        }
+
         if (timingEnabled)
         {
             const auto designEnd = TimingClock::now();
@@ -2324,26 +2255,21 @@ namespace wolvrix::lib::load
         return design;
     }
 
-    wolvrix::lib::grh::Design LoadJson::load(std::string_view json)
+    Design LoadJson::load(std::string_view json)
     {
         return loadDesignJson([&] { return parseJson(json); }, json.size());
     }
 
-    wolvrix::lib::grh::Design LoadJson::loadFile(const std::filesystem::path &path)
+    Design LoadJson::loadFile(const std::filesystem::path &path)
     {
         auto file = std::make_shared<JsonFileInput>(path);
         return loadDesignJson([&] { return JsonFileParser(file).parse(); }, file->size());
     }
 
-} // namespace wolvrix::lib::load
-
-namespace wolvrix::lib::grh
-{
-
     Design Design::fromJsonString(std::string_view json)
     {
-        wolvrix::lib::load::LoadJson loader;
+        LoadJson loader;
         return loader.load(json);
     }
 
-} // namespace wolvrix::lib::grh
+} // namespace wolvrix::lib::core

@@ -1,7 +1,7 @@
 #ifndef WOLVRIX_INGEST_NODE_ATTRIBUTES_HPP
 #define WOLVRIX_INGEST_NODE_ATTRIBUTES_HPP
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 
 #include <span>
 #include <deque>
@@ -11,16 +11,14 @@
 #include <unordered_map>
 #include <vector>
 
+namespace wolvrix::lib::core { struct PassManagerOptions; }
+
 namespace wolvrix::lib::ingest::node {
 
-inline constexpr std::string_view kSchema = "firrtl.nodeSchema";
 inline constexpr std::string_view kMembers = "firrtl.node.members";
 inline constexpr std::string_view kRoots = "firrtl.node.roots";
 inline constexpr std::string_view kRootResults = "firrtl.node.rootResults";
 inline constexpr std::string_view kOrigins = "firrtl.node.origins";
-inline constexpr std::string_view kScopePolicy = "firrtl.nodeScopePolicy";
-inline constexpr std::string_view kScopeRevision = "soft-node-v2";
-inline constexpr int64_t kSchemaRevision = 2;
 inline constexpr std::size_t kMaxAssociations = 64;
 inline constexpr std::string_view kInventory = "firrtl.nodeInventory";
 inline constexpr std::string_view kEliminated = "firrtl.nodeEliminated";
@@ -38,7 +36,7 @@ struct Identity {
 std::string key(const Identity& identity);
 Identity parseKey(std::string_view encoded);
 bool isAttribute(std::string_view name) noexcept;
-bool annotated(const grh::Graph& graph, grh::OperationId op);
+bool annotated(const core::Graph& graph, core::OperationId op);
 
 struct Root {
     std::string key;
@@ -90,22 +88,17 @@ private:
     void rebuildIndex();
 };
 
-Attributes read(const grh::Graph& graph, grh::OperationId op);
+Attributes read(const core::Graph& graph, core::OperationId op);
 Attributes normalize(Attributes attributes);
-void write(grh::Graph& graph, grh::OperationId op, Attributes attributes);
+void write(core::Graph& graph, core::OperationId op, Attributes attributes);
 // Fast path for a freshly-created operation with one already-canonical node
 // key. The caller owns the proof that key() produced the canonical encoding;
-// this function preserves the same schema, member, origin and optional root
+// this function writes the member, origin and optional root
 // attributes without re-normalizing or reparsing the key.
-void writeSingleCanonical(grh::Graph& graph, grh::OperationId op,
+void writeSingleCanonical(core::Graph& graph, core::OperationId op,
                           std::string_view key, bool root = false,
                           int64_t rootResult = 0);
-// Lowering fast path. The caller must have initialized firrtl.nodeSchema to
-// kSchemaRevision and must pass a key produced by key().
-void writeSingleCanonicalReady(grh::Graph& graph, grh::OperationId op,
-                               std::string_view key, bool root = false,
-                               int64_t rootResult = 0);
-void copyMembers(grh::Graph& graph, grh::OperationId from, grh::OperationId to);
+void copyMembers(core::Graph& graph, core::OperationId from, core::OperationId to);
 // One immutable instance path per context. Cache strings own their storage;
 // graph attribute edits and recursive path changes cannot invalidate them.
 class QualificationContext {
@@ -121,57 +114,52 @@ public:
     explicit QualificationContext(std::span<const std::string> instancePath);
     const Stats& stats() const noexcept { return stats_; }
 private:
-    friend void copyQualified(const grh::Graph&, grh::OperationId,
-                              grh::Graph&, grh::OperationId, QualificationContext&);
+    friend void copyQualified(const core::Graph&, core::OperationId,
+                              core::Graph&, core::OperationId, QualificationContext&);
     const std::vector<std::string> instancePath_;
     NodeKeyInterner sourceKeys_;
     NodeKeyInterner qualifiedKeys_;
     std::unordered_map<NodeKeyId, NodeKeyId> qualified_;
     Stats stats_;
 };
-void qualify(grh::Graph& graph, grh::OperationId op, std::span<const std::string> instancePath);
-void qualify(grh::Graph& graph, grh::OperationId op, QualificationContext& context);
+void qualify(core::Graph& graph, core::OperationId op, std::span<const std::string> instancePath);
+void qualify(core::Graph& graph, core::OperationId op, QualificationContext& context);
 // Borrow source associations until the final qualified payload is built, then
 // move it into the target. Result positions must be preserved by the clone.
-void copyQualified(const grh::Graph& source, grh::OperationId from,
-                   grh::Graph& target, grh::OperationId to, QualificationContext& context);
+void copyQualified(const core::Graph& source, core::OperationId from,
+                   core::Graph& target, core::OperationId to, QualificationContext& context);
 Attributes remapResults(Attributes attributes, std::span<const int64_t> oldToNew);
 
 enum class MergeReason { SameComputation, WholeNode, ExecutionLeaf };
 Attributes unite(Attributes target, const Attributes& source, MergeReason reason);
 // The caller must prove whole-node equivalence; this function only moves metadata.
-void mergeEquivalentOperations(grh::Graph& graph, grh::OperationId target,
-                              grh::OperationId source, std::span<const int64_t> resultMap);
-// Functional equivalence is the caller's proof; this checks the sharing scope.
-void mergeCseOperations(grh::Graph& graph, grh::OperationId target, grh::OperationId source);
+void mergeEquivalentOperations(core::Graph& graph, core::OperationId target,
+                              core::OperationId source, std::span<const int64_t> resultMap);
+// The caller proves functional equivalence and any execution constraints.
+void mergeCseOperations(core::Graph& graph, core::OperationId target, core::OperationId source);
 
-// Hints never add an optimization scope. Only actual execution owners constrain
-// sharing; the empty key keeps functional signatures annotation-transparent.
-std::string cseScope(const grh::Graph& graph, grh::OperationId op);
-bool sameScope(const grh::Graph& graph, grh::OperationId left, grh::OperationId right);
-bool mayInline(const grh::Graph& graph, grh::OperationId consumer, grh::OperationId producer);
-bool rootCarrier(const grh::Graph& graph, grh::OperationId op);
+bool mayInline(const core::Graph& graph, core::OperationId consumer, core::OperationId producer);
 
 // Update optional result associations without creating operations or values.
-grh::ValueId redirectRoots(grh::Graph& graph, grh::ValueId from, grh::ValueId to);
+core::ValueId redirectRoots(core::Graph& graph, core::ValueId from, core::ValueId to);
 
 struct RootLocation {
-    grh::OperationId operation;
+    core::OperationId operation;
     int64_t result = 0;
-    grh::ValueId value;
+    core::ValueId value;
 };
 
 struct NodeRecord {
     std::string key;
-    std::vector<grh::OperationId> members;
+    std::vector<core::OperationId> members;
     std::vector<RootLocation> roots;
 };
 
 struct Inspection {
     std::vector<std::string> errors;
     std::vector<NodeRecord> nodes;
-    std::vector<grh::OperationId> isolatedFragments;
-    std::string report(const grh::Graph& graph) const;
+    std::vector<core::OperationId> isolatedFragments;
+    std::string report(const core::Graph& graph) const;
 };
 
 // A short-lived validation result cache for transformation pipelines. Graph
@@ -181,7 +169,7 @@ struct ValidationCache {
     struct Entry {
         uint64_t instance = 0;
         uint64_t revision = 0;
-        grh::GraphId graph;
+        core::GraphId graph;
         std::vector<std::string> errors;
     };
     bool populated = false;
@@ -197,54 +185,54 @@ struct ValidationCache {
     }
 };
 
-Inspection inspect(const grh::Graph& graph);
+Inspection inspect(const core::Graph& graph);
 // Validate node attributes while collecting every diagnostic, without
 // materializing the inspection census (node records, roots, or fragments).
 // This is the appropriate entry point for passes that only need to reject
 // malformed annotations.
-std::vector<std::string> scanAttributeErrors(const grh::Graph& graph);
-std::vector<std::string> scanAttributeErrors(const grh::Graph& graph, ValidationCache& cache);
-void requireValid(const grh::Graph& graph);
-void requireValid(const grh::Graph& graph, ValidationCache& cache);
+std::vector<std::string> scanAttributeErrors(const core::Graph& graph);
+std::vector<std::string> scanAttributeErrors(const core::Graph& graph, ValidationCache& cache);
+void requireValid(const core::Graph& graph);
+void requireValid(const core::Graph& graph, ValidationCache& cache);
 
-// Establish only at source construction, never to upgrade a loaded checkpoint.
-void establishPolicy(grh::Graph& graph);
-void requirePolicy(const grh::Graph& graph);
+// Opt in to retention tracking by recording the current source node inventory.
+void establishInventory(core::Graph& graph);
 // Record only proven-dead results, before erasing their operations. Explicitly
 // flush once at the graph/pass boundary, before verification or persistence.
 class DeadRootBatch {
 public:
-    explicit DeadRootBatch(grh::Graph& graph);
-    void record(grh::OperationId op);
+    explicit DeadRootBatch(core::Graph& graph);
+    void record(core::OperationId op);
     void flush();
 private:
-    grh::Graph& graph_;
+    core::Graph& graph_;
     bool enabled_;
     std::vector<std::string> pending_;
 };
 // Single-operation convenience; repeated deletions should share a batch.
-void recordDead(grh::Graph& graph, grh::OperationId op);
+void recordDead(core::Graph& graph, core::OperationId op);
 // Own qualified imports until an explicit graph/pass boundary. Source graphs
 // may be deleted before flush; no verification/persistence may precede it.
 // Flush on success and explicit failure returns; destruction never publishes.
 class InventoryImportBatch {
 public:
-    explicit InventoryImportBatch(grh::Graph& target);
-    void record(const grh::Graph& source, std::span<const std::string> instancePath);
+    explicit InventoryImportBatch(core::Graph& target);
+    void record(const core::Graph& source, std::span<const std::string> instancePath);
     void flush();
 private:
-    grh::Graph& target_;
+    core::Graph& target_;
     bool pendingImport_ = false;
     std::vector<std::string> inventory_;
     std::vector<std::string> eliminated_;
 };
 // Copy the source inventory/tombstones with the same qualification as the ops.
-void importInventory(const grh::Graph& source, grh::Graph& target,
+void importInventory(const core::Graph& source, core::Graph& target,
                      std::span<const std::string> instancePath);
 // Diagnostic census. Optimizations may legitimately lose optional associations.
-void recordRetention(grh::Graph& graph);
+void recordRetention(core::Graph& graph);
+void configureRetention(core::PassManagerOptions& options);
 // Calculate against an immutable graph; publication remains a pass boundary.
-std::optional<grh::AttributeValue> retentionCensus(const grh::Graph& graph);
+std::optional<core::AttributeValue> retentionCensus(const core::Graph& graph);
 
 } // namespace wolvrix::lib::ingest::node
 

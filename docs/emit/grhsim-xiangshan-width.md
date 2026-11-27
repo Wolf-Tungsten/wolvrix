@@ -62,32 +62,32 @@ Among the `42,461` wide logic results, the most common defining op kinds are:
 
 | Op kind | Count | Share among wide results |
 | --- | ---: | ---: |
-| `kConcat` | 10,691 | 25.18% |
-| `kMux` | 5,951 | 14.02% |
-| `kAssign` | 5,573 | 13.12% |
-| `kShl` | 3,388 | 7.98% |
-| `kOr` | 2,966 | 6.99% |
-| `kSliceDynamic` | 2,908 | 6.85% |
-| `kLShr` | 2,209 | 5.20% |
-| `kAnd` | 2,133 | 5.02% |
-| `kRegisterReadPort` | 1,813 | 4.27% |
-| `kAdd` | 1,673 | 3.94% |
+| `grh.concat` | 10,691 | 25.18% |
+| `grh.mux` | 5,951 | 14.02% |
+| `grh.assign` | 5,573 | 13.12% |
+| `grh.shl` | 3,388 | 7.98% |
+| `grh.bitOr` | 2,966 | 6.99% |
+| `grh.sliceDynamic` | 2,908 | 6.85% |
+| `grh.lShr` | 2,209 | 5.20% |
+| `grh.bitAnd` | 2,133 | 5.02% |
+| `grh.registerReadPort` | 1,813 | 4.27% |
+| `grh.add` | 1,673 | 3.94% |
 
 This is the key pattern in XiangShan:
 
-- very wide values are mostly built by `kConcat`
-- datapath manipulation is then dominated by `kMux`, shifts, slices, and bitwise ops
+- very wide values are mostly built by `grh.concat`
+- datapath manipulation is then dominated by `grh.mux`, shifts, slices, and bitwise ops
 - arithmetic wide ops exist, but they are not the main source of very large widths
 
 Largest observed logic results:
 
 | Width | Kind | Name |
 | --- | --- | --- |
-| `79,263` | `kConcat` | `endpoint$in` |
-| `65,536` | `kConcat` | `cpu$l_soc$core_with_l2$l2top$inner_busPMU_1$_GEN_112` |
-| `32,768` | `kConcat` | `cpu$l_soc$core_with_l2$core$backend$inner_ctrlBlock$rob$_GEN_8227` |
-| `25,600` | `kConcat` | `cpu$l_soc$core_with_l2$core$backend$inner_ctrlBlock$rob$_GEN_8224` |
-| `19,208` | `kConcat` / `kAssign` | `gatewayIn_packed_38_bore` family |
+| `79,263` | `grh.concat` | `endpoint$in` |
+| `65,536` | `grh.concat` | `cpu$l_soc$core_with_l2$l2top$inner_busPMU_1$_GEN_112` |
+| `32,768` | `grh.concat` | `cpu$l_soc$core_with_l2$core$backend$inner_ctrlBlock$rob$_GEN_8227` |
+| `25,600` | `grh.concat` | `cpu$l_soc$core_with_l2$core$backend$inner_ctrlBlock$rob$_GEN_8224` |
+| `19,208` | `grh.concat` / `grh.assign` | `gatewayIn_packed_38_bore` family |
 
 ## Storage Model For Wide Values
 
@@ -118,7 +118,7 @@ The main lowering entry is `emitWordLogicOperation` in `wolvrix/lib/emit/grhsim_
 Representative lowering cases:
 
 ```cpp
-case OperationKind::kAdd:
+case wolvrix::lib::dialect::grh::op::add:
     emitLogicAssignFromWordsExpr(stream, graph, model, resultValue,
                                  binaryWordsBufferOpExpr(operandWords(0, resultWidth),
                                                          operandWords(1, resultWidth),
@@ -126,7 +126,7 @@ case OperationKind::kAdd:
                                                          "grhsim_add_words"));
     return true;
 
-case OperationKind::kShl:
+case wolvrix::lib::dialect::grh::op::shl:
     emitLogicAssignFromWordsExpr(stream, graph, model, resultValue,
                                  shiftWordsBufferOpExpr(operandWords(0, resultWidth),
                                                         valueRef(model, operands[1]),
@@ -134,7 +134,7 @@ case OperationKind::kShl:
                                                         "grhsim_shl_words"));
     return true;
 
-case OperationKind::kConcat:
+case wolvrix::lib::dialect::grh::op::concat:
     emitLogicAssignFromWordsExpr(stream, graph, model, resultValue,
                                  concatWordsExpr(...));
     return true;
@@ -259,7 +259,7 @@ inline void grhsim_concat_uniform_scalars_words(const std::uint64_t *values,
 }
 ```
 
-This is why wide `kConcat` is the dominant wide-op pattern in XiangShan: it maps naturally to repeated insert operations into a packed word buffer.
+This is why wide `grh.concat` is the dominant wide-op pattern in XiangShan: it maps naturally to repeated insert operations into a packed word buffer.
 
 ### 4. Slice and Cast
 
@@ -375,7 +375,7 @@ The source is `64` words wide (`4096` bits), and the slice helper extracts the r
 
 - XiangShan logic widths are overwhelmingly small: `99.171%` of logic results are `<= 64` bits.
 - Wide logic results are rare (`0.829%`), but they are real and sometimes very large.
-- The dominant wide-op source is `kConcat`, not arithmetic.
+- The dominant wide-op source is `grh.concat`, not arithmetic.
 - The wide-value implementation model is simple and uniform:
   - storage: `std::array<std::uint64_t, N>`
   - lowering: `emitWordLogicOperation`

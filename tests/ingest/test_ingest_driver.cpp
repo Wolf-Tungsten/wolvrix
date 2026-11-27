@@ -70,7 +70,7 @@ int main() {
     request.inputRoot = WOLVRIX_INGEST_TEST_DATA_DIR;
     request.sources.push_back({SourceLanguage::SystemVerilog, "graph_assembly_basic.sv", "fixture"});
     request.tops = {"graph_assembly_basic"};
-    request.logLevel = wolvrix::lib::LogLevel::Off;
+    request.logLevel = wolvrix::lib::core::LogLevel::Off;
     auto result = readSources(request);
     if (!result.success() || !result.design->findGraph("graph_assembly_basic") ||
         result.design->topGraphs() != std::vector<std::string>{"graph_assembly_basic"}) {
@@ -96,7 +96,7 @@ int main() {
     IngestRequest argsOnly;
     argsOnly.slangArgs = {(request.inputRoot / "graph_assembly_basic.sv").string(),
                          "--top", "graph_assembly_basic"};
-    argsOnly.logLevel = wolvrix::lib::LogLevel::Off;
+    argsOnly.logLevel = wolvrix::lib::core::LogLevel::Off;
     if (!readSources(argsOnly).success()) {
         return fail("SV sources passed through slang arguments must remain supported");
     }
@@ -140,11 +140,11 @@ int main() {
     parallel.inputRoot = WOLVRIX_INGEST_TEST_DATA_DIR;
     parallel.sources.push_back({SourceLanguage::Firrtl, "firrtl/comb/parallel.fir", "comb"});
     parallel.tops = {"top"};
-    parallel.logLevel = wolvrix::lib::LogLevel::Off;
+    parallel.logLevel = wolvrix::lib::core::LogLevel::Off;
     auto serial = readFirrtl(parallel);
     if (!serial.success() || !serial.design || serial.design->graphs().size() != 6)
         return fail("parallel FIRRTL fixture did not publish all six reachable graphs");
-    wolvrix::lib::store::StoreJson store;
+    wolvrix::lib::core::StoreJson store;
     const auto expectedJson = store.storeToString(*serial.design);
     for (const std::size_t threads : {2, 4, 2, 4}) {
         parallel.firrtl.lowerThreads = threads;
@@ -222,15 +222,15 @@ int main() {
         serialWarnings.design->graphOrder() != std::vector<std::string>{"z_loop", "a_loop", "top"})
         return fail("parallel diagnostic fixture did not publish graphs in dependency order");
     namespace tx = wolvrix::lib::transform;
-    const auto runPostFlatten = [](wolvrix::lib::grh::Design& design, tx::PassDiagnostics& diagnostics) {
-        tx::PassManager manager;
+    const auto runPostFlatten = [](wolvrix::lib::core::Design& design, ::wolvrix::lib::core::PassDiagnostics& diagnostics) {
+        ::wolvrix::lib::core::PassManager manager;
         manager.addPass(std::make_unique<tx::HierFlattenPass>());
         tx::CombLoopElimOptions options;
         options.failOnTrueLoop = true;
         manager.addPass(std::make_unique<tx::CombLoopElimPass>(options));
         return manager.run(design, diagnostics);
     };
-    tx::PassDiagnostics serialDiagnostics;
+    ::wolvrix::lib::core::PassDiagnostics serialDiagnostics;
     const auto serialResult = runPostFlatten(*serialWarnings.design, serialDiagnostics);
     if (!serialResult.success)
         return fail("serial post-flatten analysis rejected the false-loop fixture");
@@ -250,7 +250,7 @@ int main() {
         auto concurrent = readFirrtl(parallel);
         if (!concurrent.success() || !concurrent.design)
             return fail("parallel FIRRTL publication failed");
-        tx::PassDiagnostics concurrentDiagnostics;
+        ::wolvrix::lib::core::PassDiagnostics concurrentDiagnostics;
         const auto concurrentResult = runPostFlatten(*concurrent.design, concurrentDiagnostics);
         if (!concurrentResult.success)
             return fail("parallel post-flatten analysis rejected the false-loop fixture");
@@ -265,7 +265,7 @@ int main() {
     mixed.sources = {{SourceLanguage::Firrtl, "firrtl/comb/parallel_mixed.fir", "fir"},
                      {SourceLanguage::SystemVerilog, "firrtl/comb/parallel_mixed.sv", "sv"}};
     mixed.tops = {"top"};
-    mixed.logLevel = wolvrix::lib::LogLevel::Off;
+    mixed.logLevel = wolvrix::lib::core::LogLevel::Off;
     for (const bool firrtlImplementation : {false, true}) {
         auto request = mixed;
         if (firrtlImplementation) {

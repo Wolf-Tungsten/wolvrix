@@ -1,4 +1,5 @@
-#include "core/semantic_exchange.hpp"
+#include "transform/pass_factory.hpp"
+#include "transform/semantic_exchange.hpp"
 #include "core/transform.hpp"
 #include "ingest/firrtl.hpp"
 #include "grhsim_oracle.hpp"
@@ -14,16 +15,16 @@ void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-void run(grh::Design& design, const std::string& name) {
+void run(::wolvrix::lib::core::Design& design, const std::string& name) {
     std::string error;
     const std::vector<std::string_view> arguments = name == "expr-opt" || name == "used-bits" || name == "split-nodes" ?
         std::vector<std::string_view>{"-semantics=2state"} : std::vector<std::string_view>{};
     auto pass = transform::makePass(name, arguments, error);
     require(bool(pass), error);
-    transform::PassManager manager;
+    ::wolvrix::lib::core::PassManager manager;
     manager.options().keepDeclaredSymbols = false;
     manager.addPass(std::move(pass));
-    transform::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     const auto result = manager.run(design, diagnostics);
     if (!result.success)
         for (const auto& message : diagnostics.messages()) std::cerr << message.message << '\n';
@@ -45,7 +46,7 @@ void pipeline(bool annotations) {
     auto reference = design.clone();
     auto& graph = *design.findGraph("top");
     const auto directory = std::filesystem::path(WOLVRIX_F32_PIPELINE_OUTPUT) / (annotations ? "nodes" : "plain");
-    if (annotations) grh::writeSemanticSnapshot(graph, directory / "P0", {}, "P0");
+    if (annotations) ::wolvrix::lib::transform::writeSemanticSnapshot(graph, directory / "P0", {}, "P0");
     std::size_t stage = 0;
     for (const std::string name : {"expr-opt", "used-bits", "split-nodes", "dead-code-elim"}) {
         run(design, name);
@@ -66,20 +67,20 @@ void pipeline(bool annotations) {
                     "UsedBits must narrow bank cells from 8 to 3 bits while retaining shape [4]");
         }
         ++stage;
-        if (annotations) grh::writeSemanticSnapshot(graph, directory / ("P" + std::to_string(stage)), {},
+        if (annotations) ::wolvrix::lib::transform::writeSemanticSnapshot(graph, directory / ("P" + std::to_string(stage)), {},
                                                      "P" + std::to_string(stage));
     }
-    // F32's snapshot still stops here; the first unsupported F33 successor
-    // must reject before mutation.
-    const auto stamp = transform::DesignStamp::capture(graph);
+    // A pass without SemanticTree support must reject before mutation.
+    const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(graph);
     std::string error;
-    auto later = transform::makePass("alias-analysis", {}, error);
-    transform::PassManager manager;
+    auto later = transform::makePass("simplify", {}, error);
+    require(bool(later), error);
+    ::wolvrix::lib::core::PassManager manager;
     manager.addPass(std::move(later));
-    transform::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     const auto outcome = manager.run(design, diagnostics);
     if (annotations) require(!outcome.success && !outcome.changed && stamp.matches(graph),
-                             "F32 opened an unsupported later pass");
+                             "A pass without SemanticTree support was admitted");
 }
 } // namespace
 

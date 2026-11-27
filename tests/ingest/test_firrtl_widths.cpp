@@ -1,4 +1,5 @@
 #include "firrtl_test_fixture.hpp"
+#include "dialect/grh/ops.hpp"
 
 namespace {
 using namespace firrtl_test;
@@ -58,7 +59,7 @@ void primitives(bool sign) {
         const auto value = graph.findValue("n_"+entry.name);
         require(graph.valueWidth(value) == entry.width && graph.valueSigned(value) == entry.sign, "primitive result type differs: "+entry.name);
     }
-    const auto check = [&](const grh::Graph& candidate) {
+    const auto check = [&](const ::wolvrix::lib::core::Graph& candidate) {
         Oracle oracle(candidate);
         for (int64_t a=sign?-16:0; a<(sign?16:32); ++a) for (int64_t b=sign?-4:0; b<(sign?4:8); ++b) for (unsigned sh=0; sh<4; ++sh) {
             const std::map<std::string,uint64_t> inputs{{"a",uint64_t(a)&31},{"b",uint64_t(b)&7},{"sh",sh},{"sel",sh&1}};
@@ -128,7 +129,7 @@ void zeroAndConstants() {
     require(invalid.success(), diagnostics(invalid));
     const auto& invalidGraph = *invalid.design->findGraph("top");
     bool unknown = false;
-    for (const auto op : invalidGraph.operations()) if (invalidGraph.opKind(op)==OperationKind::kConstant)
+    for (const auto op : invalidGraph.operations()) if (invalidGraph.opKind(op)==::wolvrix::lib::dialect::grh::op::constant)
         unknown |= std::get<std::string>(*invalidGraph.getOperation(op).attr("constValue")).find('x') != std::string::npos;
     require(unknown && std::get<std::string>(*invalidGraph.metadata("firrtl.invalidPolicy"))=="unknown", "explicit invalid policy lost");
 }

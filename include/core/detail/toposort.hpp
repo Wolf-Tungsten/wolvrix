@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace wolvrix::lib::toposort
+namespace wolvrix::lib::core::detail
 {
 
     enum class DuplicateNodePolicy
@@ -373,6 +373,6 @@ namespace wolvrix::lib::toposort
         std::vector<std::unique_ptr<typename LocalBuilder::LocalData>> locals_;
     };
 
-} // namespace wolvrix::lib::toposort
+} // namespace wolvrix::lib::core::detail
 
 #endif // WOLVRIX_TOPOSORT_HPP

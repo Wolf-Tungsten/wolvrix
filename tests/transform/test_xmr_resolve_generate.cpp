@@ -1,4 +1,5 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
 #include "transform/xmr_resolve.hpp"
 #include "core/transform.hpp"
 
@@ -10,6 +11,7 @@
 #include <vector>
 
 using namespace wolvrix::lib::transform;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -20,7 +22,7 @@ int fail(const std::string &message)
     return 1;
 }
 
-std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation &op,
+std::optional<std::string> getAttrString(const wolvrix::lib::core::Operation &op,
                                          std::string_view key)
 {
     auto attr = op.attr(key);
@@ -35,13 +37,13 @@ std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation &op,
     return std::nullopt;
 }
 
-bool hasNoXmrOps(const wolvrix::lib::grh::Graph &graph)
+bool hasNoXmrOps(const wolvrix::lib::core::Graph &graph)
 {
     for (const auto opId : graph.operations())
     {
-        const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kXMRRead ||
-            op.kind() == wolvrix::lib::grh::OperationKind::kXMRWrite)
+        const wolvrix::lib::core::Operation op = graph.getOperation(opId);
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::xmrRead ||
+            op.kind() == ::wolvrix::lib::dialect::grh::op::xmrWrite)
         {
             return false;
         }
@@ -53,21 +55,21 @@ bool hasNoXmrOps(const wolvrix::lib::grh::Graph &graph)
 
 int main()
 {
-    wolvrix::lib::grh::Design design;
-    wolvrix::lib::grh::Graph &top = design.createGraph("top");
+    wolvrix::lib::core::Design design;
+    wolvrix::lib::core::Graph &top = design.createGraph("top");
     design.markAsTop("top");
 
     // Generate-scope copies live inside the enclosing graph under
     // "<block>$<round>$<name>" symbols.
-    const wolvrix::lib::grh::SymbolId sigSym = top.internSymbol("gen_loop$3$sig");
+    const wolvrix::lib::core::SymbolId sigSym = top.internSymbol("gen_loop$3$sig");
     const auto sigValue = top.createValue(sigSym, 8, false);
     top.addDeclaredSymbol(sigSym);
     const std::size_t group =
         top.addGenerateGroup(top.internSymbol("gen_loop"), top.internSymbol("sig"));
     top.addGenerateGroupSymbol(group, sigSym);
 
-    const wolvrix::lib::grh::SymbolId accSym = top.internSymbol("gen_loop$1$acc");
-    const auto regOp = top.createOperation(wolvrix::lib::grh::OperationKind::kRegister,
+    const wolvrix::lib::core::SymbolId accSym = top.internSymbol("gen_loop$1$acc");
+    const auto regOp = top.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl,
                                            accSym);
     top.setAttr(regOp, "width", static_cast<int64_t>(8));
     top.setAttr(regOp, "isSigned", false);
@@ -81,19 +83,19 @@ int main()
 
     const auto readValue = top.createValue(top.internSymbol("xmr_read"), 8, false);
     const auto xmrRead =
-        top.createOperation(wolvrix::lib::grh::OperationKind::kXMRRead,
+        top.createOperation(::wolvrix::lib::dialect::grh::op::xmrRead,
                             top.internSymbol("_op_test_xmr_gen_read"));
     top.addResult(xmrRead, readValue);
     top.setAttr(xmrRead, "xmrPath", std::string("gen_loop[3].sig"));
 
     const auto assign =
-        top.createOperation(wolvrix::lib::grh::OperationKind::kAssign,
+        top.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                             top.internSymbol("_op_test_xmr_gen_assign"));
     top.addOperand(assign, readValue);
     top.addResult(assign, dstValue);
 
     const auto xmrWrite =
-        top.createOperation(wolvrix::lib::grh::OperationKind::kXMRWrite,
+        top.createOperation(::wolvrix::lib::dialect::grh::op::xmrWrite,
                             top.internSymbol("_op_test_xmr_gen_write"));
     top.addOperand(xmrWrite, cond);
     top.addOperand(xmrWrite, data);
@@ -108,13 +110,13 @@ int main()
     const auto readNode = tree.addNode(tree.root(), "read");
     const auto writeNode = tree.addNode(tree.root(), "write");
     const auto destinationNode = tree.addNode(tree.root(), "dst");
-    top.setValueSemanticIds(sigValue, std::span<const wolvrix::lib::grh::SemanticId>(&signalNode, 1));
-    top.setValueSemanticIds(readValue, std::span<const wolvrix::lib::grh::SemanticId>(&readNode, 1));
-    top.setValueSemanticIds(dstValue, std::span<const wolvrix::lib::grh::SemanticId>(&destinationNode, 1));
-    top.setOpSemanticIds(regOp, std::span<const wolvrix::lib::grh::SemanticId>(&stateNode, 1));
-    top.setOpSemanticIds(xmrRead, std::span<const wolvrix::lib::grh::SemanticId>(&readNode, 1));
-    top.setOpSemanticIds(xmrWrite, std::span<const wolvrix::lib::grh::SemanticId>(&writeNode, 1));
-    top.setOpSemanticIds(assign, std::span<const wolvrix::lib::grh::SemanticId>(&destinationNode, 1));
+    top.setValueSemanticIds(sigValue, std::span<const wolvrix::lib::core::SemanticId>(&signalNode, 1));
+    top.setValueSemanticIds(readValue, std::span<const wolvrix::lib::core::SemanticId>(&readNode, 1));
+    top.setValueSemanticIds(dstValue, std::span<const wolvrix::lib::core::SemanticId>(&destinationNode, 1));
+    top.setOpSemanticIds(regOp, std::span<const wolvrix::lib::core::SemanticId>(&stateNode, 1));
+    top.setOpSemanticIds(xmrRead, std::span<const wolvrix::lib::core::SemanticId>(&readNode, 1));
+    top.setOpSemanticIds(xmrWrite, std::span<const wolvrix::lib::core::SemanticId>(&writeNode, 1));
+    top.setOpSemanticIds(assign, std::span<const wolvrix::lib::core::SemanticId>(&destinationNode, 1));
 
     PassManager manager;
     manager.addPass(std::make_unique<XmrResolvePass>());
@@ -135,11 +137,11 @@ int main()
         !top.semanticNodeOperations(readNode).empty())
         return fail("eliminated XMR read did not preserve a Node anchored to the actual source boundary");
     const auto writes = top.semanticNodeOperations(writeNode);
-    if (writes.size() != 1 || top.opKind(writes.front()) != wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort ||
+    if (writes.size() != 1 || top.opKind(writes.front()) != ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort ||
         top.opOperands(writes.front()).size() != 4 || !top.getOperation(writes.front()).attr("writerOrder"))
         return fail("same-graph XMR write lost its complete actual replacement operation");
 
-    const wolvrix::lib::grh::Operation assignOp = top.getOperation(assign);
+    const wolvrix::lib::core::Operation assignOp = top.getOperation(assign);
     if (assignOp.operands().size() != 1)
     {
         return fail("Assign operand count mismatch after XMR read resolve");
@@ -152,8 +154,8 @@ int main()
     bool foundWritePort = false;
     for (const auto opId : top.operations())
     {
-        const wolvrix::lib::grh::Operation op = top.getOperation(opId);
-        if (op.kind() != wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort)
+        const wolvrix::lib::core::Operation op = top.getOperation(opId);
+        if (op.kind() != ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort)
         {
             continue;
         }

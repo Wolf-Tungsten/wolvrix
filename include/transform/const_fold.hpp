@@ -1,7 +1,7 @@
 #ifndef WOLVRIX_TRANSFORM_CONST_FOLD_HPP
 #define WOLVRIX_TRANSFORM_CONST_FOLD_HPP
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 #include "core/transform.hpp"
 
 #include <memory>
@@ -34,7 +34,7 @@ namespace wolvrix::lib::transform
     struct ConstantKey;
     struct ConstantKeyHash;
 
-    class ConstantFoldPass : public Pass
+    class ConstantFoldPass : public core::Pass
     {
     public:
         // Per-run counters used by simplify diagnostics.  They intentionally
@@ -62,7 +62,7 @@ namespace wolvrix::lib::transform
         ConstantFoldPass();
         explicit ConstantFoldPass(ConstantFoldOptions options);
 
-        PassResult run() override;
+        core::PassResult run() override;
 
         const Stats& stats() const noexcept { return stats_; }
 
@@ -70,13 +70,13 @@ namespace wolvrix::lib::transform
         bool needsRevisit() const noexcept { return needsRevisit_; }
 
     private:
-        using ConstantStore = std::unordered_map<wolvrix::lib::grh::ValueId, ConstantValue, wolvrix::lib::grh::ValueIdHash>;
-        using ConstantPool = std::unordered_map<ConstantKey, wolvrix::lib::grh::ValueId, ConstantKeyHash>;
+        using ConstantStore = std::unordered_map<wolvrix::lib::core::ValueId, ConstantValue, wolvrix::lib::core::ValueIdHash>;
+        using ConstantPool = std::unordered_map<ConstantKey, wolvrix::lib::core::ValueId, ConstantKeyHash>;
 
         // Per-graph folding context
         struct GraphFoldContext
         {
-            wolvrix::lib::grh::Graph &graph;
+            wolvrix::lib::core::Graph &graph;
             ConstantStore &constants;  // Shared across graphs (values can reference constants from other graphs)
             std::unique_ptr<ConstantPool> pool;  // Per-graph constant pool for deduplication
             bool &failed;

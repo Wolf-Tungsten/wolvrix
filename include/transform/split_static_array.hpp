@@ -15,7 +15,7 @@ namespace wolvrix::lib::transform
         bool traceSourceEndpoints = false;
     };
 
-    class SplitStaticArrayPass : public Pass
+    class SplitStaticArrayPass : public core::Pass
     {
     public:
         struct Stats
@@ -53,9 +53,9 @@ namespace wolvrix::lib::transform
         SplitStaticArrayPass();
         explicit SplitStaticArrayPass(SplitStaticArrayOptions options);
 
-        PassResult run() override;
-        bool preservesDialects() const noexcept override { return true; }
-        std::unique_ptr<Pass> cloneGraphKernel() const override
+        core::PassResult run() override;
+        bool allowsFusedGraphPipeline() const noexcept override { return true; }
+        std::unique_ptr<core::Pass> cloneGraphKernel() const override
         {
             // A traced run writes graph files in the coordinator, preventing
             // collisions when selecting more than one graph.

@@ -1,6 +1,8 @@
-#include "core/comb_array_update.hpp"
-#include "core/semantic_exchange.hpp"
-#include "core/state.hpp"
+#include "dialect/grh/comb_array_update.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
+#include "transform/pass_factory.hpp"
+#include "transform/semantic_exchange.hpp"
 #include "core/store.hpp"
 #include "core/transform.hpp"
 #include "transform/grhsim/used-bits.hpp"
@@ -16,7 +18,7 @@
 #include <stdexcept>
 
 namespace {
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 namespace transform = wolvrix::lib::transform;
 namespace sim = transform::grhsim;
 const char* activeCase = "initialization";
@@ -30,6 +32,7 @@ void require(bool condition, const std::string& message)
 struct Fixture {
     Design design;
     Graph& graph;
+    ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
     bool nodes;
     std::map<std::string, SemanticId> identities;
 
@@ -84,7 +87,7 @@ struct Fixture {
                      std::vector<int64_t> shape = {})
     {
         const auto bits = slang::SVInt::fromString(literal);
-        const auto value = compute(name, OperationKind::kConstant,
+        const auto value = compute(name, ::wolvrix::lib::dialect::grh::op::constant,
             type(bits.getBitWidth(), std::move(shape), bits.isSigned()), {});
         graph.setAttr(graph.valueDef(value), "constValue", literal);
         return value;
@@ -92,19 +95,19 @@ struct Fixture {
 
     ValueId invert(const std::string& name, ValueId source)
     {
-        return compute(name, OperationKind::kNot, graph.valueLogicalType(source), {source});
+        return compute(name, ::wolvrix::lib::dialect::grh::op::bitNot, graph.valueLogicalType(source), {source});
     }
 
     ValueId array(const std::string& name, std::initializer_list<ValueId> elements)
     {
-        const auto value = graph.createArray(std::span<const ValueId>(elements.begin(), elements.size()));
+        const auto value = ::wolvrix::lib::dialect::grh::createArray(graph, std::span<const ValueId>(elements.begin(), elements.size()));
         own(name, value);
         return value;
     }
 
-    ValueId update(const std::string& name, ValueId base, std::span<const CombArrayUpdateEntry> entries)
+    ValueId update(const std::string& name, ValueId base, std::span<const ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry> entries)
     {
-        const auto value = graph.createCombArrayUpdate(base, entries);
+        const auto value = ::wolvrix::lib::dialect::grh::createCombArrayUpdate(graph, base, entries);
         own(name, value);
         return value;
     }
@@ -114,7 +117,7 @@ struct Fixture {
         auto resultType = graph.valueLogicalType(array);
         for (std::size_t i = 0; i < indices.size(); ++i) resultType.width /= resultType.shape[i];
         resultType.shape.erase(resultType.shape.begin(), resultType.shape.begin() + indices.size());
-        const auto operation = graph.createOperation(OperationKind::kSliceArray);
+        const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray);
         const auto value = graph.createValue(resultType);
         graph.addOperand(operation, array);
         for (const auto index : indices) graph.addOperand(operation, index);
@@ -128,7 +131,7 @@ struct Fixture {
         auto resultType = graph.valueLogicalType(source);
         resultType.width = width;
         resultType.shape.clear();
-        const auto value = compute(name, OperationKind::kSliceStatic, resultType, {source});
+        const auto value = compute(name, ::wolvrix::lib::dialect::grh::op::sliceStatic, resultType, {source});
         graph.setAttr(graph.valueDef(value), "sliceStart", int64_t{0});
         graph.setAttr(graph.valueDef(value), "sliceEnd", int64_t{width - 1});
         if (output) graph.bindOutputPort(name, value);
@@ -141,7 +144,7 @@ struct Fixture {
         // bit pattern. One-bit probes make four-state oracle checks exact.
         for (int32_t bit = 0; bit < width; ++bit) {
             const auto name = "bit" + std::to_string(bit);
-            const auto value = compute(name, OperationKind::kSliceStatic, type(1), {source});
+            const auto value = compute(name, ::wolvrix::lib::dialect::grh::op::sliceStatic, type(1), {source});
             graph.setAttr(graph.valueDef(value), "sliceStart", static_cast<int64_t>(bit));
             graph.setAttr(graph.valueDef(value), "sliceEnd", static_cast<int64_t>(bit));
             graph.bindOutputPort(name, value);
@@ -150,7 +153,7 @@ struct Fixture {
 
     Design reference() const
     {
-        wolvrix::lib::store::StoreJson store;
+        wolvrix::lib::core::StoreJson store;
         const auto json = store.storeToString(design);
         require(json.has_value(), "reference store failed");
         return Design::fromJsonString(*json);
@@ -162,11 +165,11 @@ struct Fixture {
         for (const auto& [name, node] : identities)
             anchors.emplace_back(node, graph.semanticNodeAnchors(node));
         const std::vector<OperationId> operations(graph.operations().begin(), graph.operations().end());
-        transform::PassManager manager;
+        ::wolvrix::lib::core::PassManager manager;
         manager.options().keepDeclaredSymbols = false;
         manager.addPass(std::make_unique<sim::UsedBitsPass>(sim::UsedBitsOptions{"", twoState}));
         manager.addPass(std::make_unique<transform::GrhVerifyPass>());
-        transform::PassDiagnostics diagnostics;
+        ::wolvrix::lib::core::PassDiagnostics diagnostics;
         const auto result = manager.run(design, diagnostics);
         if (!result.success)
             for (const auto& message : diagnostics.messages()) std::cerr << message.message << '\n';
@@ -271,20 +274,20 @@ void droppedCarry(bool nodes)
     Fixture f(nodes);
     const auto source = f.input("source");
     const auto one = f.constant("one", "1'd1");
-    const auto add = f.compute("add", OperationKind::kAdd, f.type(9), {source, one});
-    const auto sum = f.compute("sum", OperationKind::kAssign, f.type(9), {add});
+    const auto add = f.compute("add", ::wolvrix::lib::dialect::grh::op::add, f.type(9), {source, one});
+    const auto sum = f.compute("sum", ::wolvrix::lib::dialect::grh::op::assign, f.type(9), {add});
     const auto low = f.low("low", sum, 8);
     const auto lowOp = f.graph.valueDef(low);
     if (nodes)
         f.graph.addSemanticBoundaryUse({f.identities.at("sum"), f.identities.at("low"), sum, lowOp, 0, "data"});
 
-    const auto full = f.compute("full", OperationKind::kAdd, f.type(9), {source, one});
+    const auto full = f.compute("full", ::wolvrix::lib::dialect::grh::op::add, f.type(9), {source, one});
     f.graph.bindOutputPort("full", full);
     const auto stillSlice = f.low("still_slice", full, 8);
-    const auto wide = f.compute("wide", OperationKind::kAdd, f.type(9), {source, one});
+    const auto wide = f.compute("wide", ::wolvrix::lib::dialect::grh::op::add, f.type(9), {source, one});
     const auto dropsTwo = f.low("drops_two", wide, 7);
     const auto wideInput = f.input("wide_input", 9);
-    const auto copy = f.compute("copy", OperationKind::kAssign, f.type(9), {wideInput});
+    const auto copy = f.compute("copy", ::wolvrix::lib::dialect::grh::op::assign, f.type(9), {wideInput});
     if (nodes)
         f.graph.addSemanticBoundaryUse({f.identities.at("wide_input"), f.identities.at("copy"),
                                         wideInput, f.graph.valueDef(copy), 0, "data"});
@@ -292,20 +295,20 @@ void droppedCarry(bool nodes)
 
     const auto reference = f.reference();
     f.run(true);
-    require(f.graph.valueWidth(sum) == 8 && f.graph.opKind(lowOp) == OperationKind::kAssign &&
+    require(f.graph.valueWidth(sum) == 8 && f.graph.opKind(lowOp) == ::wolvrix::lib::dialect::grh::op::assign &&
                 f.graph.opOperands(lowOp)[0] == sum,
             "UsedBits left a slice after removing the carry bit");
-    require(f.graph.opKind(f.graph.valueDef(stillSlice)) == OperationKind::kSliceStatic,
+    require(f.graph.opKind(f.graph.valueDef(stillSlice)) == ::wolvrix::lib::dialect::grh::op::sliceStatic,
             "UsedBits forwarded a partial slice of the observable full sum");
     require(f.graph.valueWidth(wide) == 7 &&
-                f.graph.opKind(f.graph.valueDef(dropsTwo)) == OperationKind::kAssign &&
+                f.graph.opKind(f.graph.valueDef(dropsTwo)) == ::wolvrix::lib::dialect::grh::op::assign &&
                 f.graph.opOperands(f.graph.valueDef(dropsTwo))[0] == wide,
             "UsedBits kept a redundant slice after dropping two sum bits");
     const auto inputSlice = f.graph.opOperands(f.graph.valueDef(copy))[0];
     require(f.graph.valueWidth(copy) == 8 &&
-                f.graph.opKind(f.graph.valueDef(inputSlice)) == OperationKind::kSliceStatic &&
+                f.graph.opKind(f.graph.valueDef(inputSlice)) == ::wolvrix::lib::dialect::grh::op::sliceStatic &&
                 f.graph.opOperands(f.graph.valueDef(inputSlice))[0] == wideInput &&
-                f.graph.opKind(f.graph.valueDef(dropsInputBit)) == OperationKind::kAssign &&
+                f.graph.opKind(f.graph.valueDef(dropsInputBit)) == ::wolvrix::lib::dialect::grh::op::assign &&
                 f.graph.opOperands(f.graph.valueDef(dropsInputBit))[0] == copy,
             "UsedBits failed to preserve the input truncation through the named copy");
     if (nodes) {
@@ -329,10 +332,10 @@ void narrowedConcat(bool nodes)
     Fixture f(nodes);
     const auto flag = f.input("flag", 1);
     const auto value = f.input("value", 6);
-    const auto narrow = f.compute("narrow", OperationKind::kConcat, f.type(7), {flag, value});
+    const auto narrow = f.compute("narrow", ::wolvrix::lib::dialect::grh::op::concat, f.type(7), {flag, value});
     const auto narrowOp = f.graph.valueDef(narrow);
-    const auto partial = f.compute("partial", OperationKind::kConcat, f.type(7), {flag, value});
-    const auto wide = f.compute("wide", OperationKind::kConcat, f.type(7), {flag, value});
+    const auto partial = f.compute("partial", ::wolvrix::lib::dialect::grh::op::concat, f.type(7), {flag, value});
+    const auto wide = f.compute("wide", ::wolvrix::lib::dialect::grh::op::concat, f.type(7), {flag, value});
     f.low("low", narrow, 6);
     f.low("partial_out", partial, 5);
     f.graph.bindOutputPort("wide", wide);
@@ -345,7 +348,7 @@ void narrowedConcat(bool nodes)
     const auto reference = f.reference();
     f.run();
     const auto operands = f.graph.opOperands(narrowOp);
-    require(f.graph.valueWidth(narrow) == 6 && f.graph.opKind(narrowOp) == OperationKind::kAssign &&
+    require(f.graph.valueWidth(narrow) == 6 && f.graph.opKind(narrowOp) == ::wolvrix::lib::dialect::grh::op::assign &&
                 operands.size() == 1 && operands.front() == value,
             "UsedBits left a concat over its sole retained input");
     if (nodes) {
@@ -356,12 +359,40 @@ void narrowedConcat(bool nodes)
     }
     const auto partialOperands = f.graph.opOperands(f.graph.valueDef(partial));
     require(f.graph.valueWidth(partial) == 5 && partialOperands.size() == 1 &&
-                f.graph.opKind(f.graph.valueDef(partialOperands.front())) == OperationKind::kSliceStatic,
+                f.graph.opKind(f.graph.valueDef(partialOperands.front())) == ::wolvrix::lib::dialect::grh::op::sliceStatic,
             "UsedBits lost the truncation of a partially retained input");
-    require(f.graph.opKind(f.graph.valueDef(wide)) == OperationKind::kConcat && f.graph.valueWidth(wide) == 7,
+    require(f.graph.opKind(f.graph.valueDef(wide)) == ::wolvrix::lib::dialect::grh::op::concat && f.graph.valueWidth(wide) == 7,
             "UsedBits dropped the observed high bit of a concat");
     compare(reference, f, {{{"flag", 0}, {"value", 0}}, {{"flag", 1}, {"value", 32}},
                            {{"flag", 1}, {"value", 63}}});
+}
+
+void unusedConsumersAfterNarrowing(bool nodes)
+{
+    activeCase = "unusedConsumersAfterNarrowing";
+    Fixture f(nodes);
+    const auto input = f.input("input", 2);
+    const auto flag = f.input("flag", 1);
+    const auto source = f.invert("source", input);
+    const auto concat = f.compute("concat", ::wolvrix::lib::dialect::grh::op::concat, f.type(3), {flag, source});
+    const auto assign = f.compute("assign", ::wolvrix::lib::dialect::grh::op::assign, f.type(2), {source});
+    const auto replicate = f.compute("replicate", ::wolvrix::lib::dialect::grh::op::replicate, f.type(4), {source});
+    f.graph.setAttr(f.graph.valueDef(replicate), "rep", int64_t{2});
+    f.low("output", source, 1);
+
+    const auto reference = f.reference();
+    f.run();
+    f.checkWidth(source, 1);
+    const auto operands = f.graph.opOperands(f.graph.valueDef(concat));
+    require(operands.size() == 2 && f.graph.valueWidth(operands[0]) == 1 &&
+                f.graph.valueWidth(operands[1]) == 2 && f.graph.valueWidth(concat) == 3,
+            "UsedBits did not retain the original operand layout of the unused concat");
+    for (const auto consumer : {assign, replicate}) {
+        const auto inputs = f.graph.opOperands(f.graph.valueDef(consumer));
+        require(inputs.size() == 1 && f.graph.valueWidth(inputs.front()) == 2,
+                "UsedBits did not preserve the operand width of an unused consumer");
+    }
+    compare(reference, f, {{{"input", 0}, {"flag", 1}}, {{"input", 3}, {"flag", 0}}});
 }
 
 void narrowedLeftShift(bool nodes)
@@ -371,28 +402,28 @@ void narrowedLeftShift(bool nodes)
     const auto source = f.input("source", 2);
     const auto amount = f.constant("amount", "32'd1");
     const auto dynamicAmount = f.input("dynamic_amount", 2);
-    const auto shift = f.compute("shift", OperationKind::kShl, f.type(3), {source, amount});
-    const auto named = f.compute("named", OperationKind::kAssign, f.type(3), {shift});
+    const auto shift = f.compute("shift", ::wolvrix::lib::dialect::grh::op::shl, f.type(3), {source, amount});
+    const auto named = f.compute("named", ::wolvrix::lib::dialect::grh::op::assign, f.type(3), {shift});
     const auto low = f.low("low", named, 2);
     const auto lowOp = f.graph.valueDef(low);
     if (nodes)
         f.graph.addSemanticBoundaryUse({f.identities.at("named"), f.identities.at("low"), named, lowOp, 0, "data"});
 
-    const auto full = f.compute("full", OperationKind::kShl, f.type(3), {source, amount});
+    const auto full = f.compute("full", ::wolvrix::lib::dialect::grh::op::shl, f.type(3), {source, amount});
     f.graph.bindOutputPort("full", full);
     const auto stillSlice = f.low("still_slice", full, 2);
-    const auto dynamic = f.compute("dynamic", OperationKind::kShl, f.type(3), {source, dynamicAmount});
+    const auto dynamic = f.compute("dynamic", ::wolvrix::lib::dialect::grh::op::shl, f.type(3), {source, dynamicAmount});
     const auto dynamicSlice = f.low("dynamic_slice", dynamic, 2);
 
     const auto reference = f.reference();
     f.run();
-    require(f.graph.valueWidth(named) == 2 && f.graph.opKind(lowOp) == OperationKind::kAssign &&
+    require(f.graph.valueWidth(named) == 2 && f.graph.opKind(lowOp) == ::wolvrix::lib::dialect::grh::op::assign &&
                 f.graph.opOperands(lowOp)[0] == named,
             "UsedBits left a full-width slice over a narrowed left shift");
-    require(f.graph.opKind(f.graph.valueDef(stillSlice)) == OperationKind::kSliceStatic,
+    require(f.graph.opKind(f.graph.valueDef(stillSlice)) == ::wolvrix::lib::dialect::grh::op::sliceStatic,
             "UsedBits forwarded a partial slice of the observable full shift");
     require(f.graph.valueWidth(dynamic) == 2 &&
-                f.graph.opKind(f.graph.valueDef(dynamicSlice)) == OperationKind::kAssign &&
+                f.graph.opKind(f.graph.valueDef(dynamicSlice)) == ::wolvrix::lib::dialect::grh::op::assign &&
                 f.graph.opOperands(f.graph.valueDef(dynamicSlice))[0] == dynamic,
             "UsedBits kept a redundant slice after narrowing a dynamic shift");
     if (nodes) {
@@ -417,7 +448,7 @@ void constantLeftShiftDemand(bool nodes)
     const auto largeAmount = f.constant("shift_large", "32'd7");
     const auto unknownAmount = f.constant("shift_unknown", "3'bx");
     const auto shifted = [&](const std::string& name, ValueId data, ValueId amount) {
-        return f.compute(name, OperationKind::kShl, f.type(4, {}, true), {data, amount});
+        return f.compute(name, ::wolvrix::lib::dialect::grh::op::shl, f.type(4, {}, true), {data, amount});
     };
     const auto staticSource = f.invert("static_source", input);
     const auto staticShift = shifted("static_shift", staticSource, one);
@@ -458,8 +489,8 @@ void narrowedSignedTail(bool nodes)
     Fixture f(nodes);
     const auto input = f.input("input", 10, true);
     const auto offset = f.constant("offset", "10'sd72");
-    const auto difference = f.compute("difference", OperationKind::kSub, f.type(10, {}, true), {input, offset});
-    const auto tail = f.compute("tail", OperationKind::kSliceStatic, f.type(9), {difference});
+    const auto difference = f.compute("difference", ::wolvrix::lib::dialect::grh::op::sub, f.type(10, {}, true), {input, offset});
+    const auto tail = f.compute("tail", ::wolvrix::lib::dialect::grh::op::sliceStatic, f.type(9), {difference});
     const auto tailOp = f.graph.valueDef(tail);
     f.graph.setAttr(tailOp, "sliceStart", int64_t{0});
     f.graph.setAttr(tailOp, "sliceEnd", int64_t{8});
@@ -470,16 +501,16 @@ void narrowedSignedTail(bool nodes)
     const auto reference = f.reference();
 
     f.run(true);
-    const auto narrowed = f.graph.opAttrRange(tailOp).find(kNarrowedSliceReference);
+    const auto narrowed = f.graph.opAttrRange(tailOp).find(::wolvrix::lib::transform::kNarrowedSliceReference);
     require(f.graph.valueWidth(difference) == 9 && f.graph.valueSigned(difference) &&
-                !f.graph.valueSigned(tail) && f.graph.opKind(tailOp) == OperationKind::kAssign &&
+                !f.graph.valueSigned(tail) && f.graph.opKind(tailOp) == ::wolvrix::lib::dialect::grh::op::assign &&
                 narrowed && narrowed->value().get<bool>().value_or(false),
             "UsedBits did not preserve the unsigned type of the narrowed tail reference");
     if (nodes) {
         std::string error;
-        transform::PassManager manager;
+        ::wolvrix::lib::core::PassManager manager;
         manager.addPass(transform::makePass("alias-analysis", {}, error));
-        transform::PassDiagnostics diagnostics;
+        ::wolvrix::lib::core::PassDiagnostics diagnostics;
         require(manager.run(f.design, diagnostics).success && f.graph.validateSemanticTree().empty(),
                 "AliasAnalysis failed on the narrowed tail reference");
         require(!f.graph.semanticTree()->contains(f.identities.at("tail")) &&
@@ -499,7 +530,7 @@ void overwrittenGroups(bool nodes)
     const auto base = f.array("base", {base0, base1});
     const auto one = f.constant("one", "1'b1"), zero = f.constant("zero", "2'b00");
     const std::array indices{zero};
-    const std::array groups{CombArrayUpdateEntry{one, indices, old}, CombArrayUpdateEntry{one, indices, last}};
+    const std::array groups{::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{one, indices, old}, ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{one, indices, last}};
     const auto updated = f.update("updated", base, groups);
     f.low("selected", f.select("element", updated, {zero}), 3);
     f.low("baseObserved", base0, 1);
@@ -510,7 +541,7 @@ void overwrittenGroups(bool nodes)
     f.checkWidth(old, 1);
     f.checkWidth(last, 3);
     f.checkLeaf(updated, 3, {2});
-    require(f.graph.opKind(f.graph.valueDef(updated)) == OperationKind::kCombArrayUpdate,
+    require(f.graph.opKind(f.graph.valueDef(updated)) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate,
             "UsedBits lowered array updates to packed arithmetic");
     compare(reference, f, {{{"raw", 0}, {"newRaw", 0}}, {{"raw", 0xa5}, {"newRaw", 0x5a}},
                            {{"raw", 255}, {"newRaw", 255}}});
@@ -521,13 +552,13 @@ void conditionalAndUnknown(bool nodes, bool unknown)
     activeCase = unknown ? "unknown" : "conditional";
     Fixture f(nodes);
     const auto input = f.input("input"), previous = f.invert("previous", input);
-    const auto data = f.compute("data", OperationKind::kAssign, f.type(8),
+    const auto data = f.compute("data", ::wolvrix::lib::dialect::grh::op::assign, f.type(8),
         {f.constant("xData", "8'bxz101z01")});
     const auto base = f.array("base", {previous, previous});
     const auto enable = unknown ? f.constant("enable", "1'bx") : f.input("enable", 1);
     const auto zero = f.constant("zero", "2'b00");
     const std::array indices{zero};
-    const std::array groups{CombArrayUpdateEntry{enable, indices, data}};
+    const std::array groups{::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{enable, indices, data}};
     const auto updated = f.update("updated", base, groups);
     const auto element = f.select("element", updated, {zero});
     f.low("selected", element, 3);
@@ -549,11 +580,11 @@ void dynamicAddress(bool nodes)
     const auto raw = f.input("raw"), address = f.input("address", 4);
     const auto index = f.invert("index", address);
     const auto data = f.invert("data", raw);
-    const auto previous = f.compute("previous", OperationKind::kAssign, f.type(8), {raw});
+    const auto previous = f.compute("previous", ::wolvrix::lib::dialect::grh::op::assign, f.type(8), {raw});
     const auto base = f.array("base", {previous, previous});
     const auto one = f.constant("one", "1'b1"), zero = f.constant("zero", "2'b00");
     const std::array indices{index};
-    const std::array groups{CombArrayUpdateEntry{one, indices, data}};
+    const std::array groups{::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{one, indices, data}};
     const auto updated = f.update("updated", base, groups);
     f.low("selected", f.select("element", updated, {zero}), 3);
     f.low("addressLow", index, 1);
@@ -578,7 +609,7 @@ void partialAndWholeWrites(bool nodes)
     const auto first = f.array("first", {row, row});
     const auto one = f.constant("one", "1'b1"), zero = f.constant("zero", "2'b00");
     const std::array rowIndices{one};
-    const std::array groups{CombArrayUpdateEntry{one, {}, first}, CombArrayUpdateEntry{one, rowIndices, row}};
+    const std::array groups{::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{one, {}, first}, ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{one, rowIndices, row}};
     const auto updated = f.update("updated", base, groups);
     f.low("selected", f.select("element", updated, {one, zero}), 3);
     f.low("otherObserved", leaf1, 1);
@@ -597,7 +628,7 @@ void dynamicRead(bool nodes)
     const auto raw = f.input("raw"), address = f.input("address", 4);
     const auto index = f.invert("index", address);
     const auto first = f.invert("first", raw);
-    const auto second = f.compute("second", OperationKind::kAssign, f.type(8), {raw});
+    const auto second = f.compute("second", ::wolvrix::lib::dialect::grh::op::assign, f.type(8), {raw});
     const auto base = f.array("base", {first, second});
     f.low("selected", f.select("element", base, {index}), 3);
     f.low("addressLow", index, 1);
@@ -623,7 +654,7 @@ void disabledOrOutOfBounds(bool nodes, bool disabled)
     const auto index = f.constant("index", disabled ? "2'b00" : "65'h10000000000000000");
     const auto zero = f.constant("zero", "2'b00");
     const std::array indices{index};
-    const std::array groups{CombArrayUpdateEntry{enable, indices, data}};
+    const std::array groups{::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{enable, indices, data}};
     const auto updated = f.update("updated", base, groups);
     f.low("selected", f.select("element", updated, {zero}), 3);
     f.low("dataObserved", data, 1);
@@ -639,15 +670,15 @@ void unknownAddressLeafGeometry(bool nodes, bool knownOutOfBounds)
     activeCase = knownOutOfBounds ? "unknownAddressKnownOutOfBounds" : "unknownAddressLeafGeometry";
     Fixture f(nodes);
     const auto raw = f.input("raw");
-    const auto first = f.compute("first", OperationKind::kAssign, f.type(8), {raw});
+    const auto first = f.compute("first", ::wolvrix::lib::dialect::grh::op::assign, f.type(8), {raw});
     const auto second = f.invert("second", raw);
     const auto base = f.array("base", {first, second});
-    const auto data = f.compute("data", OperationKind::kAssign, f.type(8),
+    const auto data = f.compute("data", ::wolvrix::lib::dialect::grh::op::assign, f.type(8),
         {f.constant("xzData", "8'b1z0xxz01")});
     const auto index = f.constant("index", knownOutOfBounds ? "3'b1z0" : "3'b0x1");
     const auto one = f.constant("one", "1'b1");
     const std::array indices{index};
-    const std::array groups{CombArrayUpdateEntry{one, indices, data}};
+    const std::array groups{::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{one, indices, data}};
     const auto updated = f.update("updated", base, groups);
     const auto zero = f.constant("zero", "1'b0");
     const auto element = f.select("element", updated, {one});
@@ -667,24 +698,24 @@ void nestedOrderedLeafGeometry(bool nodes)
     activeCase = "nestedOrderedLeafGeometry";
     Fixture f(nodes);
     const auto raw = f.input("raw"), enable = f.input("enable", 1);
-    const auto a = f.compute("a", OperationKind::kAssign, f.type(8), {raw});
+    const auto a = f.compute("a", ::wolvrix::lib::dialect::grh::op::assign, f.type(8), {raw});
     const auto b = f.invert("b", raw);
-    const auto c = f.compute("c", OperationKind::kAssign, f.type(8),
+    const auto c = f.compute("c", ::wolvrix::lib::dialect::grh::op::assign, f.type(8),
         {f.constant("cBits", "8'h32")});
-    const auto d = f.compute("d", OperationKind::kAssign, f.type(8),
+    const auto d = f.compute("d", ::wolvrix::lib::dialect::grh::op::assign, f.type(8),
         {f.constant("dBits", "8'h5d")});
     const auto firstRow = f.array("firstRow", {a, b});
     const auto secondRow = f.array("secondRow", {c, d});
     const auto base = f.array("base", {secondRow, firstRow});
     const auto whole = f.array("whole", {firstRow, secondRow});
     const auto suffix = f.array("suffix", {d, c});
-    const auto last = f.compute("last", OperationKind::kAssign, f.type(8),
+    const auto last = f.compute("last", ::wolvrix::lib::dialect::grh::op::assign, f.type(8),
         {f.constant("lastBits", "8'hc7")});
     const auto one = f.constant("one", "1'b1"), zero = f.constant("zero", "1'b0");
     const std::array rowIndices{one};
     const std::array leafIndices{one, zero};
-    const std::array groups{CombArrayUpdateEntry{one, {}, whole},
-        CombArrayUpdateEntry{one, rowIndices, suffix}, CombArrayUpdateEntry{enable, leafIndices, last}};
+    const std::array groups{::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{one, {}, whole},
+        ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{one, rowIndices, suffix}, ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{enable, leafIndices, last}};
     const auto updated = f.update("updated", base, groups);
     const auto row = f.select("selectedRow", updated, {one});
     f.low("result00", f.select("element00", updated, {zero, zero}), 3);
@@ -695,8 +726,8 @@ void nestedOrderedLeafGeometry(bool nodes)
     f.run();
     for (const auto value : {whole, updated}) f.checkLeaf(value, 3, {2, 2});
     for (const auto value : {firstRow, suffix, row}) f.checkLeaf(value, 3, {2});
-    require(f.graph.opKind(f.graph.valueDef(updated)) == OperationKind::kCombArrayUpdate &&
-            sim::attribute<std::vector<int64_t>>(f.graph, f.graph.valueDef(updated), "indexCounts").value() ==
+    require(f.graph.opKind(f.graph.valueDef(updated)) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate &&
+            ::wolvrix::lib::core::readAttribute<std::vector<int64_t>>(f.graph, f.graph.valueDef(updated), "indexCounts").value() ==
                 std::vector<int64_t>{0, 1, 2}, "UsedBits changed ordered whole/suffix/leaf update groups");
     compare(reference, f, {{{"raw", 0x12}, {"enable", 0}}, {{"raw", 0xa5}, {"enable", 1}},
                            {{"raw", 0xe7}, {"enable", 0}}, {{"raw", 0x34}, {"enable", 1}}});
@@ -707,11 +738,11 @@ void shapedAssignAndMux(bool nodes, bool unknownSelector)
     activeCase = unknownSelector ? "shapedAssignAndUnknownMux" : "shapedAssignAndMux";
     Fixture f(nodes);
     const auto raw = f.input("raw", 16);
-    const auto packed = f.compute("packed", OperationKind::kAssign, f.type(16), {raw});
-    const auto assigned = f.compute("assigned", OperationKind::kAssign, f.type(16, {2}), {packed});
+    const auto packed = f.compute("packed", ::wolvrix::lib::dialect::grh::op::assign, f.type(16), {raw});
+    const auto assigned = f.compute("assigned", ::wolvrix::lib::dialect::grh::op::assign, f.type(16, {2}), {packed});
     const auto alternative = f.constant("alternative", "16'b1010xz01000110z1", {2});
     const auto selector = unknownSelector ? f.constant("selector", "1'bx") : f.input("selector", 1);
-    const auto selected = f.compute("selected", OperationKind::kMux, f.type(16, {2}),
+    const auto selected = f.compute("selected", ::wolvrix::lib::dialect::grh::op::mux, f.type(16, {2}),
         {selector, assigned, alternative});
     const auto zero = f.constant("zero", "1'b0"), one = f.constant("one", "1'b1");
     const auto highElement = f.select("highElement", selected, {one});
@@ -731,9 +762,9 @@ void sharedWholeArrayConsumer(bool nodes)
     Fixture f(nodes);
     const auto raw = f.input("raw");
     const auto a = f.invert("a", raw);
-    const auto b = f.compute("b", OperationKind::kAssign, f.type(8), {raw});
+    const auto b = f.compute("b", ::wolvrix::lib::dialect::grh::op::assign, f.type(8), {raw});
     const auto base = f.array("base", {a, b});
-    const auto assigned = f.compute("assigned", OperationKind::kAssign, f.type(16, {2}), {base});
+    const auto assigned = f.compute("assigned", ::wolvrix::lib::dialect::grh::op::assign, f.type(16, {2}), {base});
     const auto zero = f.constant("zero", "1'b0");
     f.low("selected", f.select("element", assigned, {zero}), 3);
     f.graph.bindOutputPort("whole", assigned);
@@ -751,8 +782,8 @@ void signedPackedArrayRepacking(bool nodes)
     activeCase = "signedPackedArrayRepacking";
     Fixture f(nodes);
     const auto raw = f.input("raw", 16);
-    const auto packed = f.compute("packed", OperationKind::kAssign, f.type(16, {}, true), {raw});
-    const auto assigned = f.compute("assigned", OperationKind::kAssign, f.type(16, {2}), {packed});
+    const auto packed = f.compute("packed", ::wolvrix::lib::dialect::grh::op::assign, f.type(16, {}, true), {raw});
+    const auto assigned = f.compute("assigned", ::wolvrix::lib::dialect::grh::op::assign, f.type(16, {2}), {packed});
     const auto zero = f.constant("zero", "1'b0"), one = f.constant("one", "1'b1");
     f.low("lowResult", f.select("lowElement", assigned, {zero}), 3);
     f.low("highResult", f.select("highElement", assigned, {one}), 3);
@@ -770,25 +801,25 @@ void signedExtensionArrayRepacking(bool nodes, char unknownSign = '\0', bool unk
     Fixture f(nodes);
     const auto source = unknownSign == '\0' ? f.input("source", 10, true) :
         f.constant("source", std::string("10'sb") + unknownSign + "101001011");
-    const auto sign = f.compute("sign", OperationKind::kSliceStatic, f.type(1), {source});
+    const auto sign = f.compute("sign", ::wolvrix::lib::dialect::grh::op::sliceStatic, f.type(1), {source});
     f.graph.setAttr(f.graph.valueDef(sign), "sliceStart", int64_t{9});
     f.graph.setAttr(f.graph.valueDef(sign), "sliceEnd", int64_t{9});
-    const auto fill = f.compute("fill", OperationKind::kReplicate, f.type(6), {sign});
+    const auto fill = f.compute("fill", ::wolvrix::lib::dialect::grh::op::replicate, f.type(6), {sign});
     f.graph.setAttr(f.graph.valueDef(fill), "rep", int64_t{6});
     // Extension is explicit in legal GRH: Assign only changes equal-width views.
-    const auto extended = f.compute("extended", OperationKind::kConcat,
+    const auto extended = f.compute("extended", ::wolvrix::lib::dialect::grh::op::concat,
         f.type(16, {}, true), {fill, source});
     const auto alternative = f.constant("alternative", "16'sh5a56");
     const auto selector = unknownSign == '\0' ? f.input("selector", 1) :
         f.constant("selector", unknownSelector ? "1'bx" : "1'b1");
-    const auto selected = f.compute("selected", OperationKind::kMux,
+    const auto selected = f.compute("selected", ::wolvrix::lib::dialect::grh::op::mux,
         f.type(16, {}, true), {selector, extended, alternative});
-    const auto view = f.compute("view", OperationKind::kAssign,
+    const auto view = f.compute("view", ::wolvrix::lib::dialect::grh::op::assign,
         f.type(16, {2}, true), {selected});
     const auto zero = f.constant("zero", "1'b0"), one = f.constant("one", "1'b1");
     const auto low = f.low("lowResult", f.select("lowElement", view, {zero}), 5);
     const auto high = f.low("highResult", f.select("highElement", view, {one}), 5);
-    const auto retained = f.compute("retained", OperationKind::kConcat, f.type(10), {high, low});
+    const auto retained = f.compute("retained", ::wolvrix::lib::dialect::grh::op::concat, f.type(10), {high, low});
     f.observeBits(retained, 10);
     const auto reference = f.reference();
     const auto operations = f.graph.operations().size();
@@ -814,11 +845,11 @@ void signedExtensionArrayRepacking(bool nodes, char unknownSign = '\0', bool unk
         std::string error;
         auto pass = transform::makePass(passName, {}, error);
         require(bool(pass), error);
-        transform::PassManager manager;
+        ::wolvrix::lib::core::PassManager manager;
         manager.options().keepDeclaredSymbols = false;
         manager.addPass(std::move(pass));
         manager.addPass(std::make_unique<transform::GrhVerifyPass>());
-        transform::PassDiagnostics diagnostics;
+        ::wolvrix::lib::core::PassDiagnostics diagnostics;
         const auto result = manager.run(f.design, diagnostics);
         if (!result.success)
             for (const auto& message : diagnostics.messages()) std::cerr << message.message << '\n';
@@ -871,10 +902,10 @@ void reshapedArrayLeafGeometry(bool nodes, bool reverse)
     activeCase = reverse ? "arrayViewFourToTwoCells" : "arrayViewTwoToFourCells";
     Fixture f(nodes);
     const auto raw = f.input("raw", 16);
-    const auto packed = f.compute("packed", OperationKind::kAssign, f.type(16), {raw});
-    const auto source = f.compute("source", OperationKind::kAssign,
+    const auto packed = f.compute("packed", ::wolvrix::lib::dialect::grh::op::assign, f.type(16), {raw});
+    const auto source = f.compute("source", ::wolvrix::lib::dialect::grh::op::assign,
                                   f.type(16, {reverse ? 4 : 2}), {packed});
-    const auto view = f.compute("view", OperationKind::kAssign,
+    const auto view = f.compute("view", ::wolvrix::lib::dialect::grh::op::assign,
                                 f.type(16, {reverse ? 2 : 4}), {source});
     const auto index = f.constant("index", reverse ? "2'd1" : "2'd2");
     f.low("result", f.select("element", view, {index}), reverse ? 3 : 1);
@@ -900,9 +931,9 @@ void largeArrayTypeView(bool nodes)
     Fixture f(nodes);
     constexpr int32_t cells = 65536;
     const auto raw = f.input("rawArray", cells * 8);
-    const auto packed = f.compute("packed", OperationKind::kAssign,
+    const auto packed = f.compute("packed", ::wolvrix::lib::dialect::grh::op::assign,
                                   f.type(cells * 8, {}, true), {raw});
-    const auto assigned = f.compute("assigned", OperationKind::kAssign,
+    const auto assigned = f.compute("assigned", ::wolvrix::lib::dialect::grh::op::assign,
                                     f.type(cells * 8, {cells}), {packed});
     f.graph.bindOutputPort("whole", assigned);
     // Exercise operand reconstruction even though the array itself retains
@@ -922,7 +953,7 @@ void signedFourStateArithmetic(bool nodes)
     Fixture f(nodes);
     const auto left = f.constant("left", "8'sbx0000011");
     const auto right = f.constant("right", "8'sb00000001");
-    const auto value = f.compute("sum", OperationKind::kAdd, f.type(8, {}, true), {left, right});
+    const auto value = f.compute("sum", ::wolvrix::lib::dialect::grh::op::add, f.type(8, {}, true), {left, right});
     f.low("result", value, 3);
     const auto reference = f.reference();
     f.run();
@@ -933,7 +964,7 @@ void signedFourStateArithmetic(bool nodes)
 void explicitTwoStateArithmetic(bool nodes)
 {
     activeCase = "explicitTwoStateArithmetic";
-    for (const auto kind : {OperationKind::kAdd, OperationKind::kSub, OperationKind::kMul}) {
+    for (const auto kind : {::wolvrix::lib::dialect::grh::op::add, ::wolvrix::lib::dialect::grh::op::sub, ::wolvrix::lib::dialect::grh::op::mul}) {
         Fixture f(nodes);
         const auto left = f.input("left"), right = f.input("right");
         const auto value = f.compute("arithmetic", kind, f.type(8), {left, right});
@@ -944,8 +975,8 @@ void explicitTwoStateArithmetic(bool nodes)
         grhsim_test::Oracle before(*reference.findGraph("top")), after(f.graph);
         for (uint64_t a = 0; a < 256; ++a) for (uint64_t b = 0; b < 256; ++b) {
             const std::map<std::string, uint64_t> sample{{"left", a}, {"right", b}};
-            const auto expected = kind == OperationKind::kAdd ? a + b :
-                kind == OperationKind::kSub ? a - b : a * b;
+            const auto expected = kind == ::wolvrix::lib::dialect::grh::op::add ? a + b :
+                kind == ::wolvrix::lib::dialect::grh::op::sub ? a - b : a * b;
             const auto original = before.eval(sample), narrowed = after.eval(sample);
             require(original.outputs == narrowed.outputs, "two-state arithmetic changed its output");
             require(slang::SVInt::fromString(narrowed.outputs.at("result")).as<uint64_t>().value() == (expected & 7),
@@ -967,8 +998,8 @@ void explicitTwoStateArrayControls(bool nodes)
     const auto mixedIndex = f.constant("mixedIndex", "2'bx1");
     const auto payload = f.constant("payload", "8'bxz10z101");
     const std::array firstIndex{zero}, secondIndex{mixedIndex};
-    const std::array groups{CombArrayUpdateEntry{disabled, firstIndex, payload},
-                            CombArrayUpdateEntry{enabled, secondIndex, payload}};
+    const std::array groups{::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{disabled, firstIndex, payload},
+                            ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{enabled, secondIndex, payload}};
     const auto updated = f.update("updated", base, groups);
     f.low("low0", f.select("cell0", updated, {zero}), 3);
     f.low("low1", f.select("cell1", updated, {one}), 3);
@@ -986,13 +1017,13 @@ void explicitTwoStateArrayControls(bool nodes)
         }
     };
     check();
-    transform::PassManager manager;
+    ::wolvrix::lib::core::PassManager manager;
     manager.options().keepDeclaredSymbols = false;
     std::string error;
     const std::array<std::string_view, 1> arguments{"-semantics=2state"};
     manager.addPass(transform::makePass("split-nodes", arguments, error));
     manager.addPass(transform::makePass("dead-code-elim", {}, error));
-    transform::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     require(manager.run(f.design, diagnostics).success, "two-state array integration failed");
     require(f.graph.validateSemanticTree().empty() && f.graph.validateUseLists().empty(),
             "two-state array integration broke semantic/use links");
@@ -1004,16 +1035,16 @@ void stateEndpoints(bool nodes)
     activeCase = "stateEndpoints";
     Fixture f(nodes);
     const auto clock = f.input("clock", 1), enable = f.input("enable", 1), data = f.input("data");
-    const auto state = f.graph.createOperation(OperationKind::kRegister, f.graph.internSymbol("state"));
-    setStateLogicalType(f.graph, state, f.type(8));
-    f.graph.setAttr(state, "initValue", std::string("8'h00"));
-    const auto current = f.compute("current", OperationKind::kRegisterReadPort, f.type(8), {});
+    const auto state = f.graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, f.graph.internSymbol("state"));
+    ::wolvrix::lib::dialect::grh::setStateLogicalType(f.graph, state, f.type(8));
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(f.graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "8'h00"}});
+    const auto current = f.compute("current", ::wolvrix::lib::dialect::grh::op::registerReadPort, f.type(8), {});
     f.graph.setAttr(f.graph.valueDef(current), "regSymbol", std::string("state"));
-    const auto writer = f.graph.createOperation(OperationKind::kRegisterWritePort);
+    const auto writer = f.graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort);
     for (const auto input : {enable, data, clock}) f.graph.addOperand(writer, input);
     f.graph.setAttr(writer, "regSymbol", std::string("state"));
     f.graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge"});
-    f.graph.assignWriterOrder(writer, "state");
+    f.writerOrder.assign(f.graph, writer, "state");
     SemanticId next = 0;
     if (nodes) {
         next = f.graph.addSemanticNode({0, f.graph.semanticTree()->root(), "next", {writer}, {}});
@@ -1031,7 +1062,7 @@ void stateEndpoints(bool nodes)
     f.low("result", current, 3);
     const auto reference = f.reference();
     f.run();
-    require(stateLogicalType(f.graph, state).width == 3, "scalar state did not narrow");
+    require(::wolvrix::lib::dialect::grh::stateLogicalType(f.graph, state).width == 3, "scalar state did not narrow");
     f.checkWidth(current, 3);
     if (nodes) {
         bool found = false;
@@ -1066,18 +1097,18 @@ void stateReferenceDiagnostics(bool nodes)
         activeCase = name;
         Fixture f(nodes);
         const auto source = f.input("source");
-        const auto state = f.graph.createOperation(OperationKind::kRegister, f.graph.internSymbol("state"));
-        setStateLogicalType(f.graph, state, f.type(8));
-        f.graph.setAttr(state, "initValue", std::string("8'h00"));
+        const auto state = f.graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, f.graph.internSymbol("state"));
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(f.graph, state, f.type(8));
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(f.graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "8'h00"}});
         const auto carrier = f.invert("carrier", source);
         const auto operation = f.graph.valueDef(carrier);
         if (reg) f.graph.setAttr(operation, "regSymbol", *reg);
         if (latch) f.graph.setAttr(operation, "latchSymbol", *latch);
-        const auto stamp = transform::DesignStamp::capture(f.graph);
-        transform::PassManager manager;
+        const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(f.graph);
+        ::wolvrix::lib::core::PassManager manager;
         manager.options().keepDeclaredSymbols = false;
         manager.addPass(std::make_unique<sim::UsedBitsPass>());
-        transform::PassDiagnostics diagnostics;
+        ::wolvrix::lib::core::PassDiagnostics diagnostics;
         const auto result = manager.run(f.design, diagnostics);
         require(!result.success && !result.changed && diagnostics.hasError() && stamp.matches(f.graph),
                 "invalid state reference was accepted or changed the graph");
@@ -1108,10 +1139,10 @@ void stateReferenceEligibility(bool nodes)
         Fixture f(nodes);
         const auto source = f.input("source");
         const auto makeState = [&](const std::string& name) {
-            const auto state = f.graph.createOperation(OperationKind::kRegister, f.graph.internSymbol(name));
-            setStateLogicalType(f.graph, state, f.type(8));
-            f.graph.setAttr(state, "initValue", std::string("8'had"));
-            const auto current = f.compute(name + "Current", OperationKind::kRegisterReadPort, f.type(8), {});
+            const auto state = f.graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, f.graph.internSymbol(name));
+            ::wolvrix::lib::dialect::grh::setStateLogicalType(f.graph, state, f.type(8));
+            ::wolvrix::lib::dialect::grh::setStateInitSpec(f.graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "8'had"}});
+            const auto current = f.compute(name + "Current", ::wolvrix::lib::dialect::grh::op::registerReadPort, f.type(8), {});
             f.graph.setAttr(f.graph.valueDef(current), "regSymbol", name);
             f.low(name + "Result", current, 3);
             return std::pair{state, current};
@@ -1128,10 +1159,10 @@ void stateReferenceEligibility(bool nodes)
         const auto reference = f.reference();
         f.run();
         const auto expected = variant ? 8 : 3;
-        require(stateLogicalType(f.graph, state).width == expected,
+        require(::wolvrix::lib::dialect::grh::stateLogicalType(f.graph, state).width == expected,
                 "unexpected state reference changed eligibility for variant " + std::to_string(variant));
         f.checkWidth(current, expected);
-        require(stateLogicalType(f.graph, otherState).width == 3,
+        require(::wolvrix::lib::dialect::grh::stateLogicalType(f.graph, otherState).width == 3,
                 "secondary reference overrode regSymbol precedence");
         f.checkWidth(otherCurrent, 3);
         f.checkWidth(carrier, 3);
@@ -1143,15 +1174,15 @@ void latchReferenceResolution(bool nodes)
 {
     activeCase = "latchReferenceResolution";
     Fixture f(nodes);
-    const auto state = f.graph.createOperation(OperationKind::kLatch, f.graph.internSymbol("state"));
-    setStateLogicalType(f.graph, state, f.type(8));
-    f.graph.setAttr(state, "initValue", std::string("8'had"));
-    const auto current = f.compute("current", OperationKind::kLatchReadPort, f.type(8), {});
+    const auto state = f.graph.createOperation(::wolvrix::lib::dialect::grh::op::latch, f.graph.internSymbol("state"));
+    ::wolvrix::lib::dialect::grh::setStateLogicalType(f.graph, state, f.type(8));
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(f.graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "8'had"}});
+    const auto current = f.compute("current", ::wolvrix::lib::dialect::grh::op::latchReadPort, f.type(8), {});
     f.graph.setAttr(f.graph.valueDef(current), "latchSymbol", std::string("state"));
     f.low("result", current, 3);
     const auto reference = f.reference();
     f.run();
-    require(stateLogicalType(f.graph, state).width == 3, "latch reference did not resolve for narrowing");
+    require(::wolvrix::lib::dialect::grh::stateLogicalType(f.graph, state).width == 3, "latch reference did not resolve for narrowing");
     f.checkWidth(current, 3);
     compare(reference, f, {std::map<std::string, uint64_t>{}});
 }
@@ -1194,6 +1225,7 @@ int main()
             scalarGeometry(nodes);
             droppedCarry(nodes);
             narrowedConcat(nodes);
+            unusedConsumersAfterNarrowing(nodes);
             narrowedLeftShift(nodes);
             constantLeftShiftDemand(nodes);
             narrowedSignedTail(nodes);

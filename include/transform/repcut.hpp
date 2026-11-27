@@ -21,13 +21,13 @@ namespace wolvrix::lib::transform
         bool keepIntermediateFiles = false;
     };
 
-    class RepcutPass : public Pass
+    class RepcutPass : public core::Pass
     {
     public:
         RepcutPass();
         explicit RepcutPass(RepcutOptions options);
 
-        PassResult run() override;
+        core::PassResult run() override;
 
     private:
         RepcutOptions options_;

@@ -1,6 +1,9 @@
 #include "transform/demo_stats.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
+#include "input_validation.hpp"
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -17,18 +20,18 @@ namespace wolvrix::lib::transform
 {
 
     StatsPass::StatsPass()
-        : Pass("stats", "operation-value-stats", "Count graphs, operations, and values for diagnostics"),
+        : core::Pass("stats", "operation-value-stats", "Count graphs, operations, and values for diagnostics", detail::validateRtlInput),
           options_({})
     {
     }
 
     StatsPass::StatsPass(StatsOptions options)
-        : Pass("stats", "operation-value-stats", "Count graphs, operations, and values for diagnostics"),
+        : core::Pass("stats", "operation-value-stats", "Count graphs, operations, and values for diagnostics", detail::validateRtlInput),
           options_(std::move(options))
     {
     }
 
-    PassResult StatsPass::run()
+    core::PassResult StatsPass::run()
     {
         std::size_t graphCount = 0;
         std::size_t opCount = 0;
@@ -67,7 +70,7 @@ namespace wolvrix::lib::transform
         MaxSymbolEntry maxCombResultUsers;
         MaxSymbolEntry maxCombFanout;
         MaxSymbolEntry maxReadportFanout;
-        auto getIntAttr = [](wolvrix::lib::grh::AttrRange attrs,
+        auto getIntAttr = [](wolvrix::lib::core::AttrRange attrs,
                              std::string_view key) -> std::optional<int64_t>
         {
             for (const auto &attr : attrs)
@@ -83,7 +86,7 @@ namespace wolvrix::lib::transform
             }
             return std::nullopt;
         };
-        auto getIntArrayAttr = [](wolvrix::lib::grh::AttrRange attrs,
+        auto getIntArrayAttr = [](wolvrix::lib::core::AttrRange attrs,
                                   std::string_view key) -> std::optional<std::span<const int64_t>>
         {
             for (const auto &attr : attrs)
@@ -96,50 +99,50 @@ namespace wolvrix::lib::transform
             return std::nullopt;
         };
 
-        auto isCombinationalOp = [](wolvrix::lib::grh::OperationKind kind) -> bool
+        auto isCombinationalOp = [](wolvrix::lib::core::OperationKind kind) -> bool
         {
             switch (kind)
             {
-            case wolvrix::lib::grh::OperationKind::kRegister:
-            case wolvrix::lib::grh::OperationKind::kRegisterReadPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayMaskPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterFillPort:
-            case wolvrix::lib::grh::OperationKind::kLatch:
-            case wolvrix::lib::grh::OperationKind::kLatchReadPort:
-            case wolvrix::lib::grh::OperationKind::kLatchWritePort:
-            case wolvrix::lib::grh::OperationKind::kInstance:
-            case wolvrix::lib::grh::OperationKind::kBlackbox:
-            case wolvrix::lib::grh::OperationKind::kSystemFunction:
-            case wolvrix::lib::grh::OperationKind::kSystemTask:
-            case wolvrix::lib::grh::OperationKind::kDpicImport:
-            case wolvrix::lib::grh::OperationKind::kDpicCall:
-            case wolvrix::lib::grh::OperationKind::kXMRRead:
-            case wolvrix::lib::grh::OperationKind::kXMRWrite:
+            case ::wolvrix::lib::dialect::grh::op::registerDecl:
+            case ::wolvrix::lib::dialect::grh::op::registerReadPort:
+            case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerFillPort:
+            case ::wolvrix::lib::dialect::grh::op::latch:
+            case ::wolvrix::lib::dialect::grh::op::latchReadPort:
+            case ::wolvrix::lib::dialect::grh::op::latchWritePort:
+            case ::wolvrix::lib::dialect::grh::op::instance:
+            case ::wolvrix::lib::dialect::grh::op::blackbox:
+            case ::wolvrix::lib::dialect::grh::op::systemFunction:
+            case ::wolvrix::lib::dialect::grh::op::systemTask:
+            case ::wolvrix::lib::dialect::grh::op::dpicImport:
+            case ::wolvrix::lib::dialect::grh::op::dpicCall:
+            case ::wolvrix::lib::dialect::grh::op::xmrRead:
+            case ::wolvrix::lib::dialect::grh::op::xmrWrite:
                 return false;
             default:
                 return true;
             }
         };
-        auto isStatefulWritePort = [](wolvrix::lib::grh::OperationKind kind) -> bool
+        auto isStatefulWritePort = [](wolvrix::lib::core::OperationKind kind) -> bool
         {
             switch (kind)
             {
-            case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayMaskPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterFillPort:
-            case wolvrix::lib::grh::OperationKind::kLatchWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerFillPort:
+            case ::wolvrix::lib::dialect::grh::op::latchWritePort:
                 return true;
             default:
                 return false;
             }
         };
-        auto qualifyGraphSymbol = [](const wolvrix::lib::grh::Graph *graph) -> std::string
+        auto qualifyGraphSymbol = [](const wolvrix::lib::core::Graph *graph) -> std::string
         {
             if (!graph)
             {
@@ -152,8 +155,8 @@ namespace wolvrix::lib::transform
             }
             return "graph#" + std::to_string(graph->id().index);
         };
-        auto qualifyValueSymbol = [&](const wolvrix::lib::grh::Graph *graph,
-                                      const wolvrix::lib::grh::ValueId &valueId) -> std::string
+        auto qualifyValueSymbol = [&](const wolvrix::lib::core::Graph *graph,
+                                      const wolvrix::lib::core::ValueId &valueId) -> std::string
         {
             std::string symbol;
             if (graph && valueId.valid())
@@ -170,8 +173,8 @@ namespace wolvrix::lib::transform
             }
             return qualifyGraphSymbol(graph) + "::" + symbol;
         };
-        auto qualifyOpSymbol = [&](const wolvrix::lib::grh::Graph *graph,
-                                   const wolvrix::lib::grh::OperationId &opId) -> std::string
+        auto qualifyOpSymbol = [&](const wolvrix::lib::core::Graph *graph,
+                                   const wolvrix::lib::core::OperationId &opId) -> std::string
         {
             std::string symbol;
             if (graph && opId.valid())
@@ -231,23 +234,23 @@ namespace wolvrix::lib::transform
 
         struct ConeTask
         {
-            const wolvrix::lib::grh::Graph *graph = nullptr;
-            wolvrix::lib::grh::ValueId root{};
+            const wolvrix::lib::core::Graph *graph = nullptr;
+            wolvrix::lib::core::ValueId root{};
         };
         struct GraphContext
         {
-            const wolvrix::lib::grh::Graph *graph = nullptr;
-            std::unordered_map<wolvrix::lib::grh::ValueId, std::size_t,
-                               wolvrix::lib::grh::ValueIdHash>
+            const wolvrix::lib::core::Graph *graph = nullptr;
+            std::unordered_map<wolvrix::lib::core::ValueId, std::size_t,
+                               wolvrix::lib::core::ValueIdHash>
                 outputPortCounts;
-            std::unordered_map<wolvrix::lib::grh::ValueId, std::size_t,
-                               wolvrix::lib::grh::ValueIdHash>
+            std::unordered_map<wolvrix::lib::core::ValueId, std::size_t,
+                               wolvrix::lib::core::ValueIdHash>
                 declaredValueCounts;
         };
         struct FanoutTask
         {
             const GraphContext *ctx = nullptr;
-            wolvrix::lib::grh::OperationId op{};
+            wolvrix::lib::core::OperationId op{};
         };
         struct ConeLocal
         {
@@ -257,11 +260,11 @@ namespace wolvrix::lib::transform
             MaxSymbolEntry maxDepth;
             MaxSymbolEntry maxSize;
             MaxSymbolEntry maxFanin;
-            std::unordered_map<wolvrix::lib::grh::ValueId, uint64_t,
-                               wolvrix::lib::grh::ValueIdHash>
+            std::unordered_map<wolvrix::lib::core::ValueId, uint64_t,
+                               wolvrix::lib::core::ValueIdHash>
                 depthMemo;
-            std::unordered_map<wolvrix::lib::grh::ValueId, uint8_t,
-                               wolvrix::lib::grh::ValueIdHash>
+            std::unordered_map<wolvrix::lib::core::ValueId, uint8_t,
+                               wolvrix::lib::core::ValueIdHash>
                 depthState;
         };
         struct FanoutLocal
@@ -318,7 +321,7 @@ namespace wolvrix::lib::transform
                 const auto width = getIntAttr(attrs, "width");
                 switch (kind)
                 {
-                case wolvrix::lib::grh::OperationKind::kRegister:
+                case ::wolvrix::lib::dialect::grh::op::registerDecl:
                     if (width && *width > 0)
                     {
                         ++registerWidthCounts[*width];
@@ -360,7 +363,7 @@ namespace wolvrix::lib::transform
                         }
                     }
                     break;
-                case wolvrix::lib::grh::OperationKind::kLatch:
+                case ::wolvrix::lib::dialect::grh::op::latch:
                     if (width && *width > 0)
                     {
                         ++latchWidthCounts[*width];
@@ -372,7 +375,7 @@ namespace wolvrix::lib::transform
                         }
                     }
                     break;
-                case wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort:
+                case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
                     {
                         const auto results = graph->opResults(opId);
                         if (!results.empty())
@@ -385,9 +388,9 @@ namespace wolvrix::lib::transform
                         }
                     }
                     break;
-                case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
-                case wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort:
-                case wolvrix::lib::grh::OperationKind::kLatchWritePort:
+                case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+                case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+                case ::wolvrix::lib::dialect::grh::op::latchWritePort:
                     {
                         const auto operands = graph->opOperands(opId);
                         if (operands.size() >= 2)
@@ -397,23 +400,23 @@ namespace wolvrix::lib::transform
                         }
                     }
                     break;
-                case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayPort:
-                case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayMaskPort:
-                case wolvrix::lib::grh::OperationKind::kRegisterFillPort:
+                case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+                case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+                case ::wolvrix::lib::dialect::grh::op::registerFillPort:
                     {
                         const auto operands = graph->opOperands(opId);
                         std::size_t dataIndex = 1;
-                        if (kind != wolvrix::lib::grh::OperationKind::kRegisterFillPort)
+                        if (kind != ::wolvrix::lib::dialect::grh::op::registerFillPort)
                         {
-                            const wolvrix::lib::grh::Operation writeOp = graph->getOperation(opId);
+                            const wolvrix::lib::core::Operation writeOp = graph->getOperation(opId);
                             const std::optional<std::size_t> eventStart =
-                                wolvrix::lib::grh::firstEventOperandIndex(writeOp);
+                                ::wolvrix::lib::dialect::grh::firstEventOperandIndex(writeOp);
                             if (!eventStart)
                             {
                                 break;
                             }
                             dataIndex = *eventStart -
-                                        (kind == wolvrix::lib::grh::OperationKind::kRegisterWriteArrayMaskPort ? 2 : 1);
+                                        (kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort ? 2 : 1);
                         }
                         if (operands.size() > dataIndex)
                         {
@@ -449,9 +452,9 @@ namespace wolvrix::lib::transform
                 }
                 switch (kind)
                 {
-                case wolvrix::lib::grh::OperationKind::kRegisterReadPort:
-                case wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort:
-                case wolvrix::lib::grh::OperationKind::kLatchReadPort:
+                case ::wolvrix::lib::dialect::grh::op::registerReadPort:
+                case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
+                case ::wolvrix::lib::dialect::grh::op::latchReadPort:
                     readportFanoutTasks.push_back({&ctx, opId});
                     break;
                 default:
@@ -525,7 +528,7 @@ namespace wolvrix::lib::transform
                 {
                     return;
                 }
-                auto computeDepth = [&](auto &&self, wolvrix::lib::grh::ValueId valueId) -> uint64_t
+                auto computeDepth = [&](auto &&self, wolvrix::lib::core::ValueId valueId) -> uint64_t
                 {
                     if (!valueId.valid())
                     {
@@ -564,16 +567,16 @@ namespace wolvrix::lib::transform
                     return depth;
                 };
 
-                std::unordered_set<wolvrix::lib::grh::OperationId,
-                                   wolvrix::lib::grh::OperationIdHash>
+                std::unordered_set<wolvrix::lib::core::OperationId,
+                                   wolvrix::lib::core::OperationIdHash>
                     visitedOps;
-                std::unordered_set<wolvrix::lib::grh::ValueId,
-                                   wolvrix::lib::grh::ValueIdHash>
+                std::unordered_set<wolvrix::lib::core::ValueId,
+                                   wolvrix::lib::core::ValueIdHash>
                     visitedValues;
-                std::unordered_set<wolvrix::lib::grh::ValueId,
-                                   wolvrix::lib::grh::ValueIdHash>
+                std::unordered_set<wolvrix::lib::core::ValueId,
+                                   wolvrix::lib::core::ValueIdHash>
                     leafValues;
-                std::vector<wolvrix::lib::grh::ValueId> stack;
+                std::vector<wolvrix::lib::core::ValueId> stack;
                 stack.push_back(task.root);
                 while (!stack.empty())
                 {
@@ -630,22 +633,22 @@ namespace wolvrix::lib::transform
         }
 
         auto computeSinkFanout = [&](const GraphContext *ctx,
-                                     std::span<const wolvrix::lib::grh::ValueId> roots) -> uint64_t
+                                     std::span<const wolvrix::lib::core::ValueId> roots) -> uint64_t
         {
             const auto *graph = ctx->graph;
-            std::unordered_set<wolvrix::lib::grh::OperationId,
-                               wolvrix::lib::grh::OperationIdHash>
+            std::unordered_set<wolvrix::lib::core::OperationId,
+                               wolvrix::lib::core::OperationIdHash>
                 drivenSinks;
-            std::unordered_set<wolvrix::lib::grh::ValueId,
-                               wolvrix::lib::grh::ValueIdHash>
+            std::unordered_set<wolvrix::lib::core::ValueId,
+                               wolvrix::lib::core::ValueIdHash>
                 visitedValues;
-            std::unordered_set<wolvrix::lib::grh::OperationId,
-                               wolvrix::lib::grh::OperationIdHash>
+            std::unordered_set<wolvrix::lib::core::OperationId,
+                               wolvrix::lib::core::OperationIdHash>
                 visitedOps;
-            std::unordered_set<wolvrix::lib::grh::ValueId,
-                               wolvrix::lib::grh::ValueIdHash>
+            std::unordered_set<wolvrix::lib::core::ValueId,
+                               wolvrix::lib::core::ValueIdHash>
                 sinkSeen;
-            std::vector<wolvrix::lib::grh::ValueId> stack;
+            std::vector<wolvrix::lib::core::ValueId> stack;
             stack.reserve(roots.size());
             for (const auto &root : roots)
             {
@@ -897,7 +900,7 @@ namespace wolvrix::lib::transform
 
         info(message);
 
-        PassResult result;
+        core::PassResult result;
         result.changed = false;
         result.failed = false;
         result.artifacts.push_back(message);

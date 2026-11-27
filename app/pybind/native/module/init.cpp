@@ -1,17 +1,17 @@
 #include <Python.h>
 
-#include "core/allocator.hpp"
-#include "core/grh.hpp"
+#include "core/detail/allocator.hpp"
+#include "core/detail/graph_profile.hpp"
+#include "core/wolvrix.hpp"
 #include "native/module/methods.hpp"
 
 namespace wolvrix::app::pybind {
 
 PyObject *py_graph_profile_stats(PyObject *, PyObject *) {
-    using namespace wolvrix::lib::grh;
-    if (!graphProfileEnabled()) {
+    if (!::wolvrix::lib::core::detail::graphProfileEnabled()) {
         Py_RETURN_NONE;
     }
-    const auto stats = graphProfileStats();
+    const auto stats = ::wolvrix::lib::core::detail::graphProfileStats();
     return Py_BuildValue("{s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K}",
                          "symbol_inserts", static_cast<unsigned long long>(stats.symbolInserts),
                          "attribute_writes", static_cast<unsigned long long>(stats.attributeWrites),
@@ -25,7 +25,7 @@ PyObject *py_graph_profile_stats(PyObject *, PyObject *) {
 }
 
 PyObject *py_allocator_configuration(PyObject *, PyObject *) {
-    const auto config = wolvrix::lib::allocator::configuration();
+    const auto config = wolvrix::lib::core::detail::configuration();
     PyObject *genericCollect;
     if (config.genericCollect > 0) {
         genericCollect = PyLong_FromLong(config.genericCollect);
@@ -42,7 +42,7 @@ PyObject *py_allocator_configuration(PyObject *, PyObject *) {
 }
 
 PyObject *py_allocator_statistics(PyObject *, PyObject *) {
-    const auto stats = wolvrix::lib::allocator::statistics();
+    const auto stats = wolvrix::lib::core::detail::statistics();
     if (!stats.enabled) {
         Py_RETURN_NONE;
     }

@@ -1,4 +1,6 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "transform/verify.hpp"
 
@@ -7,7 +9,7 @@
 #include <vector>
 
 using namespace wolvrix::lib::transform;
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -34,7 +36,7 @@ namespace
 
     OperationId addRegister(Graph &graph, const std::string &name, int64_t width)
     {
-        OperationId op = graph.createOperation(OperationKind::kRegister, graph.internSymbol(name));
+        OperationId op = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol(name));
         graph.setAttr(op, "width", width);
         graph.setAttr(op, "isSigned", false);
         return op;
@@ -52,7 +54,7 @@ int main()
         graph.setAttr(reg, "shape", AttributeValue(std::vector<int64_t>{4}));
         const std::vector<int64_t> shape{4};
         ValueId arr = graph.createValue(graph.internSymbol("arr"), 32, false, ValueType::Logic, shape);
-        OperationId read = graph.createOperation(OperationKind::kRegisterReadPort,
+        OperationId read = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort,
                                                  graph.internSymbol("read_arr"));
         graph.addResult(read, arr);
         graph.setAttr(read, "regSymbol", std::string("reg_arr"));
@@ -74,11 +76,11 @@ int main()
         }
     }
 
-    // Case 3: kLatch must not carry a shape attr.
+    // Case 3: grh.latch must not carry a shape attr.
     {
         Design design;
         Graph &graph = design.createGraph("bad_latch");
-        OperationId latch = graph.createOperation(OperationKind::kLatch, graph.internSymbol("latch0"));
+        OperationId latch = graph.createOperation(::wolvrix::lib::dialect::grh::op::latch, graph.internSymbol("latch0"));
         graph.setAttr(latch, "width", int64_t(8));
         graph.setAttr(latch, "isSigned", false);
         graph.setAttr(latch, "shape", AttributeValue(std::vector<int64_t>{2}));
@@ -133,7 +135,7 @@ int main()
 
         Graph &parent = design.createGraph("parent");
         ValueId parentIn = parent.createValue(parent.internSymbol("parent_in"), 32, false);
-        OperationId inst = parent.createOperation(OperationKind::kInstance, parent.internSymbol("u_child"));
+        OperationId inst = parent.createOperation(::wolvrix::lib::dialect::grh::op::instance, parent.internSymbol("u_child"));
         parent.setAttr(inst, "moduleName", std::string("child"));
         parent.setAttr(inst, "instanceName", std::string("u_child"));
         parent.setAttr(inst, "inputPortName", std::vector<std::string>{"in"});
@@ -151,7 +153,7 @@ int main()
         bool sawShapeWarning = false;
         for (const auto &message : diags.messages())
         {
-            if (message.kind == wolvrix::lib::diag::DiagnosticKind::Warning &&
+            if (message.kind == wolvrix::lib::core::DiagnosticKind::Warning &&
                 message.message.find("shape mismatch") != std::string::npos)
             {
                 sawShapeWarning = true;
@@ -163,7 +165,7 @@ int main()
         }
     }
 
-    // Case 6: kSliceArray shape rules (stage-02 semantics).
+    // Case 6: grh.sliceArray shape rules (stage-02 semantics).
     {
         // Valid: k=1 on rank-2 base -> sub-array with remaining shape.
         Design design;
@@ -173,7 +175,7 @@ int main()
         const std::vector<int64_t> baseShape{2, 4};
         ValueId arr = graph.createValue(graph.internSymbol("arr"), 64, false, ValueType::Logic,
                                         baseShape);
-        OperationId read = graph.createOperation(OperationKind::kRegisterReadPort,
+        OperationId read = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort,
                                                  graph.internSymbol("read_arr"));
         graph.addResult(read, arr);
         graph.setAttr(read, "regSymbol", std::string("reg_arr"));
@@ -181,14 +183,14 @@ int main()
         const std::vector<int64_t> subShape{4};
         ValueId row = graph.createValue(graph.internSymbol("row"), 32, false, ValueType::Logic,
                                         subShape);
-        OperationId sliceRow = graph.createOperation(OperationKind::kSliceArray,
+        OperationId sliceRow = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray,
                                                      graph.internSymbol("slice_row"));
         graph.addOperand(sliceRow, arr);
         graph.addOperand(sliceRow, idx);
         graph.addResult(sliceRow, row);
         if (!runVerify(design))
         {
-            return fail("valid kSliceArray graph failed verification");
+            return fail("valid grh.sliceArray graph failed verification");
         }
     }
     {
@@ -198,14 +200,14 @@ int main()
         ValueId flat = graph.createValue(graph.internSymbol("flat"), 32, false);
         ValueId idx = graph.createValue(graph.internSymbol("idx"), 4, false);
         ValueId elem = graph.createValue(graph.internSymbol("elem"), 8, false);
-        OperationId slice = graph.createOperation(OperationKind::kSliceArray,
+        OperationId slice = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray,
                                                   graph.internSymbol("slice"));
         graph.addOperand(slice, flat);
         graph.addOperand(slice, idx);
         graph.addResult(slice, elem);
         if (runVerify(design))
         {
-            return fail("kSliceArray on a scalar base passed verification");
+            return fail("grh.sliceArray on a scalar base passed verification");
         }
     }
     {
@@ -217,7 +219,7 @@ int main()
                                         baseShape);
         ValueId idx = graph.createValue(graph.internSymbol("idx"), 4, false);
         ValueId elem = graph.createValue(graph.internSymbol("elem"), 8, false);
-        OperationId slice = graph.createOperation(OperationKind::kSliceArray,
+        OperationId slice = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray,
                                                   graph.internSymbol("slice"));
         graph.addOperand(slice, arr);
         graph.addOperand(slice, idx);
@@ -225,7 +227,7 @@ int main()
         graph.addResult(slice, elem);
         if (runVerify(design))
         {
-            return fail("kSliceArray with more indices than rank passed verification");
+            return fail("grh.sliceArray with more indices than rank passed verification");
         }
     }
     {
@@ -239,14 +241,14 @@ int main()
         const std::vector<int64_t> wrongShape{2, 2};
         ValueId row = graph.createValue(graph.internSymbol("row"), 32, false, ValueType::Logic,
                                         wrongShape);
-        OperationId slice = graph.createOperation(OperationKind::kSliceArray,
+        OperationId slice = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray,
                                                   graph.internSymbol("slice"));
         graph.addOperand(slice, arr);
         graph.addOperand(slice, idx);
         graph.addResult(slice, row);
         if (runVerify(design))
         {
-            return fail("kSliceArray with mismatched result shape passed verification");
+            return fail("grh.sliceArray with mismatched result shape passed verification");
         }
     }
 
@@ -254,6 +256,7 @@ int main()
     {
         Design design;
         Graph &graph = design.createGraph("ports_ok");
+        ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
         OperationId reg = addRegister(graph, "reg_arr", 128);
         graph.setAttr(reg, "shape", AttributeValue(std::vector<int64_t>{4, 4}));
         // element = 8 bit; sub-array at k=1 = 32 bit shape [4]
@@ -264,13 +267,13 @@ int main()
         const std::vector<int64_t> wholeShape{4, 4};
         ValueId whole = graph.createValue(graph.internSymbol("whole"), 128, false,
                                           ValueType::Logic, wholeShape);
-        OperationId read = graph.createOperation(OperationKind::kRegisterReadPort,
+        OperationId read = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort,
                                                  graph.internSymbol("read"));
         graph.addResult(read, whole);
         graph.setAttr(read, "regSymbol", std::string("reg_arr"));
 
         ValueId elem = graph.createValue(graph.internSymbol("elem"), 8, false);
-        OperationId readElem = graph.createOperation(OperationKind::kRegisterReadArrayPort,
+        OperationId readElem = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadArrayPort,
                                                      graph.internSymbol("read_elem"));
         graph.addOperand(readElem, idx);
         graph.addOperand(readElem, idx2);
@@ -280,24 +283,24 @@ int main()
         const std::vector<int64_t> rowShape{4};
         ValueId row = graph.createValue(graph.internSymbol("row"), 32, false, ValueType::Logic,
                                         rowShape);
-        OperationId readRow = graph.createOperation(OperationKind::kRegisterReadArrayPort,
+        OperationId readRow = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadArrayPort,
                                                     graph.internSymbol("read_row"));
         graph.addOperand(readRow, idx);
         graph.addResult(readRow, row);
         graph.setAttr(readRow, "regSymbol", std::string("reg_arr"));
 
-        OperationId writeRow = graph.createOperation(OperationKind::kRegisterWriteArrayPort,
+        OperationId writeRow = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort,
                                                      graph.internSymbol("write_row"));
         graph.addOperand(writeRow, en);
         graph.addOperand(writeRow, idx);
         graph.addOperand(writeRow, row);
         graph.addOperand(writeRow, clk);
         graph.setAttr(writeRow, "regSymbol", std::string("reg_arr"));
-        graph.assignWriterOrder(writeRow, "reg_arr");
+        writerOrder.assign(graph, writeRow, "reg_arr");
         graph.setAttr(writeRow, "eventEdge", std::vector<std::string>{"posedge"});
 
         ValueId mask8 = graph.createValue(graph.internSymbol("mask8"), 8, false);
-        OperationId writeElem = graph.createOperation(OperationKind::kRegisterWriteArrayMaskPort,
+        OperationId writeElem = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort,
                                                       graph.internSymbol("write_elem"));
         graph.addOperand(writeElem, en);
         graph.addOperand(writeElem, idx);
@@ -306,36 +309,36 @@ int main()
         graph.addOperand(writeElem, mask8);
         graph.addOperand(writeElem, clk);
         graph.setAttr(writeElem, "regSymbol", std::string("reg_arr"));
-        graph.assignWriterOrder(writeElem, "reg_arr");
+        writerOrder.assign(graph, writeElem, "reg_arr");
         graph.setAttr(writeElem, "eventEdge", std::vector<std::string>{"posedge"});
 
-        OperationId fill = graph.createOperation(OperationKind::kRegisterFillPort,
+        OperationId fill = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerFillPort,
                                                  graph.internSymbol("fill"));
         graph.addOperand(fill, en);
         graph.addOperand(fill, elem);
         graph.addOperand(fill, clk);
         graph.setAttr(fill, "regSymbol", std::string("reg_arr"));
-        graph.assignWriterOrder(fill, "reg_arr");
+        writerOrder.assign(graph, fill, "reg_arr");
         graph.setAttr(fill, "eventEdge", std::vector<std::string>{"posedge"});
 
         ValueId mask128 = graph.createValue(graph.internSymbol("mask128"), 128, false);
-        OperationId writeMask = graph.createOperation(OperationKind::kRegisterWriteMaskPort,
+        OperationId writeMask = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWriteMaskPort,
                                                       graph.internSymbol("write_mask"));
         graph.addOperand(writeMask, en);
         graph.addOperand(writeMask, whole);
         graph.addOperand(writeMask, mask128);
         graph.addOperand(writeMask, clk);
         graph.setAttr(writeMask, "regSymbol", std::string("reg_arr"));
-        graph.assignWriterOrder(writeMask, "reg_arr");
+        writerOrder.assign(graph, writeMask, "reg_arr");
         graph.setAttr(writeMask, "eventEdge", std::vector<std::string>{"posedge"});
 
-        OperationId writeWhole = graph.createOperation(OperationKind::kRegisterWritePort,
+        OperationId writeWhole = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                                                        graph.internSymbol("write_whole"));
         graph.addOperand(writeWhole, en);
         graph.addOperand(writeWhole, whole);
         graph.addOperand(writeWhole, clk);
         graph.setAttr(writeWhole, "regSymbol", std::string("reg_arr"));
-        graph.assignWriterOrder(writeWhole, "reg_arr");
+        writerOrder.assign(graph, writeWhole, "reg_arr");
         graph.setAttr(writeWhole, "eventEdge", std::vector<std::string>{"posedge"});
         if (!runVerify(design))
         {
@@ -351,7 +354,7 @@ int main()
         graph.setAttr(reg, "shape", AttributeValue(std::vector<int64_t>{4}));
         ValueId idx = graph.createValue(graph.internSymbol("idx"), 4, false);
         ValueId elem = graph.createValue(graph.internSymbol("elem"), 8, false);
-        OperationId read = graph.createOperation(OperationKind::kRegisterReadArrayPort,
+        OperationId read = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadArrayPort,
                                                  graph.internSymbol("read"));
         graph.addOperand(read, idx);
         graph.addOperand(read, idx);
@@ -359,7 +362,7 @@ int main()
         graph.setAttr(read, "regSymbol", std::string("reg_arr"));
         if (runVerify(design))
         {
-            return fail("kRegisterReadArrayPort with more indices than rank passed verification");
+            return fail("grh.registerReadArrayPort with more indices than rank passed verification");
         }
     }
 
@@ -367,24 +370,25 @@ int main()
     {
         Design design;
         Graph &graph = design.createGraph("write_bad_width");
+        ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
         OperationId reg = addRegister(graph, "reg_arr", 32);
         graph.setAttr(reg, "shape", AttributeValue(std::vector<int64_t>{4}));
         ValueId clk = graph.createValue(graph.internSymbol("clk"), 1, false);
         ValueId en = graph.createValue(graph.internSymbol("en"), 1, false);
         ValueId idx = graph.createValue(graph.internSymbol("idx"), 4, false);
         ValueId data = graph.createValue(graph.internSymbol("data"), 16, false);
-        OperationId write = graph.createOperation(OperationKind::kRegisterWriteArrayPort,
+        OperationId write = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort,
                                                   graph.internSymbol("write"));
         graph.addOperand(write, en);
         graph.addOperand(write, idx);
         graph.addOperand(write, data);
         graph.addOperand(write, clk);
         graph.setAttr(write, "regSymbol", std::string("reg_arr"));
-        graph.assignWriterOrder(write, "reg_arr");
+        writerOrder.assign(graph, write, "reg_arr");
         graph.setAttr(write, "eventEdge", std::vector<std::string>{"posedge"});
         if (runVerify(design))
         {
-            return fail("kRegisterWriteArrayPort with mismatched data width passed verification");
+            return fail("grh.registerWriteArrayPort with mismatched data width passed verification");
         }
     }
 
@@ -392,21 +396,22 @@ int main()
     {
         Design design;
         Graph &graph = design.createGraph("write_bad_cond");
+        ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
         OperationId reg = addRegister(graph, "reg0", 8);
         ValueId clk = graph.createValue(graph.internSymbol("clk"), 1, false);
         ValueId en = graph.createValue(graph.internSymbol("en"), 2, false);
         ValueId data = graph.createValue(graph.internSymbol("data"), 8, false);
-        OperationId write = graph.createOperation(OperationKind::kRegisterWritePort,
+        OperationId write = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                                                   graph.internSymbol("write"));
         graph.addOperand(write, en);
         graph.addOperand(write, data);
         graph.addOperand(write, clk);
         graph.setAttr(write, "regSymbol", std::string("reg0"));
-        graph.assignWriterOrder(write, "reg0");
+        writerOrder.assign(graph, write, "reg0");
         graph.setAttr(write, "eventEdge", std::vector<std::string>{"posedge"});
         if (runVerify(design))
         {
-            return fail("kRegisterWritePort with a multi-bit updateCond passed verification");
+            return fail("grh.registerWritePort with a multi-bit updateCond passed verification");
         }
     }
 
@@ -414,18 +419,19 @@ int main()
     {
         Design design;
         Graph &graph = design.createGraph("write_no_events");
+        ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
         OperationId reg = addRegister(graph, "reg0", 8);
         ValueId en = graph.createValue(graph.internSymbol("en"), 1, false);
         ValueId data = graph.createValue(graph.internSymbol("data"), 8, false);
-        OperationId write = graph.createOperation(OperationKind::kRegisterWritePort,
+        OperationId write = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                                                   graph.internSymbol("write"));
         graph.addOperand(write, en);
         graph.addOperand(write, data);
         graph.setAttr(write, "regSymbol", std::string("reg0"));
-        graph.assignWriterOrder(write, "reg0");
+        writerOrder.assign(graph, write, "reg0");
         if (runVerify(design))
         {
-            return fail("kRegisterWritePort without eventEdge passed verification");
+            return fail("grh.registerWritePort without eventEdge passed verification");
         }
     }
 
@@ -434,13 +440,13 @@ int main()
         Design design;
         Graph &graph = design.createGraph("read_unknown_reg");
         ValueId value = graph.createValue(graph.internSymbol("v"), 8, false);
-        OperationId read = graph.createOperation(OperationKind::kRegisterReadPort,
+        OperationId read = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort,
                                                  graph.internSymbol("read"));
         graph.addResult(read, value);
         graph.setAttr(read, "regSymbol", std::string("missing_reg"));
         if (runVerify(design))
         {
-            return fail("kRegisterReadPort with an unknown regSymbol passed verification");
+            return fail("grh.registerReadPort with an unknown regSymbol passed verification");
         }
     }
 
@@ -448,23 +454,24 @@ int main()
     {
         Design design;
         Graph &graph = design.createGraph("array_write_scalar");
+        ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
         OperationId reg = addRegister(graph, "reg0", 8);
         ValueId clk = graph.createValue(graph.internSymbol("clk"), 1, false);
         ValueId en = graph.createValue(graph.internSymbol("en"), 1, false);
         ValueId idx = graph.createValue(graph.internSymbol("idx"), 4, false);
         ValueId data = graph.createValue(graph.internSymbol("data"), 8, false);
-        OperationId write = graph.createOperation(OperationKind::kRegisterWriteArrayPort,
+        OperationId write = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort,
                                                   graph.internSymbol("write"));
         graph.addOperand(write, en);
         graph.addOperand(write, idx);
         graph.addOperand(write, data);
         graph.addOperand(write, clk);
         graph.setAttr(write, "regSymbol", std::string("reg0"));
-        graph.assignWriterOrder(write, "reg0");
+        writerOrder.assign(graph, write, "reg0");
         graph.setAttr(write, "eventEdge", std::vector<std::string>{"posedge"});
         if (runVerify(design))
         {
-            return fail("kRegisterWriteArrayPort on a scalar register passed verification");
+            return fail("grh.registerWriteArrayPort on a scalar register passed verification");
         }
     }
 
@@ -472,6 +479,7 @@ int main()
     {
         Design design;
         Graph &graph = design.createGraph("writer_order");
+        ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
         addRegister(graph, "reg0", 8);
         ValueId clk = graph.createValue(graph.internSymbol("clk"), 1, false);
         ValueId en = graph.createValue(graph.internSymbol("en"), 1, false);
@@ -479,7 +487,7 @@ int main()
         OperationId writes[2];
         for (int i = 0; i < 2; ++i)
         {
-            writes[i] = graph.createOperation(OperationKind::kRegisterWritePort,
+            writes[i] = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                                               graph.internSymbol("write" + std::to_string(i)));
             graph.addOperand(writes[i], en);
             graph.addOperand(writes[i], data);
@@ -488,8 +496,8 @@ int main()
             graph.setAttr(writes[i], "eventEdge", std::vector<std::string>{"posedge"});
         }
         if (runVerify(design)) return fail("write port without writerOrder passed verification");
-        graph.assignWriterOrder(writes[0], "reg0");
-        graph.assignWriterOrder(writes[1], "reg0");
+        writerOrder.assign(graph, writes[0], "reg0");
+        writerOrder.assign(graph, writes[1], "reg0");
         graph.setAttr(writes[1], "writerOrder", int64_t{0});
         if (runVerify(design)) return fail("duplicate writerOrder passed verification");
         graph.setAttr(writes[1], "writerOrder", int64_t{1});
@@ -505,14 +513,14 @@ int main()
         Graph &graph = design.createGraph("replicate_width");
         ValueId input = graph.createValue(graph.internSymbol("input"), 9, false);
         ValueId output = graph.createValue(graph.internSymbol("output"), resultWidth, false);
-        OperationId replicate = graph.createOperation(OperationKind::kReplicate,
+        OperationId replicate = graph.createOperation(::wolvrix::lib::dialect::grh::op::replicate,
                                                       graph.internSymbol("replicate"));
         graph.addOperand(replicate, input);
         graph.addResult(replicate, output);
         graph.setAttr(replicate, "rep", int64_t(1));
         if (runVerify(design) != (resultWidth == 9))
         {
-            return fail("kReplicate width verification did not detect a collapsed result");
+            return fail("grh.replicate width verification did not detect a collapsed result");
         }
     }
     {
@@ -520,19 +528,19 @@ int main()
         Graph &graph = design.createGraph("replicate_count");
         ValueId input = graph.createValue(graph.internSymbol("input"), 9, false);
         ValueId output = graph.createValue(graph.internSymbol("output"), 27, false);
-        OperationId replicate = graph.createOperation(OperationKind::kReplicate,
+        OperationId replicate = graph.createOperation(::wolvrix::lib::dialect::grh::op::replicate,
                                                       graph.internSymbol("replicate"));
         graph.addOperand(replicate, input);
         graph.addResult(replicate, output);
         graph.setAttr(replicate, "rep", int64_t(3));
         if (!runVerify(design))
         {
-            return fail("valid multi-copy kReplicate failed verification");
+            return fail("valid multi-copy grh.replicate failed verification");
         }
         graph.setAttr(replicate, "rep", int64_t(0));
         if (runVerify(design))
         {
-            return fail("kReplicate with zero rep passed verification");
+            return fail("grh.replicate with zero rep passed verification");
         }
     }
 

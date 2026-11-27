@@ -1,4 +1,6 @@
 #include "firrtl_emit_fixture.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "../transform/grhsim_oracle.hpp"
 #include "data/firrtl/state/workload.hpp"
 
@@ -14,7 +16,7 @@ ingest::IngestResult source(std::string_view name, ingest::FirrtlInitPolicy poli
     request.firrtl.nodeAnnotations = false;
     return ingest::readSources(request);
 }
-void compare(const grh::Design& candidate, const grh::Design& reference, bool rename) {
+void compare(const ::wolvrix::lib::core::Design& candidate, const ::wolvrix::lib::core::Design& reference, bool rename) {
     grhsim_test::Oracle fir(*candidate.findGraph("top")), sv(*reference.findGraph("top"));
     std::size_t evaluations = 0;
     const auto check = [&](const Values& inputs, const Values& expected) {
@@ -54,11 +56,11 @@ void constantStateIndexBounds() {
 )FIR");
     require(result.success(), diagnostics(result));
     auto& graph = *result.design->findGraph("top");
-    require(count(graph, OperationKind::kLt) == 1, "constant state indices created runtime bounds checks");
-    require(count(graph, OperationKind::kRegisterWriteArrayPort) == 4,
+    require(count(graph, ::wolvrix::lib::dialect::grh::op::lt) == 1, "constant state indices created runtime bounds checks");
+    require(count(graph, ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort) == 4,
         "constant out-of-bounds state write was materialized");
     for (const auto op : graph.operations())
-        if (graph.opKind(op) == OperationKind::kRegisterReadArrayPort || grh::isRegisterWritePortKind(graph.opKind(op)))
+        if (graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort || ::wolvrix::lib::dialect::grh::isRegisterWritePortKind(graph.opKind(op)))
             require(!graph.getOperation(op).attr("firrtl.node.members"), "indexed state access entered node scope");
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); node::requireValid(graph);
     auto restored = roundTrip(*result.design);
@@ -89,19 +91,19 @@ void typesAndPolicies() {
     require(unknown.success(), diagnostics(unknown));
     const auto& graph = *unknown.design->findGraph("top");
     const auto reg = graph.findOperation("table");
-    require(grh::stateLogicalType(graph, reg).shape == std::vector<int64_t>{4}, "register shape lost");
-    require(grh::stateLogicalType(graph, reg).domain == grh::LogicDomain::FourState, "state domain silently projected");
-    require(grh::stateInitSpec(graph, reg).at(0).value == "32'bx", "default state init is not indeterminate");
+    require(::wolvrix::lib::dialect::grh::stateLogicalType(graph, reg).shape == std::vector<int64_t>{4}, "register shape lost");
+    require(::wolvrix::lib::dialect::grh::stateLogicalType(graph, reg).domain == ::wolvrix::lib::core::LogicDomain::FourState, "state domain silently projected");
+    require(::wolvrix::lib::dialect::grh::stateInitSpec(graph, reg).at(0).value == "32'bx", "default state init is not indeterminate");
     auto requestDefault = unannotatedText("state-default", "    input clk : Clock\n    regreset r : UInt<4>, clk, UInt<1>(0), UInt<4>(7)\n");
     require(requestDefault.success(), diagnostics(requestDefault));
     auto& defaultGraph = *requestDefault.design->findGraph("top");
-    require(grh::stateInitSpec(defaultGraph, defaultGraph.findOperation("r")).at(0).value == "4'bx", "regreset value used as initial value");
+    require(::wolvrix::lib::dialect::grh::stateInitSpec(defaultGraph, defaultGraph.findOperation("r")).at(0).value == "4'bx", "regreset value used as initial value");
     auto inferred = unannotatedText("state-inferred", "    input clk : Clock\n    input arst : AsyncReset\n    output y : UInt<7>\n    wire rst : Reset\n    connect rst, arst\n    regreset r : UInt, clk, rst, UInt<7>(65)\n    connect y, r\n");
     require(inferred.success(), diagnostics(inferred));
     auto& inf = *inferred.design->findGraph("top");
-    require(grh::stateLogicalType(inf, inf.findOperation("r")).width == 7, "reset value did not constrain register width");
+    require(::wolvrix::lib::dialect::grh::stateLogicalType(inf, inf.findOperation("r")).width == 7, "reset value did not constrain register width");
     bool async = false;
-    for (const auto op : inf.operations()) if (grh::isRegisterWritePortKind(inf.opKind(op)))
+    for (const auto op : inf.operations()) if (::wolvrix::lib::dialect::grh::isRegisterWritePortKind(inf.opKind(op)))
         async |= std::get<std::vector<std::string>>(*inf.getOperation(op).attr("eventEdge")).size() == 2;
     require(async, "abstract reset inference did not reach writer events");
     auto scoped = unannotatedText("state-scoped", R"FIR(    input clk : Clock
@@ -151,7 +153,7 @@ void typesAndPolicies() {
     for (const auto policy : {ingest::FirrtlInvalidPolicy::Unknown, ingest::FirrtlInvalidPolicy::Zero}) {
         auto inv = unannotatedText("state-invalid", invalidBody, policy); require(inv.success(), diagnostics(inv));
         auto& graph = *inv.design->findGraph("top"); bool found = false;
-        for (const auto op : graph.operations()) if (graph.opKind(op) == OperationKind::kConstant)
+        for (const auto op : graph.operations()) if (graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::constant)
             found |= std::get<std::string>(*graph.getOperation(op).attr("constValue")) == (policy == ingest::FirrtlInvalidPolicy::Unknown ? "4'bx" : "4'b0");
         require(found, "state invalid policy was ignored");
         run(*inv.design, std::make_unique<tx::GrhVerifyPass>());
@@ -161,7 +163,7 @@ void typesAndPolicies() {
     }
     auto empty = unannotatedText("state-empty", "    input clk : Clock\n    reg r : UInt<0>[3], clk\n    reg e : UInt<4>[0], clk\n");
     require(empty.success(), diagnostics(empty));
-    require(count(*empty.design->findGraph("top"), OperationKind::kRegister) == 0, "zero-width state materialized");
+    require(count(*empty.design->findGraph("top"), ::wolvrix::lib::dialect::grh::op::registerDecl) == 0, "zero-width state materialized");
     auto asyncConst = unannotatedText("state-const-reset-input", "    input clk : Clock\n    input rst : AsyncReset\n    input data : const UInt<4>\n    regreset r : UInt<4>, clk, rst, data\n");
     require(asyncConst.success(), diagnostics(asyncConst));
     auto aggregateReset = unannotatedText("state-constant-wire-reset", R"FIR(    input clk : Clock
@@ -273,20 +275,20 @@ void test() {
         auto result = source(name); require(result.success(), diagnostics(result));
         auto& graph = *result.design->findGraph("top");
         run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
-        for (const auto op : graph.operations()) if (graph.opKind(op) == OperationKind::kRegister)
-            require(grh::stateInitSpec(graph, op).at(0).value.ends_with("'b0"), "explicit zero init ignored");
+        for (const auto op : graph.operations()) if (graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::registerDecl)
+            require(::wolvrix::lib::dialect::grh::stateInitSpec(graph, op).at(0).value.ends_with("'b0"), "explicit zero init ignored");
         if (name == "rename") {
-            require(count(graph, OperationKind::kRegister) == 1 && count(graph, OperationKind::kRegisterWriteArrayPort) == 2 && count(graph, OperationKind::kRegisterWritePort) == 1, "RenameTable writers expanded into full-array commits");
-            require(count(graph, OperationKind::kShl) == 0 && count(graph, OperationKind::kMul) == 0, "indexed state writes converted to flat bit offsets");
+            require(count(graph, ::wolvrix::lib::dialect::grh::op::registerDecl) == 1 && count(graph, ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort) == 2 && count(graph, ::wolvrix::lib::dialect::grh::op::registerWritePort) == 1, "RenameTable writers expanded into full-array commits");
+            require(count(graph, ::wolvrix::lib::dialect::grh::op::shl) == 0 && count(graph, ::wolvrix::lib::dialect::grh::op::mul) == 0, "indexed state writes converted to flat bit offsets");
         }
         for (const auto op : graph.operations())
-            if (graph.opKind(op) == OperationKind::kRegister || graph.opKind(op) == OperationKind::kRegisterReadPort || graph.opKind(op) == OperationKind::kRegisterReadArrayPort || grh::isRegisterWritePortKind(graph.opKind(op)))
+            if (graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::registerDecl || graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::registerReadPort || graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort || ::wolvrix::lib::dialect::grh::isRegisterWritePortKind(graph.opKind(op)))
                 require(!graph.getOperation(op).attr("firrtl.node.members"), "state/event operation entered node scope");
         ingest::IngestRequest request; request.sources.push_back({ingest::SourceLanguage::SystemVerilog, fixtures / (name + ".sv"), "reference"}); request.tops = {"top"};
         auto reference = ingest::readSources(request); require(reference.success(), diagnostics(reference));
         for (const auto& port : reference.design->findGraph("top")->outputPorts())
             require(bool(reference.design->findGraph("top")->valueDef(port.value)), "SV reference has an undriven output");
-        wolvrix::lib::store::StoreJson store;
+        wolvrix::lib::core::StoreJson store;
         std::ofstream(output / (name + "-firrtl.json")) << *store.storeToString(*result.design);
         std::ofstream(output / (name + "-sv.json")) << *store.storeToString(*reference.design);
         compare(*result.design, *reference.design, name == "rename");

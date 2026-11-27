@@ -1,7 +1,9 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 #include "core/detail/attribute_keys.hpp"
 #include "core/detail/block_executor.hpp"
-#include "core/op_descriptor.hpp"
+#include "core/detail/graph_profile.hpp"
+#include "core/detail/json_attributes.hpp"
+#include "core/op_definition.hpp"
 #include "slang/util/SmallVector.h"
 
 #include <algorithm>
@@ -28,10 +30,18 @@
 
 #include "slang/text/Json.h"
 
-namespace wolvrix::lib::grh
+namespace wolvrix::lib::core
 {
 
     namespace {
+        constexpr uint32_t SharedAttributeKey = 0x80000000;
+
+        detail::StringPool& sharedAttributeKeys()
+        {
+            static detail::StringPool keys;
+            return keys;
+        }
+
         constexpr std::size_t InvalidBoundarySlot = std::numeric_limits<std::size_t>::max();
 
         template <typename Index, typename Key>
@@ -147,9 +157,9 @@ namespace wolvrix::lib::grh
         }
     }
 
-    bool graphProfileEnabled() noexcept { return profileCounters.enabled.load(std::memory_order_relaxed); }
-    void setGraphProfileEnabled(bool enabled) noexcept { profileCounters.enabled.store(enabled, std::memory_order_relaxed); }
-    void resetGraphProfileStats() noexcept {
+    bool detail::graphProfileEnabled() noexcept { return profileCounters.enabled.load(std::memory_order_relaxed); }
+    void detail::setGraphProfileEnabled(bool enabled) noexcept { profileCounters.enabled.store(enabled, std::memory_order_relaxed); }
+    void detail::resetGraphProfileStats() noexcept {
         profileCounters.symbolInserts.store(0, std::memory_order_relaxed);
         profileCounters.attributeWrites.store(0, std::memory_order_relaxed);
         profileCounters.attributeBytes.store(0, std::memory_order_relaxed);
@@ -160,7 +170,7 @@ namespace wolvrix::lib::grh
         profileCounters.freezeCount.store(0, std::memory_order_relaxed);
         profileCounters.thawCount.store(0, std::memory_order_relaxed);
     }
-    GraphProfileStats graphProfileStats() noexcept {
+    detail::GraphProfileStats detail::graphProfileStats() noexcept {
         return {
             profileCounters.symbolInserts.load(std::memory_order_relaxed),
             profileCounters.attributeWrites.load(std::memory_order_relaxed),
@@ -173,7 +183,7 @@ namespace wolvrix::lib::grh
             profileCounters.thawCount.load(std::memory_order_relaxed)};
     }
 
-    bool attributeValueIsJsonSerializable(const AttributeValue &value)
+    bool detail::attributeValueIsJsonSerializable(const AttributeValue &value)
     {
         struct Visitor
         {
@@ -343,21 +353,23 @@ namespace wolvrix::lib::grh
         return stringPool_->intern(text);
     }
 
+    void detail::registerAttributeKeys(std::span<const std::string_view> keys)
+    {
+        auto& pool = sharedAttributeKeys();
+        for (const auto key : keys) pool.intern(key);
+    }
+
     GraphPayload::StringId GraphPayload::internAttrKey(std::string_view text)
     {
-        const auto& keys = detail::kBuiltinAttributeKeys;
-        const auto found = std::lower_bound(keys.begin(), keys.end(), text);
-        if (found != keys.end() && *found == text)
-            return uint32_t{0x80000000} | static_cast<uint32_t>(found - keys.begin());
+        if (const auto id = sharedAttributeKeys().lookup(text))
+            return SharedAttributeKey | id;
         return internString(text);
     }
 
     std::string_view GraphPayload::string(StringId id) const noexcept
     {
-        if ((id & uint32_t{0x80000000}) != 0) {
-            const auto index = id & uint32_t{0x7fffffff};
-            return index < detail::kBuiltinAttributeKeys.size() ? detail::kBuiltinAttributeKeys[index] : std::string_view{};
-        }
+        if (id & SharedAttributeKey)
+            return sharedAttributeKeys().text(id & ~SharedAttributeKey);
         return stringPool_->text(id);
     }
 
@@ -726,7 +738,7 @@ namespace wolvrix::lib::grh
             if (!id) return GraphPayload::RecordId{0};
             GraphPayload::RecordId& mapped = srcLocMap.at(id);
             if (!mapped) mapped = clone.store_->importSrcLoc(*source.store_, id);
-            if (graphProfileEnabled()) {
+            if (detail::graphProfileEnabled()) {
                 const auto& record = source.store_->srcLoc(id);
                 const uint64_t bytes = source.store_->string(record.file).size() +
                     source.store_->string(record.origin).size() + source.store_->string(record.pass).size() +
@@ -966,7 +978,7 @@ namespace wolvrix::lib::grh
             return symbolsByStringId_[stringId];
         }
         const SymbolId id = bindStringId(stringId);
-        if (graphProfileEnabled()) profileCounters.symbolInserts.fetch_add(1, std::memory_order_relaxed);
+        if (detail::graphProfileEnabled()) profileCounters.symbolInserts.fetch_add(1, std::memory_order_relaxed);
         return id;
     }
 
@@ -978,7 +990,7 @@ namespace wolvrix::lib::grh
             return SymbolId::invalid();
         }
         const SymbolId id = bindStringId(stringId);
-        if (graphProfileEnabled()) profileCounters.symbolInserts.fetch_add(1, std::memory_order_relaxed);
+        if (detail::graphProfileEnabled()) profileCounters.symbolInserts.fetch_add(1, std::memory_order_relaxed);
         return id;
     }
 
@@ -1373,7 +1385,7 @@ namespace wolvrix::lib::grh
         static_assert(std::is_nothrow_move_assignable_v<GraphStore>);
         if (nextSymbols) symbols_->swapStringState(*nextSymbols);
         *this = std::move(next);
-        if (graphProfileEnabled()) profileCounters.freezeCount.fetch_add(1, std::memory_order_relaxed);
+        if (detail::graphProfileEnabled()) profileCounters.freezeCount.fetch_add(1, std::memory_order_relaxed);
     }
 
     void GraphStore::reserveValues(std::size_t count)
@@ -1435,7 +1447,7 @@ namespace wolvrix::lib::grh
         data.shape.set(shape);
         valueUsers_.emplace_back(topology_->users);
         liveValues_.push_back(id);
-        if (graphProfileEnabled()) profileCounters.valueAllocations.fetch_add(1, std::memory_order_relaxed);
+        if (detail::graphProfileEnabled()) profileCounters.valueAllocations.fetch_add(1, std::memory_order_relaxed);
         return id;
     }
 
@@ -1452,7 +1464,7 @@ namespace wolvrix::lib::grh
         data.kind = kind;
         data.symbol = sym;
         liveOperations_.push_back(id);
-        if (graphProfileEnabled()) profileCounters.operationAllocations.fetch_add(1, std::memory_order_relaxed);
+        if (detail::graphProfileEnabled()) profileCounters.operationAllocations.fetch_add(1, std::memory_order_relaxed);
         return id;
     }
 
@@ -2372,7 +2384,7 @@ namespace wolvrix::lib::grh
             throw std::runtime_error("Attribute value must be JSON-serializable");
         const std::size_t opIdx = opIndex(op);
         if (!operations_[opIdx].alive) throw std::runtime_error("OperationId refers to erased operation");
-        if (graphProfileEnabled()) {
+        if (detail::graphProfileEnabled()) {
             uint64_t bytes = 0;
             switch (value.kind()) {
             case AttrValueKind::Bool: bytes = sizeof(bool); break;
@@ -2403,69 +2415,26 @@ namespace wolvrix::lib::grh
             attrs.insert(attrs.empty() ? attrs.begin() : attrs.begin() + index, record);
     }
 
-    void GraphStore::setCanonicalNodeAttrs(OperationId op, std::string_view canonicalKey,
-                                             bool root, int64_t rootResult)
+    void GraphStore::setSingletonStringListAttr(OperationId op, std::string_view key, std::string_view value)
     {
-        constexpr std::string_view kMembers = "firrtl.node.members";
-        constexpr std::string_view kOrigins = "firrtl.node.origins";
-        constexpr std::string_view kRoots = "firrtl.node.roots";
-        constexpr std::string_view kRootResults = "firrtl.node.rootResults";
-        if (canonicalKey.empty())
-        {
-            throw std::invalid_argument("FIRRTL node identity requires a canonical key");
+        const auto index = opIndex(op);
+        if (!operations_[index].alive) throw std::runtime_error("OperationId refers to erased operation");
+        const auto interned = internString(value);
+        setAttrRecord(index, key, internStringListAttribute(key, std::span(&interned, 1)));
+        if (detail::graphProfileEnabled()) {
+            profileCounters.attributeWrites.fetch_add(1, std::memory_order_relaxed);
+            profileCounters.attributeBytes.fetch_add(key.size() + value.size(), std::memory_order_relaxed);
         }
-        const std::size_t opIdx = opIndex(op);
-        auto operation = operations_[opIdx];
-        if (!operation.alive)
-        {
-            throw std::runtime_error("OperationId refers to erased operation");
-        }
-        if (root && (rootResult < 0 || static_cast<uint64_t>(rootResult) >= operation.results.size()))
-        {
-            throw std::invalid_argument("node root result index out of range");
-        }
+    }
 
-        const StringId canonical = internString(canonicalKey);
-        const std::span<const StringId> single(&canonical, 1);
-
-        // Existing attributes retain generic replacement semantics and profile
-        // counts, without materializing owned strings or temporary lists.
-        if (!operation.attrs.empty())
-        {
-            const auto profileWrite = [&](std::string_view key, std::size_t bytes) {
-                if (graphProfileEnabled()) {
-                    profileCounters.attributeWrites.fetch_add(1, std::memory_order_relaxed);
-                    profileCounters.attributeBytes.fetch_add(key.size() + bytes, std::memory_order_relaxed);
-                }
-            };
-            const auto writeStringList = [&](std::string_view key) {
-                profileWrite(key, canonicalKey.size());
-                setAttrRecord(opIdx, key, internStringListAttribute(key, single));
-            };
-            writeStringList(kMembers);
-            writeStringList(kOrigins);
-            if (root)
-            {
-                writeStringList(kRoots);
-                profileWrite(kRootResults, sizeof(rootResult));
-                setAttrRecord(opIdx, kRootResults,
-                              internIntListAttribute(kRootResults, std::span(&rootResult, 1)));
-            }
-            else
-            {
-                eraseAttr(op, kRoots);
-                eraseAttr(op, kRootResults);
-            }
-            return;
-        }
-
-        auto& attrs = operation.attrs;
-        attrs.reserve(root ? 4 : 2);
-        attrs.push_back(internStringListAttribute(kMembers, single));
-        attrs.push_back(internStringListAttribute(kOrigins, single));
-        if (root) {
-            attrs.push_back(internIntListAttribute(kRootResults, std::span(&rootResult, 1)));
-            attrs.push_back(internStringListAttribute(kRoots, single));
+    void GraphStore::setSingletonIntListAttr(OperationId op, std::string_view key, int64_t value)
+    {
+        const auto index = opIndex(op);
+        if (!operations_[index].alive) throw std::runtime_error("OperationId refers to erased operation");
+        setAttrRecord(index, key, internIntListAttribute(key, std::span(&value, 1)));
+        if (detail::graphProfileEnabled()) {
+            profileCounters.attributeWrites.fetch_add(1, std::memory_order_relaxed);
+            profileCounters.attributeBytes.fetch_add(key.size() + sizeof(value), std::memory_order_relaxed);
         }
     }
 
@@ -2510,7 +2479,7 @@ namespace wolvrix::lib::grh
         {
             throw std::runtime_error("ValueId refers to erased value");
         }
-        if (graphProfileEnabled()) {
+        if (detail::graphProfileEnabled()) {
             profileCounters.srcLocWrites.fetch_add(1, std::memory_order_relaxed);
             profileCounters.srcLocBytes.fetch_add(srcLocBytes(loc), std::memory_order_relaxed);
         }
@@ -2545,7 +2514,7 @@ namespace wolvrix::lib::grh
         {
             throw std::runtime_error("OperationId refers to erased operation");
         }
-        if (graphProfileEnabled()) {
+        if (detail::graphProfileEnabled()) {
             profileCounters.srcLocWrites.fetch_add(1, std::memory_order_relaxed);
             profileCounters.srcLocBytes.fetch_add(srcLocBytes(loc), std::memory_order_relaxed);
         }
@@ -2564,7 +2533,7 @@ namespace wolvrix::lib::grh
         {
             throw std::runtime_error("ValueId refers to erased value");
         }
-        if (graphProfileEnabled()) {
+        if (detail::graphProfileEnabled()) {
             profileCounters.srcLocWrites.fetch_add(2, std::memory_order_relaxed);
             profileCounters.srcLocBytes.fetch_add(2 * srcLocBytes(loc), std::memory_order_relaxed);
         }
@@ -2980,72 +2949,9 @@ namespace wolvrix::lib::grh
         template <class... Ts>
         Overloaded(Ts...) -> Overloaded<Ts...>;
 
-        constexpr std::string_view kOperationNames[] = {
-            "kConstant",
-            "kAdd",
-            "kSub",
-            "kMul",
-            "kDiv",
-            "kMod",
-            "kEq",
-            "kNe",
-            "kCaseEq",
-            "kCaseNe",
-            "kWildcardEq",
-            "kWildcardNe",
-            "kLt",
-            "kLe",
-            "kGt",
-            "kGe",
-            "kAnd",
-            "kOr",
-            "kXor",
-            "kXnor",
-            "kNot",
-            "kLogicAnd",
-            "kLogicOr",
-            "kLogicNot",
-            "kReduceAnd",
-            "kReduceOr",
-            "kReduceXor",
-            "kReduceNor",
-            "kReduceNand",
-            "kReduceXnor",
-            "kShl",
-            "kLShr",
-            "kAShr",
-            "kMux",
-            "kAssign",
-            "kConcat",
-            "kArrayCreate",
-            "kReplicate",
-            "kSliceStatic",
-            "kSliceDynamic",
-            "kSliceArray",
-            "kLatch",
-            "kLatchReadPort",
-            "kLatchWritePort",
-            "kRegister",
-            "kRegisterReadPort",
-            "kRegisterReadArrayPort",
-            "kRegisterWritePort",
-            "kRegisterWriteMaskPort",
-            "kRegisterWriteArrayPort",
-            "kRegisterWriteArrayMaskPort",
-            "kRegisterFillPort",
-            "kInstance",
-            "kBlackbox",
-            "kSystemFunction",
-            "kSystemTask",
-            "kDpicImport",
-            "kDpicCall",
-            "kXMRRead",
-            "kXMRWrite",
-            "kCombArrayUpdate"};
-
         void writeAttributeValue(slang::JsonWriter &writer, const AttributeValue &value)
         {
-            if (!attributeValueIsJsonSerializable(value))
+            if (!detail::attributeValueIsJsonSerializable(value))
             {
                 throw std::runtime_error("Attribute value is not JSON serializable");
             }
@@ -3191,170 +3097,13 @@ namespace wolvrix::lib::grh
 
     std::string_view toString(OperationKind kind) noexcept
     {
-        auto index = static_cast<std::size_t>(kind);
-        if (index >= std::size(kOperationNames))
-        {
-            const auto* descriptor = findOpDescriptor(kind);
-            return descriptor ? descriptor->name : "<unknown>";
-        }
-        return kOperationNames[index];
+        const auto* definition = findOpDefinition(kind);
+        return definition ? definition->name : "<unknown>";
     }
 
     std::optional<OperationKind> parseOperationKind(std::string_view text) noexcept
     {
-        for (std::size_t i = 0; i < std::size(kOperationNames); ++i)
-        {
-            if (kOperationNames[i] == text)
-            {
-                return static_cast<OperationKind>(i);
-            }
-        }
         return findDialectOperation(text);
-    }
-
-    bool isRegisterReadPortKind(OperationKind kind) noexcept
-    {
-        return kind == OperationKind::kRegisterReadPort ||
-               kind == OperationKind::kRegisterReadArrayPort;
-    }
-
-    bool isRegisterWritePortKind(OperationKind kind) noexcept
-    {
-        switch (kind)
-        {
-        case OperationKind::kRegisterWritePort:
-        case OperationKind::kRegisterWriteMaskPort:
-        case OperationKind::kRegisterWriteArrayPort:
-        case OperationKind::kRegisterWriteArrayMaskPort:
-        case OperationKind::kRegisterFillPort:
-            return true;
-        default:
-            return false;
-        }
-    }
-
-    namespace
-    {
-        std::optional<std::size_t> eventEdgeAttrCount(AttrRange attrs)
-        {
-            const auto attr = attrs.find("eventEdge");
-            if (!attr) return std::nullopt;
-            const auto edges = attr->value().get<std::vector<std::string>>();
-            return edges ? std::optional(edges->size()) : std::nullopt;
-        }
-
-        std::optional<std::size_t> eventEdgeAttrCount(std::span<const AttrKV> attrs)
-        {
-            for (const auto &attr : attrs)
-            {
-                if (attr.key == "eventEdge")
-                {
-                    if (const auto *edges = std::get_if<std::vector<std::string>>(&attr.value))
-                    {
-                        return edges->size();
-                    }
-                    return std::nullopt;
-                }
-            }
-            return std::nullopt;
-        }
-
-        std::optional<std::size_t> firstEventOperandIndexImpl(OperationKind kind,
-                                                              std::size_t operandCount,
-                                                              std::optional<std::size_t> eventCount)
-        {
-            switch (kind)
-            {
-            case OperationKind::kRegisterWritePort:
-            case OperationKind::kRegisterFillPort:
-                // [updateCond, nextValue|data, events...]
-                if (operandCount < 2)
-                {
-                    return std::nullopt;
-                }
-                return std::size_t{2};
-            case OperationKind::kRegisterWriteMaskPort:
-            case OperationKind::kLatchWritePort:
-                // [updateCond, nextValue, mask, events...] (latch writes carry no events)
-                if (operandCount < 3)
-                {
-                    return std::nullopt;
-                }
-                return std::size_t{3};
-            case OperationKind::kRegisterWriteArrayPort:
-                // [updateCond, i0..ik-1, data, events...]; k >= 1 needs >= 3 head operands
-                if (!eventCount || *eventCount > operandCount || operandCount - *eventCount < 3)
-                {
-                    return std::nullopt;
-                }
-                return operandCount - *eventCount;
-            case OperationKind::kRegisterWriteArrayMaskPort:
-                // [updateCond, i0..ik-1, data, mask, events...]; k >= 1 needs >= 4 head operands
-                if (!eventCount || *eventCount > operandCount || operandCount - *eventCount < 4)
-                {
-                    return std::nullopt;
-                }
-                return operandCount - *eventCount;
-            default:
-                return std::nullopt;
-            }
-        }
-
-        std::optional<std::size_t> arrayPortIndexCountImpl(OperationKind kind,
-                                                           std::size_t operandCount,
-                                                           std::optional<std::size_t> eventCount)
-        {
-            switch (kind)
-            {
-            case OperationKind::kRegisterReadArrayPort:
-                if (operandCount < 1)
-                {
-                    return std::nullopt;
-                }
-                return operandCount;
-            case OperationKind::kRegisterWriteArrayPort:
-            case OperationKind::kRegisterWriteArrayMaskPort:
-            {
-                const std::optional<std::size_t> eventStart =
-                    firstEventOperandIndexImpl(kind, operandCount, eventCount);
-                if (!eventStart)
-                {
-                    return std::nullopt;
-                }
-                const std::size_t fixedTail =
-                    kind == OperationKind::kRegisterWriteArrayPort ? 2 : 3;
-                return *eventStart - fixedTail;
-            }
-            default:
-                return std::nullopt;
-            }
-        }
-    } // namespace
-
-    std::optional<std::size_t> firstEventOperandIndex(const Operation &op)
-    {
-        return firstEventOperandIndexImpl(op.kind(), op.operands().size(),
-                                          eventEdgeAttrCount(op.attrs()));
-    }
-
-
-    std::optional<std::size_t> firstEventOperandIndex(const Graph &graph, OperationId op)
-    {
-        return firstEventOperandIndexImpl(graph.opKind(op), graph.opOperands(op).size(),
-                                          eventEdgeAttrCount(graph.opAttrRange(op)));
-    }
-
-    std::optional<std::size_t> arrayPortIndexCount(const Operation &op)
-    {
-        return arrayPortIndexCountImpl(op.kind(), op.operands().size(),
-                                       eventEdgeAttrCount(op.attrs()));
-    }
-
-
-    std::optional<std::size_t> arrayPortIndexCount(const Graph &graph, OperationId op)
-    {
-        return arrayPortIndexCountImpl(graph.opKind(op), graph.opOperands(op).size(),
-                                       eventEdgeAttrCount(graph.opAttrRange(op)));
     }
 
     std::string_view toString(ValueType type) noexcept
@@ -3701,8 +3450,6 @@ namespace wolvrix::lib::grh
         clone.declaredSymbolSlots_ = declaredSymbolSlots_;
         clone.generateGroups_ = generateGroups_;
         clone.generateGroupsBySymbol_ = generateGroupsBySymbol_;
-        clone.nextWriterOrders_ = nextWriterOrders_;
-        clone.writerOrdersInitialized_ = writerOrdersInitialized_;
         clone.nextInternalOpSym_ = nextInternalOpSym_;
         clone.nextInternalValSym_ = nextInternalValSym_;
     }
@@ -3741,8 +3488,6 @@ namespace wolvrix::lib::grh
         declaredSymbolSlots_.swap(other.declaredSymbolSlots_);
         generateGroups_.swap(other.generateGroups_);
         generateGroupsBySymbol_.swap(other.generateGroupsBySymbol_);
-        nextWriterOrders_.swap(other.nextWriterOrders_);
-        swap(writerOrdersInitialized_, other.writerOrdersInitialized_);
         swap(nextInternalOpSym_, other.nextInternalOpSym_);
         swap(nextInternalValSym_, other.nextInternalValSym_);
         store_->symbols_ = &symbols_;
@@ -4046,9 +3791,8 @@ namespace wolvrix::lib::grh
         }
         if (binding.operation && !store_->opAlive(binding.operation))
             throw std::invalid_argument("semantic binding operation is not live");
-        if (binding.role == SemanticBindingRole::RegisterNext &&
-            (!binding.operation || !isRegisterWritePortKind(opKind(binding.operation))))
-            throw std::invalid_argument("register-next semantic binding requires a writer context");
+        if (binding.role == SemanticBindingRole::RegisterNext && !binding.operation)
+            throw std::invalid_argument("register-next semantic binding requires an operation context");
         if (binding.role == SemanticBindingRole::Predicate &&
             (binding.sourceWidth != 1 || !binding.shape.empty() || !binding.value ||
              valueWidth(binding.value) != 1))
@@ -4097,25 +3841,11 @@ namespace wolvrix::lib::grh
             if (representedWidth != valueWidth(binding.value))
                 throw std::invalid_argument("semantic binding represented source width differs from physical scalar width");
         }
-        if (binding.role == SemanticBindingRole::RegisterNext) {
-            const auto kind = opKind(binding.operation);
-            const auto operands = opOperands(binding.operation);
-            std::size_t dataSlot = 1;
-            if (kind == OperationKind::kRegisterWriteArrayPort || kind == OperationKind::kRegisterWriteArrayMaskPort) {
-                const auto eventStart = firstEventOperandIndex(*this, binding.operation);
-                const std::size_t tail = kind == OperationKind::kRegisterWriteArrayPort ? 1 : 2;
-                if (!eventStart || *eventStart <= tail)
-                    throw std::invalid_argument("register-next semantic binding writer data layout is invalid");
-                dataSlot = *eventStart - tail;
+        if (binding.operation) {
+            if (const auto* definition = findOpDefinition(opKind(binding.operation))) {
+                if (const auto problem = definition->verifySemanticBinding(*this, binding); !problem.empty())
+                    throw std::invalid_argument(problem);
             }
-            if (dataSlot >= operands.size() || operands[dataSlot] != binding.value)
-                throw std::invalid_argument("register-next semantic binding differs from the writer data operand");
-        }
-        if (binding.role == SemanticBindingRole::RegisterCurrent && binding.operation &&
-            isRegisterReadPortKind(opKind(binding.operation))) {
-            const auto results = opResults(binding.operation);
-            if (std::find(results.begin(), results.end(), binding.value) == results.end())
-                throw std::invalid_argument("register-current semantic binding differs from its reader result");
         }
     }
 
@@ -4170,6 +3900,18 @@ namespace wolvrix::lib::grh
             semanticBindingNodes_[binding.semantic].push_back(i);
         }
         semanticBindingIndexValid_ = true;
+    }
+
+    std::vector<SemanticBinding> Graph::semanticBindingsForOperation(OperationId operation) const
+    {
+        operation.assertGraph(id());
+        if (semanticBindings_.empty()) return {};
+        indexSemanticBindings();
+        std::vector<SemanticBinding> result;
+        if (const auto found = semanticBindingOps_.find(operation.index); found != semanticBindingOps_.end())
+            for (const auto row : found->second)
+                if (semanticBindings_[row].operation == operation) result.push_back(semanticBindings_[row]);
+        return result;
     }
 
     std::vector<SemanticBinding> Graph::semanticBindingsForValue(ValueId value) const
@@ -5266,7 +5008,7 @@ namespace wolvrix::lib::grh
 
     void Graph::setMetadata(std::string_view key, AttributeValue value)
     {
-        if (key.empty() || !attributeValueIsJsonSerializable(value))
+        if (key.empty() || !detail::attributeValueIsJsonSerializable(value))
             throw std::invalid_argument("Invalid graph metadata");
         owner_->touch();
         compacted_ = false;
@@ -5610,35 +5352,6 @@ namespace wolvrix::lib::grh
 
     std::span<const InoutPort> Graph::inoutPorts() const { return store_->inoutPorts_; }
 
-    void Graph::assignWriterOrder(OperationId op, std::string_view symbol)
-    {
-        if (opAttrRange(op).find("writerOrder")) return;
-        if (!writerOrdersInitialized_) {
-            for (const auto existing : operations()) {
-                if (existing == op || (!isRegisterWritePortKind(opKind(existing)) &&
-                    opKind(existing) != OperationKind::kLatchWritePort)) continue;
-                const auto attrs = opAttrRange(existing);
-                const auto order = attrs.find("writerOrder");
-                if (!order) continue;
-                const auto priority = order->value().get<int64_t>();
-                if (!priority) continue;
-                for (const auto key : {"regSymbol", "latchSymbol"}) {
-                    const auto target = attrs.find(key);
-                    if (!target) continue;
-                    const auto state = target->value().get<std::string>();
-                    if (!state) continue;
-                    if (*priority == std::numeric_limits<int64_t>::max())
-                        throw std::overflow_error("writerOrder exhausted for state '" + std::string(*state) + "'");
-                    auto& next = nextWriterOrders_[std::string(*state)];
-                    next = std::max(next, *priority + 1);
-                }
-            }
-            writerOrdersInitialized_ = true;
-        }
-        auto [it, inserted] = nextWriterOrders_.try_emplace(std::string(symbol), 0);
-        setAttr(op, "writerOrder", it->second++);
-    }
-
     ValueId Graph::createValue(SymbolId symbol, int32_t width, bool isSigned, ValueType type,
                                std::span<const int64_t> shape, LogicDomain domain)
     {
@@ -5860,7 +5573,7 @@ namespace wolvrix::lib::grh
                 output[i] = target.liveValues_[liveBase + i] = id;
             }
         });
-        if (graphProfileEnabled()) {
+        if (detail::graphProfileEnabled()) {
             profileCounters.valueAllocations.fetch_add(count, std::memory_order_relaxed);
             for (std::size_t row : rows) {
                 const auto recordId = input.values_.srcLoc_[row];
@@ -5940,7 +5653,7 @@ namespace wolvrix::lib::grh
                 output[i] = target.liveOperations_[liveBase + i] = id;
             }
         });
-        if (graphProfileEnabled()) {
+        if (detail::graphProfileEnabled()) {
             profileCounters.operationAllocations.fetch_add(count, std::memory_order_relaxed);
             for (std::size_t row : rows) {
                 const auto recordId = input.operations_.srcLoc_[row];
@@ -6203,7 +5916,7 @@ namespace wolvrix::lib::grh
         context.strings_ = std::make_shared<std::vector<GraphPayload::StringId>>(
             input.GraphPayload::stats().strings + 1, 0);
         const auto remapString = [&](GraphPayload::StringId id) {
-            if (!id || (id & uint32_t{0x80000000})) return id;
+            if (!id || (id & SharedAttributeKey)) return id;
             auto& mapped = (*context.strings_)[id];
             if (!mapped) mapped = target.stringPool_->intern(input.string(id));
             return mapped;
@@ -6398,7 +6111,7 @@ namespace wolvrix::lib::grh
                 ++position;
             }
         }
-        if (graphProfileEnabled()) {
+        if (detail::graphProfileEnabled()) {
             profileCounters.attributeWrites.fetch_add(count, std::memory_order_relaxed);
             uint64_t bytes = 0;
             for (OperationId op : sourceOps) for (auto attr : source.opAttrRange(op)) {
@@ -6486,7 +6199,7 @@ namespace wolvrix::lib::grh
                         ++position;
                     }
                 }
-                if (graphProfileEnabled()) {
+                if (detail::graphProfileEnabled()) {
                     profileCounters.attributeWrites.fetch_add(range.count, std::memory_order_relaxed);
                     uint64_t bytes = 0;
                     for (OperationId op : block.sourceOps) for (auto attr : block.source->opAttrRange(op)) {
@@ -6529,7 +6242,7 @@ namespace wolvrix::lib::grh
         const auto prototypeId = target.internAttribute(key, value);
         const auto prototype = target.attribute(prototypeId);
         uint64_t bytes = key.size();
-        if (graphProfileEnabled()) {
+        if (detail::graphProfileEnabled()) {
             switch (value.kind()) {
             case AttrValueKind::Bool: bytes += sizeof(bool); break;
             case AttrValueKind::Int: bytes += sizeof(int64_t); break;
@@ -6551,44 +6264,10 @@ namespace wolvrix::lib::grh
             }
             target.setAttrRecord(ops[i].index - 1, key, id);
         }
-        if (graphProfileEnabled()) {
+        if (detail::graphProfileEnabled()) {
             profileCounters.attributeWrites.fetch_add(ops.size(), std::memory_order_relaxed);
             profileCounters.attributeBytes.fetch_add(bytes * ops.size(), std::memory_order_relaxed);
         }
-    }
-
-    ValueId Graph::createArray(std::span<const ValueId> elements)
-    {
-        if (elements.empty())
-            throw std::invalid_argument("kArrayCreate requires at least one element");
-        const Value first = getValue(elements.front());
-        if (first.type() != ValueType::Logic || first.width() <= 0)
-            throw std::invalid_argument("kArrayCreate elements must be positive-width Logic values");
-        if (elements.size() > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) /
-                                  static_cast<uint32_t>(first.width()))
-            throw std::overflow_error("kArrayCreate total width exceeds int32 capacity");
-        std::vector<int64_t> shape{static_cast<int64_t>(elements.size())};
-        shape.insert(shape.end(), first.shape().begin(), first.shape().end());
-        for (const ValueId element : elements)
-        {
-            const Value value = getValue(element);
-            if (value.logicalType() != first.logicalType()) {
-                const auto describe = [&](const Value& item) {
-                    std::string text = valueDisplayName(item.id()) + ":" + std::string(toString(item.type())) +
-                        "/" + std::to_string(item.width()) + "/" + (item.isSigned() ? "signed/" : "unsigned/") + std::string(toString(item.domain()));
-                    for (const auto extent : item.shape()) text += "[" + std::to_string(extent) + "]";
-                    return text;
-                };
-                throw std::invalid_argument("kArrayCreate elements must have identical full types (" + describe(first) + " versus " + describe(value) + ")");
-            }
-        }
-        const std::vector<ValueId> inputs(elements.begin(), elements.end());
-        const ValueId result = createValue(static_cast<int32_t>(elements.size() * first.width()),
-                                           first.isSigned(), ValueType::Logic, shape, first.domain());
-        const OperationId op = createOperation(OperationKind::kArrayCreate);
-        for (const ValueId element : inputs) addOperand(op, element);
-        addResult(op, result);
-        return result;
     }
 
     ValueId Graph::findValue(SymbolId symbol) const noexcept
@@ -6971,38 +6650,6 @@ namespace wolvrix::lib::grh
         redirectSemanticBindings(from, to);
     }
 
-    ValueId Graph::replaceAllUsesWithView(ValueId from, ValueId to)
-    {
-        if (!from.valid() || !to.valid())
-        {
-            throw std::runtime_error("replaceAllUsesWithView: invalid value");
-        }
-        const std::span<const int64_t> fromShape = valueShape(from);
-        if (sameValueType(from, to))
-        {
-            replaceAllUses(from, to);
-            return to;
-        }
-        if (valueWidth(from) != valueWidth(to))
-        {
-            throw std::runtime_error("replaceAllUsesWithView: width mismatch cannot be retyped");
-        }
-        if (valueType(from) != valueType(to) || valueDomain(from) != valueDomain(to))
-        {
-            throw std::runtime_error("replaceAllUsesWithView: incompatible value kinds");
-        }
-        // The view carries `from`'s type over `to`'s bits.
-        const ValueId view = createValue(makeInternalValSym(), valueWidth(from),
-                                         valueSigned(from), valueType(from), fromShape, valueDomain(from));
-        const OperationId viewOp = createOperation(OperationKind::kAssign, makeInternalOpSym());
-        addOperand(viewOp, to);
-        addResult(viewOp, view);
-        setValueSemanticIds(view, valueSemanticIds(from));
-        setOpSemanticIds(viewOp, valueSemanticIds(from));
-        replaceAllUses(from, view);
-        return view;
-    }
-
     bool Graph::eraseOperand(OperationId op, std::size_t index)
     {
         observeSemanticErase(op);
@@ -7243,11 +6890,14 @@ namespace wolvrix::lib::grh
         mutableStore().setAttrView(op, key, value);
     }
 
-    void Graph::setCanonicalNodeAttrs(OperationId op, std::string_view canonicalKey,
-                                      bool root, int64_t rootResult)
+    void Graph::setSingletonStringListAttr(OperationId op, std::string_view key, std::string_view value)
     {
-        GraphStore &builder = mutableStore();
-        builder.setCanonicalNodeAttrs(op, canonicalKey, root, rootResult);
+        mutableStore().setSingletonStringListAttr(op, key, value);
+    }
+
+    void Graph::setSingletonIntListAttr(OperationId op, std::string_view key, int64_t value)
+    {
+        mutableStore().setSingletonIntListAttr(op, key, value);
     }
 
     void Graph::setOpKind(OperationId op, OperationKind kind)
@@ -7343,7 +6993,7 @@ namespace wolvrix::lib::grh
             ? sourceId : context ? importSrcLoc(source, sourceId, *context)
                                  : target.importSrcLoc(*source.store_, sourceId);
         target.values_[index].srcLoc = targetId;
-        if (sourceId && graphProfileEnabled()) {
+        if (sourceId && detail::graphProfileEnabled()) {
             const auto& record = source.store_->srcLoc(sourceId);
             const uint64_t bytes = source.store_->string(record.file).size() +
                 source.store_->string(record.origin).size() + source.store_->string(record.pass).size() +
@@ -7399,7 +7049,7 @@ namespace wolvrix::lib::grh
             ? sourceId : context ? importSrcLoc(source, sourceId, *context)
                                  : target.importSrcLoc(*source.store_, sourceId);
         target.operations_[index].srcLoc = targetId;
-        if (sourceId && graphProfileEnabled()) {
+        if (sourceId && detail::graphProfileEnabled()) {
             const auto& record = source.store_->srcLoc(sourceId);
             const uint64_t bytes = source.store_->string(record.file).size() +
                 source.store_->string(record.origin).size() + source.store_->string(record.pass).size() +
@@ -7499,14 +7149,6 @@ namespace wolvrix::lib::grh
         }
         writer.writeValue(symbol_);
 
-        writer.writeProperty("dialects");
-        writer.startObject();
-        for (const auto& [dialect, version] : requiredDialects(*this))
-        {
-            writer.writeProperty(dialect);
-            writer.writeValue(static_cast<int64_t>(version));
-        }
-        writer.endObject();
         if (semanticTree_)
         {
             const auto& tree = *semanticTree_;
@@ -7755,8 +7397,11 @@ namespace wolvrix::lib::grh
                 writer.writeProperty("sym");
                 writer.writeValue(requireSymbolText(op.symbol(), "Operation"));
             }
+            const auto* definition = findOpDefinition(op.kind());
+            if (!definition)
+                throw std::runtime_error("Cannot store an unknown operation kind");
             writer.writeProperty("kind");
-            writer.writeValue(toString(op.kind()));
+            writer.writeValue(definition->name);
 
             writer.writeProperty("in");
             writer.startArray();
@@ -8284,4 +7929,4 @@ namespace wolvrix::lib::grh
         }
     }
 
-} // namespace wolvrix::lib::grh
+} // namespace wolvrix::lib::core

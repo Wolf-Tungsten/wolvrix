@@ -1,4 +1,4 @@
-#include "core/allocator.hpp"
+#include "core/detail/allocator.hpp"
 
 #if defined(WOLVRIX_BUNDLED_MIMALLOC_DEFAULTS)
 #include <mimalloc.h>
@@ -21,7 +21,7 @@ const AllocatorDefaults allocatorDefaults;
 } // namespace
 #endif
 
-namespace wolvrix::lib::allocator {
+namespace wolvrix::lib::core::detail {
 
 Configuration configuration() noexcept {
 #if defined(WOLVRIX_BUNDLED_MIMALLOC_DEFAULTS)
@@ -46,4 +46,4 @@ Statistics statistics() noexcept {
 #endif
 }
 
-} // namespace wolvrix::lib::allocator
+} // namespace wolvrix::lib::core::detail

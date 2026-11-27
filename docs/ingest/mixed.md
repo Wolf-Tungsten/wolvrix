@@ -110,7 +110,7 @@ extmodule External :
 This maps input `io__DOT__a` to SV `io_a` and output `io__DOT__y` to SV `io_y`.
 Flips accumulate along field paths. An SV struct can instead expose matching
 field leaves. Signedness and flat/shaped differences use explicit equal-width
-`kAssign` views marked `ingest.abi.view`: operand is the source representation,
+`grh.assign` views marked `ingest.abi.view`: operand is the source representation,
 result is the destination representation. No truncation, extension, lane
 permutation or state change occurs. Lane zero occupies low bits after frontend
 index normalization. Two shaped interfaces must have identical shape.
@@ -126,9 +126,9 @@ An existing complete array/packed port takes priority. Explicit port bindings
 also select complete leaves; element positions are never guessed from names.
 
 The adapter preserves the original leaf's shape, including singleton extents.
-On inputs, each `kSliceArray` takes the current array value and a constant
+On inputs, each `grh.sliceArray` takes the current array value and a constant
 element index, producing one element with the leading shape dimension removed.
-On outputs, each `kArrayCreate` takes elements in increasing index order and
+On outputs, each `grh.arrayCreate` takes elements in increasing index order and
 produces an array whose shape prepends that dimension. Multidimensional arrays
 repeat this extraction/reassembly per dimension. For `[2][2]`, element order is
 `[0][0], [0][1], [1][0], [1][1]`; `[0][0]` occupies the low bits. All scalar
@@ -234,7 +234,7 @@ The bringup ordinary GRH pipeline contains exactly nine stages, in order:
 `memory-init-check`. The static array split and independent DCE use
 `keep_declared_symbols=False`; other production passes retain their explicit declaration policy.
 The profile omits ordinary GRH `simplify` and its two surrounding explicit `grh.verify` calls. Conversion still
-runs complete structural verification before and after `grh-to-grhsim`; later
+runs complete structural verification before and after `grhsim-dialect-translate`; later
 GrhSIM optimization, partitioning and emit follow the shared pipeline.
 
 The Make target bounds the complete FIRRTL-to-C++ producer with

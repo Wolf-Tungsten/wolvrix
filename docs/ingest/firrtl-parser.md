@@ -228,7 +228,7 @@ Intervening SV instance names contribute to the qualified name. A FIRRTL Node
 `n` below `svtop.w.f` becomes the root's direct leaf named `w.f.n`; the reversible
 `path()` query returns `["svtop", "w", "f", "n"]`. The query's tokens do not
 imply retained internal Path records. Unrelated SV operations and values acquire
-no membership from that instance prefix. JSON v5 exports the actual leaf op
+no membership from that instance prefix. Wolvrix IR JSON exports the actual leaf op
 sets and anchors directly; normal ingest and flatten need no reconstruction
 script. Later passes without F28 Node-lifecycle support reject annotated input
 without changing the graph.

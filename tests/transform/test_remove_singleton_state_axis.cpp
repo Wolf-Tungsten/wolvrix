@@ -1,4 +1,7 @@
+#include "transform/pass_factory.hpp"
 #include "../ingest/firrtl_test_fixture.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "grhsim_oracle.hpp"
 
 #include <map>
@@ -8,14 +11,14 @@ using namespace firrtl_test;
 
 constexpr std::string_view passName = "remove-singleton-state-axis";
 
-void runPass(grh::Design& design, std::string_view name, bool keepDeclared = false) {
-    tx::PassManager manager;
+void runPass(::wolvrix::lib::core::Design& design, std::string_view name, bool keepDeclared = false) {
+    ::wolvrix::lib::core::PassManager manager;
     manager.options().keepDeclaredSymbols = keepDeclared;
     std::string error;
     auto pass = tx::makePass(name, {}, error);
     require(bool(pass), error);
     manager.addPass(std::move(pass));
-    tx::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     const auto result = manager.run(design, diagnostics);
     std::string messages;
     for (const auto& diagnostic : diagnostics.messages()) messages += diagnostic.message + '\n';
@@ -29,15 +32,15 @@ struct WriterSignature {
     friend bool operator==(const WriterSignature&, const WriterSignature&) = default;
 };
 
-std::map<int64_t, WriterSignature> writers(const grh::Graph& graph) {
+std::map<int64_t, WriterSignature> writers(const ::wolvrix::lib::core::Graph& graph) {
     std::map<int64_t, WriterSignature> results;
     for (const auto operation : graph.operations()) {
         const auto kind = graph.opKind(operation);
-        if (!grh::isRegisterWritePortKind(kind) ||
-            grhsim_test::sim::attribute<std::string>(graph, operation, "regSymbol") != "r") continue;
-        const auto order = grhsim_test::sim::attribute<int64_t>(graph, operation, "writerOrder").value();
-        const auto events = grhsim_test::sim::attribute<std::vector<std::string>>(graph, operation, "eventEdge").value();
-        const auto clock = grhsim_test::sim::attribute<int64_t>(graph, operation, "firrtl.clockOperand").value();
+        if (!::wolvrix::lib::dialect::grh::isRegisterWritePortKind(kind) ||
+            ::wolvrix::lib::core::readAttribute<std::string>(graph, operation, "regSymbol") != "r") continue;
+        const auto order = ::wolvrix::lib::core::readAttribute<int64_t>(graph, operation, "writerOrder").value();
+        const auto events = ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph, operation, "eventEdge").value();
+        const auto clock = ::wolvrix::lib::core::readAttribute<int64_t>(graph, operation, "firrtl.clockOperand").value();
         const auto operands = graph.opOperands(operation);
         require(clock >= 0 && static_cast<std::size_t>(clock) < operands.size() &&
                 operands[clock] == graph.inputPortValue("clk"), "writer clock index does not point to clk");
@@ -55,7 +58,7 @@ std::map<int64_t, WriterSignature> writers(const grh::Graph& graph) {
     return results;
 }
 
-void exerciseBehavior(const grh::Graph& before, const grh::Graph& after, ingest::FirrtlInvalidPolicy policy) {
+void exerciseBehavior(const ::wolvrix::lib::core::Graph& before, const ::wolvrix::lib::core::Graph& after, ingest::FirrtlInvalidPolicy policy) {
     grhsim_test::Oracle reference(before, {}, nullptr, true);
     grhsim_test::Oracle candidate(after, {}, nullptr, true);
     const auto step = [&](const std::map<std::string, uint64_t>& inputs, uint64_t stored, bool inRange) {
@@ -93,7 +96,7 @@ void singletonState(ingest::FirrtlInvalidPolicy policy) {
     const auto& before = *original.findGraph("top");
     const auto state = before.findOperation("r");
     const std::vector<int64_t> singleton{1};
-    require(state && grh::stateLogicalType(before, state).shape == singleton, "missing original singleton register");
+    require(state && ::wolvrix::lib::dialect::grh::stateLogicalType(before, state).shape == singleton, "missing original singleton register");
     const auto originalWriters = writers(before);
     require(originalWriters.size() == 4, "fixture does not contain four ordered writers");
 
@@ -102,10 +105,10 @@ void singletonState(ingest::FirrtlInvalidPolicy policy) {
     const auto& graph = *design.findGraph("top");
     const auto scalarState = graph.findOperation("r");
     require(bool(scalarState), "singleton rewrite lost the register symbol");
-    const auto scalarType = grh::stateLogicalType(graph, scalarState);
-    require(scalarType.shape.empty() && scalarType.width == 4 && scalarType.domain == grh::LogicDomain::FourState,
+    const auto scalarType = ::wolvrix::lib::dialect::grh::stateLogicalType(graph, scalarState);
+    require(scalarType.shape.empty() && scalarType.width == 4 && scalarType.domain == ::wolvrix::lib::core::LogicDomain::FourState,
             "register did not become a four-bit scalar in the original domain");
-    require(grh::stateInitSpec(graph, scalarState) == grh::stateInitSpec(before, state),
+    require(::wolvrix::lib::dialect::grh::stateInitSpec(graph, scalarState) == ::wolvrix::lib::dialect::grh::stateInitSpec(before, state),
             "singleton rewrite changed initialization");
     require(writers(graph) == originalWriters, "singleton rewrite changed writer order, events or provenance");
     require(graph.valueLogicalType(graph.inputPortValue("wholeData")).shape == singleton &&
@@ -115,23 +118,23 @@ void singletonState(ingest::FirrtlInvalidPolicy policy) {
     unsigned scalarReads = 0;
     unsigned memories = 0;
     for (const auto operation : graph.operations()) {
-        if (grhsim_test::sim::attribute<std::string>(graph, operation, "regSymbol") == "r") {
+        if (::wolvrix::lib::core::readAttribute<std::string>(graph, operation, "regSymbol") == "r") {
             const auto kind = graph.opKind(operation);
-            require(kind != OperationKind::kRegisterReadArrayPort && kind != OperationKind::kRegisterWriteArrayPort,
+            require(kind != ::wolvrix::lib::dialect::grh::op::registerReadArrayPort && kind != ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort,
                     "singleton scalarization left an indexed state access");
-            if (kind == OperationKind::kRegisterReadPort) {
+            if (kind == ::wolvrix::lib::dialect::grh::op::registerReadPort) {
                 ++scalarReads;
                 require(graph.valueLogicalType(graph.opResults(operation)[0]) == scalarType,
                         "state read retained the removed axis");
             }
-            if (kind == OperationKind::kRegisterWritePort)
+            if (kind == ::wolvrix::lib::dialect::grh::op::registerWritePort)
                 require(graph.valueLogicalType(graph.opOperands(operation)[1]) == scalarType,
                         "state writer payload retained the removed axis");
         }
-        if (graph.opKind(operation) == OperationKind::kRegister &&
-            grhsim_test::sim::attribute<std::string>(graph, operation, "firrtl.memory") == "m") {
+        if (graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::registerDecl &&
+            ::wolvrix::lib::core::readAttribute<std::string>(graph, operation, "firrtl.memory") == "m") {
             ++memories;
-            require(grh::stateLogicalType(graph, operation).shape == singleton,
+            require(::wolvrix::lib::dialect::grh::stateLogicalType(graph, operation).shape == singleton,
                     "ordinary-register pass changed depth-one memory storage");
         }
     }

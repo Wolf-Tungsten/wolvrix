@@ -1,17 +1,52 @@
+#include "transform/used_bits.hpp"
+#include "core/detail/rewrite_provenance.hpp"
+#include "dialect/grh/ops.hpp"
+
+#include "constant_index.hpp"
+#include "dialect/grh/comb_array_update.hpp"
+#include "transform/semantic_exchange.hpp"
+#include "dialect/grh/builders.hpp"
 #include "rewrite.hpp"
-#include "transform/grhsim/used-bits.hpp"
-
 #include "transform/node_evolution.hpp"
-#include "transform/verify.hpp"
-#include "core/comb_array_update.hpp"
-#include "core/semantic_exchange.hpp"
-#include "../constant_index.hpp"
 
+#include <array>
 #include <deque>
 #include <limits>
 
-namespace wolvrix::lib::transform::grhsim::detail {
+namespace wolvrix::lib::transform::detail {
 namespace {
+
+using namespace core;
+
+struct UsedBitsScope {
+    Graph& graph;
+    bool twoStateSemantics;
+    std::unordered_set<uint32_t> anchors;
+
+    UsedBitsScope(Graph& graph, bool twoState, bool keepDeclaredSymbols)
+        : graph(graph), twoStateSemantics(twoState)
+    {
+        if (!keepDeclaredSymbols) return;
+        for (const auto symbol : graph.declaredSymbols()) anchors.insert(symbol.value);
+        for (const auto& group : graph.generateGroups())
+            for (const auto symbol : group.symbols) anchors.insert(symbol.value);
+    }
+
+    bool anchored(ValueId value) const { return anchors.contains(graph.valueSymbol(value).value); }
+    bool anchored(OperationId op) const { return anchors.contains(graph.operationSymbol(op).value); }
+
+    bool exported(ValueId value) const
+    {
+        return graph.valueIsInput(value) || graph.valueIsOutput(value) ||
+            graph.valueIsInout(value) || anchored(value);
+    }
+};
+
+bool twoState(const LogicalType& type)
+{
+    return type.kind == ValueType::Logic && type.domain == LogicDomain::TwoState;
+}
+
 using BitRegions = std::vector<std::pair<uint32_t, uint32_t>>;
 
 // Changing a leaf stride currently materializes one slice per coordinate.
@@ -47,14 +82,12 @@ ValueId makeOperandOperation(Graph& graph, OperationId source, OperationKind kin
     const auto result = graph.createValue(type);
     for (const auto input : operands) graph.addOperand(operation, input);
     graph.addResult(operation, result);
-    if (const auto partition = attribute<Owner>(graph, source, kPartition))
-        graph.setAttr(operation, kPartition, *partition);
-    inheritOrigin(graph, operation, {source});
+    core::detail::inheritOrigin(graph, operation, {source});
     graph.mergeOpSemanticIds(operation, source);
     ingest::node::copyMembers(graph, source, operation);
     // These values rebuild an operand, not the owning operation's result.
     // Copy membership without making every fragment a complete Node anchor.
-    graph.setOpSrcLoc(operation, makeTransformSrcLoc(transformName));
+    graph.setOpSrcLoc(operation, core::detail::makeTransformSrcLoc(transformName));
     recordOperationRewrite(graph, operation, "insert_operand_helper", result);
     return result;
 }
@@ -67,7 +100,7 @@ ValueId lowOperandBits(Graph& graph, OperationId source, ValueId input, int32_t 
     if (type.kind != ValueType::Logic || !type.shape.empty())
         throw std::invalid_argument("Cannot prefix-narrow an aggregate");
     type.width = width;
-    const auto value = makeOperandOperation(graph, source, OperationKind::kSliceStatic,
+    const auto value = makeOperandOperation(graph, source, ::wolvrix::lib::dialect::grh::op::sliceStatic,
                                             type, std::array{input}, transformName);
     graph.setAttr(graph.valueDef(value), "sliceStart", int64_t{0});
     graph.setAttr(graph.valueDef(value), "sliceEnd", int64_t{width - 1});
@@ -154,7 +187,7 @@ BitRegions suffixRegions(const BitRegions& regions, uint32_t width)
 struct StateUses {
     OperationId declaration;
     LogicalType type;
-    InitSpec init;
+    ::wolvrix::lib::dialect::grh::InitSpec init;
     std::vector<OperationId> reads, writes;
     bool eligible = true;
     uint32_t used = 0;
@@ -162,45 +195,26 @@ struct StateUses {
 
 bool stateReadKind(OperationKind kind)
 {
-    return kind == OperationKind::kRegisterReadPort || kind == OperationKind::kRegisterReadArrayPort ||
-        kind == OperationKind::kLatchReadPort;
+    return kind == ::wolvrix::lib::dialect::grh::op::registerReadPort || kind == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort ||
+        kind == ::wolvrix::lib::dialect::grh::op::latchReadPort;
 }
 
 bool stateWriteKind(OperationKind kind)
 {
-    return kind == kWrite || kind == kWriteMask || kind == kWriteArray || kind == kWriteArrayMask ||
-        kind == kFill || kind == kLatchWrite ||
-        kind == OperationKind::kRegisterWritePort || kind == OperationKind::kRegisterWriteMaskPort ||
-        kind == OperationKind::kRegisterWriteArrayPort || kind == OperationKind::kRegisterWriteArrayMaskPort ||
-        kind == OperationKind::kRegisterFillPort;
+    return kind == ::wolvrix::lib::dialect::grh::op::registerWritePort || kind == ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort ||
+        kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort || kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort ||
+        kind == ::wolvrix::lib::dialect::grh::op::registerFillPort;
 }
 
-// Return data/mask operands for both ordinary GRH writes and lowered GrhSIM
-// writes.  The F22 passes run before conversion, so the ordinary port forms
-// are the common case; retaining the lowered forms keeps the helper useful
-// for standalone compatibility tests.
 std::vector<std::size_t> stateWriteDataOperands(const Graph& graph, OperationId op)
 {
     const auto kind = graph.opKind(op);
-    if (kind == kWrite || kind == kWriteMask || kind == kWriteArray || kind == kWriteArrayMask ||
-        kind == kFill || kind == kLatchWrite) {
-        // Converted GrhSIM writers have [fire, updateCond, indices..., data,
-        // mask?, events...].  The state data and mask are the only operands
-        // whose width follows the used state prefix.
-        const auto args = graph.opOperands(op);
-        std::size_t eventCount = attribute<std::vector<std::string>>(graph, op, "eventEdge").value_or(std::vector<std::string>{}).size();
-        const std::size_t eventStart = args.size() >= eventCount ? args.size() - eventCount : args.size();
-        if (kind == kLatchWrite) return eventStart >= 3 ? std::vector<std::size_t>{eventStart - 2, eventStart - 1} : std::vector<std::size_t>{};
-        if (kind == kWriteMask || kind == kWriteArrayMask)
-            return eventStart >= 2 ? std::vector<std::size_t>{eventStart - 2, eventStart - 1} : std::vector<std::size_t>{};
-        return eventStart >= 1 ? std::vector<std::size_t>{eventStart - 1} : std::vector<std::size_t>{};
-    }
     const auto args = graph.opOperands(op);
-    if (kind == OperationKind::kRegisterFillPort) return args.size() > 1 ? std::vector<std::size_t>{1} : std::vector<std::size_t>{};
-    const auto eventStart = firstEventOperandIndex(graph, op);
+    if (kind == ::wolvrix::lib::dialect::grh::op::registerFillPort) return args.size() > 1 ? std::vector<std::size_t>{1} : std::vector<std::size_t>{};
+    const auto eventStart = ::wolvrix::lib::dialect::grh::firstEventOperandIndex(graph, op);
     if (!eventStart) return {};
-    if (kind == OperationKind::kRegisterWriteMaskPort || kind == OperationKind::kRegisterWriteArrayMaskPort ||
-        kind == OperationKind::kLatchWritePort)
+    if (kind == ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort || kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort ||
+        kind == ::wolvrix::lib::dialect::grh::op::latchWritePort)
         return *eventStart >= 2 ? std::vector<std::size_t>{*eventStart - 2, *eventStart - 1} : std::vector<std::size_t>{};
     return *eventStart >= 1 ? std::vector<std::size_t>{*eventStart - 1} : std::vector<std::size_t>{};
 }
@@ -227,21 +241,20 @@ struct StateTable {
     }
 };
 
-StateTable stateUses(Scope& scope)
+StateTable stateUses(UsedBitsScope& scope)
 {
     auto& graph = scope.graph;
     StateTable states;
-    if (!scope.partition.empty()) return states;
     uint32_t lastOperation = 0;
     for (const auto op : graph.operations()) {
         lastOperation = std::max(lastOperation, op.index);
         const auto kind = graph.opKind(op);
-        if (kind != OperationKind::kRegister && kind != OperationKind::kLatch) continue;
-        StateUses state{op, stateLogicalType(graph, op), stateInitSpec(graph, op)};
+        if (kind != ::wolvrix::lib::dialect::grh::op::registerDecl && kind != ::wolvrix::lib::dialect::grh::op::latch) continue;
+        StateUses state{op, ::wolvrix::lib::dialect::grh::stateLogicalType(graph, op), ::wolvrix::lib::dialect::grh::stateInitSpec(graph, op)};
         // State demand is a low prefix of each logical leaf, in either logic
         // domain. Changing an array stride uses the same bounded per-cell
         // materialization as ordinary array values.
-        state.eligible = scope.partition.empty() && state.type.kind == ValueType::Logic &&
+        state.eligible = state.type.kind == ValueType::Logic &&
             !exceedsArrayMaterializationBudget(state.type) &&
             // The reference treats memory readers as full-width sinks.
             // Only ordinary register arrays gain leaf narrowing here.
@@ -249,9 +262,9 @@ StateTable stateUses(Scope& scope)
         // Scalar random initialization is width-parametric. Across array
         // cells a narrower random stream can consume different samples.
         for (const auto& step : state.init)
-            state.eligible &= step.kind == InitKind::Constant ||
-                (step.kind == InitKind::Random && state.type.shape.empty()) ||
-                (step.kind == InitKind::Fill && !step.random);
+            state.eligible &= step.kind == ::wolvrix::lib::dialect::grh::InitKind::Constant ||
+                (step.kind == ::wolvrix::lib::dialect::grh::InitKind::Random && state.type.shape.empty()) ||
+                (step.kind == ::wolvrix::lib::dialect::grh::InitKind::Fill && !step.random);
         states.entries.emplace_back(op, std::move(state));
     }
     std::sort(states.entries.begin(), states.entries.end(), [](const auto& left, const auto& right) {
@@ -271,7 +284,6 @@ StateTable stateUses(Scope& scope)
         auto& state = states.at(target);
         states.byOperation[op.index] = states.byOperation[target.index];
         const auto kind = graph.opKind(op);
-        state.eligible &= scope.contains(op);
         if (stateReadKind(kind)) state.reads.push_back(op);
         else if (stateWriteKind(kind)) state.writes.push_back(op);
         else state.eligible = false;
@@ -286,9 +298,9 @@ bool prefixValue(const Graph& graph, ValueId value) {
 
 bool rebuildableArray(OperationKind kind)
 {
-    return kind == OperationKind::kConstant || kind == OperationKind::kAssign ||
-        kind == OperationKind::kMux || kind == OperationKind::kArrayCreate ||
-        kind == OperationKind::kCombArrayUpdate || kind == OperationKind::kSliceArray;
+    return kind == ::wolvrix::lib::dialect::grh::op::constant || kind == ::wolvrix::lib::dialect::grh::op::assign ||
+        kind == ::wolvrix::lib::dialect::grh::op::mux || kind == ::wolvrix::lib::dialect::grh::op::arrayCreate ||
+        kind == ::wolvrix::lib::dialect::grh::op::combArrayUpdate || kind == ::wolvrix::lib::dialect::grh::op::sliceArray;
 }
 
 bool singletonArrayView(const Graph& graph, std::span<const ValueId> args,
@@ -304,13 +316,13 @@ bool rebuildable(const Graph& graph, OperationKind kind, std::span<const ValueId
                  std::span<const ValueId> results, bool twoStateSemantics)
 {
     switch (kind) {
-    case OperationKind::kConstant: case OperationKind::kSliceStatic: return true;
-    case OperationKind::kAssign:
+    case ::wolvrix::lib::dialect::grh::op::constant: case ::wolvrix::lib::dialect::grh::op::sliceStatic: return true;
+    case ::wolvrix::lib::dialect::grh::op::assign:
         return (args.size() == 1 && graph.valueShape(args[0]).empty()) ||
             singletonArrayView(graph, args, results);
-    case OperationKind::kConcat:
+    case ::wolvrix::lib::dialect::grh::op::concat:
         return std::all_of(args.begin(), args.end(), [&](auto value) { return graph.valueShape(value).empty(); });
-    case OperationKind::kAdd: case OperationKind::kSub: case OperationKind::kMul: {
+    case ::wolvrix::lib::dialect::grh::op::add: case ::wolvrix::lib::dialect::grh::op::sub: case ::wolvrix::lib::dialect::grh::op::mul: {
         // Simulation flattens X/Z to zero before arithmetic. A low result
         // prefix therefore depends only on the same operand prefixes.
         return results.size() == 1 && (twoStateSemantics ||
@@ -322,11 +334,11 @@ bool rebuildable(const Graph& graph, OperationKind kind, std::span<const ValueId
                 return prefixValue(graph, value);
             });
     }
-    case OperationKind::kAnd: case OperationKind::kOr: case OperationKind::kXor: case OperationKind::kXnor:
-    case OperationKind::kNot:
-    case OperationKind::kShl: case OperationKind::kMux: case OperationKind::kReplicate:
+    case ::wolvrix::lib::dialect::grh::op::bitAnd: case ::wolvrix::lib::dialect::grh::op::bitOr: case ::wolvrix::lib::dialect::grh::op::bitXor: case ::wolvrix::lib::dialect::grh::op::bitXnor:
+    case ::wolvrix::lib::dialect::grh::op::bitNot:
+    case ::wolvrix::lib::dialect::grh::op::shl: case ::wolvrix::lib::dialect::grh::op::mux: case ::wolvrix::lib::dialect::grh::op::replicate:
         return std::all_of(args.begin(), args.end(), [&](auto value) { return prefixValue(graph, value); });
-    default: return kind == kBitSelect || kind == kPrioritySelect;
+    default: return false;
     }
 }
 
@@ -334,92 +346,38 @@ bool rebuildable(const Graph& graph, OperationId op, bool twoStateSemantics = fa
 {
     const auto kind = graph.opKind(op);
     const auto args = graph.opOperands(op);
-    const auto results = kind == OperationKind::kAdd || kind == OperationKind::kSub ||
-        kind == OperationKind::kMul ? graph.opResults(op) : std::span<const ValueId>{};
+    const auto results = kind == ::wolvrix::lib::dialect::grh::op::add || kind == ::wolvrix::lib::dialect::grh::op::sub ||
+        kind == ::wolvrix::lib::dialect::grh::op::mul ? graph.opResults(op) : std::span<const ValueId>{};
     return rebuildable(graph, kind, args, results, twoStateSemantics);
 }
 }
 
-bool mergeEquivalentStates(Scope& scope)
-{
-    if (!scope.partition.empty()) return false;
-    auto& graph = scope.graph;
-    auto states = stateUses(scope);
-    std::unordered_map<std::string, OperationId> representatives;
-    bool changed = false;
-    for (auto& [target, state] : states) {
-        if (!state.eligible || !state.type.shape.empty() || state.writes.size() != 1 || scope.anchored(state.writes[0])) continue;
-        const auto writer = state.writes[0];
-        std::ostringstream key;
-        encode(key, state.type);
-        for (const auto& step : state.init) encode(key, AttributeValue(step.value));
-        key << static_cast<unsigned>(graph.opKind(writer)) << ';';
-        for (const auto input : graph.opOperands(writer)) key << input.index << ',' << input.generation << ';';
-        for (const auto entry : graph.opAttrRange(writer))
-            if (entry.key() != "regSymbol" && entry.key() != "latchSymbol" && entry.key() != "writerOrder" &&
-                entry.key() != kOriginModulesKey) { key << entry.key() << ':'; encode(key, entry.value()); }
-        const auto [it, inserted] = representatives.emplace(key.str(), target);
-        if (inserted) continue;
-        const auto canonical = it->second;
-        const auto name = std::string(graph.getOperation(canonical).symbolText());
-        const auto reference = graph.opKind(target) == OperationKind::kLatch ? "latchSymbol" : "regSymbol";
-        // Include the declaration kind in the equivalence check (register vs latch).
-        if (graph.opKind(canonical) != graph.opKind(target)) continue;
-        for (const auto read : state.reads) graph.setAttr(read, reference, name);
-        mergeOrigins(graph, canonical, {target});
-        const auto canonicalWriter = states.at(canonical).writes[0];
-        mergeOrigins(graph, canonicalWriter, {writer});
-        graph.eraseOp(writer);
-        if (scope.anchored(target)) {
-            const auto read = graph.createOperation(graph.opKind(target) == OperationKind::kLatch
-                ? OperationKind::kLatchReadPort : OperationKind::kRegisterReadPort);
-            const auto value = graph.createValue(state.type);
-            graph.addResult(read, value); graph.setAttr(read, reference, name);
-            inheritOrigin(graph, read, {target, canonical});
-            replaceStateWithView(graph, target, value, 0);
-        } else graph.eraseOp(target);
-        changed = true;
-    }
-    return changed;
-}
-
-bool simplifyUsedBits(Scope& scope)
+static bool simplifyUsedBits(UsedBitsScope& scope)
 {
     auto& graph = scope.graph;
-    std::vector<OperationId> buffer;
-    const auto operations = scope.operationRange(buffer);
-    if (!scope.partition.empty() && std::all_of(operations.begin(), operations.end(), [&](auto op) {
-        return std::all_of(graph.opResults(op).begin(), graph.opResults(op).end(), [&](auto value) {
-            return scope.exported(value) || scope.anchored(op);
-        });
-    })) return false; // All result bits are observable outside this leaf.
+    const std::vector<OperationId> operations(graph.operations().begin(), graph.operations().end());
     struct ValueDemand {
         int32_t width = 0;
         uint32_t bits = 0;
         bool prefix = false;
         bool remembered = false;
     };
-    // A whole-graph round touches virtually every value repeatedly. Its
-    // indices remain local to this invocation; leaf scopes use a sparse table
-    // so a one-op partition never allocates a whole-graph workspace.
-    const bool dense = scope.partition.empty();
+    // Keep the whole-graph demand table indexed by invocation-local IDs.
     uint32_t lastValue = 0, lastOperation = 0;
-    if (dense) for (const auto op : operations) {
+    for (const auto op : operations) {
         lastOperation = std::max(lastOperation, op.index);
         for (const auto value : graph.opOperands(op)) lastValue = std::max(lastValue, value.index);
         for (const auto value : graph.opResults(op)) lastValue = std::max(lastValue, value.index);
     }
-    std::vector<ValueDemand> denseOriginal(dense ? static_cast<std::size_t>(lastValue) + 1 : 0);
-    std::unordered_map<ValueId, ValueDemand, ValueIdHash> sparseOriginal;
+    std::vector<ValueDemand> valueDemands(static_cast<std::size_t>(lastValue) + 1);
     // Scalar logic keeps the compact prefix table. Only aggregate values
     // needing disjoint cells allocate interval storage.
     std::unordered_map<ValueId, BitRegions, ValueIdHash> aggregateRegions;
-    if (!dense) sparseOriginal.reserve(operations.size());
     const auto demand = [&](ValueId value) -> ValueDemand& {
-        return dense ? denseOriginal.at(value.index) : sparseOriginal.at(value);
+        return valueDemands.at(value.index);
     };
     const auto remember = [&](ValueId value) {
-        auto& entry = dense ? denseOriginal.at(value.index) : sparseOriginal[value];
+        auto& entry = valueDemands.at(value.index);
         if (!entry.remembered) {
             const auto type = graph.valueLogicalType(value);
             entry.width = type.width;
@@ -471,9 +429,9 @@ bool simplifyUsedBits(Scope& scope)
             if (!type.shape.empty() && type.leafWidth() != leaf) state.eligible = false;
         }
     }
-    if (dense) for (const auto& binding : graph.semanticBindings()) {
+    for (const auto& binding : graph.semanticBindings()) {
         if (binding.operation && !binding.value && binding.role == SemanticBindingRole::MemoryStorage &&
-            (graph.opKind(binding.operation) == OperationKind::kRegister || graph.opKind(binding.operation) == OperationKind::kLatch) &&
+            (graph.opKind(binding.operation) == ::wolvrix::lib::dialect::grh::op::registerDecl || graph.opKind(binding.operation) == ::wolvrix::lib::dialect::grh::op::latch) &&
             binding.operation.index < states.byOperation.size() &&
             states.byOperation[binding.operation.index] != StateTable::absent) {
             auto& state = states.at(binding.operation);
@@ -496,14 +454,12 @@ bool simplifyUsedBits(Scope& scope)
         if (represented != leaf || (graph.valueWidth(binding.value) > leaf && singleLeaf)) state.eligible = false;
     }
     std::deque<OperationId> queue;
-    std::unordered_set<OperationId, OperationIdHash> queued;
-    if (!dense) queued.reserve(operations.size());
-    std::vector<uint8_t> denseQueued(dense ? static_cast<std::size_t>(lastOperation) + 1 : 0);
+    std::vector<uint8_t> queued(static_cast<std::size_t>(lastOperation) + 1);
     const auto enqueue = [&](OperationId op) {
         if (!op) return;
-        if (dense) {
-            if (!denseQueued.at(op.index)) { denseQueued[op.index] = 1; queue.push_back(op); }
-        } else if (queued.insert(op).second) queue.push_back(op);
+        if (queued.at(op.index)) return;
+        queued[op.index] = 1;
+        queue.push_back(op);
     };
     const auto raiseRegion = [&](ValueId value, const BitRegions& requested) {
         auto& valueDemand = demand(value);
@@ -529,7 +485,7 @@ bool simplifyUsedBits(Scope& scope)
             previous = std::move(regions);
             valueDemand.bits = previous.back().second;
         }
-        if (const auto producer = graph.valueDef(value); scope.contains(producer)) enqueue(producer);
+        enqueue(graph.valueDef(value));
     };
     const auto raise = [&](ValueId value, uint32_t bits) {
         // Legacy callers asking for an aggregate prefix require its whole
@@ -542,7 +498,7 @@ bool simplifyUsedBits(Scope& scope)
         bits = std::min<uint32_t>(bits, valueDemand.width);
         if (bits <= valueDemand.bits) return;
         valueDemand.bits = bits;
-        if (const auto producer = graph.valueDef(value); scope.contains(producer)) enqueue(producer);
+        enqueue(graph.valueDef(value));
     };
     const auto full = [&](ValueId value) { raise(value, demand(value).width); };
     const auto regionsFor = [&](ValueId value) -> BitRegions {
@@ -552,11 +508,10 @@ bool simplifyUsedBits(Scope& scope)
         return found == aggregateRegions.end() ? BitRegions{} : found->second;
     };
     for (const auto op : operations) {
-        if (!scope.contains(op)) continue;
         const auto effect = operationEffect(graph, op);
         if (effect != OpEffect::Pure && effect != OpEffect::ReadState && effect != OpEffect::Declaration) enqueue(op);
         const auto operands = graph.opOperands(op);
-        const bool retainedArrayRead = graph.opKind(op) == OperationKind::kSliceArray && !operands.empty() &&
+        const bool retainedArrayRead = graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::sliceArray && !operands.empty() &&
             exceedsArrayMaterializationBudget(graph.valueLogicalType(operands.front()));
         for (const auto value : graph.opResults(op))
             if (scope.exported(value) || scope.anchored(op) || retainedArrayRead ||
@@ -564,19 +519,18 @@ bool simplifyUsedBits(Scope& scope)
     }
     while (!queue.empty()) {
         const auto op = queue.front(); queue.pop_front();
-        if (dense) denseQueued[op.index] = 0; else queued.erase(op);
+        queued[op.index] = 0;
         const auto args = graph.opOperands(op), results = graph.opResults(op);
         const auto kind = graph.opKind(op);
         for (const auto result : results)
             if (fixedBindingWidths.contains(result) && demand(result).bits) full(result);
         uint32_t used = 0;
         for (const auto result : results) used = std::max(used, demand(result).bits);
-        if (kind == OperationKind::kConstant) continue;
+        if (kind == ::wolvrix::lib::dialect::grh::op::constant) continue;
         if (stateReadKind(kind)) {
             // Array-read indices select storage rows; their high bits remain
             // observable even when the read result only needs a low prefix.
             for (const auto arg : args) full(arg);
-            if (!scope.partition.empty()) continue;
             auto& state = states.forPort(op);
             used = 0;
             for (const auto result : results) {
@@ -585,12 +539,11 @@ bool simplifyUsedBits(Scope& scope)
             }
             if (used > state.used) {
                 state.used = used;
-                for (const auto writer : state.writes) if (scope.contains(writer)) enqueue(writer);
+                for (const auto writer : state.writes) enqueue(writer);
             }
             continue;
         }
         if (stateWriteKind(kind)) {
-            if (!scope.partition.empty()) { for (const auto arg : args) full(arg); continue; }
             auto& state = states.forPort(op);
             const auto leaf = state.type.leafWidth();
             const auto dataOperands = stateWriteDataOperands(graph, op);
@@ -608,10 +561,10 @@ bool simplifyUsedBits(Scope& scope)
         }
         if (used == 0 && operationEffect(graph, op) == OpEffect::Pure) continue;
         const auto resultRegions = [&]() { return results.empty() ? BitRegions{} : regionsFor(results[0]); };
-        if (kind == OperationKind::kCombArrayUpdate) {
-            const CombArrayUpdateView updates(graph, op);
+        if (kind == ::wolvrix::lib::dialect::grh::op::combArrayUpdate) {
+            const ::wolvrix::lib::dialect::grh::CombArrayUpdateView updates(graph, op);
             const auto shape = graph.valueShape(updates.base());
-            std::vector<CombArrayUpdateEntry> updateEntries;
+            std::vector<::wolvrix::lib::dialect::grh::CombArrayUpdateEntry> updateEntries;
             for (const auto entry : updates) updateEntries.push_back(entry);
             auto prior = resultRegions();
             for (auto it = updateEntries.rbegin(); it != updateEntries.rend(); ++it) {
@@ -640,7 +593,7 @@ bool simplifyUsedBits(Scope& scope)
             raiseRegion(updates.base(), prior);
             continue;
         }
-        if (kind == OperationKind::kSliceArray) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::sliceArray) {
             for (std::size_t i = 1; i < args.size(); ++i) full(args[i]);
             const auto shape = graph.valueShape(args[0]);
             uint64_t linear = 0, count = 1;
@@ -668,7 +621,7 @@ bool simplifyUsedBits(Scope& scope)
             raiseRegion(args[0], source);
             continue;
         }
-        if (kind == OperationKind::kArrayCreate) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::arrayCreate) {
             uint32_t offset = 0;
             for (const auto arg : args) {
                 raiseRegion(arg, localRegions(resultRegions(), offset, demand(arg).width));
@@ -676,14 +629,14 @@ bool simplifyUsedBits(Scope& scope)
             }
             continue;
         }
-        if (kind == OperationKind::kAssign && singletonArrayView(graph, args, results)) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::assign && singletonArrayView(graph, args, results)) {
             // A single leaf has the same bit layout on either side of the view.
             raiseRegion(args[0], resultRegions());
             continue;
         }
         if (!results.empty() && !demand(results[0]).prefix &&
-            (kind == OperationKind::kAssign || kind == OperationKind::kMux)) {
-            const std::size_t firstData = kind == OperationKind::kMux ? 1 : 0;
+            (kind == ::wolvrix::lib::dialect::grh::op::assign || kind == ::wolvrix::lib::dialect::grh::op::mux)) {
+            const std::size_t firstData = kind == ::wolvrix::lib::dialect::grh::op::mux ? 1 : 0;
             if (firstData) full(args[0]);
             for (std::size_t i = firstData; i < args.size(); ++i) {
                 raiseRegion(args[i], resultRegions());
@@ -695,8 +648,8 @@ bool simplifyUsedBits(Scope& scope)
             }
             continue;
         }
-        if (kind == OperationKind::kSliceStatic && !demand(args[0]).prefix) {
-            const auto offset = static_cast<uint32_t>(attribute<int64_t>(graph, op, "sliceStart").value());
+        if (kind == ::wolvrix::lib::dialect::grh::op::sliceStatic && !demand(args[0]).prefix) {
+            const auto offset = static_cast<uint32_t>(readAttribute<int64_t>(graph, op, "sliceStart").value());
             BitRegions source;
             for (const auto [begin, end] : resultRegions()) source.emplace_back(begin + offset, end + offset);
             raiseRegion(args[0], source);
@@ -707,18 +660,18 @@ bool simplifyUsedBits(Scope& scope)
             for (const auto arg : args) full(arg);
             continue;
         }
-        if (kind == OperationKind::kSliceStatic) {
-            raise(args[0], attribute<int64_t>(graph, op, "sliceStart").value() + used);
-        } else if (kind == OperationKind::kConcat) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::sliceStatic) {
+            raise(args[0], readAttribute<int64_t>(graph, op, "sliceStart").value() + used);
+        } else if (kind == ::wolvrix::lib::dialect::grh::op::concat) {
             uint32_t offset = 0;
             for (std::size_t i = args.size(); i-- > 0;) {
                 if (used > offset) raise(args[i], used - offset);
                 offset += demand(args[i]).width;
             }
-        } else if (kind == OperationKind::kMux || kind == kPrioritySelect) {
-            const auto count = kind == OperationKind::kMux ? 1 : (args.size() - 1) / 2;
-            for (std::size_t i = 0; i < args.size(); ++i) i < count ? full(args[i]) : raise(args[i], used);
-        } else if (kind == OperationKind::kShl) {
+        } else if (kind == ::wolvrix::lib::dialect::grh::op::mux) {
+            for (std::size_t i = 0; i < args.size(); ++i)
+                if (i == 0) full(args[i]); else raise(args[i], used);
+        } else if (kind == ::wolvrix::lib::dialect::grh::op::shl) {
             const auto shift = ::wolvrix::lib::transform::detail::constantIndexImpl(
                 graph, args[1], true, scope.twoStateSemantics);
             const auto sourceBits = shift ? used - static_cast<uint32_t>(std::min<uint64_t>(*shift, used)) : used;
@@ -740,8 +693,8 @@ bool simplifyUsedBits(Scope& scope)
         } else {
             const auto cells = state.type.width / leaf;
             auto type = state.type; type.width = cells * state.used;
-            for (auto& step : state.init) if (step.kind == InitKind::Constant || step.kind == InitKind::Fill) {
-                const auto initialWidth = step.kind == InitKind::Fill ? leaf : state.type.width;
+            for (auto& step : state.init) if (step.kind == ::wolvrix::lib::dialect::grh::InitKind::Constant || step.kind == ::wolvrix::lib::dialect::grh::InitKind::Fill) {
+                const auto initialWidth = step.kind == ::wolvrix::lib::dialect::grh::InitKind::Fill ? leaf : state.type.width;
                 slang::SVInt bits;
                 if (step.value == "x" || step.value == "'x") bits = slang::SVInt::createFillX(initialWidth, type.isSigned);
                 else if (step.value == "z" || step.value == "'z") bits = slang::SVInt::createFillZ(initialWidth, type.isSigned);
@@ -750,7 +703,7 @@ bool simplifyUsedBits(Scope& scope)
                 else bits = slang::SVInt::fromString(step.value);
                 if (scope.twoStateSemantics || twoState(type)) bits.flattenUnknowns();
                 bits.setSigned(type.isSigned);
-                if (step.kind == InitKind::Fill) bits = bits.resize(leaf).resize(state.used);
+                if (step.kind == ::wolvrix::lib::dialect::grh::InitKind::Fill) bits = bits.resize(leaf).resize(state.used);
                 else {
                     bits = bits.resize(state.type.width);
                     std::vector<slang::SVInt> parts;
@@ -762,14 +715,13 @@ bool simplifyUsedBits(Scope& scope)
                 step.value = bits.toString(slang::LiteralBase::Binary, true, bits.getBitWidth());
             }
             recordWidthNarrowing(graph, target, state.type.width, type.width);
-            setStateLogicalType(graph, target, type); setStateInitSpec(graph, target, state.init);
+            ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, target, type); ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, target, state.init);
             stateWidth.emplace(target, state.used); changed = true;
         }
     }
     std::unordered_map<OperationId, uint32_t, OperationIdHash> narrow;
     std::unordered_set<OperationId, OperationIdHash> narrowArrays;
     for (const auto op : operations) {
-        if (!scope.contains(op)) continue;
         const auto results = graph.opResults(op);
         if (results.size() != 1) continue;
         const auto result = results[0];
@@ -796,13 +748,12 @@ bool simplifyUsedBits(Scope& scope)
             continue;
         }
         if (stateReadKind(kind)) {
-            if (!dense) continue;
             const auto target = states.forPort(op).declaration;
             if (!stateWidth.contains(target)) continue;
             width = original.width / states.at(target).type.leafWidth() * stateWidth.at(target);
         } else {
             const auto args = graph.opOperands(op);
-            if ((!rebuildable(graph, kind, args, results, scope.twoStateSemantics) && kind != OperationKind::kSliceArray) ||
+            if ((!rebuildable(graph, kind, args, results, scope.twoStateSemantics) && kind != ::wolvrix::lib::dialect::grh::op::sliceArray) ||
                 operationEffect(graph, op) != OpEffect::Pure) continue;
         }
         if (!width || width >= static_cast<uint32_t>(original.width) ||
@@ -853,7 +804,7 @@ bool simplifyUsedBits(Scope& scope)
         // unchanged array must not gain one slice per cell just because a
         // signedness or scalar/array view differs.
         if (source.width == target.width && stride == leaf)
-            return makeOperandOperation(graph, op, OperationKind::kAssign, target,
+            return makeOperandOperation(graph, op, ::wolvrix::lib::dialect::grh::op::assign, target,
                                  std::array{input}, "used-bits");
         auto scalar = source;
         scalar.shape.clear();
@@ -862,17 +813,17 @@ bool simplifyUsedBits(Scope& scope)
             auto type = scalar; type.width = width;
             if (signFill && source.isSigned) {
                 auto bitType = scalar; bitType.width = 1;
-                const auto sign = makeOperandOperation(graph, op, OperationKind::kSliceStatic, bitType,
+                const auto sign = makeOperandOperation(graph, op, ::wolvrix::lib::dialect::grh::op::sliceStatic, bitType,
                                                std::array{input}, "used-bits");
                 graph.setAttr(graph.valueDef(sign), "sliceStart", int64_t{source.width - 1});
                 graph.setAttr(graph.valueDef(sign), "sliceEnd", int64_t{source.width - 1});
                 if (width == 1) return sign;
-                const auto fill = makeOperandOperation(graph, op, OperationKind::kReplicate, type,
+                const auto fill = makeOperandOperation(graph, op, ::wolvrix::lib::dialect::grh::op::replicate, type,
                                                std::array{sign}, "used-bits");
                 graph.setAttr(graph.valueDef(fill), "rep", int64_t{width});
                 return fill;
             }
-            const auto zero = makeOperandOperation(graph, op, OperationKind::kConstant, type, {}, "used-bits");
+            const auto zero = makeOperandOperation(graph, op, ::wolvrix::lib::dialect::grh::op::constant, type, {}, "used-bits");
             graph.setAttr(graph.valueDef(zero), "constValue",
                 slang::SVInt(width, 0, false).toString(slang::LiteralBase::Hex, true, width));
             return zero;
@@ -888,7 +839,7 @@ bool simplifyUsedBits(Scope& scope)
                 if (!offset && keep == source.width && source.shape.empty()) part = input;
                 else {
                     auto type = scalar; type.width = keep;
-                    part = makeOperandOperation(graph, op, OperationKind::kSliceStatic, type,
+                    part = makeOperandOperation(graph, op, ::wolvrix::lib::dialect::grh::op::sliceStatic, type,
                                          std::array{input}, "used-bits");
                     graph.setAttr(graph.valueDef(part), "sliceStart", offset);
                     graph.setAttr(graph.valueDef(part), "sliceEnd", offset + keep - 1);
@@ -899,7 +850,7 @@ bool simplifyUsedBits(Scope& scope)
                 if (!keep) part = high;
                 else {
                     auto type = scalar; type.width = leaf;
-                    part = makeOperandOperation(graph, op, OperationKind::kConcat, type,
+                    part = makeOperandOperation(graph, op, ::wolvrix::lib::dialect::grh::op::concat, type,
                                          std::array{high, part}, "used-bits");
                 }
             }
@@ -908,23 +859,22 @@ bool simplifyUsedBits(Scope& scope)
         // Concat bit order is high-first, while array coordinate zero is low.
         auto packed = target; packed.shape.clear(); packed.isSigned = false;
         const auto value = parts.size() == 1 ? parts.front() :
-            makeOperandOperation(graph, op, OperationKind::kConcat, packed, parts, "used-bits");
+            makeOperandOperation(graph, op, ::wolvrix::lib::dialect::grh::op::concat, packed, parts, "used-bits");
         return graph.valueLogicalType(value) == target ? value :
-            makeOperandOperation(graph, op, OperationKind::kAssign, target, std::array{value}, "used-bits");
+            makeOperandOperation(graph, op, ::wolvrix::lib::dialect::grh::op::assign, target, std::array{value}, "used-bits");
     };
     // Helpers can relocate graph storage. Keep an owned snapshot, reusing its
     // allocation across the original operations.
     std::vector<ValueId> args;
     for (const auto op : operations) {
-        if (!scope.contains(op)) continue;
         const auto kind = graph.opKind(op);
         const auto operands = graph.opOperands(op);
         args.assign(operands.begin(), operands.end());
         const auto results = graph.opResults(op);
-        if (kind == OperationKind::kCombArrayUpdate) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::combArrayUpdate) {
             const auto type = graph.valueLogicalType(results[0]);
-            const CombArrayUpdateView updates(graph, op);
-            std::vector<CombArrayUpdateEntry> entries;
+            const ::wolvrix::lib::dialect::grh::CombArrayUpdateView updates(graph, op);
+            std::vector<::wolvrix::lib::dialect::grh::CombArrayUpdateEntry> entries;
             for (const auto entry : updates) entries.push_back(entry);
             replaceNarrowedOperand(graph, op, 0, resizeCells(op, args[0], type));
             std::size_t slot = 1;
@@ -938,23 +888,23 @@ bool simplifyUsedBits(Scope& scope)
             }
             continue;
         }
-        if (kind == OperationKind::kArrayCreate) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::arrayCreate) {
             auto element = graph.valueLogicalType(results[0]);
             element.width /= element.shape.front(); element.shape.erase(element.shape.begin());
             for (std::size_t i = 0; i < args.size(); ++i)
                 replaceNarrowedOperand(graph, op, i, resizeCells(op, args[i], element));
             continue;
         }
-        if (kind == OperationKind::kSliceArray && results.size() == 1) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::sliceArray && results.size() == 1) {
             auto source = graph.valueLogicalType(args[0]);
             source.width = source.width / source.leafWidth() * graph.valueLogicalType(results[0]).leafWidth();
             replaceNarrowedOperand(graph, op, 0, resizeCells(op, args[0], source));
             continue;
         }
         if (results.size() == 1 && !graph.valueShape(results[0]).empty() &&
-            (kind == OperationKind::kAssign || kind == OperationKind::kMux)) {
+            (kind == ::wolvrix::lib::dialect::grh::op::assign || kind == ::wolvrix::lib::dialect::grh::op::mux)) {
             const auto type = graph.valueLogicalType(results[0]);
-            const auto first = kind == OperationKind::kMux ? 1u : 0u;
+            const auto first = kind == ::wolvrix::lib::dialect::grh::op::mux ? 1u : 0u;
             for (std::size_t i = first; i < args.size(); ++i) {
                 if (graph.valueWidth(args[i]) == demand(args[i]).width &&
                     type.width == demand(results[0]).width) continue;
@@ -972,7 +922,7 @@ bool simplifyUsedBits(Scope& scope)
                     input = resizeCells(op, input, original);
                     auto packed = original;
                     packed.shape.clear();
-                    input = makeOperandOperation(graph, op, OperationKind::kAssign, packed,
+                    input = makeOperandOperation(graph, op, ::wolvrix::lib::dialect::grh::op::assign, packed,
                                           std::array{input}, "used-bits");
                 }
                 const auto stride = graph.valueShape(input).empty() ? resultStride : 0;
@@ -980,10 +930,10 @@ bool simplifyUsedBits(Scope& scope)
             }
             continue;
         }
-        if (narrowArrays.contains(op) && kind == OperationKind::kConstant) {
+        if (narrowArrays.contains(op) && kind == ::wolvrix::lib::dialect::grh::op::constant) {
             const auto result = results[0];
             const auto type = graph.valueLogicalType(result);
-            auto bits = slang::SVInt::fromString(attribute<std::string>(graph, op, "constValue").value());
+            auto bits = slang::SVInt::fromString(readAttribute<std::string>(graph, op, "constValue").value());
             if (scope.twoStateSemantics || twoState(type)) bits.flattenUnknowns();
             bits.setSigned(type.isSigned); bits = bits.resize(demand(result).width);
             const auto cells = type.width / type.leafWidth(), stride = demand(result).width / cells;
@@ -995,7 +945,7 @@ bool simplifyUsedBits(Scope& scope)
             graph.setAttr(op, "constValue", bits.toString(slang::LiteralBase::Binary, true, type.width));
             continue;
         }
-        if (stateWriteKind(kind) && dense) {
+        if (stateWriteKind(kind)) {
             const auto& state = states.forPort(op);
             const auto found = stateWidth.find(state.declaration);
             if (found != stateWidth.end()) {
@@ -1036,7 +986,7 @@ bool simplifyUsedBits(Scope& scope)
                 continue;
             }
         }
-        if (kind == OperationKind::kAssign && singletonArrayView(graph, args, results)) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::assign && singletonArrayView(graph, args, results)) {
             const auto width = graph.valueWidth(results[0]);
             if (graph.valueWidth(args[0]) != width) {
                 auto type = graph.valueLogicalType(args[0]);
@@ -1056,30 +1006,43 @@ bool simplifyUsedBits(Scope& scope)
         }
         if (stateWriteKind(kind)) continue;
         if (graph.opResults(op).size() != 1) continue;
-        const auto width = graph.valueWidth(graph.opResults(op)[0]);
+        const auto result = graph.opResults(op)[0];
+        const auto width = graph.valueWidth(result);
+        if (!demand(result).bits && (kind == ::wolvrix::lib::dialect::grh::op::assign || kind == ::wolvrix::lib::dialect::grh::op::concat ||
+                                     kind == ::wolvrix::lib::dialect::grh::op::replicate)) {
+            // An unused result retains its original type until DCE. A
+            // shared producer may have narrowed for its other consumers.
+            for (std::size_t i = 0; i < args.size(); ++i) {
+                auto type = graph.valueLogicalType(args[i]);
+                if (!type.shape.empty() || type.width == demand(args[i]).width) continue;
+                type.width = demand(args[i]).width;
+                replaceNarrowedOperand(graph, op, i, resizeCells(op, args[i], type));
+            }
+            continue;
+        }
         if (!rebuildable(graph, op, scope.twoStateSemantics)) continue;
-        if (kind == OperationKind::kConstant) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::constant) {
             if (narrow.contains(op)) {
-                auto bits = slang::SVInt::fromString(attribute<std::string>(graph, op, "constValue").value());
+                auto bits = slang::SVInt::fromString(readAttribute<std::string>(graph, op, "constValue").value());
                 if (scope.twoStateSemantics || twoState(graph.valueLogicalType(graph.opResults(op)[0]))) bits.flattenUnknowns();
                 bits.setSigned(graph.valueSigned(graph.opResults(op)[0])); bits = bits.resize(width);
                 graph.setAttr(op, "constValue", bits.toString(slang::LiteralBase::Binary, true, bits.getBitWidth()));
             }
-        } else if (kind == OperationKind::kSliceStatic) {
-            const auto start = attribute<int64_t>(graph, op, "sliceStart").value();
+        } else if (kind == ::wolvrix::lib::dialect::grh::op::sliceStatic) {
+            const auto start = readAttribute<int64_t>(graph, op, "sliceStart").value();
             const auto result = graph.opResults(op)[0];
             const auto source = args[0];
             if (narrow.contains(op)) graph.setAttr(op, "sliceEnd", start + width - 1);
             if (start == 0 && width > 0 && width < demand(source).width &&
-                attribute<int64_t>(graph, op, "sliceEnd") == width - 1 && prefixValue(graph, result) &&
+                readAttribute<int64_t>(graph, op, "sliceEnd") == width - 1 && prefixValue(graph, result) &&
                 prefixValue(graph, source) && graph.valueWidth(source) == width &&
                 graph.valueDomain(source) == graph.valueDomain(result)) {
                 // Preserve the result anchor and its named source at operand zero.
                 recordOperationRewrite(graph, op, "narrowed_slice_to_assign", result);
-                rewrite(graph, op, OperationKind::kAssign, args);
+                rewrite(graph, op, ::wolvrix::lib::dialect::grh::op::assign, args);
                 graph.setAttr(op, kNarrowedSliceReference, true);
             }
-        } else if (kind == OperationKind::kConcat) {
+        } else if (kind == ::wolvrix::lib::dialect::grh::op::concat) {
             int32_t remaining = width;
             std::vector<ValueId> parts;
             for (std::size_t i = args.size(); i-- > 0 && remaining > 0;) {
@@ -1096,26 +1059,26 @@ bool simplifyUsedBits(Scope& scope)
                 recordOperandSelection(graph, op, args.size() - 1, reason);
                 for (std::size_t i = args.size() - 1; i > 0; --i)
                     graph.eraseOperand(op, i - 1);
-                rewrite(graph, op, OperationKind::kAssign, parts);
+                rewrite(graph, op, ::wolvrix::lib::dialect::grh::op::assign, parts);
                 changed = true;
             } else if (parts != args) {
                 recordOperandReplacement(graph, op, parts, "narrowed_concat_operands");
                 replaceOperands(graph, op, parts);
                 changed = true;
             }
-        } else if (kind == OperationKind::kReplicate && narrow.contains(op)) {
+        } else if (kind == ::wolvrix::lib::dialect::grh::op::replicate && narrow.contains(op)) {
             const auto stride = demand(args[0]).width;
             if (width <= stride) {
                 const std::array replacement{lowOperandBits(graph, op, args[0], width, "used-bits")};
                 constexpr std::string_view reason = "narrowed_replicate_to_assign";
                 recordOperationRewrite(graph, op, reason, graph.opResults(op).front());
                 recordOperandReplacement(graph, op, replacement, reason);
-                rewrite(graph, op, OperationKind::kAssign, replacement);
+                rewrite(graph, op, ::wolvrix::lib::dialect::grh::op::assign, replacement);
             }
             else if (width % stride == 0) graph.setAttr(op, "rep", static_cast<int64_t>(width / stride));
             else {
                 auto type = graph.valueLogicalType(graph.opResults(op)[0]); type.width = width - width % stride;
-                const auto low = makeOperandOperation(graph, op, OperationKind::kReplicate, type,
+                const auto low = makeOperandOperation(graph, op, ::wolvrix::lib::dialect::grh::op::replicate, type,
                                                std::array{args[0]}, "used-bits");
                 graph.setAttr(graph.valueDef(low), "rep", static_cast<int64_t>(width / stride));
                 const auto high = lowOperandBits(graph, op, args[0], width % stride, "used-bits");
@@ -1123,9 +1086,9 @@ bool simplifyUsedBits(Scope& scope)
                 constexpr std::string_view reason = "narrowed_replicate_to_concat";
                 recordOperationRewrite(graph, op, reason, graph.opResults(op).front());
                 recordOperandReplacement(graph, op, replacement, reason);
-                rewrite(graph, op, OperationKind::kConcat, replacement);
+                rewrite(graph, op, ::wolvrix::lib::dialect::grh::op::concat, replacement);
             }
-        } else if (kind == OperationKind::kShl) {
+        } else if (kind == ::wolvrix::lib::dialect::grh::op::shl) {
             // Keep the operand wide enough for the retained bits to survive
             // the shift after its producer drops unused high bits.
             const auto source = args[0];
@@ -1138,13 +1101,13 @@ bool simplifyUsedBits(Scope& scope)
                 if (low != source) replaceNarrowedOperand(graph, op, 0, low);
             }
         } else if (narrow.contains(op)) {
-            const auto count = kind == OperationKind::kMux ? 1 : kind == kPrioritySelect ? (args.size() - 1) / 2 : 0;
+            const auto count = kind == ::wolvrix::lib::dialect::grh::op::mux ? 1u : 0u;
             for (std::size_t i = count; i < args.size(); ++i) {
                 const auto low = lowOperandBits(graph, op, args[i], width, "used-bits");
                 if (low == args[i]) continue;
                 // Keep the named reference behind the real truncation, where RHS
                 // analysis sees the slice before it reaches the original source.
-                if (kind == OperationKind::kAssign) moveAssignmentSourceToSlice(graph, op, args[i], low);
+                if (kind == ::wolvrix::lib::dialect::grh::op::assign) moveAssignmentSourceToSlice(graph, op, args[i], low);
                 replaceNarrowedOperand(graph, op, i, low);
             }
         }
@@ -1152,20 +1115,11 @@ bool simplifyUsedBits(Scope& scope)
     return changed;
 }
 
-} // namespace wolvrix::lib::transform::grhsim::detail
+} // namespace wolvrix::lib::transform::detail
 
-namespace wolvrix::lib::transform::grhsim {
+namespace wolvrix::lib::transform {
 namespace {
-using namespace grh;
-
-void requireGrhWhole(Graph& graph)
-{
-    if (graph.metadata(kStage))
-        throw std::invalid_argument("used-bits requires an unpartitioned GRH graph before grh-to-grhsim");
-    for (const auto op : graph.operations())
-        if (attribute<std::vector<std::string>>(graph, op, kPartition))
-            throw std::invalid_argument("used-bits requires an unpartitioned GRH graph");
-}
+using namespace core;
 
 Graph& selectGrhGraph(Design& design, std::string_view top)
 {
@@ -1178,12 +1132,9 @@ Graph& selectGrhGraph(Design& design, std::string_view top)
     return *graph;
 }
 
-void verifyWhole(Graph& graph)
+void verifyWhole(Graph& graph, std::string_view pass)
 {
-    if (const auto problem = verifyGraph(graph); !problem.empty()) throw std::invalid_argument(problem);
-    for (const auto op : graph.operations())
-        if (const auto problem = verifyOpDescriptor(graph, op); !problem.empty())
-            throw std::invalid_argument(problem);
+    detail::verifyBaseOperations(graph, pass);
     if (const auto problems = graph.validateSemanticTree(); !problems.empty())
         throw std::invalid_argument(problems.front());
     if (const auto problems = graph.validateSemanticBindings(); !problems.empty())
@@ -1193,22 +1144,17 @@ void verifyWhole(Graph& graph)
 } // namespace
 
 UsedBitsPass::UsedBitsPass(UsedBitsOptions options)
-    : Pass("used-bits", "used-bits", "GSIM-compatible backward used-bit analysis"),
+    : core::Pass("used-bits", "used-bits", "GSIM-compatible backward used-bit analysis", nullptr, false),
       options_(std::move(options))
 {}
 
-bool UsedBitsPass::supportsDialect(std::string_view dialect) const noexcept
-{
-    return detail::supports(dialect);
-}
 
-PassResult UsedBitsPass::run()
+core::PassResult UsedBitsPass::run()
 {
-    PassResult result;
+    core::PassResult result;
     try {
         auto& graph = selectGrhGraph(design(), options_.top);
-        requireGrhWhole(graph);
-        verifyWhole(graph);
+        verifyWhole(graph, id());
         SemanticNodeEvolution evolution(graph, {}, id(), {}, true);
         evolution.begin("used-bit-narrowing");
         const auto beforeOperations = graph.operations().size();
@@ -1216,19 +1162,13 @@ PassResult UsedBitsPass::run()
         std::size_t beforeWidth = 0;
         for (const auto value : graph.values()) beforeWidth += static_cast<std::size_t>(std::max(0, graph.valueWidth(value)));
 
-        // See ExprOptPass: an empty anchor set is the F22 default.  The
-        // operation/value roots used by GSIM are represented by ports,
-        // state/effect operations and exported values in Scope itself.
-        const std::unordered_set<uint32_t> noAnchors;
-        const auto* anchors = keepDeclaredSymbols() ? nullptr : &noAnchors;
-        detail::Scope scope(graph, {}, std::nullopt, anchors, nullptr, true);
-        scope.twoStateSemantics = options_.twoState;
+        detail::UsedBitsScope scope(graph, options_.twoState, keepDeclaredSymbols());
         const bool narrowed = detail::simplifyUsedBits(scope);
         std::size_t afterWidth = 0;
         for (const auto value : graph.values()) afterWidth += static_cast<std::size_t>(std::max(0, graph.valueWidth(value)));
         result.changed = narrowed || beforeOperations != graph.operations().size() ||
             beforeValues != graph.values().size() || beforeWidth != afterWidth;
-        verifyWhole(graph);
+        verifyWhole(graph, id());
         evolution.finish();
         const auto summary = "narrowed=" + std::to_string(narrowed ? 1 : 0) +
             " operations=" + std::to_string(beforeOperations) + "->" + std::to_string(graph.operations().size()) +
@@ -1244,4 +1184,4 @@ PassResult UsedBitsPass::run()
     return result;
 }
 
-} // namespace wolvrix::lib::transform::grhsim
+} // namespace wolvrix::lib::transform

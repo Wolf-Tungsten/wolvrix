@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-namespace wolvrix::lib::grh::detail {
+namespace wolvrix::lib::core::detail {
 
 // Segmented bytes preserve string_view addresses as the graph grows. Each
 // appended string has one owning copy; indexes can retain string_view keys.
@@ -57,6 +57,6 @@ private:
     std::vector<Block> blocks_;
 };
 
-} // namespace wolvrix::lib::grh::detail
+} // namespace wolvrix::lib::core::detail
 
 #endif

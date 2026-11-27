@@ -1,4 +1,5 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -24,7 +25,7 @@ struct CompilationBundle {
     std::unique_ptr<slang::ast::Compilation> compilation;
 };
 
-std::optional<std::string> stringAttr(const wolvrix::lib::grh::Operation& op,
+std::optional<std::string> stringAttr(const wolvrix::lib::core::Operation& op,
                                       std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
@@ -81,7 +82,7 @@ int testGraphAssemblySlice(const std::filesystem::path& sourcePath) {
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
 
     if (design.topGraphs().size() != 1) {
         return fail("Expected exactly one top graph");
@@ -90,7 +91,7 @@ int testGraphAssemblySlice(const std::filesystem::path& sourcePath) {
         return fail("Unexpected top graph name");
     }
 
-    const wolvrix::lib::grh::Graph* graph = design.findGraph("graph_assembly_slice");
+    const wolvrix::lib::core::Graph* graph = design.findGraph("graph_assembly_slice");
     if (!graph) {
         return fail("Missing graph_assembly_slice graph");
     }
@@ -106,32 +107,32 @@ int testGraphAssemblySlice(const std::filesystem::path& sourcePath) {
     bool hasUptoPackedArrayConcatAttrs = false;
     bool hasSixBitShiftOffset = false;
 
-    for (wolvrix::lib::grh::OperationId opId : graph->operations()) {
-        wolvrix::lib::grh::Operation op = graph->getOperation(opId);
+    for (wolvrix::lib::core::OperationId opId : graph->operations()) {
+        wolvrix::lib::core::Operation op = graph->getOperation(opId);
         switch (op.kind()) {
-        case wolvrix::lib::grh::OperationKind::kConcat:
+        case ::wolvrix::lib::dialect::grh::op::concat:
             hasConcat = true;
             break;
-        case wolvrix::lib::grh::OperationKind::kLShr:
+        case ::wolvrix::lib::dialect::grh::op::lShr:
             if (op.operands().size() == 2) {
-                const wolvrix::lib::grh::Value shiftAmount =
+                const wolvrix::lib::core::Value shiftAmount =
                     graph->getValue(op.operands()[1]);
-                const wolvrix::lib::grh::OperationId def = shiftAmount.definingOp();
+                const wolvrix::lib::core::OperationId def = shiftAmount.definingOp();
                 if (def.valid()) {
-                    const wolvrix::lib::grh::Operation subOp = graph->getOperation(def);
-                    if (subOp.kind() == wolvrix::lib::grh::OperationKind::kSub &&
+                    const wolvrix::lib::core::Operation subOp = graph->getOperation(def);
+                    if (subOp.kind() == ::wolvrix::lib::dialect::grh::op::sub &&
                         shiftAmount.width() == 6) {
                         hasSixBitShiftOffset = true;
                     }
                 }
             }
             break;
-        case wolvrix::lib::grh::OperationKind::kSliceStatic:
+        case ::wolvrix::lib::dialect::grh::op::sliceStatic:
             hasSlice = true;
             break;
-        case wolvrix::lib::grh::OperationKind::kSliceArray:
+        case ::wolvrix::lib::dialect::grh::op::sliceArray:
             if (op.operands().size() == 2) {
-                const wolvrix::lib::grh::Value operand = graph->getValue(op.operands()[0]);
+                const wolvrix::lib::core::Value operand = graph->getValue(op.operands()[0]);
                 const auto baseShape = graph->valueShape(op.operands()[0]);
                 if (baseShape.empty() || baseShape.front() <= 0 ||
                     operand.width() % baseShape.front() != 0) {
@@ -146,20 +147,20 @@ int testGraphAssemblySlice(const std::filesystem::path& sourcePath) {
                     hasSmallDynamicLaneSliceArray = true;
                 }
                 if (operand.symbolText() == "upto_lanes" && elementWidth == 3) {
-                    const wolvrix::lib::grh::Value index =
+                    const wolvrix::lib::core::Value index =
                         graph->getValue(op.operands()[1]);
-                    const wolvrix::lib::grh::OperationId def = index.definingOp();
+                    const wolvrix::lib::core::OperationId def = index.definingOp();
                     if (def.valid()) {
-                        const wolvrix::lib::grh::Operation sub = graph->getOperation(def);
+                        const wolvrix::lib::core::Operation sub = graph->getOperation(def);
                         hasUptoDynamicLaneSliceArray =
-                            sub.kind() == wolvrix::lib::grh::OperationKind::kSub;
+                            sub.kind() == ::wolvrix::lib::dialect::grh::op::sub;
                     }
                 }
             }
             break;
-        case wolvrix::lib::grh::OperationKind::kAssign:
+        case ::wolvrix::lib::dialect::grh::op::assign:
             if (op.operands().size() == 1 && op.results().size() == 1) {
-                const wolvrix::lib::grh::Value result = graph->getValue(op.results()[0]);
+                const wolvrix::lib::core::Value result = graph->getValue(op.results()[0]);
                 if (result.symbolText() == "small_lanes") {
                     // stage-04: the declaration shape replaces
                     // svPackedArray.* — the net value itself carries the
@@ -167,11 +168,11 @@ int testGraphAssemblySlice(const std::filesystem::path& sourcePath) {
                     const std::span<const int64_t> shape = result.shape();
                     hasSmallPackedArrayConcatAttrs =
                         result.width() == 6 && shape.size() == 1 && shape[0] == 2;
-                    const wolvrix::lib::grh::Value rhs = graph->getValue(op.operands()[0]);
-                    const wolvrix::lib::grh::OperationId def = rhs.definingOp();
+                    const wolvrix::lib::core::Value rhs = graph->getValue(op.operands()[0]);
+                    const wolvrix::lib::core::OperationId def = rhs.definingOp();
                     if (!def.valid() ||
                         graph->getOperation(def).kind() !=
-                            wolvrix::lib::grh::OperationKind::kConcat) {
+                            ::wolvrix::lib::dialect::grh::op::concat) {
                         hasSmallPackedArrayConcatAttrs = false;
                     }
                 }
@@ -179,17 +180,17 @@ int testGraphAssemblySlice(const std::filesystem::path& sourcePath) {
                     const std::span<const int64_t> shape = result.shape();
                     hasUptoPackedArrayConcatAttrs =
                         result.width() == 6 && shape.size() == 1 && shape[0] == 2;
-                    const wolvrix::lib::grh::Value rhs = graph->getValue(op.operands()[0]);
-                    const wolvrix::lib::grh::OperationId def = rhs.definingOp();
+                    const wolvrix::lib::core::Value rhs = graph->getValue(op.operands()[0]);
+                    const wolvrix::lib::core::OperationId def = rhs.definingOp();
                     if (!def.valid() ||
                         graph->getOperation(def).kind() !=
-                            wolvrix::lib::grh::OperationKind::kConcat) {
+                            ::wolvrix::lib::dialect::grh::op::concat) {
                         hasUptoPackedArrayConcatAttrs = false;
                     }
                 }
             }
             break;
-        case wolvrix::lib::grh::OperationKind::kConstant:
+        case ::wolvrix::lib::dialect::grh::op::constant:
             hasConst = true;
             break;
         default:
@@ -198,25 +199,25 @@ int testGraphAssemblySlice(const std::filesystem::path& sourcePath) {
     }
 
     if (!hasConcat) {
-        return fail("Missing kConcat op in graph");
+        return fail("Missing grh.concat op in graph");
     }
     if (!hasSlice) {
-        return fail("Missing kSliceStatic op in graph");
+        return fail("Missing grh.sliceStatic op in graph");
     }
     if (!hasConst) {
-        return fail("Missing kConstant op in graph");
+        return fail("Missing grh.constant op in graph");
     }
     if (packedLaneArrayReads != 2) {
-        return fail("Expected both packed_data[9] and packed_data[dyn_idx] as kSliceArray");
+        return fail("Expected both packed_data[9] and packed_data[dyn_idx] as grh.sliceArray");
     }
     if (!hasPackedDynamicLaneSliceArray) {
-        return fail("Missing packed_data[dyn_idx] kSliceArray with element width 8 from shape");
+        return fail("Missing packed_data[dyn_idx] grh.sliceArray with element width 8 from shape");
     }
     if (!hasSmallDynamicLaneSliceArray) {
-        return fail("Missing small_lanes[small_idx] kSliceArray with element width 3 from shape");
+        return fail("Missing small_lanes[small_idx] grh.sliceArray with element width 3 from shape");
     }
     if (!hasUptoDynamicLaneSliceArray) {
-        return fail("Missing upto_lanes[upto_idx] kSliceArray with high-index lane adjustment");
+        return fail("Missing upto_lanes[upto_idx] grh.sliceArray with high-index lane adjustment");
     }
     if (!hasSmallPackedArrayConcatAttrs) {
         return fail("Missing declaration shape [2] on small_lanes value");

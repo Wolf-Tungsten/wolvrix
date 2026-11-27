@@ -5,11 +5,11 @@
 
 namespace wolvrix::lib::transform {
 
-class RemoveSingletonStateAxisPass final : public Pass {
+class RemoveSingletonStateAxisPass final : public core::Pass {
 public:
     RemoveSingletonStateAxisPass();
 
-    PassResult run() override;
+    core::PassResult run() override;
 };
 
 } // namespace wolvrix::lib::transform

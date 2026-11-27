@@ -1,4 +1,6 @@
 #include "node_test_fixture.hpp"
+#include "dialect/grh/ops.hpp"
+#include "transform/pass_factory.hpp"
 #include "transform/redundant_elim.hpp"
 
 #include <array>
@@ -9,16 +11,12 @@ using namespace node_test;
 
 namespace {
 // Preserve the former inspection algorithm as an independent validation oracle.
-node::Inspection originalInspection(const grh::Graph& graph) {
+node::Inspection originalInspection(const ::wolvrix::lib::core::Graph& graph) {
     node::Inspection result;
     std::map<std::string, node::NodeRecord> records;
-    const auto schema = graph.metadata(node::kSchema);
-    if (schema && (!std::holds_alternative<int64_t>(*schema) || std::get<int64_t>(*schema) != node::kSchemaRevision))
-        result.errors.push_back("unsupported firrtl.nodeSchema; re-ingest for soft-node-v2");
     for (const auto op : graph.operations()) {
         if (!node::annotated(graph, op)) continue;
         try {
-            if (!schema) throw std::invalid_argument("node attributes require firrtl.nodeSchema=2");
             bool hasRoots = false, hasIndices = false;
             for (const auto& entry : graph.opAttrRange(op)) if (node::isAttribute(entry.key())) {
                 if (entry.key() != node::kMembers && entry.key() != node::kRoots && entry.key() != node::kRootResults && entry.key() != node::kOrigins)
@@ -28,7 +26,7 @@ node::Inspection originalInspection(const grh::Graph& graph) {
             if (hasRoots != hasIndices) throw std::invalid_argument("node roots/rootResults must be paired");
             const auto attributes = node::read(graph, op);
             if (node::normalize(attributes) != attributes) throw std::invalid_argument("node attributes are not sorted/unique");
-            if (attributes.members.empty() && graph.opKind(op) != OperationKind::kConstant) result.isolatedFragments.push_back(op);
+            if (attributes.members.empty() && graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::constant) result.isolatedFragments.push_back(op);
             for (const auto& member : attributes.members) {
                 auto& record = records[member]; record.key = member; record.members.push_back(op);
             }
@@ -47,7 +45,7 @@ node::Inspection originalInspection(const grh::Graph& graph) {
     return result;
 }
 
-void sameValidation(grh::Graph& graph) {
+void sameValidation(::wolvrix::lib::core::Graph& graph) {
     const auto expected = originalInspection(graph);
     require(node::scanAttributeErrors(graph) == expected.errors,
         "validation-only scan changed the complete diagnostic list or order");
@@ -65,10 +63,10 @@ void sameValidation(grh::Graph& graph) {
     graph.setMetadata("firrtl.validationProbe", true);
     require(node::scanAttributeErrors(graph, cache) == expected.errors && cache.misses == 2,
         "revision validation cache reused a result after graph mutation");
-    node::establishPolicy(graph);
+    node::establishInventory(graph);
     std::vector<std::string> keys;
     for (const auto& record : expected.nodes) keys.push_back(record.key);
-    require(graph.metadata(node::kInventory) == grh::AttributeValue(keys), "establishPolicy changed partial-record behavior");
+    require(graph.metadata(node::kInventory) == ::wolvrix::lib::core::AttributeValue(keys), "establishInventory changed partial-record behavior");
     if (!expected.errors.empty()) {
         message.clear();
         try { node::recordRetention(graph); }
@@ -78,14 +76,25 @@ void sameValidation(grh::Graph& graph) {
 }
 
 void copyQualifiedAcrossGraphs() {
+    const auto makePair = [](Fixture& fixture) {
+        auto& pair = fixture.design.createGraph("Pair");
+        const auto input = pair.createValue(Fixture::type());
+        pair.bindInputPort("in", input);
+        pair.bindOutputPort("first", input);
+        pair.bindOutputPort("second", input);
+
+        const auto operation = fixture.graph.createOperation(::wolvrix::lib::dialect::grh::op::instance);
+        fixture.graph.addOperand(operation, fixture.input("a"));
+        for (std::size_t i = 0; i < 2; ++i)
+            fixture.graph.addResult(operation, fixture.graph.createValue(Fixture::type()));
+        fixture.graph.setAttr(operation, "moduleName", std::string("Pair"));
+        fixture.graph.setAttr(operation, "instanceName", std::string("pair"));
+        fixture.graph.setAttr(operation, "inputPortName", std::vector<std::string>{"in"});
+        fixture.graph.setAttr(operation, "outputPortName", std::vector<std::string>{"first", "second"});
+        return operation;
+    };
     Fixture source;
-    const auto sourceInput = source.input("a");
-    const auto sourceOp = source.graph.createOperation(OperationKind::kNot);
-    const auto sourceValue0 = source.graph.createValue(Fixture::type());
-    const auto sourceValue1 = source.graph.createValue(Fixture::type());
-    source.graph.addOperand(sourceOp, sourceInput);
-    source.graph.addResult(sourceOp, sourceValue0);
-    source.graph.addResult(sourceOp, sourceValue1);
+    const auto sourceOp = makePair(source);
     const auto first = key("qualified-first", {"field", "x/y"});
     const auto second = key("qualified-second", {"field", "z"});
     node::write(source.graph, sourceOp,
@@ -96,23 +105,11 @@ void copyQualifiedAcrossGraphs() {
     source.graph.setAttr(sourceOp, node::kRootResults, std::vector<int64_t>{1, 0, 1});
 
     Fixture expected;
-    const auto expectedInput = expected.input("a");
-    const auto expectedOp = expected.graph.createOperation(OperationKind::kNot);
-    const auto expectedValue0 = expected.graph.createValue(Fixture::type());
-    const auto expectedValue1 = expected.graph.createValue(Fixture::type());
-    expected.graph.addOperand(expectedOp, expectedInput);
-    expected.graph.addResult(expectedOp, expectedValue0);
-    expected.graph.addResult(expectedOp, expectedValue1);
+    const auto expectedOp = makePair(expected);
     node::write(expected.graph, expectedOp, node::read(source.graph, sourceOp));
 
     Fixture actual;
-    const auto actualInput = actual.input("a");
-    const auto actualOp = actual.graph.createOperation(OperationKind::kNot);
-    const auto actualValue0 = actual.graph.createValue(Fixture::type());
-    const auto actualValue1 = actual.graph.createValue(Fixture::type());
-    actual.graph.addOperand(actualOp, actualInput);
-    actual.graph.addResult(actualOp, actualValue0);
-    actual.graph.addResult(actualOp, actualValue1);
+    const auto actualOp = makePair(actual);
 
     const auto sourceAttributes = node::read(source.graph, sourceOp);
     source.graph.freeze();
@@ -141,7 +138,8 @@ void copyQualifiedAcrossGraphs() {
             "copyQualified mutated the frozen source associations");
     }
     source.design.deleteGraph("top");
-    actual.output("first", actualValue0); actual.output("second", actualValue1);
+    const auto results = actual.graph.opResults(actualOp);
+    actual.output("first", results[0]); actual.output("second", results[1]);
     auto restored = roundTrip(actual.design);
     const auto& restoredGraph = *restored.findGraph("top");
     require(node::read(restoredGraph, restoredGraph.valueDef(restoredGraph.outputPortValue("second"))) ==
@@ -168,7 +166,7 @@ void keyInterner() {
 }
 
 // Reference census uses full inspection records and owning sets, as before.
-std::vector<std::string> originalCensus(const grh::Graph& graph) {
+std::vector<std::string> originalCensus(const ::wolvrix::lib::core::Graph& graph) {
     const auto inspection = originalInspection(graph);
     require(inspection.errors.empty(), "invalid reference census fixture");
     std::set<std::string> keys, available, constants, aliases, shared, fragments;
@@ -180,10 +178,10 @@ std::vector<std::string> originalCensus(const grh::Graph& graph) {
         for (const auto& root : record.roots) {
             auto operation = root.operation;
             const auto args = graph.opOperands(operation);
-            if (graph.opKind(operation) == OperationKind::kAssign && args.size() == 1) {
+            if (graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::assign && args.size() == 1) {
                 aliases.insert(record.key); operation = graph.valueDef(args[0]);
             }
-            if (operation && graph.opKind(operation) == OperationKind::kConstant) constants.insert(record.key);
+            if (operation && graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::constant) constants.insert(record.key);
             if (node::read(graph, root.operation).roots.size() > 1) shared.insert(record.key);
         }
     }
@@ -206,7 +204,7 @@ std::vector<std::string> originalCensus(const grh::Graph& graph) {
         if (dead.contains(key)) ++removed;
         else ++missing;
     }
-    return {"v2", "source-nodes=" + std::to_string(inventory.size()), "available=" + std::to_string(available.size()),
+    return {"source-nodes=" + std::to_string(inventory.size()), "available=" + std::to_string(available.size()),
         "roots=" + std::to_string(roots), "dead=" + std::to_string(removed),
         "constant=" + std::to_string(constants.size()), "alias=" + std::to_string(aliases.size()),
         "shared=" + std::to_string(shared.size()), "fragments=" + std::to_string(fragments.size()),
@@ -215,10 +213,10 @@ std::vector<std::string> originalCensus(const grh::Graph& graph) {
         "unique-key-bytes=" + std::to_string(uniqueBytes)};
 }
 
-void sameCensus(grh::Graph& graph) {
+void sameCensus(::wolvrix::lib::core::Graph& graph) {
     const auto expected = originalCensus(graph);
     node::recordRetention(graph);
-    require(graph.metadata("firrtl.nodeRetention") == grh::AttributeValue(expected), "retention differs from former full-inspection census");
+    require(graph.metadata("firrtl.nodeRetention") == ::wolvrix::lib::core::AttributeValue(expected), "retention differs from former full-inspection census");
 }
 
 void canonicalValidationEquivalence() {
@@ -252,9 +250,9 @@ void canonicalValidationEquivalence() {
     };
 
     Fixture f;
-    const auto input = f.input("a"), output = f.compute(OperationKind::kNot, {input}, key("stable"), true);
+    const auto input = f.input("a"), output = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, {input}, key("stable"), true);
     f.output("y", output);
-    const auto stamp = tx::DesignStamp::capture(f.graph);
+    const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(f.graph);
     for (unsigned byte = 0; byte < 256; ++byte) {
         const std::string suffix(1, static_cast<char>(byte));
         const node::Identity identity{"s" + suffix, "c" + suffix, "m" + suffix,
@@ -315,9 +313,9 @@ void identityAndPersistence() {
 
     Fixture f;
     const auto a = f.input("a"), b = f.input("b");
-    const auto temporary = f.compute(OperationKind::kAnd, {a, b});
+    const auto temporary = f.compute(::wolvrix::lib::dialect::grh::op::bitAnd, {a, b});
     const auto dead = f.graph.valueDef(temporary);
-    const auto value = f.compute(OperationKind::kXor, {a, b}, encoded, true);
+    const auto value = f.compute(::wolvrix::lib::dialect::grh::op::bitXor, {a, b}, encoded, true);
     require(f.graph.eraseOp(dead) && f.graph.eraseValue(temporary), "could not create sparse IDs");
     f.output("y", value);
     auto clone = f.design.clone();
@@ -352,8 +350,8 @@ void identityAndPersistence() {
 void mergeAndRemap() {
     Fixture f;
     const auto a = f.input("a"), b = f.input("b");
-    const auto one = f.compute(OperationKind::kAnd, {a, b}, key("one"), true);
-    const auto two = f.compute(OperationKind::kAnd, {a, b}, key("two"), true);
+    const auto one = f.compute(::wolvrix::lib::dialect::grh::op::bitAnd, {a, b}, key("one"), true);
+    const auto two = f.compute(::wolvrix::lib::dialect::grh::op::bitAnd, {a, b}, key("two"), true);
     const auto op1 = f.graph.valueDef(one), op2 = f.graph.valueDef(two);
     node::copyMembers(f.graph, op1, op1);
     node::mergeCseOperations(f.graph, op1, op1);
@@ -380,10 +378,10 @@ void mergeAndRemap() {
 
 void invalidMetadata() {
     Fixture f;
-    const auto a = f.input("a"), value = f.compute(OperationKind::kNot, {a}, key("n"), true);
+    const auto a = f.input("a"), value = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, {a}, key("n"), true);
     f.output("y", value);
     const auto op = f.graph.valueDef(value);
-    const auto check = [&](const std::function<void(grh::Graph&, grh::OperationId)>& corrupt) {
+    const auto check = [&](const std::function<void(::wolvrix::lib::core::Graph&, ::wolvrix::lib::core::OperationId)>& corrupt) {
         auto copy = f.design.clone();
         auto& graph = *copy.findGraph("top");
         corrupt(graph, graph.findOperation(f.graph.symbolText(f.graph.operationSymbol(op))));
@@ -391,9 +389,6 @@ void invalidMetadata() {
         require(!node::inspect(graph).errors.empty(), "corrupt node attrs were accepted");
         require(!run(copy, std::make_unique<tx::GrhVerifyPass>(), false), "GRH verifier accepted corrupt node attrs");
     };
-    check([](auto& graph, auto op) { graph.eraseMetadata(node::kSchema); });
-    check([](auto& graph, auto op) { graph.setMetadata(node::kSchema, int64_t{1}); });
-    check([](auto& graph, auto op) { graph.setMetadata(node::kSchema, std::string("1")); });
     check([](auto& graph, auto op) { graph.setAttr(op, node::kMembers, int64_t{1}); });
     check([](auto& graph, auto op) { graph.setAttr(op, node::kOrigins, int64_t{1}); });
     check([](auto& graph, auto op) { graph.setAttr(op, node::kRoots, int64_t{1}); });
@@ -419,15 +414,14 @@ void invalidMetadata() {
         graph.setAttr(op, node::kMembers, std::vector<std::string>{key("z"), key("a")});
         graph.setAttr(op, node::kOrigins, std::vector<std::string>{"invalid"});
     });
-    const auto second = f.compute(OperationKind::kNot, {a}, key("second"), true);
-    f.graph.setMetadata(node::kSchema, int64_t{1});
+    const auto second = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, {a}, key("second"), true);
     f.graph.setAttr(op, node::kMembers, int64_t{1});
     f.graph.setAttr(f.graph.valueDef(second), node::kRootResults, std::vector<int64_t>{5});
     const auto expected = originalInspection(f.graph).errors;
-    require(expected.size() == 3, "multi-diagnostic fixture did not produce all expected errors");
+    require(expected.size() == 2, "multi-diagnostic fixture did not produce all expected errors");
     sameValidation(f.graph);
-    tx::PassManager manager; manager.addPass(std::make_unique<tx::RedundantElimPass>());
-    tx::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassManager manager; manager.addPass(std::make_unique<tx::RedundantElimPass>());
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     const auto result = manager.run(f.design, diagnostics);
     require(!result.success && diagnostics.messages().size() == expected.size(),
         "redundant-elim did not preserve every node diagnostic");
@@ -438,29 +432,28 @@ void invalidMetadata() {
 
 void retentionEquivalence() {
     Fixture empty;
-    empty.compute(OperationKind::kNot, {empty.input("a")});
+    empty.compute(::wolvrix::lib::dialect::grh::op::bitNot, {empty.input("a")});
     node::requireValid(empty.graph); node::recordRetention(empty.graph);
     require(!empty.graph.metadata("firrtl.nodeRetention"), "retention added a policy to a non-FIRRTL graph");
-    node::establishPolicy(empty.graph); sameCensus(empty.graph);
-    empty.graph.setMetadata(node::kSchema, std::string("invalid")); sameValidation(empty.graph);
+    node::establishInventory(empty.graph); sameCensus(empty.graph);
 
     Fixture f;
     const auto input = f.input("a"), constant = f.constant("8'd3", key("constant"));
-    f.compute(OperationKind::kAssign, {constant}, key("alias"), true);
-    const auto shared = f.compute(OperationKind::kAssign, {input});
+    f.compute(::wolvrix::lib::dialect::grh::op::assign, {constant}, key("alias"), true);
+    const auto shared = f.compute(::wolvrix::lib::dialect::grh::op::assign, {input});
     node::write(f.graph, f.graph.valueDef(shared), {{key("shared-a"), key("shared-b")},
         {{key("shared-a"), 0}, {key("shared-b"), 0}}, {key("shared-a"), key("shared-b")}});
-    f.compute(OperationKind::kNot, {input}, key("shared-a"), true);
-    f.compute(OperationKind::kNot, {input}, key("fragment"), false);
-    const auto origin = f.compute(OperationKind::kNot, {input});
+    f.compute(::wolvrix::lib::dialect::grh::op::bitNot, {input}, key("shared-a"), true);
+    f.compute(::wolvrix::lib::dialect::grh::op::bitNot, {input}, key("fragment"), false);
+    const auto origin = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, {input});
     node::write(f.graph, f.graph.valueDef(origin), {{}, {}, {key("origin-only")}});
-    const auto root = f.compute(OperationKind::kNot, {input});
+    const auto root = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, {input});
     node::write(f.graph, f.graph.valueDef(root), {{}, {{key("root-only"), 0}}, {}});
     const auto literal = f.constant("8'd4");
     node::write(f.graph, f.graph.valueDef(literal), {{}, {}, {key("literal-origin")}});
-    const auto isolated = f.compute(OperationKind::kNot, {input});
+    const auto isolated = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, {input});
     f.graph.setAttr(f.graph.valueDef(isolated), node::kMembers, std::vector<std::string>{});
-    node::establishPolicy(f.graph);
+    node::establishInventory(f.graph);
     auto inventory = std::get<std::vector<std::string>>(*f.graph.metadata(node::kInventory));
     inventory.insert(inventory.end(), {key("dead"), key("dead"), key("missing"), key("missing")});
     f.graph.setMetadata(node::kInventory, inventory);
@@ -482,8 +475,8 @@ void retentionEquivalence() {
 void executionClones() {
     Fixture f;
     const auto a = f.input("a");
-    const auto original = f.compute(OperationKind::kNot, {a}, key("phase"), true);
-    const auto clone = f.compute(OperationKind::kNot, {a}, key("phase"), true);
+    const auto original = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, {a}, key("phase"), true);
+    const auto clone = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, {a}, key("phase"), true);
     const auto op = f.graph.valueDef(original), copy = f.graph.valueDef(clone);
     f.graph.setAttr(op, "grhsim.partition", std::vector<std::string>{"general"});
     f.graph.setAttr(copy, "grhsim.partition", std::vector<std::string>{"output"});
@@ -502,10 +495,10 @@ void orphanLiteralProvenance() {
     const auto literal = f.graph.valueDef(value);
     const auto dead = key("dead-node"), live = key("live-node");
     node::write(f.graph, literal, {{dead, live}, {}, {dead, live}});
-    const auto root = f.compute(OperationKind::kAssign, {value}, live, true);
+    const auto root = f.compute(::wolvrix::lib::dialect::grh::op::assign, {value}, live, true);
     f.output("y", root);
     valid(f.design); valid(roundTrip(f.design));
-    const auto computation = f.compute(OperationKind::kNot, {value});
+    const auto computation = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, {value});
     const auto operation = f.graph.valueDef(computation);
     f.tag(operation, dead, false); f.output("escaped", computation);
     require(node::inspect(f.graph).errors.empty(), "optional rootless association was rejected");
@@ -518,7 +511,7 @@ void multipleResults() {
     pair.bindInputPort("in", input); pair.bindOutputPort("x", input); pair.bindOutputPort("y", input);
     const auto a = f.input("a");
     const auto makeInstance = [&](std::string name, bool reversed) {
-        const auto op = f.graph.createOperation(OperationKind::kInstance);
+        const auto op = f.graph.createOperation(::wolvrix::lib::dialect::grh::op::instance);
         f.graph.addOperand(op, a);
         for (unsigned i = 0; i < 2; ++i) f.graph.addResult(op, f.graph.createValue(Fixture::type()));
         f.graph.setAttr(op, "moduleName", std::string("Pair"));
@@ -538,7 +531,7 @@ void multipleResults() {
     require(f.graph.eraseOp(source), "could not remove remapped source instance");
     const auto values = f.graph.opResults(target);
     f.output("y", values[0]); f.output("x", values[1]);
-    const auto check = [](const grh::Graph& graph) {
+    const auto check = [](const ::wolvrix::lib::core::Graph& graph) {
         const auto inspection = node::inspect(graph);
         require(inspection.errors.empty() && inspection.nodes.size() == 4, "multi-result roots were lost");
         for (const auto& record : inspection.nodes) {
@@ -565,28 +558,25 @@ void multipleResults() {
 
 void boundedHints() {
     Fixture f;
-    const auto input = f.input("a"), value = f.compute(OperationKind::kNot, {input});
+    const auto input = f.input("a"), value = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, {input});
     const auto op = f.graph.valueDef(value); f.output("y", value);
     node::Attributes attrs;
     for (unsigned i = 0; i <= node::kMaxAssociations; ++i) attrs.members.push_back(key("node-" + std::to_string(i)));
     const auto operations = f.graph.operations().size();
     node::write(f.graph, op, std::move(attrs));
     require(!node::annotated(f.graph, op), "over-budget hint was retained");
-    require(f.graph.metadata("firrtl.nodeHintDegraded") == grh::AttributeValue(int64_t{1}), "hint degradation not diagnosed");
+    require(f.graph.metadata("firrtl.nodeHintDegraded") == ::wolvrix::lib::core::AttributeValue(int64_t{1}), "hint degradation not diagnosed");
     require(f.graph.operations().size() == operations, "hint degradation created scaffolding");
-    node::establishPolicy(f.graph);
-    f.graph.setMetadata(node::kScopePolicy, std::string("source-node-v1"));
-    rejects([&] { node::requirePolicy(f.graph); }, "legacy strong node policy was silently accepted");
 }
 
 void deadInventory() {
     Fixture f;
     const auto input = f.input("a"), other = f.input("b");
-    const auto old = f.compute(OperationKind::kAnd, {input, other}, key("old"), true);
-    const auto first = f.compute(OperationKind::kXor, {input, other}, key("new"), true);
-    const auto duplicate = f.compute(OperationKind::kXor, {input, other}, key("new"), true);
-    const auto live = f.compute(OperationKind::kNot, {input}, key("live"), true);
-    f.output("y", live); node::establishPolicy(f.graph);
+    const auto old = f.compute(::wolvrix::lib::dialect::grh::op::bitAnd, {input, other}, key("old"), true);
+    const auto first = f.compute(::wolvrix::lib::dialect::grh::op::bitXor, {input, other}, key("new"), true);
+    const auto duplicate = f.compute(::wolvrix::lib::dialect::grh::op::bitXor, {input, other}, key("new"), true);
+    const auto live = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, {input}, key("live"), true);
+    f.output("y", live); node::establishInventory(f.graph);
     const auto original = f.design.clone();
     const auto erase = [&](auto value) {
         require(f.graph.eraseOp(f.graph.valueDef(value)) && f.graph.eraseValue(value), "could not erase dead fixture root");
@@ -597,7 +587,7 @@ void deadInventory() {
     batch.flush(); batch.flush();
     auto expected = std::vector<std::string>{key("old"), key("new")};
     std::sort(expected.begin(), expected.end());
-    require(f.graph.metadata(node::kEliminated) == grh::AttributeValue(expected),
+    require(f.graph.metadata(node::kEliminated) == ::wolvrix::lib::core::AttributeValue(expected),
         "batched deletion lost existing tombstones or retained duplicate roots");
     node::recordRetention(f.graph);
     const auto census = std::get<std::vector<std::string>>(*f.graph.metadata("firrtl.nodeRetention"));
@@ -619,7 +609,7 @@ void deadInventory() {
         run(candidate, pass(name));
         auto& graph = *candidate.findGraph("top"); node::recordRetention(graph);
         const auto stats = std::get<std::vector<std::string>>(*graph.metadata("firrtl.nodeRetention"));
-        require(graph.metadata(node::kEliminated) == grh::AttributeValue(expected) &&
+        require(graph.metadata(node::kEliminated) == ::wolvrix::lib::core::AttributeValue(expected) &&
                 std::find(stats.begin(), stats.end(), "dead=2") != stats.end() &&
                 std::find(stats.begin(), stats.end(), "missing=0") != stats.end(),
             std::string(name) + " did not publish dead node roots before returning");
@@ -641,7 +631,7 @@ void qualificationContext() {
             interner.bytes() == interned.size() && interner.value(firstId) == interned,
         "node-key interner failed to reuse canonical storage");
     Fixture fixture;
-    const auto value = fixture.compute(OperationKind::kNot, {fixture.input("a")});
+    const auto value = fixture.compute(::wolvrix::lib::dialect::grh::op::bitNot, {fixture.input("a")});
     fixture.output("y", value);
     auto reference = fixture.design.clone(), candidate = fixture.design.clone();
     auto& expected = *reference.findGraph("top");
@@ -684,15 +674,12 @@ void qualificationContext() {
         return std::string{};
     };
     const auto sameRejection = [&](const auto& corrupt) {
-        expected.setMetadata(node::kSchema, node::kSchemaRevision);
-        actual.setMetadata(node::kSchema, node::kSchemaRevision);
         node::write(expected, referenceOp, original); node::write(actual, candidateOp, original);
         corrupt(expected, referenceOp); corrupt(actual, candidateOp);
         const auto legacy = failure([&] { node::qualify(expected, referenceOp, frozenPath); });
         const auto cached = failure([&] { node::qualify(actual, candidateOp, context); });
         require(!legacy.empty() && cached == legacy, "cached qualification changed validation diagnostics");
     };
-    sameRejection([](auto& graph, auto) { graph.setMetadata(node::kSchema, int64_t{1}); });
     sameRejection([](auto& graph, auto op) { graph.setAttr(op, node::kRootResults, std::vector<int64_t>{-1}); });
     sameRejection([](auto& graph, auto op) { graph.setAttr(op, node::kRootResults, std::vector<int64_t>{1}); });
     sameRejection([](auto& graph, auto op) { graph.setAttr(op, node::kRootResults, std::vector<int64_t>{}); });
@@ -709,9 +696,9 @@ void qualificationContext() {
         "qualification cache changed association-cap degradation");
 }
 
-void sameInventory(const grh::Graph& actual, const grh::Graph& expected) {
-    for (const auto name : {node::kScopePolicy, node::kInventory, node::kEliminated})
-        require(actual.metadata(name) == expected.metadata(name), "batched import differs from sequential import");
+void sameInventory(const ::wolvrix::lib::core::Graph& actual, const ::wolvrix::lib::core::Graph& expected, std::string_view context) {
+    for (const auto name : {node::kInventory, node::kEliminated})
+        require(actual.metadata(name) == expected.metadata(name), std::string(context) + " changed " + std::string(name));
 }
 
 void inventoryImportBatch() {
@@ -719,18 +706,18 @@ void inventoryImportBatch() {
     const auto input = source.input("a");
     const auto liveKey = node::key({"fixture", "Circuit", "child", {"inside", "leaf/a"}, "live", {"data", "x/y"}});
     const auto deadKey = node::key({"fixture", "Circuit", "child", {"inside", "leaf/a"}, "dead", {}});
-    const auto live = source.compute(OperationKind::kNot, {input}, liveKey, true);
-    const auto dead = source.compute(OperationKind::kNot, {input}, deadKey, true);
-    source.output("y", live); node::establishPolicy(source.graph);
+    const auto live = source.compute(::wolvrix::lib::dialect::grh::op::bitNot, {input}, liveKey, true);
+    const auto dead = source.compute(::wolvrix::lib::dialect::grh::op::bitNot, {input}, deadKey, true);
+    source.output("y", live); node::establishInventory(source.graph);
     node::recordDead(source.graph, source.graph.valueDef(dead));
     require(source.graph.eraseOp(source.graph.valueDef(dead)) && source.graph.eraseValue(dead),
         "could not erase imported dead root");
 
     Fixture initial;
     const auto a = initial.input("a");
-    const auto existing = initial.compute(OperationKind::kNot, {a}, key("existing"), true);
-    const auto removed = initial.compute(OperationKind::kNot, {a}, key("removed"), true);
-    initial.output("y", existing); node::establishPolicy(initial.graph);
+    const auto existing = initial.compute(::wolvrix::lib::dialect::grh::op::bitNot, {a}, key("existing"), true);
+    const auto removed = initial.compute(::wolvrix::lib::dialect::grh::op::bitNot, {a}, key("removed"), true);
+    initial.output("y", existing); node::establishInventory(initial.graph);
     node::recordDead(initial.graph, initial.graph.valueDef(removed));
     require(initial.graph.eraseOp(initial.graph.valueDef(removed)) && initial.graph.eraseValue(removed),
         "could not erase existing dead root");
@@ -739,8 +726,8 @@ void inventoryImportBatch() {
     auto& actual = *batched.findGraph("top");
     const std::array<std::vector<std::string>, 4> paths{{{"left", "child"}, {"right", "child"},
                                                        {"a/b", "c"}, {"a", "b/c"}}};
-    const auto append = [&](grh::Graph& graph, std::span<const std::string> path, unsigned ordinal) {
-        const auto op = graph.createOperation(OperationKind::kNot);
+    const auto append = [&](::wolvrix::lib::core::Graph& graph, std::span<const std::string> path, unsigned ordinal) {
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot);
         const auto value = graph.createValue(Fixture::type());
         graph.addOperand(op, graph.inputPorts()[0].value); graph.addResult(op, value);
         node::write(graph, op, node::read(source.graph, source.graph.valueDef(live)));
@@ -761,18 +748,17 @@ void inventoryImportBatch() {
         if (i == 0) {
             require(actual.metadata(node::kInventory) == beforeInventory && actual.metadata(node::kEliminated) == beforeDead,
                 "record published pending inventory before flush");
-            node::requirePolicy(actual);
         }
-        if (i == 1) { batch.flush(); batch.flush(); sameInventory(actual, expected); }
+        if (i == 1) { batch.flush(); batch.flush(); sameInventory(actual, expected, "first batch flush"); }
     }
     // Repeated imports of the same instance must not duplicate its census entry.
     node::importInventory(source.graph, expected, paths[0]); batch.record(source.graph, paths[0]);
     const auto operationCount = actual.operations().size(), valueCount = actual.values().size();
     batch.flush(); batch.flush();
-    sameInventory(actual, expected);
+    sameInventory(actual, expected, "second batch flush");
     std::sort(inventory.begin(), inventory.end()); std::sort(eliminated.begin(), eliminated.end());
-    require(actual.metadata(node::kInventory) == grh::AttributeValue(inventory) &&
-            actual.metadata(node::kEliminated) == grh::AttributeValue(eliminated),
+    require(actual.metadata(node::kInventory) == ::wolvrix::lib::core::AttributeValue(inventory) &&
+            actual.metadata(node::kEliminated) == ::wolvrix::lib::core::AttributeValue(eliminated),
         "batch lost existing entries, nested path components, or distinct escaped paths");
     require(actual.operations().size() == operationCount && actual.values().size() == valueCount,
         "inventory flush created optimization scaffolding");
@@ -781,11 +767,6 @@ void inventoryImportBatch() {
     for (std::size_t i = 0; i < actual.operations().size(); ++i)
         require(node::read(actual, actual.operations()[i]) == node::read(expected, expected.operations()[i]),
             "inventory batching changed node members, origins, or result associations");
-    for (const auto op : actual.operations()) {
-        require(node::cseScope(actual, op).empty(), "imported soft hints created a CSE scope");
-        require(node::sameScope(actual, op, actual.valueDef(actual.outputPorts()[0].value)),
-            "imported soft hints separated equivalent computation scopes");
-    }
     node::recordRetention(actual); node::recordRetention(expected);
     require(actual.metadata("firrtl.nodeRetention") == expected.metadata("firrtl.nodeRetention"),
         "batched import changed the retention census");
@@ -794,7 +775,7 @@ void inventoryImportBatch() {
         require(std::find(census.begin(), census.end(), item) != census.end(), "imported inventory census is incomplete");
     valid(batched); auto loaded = roundTrip(batched); valid(loaded);
     auto& restored = *loaded.findGraph("top"); node::recordRetention(restored);
-    sameInventory(restored, actual);
+    sameInventory(restored, actual, "batched inventory round trip");
     require(restored.metadata("firrtl.nodeRetention") == actual.metadata("firrtl.nodeRetention") &&
             node::inspect(restored).report(restored) == node::inspect(actual).report(actual),
         "imported identities or census changed across JSON");
@@ -804,25 +785,25 @@ void inventoryImportBatch() {
     // internal so this checks hint transparency rather than that port rule.
     Fixture sharing;
     const auto sharedInput = sharing.input("a");
-    const auto first = sharing.compute(OperationKind::kNot, {sharedInput});
-    const auto second = sharing.compute(OperationKind::kNot, {sharedInput});
+    const auto first = sharing.compute(::wolvrix::lib::dialect::grh::op::bitNot, {sharedInput});
+    const auto second = sharing.compute(::wolvrix::lib::dialect::grh::op::bitNot, {sharedInput});
     node::InventoryImportBatch imported(sharing.graph);
-    const std::array<grh::ValueId, 2> duplicates{first, second};
+    const std::array<::wolvrix::lib::core::ValueId, 2> duplicates{first, second};
     for (std::size_t i = 0; i < duplicates.size(); ++i) {
         const auto op = sharing.graph.valueDef(duplicates[i]);
         node::write(sharing.graph, op, node::read(source.graph, source.graph.valueDef(live)));
         node::qualify(sharing.graph, op, paths[i]); imported.record(source.graph, paths[i]);
     }
     imported.flush();
-    sharing.output("y", sharing.compute(OperationKind::kXor, {first, second}));
+    sharing.output("y", sharing.compute(::wolvrix::lib::dialect::grh::op::bitXor, {first, second}));
     auto mergedKeys = std::vector<std::string>{qualifiedKey(liveKey, paths[0]), qualifiedKey(liveKey, paths[1])};
     std::sort(mergedKeys.begin(), mergedKeys.end());
     const node::Attributes mergedAttributes{mergedKeys, {{mergedKeys[0], 0}, {mergedKeys[1], 0}}, mergedKeys};
-    require(count(sharing.graph, OperationKind::kNot) == 2, "CSE fixture did not contain duplicate internal operations");
+    require(count(sharing.graph, ::wolvrix::lib::dialect::grh::op::bitNot) == 2, "CSE fixture did not contain duplicate internal operations");
     run(sharing.design, std::make_unique<tx::RedundantElimPass>());
-    require(count(sharing.graph, OperationKind::kNot) == 1, "imported source-node hints blocked ordinary CSE");
+    require(count(sharing.graph, ::wolvrix::lib::dialect::grh::op::bitNot) == 1, "imported source-node hints blocked ordinary CSE");
     const auto retained = std::find_if(sharing.graph.operations().begin(), sharing.graph.operations().end(),
-        [&](auto op) { return sharing.graph.opKind(op) == OperationKind::kNot; });
+        [&](auto op) { return sharing.graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::bitNot; });
     require(retained != sharing.graph.operations().end() && node::read(sharing.graph, *retained) == mergedAttributes,
         "ordinary CSE lost qualified node members, roots, or origins");
     run(sharing.design, std::make_unique<tx::GrhVerifyPass>());
@@ -831,31 +812,30 @@ void inventoryImportBatch() {
 void inventoryImportBoundaries() {
     Fixture plain, target;
     const auto a = plain.input("a");
-    plain.output("y", plain.compute(OperationKind::kNot, {a}, key("untracked"), true));
-    // Loaded hints without a source policy must not be silently upgraded.
-    plain.graph.setMetadata(node::kInventory, std::vector<std::string>{key("untracked")});
-    const auto before = wolvrix::lib::store::StoreJson{}.storeToString(target.design);
+    plain.output("y", plain.compute(::wolvrix::lib::dialect::grh::op::bitNot, {a}, key("untracked"), true));
+    // Node attributes may exist on graphs that lack a source inventory.
+    const auto before = wolvrix::lib::core::StoreJson{}.storeToString(target.design);
     node::InventoryImportBatch ignored(target.graph);
     ignored.record(plain.graph, std::array<std::string, 1>{"ignored"}); ignored.flush();
-    require(wolvrix::lib::store::StoreJson{}.storeToString(target.design) == before &&
-            !plain.graph.metadata(node::kScopePolicy), "untracked source import established a policy");
+    require(wolvrix::lib::core::StoreJson{}.storeToString(target.design) == before &&
+            !plain.graph.metadata(node::kInventory), "untracked source import established an inventory");
     Fixture empty;
     ignored.record(empty.graph, {}); ignored.flush();
-    require(wolvrix::lib::store::StoreJson{}.storeToString(target.design) == before,
+    require(wolvrix::lib::core::StoreJson{}.storeToString(target.design) == before,
         "empty untracked source changed the target");
-    node::establishPolicy(empty.graph);
+    node::establishInventory(empty.graph);
     auto sequential = target.design.clone();
     node::importInventory(empty.graph, *sequential.findGraph("top"), {});
-    ignored.record(empty.graph, {}); node::requirePolicy(target.graph); ignored.flush();
-    sameInventory(target.graph, *sequential.findGraph("top"));
-    require(target.graph.metadata(node::kInventory) == grh::AttributeValue(std::vector<std::string>{}) &&
-            !target.graph.metadata(node::kEliminated), "empty tracked source lost its valid empty policy");
+    ignored.record(empty.graph, {}); ignored.flush();
+    sameInventory(target.graph, *sequential.findGraph("top"), "empty inventory import");
+    require(target.graph.metadata(node::kInventory) == ::wolvrix::lib::core::AttributeValue(std::vector<std::string>{}) &&
+            !target.graph.metadata(node::kEliminated), "empty tracked source lost its inventory");
 
     Fixture tombstones, firstImport, afterEmpty;
-    node::establishPolicy(tombstones.graph);
+    node::establishInventory(tombstones.graph);
     tombstones.graph.setMetadata(node::kInventory, std::vector<std::string>{key("already-dead")});
     tombstones.graph.setMetadata(node::kEliminated, std::vector<std::string>{key("already-dead")});
-    const auto checkOrder = [](const grh::Graph& graph, const std::array<std::string_view, 3>& expected) {
+    const auto checkOrder = [](const ::wolvrix::lib::core::Graph& graph, const std::array<std::string_view, 2>& expected) {
         const auto metadata = graph.metadata();
         require(metadata.size() == expected.size(), "inventory import added unexpected metadata fields");
         for (std::size_t i = 0; i < expected.size(); ++i)
@@ -863,11 +843,11 @@ void inventoryImportBoundaries() {
     };
     node::InventoryImportBatch first(firstImport.graph);
     first.record(tombstones.graph, {}); first.flush();
-    checkOrder(firstImport.graph, {node::kInventory, node::kEliminated, node::kScopePolicy});
+    checkOrder(firstImport.graph, {node::kInventory, node::kEliminated});
     node::InventoryImportBatch delayed(afterEmpty.graph);
     delayed.record(empty.graph, {}); delayed.flush();
     delayed.record(tombstones.graph, {}); delayed.flush();
-    checkOrder(afterEmpty.graph, {node::kInventory, node::kScopePolicy, node::kEliminated});
+    checkOrder(afterEmpty.graph, {node::kInventory, node::kEliminated});
 
     Fixture lifetime;
     node::InventoryImportBatch pending(lifetime.graph);
@@ -875,124 +855,43 @@ void inventoryImportBoundaries() {
     {
         Fixture temporary;
         const auto in = temporary.input("a");
-        temporary.output("y", temporary.compute(OperationKind::kNot, {in}, key("owned"), true));
-        node::establishPolicy(temporary.graph);
+        temporary.output("y", temporary.compute(::wolvrix::lib::dialect::grh::op::bitNot, {in}, key("owned"), true));
+        node::establishInventory(temporary.graph);
         std::vector<std::string> path{"outer", "inner"};
         expected = qualifiedKey(key("owned"), path);
         pending.record(temporary.graph, path);
         path.assign({"changed"});
     }
-    node::requirePolicy(lifetime.graph);
-    require(lifetime.graph.metadata(node::kInventory) == grh::AttributeValue(std::vector<std::string>{}),
+    require(lifetime.graph.metadata(node::kInventory) == ::wolvrix::lib::core::AttributeValue(std::vector<std::string>{}),
         "first SV-top import published pending keys before flush");
     pending.flush(); pending.flush();
-    require(lifetime.graph.metadata(node::kInventory) == grh::AttributeValue(std::vector<std::string>{expected}),
+    require(lifetime.graph.metadata(node::kInventory) == ::wolvrix::lib::core::AttributeValue(std::vector<std::string>{expected}),
         "batch retained references to the source graph or instance path");
     Fixture explicitFlush;
     {
         node::InventoryImportBatch abandoned(explicitFlush.graph);
         abandoned.record(lifetime.graph, {});
     }
-    require(explicitFlush.graph.metadata(node::kInventory) == grh::AttributeValue(std::vector<std::string>{}),
+    require(explicitFlush.graph.metadata(node::kInventory) == ::wolvrix::lib::core::AttributeValue(std::vector<std::string>{}),
         "inventory batch published implicitly from its destructor");
 
-    const auto invalidMetadata = [](std::string_view name, grh::AttributeValue value) {
+    const auto invalidMetadata = [](std::string_view name, ::wolvrix::lib::core::AttributeValue value) {
         for (const bool corruptSource : {true, false}) {
-            Fixture source, destination; node::establishPolicy(source.graph); node::establishPolicy(destination.graph);
+            Fixture source, destination; node::establishInventory(source.graph); node::establishInventory(destination.graph);
             (corruptSource ? source.graph : destination.graph).setMetadata(name, value);
             rejects([&] {
                 node::InventoryImportBatch batch(destination.graph); batch.record(source.graph, {}); batch.flush();
-            }, "inventory batch accepted an incompatible policy or metadata type");
+            }, "inventory batch accepted an invalid metadata type");
         }
     };
-    invalidMetadata(node::kScopePolicy, std::string("source-node-v1"));
-    invalidMetadata(node::kScopePolicy, int64_t{2});
     invalidMetadata(node::kInventory, int64_t{1});
     invalidMetadata(node::kEliminated, int64_t{1});
-    for (const bool corruptSource : {true, false}) {
-        Fixture source, destination; node::establishPolicy(source.graph); node::establishPolicy(destination.graph);
-        (corruptSource ? source.graph : destination.graph).eraseMetadata(node::kInventory);
-        rejects([&] {
-            node::InventoryImportBatch batch(destination.graph); batch.record(source.graph, {}); batch.flush();
-        }, "inventory batch upgraded a policy missing its inventory");
-    }
 }
 
-grh::ValueId inventoryInstance(grh::Graph& graph, grh::ValueId input,
-                               std::string module, std::string instance) {
-    const auto op = graph.createOperation(OperationKind::kInstance);
-    const auto value = graph.createValue(Fixture::type());
-    graph.addOperand(op, input); graph.addResult(op, value);
-    graph.setAttr(op, "moduleName", std::move(module)); graph.setAttr(op, "instanceName", std::move(instance));
-    graph.setAttr(op, "inputPortName", std::vector<std::string>{"a"});
-    graph.setAttr(op, "outputPortName", std::vector<std::string>{"y"});
-    return value;
-}
-
-void flattenedInventory(bool fail) {
-    Fixture f;
-    auto& child = f.design.createGraph("child");
-    const auto in = child.createValue(child.internSymbol("a"), Fixture::type()); child.bindInputPort("a", in);
-    const auto op = child.createOperation(OperationKind::kNot);
-    const auto value = child.createValue(Fixture::type()); child.addOperand(op, in); child.addResult(op, value);
-    const auto live = node::key({"fixture", "Circuit", "child", {"local"}, "live", {"field"}});
-    const auto dead = node::key({"fixture", "Circuit", "child", {"local"}, "dead", {}});
-    node::write(child, op, {{live}, {{live, 0}}, {live}}); child.bindOutputPort("y", value);
-    node::establishPolicy(child);
-    auto sourceInventory = std::vector<std::string>{live, dead}; std::sort(sourceInventory.begin(), sourceInventory.end());
-    child.setMetadata(node::kInventory, sourceInventory); child.setMetadata(node::kEliminated, std::vector<std::string>{dead});
-
-    auto& middle = f.design.createGraph("middle");
-    const auto midIn = middle.createValue(middle.internSymbol("a"), Fixture::type()); middle.bindInputPort("a", midIn);
-    const auto left = inventoryInstance(middle, midIn, "child", "left");
-    const auto right = inventoryInstance(middle, midIn, "child", "right");
-    const auto combine = middle.createOperation(OperationKind::kXor);
-    const auto midOut = middle.createValue(Fixture::type());
-    middle.addOperand(combine, left); middle.addOperand(combine, right); middle.addResult(combine, midOut);
-    middle.bindOutputPort("y", midOut);
-    const auto a = f.input("a");
-    f.output("nested", inventoryInstance(f.graph, a, "middle", "outer"));
-    if (fail) inventoryInstance(f.graph, a, "missing", "bad");
-    else f.output("peer", inventoryInstance(f.graph, a, "child", "peer"));
-    require(!f.graph.metadata(node::kScopePolicy), "hierarchy top fixture already has a FIRRTL policy");
-
-    Fixture expected;
-    const std::array<std::string, 2> leftPath{"outer", "left"}, rightPath{"outer", "right"};
-    const std::array<std::string, 1> peerPath{"peer"};
-    node::importInventory(child, expected.graph, leftPath); node::importInventory(child, expected.graph, rightPath);
-    if (!fail) node::importInventory(child, expected.graph, peerPath);
-    std::string error;
-    auto pass = tx::makePass("hier-flatten", {}, error); require(bool(pass), error);
-    require(run(f.design, std::move(pass), !fail) == !fail, "hierarchy failure fixture did not fail");
-    sameInventory(f.graph, expected.graph); node::requirePolicy(f.graph);
-    const auto inspection = node::inspect(f.graph);
-    require(inspection.errors.empty() && inspection.nodes.size() == (fail ? 2 : 3),
-        "flatten did not publish qualified inventory at its return boundary");
-    for (const auto& record : inspection.nodes) {
-        const auto identity = node::parseKey(record.key);
-        require(record.roots.size() == 1 && identity.instancePath.back() == "local" &&
-                identity.fieldPath == std::vector<std::string>{"field"},
-            "flatten changed the source-local path, field, or root mapping");
-    }
-    node::recordRetention(f.graph);
-    const auto census = std::get<std::vector<std::string>>(*f.graph.metadata("firrtl.nodeRetention"));
-    require(std::find(census.begin(), census.end(), "missing=0") != census.end() &&
-            std::find(census.begin(), census.end(), fail ? "dead=2" : "dead=3") != census.end(),
-        "flatten returned before publishing imported tombstones");
-    if (!fail) {
-        require(f.design.graphs().size() == 1, "flatten kept source graphs instead of testing batch ownership");
-        valid(f.design); auto loaded = roundTrip(f.design); valid(loaded);
-        auto& restored = *loaded.findGraph("top"); node::recordRetention(restored);
-        sameInventory(restored, f.graph);
-        require(restored.metadata("firrtl.nodeRetention") == f.graph.metadata("firrtl.nodeRetention"),
-            "flattened inventory census changed across JSON");
-        run(loaded, std::make_unique<tx::GrhVerifyPass>());
-    }
-}
 }
 
 int main() {
-    try { canonicalValidationEquivalence(); identityAndPersistence(); mergeAndRemap(); invalidMetadata(); retentionEquivalence(); executionClones(); orphanLiteralProvenance(); multipleResults(); boundedHints(); deadInventory(); qualificationContext(); keyInterner(); copyQualifiedAcrossGraphs(); inventoryImportBatch(); inventoryImportBoundaries(); flattenedInventory(false); flattenedInventory(true); }
+    try { canonicalValidationEquivalence(); identityAndPersistence(); mergeAndRemap(); invalidMetadata(); retentionEquivalence(); executionClones(); orphanLiteralProvenance(); multipleResults(); boundedHints(); deadInventory(); qualificationContext(); keyInterner(); copyQualifiedAcrossGraphs(); inventoryImportBatch(); inventoryImportBoundaries(); }
     catch (const std::exception& error) { std::cerr << "[firrtl-node-attributes] " << error.what() << '\n'; return 1; }
     return 0;
 }

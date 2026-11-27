@@ -7,14 +7,13 @@ namespace wolvrix::lib::transform::grhsim {
 
 struct GrhToGrhsimOptions {
     std::string top;
-    grh::LogicDomain logicDomain = grh::LogicDomain::TwoState;
+    core::LogicDomain logicDomain = core::LogicDomain::TwoState;
 };
 
-class GrhToGrhsimPass final : public Pass {
+class GrhToGrhsimPass final : public core::Pass {
 public:
     explicit GrhToGrhsimPass(GrhToGrhsimOptions options = {});
-    PassResult run() override;
-    bool supportsDialect(std::string_view dialect) const noexcept override;
+    core::PassResult run() override;
 
 private:
     GrhToGrhsimOptions options_;

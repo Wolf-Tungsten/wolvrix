@@ -1,19 +1,21 @@
 #ifndef WOLVRIX_COMB_ARRAY_UPDATE_HPP
 #define WOLVRIX_COMB_ARRAY_UPDATE_HPP
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 
 #include <iterator>
 
 namespace slang { class SVInt; }
 
-namespace wolvrix::lib::grh {
+namespace wolvrix::lib::dialect::grh {
 
 struct CombArrayUpdateEntry {
-    ValueId enable;
-    std::span<const ValueId> indices;
-    ValueId data;
+    core::ValueId enable;
+    std::span<const core::ValueId> indices;
+    core::ValueId data;
 };
+
+core::ValueId createCombArrayUpdate(core::Graph& graph, core::ValueId base, std::span<const CombArrayUpdateEntry> updates);
 
 // Borrowed spans remain valid only until the graph's operands/attrs are changed.
 // Layout is checked once; traversal never rescans preceding groups.
@@ -39,25 +41,25 @@ public:
         std::size_t offset_;
     };
 
-    CombArrayUpdateView(const Graph& graph, OperationId operation);
-    ValueId base() const { return operands_.front(); }
+    CombArrayUpdateView(const core::Graph& graph, core::OperationId operation);
+    core::ValueId base() const { return operands_.front(); }
     std::size_t size() const { return counts_.size(); }
     Iterator begin() const { return Iterator(this, 0, 1); }
     Iterator end() const { return Iterator(this, counts_.size(), operands_.size()); }
 
 private:
-    std::span<const ValueId> operands_;
+    std::span<const core::ValueId> operands_;
     std::span<const int64_t> counts_;
 };
 
 // Returns a diagnostic for malformed layout or a full type contract violation.
-std::string verifyCombArrayUpdate(const Graph& graph, OperationId operation);
+std::string verifyCombArrayUpdate(const core::Graph& graph, core::OperationId operation);
 
 // Compiler/reference evaluation, not a generated simulator runtime helper.
 // Values follow the operation's complete operand order and exact bit widths.
-slang::SVInt evaluateCombArrayUpdate(const Graph& graph, OperationId operation,
+slang::SVInt evaluateCombArrayUpdate(const core::Graph& graph, core::OperationId operation,
                                std::span<const slang::SVInt> values);
 
-} // namespace wolvrix::lib::grh
+} // namespace wolvrix::lib::dialect::grh
 
 #endif

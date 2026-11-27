@@ -49,16 +49,16 @@ uses connected types; `asReset` creates a neutral inference boundary.
 
 | FIRRTL operation | GRH mapping |
 | --- | --- |
-| `add` / `sub` | Extend both operands to `max(widths)+1`, then `kAdd` / `kSub` |
-| `mul` | `kMul` with original operand widths and a sum-width result |
+| `add` / `sub` | Extend both operands to `max(widths)+1`, then `grh.add` / `grh.sub` |
+| `mul` | `grh.mul` with original operand widths and a sum-width result |
 | `div` / `rem` | Align signedness and sufficient operand widths, compute, then adapt to numerator width (+1 for signed div) / minimum input width |
 | Comparisons | Extend operands using their signedness; produce UInt<1> |
 | `and/or/xor/not` | Extend as needed; reinterpret the result as UInt, including SInt inputs |
 | `pad/cvt/neg`, casts | Explicit concatenation, sign replication, slices and equal-width assign views |
-| Shifts | Explicit result sizing, `kShl/kLShr/kAShr`, or static slices |
+| Shifts | Explicit result sizing, `grh.shl/grh.lShr/grh.aShr`, or static slices |
 | `cat/bits/head/tail` | Explicit bit layout through concat or slices |
-| Reductions | `kReduceAnd/kReduceOr/kReduceXor`; zero-width identities are 1/0/0 |
-| `mux` | Per-field width adaptation followed by shaped `kMux` |
+| Reductions | `grh.reduceAnd/grh.reduceOr/grh.reduceXor`; zero-width identities are 1/0/0 |
+| `mux` | Per-field width adaptation followed by shaped `grh.mux` |
 
 Primitive argument types follow the pinned FIRRTL 6 specification. In particular,
 `cat` accepts zero or more homogeneous UInt or SInt arguments. Primitive operands
@@ -97,12 +97,12 @@ have the same geometry. GRH array element zero occupies the least significant
 bits; `cat(packet[2].data[1], ..., packet[0].data[0])` gives the explicit packed
 data image. Bundle declaration order does not silently become an SV packed layout.
 
-`packet[i].data[j]` uses `kSliceArray(base,i,j)`: operand zero is the flattened
+`packet[i].data[j]` uses `grh.sliceArray(base,i,j)`: operand zero is the flattened
 data leaf, subsequent operands are indices in source order, and the result has
 the suffix shape after consuming those indices. A dynamic dimension contributes
-an unsigned `kLt(index,extent)` bounds check; the extent is represented at a width
+an unsigned `grh.lt(index,extent)` bounds check; the extent is represented at a width
 that cannot truncate it. Multiple dynamic dimensions combine their checks with
-`kAnd`. The read then uses `kMux [inBounds, selected, invalid]`: operand zero is
+`grh.bitAnd`. The read then uses `grh.mux [inBounds, selected, invalid]`: operand zero is
 the one-bit condition, operand one is the selected array value, and operand two
 is the invalid value of the same width and suffix shape. Invalid means X under
 `FirrtlInvalidPolicy::Unknown` and zero under `Zero`.
@@ -121,13 +121,13 @@ the final FIRRTL suffix is the outer dimension. With `input i : UInt<2>`:
 
 | FIRRTL expression | Result | Lowered read, omitting assign views |
 | --- | --- | --- |
-| `a[1][2]` | Width 4, scalar | `kSliceArray [a,1,2]`, no bounds check |
+| `a[1][2]` | Width 4, scalar | `grh.sliceArray [a,1,2]`, no bounds check |
 | `a[i]` | Width 12, shape `[3]` | Select row `i`, guarded by `i < 2` |
-| `a[i][UInt<2>(2)]` | Width 4, scalar | `kSliceArray [a,i,2]`, guarded only by `i < 2` |
+| `a[i][UInt<2>(2)]` | Width 4, scalar | `grh.sliceArray [a,i,2]`, guarded only by `i < 2` |
 | `a[i][UInt<2>(3)]` | Width 4, scalar | Invalid constant; no array slice |
 
 The operation count scales with rank, independently of the number of slots.
-Width adaptation of whole arrays uses element slices and `kArrayCreate` when
+Width adaptation of whole arrays uses element slices and `grh.arrayCreate` when
 element widths differ.
 
 Connects first form ordered connection intents. Bundle flips reverse the
@@ -143,10 +143,8 @@ guard dependencies. For example, `when c: connect x, a; connect y, b` gives both
 Nodes the shared guard operations. Register-update consumers are the next-state
 Nodes. Membership may overlap; the shared IR operations still execute once.
 
-`firrtl.guardSemanticPolicy="consumer-nodes-v2"` records this policy. A `when`
-occurrence does not create a separate `when@...` Node. Its internal guard
-calculation belongs to its consumers. A real FIRRTL declaration named `guard_N`
-remains an ordinary named Node.
+A `when` guard calculation belongs to its consumers. A FIRRTL declaration
+named `guard_N` remains an ordinary named Node.
 
 For combinational partial writes with static indices, the frontend splices the
 updated slice between the unchanged high and low slices. A conditional static
@@ -165,7 +163,7 @@ A range crossing several pieces concatenates only those pieces. The updated
 whole driver is still materialized after the splice.
 
 Once a combinational driver receives a dynamic indexed write, subsequent
-connections accumulate into a single pure `kCombArrayUpdate`. Its operands are
+connections accumulate into a single pure `grh.combArrayUpdate`. Its operands are
 `[base, enable0, indices0..., data0, enable1, indices1..., data1, ...]`, with
 `indexCounts:int[]` recording each group's index count. A group consumes the
 array's outer shape prefix: complete indexing updates one leaf; partial
@@ -178,7 +176,7 @@ Connection intents accumulate linearly outside the graph and publish once
 after all connections have been lowered. Source expressions continue to read
 the declaration's final value, not the temporary accumulator, so early textual
 wire reads do not observe partial results. Each group retains its full-width
-unsigned index operands and its original guard. `kCombArrayUpdate` defines bounds
+unsigned index operands and its original guard. `grh.combArrayUpdate` defines bounds
 and four-state selection directly; lowering no longer creates row-major
 multiply/add addressing or full-array shift/mask/merge operations for dynamic
 data updates. This avoids per-slot equality/Mux expansion and preserves the
@@ -205,7 +203,7 @@ indices `[i,2]` and data width 4; the 24-bit result updates exactly that cell
 when `i < 2`. The final OOB connect changes nothing. Ordinary wire/output
 connections create no coverage-mask value. CHIRRTL mport connects additionally
 accumulate a bit mask of written portions. Dynamic mport data and mask use
-independent `kCombArrayUpdate` operations with the same groups and guards; each mask
+independent `grh.combArrayUpdate` operations with the same groups and guards; each mask
 group writes an all-ones value of its addressed subarray type. Thus overlapping
 data writes preserve priority while coverage remains accumulated. The mask
 feeds the real memory writer, whose port, event and ordering semantics remain
@@ -244,11 +242,11 @@ The selected invalid-value policy applies where lowering still needs a concrete
 fallback, including fully invalid connections, out-of-bounds reads and division
 by zero. `FirrtlInvalidPolicy::Unknown` yields X and `Zero` yields zero. The graph
 records `firrtl.invalidPolicy` along with the source unit and language version.
-The existing `grh-to-grhsim` pass performs the later TwoState projection. Compare
+The existing `grhsim-dialect-translate` pass performs the later TwoState projection. Compare
 SV and FIRRTL simulation with a fixed, recorded invalid-value policy.
 
-With `nodeAnnotations` enabled, normal lowering publishes one SemanticTree
-(`firrtl.semanticNodePolicy="leaf-op-members-v1"`). Internal entries are Paths;
+With `nodeAnnotations` enabled, lowering records `firrtl.nodeAnnotations=true`
+and publishes one SemanticTree. Internal entries are Paths;
 every named Node is a leaf containing actual GRH operation references and any
 necessary actual ValueId anchors. All Nodes use the same structure. Type, shape,
 state, event and expression semantics are read from the referenced IR. The old
@@ -295,7 +293,7 @@ flatten does not duplicate parent placeholders and child port Nodes. Internal
 SV operations without a SemanticTree receive no FIRRTL membership merely because
 they implement a FIRRTL external port.
 
-JSON v5 stores explicit Path/Node IDs and actual `ops`/`anchors` references.
+Wolvrix IR JSON stores explicit Path/Node IDs and actual `ops`/`anchors` references.
 Ordinary export needs no reconstruction script. `make test_f28_semantic_tree`
 checks core lifecycle, ingest, XMR, both flatten paths, empty endpoints, shared
 membership and JSON roundtrip. Later passes whose Node evolution has not been

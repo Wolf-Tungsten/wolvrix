@@ -1,5 +1,5 @@
-#ifndef WOLVRIX_GRH_HPP
-#define WOLVRIX_GRH_HPP
+#ifndef WOLVRIX_CORE_WOLVRIX_HPP
+#define WOLVRIX_CORE_WOLVRIX_HPP
 
 #include "core/detail/string_pool.hpp"
 
@@ -33,71 +33,9 @@ namespace slang {
 class JsonWriter;
 }
 
-namespace wolvrix::lib::grh {
+namespace wolvrix::lib::core {
 
-enum class OperationKind {
-    kConstant,
-    kAdd,
-    kSub,
-    kMul,
-    kDiv,
-    kMod,
-    kEq,
-    kNe,
-    kCaseEq,
-    kCaseNe,
-    kWildcardEq,
-    kWildcardNe,
-    kLt,
-    kLe,
-    kGt,
-    kGe,
-    kAnd,
-    kOr,
-    kXor,
-    kXnor,
-    kNot,
-    kLogicAnd,
-    kLogicOr,
-    kLogicNot,
-    kReduceAnd,
-    kReduceOr,
-    kReduceXor,
-    kReduceNor,
-    kReduceNand,
-    kReduceXnor,
-    kShl,
-    kLShr,
-    kAShr,
-    kMux,
-    kAssign,
-    kConcat,
-    kArrayCreate,
-    kReplicate,
-    kSliceStatic,
-    kSliceDynamic,
-    kSliceArray,
-    kLatch,
-    kLatchReadPort,
-    kLatchWritePort,
-    kRegister,
-    kRegisterReadPort,
-    kRegisterReadArrayPort,
-    kRegisterWritePort,
-    kRegisterWriteMaskPort,
-    kRegisterWriteArrayPort,
-    kRegisterWriteArrayMaskPort,
-    kRegisterFillPort,
-    kInstance,
-    kBlackbox,
-    kSystemFunction,
-    kSystemTask,
-    kDpicImport,
-    kDpicCall,
-    kXMRRead,
-    kXMRWrite,
-    kCombArrayUpdate
-};
+enum class OperationKind : uint32_t {};
 
 std::string_view toString(OperationKind kind) noexcept;
 std::optional<OperationKind> parseOperationKind(std::string_view text) noexcept;
@@ -131,8 +69,6 @@ struct LogicalType {
     LogicalType normalized() const;
     friend bool operator==(const LogicalType&, const LogicalType&) = default;
 };
-
-struct CombArrayUpdateEntry;
 
 using AttributeValue = std::variant<
     bool,
@@ -175,29 +111,6 @@ struct SrcLocView
 };
 
 using DebugInfo = SrcLoc;
-
-[[nodiscard]] bool attributeValueIsJsonSerializable(const AttributeValue &value);
-
-// Optional low-overhead counters for the F17 storage baseline. Counters are
-// disabled by default and become active when WOLVRIX_GRH_PROFILE=1 (or when
-// explicitly enabled by a profiling harness). They are process-wide because
-// graph construction may be distributed across worker threads.
-struct GraphProfileStats {
-    uint64_t symbolInserts = 0;
-    uint64_t attributeWrites = 0;
-    uint64_t attributeBytes = 0;
-    uint64_t srcLocWrites = 0;
-    uint64_t srcLocBytes = 0;
-    uint64_t valueAllocations = 0;
-    uint64_t operationAllocations = 0;
-    uint64_t freezeCount = 0;
-    uint64_t thawCount = 0;
-};
-
-[[nodiscard]] bool graphProfileEnabled() noexcept;
-void setGraphProfileEnabled(bool enabled) noexcept;
-void resetGraphProfileStats() noexcept;
-[[nodiscard]] GraphProfileStats graphProfileStats() noexcept;
 
 class Graph;
 
@@ -362,7 +275,7 @@ enum class SemanticLivenessRootKind : uint8_t {
 struct SemanticLivenessRoot {
     SemanticLivenessRootKind kind;
     uint32_t entity = 0, generation = 0;
-    OperationKind operationKind = OperationKind::kConstant;
+    OperationKind operationKind{};
     uint32_t identity = 0, identityGeneration = 0;
     std::string_view storageSymbol;
     std::optional<uint32_t> clockOperand;
@@ -960,10 +873,8 @@ public:
     bool removeInoutPort(std::string_view name);
     void setAttr(OperationId op, std::string_view key, AttributeValue value);
     void setAttrView(OperationId op, std::string_view key, AttrValueView value);
-    // Write canonical FIRRTL node attributes, replacing existing keys while
-    // preserving their deterministic ordering.
-    void setCanonicalNodeAttrs(OperationId op, std::string_view canonicalKey,
-                               bool root = false, int64_t rootResult = 0);
+    void setSingletonStringListAttr(OperationId op, std::string_view key, std::string_view value);
+    void setSingletonIntListAttr(OperationId op, std::string_view key, int64_t value);
     void setOpKind(OperationId op, OperationKind kind);
     bool eraseAttr(OperationId op, std::string_view key);
     void setValueSrcLoc(ValueId value, SrcLoc loc);
@@ -1166,7 +1077,7 @@ private:
         }
         OperationRow at(std::size_t index) const { if (index >= size()) throw std::out_of_range("graph column index"); return (*this)[index]; }
         OperationRow emplace_back() {
-            kind_.emplace_back(OperationKind::kConstant);
+            kind_.emplace_back(OperationKind{});
             symbol_.emplace_back();
             operands_.emplace_back(pools_->operands);
             operandUseIndices_.emplace_back(pools_->operandUseIndices);
@@ -1303,28 +1214,6 @@ private:
     std::vector<AttrKV> attrs_;
     std::optional<SrcLoc> srcLoc_;
 };
-
-// Register port-family helpers (see docs/grh/grh-ir.md "Registers").
-//
-// `isRegisterReadPortKind` covers kRegisterReadPort (whole read) and
-// kRegisterReadArrayPort (indexed read). `isRegisterWritePortKind` covers
-// kRegisterWritePort / kRegisterWriteMaskPort / kRegisterWriteArrayPort /
-// kRegisterWriteArrayMaskPort / kRegisterFillPort.
-[[nodiscard]] bool isRegisterReadPortKind(OperationKind kind) noexcept;
-[[nodiscard]] bool isRegisterWritePortKind(OperationKind kind) noexcept;
-// Operand index where the event operands of a write-port op begin. Event
-// operands always trail and correspond one-to-one to the `eventEdge` attr;
-// for the array write ports the index count varies with partial indexing, so
-// the boundary is recovered from the eventEdge count (it is not derivable
-// from the declaration rank alone). Fixed-header kinds return their constant
-// header size. Returns nullopt for non-write-port kinds and for malformed
-// array write ports (missing eventEdge attr or too few operands).
-[[nodiscard]] std::optional<std::size_t> firstEventOperandIndex(const Operation &op);
-[[nodiscard]] std::optional<std::size_t> firstEventOperandIndex(const Graph &graph, OperationId op);
-// Number of index operands of an array port op (kRegisterReadArrayPort /
-// kRegisterWriteArrayPort / kRegisterWriteArrayMaskPort); nullopt otherwise.
-[[nodiscard]] std::optional<std::size_t> arrayPortIndexCount(const Operation &op);
-[[nodiscard]] std::optional<std::size_t> arrayPortIndexCount(const Graph &graph, OperationId op);
 
 class Design;
 namespace detail { class BlockExecutor; }
@@ -1558,6 +1447,7 @@ public:
                                              bool preserveBoundaryUses = false);
     void replaceSemanticBindingsForValue(ValueId value, std::span<const SemanticBinding> bindings);
     void replaceSemanticBindingsForNode(SemanticId node, std::span<const SemanticBinding> bindings);
+    std::vector<SemanticBinding> semanticBindingsForOperation(OperationId operation) const;
     std::vector<SemanticBinding> semanticBindingsForValue(ValueId value) const;
     std::vector<SemanticBinding> semanticBindingsForNode(SemanticId node) const;
     // Native, nonserialized transformation geometry, also available without trace.
@@ -1604,7 +1494,6 @@ public:
     OperationId createOperation(OperationKind kind, SymbolId symbol);
     OperationId createOperation(OperationKind kind);
     OperationId createTemporaryOperation(OperationKind kind);
-    void assignWriterOrder(OperationId op, std::string_view symbol);
 
     // Stable, generated names for diagnostics and serialization.  A valid
     // symbol returns its text; an invalid symbol gets a deterministic name
@@ -1612,11 +1501,8 @@ public:
     std::string valueDisplayName(ValueId value) const;
     std::string operationDisplayName(OperationId op) const;
     // Materialize all temporary entities for a consumer whose ABI uses symbol
-    // text as identity (for example GrhSIM IR).
+    // text as identity.
     void materializeInternalSymbols();
-    // result[i] = elements[i]; adds an outer dimension, including N=1.
-    ValueId createArray(std::span<const ValueId> elements);
-    ValueId createCombArrayUpdate(ValueId base, std::span<const CombArrayUpdateEntry> updates);
 
     ValueId findValue(SymbolId symbol) const noexcept;
     OperationId findOperation(SymbolId symbol) const noexcept;
@@ -1693,13 +1579,6 @@ public:
     // transfer complete Node anchors and bindings explicitly after reassembly.
     void replaceImplementationResult(OperationId op, std::size_t index, ValueId value);
 
-    // Aliases `from`'s uses to `to` with type honesty: identical types alias
-    // directly; otherwise a kAssign view typed like `from` is inserted so the
-    // (bit-identical) retype stays explicit. Returns the value actually aliased
-    // in place of `from`. Width-mismatched or invalid pairs throw via the
-    // underlying replaceAllUses / view construction.
-    ValueId replaceAllUsesWithView(ValueId from, ValueId to);
-
     bool eraseOperand(OperationId op, std::size_t index);
     bool eraseResult(OperationId op, std::size_t index);
     bool eraseOp(OperationId op);
@@ -1709,9 +1588,8 @@ public:
     bool eraseValueUnchecked(ValueId value);
     void setAttr(OperationId op, std::string_view key, AttributeValue value);
     void setAttrView(OperationId op, std::string_view key, AttrValueView value);
-    // See GraphStore::setCanonicalNodeAttrs.
-    void setCanonicalNodeAttrs(OperationId op, std::string_view canonicalKey,
-                               bool root = false, int64_t rootResult = 0);
+    void setSingletonStringListAttr(OperationId op, std::string_view key, std::string_view value);
+    void setSingletonIntListAttr(OperationId op, std::string_view key, int64_t value);
     void setOpKind(OperationId op, OperationKind kind);
     bool eraseAttr(OperationId op, std::string_view key);
     void setValueSrcLoc(ValueId value, SrcLoc loc);
@@ -1868,8 +1746,6 @@ private:
     std::unordered_map<uint32_t, std::size_t> declaredSymbolSlots_;
     std::vector<GenerateGroup> generateGroups_;
     std::unordered_map<uint32_t, std::vector<std::size_t>> generateGroupsBySymbol_;
-    std::unordered_map<std::string, int64_t> nextWriterOrders_;
-    bool writerOrdersInitialized_ = false;
     uint32_t nextInternalOpSym_ = 0;
     uint32_t nextInternalValSym_ = 0;
 };
@@ -1960,6 +1836,6 @@ private:
     std::unordered_set<uint32_t> declaredSymbolSet_;
 };
 
-} // namespace wolvrix::lib::grh
+} // namespace wolvrix::lib::core
 
-#endif // WOLVRIX_GRH_HPP
+#endif // WOLVRIX_CORE_WOLVRIX_HPP

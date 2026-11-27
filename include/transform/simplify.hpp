@@ -14,13 +14,13 @@ namespace wolvrix::lib::transform
         ConstantFoldOptions::Semantics semantics = ConstantFoldOptions::Semantics::FourState;
     };
 
-    class SimplifyPass : public Pass
+    class SimplifyPass : public core::Pass
     {
     public:
         SimplifyPass();
         explicit SimplifyPass(SimplifyOptions options);
 
-        PassResult run() override;
+        core::PassResult run() override;
 
     private:
         SimplifyOptions options_;

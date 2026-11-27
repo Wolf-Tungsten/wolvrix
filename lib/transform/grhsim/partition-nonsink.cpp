@@ -1,4 +1,6 @@
 #include "transform/grhsim/partition-nonsink.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include "partition-internal.hpp"
 
@@ -15,7 +17,7 @@
 
 namespace wolvrix::lib::transform::grhsim {
 namespace {
-using namespace grh;
+using namespace core;
 using namespace detail;
 using Clusters = std::vector<std::vector<uint32_t>>;
 constexpr uint32_t absent = UINT32_MAX;
@@ -58,8 +60,8 @@ uint64_t work(const Graph& graph, OperationId op) {
     for (const auto value : graph.opResults(op))
         if (graph.valueType(value) == ValueType::Logic) words = std::max(words, (uint64_t(graph.valueWidth(value)) + 63) / 64);
     const auto kind = graph.opKind(op);
-    if (kind == OperationKind::kMul || kind == OperationKind::kDiv || kind == OperationKind::kMod) words *= 4;
-    if (kind == kDpiCall || (kind == kSystemFunction && operationEffect(graph, op) != OpEffect::Pure)) words *= 8;
+    if (kind == ::wolvrix::lib::dialect::grh::op::mul || kind == ::wolvrix::lib::dialect::grh::op::div || kind == ::wolvrix::lib::dialect::grh::op::mod) words *= 4;
+    if (kind == dialect::grhsim::op::dpiCall || (kind == dialect::grhsim::op::systemFunction && operationEffect(graph, op) != OpEffect::Pure)) words *= 8;
     return words;
 }
 
@@ -322,11 +324,23 @@ struct NodeAnalysis {
     uint64_t coveredOps = 0, coveredWork = 0, multiMember = 0, families = 0;
     uint64_t hintedNodes = 0, sharedNodes = 0, mffcNodes = 0, boundaryNodes = 0;
     uint64_t conflictGroups = 0, conflictOps = 0, boundaryHints = 0;
-    uint64_t semanticCoveredOps = 0, legacyCoveredOps = 0;
     uint64_t clockRoots = 0, clockOps = 0;
     uint64_t taskNodes = 0, taskArgs = 0, weightedTaskNodes = 0, clampedTaskNodes = 0;
     uint64_t totalCapacity = 0, maxTaskArgs = 0;
 };
+
+void collectSemanticMembers(const Graph& graph, const SemanticTree& tree, OperationId op,
+                            std::vector<SemanticId>& members) {
+    const auto append = [&](std::span<const SemanticId> ids) {
+        for (const auto id : ids) {
+            if (!tree.contains(id)) throw std::invalid_argument("partition has invalid SemanticTree Node ID");
+            members.push_back(id);
+        }
+    };
+    append(graph.opSemanticIds(op));
+    if (members.empty())
+        for (const auto value : graph.opResults(op)) append(graph.valueSemanticIds(value));
+}
 
 // Normalize source associations before constructing MFFCs. Identical sets of
 // source families share one owner; overlapping sets are separate shared nodes.
@@ -337,7 +351,7 @@ NodeAnalysis buildNodes(const Graph& graph, std::span<const OperationId> topo,
     std::unordered_map<OperationId, uint32_t, OperationIdHash> index;
     for (uint32_t i = 0; i < topo.size(); ++i) index.emplace(topo[i], i);
     std::unordered_set<ValueId, ValueIdHash> clockRoots;
-    for (const auto op : graph.operations()) if (graph.opKind(op) == kEdgeDetect) {
+    for (const auto op : graph.operations()) if (graph.opKind(op) == dialect::grhsim::op::edgeDetect) {
         for (const auto value : graph.opOperands(op)) clockRoots.insert(value);
         for (const auto value : graph.opResults(op)) clockRoots.insert(value);
     }
@@ -346,9 +360,8 @@ NodeAnalysis buildNodes(const Graph& graph, std::span<const OperationId> topo,
     // arcs constrain scheduling, but do not make an independent read a clock.
     std::vector<uint8_t> clockDomains(topo.size());
     std::vector<Edge> edges;
-    std::vector<std::vector<uint64_t>> members(topo.size());
-    std::set<uint64_t> families;
-    ingest::node::NodeKeyInterner legacyFamilies;
+    std::vector<std::vector<SemanticId>> members(topo.size());
+    std::set<SemanticId> families;
     const auto* semanticTree = graph.semanticTree();
     std::unordered_set<uint32_t> anchors;
     std::vector<bool> semanticAnchors(topo.size());
@@ -374,33 +387,11 @@ NodeAnalysis buildNodes(const Graph& graph, std::span<const OperationId> topo,
     for (uint32_t i = 0; i < topo.size(); ++i) {
         const auto op = topo[i];
         for (const auto value : graph.opResults(op)) clockDomains[i] |= clockRoots.contains(value);
-        if (attribute<int64_t>(graph, op, "grhsim.activity").value_or(0) < 0)
+        if (core::readAttribute<int64_t>(graph, op, "grhsim.activity").value_or(0) < 0)
             throw std::invalid_argument("Negative activity rate");
         boundary[i] = operationEffect(graph, op) != OpEffect::Pure ||
-            attribute<int64_t>(graph, op, "grhsim.effectOrder").has_value();
-        if (semanticTree) {
-            const auto addSemantic = [&](std::span<const SemanticId> ids) {
-                for (const auto id : ids) {
-                    if (!semanticTree->contains(id)) throw std::invalid_argument("partition has invalid SemanticTree Node ID");
-                    members[i].push_back(id);
-                }
-            };
-            addSemantic(graph.opSemanticIds(op));
-            if (members[i].empty())
-                for (const auto value : graph.opResults(op)) addSemantic(graph.valueSemanticIds(value));
-            if (!members[i].empty()) ++result.semanticCoveredOps;
-        }
-        // Legacy schema-v2 annotations remain readable for old checkpoints;
-        // SemanticTree associations take precedence for current FIRRTL input.
-        if (members[i].empty()) {
-            const auto attributes = ingest::node::read(graph, op);
-            for (const auto& encoded : attributes.members) {
-                auto identity = ingest::node::parseKey(encoded);
-                identity.fieldPath.clear();
-                members[i].push_back((uint64_t{1} << 32) | legacyFamilies.intern(ingest::node::key(identity)));
-            }
-            if (!members[i].empty()) ++result.legacyCoveredOps;
-        }
+            core::readAttribute<int64_t>(graph, op, "grhsim.effectOrder").has_value();
+        if (semanticTree) collectSemanticMembers(graph, *semanticTree, op, members[i]);
         std::sort(members[i].begin(), members[i].end());
         members[i].erase(std::unique(members[i].begin(), members[i].end()), members[i].end());
         if (!members[i].empty()) {
@@ -414,7 +405,7 @@ NodeAnalysis buildNodes(const Graph& graph, std::span<const OperationId> topo,
             const auto producer = graph.valueDef(input);
             const auto found = index.find(producer);
             clockDomains[i] |= clockRoots.contains(input) || (found != index.end() && clockDomains[found->second]);
-            const auto rate = producer ? attribute<int64_t>(graph, producer, "grhsim.activity").value_or(1) : 1;
+            const auto rate = producer ? core::readAttribute<int64_t>(graph, producer, "grhsim.activity").value_or(1) : 1;
             if (rate < 0) throw std::invalid_argument("Negative activity rate");
             edges.push_back({found == index.end() ? absent : found->second, i, input,
                 uint64_t(std::max<int64_t>(1, rate)), valueBytes(graph, input)});
@@ -424,14 +415,14 @@ NodeAnalysis buildNodes(const Graph& graph, std::span<const OperationId> topo,
     result.families = families.size();
     std::map<int64_t, uint32_t> effects;
     for (uint32_t i = 0; i < topo.size(); ++i)
-        if (const auto order = attribute<int64_t>(graph, topo[i], "grhsim.effectOrder")) effects.emplace(*order, i);
+        if (const auto order = core::readAttribute<int64_t>(graph, topo[i], "grhsim.effectOrder")) effects.emplace(*order, i);
     uint32_t previous = absent;
     for (const auto& [order, op] : effects) {
         if (previous != absent) edges.push_back({previous, op, {}});
         previous = op;
     }
     Clusters candidates;
-    std::array<std::map<std::vector<uint64_t>, uint32_t>, 2> associated;
+    std::array<std::map<std::vector<SemanticId>, uint32_t>, 2> associated;
     for (uint32_t i = 0; i < topo.size(); ++i) {
         uint32_t group = candidates.size();
         if (!members[i].empty()) {
@@ -515,11 +506,11 @@ NodeAnalysis buildNodes(const Graph& graph, std::span<const OperationId> topo,
     for (const auto& node : result.nodes) {
         uint64_t taskArgs = 0;
         bool hasTask = false;
-        for (const auto op : node) if (graph.opKind(op) == kSystemTask) {
+        for (const auto op : node) if (graph.opKind(op) == dialect::grhsim::op::systemTask) {
             const auto operands = graph.opOperands(op);
             if (operands.size() < 2) throw std::invalid_argument("System task requires fire and enable operands");
             taskArgs = addCost(taskArgs, operands.size() - 2);
-            if (graph.opAttrRange(op).find(kLiteralFormat)) taskArgs = addCost(taskArgs, 1);
+            if (graph.opAttrRange(op).find(dialect::grhsim::kLiteralFormat)) taskArgs = addCost(taskArgs, 1);
             hasTask = true;
         }
         const auto capacity = std::max<uint64_t>(1, taskArgs / 16 + (taskArgs % 16 != 0));
@@ -541,10 +532,10 @@ NodeAnalysis buildNodes(const Graph& graph, std::span<const OperationId> topo,
 }
 
 std::string config(const PartitionNonsinkOptions& options) {
-    return "v6/" + std::to_string(options.maxSupernodeNodes) + "/" + std::to_string(options.segmentPenalty) + "/" +
+    return std::to_string(options.maxSupernodeNodes) + "/" + std::to_string(options.segmentPenalty) + "/" +
         std::to_string(options.semanticNodes) + "/" + std::to_string(options.cloneShared) + "/" +
         std::to_string(options.cloneMaxFanout) + "/" + std::to_string(options.maxClones) + "/" +
-        std::to_string(options.cloneLossyCompare) + "/" + options.firrtlNodes + "/" + options.costModel + "/semantic-tree-mffc-clock-task-v1";
+        std::to_string(options.cloneLossyCompare) + "/" + options.firrtlNodes + "/" + options.costModel;
 }
 
 struct CloneStats { uint64_t count = 0, work = 0, costRejected = 0, clockRejected = 0; };
@@ -569,15 +560,15 @@ CloneStats cloneBoundaries(Graph& graph, const PartitionNonsinkOptions& options,
         const std::vector<ValueId> args(graph.opOperands(op).begin(), graph.opOperands(op).end());
         const auto kind = graph.opKind(op);
         ValueId varying;
-        if ((kind == OperationKind::kNot || kind == OperationKind::kLogicNot || kind == OperationKind::kAssign) && args.size() == 1 && graph.sameValueType(result, args[0])) varying = args[0];
+        if ((kind == ::wolvrix::lib::dialect::grh::op::bitNot || kind == ::wolvrix::lib::dialect::grh::op::logicNot || kind == ::wolvrix::lib::dialect::grh::op::assign) && args.size() == 1 && graph.sameValueType(result, args[0])) varying = args[0];
         const auto scalar = [&](ValueId input) {
             const auto inputType = graph.valueLogicalType(input);
             return inputType.kind == ValueType::Logic && inputType.domain == LogicDomain::TwoState &&
                 inputType.shape.empty() && inputType.width <= 64;
         };
-        const bool bijection = (kind == OperationKind::kXor || kind == OperationKind::kAdd || kind == OperationKind::kSub) &&
+        const bool bijection = (kind == ::wolvrix::lib::dialect::grh::op::bitXor || kind == ::wolvrix::lib::dialect::grh::op::add || kind == ::wolvrix::lib::dialect::grh::op::sub) &&
             args.size() == 2 && graph.sameValueType(result, args[0]) && graph.sameValueType(result, args[1]);
-        const bool comparison = options.cloneLossyCompare && (kind == OperationKind::kEq || kind == OperationKind::kNe) &&
+        const bool comparison = options.cloneLossyCompare && (kind == ::wolvrix::lib::dialect::grh::op::eq || kind == ::wolvrix::lib::dialect::grh::op::ne) &&
             args.size() == 2 && scalar(args[0]) && scalar(args[1]);
         if (bijection || comparison) {
             const bool left = constantBits(graph, args[0]).has_value(), right = constantBits(graph, args[1]).has_value();
@@ -585,7 +576,7 @@ CloneStats cloneBoundaries(Graph& graph, const PartitionNonsinkOptions& options,
         }
         if (!varying) continue;
         const auto producer = graph.valueDef(varying);
-        if (producer && !boundaries.contains(varying) && !isRegisterReadPortKind(graph.opKind(producer)) && graph.opKind(producer) != OperationKind::kLatchReadPort) continue;
+        if (producer && !boundaries.contains(varying) && !::wolvrix::lib::dialect::grh::isRegisterReadPortKind(graph.opKind(producer)) && graph.opKind(producer) != ::wolvrix::lib::dialect::grh::op::latchReadPort) continue;
         std::map<Owner, std::vector<ValueUser>> destinations;
         for (const auto& user : graph.valueUsers(result)) {
             const auto& path = ownerView(graph, user.operation);
@@ -606,7 +597,7 @@ CloneStats cloneBoundaries(Graph& graph, const PartitionNonsinkOptions& options,
             uint64_t extra = work(graph, op);
             for (const auto input : args) {
                 const auto constant = graph.valueDef(input);
-                if (constant && graph.opKind(constant) == OperationKind::kConstant && !sameOwner(ownerView(graph, constant), path) &&
+                if (constant && graph.opKind(constant) == ::wolvrix::lib::dialect::grh::op::constant && !sameOwner(ownerView(graph, constant), path) &&
                     constants.insert(constant.index).second) extra += work(graph, constant);
             }
             // The input must already reach this execution owner. Then copying a
@@ -628,14 +619,14 @@ CloneStats cloneBoundaries(Graph& graph, const PartitionNonsinkOptions& options,
             std::vector<ValueId> inputs(args.begin(), args.end());
             for (auto& input : inputs) {
                 const auto constant = graph.valueDef(input);
-                if (constant && graph.opKind(constant) == OperationKind::kConstant && !sameOwner(ownerView(graph, constant), path)) {
+                if (constant && graph.opKind(constant) == ::wolvrix::lib::dialect::grh::op::constant && !sameOwner(ownerView(graph, constant), path)) {
                     const auto copy = cloneOperation(graph, constant, {}, path);
                     input = graph.opResults(copy)[0];
                 }
             }
             const auto clone = cloneOperation(graph, op, inputs, path);
             const auto copied = graph.opResults(clone)[0];
-            for (const auto& use : users) graph.replaceOperand(use.operation, use.operandIndex, copied);
+            for (const auto& use : users) rewirePartitionOperand(graph, use.operation, use.operandIndex, copied);
             ++stats.count; stats.work += extra;
         }
     }
@@ -644,12 +635,10 @@ CloneStats cloneBoundaries(Graph& graph, const PartitionNonsinkOptions& options,
 }
 
 PartitionNonsinkPass::PartitionNonsinkPass(PartitionNonsinkOptions options)
-    : Pass("grhsim-partition-nonsink", "grhsim-partition-nonsink", "Partition nonsink activity on GRH"), options_(std::move(options)) {}
+    : core::Pass("partition-nonsink", "partition-nonsink", "Partition nonsink activity on GRH"), options_(std::move(options)) {}
 
-bool PartitionNonsinkPass::supportsDialect(std::string_view dialect) const noexcept { return supports(dialect); }
-
-PassResult PartitionNonsinkPass::run() {
-    PassResult result;
+core::PassResult PartitionNonsinkPass::run() {
+    core::PassResult result;
     Graph* graph = nullptr;
     const bool phaseTiming = std::getenv("WOLVRIX_SIMPLIFY_PHASE_TIMING") != nullptr;
     const auto timingStart = std::chrono::steady_clock::now();
@@ -665,7 +654,7 @@ PassResult PartitionNonsinkPass::run() {
             if (line.starts_with("VmRSS:")) rssKiB = std::strtoull(line.c_str() + 6, nullptr, 10);
             else if (line.starts_with("VmHWM:")) peakRssKiB = std::strtoull(line.c_str() + 6, nullptr, 10);
         }
-        std::fprintf(stderr, "[grhsim-partition-nonsink-phase] phase=%s elapsed_ms=%lld total_ms=%lld rss_kib=%llu peak_rss_kib=%llu operations=%zu values=%zu\n",
+        std::fprintf(stderr, "[partition-nonsink-phase] phase=%s elapsed_ms=%lld total_ms=%lld rss_kib=%llu peak_rss_kib=%llu operations=%zu values=%zu\n",
             name, static_cast<long long>(elapsed), static_cast<long long>(total),
             static_cast<unsigned long long>(rssKiB), static_cast<unsigned long long>(peakRssKiB),
             graph ? graph->operations().size() : 0, graph ? graph->values().size() : 0);
@@ -675,13 +664,13 @@ PassResult PartitionNonsinkPass::run() {
         if (!options_.maxSupernodeNodes || !options_.cloneMaxFanout)
             throw std::invalid_argument("Node capacity/fanout limits must be positive");
         graph = &partitionGraph(design(), options_.top);
-        ingest::node::requirePolicy(*graph);
         if (options_.firrtlNodes != "off" && options_.firrtlNodes != "prefer" && options_.firrtlNodes != "auto")
             throw std::invalid_argument("firrtl-nodes must be off, prefer or auto");
         if (options_.costModel != "legacy" && options_.costModel != "bytes")
             throw std::invalid_argument("cost-model must be legacy or bytes");
         const auto configuration = config(options_);
-        if (stage(*graph) == "nonsink-partitioned") {
+        const auto currentStage = simulationStage(*graph);
+        if (currentStage == "nonsink-partitioned") {
             if (graph->metadata("grhsim.nonsinkConfig") != std::optional<AttributeValue>(configuration))
                 throw std::invalid_argument("Changed activity configuration requires the nonsink-sink-split checkpoint");
             if (!options_.report.empty()) {
@@ -693,7 +682,7 @@ PassResult PartitionNonsinkPass::run() {
             }
             return result;
         }
-        if (stage(*graph) != "nonsink-sink-split") throw std::invalid_argument("Activity partitioning requires nonsink-sink-split stage");
+        if (currentStage != "nonsink-sink-split") throw std::invalid_argument("Activity partitioning requires nonsink-sink-split stage");
         const Owner nonsinkOwner{"general", "nonsink"};
         phase("contracts-checked");
         const auto topo = topological(*graph, [&](OperationId op) { return sameOwner(ownerView(*graph, op), nonsinkOwner); });
@@ -743,8 +732,10 @@ PassResult PartitionNonsinkPass::run() {
         const auto cloneStats = cloneBoundaries(*graph, options_, topo, clockOwners);
         phase("boundary-clones-materialized");
         uint64_t splitHints = 0, leafCount = 0, boundaryBytes = 0, comparedBytes = 0, multiSourceGroups = 0;
-        std::map<std::string, std::set<Owner>> destinations;
-        std::map<Owner, std::set<std::string>> groupSources;
+        std::map<SemanticId, std::set<Owner>> destinations;
+        std::map<Owner, std::set<SemanticId>> groupSources;
+        const auto* semanticTree = graph->semanticTree();
+        std::vector<SemanticId> sourceMembers;
         std::set<Owner> leaves;
         std::map<Owner, uint64_t> leafWork, executionWork;
         std::map<Owner, uint32_t> nodeIds, executionIds;
@@ -764,9 +755,14 @@ PassResult PartitionNonsinkPass::run() {
             executionOfOp[op.index] = executionIds.emplace(execution, executionIds.size()).first->second;
             const auto weight = work(*graph, op); ++nonsinkOps; totalWork += weight;
             leafWork[path] += weight; executionWork[execution] += weight;
-            const auto attributes = ingest::node::read(*graph, op);
-            for (const auto& key : attributes.members) { destinations[key].insert(execution); groupSources[execution].insert(key); }
-            if (attributes.members.empty()) groupSources[execution].insert("unannotated");
+            sourceMembers.clear();
+            if (semanticTree) collectSemanticMembers(*graph, *semanticTree, op, sourceMembers);
+            auto& sources = groupSources[execution];
+            for (const auto id : sourceMembers) {
+                destinations[id].insert(execution);
+                sources.insert(id);
+            }
+            if (sourceMembers.empty()) sources.insert(SemanticId{});
         }
         phase("report-owner-census-done");
         // Census every real consumer, including sink, event and output phases.
@@ -798,7 +794,7 @@ PassResult PartitionNonsinkPass::run() {
                 if (producer && from.size() == 3 && from[0] == "general" && from[1] == "nonsink" &&
                     from != execution && persistent.insert(value).second) boundaryBytes += valueBytes(*graph, value);
             }
-            if (const auto order = attribute<int64_t>(*graph, op, "grhsim.effectOrder")) orderedEffects.emplace(*order, op);
+            if (const auto order = core::readAttribute<int64_t>(*graph, op, "grhsim.effectOrder")) orderedEffects.emplace(*order, op);
         }
         phase("report-edge-census-done");
         const auto nodeDataEdges = distinctPairs(nodeEdges), supernodeDataEdges = distinctPairs(supernodeEdges);
@@ -831,8 +827,6 @@ PassResult PartitionNonsinkPass::run() {
         std::vector<std::string> stats{"semantic-tree-mffc-clock-task-v1", "requested=" + options_.firrtlNodes,
             "resolved=" + resolved, "cost=" + options_.costModel + "-node-v1",
             "covered-ops=" + std::to_string(analysis.coveredOps), "covered-work=" + std::to_string(analysis.coveredWork),
-            "semantic-covered-ops=" + std::to_string(analysis.semanticCoveredOps),
-            "legacy-covered-ops=" + std::to_string(analysis.legacyCoveredOps),
             "multi-member-ops=" + std::to_string(analysis.multiMember), "hint-families=" + std::to_string(analysis.families),
             "clock-roots=" + std::to_string(analysis.clockRoots), "clock-dependent-ops=" + std::to_string(analysis.clockOps),
             "clock-dependent-supernodes=" + std::to_string(clockSupernodes),
@@ -878,7 +872,6 @@ PassResult PartitionNonsinkPass::run() {
             if (!report) throw std::invalid_argument("Cannot write nonsink hint report");
         }
         graph->setMetadata("grhsim.nonsinkConfig", configuration);
-        graph->setMetadata(kStage, std::string("nonsink-partitioned"));
         phase("report-published");
         verifyPartitionResult(*graph);
         phase("partition-verified");
@@ -887,7 +880,7 @@ PassResult PartitionNonsinkPass::run() {
                     std::chrono::steady_clock::now() - analysisStarted).count()));
     } catch (const std::exception& exception) {
         phase("failed");
-        if (graph && result.changed) graph->setMetadata(kStage, std::string("nonsink-partitioned-failed"));
+        if (graph && result.changed) markExecutionFailed(*graph, id());
         error(exception.what(), graph ? graph->symbol() : std::string{}); result.failed = true;
     }
     return result;

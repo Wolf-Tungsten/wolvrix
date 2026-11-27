@@ -10,11 +10,10 @@ struct SplitNonsinkAndSinkOptions {
     uint64_t memMinBytes = 64;
 };
 
-class SplitNonsinkAndSinkPass final : public Pass {
+class SplitNonsinkAndSinkPass final : public core::Pass {
 public:
     explicit SplitNonsinkAndSinkPass(SplitNonsinkAndSinkOptions options = {});
-    bool supportsDialect(std::string_view dialect) const noexcept override;
-    PassResult run() override;
+    core::PassResult run() override;
 private:
     SplitNonsinkAndSinkOptions options_;
 };

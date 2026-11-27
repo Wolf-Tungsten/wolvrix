@@ -1,15 +1,16 @@
 #include "transform/common_expr.hpp"
+#include "core/detail/rewrite_provenance.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include "common_expr_array.hpp"
 #include "common_expr_order.hpp"
 #include "constant_index.hpp"
-#include "core/op_descriptor.hpp"
-#include "core/semantic_exchange.hpp"
-#include "core/state.hpp"
+#include "core/op_definition.hpp"
+#include "transform/semantic_exchange.hpp"
+#include "dialect/grh/builders.hpp"
 #include "ingest/node_attributes.hpp"
-#include "transform/grhsim/ops.hpp"
+#include "rewrite.hpp"
 #include "transform/node_evolution.hpp"
-#include "transform/verify.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -31,33 +32,15 @@
 namespace wolvrix::lib::transform {
 namespace {
 
-using namespace grh;
+using namespace core;
 
 constexpr std::size_t kMinimumCommonExpressions = 5;
 constexpr int32_t kBasicWidth = 256;
 
-void requireWholeGrh(Graph& graph)
-{
-    if (graph.metadata(grhsim::kStage))
-        throw std::invalid_argument("common-expr requires an unpartitioned GRH graph before grh-to-grhsim");
-    for (const auto op : graph.operations())
-        if (grhsim::attribute<std::vector<std::string>>(graph, op, grhsim::kPartition))
-            throw std::invalid_argument("common-expr requires an unpartitioned GRH graph");
-}
-
-void verifyWhole(Graph& graph)
-{
-    if (const auto problem = grhsim::verifyGraph(graph); !problem.empty())
-        throw std::invalid_argument(problem);
-    for (const auto op : graph.operations())
-        if (const auto problem = verifyOpDescriptor(graph, op); !problem.empty())
-            throw std::invalid_argument(problem);
-}
-
 bool pureCandidate(const Graph& graph, OperationId op)
 {
     if (!op || operationEffect(graph, op) != OpEffect::Pure ||
-        graph.opKind(op) == OperationKind::kConstant || graph.opResults(op).size() != 1)
+        graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::constant || graph.opResults(op).size() != 1)
         return false;
     const auto result = graph.opResults(op)[0];
     const auto type = graph.valueLogicalType(result);
@@ -95,46 +78,46 @@ using ExpressionId = std::size_t;
 
 bool identityAssignment(const Graph& graph, OperationId op)
 {
-    if (graph.opKind(op) != OperationKind::kAssign) return false;
+    if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::assign) return false;
     const auto operands = graph.opOperands(op);
     const auto results = graph.opResults(op);
     if (operands.size() != 1 || results.size() != 1 || operands.front() == results.front() ||
         !graph.sameValueType(operands.front(), results.front()) ||
         graph.valueIsOutput(results.front()) || graph.valueIsInout(results.front())) return false;
     for (const auto attr : graph.opAttrRange(op)) {
-        if (attr.key() != kOriginModulesKey && !ingest::node::isAttribute(attr.key())) return false;
+        if (attr.key() != core::detail::kOriginModulesKey && !ingest::node::isAttribute(attr.key())) return false;
     }
     return true;
 }
 
 bool unnamedIdentityAssignment(const Graph& graph, OperationId op)
 {
-    return graph.opKind(op) == OperationKind::kAssign && graph.opResults(op).size() == 1 &&
+    return graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::assign && graph.opResults(op).size() == 1 &&
            graph.valueSemanticIds(graph.opResults(op).front()).empty() && identityAssignment(graph, op);
 }
 
 bool wrapsStaticProjection(const Graph& graph, OperationId op)
 {
-    if (graph.opKind(op) != OperationKind::kAssign) return false;
+    if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::assign) return false;
     const auto operands = graph.opOperands(op);
     if (operands.size() != 1) return false;
     const auto input = operands.front();
     const auto producer = graph.valueDef(input);
-    return producer && graph.opKind(producer) == OperationKind::kSliceStatic &&
+    return producer && graph.opKind(producer) == ::wolvrix::lib::dialect::grh::op::sliceStatic &&
            graph.valueSemanticIds(input).empty() && graph.semanticBindingsForValue(input).empty() &&
            identityAssignment(graph, op);
 }
 
 OperationId wholeScalarRegister(const Graph& graph, OperationId op)
 {
-    if (graph.opKind(op) != OperationKind::kRegisterReadPort || !graph.opOperands(op).empty()) return {};
+    if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::registerReadPort || !graph.opOperands(op).empty()) return {};
     const auto results = graph.opResults(op);
     if (results.size() != 1) return {};
     const auto type = graph.valueLogicalType(results.front());
     if (type.kind != ValueType::Logic || !type.shape.empty()) return {};
-    const auto symbol = grhsim::attribute<std::string>(graph, op, "regSymbol");
+    const auto symbol = readAttribute<std::string>(graph, op, "regSymbol");
     const auto storage = symbol ? graph.findOperation(*symbol) : OperationId{};
-    if (!storage || graph.opKind(storage) != OperationKind::kRegister || stateLogicalType(graph, storage) != type)
+    if (!storage || graph.opKind(storage) != ::wolvrix::lib::dialect::grh::op::registerDecl || ::wolvrix::lib::dialect::grh::stateLogicalType(graph, storage) != type)
         return {};
     return storage;
 }
@@ -144,10 +127,10 @@ OperationId elementRegisterStorage(const Graph& graph, OperationId op, LogicalTy
     const auto indices = graph.opOperands(op);
     const auto results = graph.opResults(op);
     if (indices.empty() || results.size() != 1) return {};
-    const auto symbol = grhsim::attribute<std::string>(graph, op, "regSymbol");
+    const auto symbol = readAttribute<std::string>(graph, op, "regSymbol");
     const auto storage = symbol ? graph.findOperation(*symbol) : OperationId{};
-    if (!storage || graph.opKind(storage) != OperationKind::kRegister) return {};
-    type = stateLogicalType(graph, storage);
+    if (!storage || graph.opKind(storage) != ::wolvrix::lib::dialect::grh::op::registerDecl) return {};
+    type = ::wolvrix::lib::dialect::grh::stateLogicalType(graph, storage);
     if (type.kind != ValueType::Logic || type.shape.size() != indices.size()) return {};
     const auto resultType = graph.valueLogicalType(results.front());
     if (!resultType.shape.empty() || resultType.kind != type.kind || resultType.width != type.leafWidth() ||
@@ -186,7 +169,7 @@ std::string opKey(const Graph& graph, OperationId op, std::span<const Expression
     for (const auto dim : type.shape) out << dim << ",";
     std::vector<std::pair<std::string, std::string>> attrs;
     for (const auto attr : graph.opAttrRange(op)) {
-        if (attr.key() == kOriginModulesKey || attr.key() == "grhsim.nodeClone" ||
+        if (attr.key() == core::detail::kOriginModulesKey ||
             ingest::node::isAttribute(attr.key())) continue;
         std::ostringstream value;
         encodeAttribute(value, knownLiteral && attr.key() == "constValue"
@@ -217,14 +200,14 @@ public:
                 active_.insert(frame.value);
                 frame.op = graph_.valueDef(frame.value);
                 if (skipUnnamedAssignments_ && frame.op &&
-                    graph_.opKind(frame.op) == OperationKind::kRegisterReadPort) {
+                    graph_.opKind(frame.op) == ::wolvrix::lib::dialect::grh::op::registerReadPort) {
                     finish(wholeScalarRegister(graph_, frame.op)
                                ? intern(opKey(graph_, frame.op, {}))
                                : identityKey(frame.value));
                     continue;
                 }
                 if (skipUnnamedAssignments_ && frame.op &&
-                    graph_.opKind(frame.op) == OperationKind::kRegisterReadArrayPort) {
+                    graph_.opKind(frame.op) == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort) {
                     LogicalType storageType;
                     if (!elementRegisterStorage(graph_, frame.op, storageType)) {
                         finish(identityKey(frame.value));
@@ -237,8 +220,8 @@ public:
                     frame.dynamicArrayRead = true;
                 }
                 if (!frame.op || graph_.opResults(frame.op).size() != 1 ||
-                    graph_.opKind(frame.op) == OperationKind::kCombArrayUpdate ||
-                    (!frame.dynamicArrayRead && graph_.opKind(frame.op) != OperationKind::kConstant &&
+                    graph_.opKind(frame.op) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate ||
+                    (!frame.dynamicArrayRead && graph_.opKind(frame.op) != ::wolvrix::lib::dialect::grh::op::constant &&
                      operationEffect(graph_, frame.op) != OpEffect::Pure)) {
                     finish(identityKey(frame.value));
                     continue;
@@ -321,10 +304,10 @@ private:
 
     std::optional<ExpressionId> comparisonConstantKey(OperationId comparison, ValueId input) {
         const auto kind = graph_.opKind(comparison);
-        if (kind != OperationKind::kEq && kind != OperationKind::kNe) return {};
+        if (kind != ::wolvrix::lib::dialect::grh::op::eq && kind != ::wolvrix::lib::dialect::grh::op::ne) return {};
         if (!input) return {};
         const auto operation = graph_.valueDef(input);
-        if (!operation || graph_.opKind(operation) != OperationKind::kConstant) return {};
+        if (!operation || graph_.opKind(operation) != ::wolvrix::lib::dialect::grh::op::constant) return {};
         const auto type = graph_.valueLogicalType(input);
         if (type.kind != ValueType::Logic || !type.shape.empty() || type.width <= 0) return {};
         const auto attr = graph_.opAttrRange(operation).find("constValue");
@@ -345,7 +328,7 @@ private:
 
     std::optional<uint64_t> arrayCoordinate(const Frame& frame, std::span<const ValueId> inputs) const {
         if (!skipUnnamedAssignments_ || frame.nextOperand == 0 ||
-            graph_.opKind(frame.op) != OperationKind::kSliceArray)
+            graph_.opKind(frame.op) != ::wolvrix::lib::dialect::grh::op::sliceArray)
             return std::nullopt;
         const auto shape = graph_.valueShape(inputs.front());
         const auto axis = frame.nextOperand - 1;
@@ -385,7 +368,7 @@ struct Entry {
 
 bool namedStateInput(const Graph& graph, OperationId read, SemanticId node)
 {
-    const bool arrayRead = graph.opKind(read) == OperationKind::kRegisterReadArrayPort;
+    const bool arrayRead = graph.opKind(read) == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort;
     LogicalType storageType;
     const auto storage = arrayRead ? elementRegisterStorage(graph, read, storageType)
                                    : wholeScalarRegister(graph, read);
@@ -428,8 +411,8 @@ SemanticId ordinaryNamedResult(const Graph& graph, Entry& entry,
     const auto anchor = *anchors.begin();
     const ValueId anchorValue{anchor.index, anchor.generation, graph.id()};
     const bool splitConcat = graph.valueDef(anchorValue) == entry.op &&
-        graph.opKind(entry.op) == OperationKind::kConcat &&
-        grhsim::attribute<bool>(graph, entry.op, detail::kSplitConcatAnchor).value_or(false) &&
+        graph.opKind(entry.op) == ::wolvrix::lib::dialect::grh::op::concat &&
+        readAttribute<bool>(graph, entry.op, detail::kSplitConcatAnchor).value_or(false) &&
         graph.opSemanticIds(entry.op).size() == 1 &&
         graph.opSemanticIds(entry.op).front() == node;
     for (const auto member : tree.operations(node)) {
@@ -452,11 +435,11 @@ SemanticId ordinaryNamedResult(const Graph& graph, Entry& entry,
                     continue;
                 }
                 if (operation == entry.op && operationOwners.size() == 2 &&
-                    graph.opKind(operation) == OperationKind::kMux && anchorValue == entry.value &&
+                    graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::mux && anchorValue == entry.value &&
                     std::ranges::find(operationOwners, node) != operationOwners.end()) {
                     const auto consumer = operationOwners[operationOwners.front() == node ? 1 : 0];
                     const auto users = graph.valueUsers(entry.value);
-                    if (users.size() == 1 && graph.opKind(users.front().operation) == OperationKind::kMux &&
+                    if (users.size() == 1 && graph.opKind(users.front().operation) == ::wolvrix::lib::dialect::grh::op::mux &&
                         users.front().operandIndex > 0) {
                         const auto userOwners = graph.opSemanticIds(users.front().operation);
                         if (userOwners.size() == 1 && userOwners.front() == consumer) {
@@ -487,13 +470,13 @@ SemanticId ordinaryNamedResult(const Graph& graph, Entry& entry,
     const auto dataUser = [&](OperationId user, uint32_t operand) {
         if (operationEffect(graph, user) == OpEffect::Pure) return true;
         const auto kind = graph.opKind(user);
-        if (kind == OperationKind::kRegisterReadArrayPort)
+        if (kind == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort)
             return operand < graph.opOperands(user).size();
-        if (!isRegisterWritePortKind(kind)) return false;
-        const auto eventStart = firstEventOperandIndex(graph, user);
+        if (!::wolvrix::lib::dialect::grh::isRegisterWritePortKind(kind)) return false;
+        const auto eventStart = ::wolvrix::lib::dialect::grh::firstEventOperandIndex(graph, user);
         if (!eventStart || operand >= *eventStart) return false;
-        const bool masked = kind == OperationKind::kRegisterWriteMaskPort ||
-                            kind == OperationKind::kRegisterWriteArrayMaskPort;
+        const bool masked = kind == ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort ||
+                            kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort;
         if (operand != *eventStart - (masked ? 2 : 1))
             retainName = NameRetention::Always;
         else if (retainName == NameRetention::None)
@@ -545,8 +528,8 @@ std::vector<uint8_t> protectedPortNodes(const Graph& graph)
             if (const auto* nodes = std::get_if<std::vector<int64_t>>(&*ports)) mark(*nodes);
     }
     for (const auto op : graph.operations()) {
-        if (graph.opKind(op) != OperationKind::kBlackbox) continue;
-        if (const auto nodes = grhsim::attribute<std::vector<int64_t>>(graph, op, "semanticPortNodes"))
+        if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::blackbox) continue;
+        if (const auto nodes = readAttribute<std::vector<int64_t>>(graph, op, "semanticPortNodes"))
             mark(*nodes);
     }
     return protectedNodes;
@@ -771,7 +754,7 @@ std::size_t shareCommonExpressions(Graph& graph, bool retireNamedNodes)
         const bool multipleConsumers = !users.empty() && std::any_of(users.begin(), users.end(),
             [&](const auto& user) { return user.operation != users.front().operation; });
         const bool projectionWrapper = retireNamedNodes && wrapsStaticProjection(graph, op);
-        if (retireNamedNodes && (projectionWrapper || graph.opKind(op) == OperationKind::kSliceStatic)) {
+        if (retireNamedNodes && (projectionWrapper || graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::sliceStatic)) {
             const auto nodes = graph.valueSemanticIds(result);
             if (nodes.size() == 1 && graph.semanticTree()->anchors(nodes.front()).size() == 1)
                 projectionKeys.emplace(nodes.front(), interner.valueKey(result));
@@ -841,8 +824,8 @@ std::size_t shareCommonExpressions(Graph& graph, bool retireNamedNodes)
                     const auto anchor = *tree->anchors(node).begin();
                     const ValueId value{anchor.index, anchor.generation, graph.id()};
                     const auto operation = graph.valueDef(value);
-                    const bool splitConcat = operation && graph.opKind(operation) == OperationKind::kConcat &&
-                        grhsim::attribute<bool>(graph, operation, detail::kSplitConcatAnchor).value_or(false);
+                    const bool splitConcat = operation && graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::concat &&
+                        readAttribute<bool>(graph, operation, detail::kSplitConcatAnchor).value_or(false);
                     candidates[node] = {&expression, index, entries[index].multipleConsumers, splitConcat};
                     needsResolvedInputs[node] = operation == entries[index].op &&
                         identityAssignment(graph, operation) &&
@@ -964,7 +947,7 @@ std::size_t shareCommonExpressions(Graph& graph, bool retireNamedNodes)
                 // expression sharing threshold.
                 const bool assignmentGroup = !named.resolvedArrayInputs &&
                     std::ranges::all_of(named.members, [&](const auto& member) {
-                        return graph.opKind(entries[member.second].op) == OperationKind::kAssign;
+                        return graph.opKind(entries[member.second].op) == ::wolvrix::lib::dialect::grh::op::assign;
                     });
                 if (named.members.size() < kMinimumCommonExpressions && width <= kBasicWidth &&
                     !named.multipleConsumers && !assignmentGroup) continue;
@@ -987,8 +970,7 @@ std::size_t shareCommonExpressions(Graph& graph, bool retireNamedNodes)
                     const bool moveAssignmentOwners = duplicate.sharedAssignment && ranked &&
                         !entries[representative].sharedAssignment &&
                         inputs.size() == 1 && inputs.front().kind == PredecessorKey::Kind::ExactCopyInput;
-                    if ((duplicate.sharedAssignment && !moveAssignmentOwners) || duplicate.mustRetainName(ranked) ||
-                        !ingest::node::sameScope(graph, entries[representative].op, duplicate.op)) continue;
+                    if ((duplicate.sharedAssignment && !moveAssignmentOwners) || duplicate.mustRetainName(ranked)) continue;
                     duplicate.retiredName = true;
                     namedMerges.push_back({node, representativeNode, duplicate, entries[representative],
                                            moveAssignmentOwners});
@@ -1040,8 +1022,8 @@ std::size_t shareCommonExpressions(Graph& graph, bool retireNamedNodes)
             target.origins.insert(target.origins.end(), source.origins.begin(), source.origins.end());
             ingest::node::write(graph, merge.to.op, std::move(target));
         }
-        if (const auto origins = getOriginModules(graph, merge.from.op))
-            mergeOriginModules(graph, merge.to.op, *origins);
+        if (const auto origins = core::detail::getOriginModules(graph, merge.from.op))
+            core::detail::mergeOriginModules(graph, merge.to.op, *origins);
         graph.replaceAllUses(merge.from.value, merge.to.value);
         ++shared;
     }
@@ -1061,8 +1043,7 @@ std::size_t shareCommonExpressions(Graph& graph, bool retireNamedNodes)
             representativeNodes.assign(ids.begin(), ids.end());
         }
         for (const auto& duplicate : std::span(entries).subspan(1)) {
-            if (duplicate.retiredName || duplicate.sharedAssignment ||
-                !ingest::node::sameScope(graph, representative.op, duplicate.op)) continue;
+            if (duplicate.retiredName || duplicate.sharedAssignment) continue;
             if (observer) {
                 for (const auto from : graph.valueSemanticIds(duplicate.value))
                     for (const auto to : representativeNodes)
@@ -1075,8 +1056,8 @@ std::size_t shareCommonExpressions(Graph& graph, bool retireNamedNodes)
                 ingest::node::mergeCseOperations(graph, representative.op, duplicate.op);
             else
                 graph.mergeOpSemanticIds(representative.op, duplicate.op);
-            if (const auto origins = getOriginModules(graph, duplicate.op))
-                mergeOriginModules(graph, representative.op, *origins);
+            if (const auto origins = core::detail::getOriginModules(graph, duplicate.op))
+                core::detail::mergeOriginModules(graph, representative.op, *origins);
             graph.replaceAllUses(duplicate.value, representative.value);
             // Retain duplicate operation and value rows until explicit DCE.
             ++shared;
@@ -1097,18 +1078,14 @@ void detail::recordCommonExprSourceOrder(Graph& graph, std::size_t originalNodeC
 }
 
 CommonExprPass::CommonExprPass(CommonExprOptions options)
-    : Pass("common-expr", "common-expr", "GSIM-compatible common expression sharing on ordinary GRH"),
+    : core::Pass("common-expr", "common-expr", "GSIM-compatible common expression sharing on ordinary GRH", nullptr, false),
       options_(std::move(options))
 {}
 
-bool CommonExprPass::supportsDialect(std::string_view dialect) const noexcept
-{
-    return dialect == "grh";
-}
 
-PassResult CommonExprPass::run()
+core::PassResult CommonExprPass::run()
 {
-    PassResult result;
+    core::PassResult result;
     try {
         Graph& graph = [&]() -> Graph& {
             if (options_.top.empty()) {
@@ -1120,15 +1097,14 @@ PassResult CommonExprPass::run()
             if (!selected) throw std::invalid_argument("Top graph does not exist: " + options_.top);
             return *selected;
         }();
-        requireWholeGrh(graph);
-        verifyWhole(graph);
+        detail::verifyBaseOperations(graph, id());
         SemanticNodeEvolution evolution(graph, {}, id(), {}, true);
         evolution.begin("share-common-expressions");
         const bool retireNamedNodes = !keepDeclaredSymbols() && graph.semanticTree() &&
-                                      graph.metadata("firrtl.semanticNodePolicy").has_value();
+                                      graph.metadata("firrtl.nodeAnnotations") == AttributeValue(true);
         const auto shared = shareCommonExpressions(graph, retireNamedNodes);
         result.changed = shared != 0;
-        verifyWhole(graph);
+        detail::verifyBaseOperations(graph, id());
         evolution.finish();
         const auto summary = "shared=" + std::to_string(shared) +
             " operations=" + std::to_string(graph.operations().size());

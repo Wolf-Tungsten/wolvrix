@@ -5,26 +5,26 @@
 ## 1. 总体原则
 
 - `initial` 主要被当作**初始化信息来源**，而不是时序写端口来源。
-- 能静态归约成初始化值的内容，会写入 `kRegister`（标量或带 shape 的数组寄存器）的初始化属性。
-- 不能归约成初始化值的 `initial` 赋值，不会变成 `kRegisterWritePort`。
+- 能静态归约成初始化值的内容，会写入 `grh.registerDecl`（标量或带 shape 的数组寄存器）的初始化属性。
+- 不能归约成初始化值的 `initial` 赋值，不会变成 `grh.registerWritePort`。
 
 ## 2. 支持矩阵（当前行为）
 
 | SV 形式 | 当前支持 | GRH 落地 |
 |---|---|---|
-| `logic a = 1;`（声明初始化） | 支持 | `kRegister(symbol=a, initValue=...)` + `kRegisterReadPort(regSymbol=a)` |
-| `initial a = 1;`（简单常量） | 支持 | 记录为 `Register initValue`，不是 write port |
-| `initial a = $random;` | 支持 | 记录为 `initValue="$random"` |
-| `initial a = b;`（非常量 RHS） | 不支持 one-shot 写语义 | 不生成 `kRegisterWritePort`，该赋值最终被忽略并告警 |
-| `initial $readmemh(...)` / `$readmemb(...)` | 支持 | 写入数组 `kRegister`（shape 非空）的 `initKind/initFile/initStart/initLen` |
-| `initial $display/...` 等系统任务 | 支持（任务级） | 生成 `kSystemTask`，`procKind="initial"`；通常无 `eventEdge` |
+| `logic a = 1;`（声明初始化） | 支持 | 带 Constant 初始化步骤的 `grh.registerDecl` 和对应的 `grh.registerReadPort` |
+| `initial a = 1;`（简单常量） | 支持 | 在 `grh.registerDecl` 上记录 Constant 初始化步骤 |
+| `initial a = $random;` | 支持 | 在 `grh.registerDecl` 上记录 Random 初始化步骤 |
+| `initial a = b;`（非常量 RHS） | 不支持 one-shot 写语义 | 不生成 `grh.registerWritePort`，该赋值最终被忽略并告警 |
+| `initial $readmemh(...)` / `$readmemb(...)` | 支持 | 在数组 `grh.registerDecl` 上记录 Readmem 步骤，保存文件、进制和可选地址范围 |
+| `initial $display/...` 等系统任务 | 支持（任务级） | 生成 `grh.systemTask`，`procKind="initial"`；通常无 `eventEdge` |
 
 ## 3. `initial` 赋值为何没有 `updateCond/data`
 
-`updateCond` / `data` 是 `kRegisterWritePort` 或 `kLatchWritePort` 的操作数字段。  
+`updateCond` / `data` 是 `grh.registerWritePort` 或 `grh.latchWritePort` 的操作数字段。
 当前 ingest 设计下，`initial` 赋值不降为 write port，而是：
 
-1. 能提取初始化值时，转成 `initValue` 属性；
+1. 能提取初始化值时，将步骤写入声明上的 `InitSpec`。
 2. 不能提取时，不保留 one-shot 写语义（会被丢弃）。
 
 因此像下面这类代码：
@@ -49,13 +49,13 @@ end
 ### 4.2 语句级回退路径
 
 - 若整块不可求值，退回逐语句 lowering。
-- 对可识别的简单赋值（字面量、`$random`）仍会记为 `initValue`。
+- 对可识别的简单赋值（字面量、`$random`）记录相应的 `InitSpec` 步骤。
 - 其他赋值会先进入 write-intent，但因 `initial` 没有边沿事件，后续 write-back 阶段会跳过，并给出告警：
   - `Skipping sequential write without edge-sensitive timing control; initial/final assignments are ignored`
 
 ## 5. 与 always_ff/always_latch 的区别
 
-- `always_ff` / `always_latch`：会生成 `kRegisterWritePort` / `kLatchWritePort`，因此有 `updateCond`、`data`、`mask`、`eventEdge`。
+- `always_ff` / `always_latch`：会生成 `grh.registerWritePort` / `grh.latchWritePort`，因此有 `updateCond`、`data`、`mask`、`eventEdge`。
 - `initial`：以初始化属性为主，不生成上述写端口。
 
 ## 6. 当前限制与建议

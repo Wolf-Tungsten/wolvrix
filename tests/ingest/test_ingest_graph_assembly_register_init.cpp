@@ -1,4 +1,6 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -63,7 +65,7 @@ std::unique_ptr<CompilationBundle> compileInput(const std::filesystem::path& sou
     return bundle;
 }
 
-std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation& op,
+std::optional<std::string> getAttrString(const wolvrix::lib::core::Operation& op,
                                          std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
@@ -82,9 +84,9 @@ int testGraphAssemblyRegisterInit(const std::filesystem::path& sourcePath) {
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
 
-    const wolvrix::lib::grh::Graph* graph = design.findGraph("graph_assembly_register_init");
+    const wolvrix::lib::core::Graph* graph = design.findGraph("graph_assembly_register_init");
     if (!graph) {
         return fail("Missing graph_assembly_register_init graph");
     }
@@ -95,21 +97,21 @@ int testGraphAssemblyRegisterInit(const std::filesystem::path& sourcePath) {
     bool foundRandomDecl = false;
     bool foundRandomRead = false;
 
-    for (wolvrix::lib::grh::OperationId opId : graph->operations()) {
-        wolvrix::lib::grh::Operation op = graph->getOperation(opId);
+    for (wolvrix::lib::core::OperationId opId : graph->operations()) {
+        wolvrix::lib::core::Operation op = graph->getOperation(opId);
         switch (op.kind()) {
-        case wolvrix::lib::grh::OperationKind::kRegister: {
+        case ::wolvrix::lib::dialect::grh::op::registerDecl: {
             ++regDecls;
             if (op.symbolText() == "random_bits") {
-                auto initValue = getAttrString(op, "initValue");
-                if (!initValue || *initValue != "$random") {
-                    return fail("kRegister random_bits missing initValue=$random");
+                const ::wolvrix::lib::dialect::grh::InitSpec expected{{::wolvrix::lib::dialect::grh::InitKind::Random}};
+                if (::wolvrix::lib::dialect::grh::explicitStateInitSpec(*graph, opId) != expected) {
+                    return fail("grh.registerDecl random_bits missing an unseeded random initializer");
                 }
                 foundRandomDecl = true;
             }
             break;
         }
-        case wolvrix::lib::grh::OperationKind::kRegisterReadPort: {
+        case ::wolvrix::lib::dialect::grh::op::registerReadPort: {
             ++regReads;
             auto regSymbol = getAttrString(op, "regSymbol");
             if (regSymbol && *regSymbol == "random_bits") {
@@ -117,7 +119,7 @@ int testGraphAssemblyRegisterInit(const std::filesystem::path& sourcePath) {
             }
             break;
         }
-        case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
+        case ::wolvrix::lib::dialect::grh::op::registerWritePort:
             ++regWrites;
             break;
         default:
@@ -126,16 +128,16 @@ int testGraphAssemblyRegisterInit(const std::filesystem::path& sourcePath) {
     }
 
     if (!foundRandomDecl) {
-        return fail("Expected kRegister declaration for random_bits");
+        return fail("Expected grh.registerDecl declaration for random_bits");
     }
     if (!foundRandomRead) {
-        return fail("Expected kRegisterReadPort for random_bits");
+        return fail("Expected grh.registerReadPort for random_bits");
     }
     if (regDecls != 1 || regReads != 1) {
-        return fail("Unexpected kRegister/kRegisterReadPort count");
+        return fail("Unexpected grh.registerDecl/grh.registerReadPort count");
     }
     if (regWrites != 0) {
-        return fail("Did not expect kRegisterWritePort for declaration initializer only");
+        return fail("Did not expect grh.registerWritePort for declaration initializer only");
     }
     return 0;
 }

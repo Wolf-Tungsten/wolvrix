@@ -1,14 +1,10 @@
-# GrhSIM operations on GRH graphs
+# GRHSIM operations in Wolvrix IR
 
-The `grhsim` and `grhsim.cpu` dialects use the ordinary GRH Design, Graph,
-Operation, Value, LogicalType, use-def and JSON infrastructure. Their kinds and
-descriptors live in `transform/grhsim/ops.hpp` and its implementation; they are
-not members of the base GRH operator set. There is no second simulation graph.
-
-The `grhsim` dialect is version 2; base `grh` remains version 2 and
-`grhsim.cpu` remains version 1. Checkpoint loading requires an exact supported
-dialect version. Regenerate version-1 GrhSIM checkpoints from their base GRH
-input before using this version.
+The GRHSIM dialect shares Wolvrix IR's Design, Graph, Operation, Value,
+LogicalType, use-def and JSON infrastructure with the GRH dialect.
+`include/dialect/grhsim/ops.hpp` declares its operation kinds, and
+`lib/dialect/grhsim/ops.cpp` provides one `OpDefination` subclass for each.
+`grhsim.cpu.maskedOr` belongs to GRHSIM.
 
 Conversion, unpartitioned optimizations, Event/Output extraction, activity/
 sink partitioning and the C++ emitter form the production route. The independent
@@ -17,7 +13,7 @@ for entry points and the distinction between GRH type support and CPU execution.
 
 ## Events and independent write ports
 
-`grhsim.edge-detect(event) -> fire` takes one scalar Logic bit and returns one
+`grhsim.edgeDetect(event) -> fire` takes one scalar Logic bit and returns one
 unsigned TwoState bit. Required attributes are `edge=posedge|negedge|both`,
 `prevInit` (one-bit literal), `sampleScope` (normally `event-round`) and
 `historyUpdate=unconditional`. History is sampled and updated once per event
@@ -51,8 +47,8 @@ changing the state or source type. State reads and declarations remain GRH ops.
 ```text
 Before:
   registerWritePort @q(enable, data, clk) {eventEdge=[posedge]}
-After grh-to-grhsim, still without partitions:
-  fire = grhsim.edge-detect(clk) {
+After grhsim-dialect-translate, still without partitions:
+  fire = grhsim.edgeDetect(clk) {
       edge=posedge, prevInit=1'h0,
       sampleScope=event-round, historyUpdate=unconditional
   }
@@ -66,24 +62,24 @@ TriggerSpec, pulse mode or simulation phase attributes.
 
 | Operation | Ordered operands/results | Required metadata |
 | --- | --- | --- |
-| `grhsim.system-task` | fire, callCond, arguments; no result | name, procKind, hasTiming, eventDriven |
-| `grhsim.system-function` | arguments; one original typed result | name, effect; sampleId/sampleScope for non-pure functions |
-| `grhsim.dpi-call` | fire, callCond, input arguments, inout inputs; return, output arguments, inout outputs | targetImportSymbol, procKind, hasTiming, eventDriven |
+| `grhsim.systemTask` | fire, callCond, arguments; no result | name, procKind, hasTiming, eventDriven |
+| `grhsim.systemFunction` | arguments; one original typed result | name, effect; sampleId/sampleScope for non-pure functions |
+| `grhsim.dpiCall` | fire, callCond, input arguments, inout inputs; return, output arguments, inout outputs | targetImportSymbol, procKind, hasTiming, eventDriven |
 
 Arguments/results within each DPI direction retain their import declaration
 order. A return precedes output results. Counts, kind, scalar width and
-signedness are checked against the original GRH `kDpicImport`. Calls without
+signedness are checked against the original GRH `grh.dpicImport`. Calls without
 events have constant-one fire and `eventDriven=false`; event-driven calls consume
 pulses. Guarding and held results remain part of execution semantics.
 
-`grhsim.system-task` optionally carries the string attribute
+`grhsim.systemTask` optionally carries the string attribute
 `grhsim.literalFormat` for `name=write, firrtl.effectKind=printf` only. When
 present, it supplies the logical first formatting argument; all operands after
 `fire, callCond` are payload arguments. Attribute presence distinguishes an
 empty format from a task with no formatting argument. The ordinary String
 operand form remains valid, including dynamic and aliased formats.
 
-`grh-to-grhsim` extracts only a direct scalar String `constant` in that first
+`grhsim-dialect-translate` extracts only a direct scalar String `constant` in that first
 argument position. Base GRH and SV emission retain the original representation:
 
 ```text
@@ -92,8 +88,8 @@ Before (base GRH):
   systemTask(enable, fmt, value, clk) {
       name=write, firrtl.effectKind=printf, eventEdge=[posedge]
   }
-After grh-to-grhsim:
-  grhsim.system-task(fire, enable, value) {
+After grhsim-dialect-translate:
+  grhsim.systemTask(fire, enable, value) {
       name=write, firrtl.effectKind=printf,
       grhsim.literalFormat="value=%0d\\n", ...
   }
@@ -114,14 +110,14 @@ construction belongs to the later split pass.
 
 ## Output histories and effect boundaries
 
-`grhsim.history-write(data)` has one operand, no result and History effect. It
+`grhsim.historyWrite(data)` has one operand, no result and History effect. It
 requires `regSymbol` referring to a shared GRH register declaration with
 `grhsim.history=output-end`, plus `grhsim.outputEnd=true`. Data and declaration
 must have the same complete LogicalType. The op belongs to `[output]`, cannot
 be cloned/CSE'd, and has no ordinary fire/enable or writerOrder. Each history
 has exactly one history-write and cannot have an ordinary General writer.
 
-`grhsim-split-event-and-output` creates these histories for free monitor/strobe
+`split-event-and-output` creates these histories for free monitor/strobe
 tasks. A change in the original callCond or arguments enables the task when its
 original callCond is true. Logic uses case-inequality (so X/Z changes count);
 Real/String use their defined inequality. History registers initialize to typed
@@ -135,9 +131,9 @@ shared: @previousCond : bit = 0; @previousQ : type(q) = 0
     oldCond = read @previousCond
     oldQ = read @previousQ
     changed = caseNe(1, oldCond) | caseNe(q, oldQ)
-    grhsim.system-task(1, 1 && changed, q) {name=monitor, grhsim.timeslot=change, ...}
-    grhsim.history-write(1) {regSymbol=previousCond, grhsim.outputEnd=true}
-    grhsim.history-write(q) {regSymbol=previousQ, grhsim.outputEnd=true}
+    grhsim.systemTask(1, 1 && changed, q) {name=monitor, grhsim.timeslot=change, ...}
+    grhsim.historyWrite(1) {regSymbol=previousCond, grhsim.outputEnd=true}
+    grhsim.historyWrite(q) {regSymbol=previousQ, grhsim.outputEnd=true}
 ```
 
 Event-driven monitor/strobe instead carry `grhsim.timeslot=event`. Their fire
@@ -177,9 +173,15 @@ Logic. These operations are owned by their dialects, not base GRH.
 
 ## Graph stages and validity
 
-`grh-to-grhsim` sets `grhsim.stage=converted` and `grhsim.logicDomain` metadata.
-The converted graph has explicit state types/InitSpec, no raw write/call ops,
-no hierarchy and **no `grhsim.partition` attributes**. Optimizations preserve this.
+`grhsim-dialect-translate` records the selected `grhsim.logicDomain`. The converted graph
+has explicit state types/InitSpec, no raw write/call ops, no hierarchy and
+**no `grhsim.partition` attributes**. Optimizations preserve this.
+
+GRH discovers dialects from their registered op kinds. The GRH verifier checks
+graph structure and op contracts, including each registered op's local
+verifier. The simulation pipeline checks its own execution invariants.
+It derives its resume point from the logic-domain, effect-policy and partition
+configuration metadata produced by the passes.
 
 The split/partition passes assign string-vector `grhsim.partition` owner paths:
 
@@ -205,5 +207,5 @@ separately. Bare IDs and SymbolIds are not durable keys across freeze/load.
 Owner key strings are stored facts and survive symbol renaming; resolved IDs
 are valid only for the current instance/top/revision. Store/load preserves graph
 stages, types, configuration and attributes; SinkSchedule is rebuilt by
-`grhsim-partition-sink`. See [transforms](../transform/grhsim-transforms.md) for
+`partition-sink`. See [transforms](../transform/grhsim-transforms.md) for
 pass options, checkpoint reruns and the schedule API.

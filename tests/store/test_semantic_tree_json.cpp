@@ -1,4 +1,5 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/load.hpp"
 #include "core/store.hpp"
 
@@ -22,8 +23,8 @@ void require(bool condition, const std::string &message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-grh::Design fixture() {
-    grh::Design design;
+::wolvrix::lib::core::Design fixture() {
+    ::wolvrix::lib::core::Design design;
     auto &top = design.createGraph("top");
     auto &tree = top.getOrCreateSemanticTree("unit", "circuit", "top");
     tree.importPath(7, tree.root(), "first");
@@ -39,16 +40,16 @@ grh::Design fixture() {
     const auto discardedValue = top.createTemporaryValue(8, false);
     const auto intermediate = top.createTemporaryValue(8, false);
     const auto output = top.createTemporaryValue(8, false);
-    const auto first = top.createTemporaryOperation(grh::OperationKind::kNot);
-    const auto discardedOp = top.createTemporaryOperation(grh::OperationKind::kNot);
-    const auto second = top.createTemporaryOperation(grh::OperationKind::kNot);
+    const auto first = top.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
+    const auto discardedOp = top.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
+    const auto second = top.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     top.addOperand(first, input);
     top.addResult(first, intermediate);
     top.addOperand(second, intermediate);
     top.addResult(second, output);
-    const std::vector<grh::SemanticId> shared{5, 13};
-    const std::vector<grh::SemanticId> secondOwner{13};
-    const std::vector<grh::SemanticId> inputAliases{2, 29};
+    const std::vector<::wolvrix::lib::core::SemanticId> shared{5, 13};
+    const std::vector<::wolvrix::lib::core::SemanticId> secondOwner{13};
+    const std::vector<::wolvrix::lib::core::SemanticId> inputAliases{2, 29};
     top.setOpSemanticIds(first, shared);
     top.setOpSemanticIds(second, secondOwner);
     top.setValueSemanticIds(input, inputAliases);
@@ -64,18 +65,18 @@ grh::Design fixture() {
     return design;
 }
 
-std::string stored(const grh::Design &design, store::JsonPrintMode mode,
+std::string stored(const ::wolvrix::lib::core::Design &design, ::wolvrix::lib::core::JsonPrintMode mode,
                    bool emitDefUsers = false, bool emitSourceLocations = false) {
-    store::StoreOptions options;
+    ::wolvrix::lib::core::StoreOptions options;
     options.jsonMode = mode;
     options.emitDefUsers = emitDefUsers;
     options.emitSourceLocations = emitSourceLocations;
-    const auto json = store::StoreJson().storeToString(design, options);
+    const auto json = ::wolvrix::lib::core::StoreJson().storeToString(design, options);
     require(json.has_value(), "storeToString failed");
     return *json;
 }
 
-void compareTrees(const grh::SemanticTree &expected, const grh::SemanticTree &actual) {
+void compareTrees(const ::wolvrix::lib::core::SemanticTree &expected, const ::wolvrix::lib::core::SemanticTree &actual) {
     require(expected.sourceUnit() == actual.sourceUnit() && expected.circuit() == actual.circuit() &&
             expected.root() == actual.root() && expected.namesFlattened() == actual.namesFlattened(),
             "tree identity or name encoding changed");
@@ -92,13 +93,13 @@ void compareTrees(const grh::SemanticTree &expected, const grh::SemanticTree &ac
 }
 
 template<typename Range>
-std::vector<grh::SemanticId> sortedIds(const Range &ids) {
-    std::vector<grh::SemanticId> result(ids.begin(), ids.end());
+std::vector<::wolvrix::lib::core::SemanticId> sortedIds(const Range &ids) {
+    std::vector<::wolvrix::lib::core::SemanticId> result(ids.begin(), ids.end());
     std::sort(result.begin(), result.end());
     return result;
 }
 
-void compareDesign(const grh::Design &expected, const grh::Design &actual) {
+void compareDesign(const ::wolvrix::lib::core::Design &expected, const ::wolvrix::lib::core::Design &actual) {
     const auto &before = *expected.findGraph("top");
     const auto &after = *actual.findGraph("top");
     require(before.semanticTree() && after.semanticTree(), "top tree was not restored");
@@ -132,7 +133,7 @@ std::string replaceOnce(std::string text, const std::string &from, const std::st
 
 void expectReject(const std::string &json, const std::string &label) {
     try {
-        auto ignored = load::LoadJson().load(json);
+        auto ignored = ::wolvrix::lib::core::LoadJson().load(json);
         (void)ignored;
     } catch (const std::exception &) {
         return;
@@ -142,23 +143,23 @@ void expectReject(const std::string &json, const std::string &label) {
 
 void testSharedFanoutRoundtrip() {
     constexpr uint32_t nodeCount = 8192;
-    grh::Design design;
+    ::wolvrix::lib::core::Design design;
     auto &graph = design.createGraph("shared");
     auto &tree = graph.getOrCreateSemanticTree("shared.fir", "Shared", "shared");
-    std::vector<grh::SemanticId> nodes;
+    std::vector<::wolvrix::lib::core::SemanticId> nodes;
     nodes.reserve(nodeCount);
     for (uint32_t i = 0; i < nodeCount; ++i)
         nodes.push_back(tree.addNode(tree.root(), "consumer" + std::to_string(i)));
     const auto sharedValue = graph.createTemporaryValue(1, false);
-    const auto sharedOp = graph.createTemporaryOperation(grh::OperationKind::kConstant);
+    const auto sharedOp = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
     graph.addResult(sharedOp, sharedValue);
     graph.setAttr(sharedOp, "constValue", std::string("1'b0"));
     graph.setOpSemanticIds(sharedOp, nodes);
     graph.setValueSemanticIds(sharedValue, nodes);
     design.markAsTop("shared");
-    const auto mode = store::JsonPrintMode::PrettyCompact;
+    const auto mode = ::wolvrix::lib::core::JsonPrintMode::PrettyCompact;
     const auto json = stored(design, mode);
-    auto restored = load::LoadJson().load(json);
+    auto restored = ::wolvrix::lib::core::LoadJson().load(json);
     const auto &after = *restored.findGraph("shared");
     require(after.operations().size() == 1 && after.values().size() == 1 &&
             sortedIds(after.opSemanticIds(after.operations()[0])) == nodes &&
@@ -176,7 +177,7 @@ void testSharedFanoutRoundtrip() {
 }
 
 void testSemanticPortMaps() {
-    grh::Design design;
+    ::wolvrix::lib::core::Design design;
     auto &child = design.createGraph("child");
     auto &childTree = child.getOrCreateSemanticTree("ports.fir", "Ports", "child");
     const auto childData = childTree.addNode(childTree.root(), "data");
@@ -188,52 +189,45 @@ void testSemanticPortMaps() {
     const auto path = tree.addPath(tree.root(), "c");
     const auto data = tree.addNode(path, "data");
     const auto zero = tree.addNode(path, "zero");
-    const auto instance = top.createTemporaryOperation(grh::OperationKind::kInstance);
-    top.setOpSemanticIds(instance, std::vector<grh::SemanticId>{data, zero});
+    const auto instance = top.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::instance);
+    top.setOpSemanticIds(instance, std::vector<::wolvrix::lib::core::SemanticId>{data, zero});
     top.setAttr(instance, "moduleName", std::string("child"));
     top.setAttr(instance, "instanceName", std::string("c"));
     top.setAttr(instance, "semanticPortNames", std::vector<std::string>{"data", "zero"});
     top.setAttr(instance, "semanticPortNodes", std::vector<int64_t>{data, zero});
     design.markAsTop("top");
-    const auto mode = store::JsonPrintMode::PrettyCompact;
+    const auto mode = ::wolvrix::lib::core::JsonPrintMode::PrettyCompact;
     const auto json = stored(design, mode);
-    auto restored = load::LoadJson().load(json);
+    auto restored = ::wolvrix::lib::core::LoadJson().load(json);
     require(stored(restored, mode) == json && restored.findGraph("child")->semanticTree()->contains(childZero),
             "formal/actual port maps or elided empty-op endpoints changed on reload");
-    const auto blackbox = replaceOnce(json, "\"kind\": \"kInstance\"", "\"kind\": \"kBlackbox\"");
-    auto blackboxRestored = load::LoadJson().load(blackbox);
+    const auto blackbox = replaceOnce(json, "\"kind\": \"grh.instance\"", "\"kind\": \"grh.blackbox\"");
+    auto blackboxRestored = ::wolvrix::lib::core::LoadJson().load(blackbox);
     require(stored(blackboxRestored, mode) == blackbox, "blackbox semantic port boundaries changed on reload");
 
     const std::string formal = "\"firrtl.semanticPortNodes\": {\"t\": \"int[]\", \"vs\": [1, 2]}";
     const std::string actual = "\"semanticPortNodes\": {\"t\": \"int[]\", \"vs\": [1, 2]}";
-    for (const auto &prefix : {formal, actual}) {
-        for (const auto *invalid : {"[0, 2]", "[-4294967295, 2]", "[4294967297, 2]", "[99, 2]", "[1]"})
-            expectReject(replaceOnce(json, prefix, replaceOnce(prefix, "[1, 2]", invalid)),
-                         "invalid formal/actual semantic port Node reference");
-        expectReject(replaceOnce(json, prefix, replaceOnce(prefix, "\"int[]\"", "\"string[]\"")),
-                     "invalid semantic port Node array type");
-    }
-    for (const auto *key : {"firrtl.semanticPortNames", "semanticPortNames"}) {
-        const std::string field = std::string("\"") + key + "\": {\"t\": \"string[]\", \"vs\": [\"data\", \"zero\"]}";
-        expectReject(replaceOnce(json, field, replaceOnce(field, "[\"data\", \"zero\"]", "[\"data\", \"data\"]")),
-                     "duplicate semantic port name");
-        expectReject(replaceOnce(json, field, replaceOnce(field, key, std::string(key) + "Absent")),
-                     "unpaired semantic port map");
-    }
+    const auto opaqueFormal = replaceOnce(json, formal, replaceOnce(formal, "[1, 2]", "[99, 2]"));
+    auto opaqueRestored = ::wolvrix::lib::core::LoadJson().load(opaqueFormal);
+    require(stored(opaqueRestored, mode) == opaqueFormal, "JSON interpreted FIRRTL graph metadata");
+
+    for (const auto *invalid : {"[0, 2]", "[-4294967295, 2]", "[4294967297, 2]", "[99, 2]", "[1]"})
+        expectReject(replaceOnce(json, actual, replaceOnce(actual, "[1, 2]", invalid)),
+                     "invalid actual semantic port Node reference");
+    expectReject(replaceOnce(json, actual, replaceOnce(actual, "\"int[]\", \"vs\": [1, 2]",
+                                                       "\"string[]\", \"vs\": [\"1\", \"2\"]")),
+                 "invalid actual semantic port Node array type");
+    const std::string names = "\"semanticPortNames\": {\"t\": \"string[]\", \"vs\": [\"data\", \"zero\"]}";
+    expectReject(replaceOnce(json, names, replaceOnce(names, "[\"data\", \"zero\"]", "[\"data\", \"data\"]")),
+                 "duplicate semantic port name");
+    expectReject(replaceOnce(json, names, replaceOnce(names, "semanticPortNames", "semanticPortNamesAbsent")),
+                 "unpaired semantic port map");
     expectReject(replaceOnce(json, "\"name\": \"zero\", \"ops\": [1]", "\"name\": \"zero\", \"ops\": []"),
                  "actual port Node is not an instance member");
-    expectReject(replaceOnce(json, "\"kind\": \"kInstance\"", "\"kind\": \"kNot\""),
-                 "actual semantic port map on non-instance");
-    grh::Design noTree;
-    auto &plain = noTree.createGraph("plain");
-    noTree.markAsTop("plain");
-    plain.setMetadata("firrtl.semanticPortNames", std::vector<std::string>{"data"});
-    plain.setMetadata("firrtl.semanticPortNodes", std::vector<int64_t>{1});
-    expectReject(stored(noTree, mode), "formal semantic port map without a tree");
 }
 
 void testRetiredNodeIdentityRoundtrip() {
-    grh::Design design;
+    ::wolvrix::lib::core::Design design;
     auto& graph = design.createGraph("watermark");
     design.markAsTop("watermark");
     auto& tree = graph.getOrCreateSemanticTree("unit", "watermark", "watermark");
@@ -241,20 +235,18 @@ void testRetiredNodeIdentityRoundtrip() {
     const auto retired = graph.addSemanticNode({0, tree.root(), "retired", {}, {}});
     graph.eraseSemanticNode(retired);
     require(tree.nextNodeId() == 3, "retiring highest Node lowered the ID watermark");
-    for (const auto mode : {store::JsonPrintMode::PrettyCompact, store::JsonPrintMode::Compact,
-                            store::JsonPrintMode::Pretty}) {
+    for (const auto mode : {::wolvrix::lib::core::JsonPrintMode::PrettyCompact, ::wolvrix::lib::core::JsonPrintMode::Compact,
+                            ::wolvrix::lib::core::JsonPrintMode::Pretty}) {
         const auto json = stored(design, mode);
-        auto restored = load::LoadJson().load(json);
+        auto restored = ::wolvrix::lib::core::LoadJson().load(json);
         auto& live = *restored.findGraph("watermark");
         require(live.semanticTree()->nextNodeId() == 3, "store/load lost retired Node identity watermark");
         const auto added = live.addSemanticNode({0, live.semanticTree()->root(), "new", {}, {}});
         require(added > retired, "new Node reused retired ID after JSON roundtrip");
     }
-    const auto json = stored(design, store::JsonPrintMode::PrettyCompact);
+    const auto json = stored(design, ::wolvrix::lib::core::JsonPrintMode::PrettyCompact);
     expectReject(replaceOnce(json, "\"nextNodeId\": 3", "\"nextNodeId\": 1"), "ID watermark below live objects");
-    auto legacy = load::LoadJson().load(replaceOnce(json, "\"nextNodeId\": 3,", ""));
-    require(legacy.findGraph("watermark")->semanticTree()->nextNodeId() == 2,
-            "legacy v5 without watermark did not use maximum live ID plus one");
+    expectReject(replaceOnce(json, "\"nextNodeId\": 3,", ""), "missing Node ID watermark");
 }
 
 } // namespace
@@ -269,43 +261,42 @@ int main() {
         compareDesign(design, cloned);
         cloned.findGraph("top")->compact();
         compareDesign(design, cloned);
-        for (const auto mode : {store::JsonPrintMode::PrettyCompact, store::JsonPrintMode::Compact,
-                                store::JsonPrintMode::Pretty}) {
+        for (const auto mode : {::wolvrix::lib::core::JsonPrintMode::PrettyCompact, ::wolvrix::lib::core::JsonPrintMode::Compact,
+                                ::wolvrix::lib::core::JsonPrintMode::Pretty}) {
             const auto json = stored(design, mode);
             require(json.find("\"semanticIds\"") == std::string::npos && json.find("\"semanticBindings\"") == std::string::npos,
-                    "v5 wrote duplicate or legacy membership facts");
-            auto restored = load::LoadJson().load(json);
+                    "JSON wrote duplicate membership facts");
+            auto restored = ::wolvrix::lib::core::LoadJson().load(json);
             compareDesign(design, restored);
-            require(stored(restored, mode) == json, "store/load/store changed v5 bytes");
+            require(stored(restored, mode) == json, "store/load/store changed JSON bytes");
             require(stored(cloned, mode) == json, "clone/compact changed local member references");
 
             const auto path = std::filesystem::path(WOLF_SV_EMIT_ARTIFACT_DIR) /
-                ("semantic-tree-v5-" + std::to_string(static_cast<int>(mode)) + ".json");
+                ("semantic-tree-" + std::to_string(static_cast<int>(mode)) + ".json");
             {
                 std::ofstream output(path);
                 output << json;
                 require(output.good(), "failed to write JSON fixture");
             }
-            auto fromFile = load::LoadJson().loadFile(path);
+            auto fromFile = ::wolvrix::lib::core::LoadJson().loadFile(path);
             compareDesign(design, fromFile);
-            require(stored(fromFile, mode) == json, "text/file loaders produced different v5 bytes");
+            require(stored(fromFile, mode) == json, "text/file loaders produced different JSON bytes");
             require(json.find("\"def\"") == std::string::npos && json.find("\"users\"") == std::string::npos &&
                     json.find("\"loc\"") == std::string::npos, "default JSON retained def/users/loc");
-            auto full = load::LoadJson().load(stored(design, mode, true, true));
+            auto full = ::wolvrix::lib::core::LoadJson().load(stored(design, mode, true, true));
             compareDesign(design, full);
         }
 
         auto flattened = design.clone();
         flattened.findGraph("top")->semanticTree()->flatten();
-        const auto flatJson = stored(flattened, store::JsonPrintMode::PrettyCompact);
-        auto flatRestored = load::LoadJson().load(flatJson);
+        const auto flatJson = stored(flattened, ::wolvrix::lib::core::JsonPrintMode::PrettyCompact);
+        auto flatRestored = ::wolvrix::lib::core::LoadJson().load(flatJson);
         compareDesign(flattened, flatRestored);
         flatRestored.findGraph("top")->semanticTree()->flatten();
-        require(stored(flatRestored, store::JsonPrintMode::PrettyCompact) == flatJson,
+        require(stored(flatRestored, ::wolvrix::lib::core::JsonPrintMode::PrettyCompact) == flatJson,
                 "reload/reflatten changed escaped names or stable IDs");
 
-        const auto json = stored(design, store::JsonPrintMode::PrettyCompact);
-        expectReject(replaceOnce(json, "\"formatVersion\": 5", "\"formatVersion\": 4"), "v4 requires reingest");
+        const auto json = stored(design, ::wolvrix::lib::core::JsonPrintMode::PrettyCompact);
         expectReject(replaceOnce(json, "\"rootPath\": 1", "\"rootPath\": 7"), "invalid root");
         expectReject(replaceOnce(json, "\"namesFlattened\": false", "\"namesFlattened\": true"), "flattened encoding with internal Paths");
         expectReject(replaceOnce(json, "\"id\": 11, \"parent\": 7", "\"id\": 11, \"parent\": 99"), "unknown Path parent");
@@ -328,9 +319,9 @@ int main() {
         auto reordered = replaceOnce(json, parentRecord, "__parent_record__");
         reordered = replaceOnce(std::move(reordered), childRecord, parentRecord);
         reordered = replaceOnce(std::move(reordered), "__parent_record__", childRecord);
-        auto reorderedDesign = load::LoadJson().load(reordered);
+        auto reorderedDesign = ::wolvrix::lib::core::LoadJson().load(reordered);
         compareDesign(design, reorderedDesign);
-        require(stored(reorderedDesign, store::JsonPrintMode::PrettyCompact) == json,
+        require(stored(reorderedDesign, ::wolvrix::lib::core::JsonPrintMode::PrettyCompact) == json,
                 "unordered Path records changed canonical output");
         return 0;
     } catch (const std::exception &error) {

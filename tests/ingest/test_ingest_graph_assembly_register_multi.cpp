@@ -1,4 +1,5 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -68,9 +69,9 @@ int testGraphAssemblyRegisterMulti(const std::filesystem::path& sourcePath) {
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
 
-    const wolvrix::lib::grh::Graph* graph = design.findGraph("graph_assembly_register_multi");
+    const wolvrix::lib::core::Graph* graph = design.findGraph("graph_assembly_register_multi");
     if (!graph) {
         return fail("Missing graph_assembly_register_multi graph");
     }
@@ -79,22 +80,22 @@ int testGraphAssemblyRegisterMulti(const std::filesystem::path& sourcePath) {
     int regReads = 0;
     int regWrites = 0;
 
-    for (wolvrix::lib::grh::OperationId opId : graph->operations()) {
-        wolvrix::lib::grh::Operation op = graph->getOperation(opId);
+    for (wolvrix::lib::core::OperationId opId : graph->operations()) {
+        wolvrix::lib::core::Operation op = graph->getOperation(opId);
         switch (op.kind()) {
-        case wolvrix::lib::grh::OperationKind::kRegister:
+        case ::wolvrix::lib::dialect::grh::op::registerDecl:
             ++regDecls;
             break;
-        case wolvrix::lib::grh::OperationKind::kRegisterReadPort:
+        case ::wolvrix::lib::dialect::grh::op::registerReadPort:
             ++regReads;
             break;
-        case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
+        case ::wolvrix::lib::dialect::grh::op::registerWritePort:
             ++regWrites;
             if (!op.attr("regSymbol")) {
-                return fail("kRegisterWritePort missing regSymbol attribute");
+                return fail("grh.registerWritePort missing regSymbol attribute");
             }
             if (!op.attr("eventEdge")) {
-                return fail("kRegisterWritePort missing eventEdge attribute");
+                return fail("grh.registerWritePort missing eventEdge attribute");
             }
             break;
         default:
@@ -103,13 +104,13 @@ int testGraphAssemblyRegisterMulti(const std::filesystem::path& sourcePath) {
     }
 
     if (regDecls != 1) {
-        return fail("Expected exactly one kRegister declaration");
+        return fail("Expected exactly one grh.registerDecl declaration");
     }
     if (regReads != 1) {
-        return fail("Expected exactly one kRegisterReadPort");
+        return fail("Expected exactly one grh.registerReadPort");
     }
     if (regWrites != 2) {
-        return fail("Expected two kRegisterWritePort operations for multi-write");
+        return fail("Expected two grh.registerWritePort operations for multi-write");
     }
 
     return 0;

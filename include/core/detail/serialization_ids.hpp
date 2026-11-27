@@ -1,10 +1,10 @@
 #pragma once
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 
 #include <cstdint>
 
-namespace wolvrix::lib::grh {
+namespace wolvrix::lib::core::detail {
 
 // StoreJson and diagnostic maps must enumerate precisely the same live ranges.
 // Physical indices/generations remain separate from these dense local IDs.
@@ -20,4 +20,4 @@ void forEachSerializedOperation(const Graph& graph, Callback&& callback) {
     for (const auto operation : graph.operations()) callback(serialized++, operation);
 }
 
-} // namespace wolvrix::lib::grh
+} // namespace wolvrix::lib::core::detail

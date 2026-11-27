@@ -1,6 +1,8 @@
 #include "../../lib/transform/constant_state.hpp"
-#include "core/semantic_exchange.hpp"
-#include "core/state.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
+#include "transform/pass_factory.hpp"
+#include "transform/semantic_exchange.hpp"
 #include "core/store.hpp"
 #include "core/transform.hpp"
 #include "ingest/firrtl.hpp"
@@ -19,15 +21,15 @@
 
 namespace {
 using namespace wolvrix::lib;
-using grh::OperationId;
-using grh::OperationKind;
+using ::wolvrix::lib::core::OperationId;
+using ::wolvrix::lib::core::OperationKind;
 
 void require(bool condition, const std::string& message)
 {
     if (!condition) throw std::runtime_error(message);
 }
 
-void run(grh::Design& design, const std::string& name,
+void run(::wolvrix::lib::core::Design& design, const std::string& name,
          std::vector<std::string_view> arguments = {})
 {
     const bool binary = name == "expr-opt" || name == "used-bits" || name == "split-nodes" ||
@@ -36,16 +38,16 @@ void run(grh::Design& design, const std::string& name,
     std::string error;
     auto pass = transform::makePass(name, arguments, error);
     require(bool(pass), "F33 native factory rejected " + name + ": " + error);
-    transform::PassManager manager;
+    ::wolvrix::lib::core::PassManager manager;
     manager.options().keepDeclaredSymbols = false;
     manager.addPass(std::move(pass));
-    transform::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     const auto result = manager.run(design, diagnostics);
     if (!result.success) for (const auto& diagnostic : diagnostics.messages()) std::cerr << diagnostic.message << '\n';
     require(result.success, "F33 native pipeline failed at " + name);
 }
 
-void validate(const grh::Graph& graph, const std::string& stage)
+void validate(const ::wolvrix::lib::core::Graph& graph, const std::string& stage)
 {
     require(graph.validateSemanticTree().empty(), stage + " invalid SemanticTree");
     require(graph.validateSemanticBindings().empty(), stage + " invalid source binding");
@@ -54,13 +56,13 @@ void validate(const grh::Graph& graph, const std::string& stage)
 
 void tracedOptimizations()
 {
-    grh::Design design;
+    ::wolvrix::lib::core::Design design;
     auto& graph = design.createGraph("top");
     design.markAsTop("top");
     auto& tree = graph.getOrCreateSemanticTree("trace.fir", "top", "top");
     const auto node = [&](const std::string& name, int32_t width, OperationKind kind,
-                          std::initializer_list<grh::ValueId> operands) {
-        const auto output = graph.createValue({grh::ValueType::Logic, width, false});
+                          std::initializer_list<::wolvrix::lib::core::ValueId> operands) {
+        const auto output = graph.createValue({::wolvrix::lib::core::ValueType::Logic, width, false});
         const auto op = graph.createOperation(kind);
         for (const auto input : operands) graph.addOperand(op, input);
         graph.addResult(op, output);
@@ -68,23 +70,23 @@ void tracedOptimizations()
         return output;
     };
     const auto input = [&](const std::string& name, int32_t width) {
-        const auto value = graph.createValue({grh::ValueType::Logic, width, false});
+        const auto value = graph.createValue({::wolvrix::lib::core::ValueType::Logic, width, false});
         graph.bindInputPort(name, value);
         graph.addSemanticNode({0, tree.root(), name, {}, {value}});
         return value;
     };
     const auto select = input("select", 1), data = input("data", 8);
-    const auto mux = node("mux", 8, OperationKind::kMux, {select, data, data});
+    const auto mux = node("mux", 8, ::wolvrix::lib::dialect::grh::op::mux, {select, data, data});
     graph.bindOutputPort("mux", mux);
-    const auto inverted = node("inverted", 8, OperationKind::kNot, {data});
-    const auto low = node("low", 3, OperationKind::kSliceStatic, {inverted});
+    const auto inverted = node("inverted", 8, ::wolvrix::lib::dialect::grh::op::bitNot, {data});
+    const auto low = node("low", 3, ::wolvrix::lib::dialect::grh::op::sliceStatic, {inverted});
     const auto slice = graph.valueDef(low);
     graph.setAttr(slice, "sliceStart", int64_t{0});
     graph.setAttr(slice, "sliceEnd", int64_t{2});
     graph.bindOutputPort("low", low);
-    const auto zero = node("zero", 8, OperationKind::kConstant, {});
+    const auto zero = node("zero", 8, ::wolvrix::lib::dialect::grh::op::constant, {});
     graph.setAttr(graph.valueDef(zero), "constValue", std::string("8'h00"));
-    const auto folded = node("folded", 8, OperationKind::kAnd, {data, zero});
+    const auto folded = node("folded", 8, ::wolvrix::lib::dialect::grh::op::bitAnd, {data, zero});
     graph.bindOutputPort("folded", folded);
     auto reference = design.clone();
 
@@ -93,14 +95,14 @@ void tracedOptimizations()
              std::pair{"used-bits", "narrow_width:8->3"},
              std::pair{"constant-analysis", "fold_constant_result"}}) {
         const auto directory = std::filesystem::path(WOLVRIX_F33_PIPELINE_OUTPUT) / pass;
-        grh::SemanticExchangeOptions options;
+        ::wolvrix::lib::transform::SemanticExchangeOptions options;
         options.directory = directory;
         options.pass = pass;
-        grh::SemanticNodeExchange trace(graph, std::move(options));
+        ::wolvrix::lib::transform::SemanticNodeExchange trace(graph, std::move(options));
         run(design, pass);
         trace.finish(pass);
         run(reference, pass);
-        store::StoreJson writer;
+        ::wolvrix::lib::core::StoreJson writer;
         const auto expected = writer.storeToString(reference), actual = writer.storeToString(design);
         require(expected && expected == actual, std::string(pass) + " trace changed the graph");
         std::ifstream stream(directory / "evolution.tsv");
@@ -114,18 +116,19 @@ void tracedOptimizations()
 
 void qualifiedWriteAndSignReplication()
 {
-    using grh::ValueId;
-    grh::Design design;
+    using ::wolvrix::lib::core::ValueId;
+    ::wolvrix::lib::core::Design design;
     auto& graph = design.createGraph("top");
+    ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
     design.markAsTop("top");
-    const grh::LogicalType bit{grh::ValueType::Logic, 1, false};
-    const grh::LogicalType pair{grh::ValueType::Logic, 2, false};
+    const ::wolvrix::lib::core::LogicalType bit{::wolvrix::lib::core::ValueType::Logic, 1, false};
+    const ::wolvrix::lib::core::LogicalType pair{::wolvrix::lib::core::ValueType::Logic, 2, false};
     const auto input = [&](const char* name) {
         const auto value = graph.createValue(graph.internSymbol(name), bit);
         graph.bindInputPort(name, value);
         return value;
     };
-    const auto make = [&](OperationKind kind, const grh::LogicalType& type,
+    const auto make = [&](OperationKind kind, const ::wolvrix::lib::core::LogicalType& type,
                           std::initializer_list<ValueId> operands) {
         const auto op = graph.createOperation(kind);
         const auto result = graph.createValue(type);
@@ -133,46 +136,46 @@ void qualifiedWriteAndSignReplication()
         graph.addResult(op, result);
         return result;
     };
-    const auto literal = [&](const grh::LogicalType& type, const char* text) {
-        const auto value = make(OperationKind::kConstant, type, {});
+    const auto literal = [&](const ::wolvrix::lib::core::LogicalType& type, const char* text) {
+        const auto value = make(::wolvrix::lib::dialect::grh::op::constant, type, {});
         graph.setAttr(graph.valueDef(value), "constValue", std::string(text));
         return value;
     };
     const auto clock = input("clock"), otherClock = input("otherClock"), sample = input("sample");
     const auto zero = literal(bit, "1'b0"), one = literal(bit, "1'b1");
     const auto state = [&](const char* name, ValueId enable, ValueId data, ValueId event) {
-        const auto declaration = graph.createOperation(OperationKind::kRegister, graph.internSymbol(name));
-        grh::setStateLogicalType(graph, declaration, bit);
-        grh::InitStep init;
+        const auto declaration = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol(name));
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, declaration, bit);
+        ::wolvrix::lib::dialect::grh::InitStep init;
         init.value = "1'bx";
-        grh::setStateInitSpec(graph, declaration, {init});
-        const auto read = make(OperationKind::kRegisterReadPort, bit, {});
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, declaration, {init});
+        const auto read = make(::wolvrix::lib::dialect::grh::op::registerReadPort, bit, {});
         graph.setAttr(graph.valueDef(read), "regSymbol", std::string(name));
-        const auto writer = graph.createOperation(OperationKind::kRegisterWritePort);
+        const auto writer = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort);
         for (const auto arg : {enable, data, event}) graph.addOperand(writer, arg);
         graph.setAttr(writer, "regSymbol", std::string(name));
         graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge"});
-        graph.assignWriterOrder(writer, name);
+        writerOrder.assign(graph, writer, name);
         return read;
     };
     const auto valid = state("valid", one, sample, clock);
     const auto same = state("same", sample, one, clock);
     const auto other = state("other", sample, one, otherClock);
-    const auto selected = make(OperationKind::kMux, bit, {valid, same, zero});
-    const auto unproven = make(OperationKind::kMux, bit, {valid, other, zero});
-    const auto sign = make(OperationKind::kMux, pair, {sample, literal(pair, "2'b11"), literal(pair, "2'b00")});
+    const auto selected = make(::wolvrix::lib::dialect::grh::op::mux, bit, {valid, same, zero});
+    const auto unproven = make(::wolvrix::lib::dialect::grh::op::mux, bit, {valid, other, zero});
+    const auto sign = make(::wolvrix::lib::dialect::grh::op::mux, pair, {sample, literal(pair, "2'b11"), literal(pair, "2'b00")});
     graph.bindOutputPort("selected", selected);
     graph.bindOutputPort("unproven", unproven);
     graph.bindOutputPort("sign", sign);
     const auto before = design.clone();
     run(design, "constant-analysis");
     validate(graph, "qualified writes and repeated signs");
-    require(graph.opKind(graph.valueDef(selected)) == OperationKind::kAssign &&
+    require(graph.opKind(graph.valueDef(selected)) == ::wolvrix::lib::dialect::grh::op::assign &&
             graph.opOperands(graph.valueDef(selected)).front() == valid,
             "matching data and valid sampling did not fold");
-    require(graph.opKind(graph.valueDef(unproven)) == OperationKind::kMux,
+    require(graph.opKind(graph.valueDef(unproven)) == ::wolvrix::lib::dialect::grh::op::mux,
             "different event clocks were treated as simultaneous");
-    require(graph.opKind(graph.valueDef(sign)) == OperationKind::kReplicate,
+    require(graph.opKind(graph.valueDef(sign)) == ::wolvrix::lib::dialect::grh::op::replicate,
             "wide sign mux did not become bit replication");
     grhsim_test::Oracle original(*before.findGraph("top")), candidate(graph);
     for (const auto [clockLevel, otherLevel, sampleLevel] : std::array<std::array<uint64_t, 3>, 8>{{
@@ -188,7 +191,7 @@ void qualifiedWriteAndSignReplication()
 struct RetainedOperation {
     OperationId operation;
     OperationKind kind;
-    std::vector<grh::ValueId> operands;
+    std::vector<::wolvrix::lib::core::ValueId> operands;
     std::vector<std::string> events;
 };
 
@@ -212,8 +215,8 @@ void pipeline(bool annotations)
     validate(graph, "Q0");
     auto before = design.clone();
     const auto opCount = graph.operations().size(), valueCount = graph.values().size();
-    const std::vector<grh::SemanticBinding> bindings(graph.semanticBindings().begin(), graph.semanticBindings().end());
-    std::vector<grh::SemanticNodeState> nodes;
+    const std::vector<::wolvrix::lib::core::SemanticBinding> bindings(graph.semanticBindings().begin(), graph.semanticBindings().end());
+    std::vector<::wolvrix::lib::core::SemanticNodeState> nodes;
     if (graph.semanticTree())
         for (const auto& binding : graph.semanticBindings())
             if (std::none_of(nodes.begin(), nodes.end(), [&](const auto& node) { return node.id == binding.semantic; }))
@@ -222,21 +225,21 @@ void pipeline(bool annotations)
     std::size_t states = 0, memories = 0, pipelineStates = 0;
     for (const auto op : graph.operations()) {
         const auto kind = graph.opKind(op);
-        if (kind == OperationKind::kRegister) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::registerDecl) {
             ++states;
             memories += graph.opAttrRange(op).find("firrtl.memory").has_value();
             pipelineStates += graph.opAttrRange(op).find("firrtl.memoryPipeline").has_value();
         }
-        if (kind == OperationKind::kRegister || kind == OperationKind::kLatch ||
-            grh::isRegisterWritePortKind(kind) || kind == OperationKind::kLatchWritePort ||
-            kind == OperationKind::kSystemTask || kind == OperationKind::kSystemFunction || kind == OperationKind::kDpicCall)
+        if (kind == ::wolvrix::lib::dialect::grh::op::registerDecl || kind == ::wolvrix::lib::dialect::grh::op::latch ||
+            ::wolvrix::lib::dialect::grh::isRegisterWritePortKind(kind) || kind == ::wolvrix::lib::dialect::grh::op::latchWritePort ||
+            kind == ::wolvrix::lib::dialect::grh::op::systemTask || kind == ::wolvrix::lib::dialect::grh::op::systemFunction || kind == ::wolvrix::lib::dialect::grh::op::dpicCall)
             retained.push_back({op, kind, {graph.opOperands(op).begin(), graph.opOperands(op).end()},
-                transform::grhsim::attribute<std::vector<std::string>>(graph, op, "eventEdge").value_or(std::vector<std::string>{})});
+                ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph, op, "eventEdge").value_or(std::vector<std::string>{})});
     }
     std::size_t memoryProofs = 0, scalarProofs = 0;
     const auto proofs = transform::detail::findConstantStateReads(graph, true);
     for (const auto& proof : proofs) {
-        const auto symbol = transform::grhsim::attribute<std::string>(graph, proof.operation, "regSymbol");
+        const auto symbol = ::wolvrix::lib::core::readAttribute<std::string>(graph, proof.operation, "regSymbol");
         require(symbol.has_value(), "F33 proof has no register reference");
         const auto declaration = graph.findOperation(*symbol);
         if (graph.opAttrRange(declaration).find("firrtl.memory")) ++memoryProofs;
@@ -257,16 +260,16 @@ void pipeline(bool annotations)
     require(std::ranges::equal(bindings, graph.semanticBindings()), "F33 ConstantAnalysis changed source endpoint identities");
     for (const auto& node : nodes) require(graph.semanticNodeState(node.id) == node, "F33 ConstantAnalysis changed Node identity/anchors");
     for (const auto& proof : proofs)
-        require(graph.opKind(proof.operation) == OperationKind::kConstant, "F33 initialized-state proof was not rewritten in place");
+        require(graph.opKind(proof.operation) == ::wolvrix::lib::dialect::grh::op::constant, "F33 initialized-state proof was not rewritten in place");
     for (const auto& saved : retained) {
         require(graph.opKind(saved.operation) == saved.kind, "F33 ConstantAnalysis deleted or retyped state/effect writer");
         require(std::ranges::equal(saved.operands, graph.opOperands(saved.operation)), "F33 ConstantAnalysis changed writer/effect operand identity");
-        require(transform::grhsim::attribute<std::vector<std::string>>(graph, saved.operation, "eventEdge").value_or(
+        require(::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph, saved.operation, "eventEdge").value_or(
             std::vector<std::string>{}) == saved.events, "F33 ConstantAnalysis changed state events");
     }
     const auto findEffect = [&](std::string_view label) {
         for (const auto operation : graph.operations()) {
-            if (graph.opKind(operation) != OperationKind::kSystemTask) continue;
+            if (graph.opKind(operation) != ::wolvrix::lib::dialect::grh::op::systemTask) continue;
             const auto attr = graph.opAttrRange(operation).find("firrtl.effectLabel");
             if (attr && attr->value().get<std::string>() == label) return operation;
         }
@@ -274,7 +277,7 @@ void pipeline(bool annotations)
     };
     const auto findStatementKind = [&](std::string_view kind) {
         for (const auto operation : graph.operations()) {
-            if (graph.opKind(operation) != OperationKind::kSystemTask) continue;
+            if (graph.opKind(operation) != ::wolvrix::lib::dialect::grh::op::systemTask) continue;
             const auto attr = graph.opAttrRange(operation).find("firrtl.statementKind");
             if (attr && attr->value().get<std::string>() == kind) return operation;
         }
@@ -336,13 +339,13 @@ void pipeline(bool annotations)
             "F33 FIRRTL changing state lost initial value, enable or event timing");
     }
     if (annotations) {
-        const auto stamp = transform::DesignStamp::capture(graph);
+        const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(graph);
         std::string error;
-        auto pass = transform::makePass("grhsim-dialect-translate", {}, error);
-        require(bool(pass), "missing grhsim-dialect-translate factory");
-        transform::PassManager manager;
+        auto pass = transform::makePass("simplify", {}, error);
+        require(bool(pass), "missing simplify factory");
+        ::wolvrix::lib::core::PassManager manager;
         manager.addPass(std::move(pass));
-        transform::PassDiagnostics diagnostics;
+        ::wolvrix::lib::core::PassDiagnostics diagnostics;
         const auto outcome = manager.run(design, diagnostics);
         require(!outcome.success && !outcome.changed && stamp.matches(graph),
             "F33 opened an unsupported successor or mutated before rejecting it");

@@ -1,6 +1,7 @@
 #include "native/module/methods.hpp"
 
 #include "core/store.hpp"
+#include "emit/grhsim/readable-store.hpp"
 #include "native/diagnostics/to_python.hpp"
 #include "native/session/storage.hpp"
 
@@ -210,9 +211,9 @@ namespace wolvrix::app::pybind
             return nullptr;
         }
 
-        wolvrix::lib::store::StoreDiagnostics diagnostics;
-        wolvrix::lib::store::StoreJson store(&diagnostics);
-        wolvrix::lib::store::StoreOptions options;
+        wolvrix::lib::core::StoreDiagnostics diagnostics;
+        wolvrix::lib::core::StoreJson store(&diagnostics);
+        wolvrix::lib::core::StoreOptions options;
         options.jsonMode = mode;
         options.emitDefUsers = emitDefUsers != 0;
         options.emitSourceLocations = emitSourceLocations != 0;
@@ -250,9 +251,9 @@ namespace wolvrix::app::pybind
         if (path.filename().empty()) {
             PyErr_SetString(PyExc_ValueError, "store_text(...) expects an output file path"); return nullptr;
         }
-        wolvrix::lib::store::StoreDiagnostics diagnostics;
-        wolvrix::lib::store::StoreText store(&diagnostics, &session->nativeValues);
-        wolvrix::lib::store::StoreOptions options;
+        wolvrix::lib::core::StoreDiagnostics diagnostics;
+        wolvrix::lib::emit::GrhsimReadableStore store(&diagnostics, &session->nativeValues);
+        wolvrix::lib::core::StoreOptions options;
         options.outputFilename = path.filename().string();
         if (!path.parent_path().empty()) options.outputDir = path.parent_path().string();
         options.topOverrides = std::move(tops);

@@ -13,7 +13,7 @@
 Chisel Vec register dynamic read
   -> FIRRTL dynamic Vec index
   -> SV no aggregate 下的 wide concat + dynamic slice
-  -> GRH 中的 kConcat(register reads...) + kSliceArray/kSliceDynamic
+  -> GRH 中的 grh.concat(register reads...) + grh.sliceArray/grh.sliceDynamic
   -> GrhSIM 生成 C++ 时先物化大 concat，再 slice
 ```
 
@@ -44,7 +44,7 @@ Chisel Vec register dynamic read
 
 ## 非目标
 
-- 不把标量 `kRegister` / `kLatch` 合并成数组寄存器（kRegister + shape）。
+- 不把标量 `grh.registerDecl` / `grh.latch` 合并成数组寄存器（grh.registerDecl + shape）。
 - 不引入新的公开 GRH dialect。
 - 不要求 ingest、transform pass 或其他 emitter 理解 GrhSIM 专用 combine。
 - 不改变 SV emit 或 JSON store/load 行为。
@@ -422,20 +422,20 @@ direct_state_array_read(view, idx)
 第一版只匹配最小必要形态：
 
 ```text
-read_0  = kRegisterReadPort(reg_0)
-read_1  = kRegisterReadPort(reg_1)
+read_0  = grh.registerReadPort(reg_0)
+read_1  = grh.registerReadPort(reg_1)
 ...
-read_N  = kRegisterReadPort(reg_N)
+read_N  = grh.registerReadPort(reg_N)
 
-packed  = kConcat(read_N, ..., read_1, read_0)
-elem    = kSliceArray(packed, index)          // elemWidth == reg width
+packed  = grh.concat(read_N, ..., read_1, read_0)
+elem    = grh.sliceArray(packed, index)          // elemWidth == reg width
 ```
 
 也支持等价的 dynamic slice：
 
 ```text
 start = index * elemWidth [+ constant row offset]
-elem  = kSliceDynamic(packed, start)
+elem  = grh.sliceDynamic(packed, start)
 ```
 
 匹配成功后，GrhSIM emit 内部把 `elem` 看成：
@@ -476,17 +476,17 @@ struct ScalarStateArrayReadPayload {
 
 第一版保守匹配：
 
-1. `kConcat` result 至少有一个用户。
-2. `kConcat` 的所有 operand 都来自同类 state read：
-   - 全部是 `kRegisterReadPort`，或
-   - 全部是 `kLatchReadPort`。
+1. `grh.concat` result 至少有一个用户。
+2. `grh.concat` 的所有 operand 都来自同类 state read：
+   - 全部是 `grh.registerReadPort`，或
+   - 全部是 `grh.latchReadPort`。
 3. 每个 read port 目标 state 存在于 `model.stateBySymbol`。
 4. 所有成员 state 都是 logic scalar width。
 5. 所有成员 state width 相同，且等于 slice element width。
 6. concat operand 顺序可以明确映射到 element index。
 7. concat result 的所有用户都必须是兼容的 element read：
-   - `kSliceArray(concat, idx)` 且 `sliceWidth == elemWidth`
-   - 或 `kSliceDynamic(concat, start)` 且 `start` 可解析为 `idx * elemWidth + constant`
+   - `grh.sliceArray(concat, idx)` 且 `sliceWidth == elemWidth`
+   - 或 `grh.sliceDynamic(concat, start)` 且 `start` 可解析为 `idx * elemWidth + constant`
 8. slice result 的 bit width 必须等于 `elemWidth`。
 9. concat result 没有其他普通用户。
 
@@ -494,7 +494,7 @@ struct ScalarStateArrayReadPayload {
 
 ### Index 语义
 
-`kSliceArray` 语义是：
+`grh.sliceArray` 语义是：
 
 ```text
 result = packed[index * elemWidth +: elemWidth]
@@ -508,7 +508,7 @@ index 1 -> next element       -> stateSymbols[1]
 ...
 ```
 
-对 `kSliceDynamic`，只支持可安全解析的 start：
+对 `grh.sliceDynamic`，只支持可安全解析的 start：
 
 ```text
 index * elemWidth
@@ -628,8 +628,8 @@ emit code
 7. 添加 diagnostics 环境变量。
 
 8. 实现 `ScalarStateArrayReadCombineRule`：
-   - 先支持 `kConcat -> kSliceArray`
-   - 再支持 `kSliceDynamic`
+   - 先支持 `grh.concat -> grh.sliceArray`
+   - 再支持 `grh.sliceDynamic`
    - 第一版使用 switch lowering
 
 9. 增加 focused tests。
@@ -658,12 +658,12 @@ emit code
 
 覆盖：
 
-- 4 个 scalar register concat 后 `kSliceArray`。
+- 4 个 scalar register concat 后 `grh.sliceArray`。
 - concat result 有非 slice user 时不匹配。
 - width mismatch 时不匹配。
 - mixed register/latch 时不匹配。
-- `kSliceDynamic(index * width)` 能匹配。
-- unsupported `kSliceDynamic` start 回退普通 emit。
+- `grh.sliceDynamic(index * width)` 能匹配。
+- unsupported `grh.sliceDynamic` start 回退普通 emit。
 
 测试重点不只是生成成功，还要检查生成 C++ 中：
 

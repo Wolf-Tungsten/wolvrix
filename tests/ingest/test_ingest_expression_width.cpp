@@ -1,4 +1,5 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <array>
 #include <filesystem>
@@ -11,7 +12,7 @@
 
 namespace {
 
-using wolvrix::lib::grh::OperationKind;
+using wolvrix::lib::core::OperationKind;
 
 int fail(const std::string& message) {
     std::cerr << "[ingest-expression-width] " << message << '\n';
@@ -50,37 +51,37 @@ int testExpressionWidths(const std::filesystem::path& sourcePath) {
         return fail("Failed to compile " + sourcePath.string());
     }
     wolvrix::lib::ingest::ConvertDriver driver;
-    const wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
+    const wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
     if (!driver.diagnostics().empty()) {
         return fail("Unexpected ingest diagnostics");
     }
-    const wolvrix::lib::grh::Graph* graph = design.findGraph("expression_width");
+    const wolvrix::lib::core::Graph* graph = design.findGraph("expression_width");
     if (!graph) {
         return fail("Missing expression_width graph");
     }
 
     constexpr std::array booleanKinds = {
-        OperationKind::kEq, OperationKind::kNe, OperationKind::kCaseEq,
-        OperationKind::kCaseNe, OperationKind::kWildcardEq, OperationKind::kWildcardNe,
-        OperationKind::kLt, OperationKind::kLe, OperationKind::kGt, OperationKind::kGe,
-        OperationKind::kLogicAnd, OperationKind::kLogicOr, OperationKind::kLogicNot,
-        OperationKind::kReduceAnd, OperationKind::kReduceOr, OperationKind::kReduceXor,
-        OperationKind::kReduceNand, OperationKind::kReduceNor, OperationKind::kReduceXnor
+        ::wolvrix::lib::dialect::grh::op::eq, ::wolvrix::lib::dialect::grh::op::ne, ::wolvrix::lib::dialect::grh::op::caseEq,
+        ::wolvrix::lib::dialect::grh::op::caseNe, ::wolvrix::lib::dialect::grh::op::wildcardEq, ::wolvrix::lib::dialect::grh::op::wildcardNe,
+        ::wolvrix::lib::dialect::grh::op::lt, ::wolvrix::lib::dialect::grh::op::le, ::wolvrix::lib::dialect::grh::op::gt, ::wolvrix::lib::dialect::grh::op::ge,
+        ::wolvrix::lib::dialect::grh::op::logicAnd, ::wolvrix::lib::dialect::grh::op::logicOr, ::wolvrix::lib::dialect::grh::op::logicNot,
+        ::wolvrix::lib::dialect::grh::op::reduceAnd, ::wolvrix::lib::dialect::grh::op::reduceOr, ::wolvrix::lib::dialect::grh::op::reduceXor,
+        ::wolvrix::lib::dialect::grh::op::reduceNand, ::wolvrix::lib::dialect::grh::op::reduceNor, ::wolvrix::lib::dialect::grh::op::reduceXnor
     };
     std::array<unsigned, booleanKinds.size()> counts{};
     unsigned targetOrs = 0;
     unsigned targetMuxes = 0;
     unsigned predicateMuxes = 0;
     unsigned products = 0;
-    for (const wolvrix::lib::grh::OperationId id : graph->operations()) {
-        const wolvrix::lib::grh::Operation op = graph->getOperation(id);
-        if (op.kind() == OperationKind::kMul) {
+    for (const wolvrix::lib::core::OperationId id : graph->operations()) {
+        const wolvrix::lib::core::Operation op = graph->getOperation(id);
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::mul) {
             ++products;
             if (op.results().size() != 1 || graph->getValue(op.results()[0]).width() != 22) {
                 return fail("Product must wrap at its elaborated 22-bit operand width");
             }
         }
-        if (op.kind() == OperationKind::kOr) {
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::bitOr) {
             ++targetOrs;
             if (op.results().size() != 1 || graph->getValue(op.results()[0]).width() != 22) {
                 return fail("Target OR must preserve 22 bits before boolean evaluation: " +
@@ -92,7 +93,7 @@ int testExpressionWidths(const std::filesystem::path& sourcePath) {
                 }
             }
         }
-        if (op.kind() == OperationKind::kMux) {
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::mux) {
             if (op.operands().size() != 3 || op.results().size() != 1 ||
                 graph->getValue(op.operands()[0]).width() != 1) {
                 return fail("Mux must have a one-bit condition and two value operands");
@@ -104,7 +105,7 @@ int testExpressionWidths(const std::filesystem::path& sourcePath) {
                 ++predicateMuxes;
                 const auto predicate = graph->getValue(op.operands()[0]);
                 if (!predicate.definingOp().valid() ||
-                    graph->getOperation(predicate.definingOp()).kind() != OperationKind::kReduceOr) {
+                    graph->getOperation(predicate.definingOp()).kind() != ::wolvrix::lib::dialect::grh::op::reduceOr) {
                     return fail("Wide conditional predicate must test all 22 bits");
                 }
             } else {
@@ -121,7 +122,7 @@ int testExpressionWidths(const std::filesystem::path& sourcePath) {
             }
             for (const auto operand : op.operands()) {
                 if (graph->getValue(operand).width() != 22) {
-                    return fail(std::string(wolvrix::lib::grh::toString(op.kind())) +
+                    return fail(std::string(wolvrix::lib::core::toString(op.kind())) +
                                 " operand lost target bits");
                 }
             }
@@ -133,7 +134,7 @@ int testExpressionWidths(const std::filesystem::path& sourcePath) {
     for (std::size_t i = 0; i < counts.size(); ++i) {
         if (counts[i] == 0) {
             return fail("Missing coverage for " +
-                        std::string(wolvrix::lib::grh::toString(booleanKinds[i])));
+                        std::string(wolvrix::lib::core::toString(booleanKinds[i])));
         }
     }
     return 0;

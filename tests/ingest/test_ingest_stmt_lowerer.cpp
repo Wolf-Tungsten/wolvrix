@@ -1,4 +1,5 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -114,7 +115,7 @@ bool buildLoweringPlan(const std::filesystem::path& sourcePath, std::string_view
         return false;
     }
 
-    wolvrix::lib::Logger logger;
+    wolvrix::lib::core::Logger logger;
     wolvrix::lib::ingest::PlanCache planCache;
     wolvrix::lib::ingest::PlanTaskQueue planQueue;
     planQueue.reset();
@@ -136,7 +137,7 @@ bool buildLoweringPlan(const std::filesystem::path& sourcePath, std::string_view
     return true;
 }
 
-bool hasOp(const wolvrix::lib::ingest::LoweringPlan& plan, wolvrix::lib::grh::OperationKind op) {
+bool hasOp(const wolvrix::lib::ingest::LoweringPlan& plan, wolvrix::lib::core::OperationKind op) {
     for (const auto& value : plan.values) {
         if (value.kind == wolvrix::lib::ingest::ExprNodeKind::Operation && value.op == op) {
             return true;
@@ -226,10 +227,10 @@ int testLowerer(const std::filesystem::path& sourcePath) {
         }
         const auto& guardNode = lowering.values[write.guard];
         if (guardNode.kind == wolvrix::lib::ingest::ExprNodeKind::Operation) {
-            if (guardNode.op == wolvrix::lib::grh::OperationKind::kLogicNot) {
+            if (guardNode.op == ::wolvrix::lib::dialect::grh::op::logicNot) {
                 hasLogicNot = true;
             }
-            if (guardNode.op == wolvrix::lib::grh::OperationKind::kLogicAnd) {
+            if (guardNode.op == ::wolvrix::lib::dialect::grh::op::logicAnd) {
                 hasLogicAnd = true;
             }
         }
@@ -324,10 +325,10 @@ int testCase(const std::filesystem::path& sourcePath) {
     if (lowering.writes.size() != 3) {
         return fail("Expected 3 write intents in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kEq)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::eq)) {
         return fail("Missing eq op in " + sourcePath.string());
     }
-    if (hasOp(lowering, wolvrix::lib::grh::OperationKind::kCaseEq)) {
+    if (hasOp(lowering, ::wolvrix::lib::dialect::grh::op::caseEq)) {
         std::size_t opCount = 0;
         for (const auto& value : lowering.values) {
             if (value.kind == wolvrix::lib::ingest::ExprNodeKind::Operation) {
@@ -337,10 +338,10 @@ int testCase(const std::filesystem::path& sourcePath) {
         return fail("Unexpected case-eq op (ops=" + std::to_string(opCount) + ") in " +
                     sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kLogicOr)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::logicOr)) {
         return fail("Missing logic-or op in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kLogicNot)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::logicNot)) {
         return fail("Missing logic-not op in " + sourcePath.string());
     }
     if (diagnostics.hasError()) {
@@ -357,7 +358,7 @@ int testCaseIncomplete(const std::filesystem::path& sourcePath) {
         return fail("Failed to build lowering plan for " + sourcePath.string());
     }
 
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kCaseEq)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::caseEq)) {
         return fail("Missing case-eq op in " + sourcePath.string());
     }
     if (!hasWarningMessage(diagnostics, "4-state semantics")) {
@@ -380,10 +381,10 @@ int testCaseZ(const std::filesystem::path& sourcePath) {
     if (lowering.writes.size() != 3) {
         return fail("Expected 3 write intents in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kEq)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::eq)) {
         return fail("Missing eq op in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kAnd)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::bitAnd)) {
         return fail("Missing mask-and op in " + sourcePath.string());
     }
     if (diagnostics.hasError()) {
@@ -403,10 +404,10 @@ int testCaseX(const std::filesystem::path& sourcePath) {
     if (lowering.writes.size() != 3) {
         return fail("Expected 3 write intents in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kEq)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::eq)) {
         return fail("Missing eq op in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kAnd)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::bitAnd)) {
         return fail("Missing mask-and op in " + sourcePath.string());
     }
     if (diagnostics.hasError()) {
@@ -426,10 +427,10 @@ int testCaseZ2State(const std::filesystem::path& sourcePath) {
     if (lowering.writes.size() != 3) {
         return fail("Expected 3 write intents in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kEq)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::eq)) {
         return fail("Missing eq op in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kAnd)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::bitAnd)) {
         return fail("Missing mask-and op in " + sourcePath.string());
     }
     if (diagnostics.hasError()) {
@@ -449,10 +450,10 @@ int testCaseX2State(const std::filesystem::path& sourcePath) {
     if (lowering.writes.size() != 3) {
         return fail("Expected 3 write intents in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kEq)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::eq)) {
         return fail("Missing eq op in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kAnd)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::bitAnd)) {
         return fail("Missing mask-and op in " + sourcePath.string());
     }
     if (diagnostics.hasError()) {
@@ -472,17 +473,17 @@ int testCaseInside(const std::filesystem::path& sourcePath) {
     if (lowering.writes.size() != 5) {
         return fail("Expected 5 write intents in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kWildcardEq)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::wildcardEq)) {
         return fail("Missing wildcard-eq op in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kGe) ||
-        !hasOp(lowering, wolvrix::lib::grh::OperationKind::kLe)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::ge) ||
+        !hasOp(lowering, ::wolvrix::lib::dialect::grh::op::le)) {
         return fail("Missing range compare ops in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kAdd) ||
-        !hasOp(lowering, wolvrix::lib::grh::OperationKind::kSub) ||
-        !hasOp(lowering, wolvrix::lib::grh::OperationKind::kMul) ||
-        !hasOp(lowering, wolvrix::lib::grh::OperationKind::kDiv)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::add) ||
+        !hasOp(lowering, ::wolvrix::lib::dialect::grh::op::sub) ||
+        !hasOp(lowering, ::wolvrix::lib::dialect::grh::op::mul) ||
+        !hasOp(lowering, ::wolvrix::lib::dialect::grh::op::div)) {
         return fail("Missing tolerance math ops in " + sourcePath.string());
     }
     if (diagnostics.hasError()) {
@@ -580,7 +581,7 @@ int testLhsConcat(const std::filesystem::path& sourcePath) {
         }
         const auto& node = lowering.values[write.value];
         if (node.kind != wolvrix::lib::ingest::ExprNodeKind::Operation ||
-            node.op != wolvrix::lib::grh::OperationKind::kSliceDynamic) {
+            node.op != ::wolvrix::lib::dialect::grh::op::sliceDynamic) {
             return fail("Expected RHS slice op for concat LHS in " + sourcePath.string());
         }
     }
@@ -622,7 +623,7 @@ int testLhsStream(const std::filesystem::path& sourcePath) {
         }
         const auto& node = lowering.values[write.value];
         if (node.kind != wolvrix::lib::ingest::ExprNodeKind::Operation ||
-            node.op != wolvrix::lib::grh::OperationKind::kSliceDynamic) {
+            node.op != ::wolvrix::lib::dialect::grh::op::sliceDynamic) {
             return fail("Expected RHS slice op for streaming LHS in " + sourcePath.string());
         }
     }
@@ -1115,8 +1116,8 @@ int testForBreakDynamic(const std::filesystem::path& sourcePath) {
     if (guarded != lowering.writes.size()) {
         return fail("Expected all writes guarded in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kLogicNot) ||
-        !hasOp(lowering, wolvrix::lib::grh::OperationKind::kLogicAnd)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::logicNot) ||
+        !hasOp(lowering, ::wolvrix::lib::dialect::grh::op::logicAnd)) {
         return fail("Missing guard ops for dynamic break in " + sourcePath.string());
     }
     if (diagnostics.hasError()) {
@@ -1146,8 +1147,8 @@ int testForContinueDynamic(const std::filesystem::path& sourcePath) {
     if (guarded != lowering.writes.size()) {
         return fail("Expected all writes guarded in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kLogicNot) ||
-        !hasOp(lowering, wolvrix::lib::grh::OperationKind::kLogicAnd)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::logicNot) ||
+        !hasOp(lowering, ::wolvrix::lib::dialect::grh::op::logicAnd)) {
         return fail("Missing guard ops for dynamic continue in " + sourcePath.string());
     }
     if (diagnostics.hasError()) {
@@ -1167,8 +1168,8 @@ int testForBreakCaseDynamic(const std::filesystem::path& sourcePath) {
     if (lowering.writes.size() != 3) {
         return fail("Expected 3 write intents in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kLogicNot) ||
-        !hasOp(lowering, wolvrix::lib::grh::OperationKind::kLogicAnd)) {
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::logicNot) ||
+        !hasOp(lowering, ::wolvrix::lib::dialect::grh::op::logicAnd)) {
         return fail("Missing guard ops for case break in " + sourcePath.string());
     }
     if (diagnostics.hasError()) {
@@ -1204,11 +1205,11 @@ int testDisplayLowering(const std::filesystem::path& sourcePath) {
     }
     const auto& formatNode = lowering.values[displayStmt->systemTask.args.front()];
     if (formatNode.kind != wolvrix::lib::ingest::ExprNodeKind::Constant ||
-        formatNode.valueType != wolvrix::lib::grh::ValueType::String ||
+        formatNode.valueType != wolvrix::lib::core::ValueType::String ||
         !matchesFormatLiteral(formatNode.literal, "a=%0d")) {
         std::string detail = "Unexpected display format literal: literal='" +
                              formatNode.literal + "', type=" +
-                             std::string(wolvrix::lib::grh::toString(formatNode.valueType)) +
+                             std::string(wolvrix::lib::core::toString(formatNode.valueType)) +
                              " in " + sourcePath.string();
         return fail(detail);
     }
@@ -1271,11 +1272,11 @@ int testDisplayTimeLowering(const std::filesystem::path& sourcePath) {
     }
     const auto& formatNode = lowering.values[formatId];
     if (formatNode.kind != wolvrix::lib::ingest::ExprNodeKind::Constant ||
-        formatNode.valueType != wolvrix::lib::grh::ValueType::String ||
+        formatNode.valueType != wolvrix::lib::core::ValueType::String ||
         !matchesFormatLiteral(formatNode.literal, "t=%t/%0t")) {
         std::string detail = "Unexpected display format literal: literal='" +
                              formatNode.literal + "', type=" +
-                             std::string(wolvrix::lib::grh::toString(formatNode.valueType)) +
+                             std::string(wolvrix::lib::core::toString(formatNode.valueType)) +
                              " in " + sourcePath.string();
         return fail(detail);
     }
@@ -1286,7 +1287,7 @@ int testDisplayTimeLowering(const std::filesystem::path& sourcePath) {
         }
         const auto& argNode = lowering.values[argId];
         if (argNode.kind != wolvrix::lib::ingest::ExprNodeKind::Operation ||
-            argNode.op != wolvrix::lib::grh::OperationKind::kSystemFunction ||
+            argNode.op != ::wolvrix::lib::dialect::grh::op::systemFunction ||
             argNode.systemName != "time") {
             return fail("Unexpected display time arg in " + sourcePath.string());
         }

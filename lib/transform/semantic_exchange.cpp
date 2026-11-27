@@ -1,7 +1,8 @@
-#include "core/semantic_exchange.hpp"
-#include "core/serialization_ids.hpp"
-#include "core/state.hpp"
-#include "../transform/constant_index.hpp"
+#include "transform/semantic_exchange.hpp"
+#include "core/detail/serialization_ids.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
+#include "constant_index.hpp"
 
 #include <algorithm>
 #include <array>
@@ -27,7 +28,9 @@
 #include <utility>
 #include <vector>
 
-namespace wolvrix::lib::grh {
+namespace wolvrix::lib::transform {
+using namespace core;
+
 namespace {
 constexpr std::string_view nodeHeader = "node_id\tname_path_json\tnative_name\n";
 constexpr std::string_view connectionHeader = "connection_id\tsource_node_id\ttarget_node_id\tkind\tresolution\tcandidate_sources_json\treason\n";
@@ -627,7 +630,7 @@ SemanticConnectionSnapshot semanticConnectionsImpl(const Graph& graph, std::span
                 if (!workspace.markOperation(operation.index, epoch)) continue;
                 if (operationTargetVisits) targetOperations.push_back(operation);
                 const auto kind = graph.opKind(operation);
-                if (kind == OperationKind::kInstance || kind == OperationKind::kBlackbox) {
+                if (kind == ::wolvrix::lib::dialect::grh::op::instance || kind == ::wolvrix::lib::dialect::grh::op::blackbox) {
                     // There is no public blackbox object/port identity to guess here.
                     ConnectionCauseContext cause;
                     cause.kind = ConnectionCauseKind::externalOperation;
@@ -3947,7 +3950,7 @@ void writeSemanticNodeDetails(const Graph& graph, const std::filesystem::path& p
 SemanticRhsSource semanticRhsSource(const Graph& graph, SemanticId target, OperationId operation, ValueId value) {
     SemanticRhsSource source;
     SemanticRhsSource named;
-    const bool assignment = graph.opKind(operation) == OperationKind::kAssign &&
+    const bool assignment = graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::assign &&
         graph.opOperands(operation).size() == 1;
     for (const auto row : graph.semanticBoundaryUseIndicesForNode(target)) {
         const auto& use = graph.semanticBoundaryUses()[row];
@@ -3999,30 +4002,30 @@ void visitSemanticRhsPredecessors(const Graph& graph, std::span<const SemanticId
 
 std::string rhsOperationClass(OperationKind kind) {
     switch (kind) {
-    case OperationKind::kMux:
-    case OperationKind::kAdd:
-    case OperationKind::kSub:
-    case OperationKind::kMul:
-    case OperationKind::kDiv:
-    case OperationKind::kMod:
-    case OperationKind::kLt:
-    case OperationKind::kLe:
-    case OperationKind::kGt:
-    case OperationKind::kGe:
-    case OperationKind::kEq:
-    case OperationKind::kNe:
-    case OperationKind::kAnd:
-    case OperationKind::kOr:
-    case OperationKind::kXor:
-    case OperationKind::kNot:
-    case OperationKind::kConcat:
-    case OperationKind::kReduceAnd:
-    case OperationKind::kReduceOr:
-    case OperationKind::kReduceXor:
-    case OperationKind::kSliceStatic:
-    case OperationKind::kConstant:
+    case ::wolvrix::lib::dialect::grh::op::mux:
+    case ::wolvrix::lib::dialect::grh::op::add:
+    case ::wolvrix::lib::dialect::grh::op::sub:
+    case ::wolvrix::lib::dialect::grh::op::mul:
+    case ::wolvrix::lib::dialect::grh::op::div:
+    case ::wolvrix::lib::dialect::grh::op::mod:
+    case ::wolvrix::lib::dialect::grh::op::lt:
+    case ::wolvrix::lib::dialect::grh::op::le:
+    case ::wolvrix::lib::dialect::grh::op::gt:
+    case ::wolvrix::lib::dialect::grh::op::ge:
+    case ::wolvrix::lib::dialect::grh::op::eq:
+    case ::wolvrix::lib::dialect::grh::op::ne:
+    case ::wolvrix::lib::dialect::grh::op::bitAnd:
+    case ::wolvrix::lib::dialect::grh::op::bitOr:
+    case ::wolvrix::lib::dialect::grh::op::bitXor:
+    case ::wolvrix::lib::dialect::grh::op::bitNot:
+    case ::wolvrix::lib::dialect::grh::op::concat:
+    case ::wolvrix::lib::dialect::grh::op::reduceAnd:
+    case ::wolvrix::lib::dialect::grh::op::reduceOr:
+    case ::wolvrix::lib::dialect::grh::op::reduceXor:
+    case ::wolvrix::lib::dialect::grh::op::sliceStatic:
+    case ::wolvrix::lib::dialect::grh::op::constant:
         return std::string(toString(kind));
-    case OperationKind::kSliceArray:
+    case ::wolvrix::lib::dialect::grh::op::sliceArray:
         return "array_index";
     default:
         return "other:" + std::string(toString(kind));
@@ -4048,10 +4051,10 @@ RhsRoot normalizeRhsRoot(const Graph& graph, SemanticId target, ValueId value) {
     while (const auto definition = graph.valueDef(value)) {
         const auto kind = graph.opKind(definition);
         const auto operands = graph.opOperands(definition);
-        if (kind == OperationKind::kSliceArray && !operands.empty())
+        if (kind == ::wolvrix::lib::dialect::grh::op::sliceArray && !operands.empty())
             return {signView ? "sign_view" : "array_index", semanticRhsSource(graph, target, definition, operands[0]).name,
                     operands.subspan(1)};
-        if (kind != OperationKind::kAssign || operands.size() != 1)
+        if (kind != ::wolvrix::lib::dialect::grh::op::assign || operands.size() != 1)
             return {signView ? "sign_view" : rhsOperationClass(kind)};
         const auto input = operands[0];
         const auto source = semanticRhsSource(graph, target, definition, input);
@@ -4062,7 +4065,7 @@ RhsRoot normalizeRhsRoot(const Graph& graph, SemanticId target, ValueId value) {
             if (signView || from.kind != ValueType::Logic || to.kind != ValueType::Logic ||
                 from.width != to.width || from.shape != to.shape || from.domain != to.domain ||
                 from.isSigned == to.isSigned)
-                return {signView ? "sign_view" : "other:kAssign"};
+                return {signView ? "sign_view" : "other:grh.assign"};
             const auto narrowedSlice = graph.opAttrRange(definition).find(kNarrowedSliceReference);
             signView = !source.name || !narrowedSlice || !narrowedSlice->value().get<bool>().value_or(false);
         }
@@ -4070,12 +4073,12 @@ RhsRoot normalizeRhsRoot(const Graph& graph, SemanticId target, ValueId value) {
             return {signView ? "sign_view" : "reference", source.name};
         if (!graph.semanticBindingsForValue(input).empty() ||
             std::find(visited.begin(), visited.end(), input) != visited.end())
-            return {signView ? "sign_view" : "other:kAssign"};
+            return {signView ? "sign_view" : "other:grh.assign"};
         visited.push_back(value);
         value = input;
     }
     if (signView) return {"sign_view"};
-    return {visited.empty() ? "" : "other:kAssign"};
+    return {visited.empty() ? "" : "other:grh.assign"};
 }
 
 void writeRhsRow(std::ostream& out, const Graph& graph, SemanticId id, std::size_t predecessors) {
@@ -4109,7 +4112,7 @@ void writeRhsRow(std::ostream& out, const Graph& graph, SemanticId id, std::size
     out << '\t' << predecessors;
     if (!anchor) out << "\t\\N\t\\N\n";
     else out << '\t' << (root ? 1 : 0) << '\t'
-             << (normalized.rootClass == "kConstant" ? "true" : "false") << '\n';
+             << (normalized.rootClass == "grh.constant" ? "true" : "false") << '\n';
 }
 } // namespace
 
@@ -4305,11 +4308,11 @@ void writeSemanticSnapshot(const Graph& graph, const std::filesystem::path& dire
             << ",\"graph_index\":" << graph.id().index << ",\"graph_generation\":" << graph.id().generation << "}\n"
                "kind\tserialized_id\tnative_index\tnative_generation\n";
         uint64_t count = 0;
-        forEachSerializedValue(graph, [&](uint32_t serialized, ValueId value) {
+        core::detail::forEachSerializedValue(graph, [&](uint32_t serialized, ValueId value) {
             mapping << "value\t" << serialized << '\t' << value.index << '\t' << value.generation << '\n';
             ++count;
         });
-        forEachSerializedOperation(graph, [&](uint32_t serialized, OperationId operation) {
+        core::detail::forEachSerializedOperation(graph, [&](uint32_t serialized, OperationId operation) {
             mapping << "operation\t" << serialized << '\t' << operation.index << '\t' << operation.generation << '\n';
             ++count;
         });
@@ -4339,7 +4342,7 @@ void writeSemanticSnapshot(const Graph& graph, const std::filesystem::path& dire
         std::unordered_map<std::string, std::size_t> stateBySymbol;
         for (const auto operation : graph.operations()) {
             const auto kind = graph.opKind(operation);
-            if (kind != OperationKind::kRegister && kind != OperationKind::kLatch) continue;
+            if (kind != ::wolvrix::lib::dialect::grh::op::registerDecl && kind != ::wolvrix::lib::dialect::grh::op::latch) continue;
             const auto native = graph.getOperation(operation);
             const auto ids = graph.opSemanticIds(operation);
             states.push_back({operation, std::string(native.symbolText()), std::string(toString(kind)),
@@ -4387,7 +4390,7 @@ void writeSemanticSnapshot(const Graph& graph, const std::filesystem::path& dire
         };
         for (const auto& state : states) {
             const auto native = graph.getOperation(state.id);
-            const auto logicalType = grh::stateLogicalType(graph, state.id);
+            const auto logicalType = ::wolvrix::lib::dialect::grh::stateLogicalType(graph, state.id);
             out << "{\"record\":\"state\",\"operation\":";
             writeDetailRef(out, state.id);
             out << ",\"kind\":" << quote(state.kind) << ",\"symbol\":" << quote(state.symbol)
@@ -4405,11 +4408,11 @@ void writeSemanticSnapshot(const Graph& graph, const std::filesystem::path& dire
         std::size_t actionCount = 0;
         for (const auto operation : graph.operations()) {
             const auto kind = graph.opKind(operation);
-            const bool read = isRegisterReadPortKind(kind) || kind == OperationKind::kLatchReadPort;
-            const bool write = isRegisterWritePortKind(kind) || kind == OperationKind::kLatchWritePort;
+            const bool read = ::wolvrix::lib::dialect::grh::isRegisterReadPortKind(kind) || kind == ::wolvrix::lib::dialect::grh::op::latchReadPort;
+            const bool write = ::wolvrix::lib::dialect::grh::isRegisterWritePortKind(kind) || kind == ::wolvrix::lib::dialect::grh::op::latchWritePort;
             if (!read && !write) continue;
             const auto attrs = graph.opAttrRange(operation);
-            const auto attrName = kind == OperationKind::kLatchReadPort || kind == OperationKind::kLatchWritePort
+            const auto attrName = kind == ::wolvrix::lib::dialect::grh::op::latchReadPort || kind == ::wolvrix::lib::dialect::grh::op::latchWritePort
                 ? "latchSymbol" : "regSymbol";
             const auto target = attrs.find(attrName);
             const std::string targetSymbol = target && target->value().kind() == AttrValueKind::String
@@ -4492,7 +4495,7 @@ void writeSemanticStateActions(const Graph& graph, const std::filesystem::path& 
     std::unordered_map<std::string, std::size_t> stateBySymbol;
     for (const auto operation : graph.operations()) {
         const auto kind = graph.opKind(operation);
-        if (kind != OperationKind::kRegister && kind != OperationKind::kLatch) continue;
+        if (kind != ::wolvrix::lib::dialect::grh::op::registerDecl && kind != ::wolvrix::lib::dialect::grh::op::latch) continue;
         const auto native = graph.getOperation(operation);
         const auto ids = graph.opSemanticIds(operation);
         states.push_back({operation, std::string(native.symbolText()), std::string(toString(kind)),
@@ -4539,7 +4542,7 @@ void writeSemanticStateActions(const Graph& graph, const std::filesystem::path& 
     };
     for (const auto& state : states) {
         const auto native = graph.getOperation(state.id);
-        const auto logicalType = grh::stateLogicalType(graph, state.id);
+        const auto logicalType = ::wolvrix::lib::dialect::grh::stateLogicalType(graph, state.id);
         out << "{\"record\":\"state\",\"operation\":";
         writeDetailRef(out, state.id);
         out << ",\"kind\":" << quote(state.kind) << ",\"symbol\":" << quote(state.symbol)
@@ -4556,11 +4559,11 @@ void writeSemanticStateActions(const Graph& graph, const std::filesystem::path& 
     std::size_t actionCount = 0;
     for (const auto operation : graph.operations()) {
         const auto kind = graph.opKind(operation);
-        const bool read = isRegisterReadPortKind(kind) || kind == OperationKind::kLatchReadPort;
-        const bool write = isRegisterWritePortKind(kind) || kind == OperationKind::kLatchWritePort;
+        const bool read = ::wolvrix::lib::dialect::grh::isRegisterReadPortKind(kind) || kind == ::wolvrix::lib::dialect::grh::op::latchReadPort;
+        const bool write = ::wolvrix::lib::dialect::grh::isRegisterWritePortKind(kind) || kind == ::wolvrix::lib::dialect::grh::op::latchWritePort;
         if (!read && !write) continue;
         const auto attrs = graph.opAttrRange(operation);
-        const auto attrName = kind == OperationKind::kLatchReadPort || kind == OperationKind::kLatchWritePort
+        const auto attrName = kind == ::wolvrix::lib::dialect::grh::op::latchReadPort || kind == ::wolvrix::lib::dialect::grh::op::latchWritePort
             ? "latchSymbol" : "regSymbol";
         const auto target = attrs.find(attrName);
         const std::string targetSymbol = target && target->value().kind() == AttrValueKind::String
@@ -4608,4 +4611,4 @@ void writeSemanticStateActions(const Graph& graph, const std::filesystem::path& 
     out.flush();
     check(out);
 }
-} // namespace wolvrix::lib::grh
+} // namespace wolvrix::lib::transform

@@ -1,36 +1,24 @@
-#include "transform/grhsim/expr-opt.hpp"
+#include "transform/expr_opt.hpp"
+#include "core/detail/rewrite_provenance.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include "rewrite.hpp"
 #include "transform/node_evolution.hpp"
-#include "transform/verify.hpp"
 
 #include <algorithm>
+#include <array>
 #include <set>
 #include <sstream>
 #include <string>
 #include <unordered_set>
 
-namespace wolvrix::lib::transform::grhsim {
+namespace wolvrix::lib::transform {
 namespace {
-using namespace grh;
+using namespace core;
 
-void requireGrhWhole(Graph& graph)
+void verifyWhole(Graph& graph, std::string_view pass)
 {
-    // F22 runs on ordinary GRH, before grh-to-grhsim lowers state/event
-    // operations.  A converted graph is already past this boundary.
-    if (graph.metadata(kStage))
-        throw std::invalid_argument("expr-opt requires an unpartitioned GRH graph before grh-to-grhsim");
-    for (const auto op : graph.operations())
-        if (attribute<std::vector<std::string>>(graph, op, kPartition))
-            throw std::invalid_argument("expr-opt requires an unpartitioned GRH graph");
-}
-
-void verifyWhole(Graph& graph)
-{
-    if (const auto problem = verifyGraph(graph); !problem.empty()) throw std::invalid_argument(problem);
-    for (const auto op : graph.operations())
-        if (const auto problem = verifyOpDescriptor(graph, op); !problem.empty())
-            throw std::invalid_argument(problem);
+    detail::verifyBaseOperations(graph, pass);
     if (const auto problems = graph.validateSemanticTree(); !problems.empty())
         throw std::invalid_argument(problems.front());
     if (const auto problems = graph.validateSemanticBindings(); !problems.empty())
@@ -62,7 +50,7 @@ bool sameOperation(const Graph& graph, OperationId left, OperationId right, bool
     if (leftResults.size() != rightResults.size()) return false;
     for (std::size_t i = 0; i < leftResults.size(); ++i)
         if (graph.valueLogicalType(leftResults[i]) != graph.valueLogicalType(rightResults[i])) return false;
-    if (graph.opKind(left) == OperationKind::kConstant) {
+    if (graph.opKind(left) == ::wolvrix::lib::dialect::grh::op::constant) {
         if (leftResults.size() != 1) return false;
         auto leftBits = detail::constantBits(graph, leftResults[0]);
         auto rightBits = detail::constantBits(graph, rightResults[0]);
@@ -81,8 +69,8 @@ bool sameOperation(const Graph& graph, OperationId left, OperationId right, bool
     const auto collect = [](const Graph& graph, OperationId op,
                             std::vector<std::pair<std::string_view, std::string>>& out) {
         for (const auto attr : graph.opAttrRange(op))
-            if (!(graph.opKind(op) == OperationKind::kConstant && attr.key() == "constValue") &&
-                attr.key() != kPartition && attr.key() != kOriginModulesKey && attr.key() != "grhsim.nodeClone" &&
+            if (!(graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::constant && attr.key() == "constValue") &&
+                attr.key() != core::detail::kOriginModulesKey &&
                 !ingest::node::isAttribute(attr.key())) {
                 std::ostringstream encoded;
                 detail::encode(encoded, attr.value());
@@ -126,18 +114,14 @@ bool sameValue(const Graph& graph, ValueId left, ValueId right, bool twoState)
 } // namespace
 
 ExprOptPass::ExprOptPass(ExprOptOptions options)
-    : Pass("expr-opt", "expr-opt", "GSIM-compatible local expression-tree cleanup"),
+    : core::Pass("expr-opt", "expr-opt", "GSIM-compatible local expression-tree cleanup", nullptr, false),
       options_(std::move(options))
 {}
 
-bool ExprOptPass::supportsDialect(std::string_view dialect) const noexcept
-{
-    return detail::supports(dialect);
-}
 
-PassResult ExprOptPass::run()
+core::PassResult ExprOptPass::run()
 {
-    PassResult result;
+    core::PassResult result;
     try {
         auto& graph = [&]() -> Graph& {
             if (options_.top.empty()) {
@@ -148,8 +132,7 @@ PassResult ExprOptPass::run()
             if (!selected) throw std::invalid_argument("Top graph does not exist: " + options_.top);
             return *selected;
         }();
-        requireGrhWhole(graph);
-        verifyWhole(graph);
+        verifyWhole(graph, id());
         SemanticNodeEvolution evolution(graph, {}, id(), {}, true);
         evolution.begin("local-expression-rewrite");
 
@@ -158,7 +141,7 @@ PassResult ExprOptPass::run()
         const auto operations = std::vector<OperationId>(graph.operations().begin(), graph.operations().end());
         std::size_t muxRewrites = 0;
         for (const auto op : operations) {
-            if (graph.opKind(op) != OperationKind::kMux) continue;
+            if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::mux) continue;
             const auto args = graph.opOperands(op);
             if (args.size() != 3) continue;
             if (sameValue(graph, args[1], args[2], options_.twoState)) {
@@ -171,14 +154,14 @@ PassResult ExprOptPass::run()
                 // independent Node identities of the mux or its two arms.
                 graph.eraseOperand(op, 2);
                 graph.eraseOperand(op, 0);
-                detail::rewrite(graph, op, OperationKind::kAssign, std::array{input});
+                detail::rewrite(graph, op, ::wolvrix::lib::dialect::grh::op::assign, std::array{input});
                 ++muxRewrites;
             }
         }
         result.changed = muxRewrites != 0 ||
             beforeOperations != graph.operations().size() ||
             beforeValues != graph.values().size();
-        verifyWhole(graph);
+        verifyWhole(graph, id());
         evolution.finish();
         const auto summary = "mux-rewrites=" + std::to_string(muxRewrites) +
             " operations=" + std::to_string(beforeOperations) + "->" + std::to_string(graph.operations().size()) +
@@ -193,4 +176,4 @@ PassResult ExprOptPass::run()
     return result;
 }
 
-} // namespace wolvrix::lib::transform::grhsim
+} // namespace wolvrix::lib::transform

@@ -12,8 +12,8 @@ SystemVerilog 支持通过层次路径（如 `top.sub.mod.signal`）访问其他
 
 | 类型 | 说明 |
 |------|------|
-| XMR 读（`kXMRRead`） | 读取其他模块中的信号值 |
-| XMR 写（`kXMRWrite`） | 写入其他模块中的信号 |
+| XMR 读（`grh.xmrRead`） | 读取其他模块中的信号值 |
+| XMR 写（`grh.xmrWrite`） | 写入其他模块中的信号 |
 
 ### 解析策略
 
@@ -51,9 +51,9 @@ wolvrix --pass=xmr-resolve --pass=hier-flatten input.sv
 
 XMR 可以指向以下存储元素：
 
-- **寄存器（Register，标量）**：创建 `kRegisterReadPort` 或 `kRegisterWriteMaskPort`
-- **锁存器（Latch）**：创建 `kLatchReadPort` 或 `kLatchWritePort`
-- **寄存器（Register，数组，shape 非空）**：创建 `kRegisterWriteArrayMaskPort`（读需要显式地址）
+- **寄存器（Register，标量）**：创建 `grh.registerReadPort` 或 `grh.registerWriteMaskPort`
+- **锁存器（Latch）**：创建 `grh.latchReadPort` 或 `grh.latchWritePort`
+- **寄存器（Register，数组，shape 非空）**：创建 `grh.registerWriteArrayMaskPort`（读需要显式地址）
 
 ## 注意事项
 

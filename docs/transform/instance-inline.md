@@ -41,7 +41,7 @@
 
 ### 目标实例会被删除
 
-inline 成功后，父 graph 中原来的目标 `kInstance` 会被移除，子 graph 的值和操作会克隆到父 graph 中。
+inline 成功后，父 graph 中原来的目标 `grh.instance` 会被移除，子 graph 的值和操作会克隆到父 graph 中。
 
 ### 名字会带层级前缀
 
@@ -77,7 +77,7 @@ u_mid$u_child$state
 
 - 子 graph 输入端口 -> 父 graph 中实例的 operands
 - 子 graph 输出端口 -> 父 graph 中实例的 results
-- 输出端口若需要 alias，会补 `kAssign`
+- 输出端口若需要 alias，会补 `grh.assign`
 
 如果端口名表与子 graph 端口不一致，pass 会报错失败。
 
@@ -106,7 +106,7 @@ wolvrix --pass=instance-inline:-path=SimTop.logic_part input.json
 
 ## 前置条件
 
-- 当前实现要求设计里相关 XMR 已经解析完成；若存在 `kXMRRead` / `kXMRWrite`，pass 会拒绝执行
+- 当前实现要求设计里相关 XMR 已经解析完成；若存在 `grh.xmrRead` / `grh.xmrWrite`，pass 会拒绝执行
 - 推荐在 `xmr-resolve` 之后运行
 
 ## 注意事项

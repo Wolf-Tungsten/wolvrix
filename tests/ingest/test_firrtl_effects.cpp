@@ -1,4 +1,5 @@
 #include "firrtl_emit_fixture.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <set>
 
@@ -83,7 +84,7 @@ circuit top :%[[
     const auto& stateGraph = *restored.findGraph("top");
     for (const auto& name : {"state", "packet__DOT__tag", "packet__DOT__bytes"}) {
         const auto state = stateGraph.findOperation(name);
-        require(state && stateGraph.getOperation(state).kind() == OperationKind::kRegister,
+        require(state && stateGraph.getOperation(state).kind() == ::wolvrix::lib::dialect::grh::op::registerDecl,
             "DontTouch did not preserve the register declaration");
     }
     valid(restored);
@@ -103,7 +104,7 @@ circuit top :%[[
         "memory DontTouch did not anchor exactly the aggregate memory leaves");
     for (const auto symbol : memoryGraph.declaredSymbols()) {
         const auto state = memoryGraph.findOperation(memoryGraph.symbolText(symbol));
-        require(state && memoryGraph.getOperation(state).attr("firrtl.memory") == std::optional<grh::AttributeValue>(std::string("storage")),
+        require(state && memoryGraph.getOperation(state).attr("firrtl.memory") == std::optional<::wolvrix::lib::core::AttributeValue>(std::string("storage")),
             "memory DontTouch anchored an unrelated declaration");
     }
     run(restored, std::make_unique<tx::SimplifyPass>());
@@ -177,9 +178,9 @@ circuit top :
         if (enabled) request.firrtl.enabledLayers = {"Verification.Assert"};
         auto result = ingest::readSources(request); require(result.success(), diagnostics(result));
         run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
-        require(count(*result.design->findGraph("top"), OperationKind::kSystemTask) == (enabled ? 1 : 0), "layer selection changed effect count");
+        require(count(*result.design->findGraph("top"), ::wolvrix::lib::dialect::grh::op::systemTask) == (enabled ? 1 : 0), "layer selection changed effect count");
         auto restored = roundTrip(*result.design); valid(restored);
-        require(restored.findGraph("top")->metadata("firrtl.enabledLayers") == grh::AttributeValue(request.firrtl.enabledLayers), "layer configuration lost");
+        require(restored.findGraph("top")->metadata("firrtl.enabledLayers") == ::wolvrix::lib::core::AttributeValue(request.firrtl.enabledLayers), "layer configuration lost");
         if (enabled) generate(restored, output / "layers", R"CPP(#include "model/grhsim_top.hpp"
 #include <iostream>
 #include <sstream>
@@ -220,7 +221,7 @@ void ordered(const std::filesystem::path& output) {
     std::set<std::string> statementKinds;
     for (const auto op : restored.findGraph("top")->operations()) {
         const auto* graph = restored.findGraph("top");
-        if (graph->opKind(op) != OperationKind::kSystemTask) continue;
+        if (graph->opKind(op) != ::wolvrix::lib::dialect::grh::op::systemTask) continue;
         ++tasks;
         const auto kind = graph->getOperation(op).attr("firrtl.statementKind");
         if (kind) statementKinds.emplace(std::get<std::string>(*kind));
@@ -253,10 +254,10 @@ void sourceLines() {
     auto result = read(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "effects/source_lines.fir");
     require(result.success(), diagnostics(result));
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
-    const auto check = [](const grh::Graph& graph) {
+    const auto check = [](const ::wolvrix::lib::core::Graph& graph) {
         std::map<std::string, int64_t> lines;
         for (const auto op : graph.operations()) {
-            if (graph.opKind(op) != OperationKind::kSystemTask) continue;
+            if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::systemTask) continue;
             const auto kind = graph.getOperation(op).attr("firrtl.effectKind");
             const auto line = graph.getOperation(op).attr("firrtl.line");
             require(kind && line, "FIRRTL effect source line attribute missing");

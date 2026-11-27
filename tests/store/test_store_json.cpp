@@ -1,13 +1,13 @@
 #include "core/store.hpp"
-#include "core/grh.hpp"
+#include "dialect/grh/ops.hpp"
+#include "core/wolvrix.hpp"
 
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
 
-using namespace wolvrix::lib::store;
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -39,22 +39,23 @@ namespace
         ValueId out = graph.createValue(graph.internSymbol("out"), 8, false);
         graph.bindOutputPort("out", out);
 
-        OperationId add = graph.createOperation(OperationKind::kAdd, graph.internSymbol("add0"));
+        OperationId add = graph.createOperation(::wolvrix::lib::dialect::grh::op::add, graph.internSymbol("add0"));
+        graph.addOperand(add, in);
         graph.addOperand(add, in);
         ValueId sum = graph.createValue(graph.internSymbol("sum"), 8, false);
         graph.addResult(add, sum);
         graph.setAttr(add, "weights", AttributeValue(std::vector<int64_t>{1, 2}));
 
-        OperationId assign = graph.createOperation(OperationKind::kAssign, graph.internSymbol("assign0"));
+        OperationId assign = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign, graph.internSymbol("assign0"));
         graph.addOperand(assign, sum);
         graph.addResult(assign, out);
 
         const std::vector<int64_t> memShape{4, 2};
         ValueId arr = graph.createValue(graph.internSymbol("arr"), 64, false, ValueType::Logic, memShape);
 
-        // kAssign: bit-identical retype of the array value into a flat view.
+        // grh.assign: bit-identical retype of the array value into a flat view.
         ValueId arrFlat = graph.createValue(graph.internSymbol("arr_flat"), 64, false);
-        OperationId view = graph.createOperation(OperationKind::kAssign, graph.internSymbol("view0"));
+        OperationId view = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign, graph.internSymbol("view0"));
         graph.addOperand(view, arr);
         graph.addResult(view, arrFlat);
 
@@ -127,14 +128,14 @@ int main()
     {
         return fail("Attribute payload missing expected compact layout");
     }
-    // v5 graph-local references are JSON numbers, never strings.
+    // Graph-local references use JSON numbers.
     if (prettyCompactJson.find("\"val\": \"") != std::string::npos ||
         prettyCompactJson.find("\"def\": \"") != std::string::npos ||
         prettyCompactJson.find("\"op\": \"") != std::string::npos ||
         prettyCompactJson.find("\"in\": [\"") != std::string::npos ||
         prettyCompactJson.find("\"out\": [\"") != std::string::npos)
     {
-        return fail("v5 graph-local references were emitted as JSON strings");
+        return fail("Graph-local references were emitted as JSON strings");
     }
     const std::size_t valsInlinePos = prettyCompactJson.find("{\"id\": 1, \"sym\": \"in\"");
     if (valsInlinePos == std::string::npos)
@@ -177,7 +178,7 @@ int main()
     bool foundAssignView = false;
     for (const OperationId opId : parsedDemo->operations())
     {
-        if (parsedDemo->opKind(opId) == OperationKind::kAssign)
+        if (parsedDemo->opKind(opId) == ::wolvrix::lib::dialect::grh::op::assign)
         {
             const auto operands = parsedDemo->opOperands(opId);
             const auto results = parsedDemo->opResults(opId);
@@ -191,46 +192,16 @@ int main()
     }
     if (!foundAssignView)
     {
-        return fail("Round-trip parsed design lost the kAssign view");
+        return fail("Round-trip parsed design lost the grh.assign view");
     }
 
-    // Case 3: legacy formats are rejected rather than migrated.
-    const std::string legacyJson = R"({
-  "graphs": [{
-    "symbol": "legacy",
-    "formatVersion": 3,
-    "dialects": {"grh": 2},
-    "metadata": {},
-    "declaredSymbols": [],
-    "vals": [],
-    "ports": {"in": [], "out": [], "inout": []},
-    "ops": []
-  }],
-  "aliases": {},
-  "declaredSymbols": [],
-  "tops": ["legacy"]
-})";
-    bool legacyRejected = false;
-    try
-    {
-        auto ignored = Design::fromJsonString(legacyJson);
-        (void)ignored;
-    }
-    catch (const std::exception &)
-    {
-        legacyRejected = true;
-    }
-    if (!legacyRejected) return fail("v3 JSON was accepted by the v5-only loader");
-
-    // Case 4: v5 local IDs are graph-local and must remain valid when the
+    // Case 3: IDs are graph-local and must remain valid when the
     // operation array is reordered and its IDs are sparse.  In particular,
     // use-list validation must compare encoded local IDs rather than runtime
     // OperationId indices, which follow parse order.
     const std::string reorderedJson = R"({
-  "formatVersion": 5,
   "graphs": [{
     "symbol": "reordered",
-    "dialects": {"grh": 2},
     "metadata": {},
     "declaredSymbols": [],
     "vals": [
@@ -240,8 +211,8 @@ int main()
     ],
     "ports": {"in": [{"name": "in", "val": 41}], "out": [], "inout": []},
     "ops": [
-      {"id": 1001, "kind": "kAssign", "in": [41], "out": [900]},
-      {"id": 73, "kind": "kAssign", "in": [41], "out": [901]}
+      {"id": 1001, "kind": "grh.assign", "in": [41], "out": [900]},
+      {"id": 73, "kind": "grh.assign", "in": [41], "out": [901]}
     ]
   }],
   "aliases": {},
@@ -253,7 +224,7 @@ int main()
     if (!reorderedGraph || reorderedGraph->operations().size() != 2 ||
         reorderedGraph->valueUsers(reorderedGraph->findValue("in")).size() != 2)
     {
-        return fail("v5 sparse local IDs or reordered operations were not loaded");
+        return fail("Sparse local IDs or reordered operations were not loaded");
     }
 
     const auto replaceOnce = [](std::string text, const std::string &from, const std::string &to) {
@@ -273,7 +244,7 @@ int main()
         {
             return 0;
         }
-        return fail(std::string("Malformed v5 JSON was accepted: ") + label);
+        return fail(std::string("Malformed JSON was accepted: ") + label);
     };
     if (expectLoadFailure(replaceOnce(reorderedJson, "\"id\": 901", "\"id\": 900"),
                           "duplicate value ID") != 0 ||
@@ -312,17 +283,15 @@ int main()
         return fail("Compact JSON should not contain newlines");
     }
 
-    // Case 5: preserve the existing small-design byte layout independently of
+    // Case 4: preserve the small-design byte layout independently of
     // the shared string/file writer.
     Design goldenDesign;
     goldenDesign.createGraph("empty");
     goldenDesign.markAsTop("empty");
     const std::string golden = R"({
-  "formatVersion": 5,
   "graphs": [
     {
       "symbol": "empty",
-      "dialects": {"grh": 4},
       "metadata": {},
       "declaredSymbols": [],
       "vals": [],
@@ -346,7 +315,7 @@ int main()
         return fail("PrettyCompact layout differs from the existing golden bytes");
     }
 
-    // Case 6: metadata and attribute payloads span several output buffers,
+    // Case 5: metadata and attribute payloads span several output buffers,
     // including escapes that can straddle a buffer boundary. The same fixture
     // covers all eight AttributeValue branches (weights is the int64 list).
     std::string payload;

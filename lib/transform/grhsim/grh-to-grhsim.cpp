@@ -1,8 +1,13 @@
 #include "transform/grhsim/grh-to-grhsim.hpp"
+#include "core/detail/rewrite_provenance.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 
-#include "transform/grhsim/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim/validation.hpp"
 #include "transform/verify.hpp"
 #include "ingest/node_attributes.hpp"
+#include "../input_validation.hpp"
 
 #include "slang/numeric/SVInt.h"
 
@@ -18,12 +23,12 @@
 
 namespace wolvrix::lib::transform::grhsim {
 namespace {
-using namespace grh;
+using namespace core;
 
 struct StateConversion {
     OperationId declaration;
     LogicalType type;
-    InitSpec init;
+    ::wolvrix::lib::dialect::grh::InitSpec init;
 };
 
 struct EventInput {
@@ -122,13 +127,13 @@ public:
             for (const auto& source : record.operations) {
                 append(graph.opSemanticIds(source.operation));
                 if (source.origin)
-                    if (const auto paths = getOriginModules(graph, source.operation))
-                        appendOriginModules(origins, *paths);
+                    if (const auto paths = core::detail::getOriginModules(graph, source.operation))
+                        core::detail::appendOriginModules(origins, *paths);
             }
             for (const auto source : record.values) append(graph.valueSemanticIds(source));
             graph.setOpSemanticIds(record.operation, ids);
             graph.setValueSemanticIds(record.value, ids);
-            if (!origins.empty()) graph.setAttr(record.operation, kOriginModulesKey, origins);
+            if (!origins.empty()) graph.setAttr(record.operation, core::detail::kOriginModulesKey, origins);
         }
     }
 
@@ -210,22 +215,22 @@ private:
         if (!producer) return domain_ == LogicDomain::TwoState ? std::optional<uint64_t>{0} : std::nullopt;
         const auto kind = graph_.opKind(producer);
         const auto operands = graph_.opOperands(producer);
-        if (kind == OperationKind::kConstant)
+        if (kind == ::wolvrix::lib::dialect::grh::op::constant)
         {
-            auto bits = parseBits(attribute<std::string>(graph_, producer, "constValue").value(), width);
+            auto bits = parseBits(core::readAttribute<std::string>(graph_, producer, "constValue").value(), width);
             bits.flattenUnknowns();
             return bits.getRawPtr()[0] & mask(width);
         }
-        if (kind == OperationKind::kRegisterReadPort || kind == OperationKind::kLatchReadPort)
+        if (kind == ::wolvrix::lib::dialect::grh::op::registerReadPort || kind == ::wolvrix::lib::dialect::grh::op::latchReadPort)
         {
-            const auto symbol = attribute<std::string>(graph_, producer,
-                kind == OperationKind::kLatchReadPort ? "latchSymbol" : "regSymbol");
+            const auto symbol = core::readAttribute<std::string>(graph_, producer,
+                kind == ::wolvrix::lib::dialect::grh::op::latchReadPort ? "latchSymbol" : "regSymbol");
             if (!symbol) return std::nullopt;
             const auto it = states_.find(graph_.findOperation(*symbol));
             if (it == states_.end() || !it->second->type.shape.empty()) return std::nullopt;
             for (const auto& init : it->second->init)
             {
-                if (init.kind != InitKind::Constant) continue;
+                if (init.kind != ::wolvrix::lib::dialect::grh::InitKind::Constant) continue;
                 const auto quote = init.value.find('\'');
                 if (quote != std::string::npos && quote != 0)
                 {
@@ -239,7 +244,7 @@ private:
             }
             return std::nullopt;
         }
-        if (kind == OperationKind::kConcat)
+        if (kind == ::wolvrix::lib::dialect::grh::op::concat)
         {
             uint64_t result = 0;
             int32_t offset = 0;
@@ -261,25 +266,25 @@ private:
             if (!arg) return std::nullopt;
             args[i] = *arg;
         }
-        if (kind == OperationKind::kNot && operands.size() == 1) return ~args[0] & mask(width);
-        if (kind == OperationKind::kLogicNot && operands.size() == 1) return args[0] == 0;
+        if (kind == ::wolvrix::lib::dialect::grh::op::bitNot && operands.size() == 1) return ~args[0] & mask(width);
+        if (kind == ::wolvrix::lib::dialect::grh::op::logicNot && operands.size() == 1) return args[0] == 0;
         if (operands.size() == 2)
         {
-            if (kind == OperationKind::kAnd) return (args[0] & args[1]) & mask(width);
-            if (kind == OperationKind::kOr) return (args[0] | args[1]) & mask(width);
-            if (kind == OperationKind::kXor) return (args[0] ^ args[1]) & mask(width);
-            if (kind == OperationKind::kXnor) return ~(args[0] ^ args[1]) & mask(width);
-            if (kind == OperationKind::kLogicAnd) return args[0] != 0 && args[1] != 0;
-            if (kind == OperationKind::kLogicOr) return args[0] != 0 || args[1] != 0;
+            if (kind == ::wolvrix::lib::dialect::grh::op::bitAnd) return (args[0] & args[1]) & mask(width);
+            if (kind == ::wolvrix::lib::dialect::grh::op::bitOr) return (args[0] | args[1]) & mask(width);
+            if (kind == ::wolvrix::lib::dialect::grh::op::bitXor) return (args[0] ^ args[1]) & mask(width);
+            if (kind == ::wolvrix::lib::dialect::grh::op::bitXnor) return ~(args[0] ^ args[1]) & mask(width);
+            if (kind == ::wolvrix::lib::dialect::grh::op::logicAnd) return args[0] != 0 && args[1] != 0;
+            if (kind == ::wolvrix::lib::dialect::grh::op::logicOr) return args[0] != 0 || args[1] != 0;
         }
-        if (kind == OperationKind::kMux && operands.size() == 3)
+        if (kind == ::wolvrix::lib::dialect::grh::op::mux && operands.size() == 3)
             return (args[0] ? args[1] : args[2]) & mask(width);
-        if (kind == kBitSelect && operands.size() == 3)
+        if (kind == dialect::grhsim::op::bitSelect && operands.size() == 3)
             return ((args[0] & args[1]) | (~args[0] & args[2])) & mask(width);
-        if (kind == OperationKind::kSliceStatic && operands.size() == 1)
+        if (kind == ::wolvrix::lib::dialect::grh::op::sliceStatic && operands.size() == 1)
         {
-            const auto start = attribute<int64_t>(graph_, producer, "sliceStart");
-            const auto end = attribute<int64_t>(graph_, producer, "sliceEnd");
+            const auto start = core::readAttribute<int64_t>(graph_, producer, "sliceStart");
+            const auto end = core::readAttribute<int64_t>(graph_, producer, "sliceEnd");
             if (start && end && *start >= 0 && *end >= *start && *end < 64)
                 return (args[0] >> *start) & mask(static_cast<int32_t>(*end - *start + 1));
         }
@@ -297,15 +302,15 @@ std::optional<OperationKind> convertedKind(OperationKind kind)
 {
     switch (kind)
     {
-    case OperationKind::kRegisterWritePort: return kWrite;
-    case OperationKind::kRegisterWriteMaskPort: return kWriteMask;
-    case OperationKind::kRegisterWriteArrayPort: return kWriteArray;
-    case OperationKind::kRegisterWriteArrayMaskPort: return kWriteArrayMask;
-    case OperationKind::kRegisterFillPort: return kFill;
-    case OperationKind::kLatchWritePort: return kLatchWrite;
-    case OperationKind::kSystemTask: return kSystemTask;
-    case OperationKind::kSystemFunction: return kSystemFunction;
-    case OperationKind::kDpicCall: return kDpiCall;
+    case ::wolvrix::lib::dialect::grh::op::registerWritePort: return dialect::grhsim::op::write;
+    case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort: return dialect::grhsim::op::writeMask;
+    case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort: return dialect::grhsim::op::writeArray;
+    case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort: return dialect::grhsim::op::writeArrayMask;
+    case ::wolvrix::lib::dialect::grh::op::registerFillPort: return dialect::grhsim::op::fill;
+    case ::wolvrix::lib::dialect::grh::op::latchWritePort: return dialect::grhsim::op::latchWrite;
+    case ::wolvrix::lib::dialect::grh::op::systemTask: return dialect::grhsim::op::systemTask;
+    case ::wolvrix::lib::dialect::grh::op::systemFunction: return dialect::grhsim::op::systemFunction;
+    case ::wolvrix::lib::dialect::grh::op::dpicCall: return dialect::grhsim::op::dpiCall;
     default: return std::nullopt;
     }
 }
@@ -325,7 +330,7 @@ bool scalarCondition(const Graph& graph, ValueId value)
 ValueId constant(Graph& graph, const LogicalType& type, std::string literal)
 {
     const auto value = graph.createTemporaryValue(type);
-    const auto operation = graph.createTemporaryOperation(OperationKind::kConstant);
+    const auto operation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
     graph.addResult(operation, value);
     graph.setAttr(operation, "constValue", std::move(literal));
     return value;
@@ -359,18 +364,18 @@ void inheritSemantic(Graph& graph, OperationId targetOperation, ValueId targetVa
 } // namespace
 
 GrhToGrhsimPass::GrhToGrhsimPass(GrhToGrhsimOptions options)
-    : Pass("grh-to-grhsim", "grh-to-grhsim", "Convert simulation ops on the unpartitioned GRH graph"),
+    : core::Pass("grhsim-dialect-translate", "grhsim-dialect-translate", "Convert simulation ops on the unpartitioned GRH graph",
+           [](const Graph& graph) -> std::string {
+               return ::wolvrix::lib::transform::detail::unsupportedOperation(graph, [](OperationKind kind) {
+                   return kind != ::wolvrix::lib::dialect::grh::op::combArrayUpdate;
+               });
+           }),
       options_(std::move(options))
 {}
 
-bool GrhToGrhsimPass::supportsDialect(std::string_view dialect) const noexcept
+core::PassResult GrhToGrhsimPass::run()
 {
-    return dialect == "grh" || dialect == "grhsim" || dialect == "grhsim.cpu";
-}
-
-PassResult GrhToGrhsimPass::run()
-{
-    PassResult result;
+    core::PassResult result;
     Graph* graph = nullptr;
     const bool phaseTiming = std::getenv("WOLVRIX_SIMPLIFY_PHASE_TIMING") != nullptr;
     const auto timingStart = std::chrono::steady_clock::now();
@@ -380,7 +385,7 @@ PassResult GrhToGrhsimPass::run()
         const auto now = std::chrono::steady_clock::now();
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - previousPhase).count();
         const auto total = std::chrono::duration_cast<std::chrono::milliseconds>(now - timingStart).count();
-        std::fprintf(stderr, "[grh-to-grhsim-phase] phase=%s elapsed_ms=%lld total_ms=%lld operations=%zu values=%zu\n",
+        std::fprintf(stderr, "[grhsim-dialect-translate-phase] phase=%s elapsed_ms=%lld total_ms=%lld operations=%zu values=%zu\n",
                      name, static_cast<long long>(elapsed), static_cast<long long>(total),
                      graph ? graph->operations().size() : 0, graph ? graph->values().size() : 0);
         previousPhase = now;
@@ -399,22 +404,19 @@ PassResult GrhToGrhsimPass::run()
         }
         graph = design().findGraph(top);
         if (!graph) throw std::invalid_argument("Top graph does not exist: " + top);
-        // Pre-F08 checkpoints can still be inspected, but cannot be upgraded
-        // into a node-aware simulation merely by attaching a new policy.
-        if (graph->metadata(ingest::node::kScopePolicy)) ingest::node::requirePolicy(*graph);
-        if (const auto stage = graph->metadata(kStage))
+        if (const auto stage = simulationStage(*graph); !stage.empty())
         {
-            if (*stage != AttributeValue(std::string("converted")) ||
+            if (stage != "converted" ||
                 graph->metadata("grhsim.logicDomain") != std::optional<AttributeValue>(std::string(toString(domain))))
                 throw std::invalid_argument("Conversion requires a base graph or matching converted checkpoint");
             if (const auto problem = verifyGraph(*graph); !problem.empty()) throw std::invalid_argument(problem);
             for (const auto op : graph->operations())
-                if (const auto problem = verifyOpDescriptor(*graph, op); !problem.empty())
+                if (const auto problem = verifyOpDefinition(*graph, op); !problem.empty())
                     throw std::invalid_argument(problem);
             return result;
         }
         phase("preverify-start");
-        PassManager verifier;
+        core::PassManager verifier;
         verifier.addPass(std::make_unique<GrhVerifyPass>());
         if (!verifier.run(design(), diags()).success) {
             phase("preverify-failed");
@@ -428,18 +430,18 @@ PassResult GrhToGrhsimPass::run()
         for (const auto op : operations)
         {
             const auto kind = graph->opKind(op);
-            const auto* descriptor = findOpDescriptor(kind);
+            const auto* descriptor = findOpDefinition(kind);
             if (!descriptor || descriptor->dialect != "grh" || graph->opAttrRange(op).find(kPartition))
                 throw std::invalid_argument("Expected an unpartitioned base GRH graph");
-            if (graph->opAttrRange(op).find(kLiteralFormat))
+            if (graph->opAttrRange(op).find(dialect::grhsim::kLiteralFormat))
                 throw std::invalid_argument("Base GRH must not carry grhsim.literalFormat");
-            if (kind == OperationKind::kInstance || kind == OperationKind::kBlackbox ||
-                kind == OperationKind::kXMRRead || kind == OperationKind::kXMRWrite)
-                throw std::invalid_argument("grh-to-grhsim requires a fully expanded top graph");
-            if (isRegisterReadPortKind(kind) || kind == OperationKind::kLatchReadPort)
+            if (kind == ::wolvrix::lib::dialect::grh::op::instance || kind == ::wolvrix::lib::dialect::grh::op::blackbox ||
+                kind == ::wolvrix::lib::dialect::grh::op::xmrRead || kind == ::wolvrix::lib::dialect::grh::op::xmrWrite)
+                throw std::invalid_argument("grhsim-dialect-translate requires a fully expanded top graph");
+            if (::wolvrix::lib::dialect::grh::isRegisterReadPortKind(kind) || kind == ::wolvrix::lib::dialect::grh::op::latchReadPort)
             {
-                const auto target = graph->findOperation(attribute<std::string>(*graph, op,
-                    kind == OperationKind::kLatchReadPort ? "latchSymbol" : "regSymbol").value());
+                const auto target = graph->findOperation(core::readAttribute<std::string>(*graph, op,
+                    kind == ::wolvrix::lib::dialect::grh::op::latchReadPort ? "latchSymbol" : "regSymbol").value());
                 const auto valueKind = graph->valueType(graph->opResults(op)[0]);
                 const auto [it, inserted] = readKinds.emplace(target, valueKind);
                 if (!inserted && it->second != valueKind)
@@ -451,20 +453,13 @@ PassResult GrhToGrhsimPass::run()
         for (const auto op : operations)
         {
             const auto kind = graph->opKind(op);
-            if (kind != OperationKind::kRegister && kind != OperationKind::kLatch) continue;
-            auto type = stateLogicalType(*graph, op);
+            if (kind != ::wolvrix::lib::dialect::grh::op::registerDecl && kind != ::wolvrix::lib::dialect::grh::op::latch) continue;
+            auto type = ::wolvrix::lib::dialect::grh::stateLogicalType(*graph, op);
             if (!graph->getOperation(op).attr("valueType") && readKinds.contains(op)) type.kind = readKinds.at(op);
             if (type.kind == ValueType::Logic) type.domain = domain;
             type = type.normalized();
-            InitSpec init;
-            if (type.kind != ValueType::Logic && !graph->getOperation(op).attr("initSpecKinds"))
-            {
-                const auto value = attribute<std::string>(*graph, op, "initValue").value_or(type.kind == ValueType::Real ? "0" : "");
-                init.push_back({value == "$random" ? InitKind::Random : InitKind::Constant,
-                               value == "$random" ? std::string{} : value});
-            }
-            else init = stateInitSpec(*graph, op);
-            validateInitSpec(type, init);
+            auto init = ::wolvrix::lib::dialect::grh::stateInitSpec(*graph, op);
+            ::wolvrix::lib::dialect::grh::validateInitSpec(type, init);
             states.push_back({op, type, std::move(init)});
         }
         phase("state-contracts-done");
@@ -479,40 +474,40 @@ PassResult GrhToGrhsimPass::run()
             for (const auto key : {"event_edges", "TriggerSpec", "triggerMode"})
                 if (graph->getOperation(op).attr(key))
                     throw std::invalid_argument("Source operation has an unsupported trigger annotation: " + std::string(key));
-            if (const auto polarity = attribute<std::string>(*graph, op, "clkPolarity")) {
-                const auto edges = attribute<std::vector<std::string>>(*graph, op, "eventEdge").value_or(std::vector<std::string>{});
-                if ((*kind != kSystemTask && *kind != kDpiCall) || edges.size() != 1 || edges[0] != *polarity)
+            if (const auto polarity = core::readAttribute<std::string>(*graph, op, "clkPolarity")) {
+                const auto edges = core::readAttribute<std::vector<std::string>>(*graph, op, "eventEdge").value_or(std::vector<std::string>{});
+                if ((*kind != dialect::grhsim::op::systemTask && *kind != dialect::grhsim::op::dpiCall) || edges.size() != 1 || edges[0] != *polarity)
                     throw std::invalid_argument("Call clkPolarity must agree with its single eventEdge");
             }
             OpConversion conversion{op, *kind, {}};
             const auto args = graph->opOperands(op);
-            if (*kind == kSystemTask || *kind == kDpiCall)
+            if (*kind == dialect::grhsim::op::systemTask || *kind == dialect::grhsim::op::dpiCall)
             {
-                if (const auto process = attribute<std::string>(*graph, op, "procKind"); process && process->empty())
+                if (const auto process = core::readAttribute<std::string>(*graph, op, "procKind"); process && process->empty())
                     throw std::invalid_argument("Call process kind must not be empty");
-                attribute<bool>(*graph, op, "hasTiming");
+                core::readAttribute<bool>(*graph, op, "hasTiming");
             }
-            if (*kind == kSystemFunction)
+            if (*kind == dialect::grhsim::op::systemFunction)
             {
-                if (graph->opResults(op).size() != 1 || attribute<std::string>(*graph, op, "name").value_or("").empty())
+                if (graph->opResults(op).size() != 1 || core::readAttribute<std::string>(*graph, op, "name").value_or("").empty())
                     throw std::invalid_argument("System function requires a name and one result");
                 if (graph->getOperation(op).attr("eventEdge"))
                     throw std::invalid_argument("System function must not carry trailing events");
-                systemFunctionEffect(*graph, op);
+                ::wolvrix::lib::dialect::grh::systemFunctionEffect(*graph, op);
                 for (const auto key : {"sampleId", "sampleScope"})
-                    if (const auto text = attribute<std::string>(*graph, op, key); text && text->empty())
+                    if (const auto text = core::readAttribute<std::string>(*graph, op, key); text && text->empty())
                         throw std::invalid_argument("Function sample identity/scope must not be empty");
             }
-            else if (*kind != kLatchWrite)
+            else if (*kind != dialect::grhsim::op::latchWrite)
             {
-                const auto edges = attribute<std::vector<std::string>>(*graph, op, "eventEdge").value_or(std::vector<std::string>{});
+                const auto edges = core::readAttribute<std::vector<std::string>>(*graph, op, "eventEdge").value_or(std::vector<std::string>{});
                 if (edges.size() >= args.size() || !scalarCondition(*graph, args[0]))
                     throw std::invalid_argument("Malformed event consumer operands or condition: " +
                         std::string(graph->getOperation(op).symbolText()) + " (" + std::string(toString(graph->opKind(op))) +
                         ", operands=" + std::to_string(args.size()) + ", events=" + std::to_string(edges.size()) +
                         (args.empty() ? ")" : ", condition=" + std::string(toString(graph->valueType(args[0]))) +
                         "[" + std::to_string(graph->valueWidth(args[0])) + "])"));
-                if (isWriter(*kind) && edges.empty()) throw std::invalid_argument("Clocked writer has no events");
+                if (dialect::grhsim::isWriter(*kind) && edges.empty()) throw std::invalid_argument("Clocked writer has no events");
                 for (std::size_t i = 0; i < edges.size(); ++i)
                 {
                     const auto event = args[args.size() - edges.size() + i];
@@ -521,30 +516,30 @@ PassResult GrhToGrhsimPass::run()
                     const auto bits = initial.eval(event);
                     conversion.events.push_back({event, edges[i], bits && (*bits & 1) ? "1'h1" : "1'h0", !bits});
                 }
-                if (*kind == kSystemTask && (!graph->opResults(op).empty() ||
-                    attribute<std::string>(*graph, op, "name").value_or("").empty()))
+                if (*kind == dialect::grhsim::op::systemTask && (!graph->opResults(op).empty() ||
+                    core::readAttribute<std::string>(*graph, op, "name").value_or("").empty()))
                     throw std::invalid_argument("System task requires a name and no results");
-                if (*kind == kSystemTask && args.size() > edges.size() + 1 &&
-                    attribute<std::string>(*graph, op, "name") == "write" &&
-                    attribute<std::string>(*graph, op, "firrtl.effectKind") == "printf")
+                if (*kind == dialect::grhsim::op::systemTask && args.size() > edges.size() + 1 &&
+                    core::readAttribute<std::string>(*graph, op, "name") == "write" &&
+                    core::readAttribute<std::string>(*graph, op, "firrtl.effectKind") == "printf")
                 {
                     const auto format = args[1];
                     const auto type = graph->valueLogicalType(format);
                     const auto producer = graph->valueDef(format);
                     if (type.kind == ValueType::String && type.shape.empty() && producer &&
-                        graph->opKind(producer) == OperationKind::kConstant &&
+                        graph->opKind(producer) == ::wolvrix::lib::dialect::grh::op::constant &&
                         graph->opOperands(producer).empty() && graph->opResults(producer).size() == 1)
                     {
-                        conversion.literalFormat = attribute<std::string>(*graph, producer, "constValue").value();
+                        conversion.literalFormat = core::readAttribute<std::string>(*graph, producer, "constValue").value();
                         conversion.literalFormatValue = format;
                     }
                 }
-                if (*kind == kDpiCall) {
-                    if (const auto problem = verifyDpiSignature(*graph, op, 1, edges.size(), true); !problem.empty())
+                if (*kind == dialect::grhsim::op::dpiCall) {
+                    if (const auto problem = dialect::grhsim::verifyDpiSignature(*graph, op, 1, edges.size(), true); !problem.empty())
                         throw std::invalid_argument(problem);
-                    const auto imported = graph->findOperation(attribute<std::string>(*graph, op, "targetImportSymbol").value());
-                    const auto directions = attribute<std::vector<std::string>>(*graph, imported, "argsDirection").value_or(std::vector<std::string>{});
-                    const auto signs = attribute<std::vector<bool>>(*graph, imported, "argsSigned").value_or(std::vector<bool>{});
+                    const auto imported = graph->findOperation(core::readAttribute<std::string>(*graph, op, "targetImportSymbol").value());
+                    const auto directions = core::readAttribute<std::vector<std::string>>(*graph, imported, "argsDirection").value_or(std::vector<std::string>{});
+                    const auto signs = core::readAttribute<std::vector<bool>>(*graph, imported, "argsSigned").value_or(std::vector<bool>{});
                     std::size_t input = 1;
                     for (const std::string_view direction : {"input", "inout"})
                         for (std::size_t i = 0; i < directions.size(); ++i) {
@@ -560,12 +555,12 @@ PassResult GrhToGrhsimPass::run()
             }
             else if (args.empty() || !scalarCondition(*graph, args[0]))
                 throw std::invalid_argument("Latch writer requires a scalar Logic enable");
-            if (isWriter(*kind))
+            if (dialect::grhsim::isWriter(*kind))
             {
-                const auto target = attribute<std::string>(*graph, op,
-                    *kind == kLatchWrite ? "latchSymbol" : "regSymbol").value();
+                const auto target = core::readAttribute<std::string>(*graph, op,
+                    *kind == dialect::grhsim::op::latchWrite ? "latchSymbol" : "regSymbol").value();
                 auto& used = usedWriterOrders[target];
-                if (const auto explicitOrder = attribute<int64_t>(*graph, op, "writerOrder"))
+                if (const auto explicitOrder = core::readAttribute<int64_t>(*graph, op, "writerOrder"))
                 {
                     if (*explicitOrder < 0) throw std::invalid_argument("Negative writerOrder");
                     if (!used.insert(*explicitOrder).second)
@@ -585,11 +580,11 @@ PassResult GrhToGrhsimPass::run()
         phase("event-contracts-done");
         std::vector<std::pair<OperationId, std::string>> constants;
         for (const auto op : operations)
-            if (graph->opKind(op) == OperationKind::kConstant && graph->opResults(op).size() == 1)
+            if (graph->opKind(op) == ::wolvrix::lib::dialect::grh::op::constant && graph->opResults(op).size() == 1)
             {
                 const auto value = graph->opResults(op)[0];
                 if (graph->valueType(value) == ValueType::Logic)
-                    constants.emplace_back(op, projectLiteral(attribute<std::string>(*graph, op, "constValue").value(),
+                    constants.emplace_back(op, projectLiteral(core::readAttribute<std::string>(*graph, op, "constValue").value(),
                         graph->valueWidth(value), graph->valueSigned(value), domain));
             }
         phase("constant-literals-prepared");
@@ -609,9 +604,9 @@ PassResult GrhToGrhsimPass::run()
         for (auto& state : states)
             if (state.type.kind == ValueType::Logic)
                 for (auto& step : state.init)
-                    if (step.kind == InitKind::Constant || (step.kind == InitKind::Fill && !step.random))
+                    if (step.kind == ::wolvrix::lib::dialect::grh::InitKind::Constant || (step.kind == ::wolvrix::lib::dialect::grh::InitKind::Fill && !step.random))
                         step.value = projectLiteral(step.value,
-                            step.kind == InitKind::Fill ? state.type.leafWidth() : state.type.width,
+                            step.kind == ::wolvrix::lib::dialect::grh::InitKind::Fill ? state.type.leafWidth() : state.type.width,
                             state.type.isSigned, domain);
 
         phase("state-literals-prepared");
@@ -627,16 +622,16 @@ PassResult GrhToGrhsimPass::run()
         phase("constant-literals-updated");
         for (const auto& state : states)
         {
-            setStateLogicalType(*graph, state.declaration, state.type);
-            setStateInitSpec(*graph, state.declaration, state.init);
+            ::wolvrix::lib::dialect::grh::setStateLogicalType(*graph, state.declaration, state.type);
+            ::wolvrix::lib::dialect::grh::setStateInitSpec(*graph, state.declaration, state.init);
         }
         phase("states-updated");
         for (const auto value : undriven)
         {
-            const auto op = graph->createTemporaryOperation(OperationKind::kConstant);
+            const auto op = graph->createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
             graph->addResult(op, value);
             graph->setAttr(op, "constValue", std::to_string(graph->valueWidth(value)) + "'h0");
-            graph->setOpSrcLoc(op, makeTransformSrcLoc(id(), "undriven-zero"));
+            graph->setOpSrcLoc(op, core::detail::makeTransformSrcLoc(id(), "undriven-zero"));
             inheritSemantic(*graph, op, value, {}, {value});
         }
         phase("undriven-materialized");
@@ -663,7 +658,7 @@ PassResult GrhToGrhsimPass::run()
             const auto size = graph->opSemanticIds(source).size();
             rewriteStats.sourceOpIds += size;
             if (size > rewriteStats.maxOpIds) { rewriteStats.maxOpIds = size; rewriteStats.maxOp = source.index; }
-            if (const auto attr = graph->opAttrRange(source).find(kOriginModulesKey))
+            if (const auto attr = graph->opAttrRange(source).find(core::detail::kOriginModulesKey))
                 if (const auto origins = attr->value().get<std::vector<std::string>>()) {
                     rewriteStats.sourceOriginPaths += origins->size();
                     if (origins->size() > rewriteStats.maxOriginPaths) {
@@ -685,7 +680,7 @@ PassResult GrhToGrhsimPass::run()
                 for (const auto& event : conversion.events) {
                     ++rewriteStats.events; opSource(graph->valueDef(event.value)); valueSource(event.value);
                 }
-                if (conversion.kind != kSystemFunction) {
+                if (conversion.kind != dialect::grhsim::op::systemFunction) {
                     const auto condition = graph->opOperands(conversion.operation)[0];
                     opSource(graph->valueDef(condition)); valueSource(condition);
                 }
@@ -694,7 +689,7 @@ PassResult GrhToGrhsimPass::run()
                     opSource(graph->valueDef(input)); valueSource(input);
                 }
             }
-            std::fprintf(stderr, "[grh-to-grhsim-rewrite] census conversions=%zu events=%zu op_ids_sum=%llu max_op_ids=%zu op=%u value_ids_sum=%llu max_value_ids=%zu value=%u origin_paths_sum=%llu max_origin_paths=%zu origin_op=%u\n",
+            std::fprintf(stderr, "[grhsim-dialect-translate-rewrite] census conversions=%zu events=%zu op_ids_sum=%llu max_op_ids=%zu op=%u value_ids_sum=%llu max_value_ids=%zu value=%u origin_paths_sum=%llu max_origin_paths=%zu origin_op=%u\n",
                 conversions.size(), rewriteStats.events, static_cast<unsigned long long>(rewriteStats.sourceOpIds),
                 rewriteStats.maxOpIds, rewriteStats.maxOp, static_cast<unsigned long long>(rewriteStats.sourceValueIds),
                 rewriteStats.maxValueIds, rewriteStats.maxValue, static_cast<unsigned long long>(rewriteStats.sourceOriginPaths),
@@ -707,14 +702,14 @@ PassResult GrhToGrhsimPass::run()
         bool traceRecord = false;
         const auto mark = [&](const char* bucket, const char* state, OperationId target) {
             if (phaseTiming && traceRecord)
-                std::fprintf(stderr, "[grh-to-grhsim-rewrite] ordinal=%zu bucket=%s state=%s target=%u elapsed_ms=%llu\n",
+                std::fprintf(stderr, "[grhsim-dialect-translate-rewrite] ordinal=%zu bucket=%s state=%s target=%u elapsed_ms=%llu\n",
                     rewriteOrdinal, bucket, state, target.index, static_cast<unsigned long long>(nsSince(rewriteStart) / 1000000));
         };
         const auto inheritOriginTimed = [&](OperationId target, std::initializer_list<OperationId> sources) {
             for (const auto source : sources) opSource(source);
             mark("origin", "start", target);
             const auto start = phaseTiming ? std::chrono::steady_clock::now() : rewriteStart;
-            inheritOrigin(*graph, target, sources);
+            core::detail::inheritOrigin(*graph, target, sources);
             if (phaseTiming) rewriteStats.originNs += nsSince(start);
             mark("origin", "done", target);
         };
@@ -740,7 +735,7 @@ PassResult GrhToGrhsimPass::run()
                     largeSource |= graph->valueSemanticIds(event.value).size() > 1024 ||
                         (source && graph->opSemanticIds(source).size() > 1024);
                 }
-                if (conversion.kind != kSystemFunction) {
+                if (conversion.kind != dialect::grhsim::op::systemFunction) {
                     const auto value = graph->opOperands(op)[0];
                     const auto source = graph->valueDef(value);
                     largeSource |= graph->valueSemanticIds(value).size() > 1024 ||
@@ -756,37 +751,40 @@ PassResult GrhToGrhsimPass::run()
                 // large clock; retain periodic cumulative progress thereafter.
                 if (largeSource) traceRecord |= tracedLargeRecords++ < 32;
                 if (traceRecord)
-                    std::fprintf(stderr, "[grh-to-grhsim-rewrite] ordinal=%zu/%zu op=%u events=%zu state=start elapsed_ms=%llu\n",
+                    std::fprintf(stderr, "[grhsim-dialect-translate-rewrite] ordinal=%zu/%zu op=%u events=%zu state=start elapsed_ms=%llu\n",
                         rewriteOrdinal, conversions.size(), op.index, conversion.events.size(),
                         static_cast<unsigned long long>(nsSince(rewriteStart) / 1000000));
             }
-            if (conversion.kind != kSystemFunction && !scalarBit(*graph, graph->opOperands(op)[0])) {
+            if (conversion.kind != dialect::grhsim::op::systemFunction && !scalarBit(*graph, graph->opOperands(op)[0])) {
                 const auto sourceCondition = graph->opOperands(op)[0];
                 const auto sourceConditionDef = graph->valueDef(sourceCondition);
-                const auto condition = graph->createTemporaryOperation(OperationKind::kReduceOr);
+                const auto condition = graph->createTemporaryOperation(::wolvrix::lib::dialect::grh::op::reduceOr);
                 ++rewriteStats.reductions;
                 const auto bit = graph->createTemporaryValue(pulseType);
                 graph->addOperand(condition, sourceCondition);
                 graph->addResult(condition, bit);
                 graph->replaceOperand(op, 0, bit);
-                graph->setOpSrcLoc(condition, makeTransformSrcLoc(id(), "call-condition"));
+                graph->setOpSrcLoc(condition, core::detail::makeTransformSrcLoc(id(), "call-condition"));
                 inheritOriginTimed(condition, {op});
                 inheritSemanticTimed(condition, bit, {op, sourceConditionDef}, {sourceCondition});
             }
             for (const auto& [index, type] : conversion.inputViews) {
                 const auto sourceValue = graph->opOperands(op)[index];
                 const auto sourceDef = graph->valueDef(sourceValue);
-                const auto view = graph->createTemporaryOperation(OperationKind::kAssign);
+                const auto view = graph->createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
                 ++rewriteStats.views;
                 const auto value = graph->createTemporaryValue(type);
                 graph->addOperand(view, sourceValue);
                 graph->addResult(view, value);
                 graph->replaceOperand(op, index, value);
-                graph->setOpSrcLoc(view, makeTransformSrcLoc(id(), "dpi-input-view"));
+                graph->setOpSrcLoc(view, core::detail::makeTransformSrcLoc(id(), "dpi-input-view"));
                 inheritOriginTimed(view, {op});
                 inheritSemanticTimed(view, value, {op, sourceDef}, {sourceValue});
             }
             ValueId fire;
+            const auto eventStart = graph->opOperands(op).size() - conversion.events.size();
+            const auto boundaryUses = graph->semanticTree() && (!conversion.events.empty() || conversion.literalFormat)
+                ? graph->semanticBoundaryUsesForOperation(op) : std::vector<SemanticBoundaryUse>{};
             for (std::size_t eventIndex = 0; eventIndex < conversion.events.size(); ++eventIndex)
             {
                 const auto& event = conversion.events[eventIndex];
@@ -795,7 +793,7 @@ PassResult GrhToGrhsimPass::run()
                                    "event-round", "unconditional"};
                 const auto [eventIt, created] = eventHelpers.try_emplace(key);
                 if (created) {
-                    const auto detector = graph->createTemporaryOperation(kEdgeDetect);
+                    const auto detector = graph->createTemporaryOperation(dialect::grhsim::op::edgeDetect);
                     const auto pulse = graph->createTemporaryValue(pulseType);
                     ++rewriteStats.detectors;
                     graph->addOperand(detector, event.value);
@@ -805,7 +803,7 @@ PassResult GrhToGrhsimPass::run()
                     graph->setAttr(detector, "sampleScope", std::string(key.sampleScope));
                     graph->setAttr(detector, "historyUpdate", std::string(key.historyUpdate));
                     if (event.fallback) graph->setAttr(detector, "prevInitFallback", true);
-                    graph->setOpSrcLoc(detector, makeTransformSrcLoc(id(), "edge-detect"));
+                    graph->setOpSrcLoc(detector, core::detail::makeTransformSrcLoc(id(), "edge-detect"));
                     eventIt->second = {pulse, helperMetadata.add(detector, pulse)};
                 }
                 const auto& eventHelper = eventIt->second;
@@ -813,12 +811,20 @@ PassResult GrhToGrhsimPass::run()
                 helperMetadata.addOperation(eventHelper.metadata, sourceDef, true);
                 helperMetadata.addValue(eventHelper.metadata, event.value);
                 const auto pulse = eventHelper.pulse;
+                // The raw event is now an edge-detector operand. Move its
+                // exact source evidence before removing the old writer slot.
+                for (auto use : boundaryUses) {
+                    if (use.operandIndex != eventStart + eventIndex) continue;
+                    use.user = graph->valueDef(pulse);
+                    use.operandIndex = 0;
+                    graph->addSemanticBoundaryUse(std::move(use));
+                }
                 if (fire)
                 {
                     const auto [joinIt, joined] = joinHelpers.try_emplace(JoinKey{fire, pulse});
                     if (joined) {
                         const auto value = graph->createTemporaryValue(pulseType);
-                        const auto join = graph->createTemporaryOperation(OperationKind::kOr);
+                        const auto join = graph->createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitOr);
                         ++rewriteStats.joins;
                         graph->addOperand(join, fire);
                         graph->addOperand(join, pulse);
@@ -838,7 +844,7 @@ PassResult GrhToGrhsimPass::run()
                 }
                 else fire = pulse;
             }
-            if (conversion.kind != kLatchWrite && conversion.kind != kSystemFunction)
+            if (conversion.kind != dialect::grhsim::op::latchWrite && conversion.kind != dialect::grhsim::op::systemFunction)
             {
                 for (std::size_t i = 0; i < conversion.events.size(); ++i)
                     graph->eraseOperand(op, graph->opOperands(op).size() - 1);
@@ -846,8 +852,15 @@ PassResult GrhToGrhsimPass::run()
                 {
                     const auto format = conversion.literalFormatValue;
                     inheritSemantic(*graph, op, {}, {graph->valueDef(format)}, {format});
-                    graph->setAttr(op, kLiteralFormat, *conversion.literalFormat);
+                    graph->setAttr(op, dialect::grhsim::kLiteralFormat, *conversion.literalFormat);
                     graph->eraseOperand(op, 1);
+                    // The literal is represented by a task attribute, so this
+                    // boundary keeps its source without naming an operand.
+                    for (auto use : boundaryUses) {
+                        if (use.operandIndex != 1) continue;
+                        use.operandIndex = std::numeric_limits<uint32_t>::max();
+                        graph->addSemanticBoundaryUse(std::move(use));
+                    }
                 }
                 if (!fire)
                 {
@@ -859,17 +872,18 @@ PassResult GrhToGrhsimPass::run()
             graph->setOpKind(op, conversion.kind);
             graph->eraseAttr(op, "eventEdge");
             graph->eraseAttr(op, "clkPolarity");
-            if (isWriter(conversion.kind)) graph->setAttr(op, "writerOrder", conversion.writerOrder);
-            if (conversion.kind == kSystemTask || conversion.kind == kDpiCall)
+            graph->eraseAttr(op, "firrtl.clockOperand");
+            if (dialect::grhsim::isWriter(conversion.kind)) graph->setAttr(op, "writerOrder", conversion.writerOrder);
+            if (conversion.kind == dialect::grhsim::op::systemTask || conversion.kind == dialect::grhsim::op::dpiCall)
             {
                 graph->setAttr(op, "eventDriven", !conversion.events.empty());
                 if (!graph->getOperation(op).attr("procKind"))
                     graph->setAttr(op, "procKind", std::string(conversion.events.empty() ? "always_comb" : "always"));
                 if (!graph->getOperation(op).attr("hasTiming")) graph->setAttr(op, "hasTiming", !conversion.events.empty());
             }
-            if (conversion.kind == kSystemFunction)
+            if (conversion.kind == dialect::grhsim::op::systemFunction)
             {
-                const auto effect = systemFunctionEffect(*graph, op);
+                const auto effect = ::wolvrix::lib::dialect::grh::systemFunctionEffect(*graph, op);
                 graph->setAttr(op, "effect", std::string(effect));
                 if (effect != "pure")
                 {
@@ -879,11 +893,11 @@ PassResult GrhToGrhsimPass::run()
                 }
             }
             const auto descriptorStart = phaseTiming ? std::chrono::steady_clock::now() : rewriteStart;
-            if (const auto problem = verifyOpDescriptor(*graph, op); !problem.empty()) throw std::invalid_argument(problem);
+            if (const auto problem = verifyOpDefinition(*graph, op); !problem.empty()) throw std::invalid_argument(problem);
             if (phaseTiming) rewriteStats.descriptorNs += nsSince(descriptorStart);
             if (phaseTiming && (traceRecord || rewriteOrdinal % 4096 == 0 || rewriteOrdinal == conversions.size())) {
                 const auto totalNs = nsSince(rewriteStart);
-                std::fprintf(stderr, "[grh-to-grhsim-rewrite] ordinal=%zu/%zu op=%u state=done total_ms=%llu origin_ms=%llu semantic_ms=%llu descriptor_ms=%llu other_ms=%llu reductions=%zu views=%zu detectors=%zu joins=%zu op_ids_sum=%llu value_ids_sum=%llu origin_paths_sum=%llu max_op_ids=%zu max_op=%u max_value_ids=%zu max_value=%u max_origin_paths=%zu max_origin_op=%u\n",
+                std::fprintf(stderr, "[grhsim-dialect-translate-rewrite] ordinal=%zu/%zu op=%u state=done total_ms=%llu origin_ms=%llu semantic_ms=%llu descriptor_ms=%llu other_ms=%llu reductions=%zu views=%zu detectors=%zu joins=%zu op_ids_sum=%llu value_ids_sum=%llu origin_paths_sum=%llu max_op_ids=%zu max_op=%u max_value_ids=%zu max_value=%u max_origin_paths=%zu max_origin_op=%u\n",
                     rewriteOrdinal, conversions.size(), op.index, static_cast<unsigned long long>(totalNs / 1000000),
                     static_cast<unsigned long long>(rewriteStats.originNs / 1000000),
                     static_cast<unsigned long long>(rewriteStats.semanticNs / 1000000),
@@ -913,14 +927,18 @@ PassResult GrhToGrhsimPass::run()
                 graph->valueIsOutput(value) || graph->valueIsInout(value)) continue;
             const auto producer = graph->valueDef(value);
             if (anchoredSymbols.contains(graph->valueSymbol(value).value) ||
-                anchoredSymbols.contains(graph->operationSymbol(producer).value)) continue;
+                anchoredSymbols.contains(graph->operationSymbol(producer).value) ||
+                !graph->opSemanticIds(producer).empty() ||
+                !graph->valueSemanticIds(value).empty() ||
+                !graph->semanticBindingsForValue(value).empty() ||
+                !graph->semanticBoundaryUsesForValue(value).empty()) continue;
             if (!graph->eraseOp(producer) || !graph->eraseValue(value))
                 throw std::invalid_argument("Could not retire unused literal task format");
         }
         graph->setMetadata("grhsim.logicDomain", std::string(toString(domain)));
-        graph->setMetadata(kStage, std::string("converted"));
         phase("postverify-start");
         if (!verifier.run(design(), diags()).success) throw std::invalid_argument("Converted graph verification failed");
+        if (const auto problem = verifyGraph(*graph); !problem.empty()) throw std::invalid_argument(problem);
         phase("postverify-done");
         // GrhSIM's legacy ABI still requires symbols, but keep temporary rows
         // symbol-free throughout conversion and all semantic propagation.  Do
@@ -933,7 +951,7 @@ PassResult GrhToGrhsimPass::run()
     catch (const std::exception& exception)
     {
         phase("failed");
-        if (graph && result.changed) graph->setMetadata(kStage, std::string("conversion-failed"));
+        if (graph && result.changed) markExecutionFailed(*graph, id());
         error(exception.what(), graph ? graph->symbol() : std::string{});
         result.failed = true;
     }

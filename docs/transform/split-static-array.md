@@ -92,13 +92,13 @@ F29 新树支持范围先截止 split，后续 DCE 另行迁移。本 pass 不�
 
 ## 组合数组重写
 
-- 穿过等宽 `kAssign`、常量前缀索引的 `kSliceArray` 和合法区间的 `kSliceStatic`；
-- 从 `kArrayCreate` 选择单个或连续多个元素，支持多维行主序索引；连续成员组重新生成 `kArrayCreate`，与原切片结果类型不同则增加显式 `kAssign` 视图；
-- 从 `kConcat` 选择单个操作数或跨多个操作数的连续位段，并按原高低位顺序重建 `kConcat`；跨段选择目前要求扁平结果类型；
-- 将 shaped `kMux` 的静态选择分配到两个分支，并复用相同选择结果。
+- 穿过等宽 `grh.assign`、常量前缀索引的 `grh.sliceArray` 和合法区间的 `grh.sliceStatic`；
+- 从 `grh.arrayCreate` 选择单个或连续多个元素，支持多维行主序索引；连续成员组重新生成 `grh.arrayCreate`，与原切片结果类型不同则增加显式 `grh.assign` 视图；
+- 从 `grh.concat` 选择单个操作数或跨多个操作数的连续位段，并按原高低位顺序重建 `grh.concat`；跨段选择目前要求扁平结果类型；
+- 将 shaped `grh.mux` 的静态选择分配到两个分支，并复用相同选择结果。
 
-原静态读的结果 value 保持不变，读取 op 改为 `kAssign`。选择所需的视图使用
-`kAssign`、`kArrayCreate`、`kConcat`、`kSliceStatic` 或 `kMux`。
+原静态读的结果 value 保持不变，读取 op 改为 `grh.assign`。选择所需的视图使用
+`grh.assign`、`grh.arrayCreate`、`grh.concat`、`grh.sliceStatic` 或 `grh.mux`。
 无新树的既有路径按需处理静态读，未读取元素不会预先物化，原聚合驱动交后续
 独立 DCE；有新树的路径还会物化具名数组的全部 scalar 成员和实际 anchor，
 并局部回收本次替换留下的无用纯 scaffold。两者使用相同的真实数组选择逻辑，
@@ -107,17 +107,17 @@ F29 新树支持范围先截止 split，后续 DCE 另行迁移。本 pass 不�
 动态或越界索引、端口数组、非扁平结果类型的跨 concat 操作数选择以及不满足 node 共享约束的情况保持原样。MUX 分支选择失败会回滚该次新建成员，不留下临时节点。
 
 具名静态数组视图也可成为完整拆分的对象。资格检查、上游输入检查、成员
-selection 和来源绑定共用静态切片几何：`kSliceArray` 的常量前缀选择保留
-剩余数组轴，`kSliceStatic` 使用实际起始位和宽度，嵌套选择累加位偏移。
+selection 和来源绑定共用静态切片几何：`grh.sliceArray` 的常量前缀选择保留
+剩余数组轴，`grh.sliceStatic` 使用实际起始位和宽度，嵌套选择累加位偏移。
 例如 shape `[2,1,3]` 的 `a[1][0]` 产生 shape `[3]` 的视图，随后选择
 其中 `[1]` 对应原数组 `[1,0,1]`；大小为 1 的轴保留在几何中，仅从生成名
 中省略。静态位切片可以跨原成员边界，selection 按实际位序重组。
 
 具名上游数组仍须先满足拆分条件；本次支持静态视图不等于绕过保留的
 whole-array 边界。沿无独立具名边界的静态视图继续检查 consumer，真实
-动态 `kSliceArray` 仍阻止源 Node 的 optional split。
+动态 `grh.sliceArray` 仍阻止源 Node 的 optional split。
 
-当静态连接只读取具名上游成员的低位时，拆分保留该成员上的 `kSliceStatic`。
+当静态连接只读取具名上游成员的低位时，拆分保留该成员上的 `grh.sliceStatic`。
 例如把 8 位的 `source[i]` 接到 7 位的 `target[i]`，拆分后的 `target_i`
 对 `source_i` 取低 7 位。具名标量 Mux 的低位消费者同样保留原切片边界。
 `used-bits` 可以在高位无人读取时缩窄上游并把切片改为直连。
@@ -126,10 +126,10 @@ whole-array 边界。沿无独立具名边界的静态视图继续检查 consume
 
 ### F30 有序数组更新
 
-`kCombArrayUpdate(base, enable0, indices0..., data0, ...) {indexCounts=[...]}`
+`grh.combArrayUpdate(base, enable0, indices0..., data0, ...) {indexCounts=[...]}`
 的每组 operand 和四态语义见 `docs/grh/grh-ir.md`。pass 保留其索引结构，
 不把更新降为整数组 shift/mask。全部有效目标索引为静态时，将所选位区间按
-更新边界分段，再按原组顺序投影 data 和 enable，生成局部 `kMux`；确定
+更新边界分段，再按原组顺序投影 data 和 enable，生成局部 `grh.mux`；确定
 覆盖的后写会切断对原 base 和被覆盖旧 data 的依赖。恒假或确定越界组跳过，
 包含大于 64 位且确定越界的索引。确定的整数组覆盖还会消除前面的动态写。
 
@@ -147,8 +147,8 @@ enable, dynamicIndex, data)` 可保留 target，同时拆分静态 source。动�
 组合数组的具名上游尚未拆分时，仍保留该边界，不能越过它偷换投影。
 状态 whole-write 的 data 和 shaped mask 则是写入快照：目标状态族满足
 静态端口几何时，不要求这些快照的来源 Node 先拆分。不能递归展开的来源
-保留聚合值，由目标成员的 `kSliceStatic` 静态选择对应区间；动态
-`kCombArrayUpdate` 及其具名 Node 保留，不能复制其更新或把动态索引改成
+保留聚合值，由目标成员的 `grh.sliceStatic` 静态选择对应区间；动态
+`grh.combArrayUpdate` 及其具名 Node 保留，不能复制其更新或把动态索引改成
 shift/mask。快照来源仍通过实际 value 和连接指向原边界，目标状态的动态
 读写、复杂初始化及声明保护检查继续执行。分类结果在 pass 内缓存，避免
 逐成员重复读取属性和解析索引字面量。
@@ -169,10 +169,10 @@ next-state anchor 来补齐该解释。decision 反映实际各次尝试，不�
 pass 先按 `regSymbol` 收集完整状态族，只有整族满足条件才改写：
 
 - 至少存在一个读口；数组读写支持在界内的完整常量索引和常量前缀索引。后者选择剩余轴构成的连续子数组，读结果及写入 data/mask 必须符合该范围的几何。真正动态、越界或不支持的几何会使整个状态族保持原样。`arrayEntryNum<=1` 的状态族不拆，带 `firrtl.memory` 属性的存储也不进入普通状态数组拆分。
-- 完整静态索引的 `kRegisterReadArrayPort` 和数组写口直接改接对应标量成员的 `kRegisterReadPort`、`kRegisterWritePort` 或 `kRegisterWriteMaskPort`。静态前缀读由范围内成员读重建原剩余 shape；静态前缀写为范围内每个成员生成标量写口，从局部 data/mask 选择对应叶元素。
-- whole read 用成员读逐层重建 `kArrayCreate`，保持原多维形状；原结果是扁平或其他 tiling view 时，通过 `kAssign` 保留原 result value。沿等宽 `kAssign`、`kConcat`、`kArrayCreate`、数据分支等宽的 `kMux`、`kSliceArray` 和嵌套 `kSliceStatic` 找到的静态位切片也会继续按成员重写。
-- whole write 按成员选择 next-value 和 mask。选择可穿过 `kAssign`、`kArrayCreate`、`kConcat`、静态 `kSliceArray`、`kSliceStatic` 和 `kMux`，递归上限为 256；不能展开时保留普通 `kSliceStatic` 视图，并登记到本次 pass 末尾统一重写，使后拆分的来源状态族也能继续成员化。data/mask 来自输入端口、动态组合更新或保留的另一状态族，不单独阻止目标状态拆分；fallback 只读取原快照，不内联其具名实现。切片遍历使用增量工作队列，重写期间新建的 fallback 也会入队；选择失败回滚时取消对应登记。缓存命中当前切片自身 result 时先失效重算，不得形成自赋值。
-- `kRegisterFillPort` 复制为各成员的普通写口。enable、事件操作数、`eventEdge` 和原 `writerOrder` 均保留；不同成员状态各自维持原写口优先级。
+- 完整静态索引的 `grh.registerReadArrayPort` 和数组写口直接改接对应标量成员的 `grh.registerReadPort`、`grh.registerWritePort` 或 `grh.registerWriteMaskPort`。静态前缀读由范围内成员读重建原剩余 shape；静态前缀写为范围内每个成员生成标量写口，从局部 data/mask 选择对应叶元素。
+- whole read 用成员读逐层重建 `grh.arrayCreate`，保持原多维形状；原结果是扁平或其他 tiling view 时，通过 `grh.assign` 保留原 result value。沿等宽 `grh.assign`、`grh.concat`、`grh.arrayCreate`、数据分支等宽的 `grh.mux`、`grh.sliceArray` 和嵌套 `grh.sliceStatic` 找到的静态位切片也会继续按成员重写。
+- whole write 按成员选择 next-value 和 mask。选择可穿过 `grh.assign`、`grh.arrayCreate`、`grh.concat`、静态 `grh.sliceArray`、`grh.sliceStatic` 和 `grh.mux`，递归上限为 256；不能展开时保留普通 `grh.sliceStatic` 视图，并登记到本次 pass 末尾统一重写，使后拆分的来源状态族也能继续成员化。data/mask 来自输入端口、动态组合更新或保留的另一状态族，不单独阻止目标状态拆分；fallback 只读取原快照，不内联其具名实现。切片遍历使用增量工作队列，重写期间新建的 fallback 也会入队；选择失败回滚时取消对应登记。缓存命中当前切片自身 result 时先失效重算，不得形成自赋值。
+- `grh.registerFillPort` 复制为各成员的普通写口。enable、事件操作数、`eventEdge` 和原 `writerOrder` 均保留；不同成员状态各自维持原写口优先级。
 - 声明的 `Constant` 初始化按行主序切片；覆盖全数组且非随机的 `Fill` 初始化转换为成员 `Constant`。Readmem、随机或复杂多段初始化使整族跳过。
 - 内部状态 op／value 的成员 symbol 按行主序索引生成，忽略大小为 1 的维度，例如 `[1,3]` 使用 `_0/_1/_2` 而非 `_0_0/_0_1/_0_2`。这一内部符号分配仍沿用既有 alpha-renaming：与既有实体冲突时，非端口 value 或寄存器声明先加 `_0` 后缀，并同步更新 `regSymbol`、声明标记及受影响状态族的候选成员 symbol。端口、其他 op 类型或后缀仍冲突的对象使当前状态族保守跳过。该处理不改变公开 SemanticNode 的 ID／name；公开成员名按前述只给新 Node 加后缀的规则独立分配。
 
@@ -180,7 +180,7 @@ pass 先按 `regSymbol` 收集完整状态族，只有整族满足条件才改�
 
 以 shape `[2,3]`、8 位叶状态 `r` 为例，`r[1]` 是三个叶元素组成的
 子数组，覆盖全局线性成员 **3、4、5**，对应 `r_1_0/r_1_1/r_1_2`。
-若原写口为 `kRegisterWriteArrayPort(enable, 1, rowData, clock)`，
+若原写口为 `grh.registerWriteArrayPort(enable, 1, rowData, clock)`，
 `rowData` 的 shape 为 `[3]`、宽度为 24，则三个标量写口分别选择
 `rowData` 的局部成员 **0、1、2**，位偏移为 **0、8、16**。掩码口同样从
 局部 mask 选择对应区间，不能使用全局成员 3、4、5 作为 payload 偏移。
@@ -210,7 +210,7 @@ owner 使用局部坐标。原读 result value 与剩余 shape 保持不变。
 
 `semanticBindings` 同时跟随真实端点迁移。成员 current 绑定到实际成员读结果，包含保留 ID 的 indexed read；成员 next 绑定到实际 scalar data 和对应 writer operation。原 writer 被复用为所选范围的第一个成员时，其旧 next/clock/reset 上下文原子替换，其他成员 writer 克隆相应上下文；whole write 的首成员为 0，前缀写的首成员可大于 0。属于本状态族的 current/next 绑定同步改接相应的新成员 Node，避免父退休时丢失实际 scalar 端点。原 source shape、shapeFieldDepths 和已固定 projection 保持不变，只将本次选中的开放轴固定为成员坐标。例如源 `[2,1]` 的第二个 scalar 成员仍记录 `shape=[2,1], projection=[1,0]`，不会变成无数组轴的新源对象。
 
-组合静态读从 base 的原生 binding 投影到实际 read result；位序保持的 `kAssign`、`kArrayCreate`、`kConcat`、静态 `kSliceArray` 和 `kSliceStatic` 连接可以继续追溯到上游 source。端口数组保留 `kSliceArray` 时也维护该读关系。成功选择已有 scalar operand 时，selected value 同样获得对应 source projection。状态前缀读写的 binding 保留原固定前缀，仅把剩余开放轴投影为所选局部成员，最终端点绑定到实际 scalar value/port。无法解释的几何不补造来源；递归选择失败回滚时不污染已有 value 的绑定。
+组合静态读从 base 的原生 binding 投影到实际 read result；位序保持的 `grh.assign`、`grh.arrayCreate`、`grh.concat`、静态 `grh.sliceArray` 和 `grh.sliceStatic` 连接可以继续追溯到上游 source。端口数组保留 `grh.sliceArray` 时也维护该读关系。成功选择已有 scalar operand 时，selected value 同样获得对应 source projection。状态前缀读写的 binding 保留原固定前缀，仅把剩余开放轴投影为所选局部成员，最终端点绑定到实际 scalar value/port。无法解释的几何不补造来源；递归选择失败回滚时不污染已有 value 的绑定。
 
 ## 可选原生演化记录
 
@@ -236,15 +236,15 @@ trace 开关不参与绑定传递或优化决策。来源覆盖、成员投影�
 组合数组：
 
 ```text
-array = kAssign(packed)                         // shape=[3], width=24
-packed = kConcat(e2, e1, e0)
-out = kSliceArray(array, 0)                    // width=8
+array = grh.assign(packed)                         // shape=[3], width=24
+packed = grh.concat(e2, e1, e0)
+out = grh.sliceArray(array, 0)                    // width=8
 ```
 
 拆分后：
 
 ```text
-out = kAssign(e0)
+out = grh.assign(e0)
 ```
 
 若 `array` 没有其他用户，独立 DCE 删除 `array`、`packed` 以及未被其他逻辑使用的 `e1/e2` 驱动。
@@ -252,11 +252,11 @@ out = kAssign(e0)
 状态数组及其自保持写入：
 
 ```text
-r: kRegister, shape=[3], width=24
-current = kRegisterReadPort(r)
-next = kConcat(e2, e1, current[7:0])
-kRegisterWritePort(r, enable, next, clock)
-out = kRegisterReadArrayPort(r, 1)
+r: grh.registerDecl, shape=[3], width=24
+current = grh.registerReadPort(r)
+next = grh.concat(e2, e1, current[7:0])
+grh.registerWritePort(r, enable, next, clock)
+out = grh.registerReadArrayPort(r, 1)
 ```
 
 拆分后形成 `r_0/r_1/r_2`，分别写入 `current_0`、`e1`、`e2`，`out` 直接读取 `r_1`。若 `r_2` 没有其他读者，独立 DCE 删除其声明、写口及 `e2` 的独占驱动。

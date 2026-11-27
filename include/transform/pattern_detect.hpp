@@ -12,12 +12,11 @@ struct PatternDetectOptions {
 
 // Detect safe, local expression patterns in an unpartitioned ordinary GRH.
 // Liveness cleanup remains an explicit caller-owned DCE boundary.
-class PatternDetectPass final : public Pass {
+class PatternDetectPass final : public core::Pass {
 public:
     explicit PatternDetectPass(PatternDetectOptions options = {});
 
-    PassResult run() override;
-    bool supportsDialect(std::string_view dialect) const noexcept override;
+    core::PassResult run() override;
 
 private:
     PatternDetectOptions options_;

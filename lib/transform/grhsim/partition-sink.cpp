@@ -1,4 +1,5 @@
 #include "transform/grhsim/partition-sink.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include "partition-internal.hpp"
 
@@ -8,7 +9,7 @@
 
 namespace wolvrix::lib::transform::grhsim {
 namespace {
-using namespace grh;
+using namespace core;
 using namespace detail;
 
 class SinkPhaseTiming {
@@ -33,7 +34,7 @@ public:
         const auto ms = [&](auto from) {
             return static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - from).count());
         };
-        std::fprintf(stderr, "[grhsim-partition-sink-phase] scope=%s phase=%s elapsed_ms=%llu total_ms=%llu rss_kib=%llu peak_rss_kib=%llu writers=%zu groups=%zu runs=%zu roots=%zu dag_nodes=%zu dag_edges=%zu clones=%zu memberships=%zu\n",
+        std::fprintf(stderr, "[partition-sink-phase] scope=%s phase=%s elapsed_ms=%llu total_ms=%llu rss_kib=%llu peak_rss_kib=%llu writers=%zu groups=%zu runs=%zu roots=%zu dag_nodes=%zu dag_edges=%zu clones=%zu memberships=%zu\n",
             scope_, phase, ms(previous_), ms(start_), static_cast<unsigned long long>(rss),
             static_cast<unsigned long long>(peak), writers, groups, runs, roots, nodes, edges, clones, memberships);
         previous_ = now;
@@ -57,10 +58,10 @@ std::string clockSignature(const Graph& graph, ValueId fire) {
         const auto op = graph.valueDef(value);
         if (!op) throw std::invalid_argument("Unresolved clock signature");
         const auto kind = graph.opKind(op);
-        if (kind == kEdgeDetect) terms.insert(expressionKey(graph, op, true));
-        else if (kind == OperationKind::kAssign || kind == OperationKind::kOr)
+        if (kind == dialect::grhsim::op::edgeDetect) terms.insert(expressionKey(graph, op, true));
+        else if (kind == ::wolvrix::lib::dialect::grh::op::assign || kind == ::wolvrix::lib::dialect::grh::op::bitOr)
             queue.insert(queue.end(), graph.opOperands(op).begin(), graph.opOperands(op).end());
-        else if (kind != OperationKind::kConstant || !isFire(graph, value))
+        else if (kind != ::wolvrix::lib::dialect::grh::op::constant || !dialect::grhsim::isFire(graph, value))
             throw std::invalid_argument("Invalid clock signature");
     }
     std::string signature;
@@ -129,7 +130,7 @@ NonsinkDag nonsinkDag(const Graph& graph) {
     }
     std::map<int64_t, OperationId> effects;
     for (const auto op : operations)
-        if (const auto order = attribute<int64_t>(graph, op, "grhsim.effectOrder")) effects.emplace(*order, op);
+        if (const auto order = core::readAttribute<int64_t>(graph, op, "grhsim.effectOrder")) effects.emplace(*order, op);
     OperationId previous;
     for (const auto& [order, op] : effects) {
         if (previous) {
@@ -189,7 +190,7 @@ SinkSchedule buildSchedule(const Graph& graph) {
     SinkPhaseTiming timing("schedule");
     timing.mark("start");
     SinkSchedule schedule;
-    schedule.stamp = DesignStamp::capture(graph);
+    schedule.stamp = core::DesignStamp::capture(graph);
     schedule.partitionConfigHash = configHash(graph);
     const auto writers = orderedWriters(graph);
     timing.mark("writers-ordered", writers.size());
@@ -208,12 +209,12 @@ SinkSchedule buildSchedule(const Graph& graph) {
         if (key.size() != 3 || key[0] != "general" || (key[1] != "small-sink" && key[1] != "large-sink"))
             throw std::invalid_argument("Writer has no complete sink group");
         const auto args = graph.opOperands(writer);
-        const auto fire = graph.opKind(writer) == kLatchWrite ? ValueId{} : args[0];
+        const auto fire = graph.opKind(writer) == dialect::grhsim::op::latchWrite ? ValueId{} : args[0];
         const auto [clockEntry, freshClock] = clockCache.try_emplace(fire);
         if (freshClock) clockEntry->second = clockSignature(graph, fire);
         const auto& clock = clockEntry->second;
-        const auto priority = priorities[writerTarget(graph, writer)]++;
-        const bool hoist = attribute<bool>(graph, writer, "grhsim.hoistEnable").value_or(false);
+        const auto priority = priorities[dialect::grhsim::writerTarget(graph, writer)]++;
+        const bool hoist = core::readAttribute<bool>(graph, writer, "grhsim.hoistEnable").value_or(false);
         const auto [found, inserted] = groups.emplace(key, SinkGroup{key, fire, {}});
         if (inserted) {
             clocks[key] = clock; groupPriorities[key] = priority; groupHoisting[key] = hoist;
@@ -223,7 +224,7 @@ SinkSchedule buildSchedule(const Graph& graph) {
             if (groupHoisting.at(key) != hoist) throw std::invalid_argument("Sink group mixes hoisted and local guards");
         }
         if (hoist) {
-            const auto guard = args[graph.opKind(writer) == kLatchWrite ? 0 : 1];
+            const auto guard = args[graph.opKind(writer) == dialect::grhsim::op::latchWrite ? 0 : 1];
             if (!found->second.guards.empty() && found->second.guards.front() != guard)
                 throw std::invalid_argument("Sink group mixes hoisted guards");
             found->second.guards = {guard};
@@ -304,14 +305,14 @@ std::vector<PartitionKey> requiredNonsinkKeys(const SinkSchedule& schedule, cons
     return result;
 }
 
-std::string sinkScheduleKey(const grh::Graph& graph) {
+std::string sinkScheduleKey(const core::Graph& graph) {
     return slotPrefix(graph) + std::to_string(configHash(graph));
 }
 
-std::string verifySinkSchedule(const grh::Graph& graph, const SinkSchedule& schedule) {
+std::string verifySinkSchedule(const core::Graph& graph, const SinkSchedule& schedule) {
     try {
         if (!schedule.complete || !schedule.stamp.matches(graph)) return "Missing or stale sink schedule";
-        if (stage(graph) != "sink-partitioned") return "Sink schedule requires sink-partitioned stage";
+        if (simulationStage(graph) != "sink-partitioned") return "Sink schedule requires sink-partitioned stage";
         if (const auto problem = verifyGraph(graph); !problem.empty()) return problem;
         const auto expected = buildSchedule(graph);
         if (schedule.partitionConfigHash != expected.partitionConfigHash || schedule.nonsinkKeys != expected.nonsinkKeys ||
@@ -323,22 +324,20 @@ std::string verifySinkSchedule(const grh::Graph& graph, const SinkSchedule& sche
     } catch (const std::exception& error) { return error.what(); }
 }
 
-const SinkSchedule& requireSinkSchedule(const SessionStore* session, const grh::Graph& graph) {
-    const auto& schedule = requireSessionValue<SinkSchedule>(session, sinkScheduleKey(graph));
+const SinkSchedule& requireSinkSchedule(const core::SessionStore* session, const core::Graph& graph) {
+    const auto& schedule = core::requireSessionValue<SinkSchedule>(session, sinkScheduleKey(graph));
     if (const auto problem = verifySinkSchedule(graph, schedule); !problem.empty()) throw std::invalid_argument(problem);
     return schedule;
 }
 
 PartitionSinkPass::PartitionSinkPass(PartitionSinkOptions options)
-    : Pass("grhsim-partition-sink", "grhsim-partition-sink", "Partition sink clocks and publish ordered writer runs"),
+    : core::Pass("partition-sink", "partition-sink", "Partition sink clocks and publish ordered writer runs"),
       options_(std::move(options)) {}
 
-bool PartitionSinkPass::supportsDialect(std::string_view dialect) const noexcept { return supports(dialect); }
-
-PassResult PartitionSinkPass::run() {
+core::PassResult PartitionSinkPass::run() {
     SinkPhaseTiming timing("partition");
     timing.mark("start");
-    PassResult result;
+    core::PassResult result;
     Graph* graph = nullptr;
     try {
         std::string top = options_.top;
@@ -351,10 +350,11 @@ PassResult PartitionSinkPass::run() {
         graph = &partitionGraph(design(), top);
         timing.mark("input-verified");
         const std::string configuration = std::to_string(options_.enableGuardMinSize);
-        const bool rebuild = stage(*graph) == "sink-partitioned";
+        const auto phase = simulationStage(*graph);
+        const bool rebuild = phase == "sink-partitioned";
         if (rebuild && graph->metadata("grhsim.sinkConfig") != std::optional<AttributeValue>(configuration))
             throw std::invalid_argument("Changed sink configuration requires the nonsink-partitioned checkpoint");
-        if (!rebuild && stage(*graph) != "nonsink-partitioned")
+        if (!rebuild && phase != "nonsink-partitioned")
             throw std::invalid_argument("Sink partitioning requires nonsink-partitioned stage");
         if (!session()) throw std::invalid_argument("Sink partitioning requires a session");
         if (!rebuild) {
@@ -366,11 +366,11 @@ PassResult PartitionSinkPass::run() {
             std::unordered_map<ValueId, std::string, ValueIdHash> clockCache;
             for (const auto writer : writers) {
                 const auto args = graph->opOperands(writer);
-                const bool latch = graph->opKind(writer) == kLatchWrite;
+                const bool latch = graph->opKind(writer) == dialect::grhsim::op::latchWrite;
                 const auto fire = latch ? ValueId{} : args[0];
                 const auto [clock, fresh] = clockCache.try_emplace(fire);
                 if (fresh) clock->second = clockSignature(*graph, fire);
-                priorities[writer] = nextPriority[writerTarget(*graph, writer)]++;
+                priorities[writer] = nextPriority[dialect::grhsim::writerTarget(*graph, writer)]++;
                 clocks[writer] = clock->second;
                 // Counts are keyed by a textual value symbol, not ValueId's
                 // ordering (ValueId deliberately has equality only).
@@ -379,8 +379,8 @@ PassResult PartitionSinkPass::run() {
             std::map<std::pair<std::string, std::string>, uint32_t> counts;
             for (const auto writer : writers) {
                 const auto args = graph->opOperands(writer);
-                const auto enable = args[graph->opKind(writer) == kLatchWrite ? 0 : 1];
-                if (!graph->valueDef(enable) || graph->opKind(graph->valueDef(enable)) != OperationKind::kConstant)
+                const auto enable = args[graph->opKind(writer) == dialect::grhsim::op::latchWrite ? 0 : 1];
+                if (!graph->valueDef(enable) || graph->opKind(graph->valueDef(enable)) != ::wolvrix::lib::dialect::grh::op::constant)
                     ++counts[{clocks.at(writer), std::string(graph->symbolText(graph->valueSymbol(enable)))}];
             }
             timing.mark("guards-counted", writers.size(), counts.size());
@@ -390,7 +390,7 @@ PassResult PartitionSinkPass::run() {
             std::unordered_map<OperationId, bool, OperationIdHash> hoisted;
             for (const auto writer : writers) {
                 const auto args = graph->opOperands(writer);
-                const auto enable = args[graph->opKind(writer) == kLatchWrite ? 0 : 1];
+                const auto enable = args[graph->opKind(writer) == dialect::grhsim::op::latchWrite ? 0 : 1];
                 const auto guard = std::string(graph->symbolText(graph->valueSymbol(enable)));
                 const bool hoist = options_.enableGuardMinSize && counts[{clocks.at(writer), guard}] >= options_.enableGuardMinSize;
                 const auto category = std::string(ownerView(*graph, writer)[1]);
@@ -449,8 +449,7 @@ PassResult PartitionSinkPass::run() {
                     const std::vector<ValueId> results(original.begin(), original.end());
                     OperationId target = op;
                     if (destinations.at(op) != key) { target = cloneOperation(*graph, op, args, key); ++clones; }
-                    else for (std::size_t i = 0; i < args.size(); ++i)
-                        if (args[i] != graph->opOperands(op)[i]) graph->replaceOperand(op, i, args[i]);
+                    else rewirePartitionOperands(*graph, op, args);
                     const auto copied = graph->opResults(target);
                     for (std::size_t i = 0; i < results.size(); ++i) values.emplace(results[i], copied[i]);
                 }
@@ -458,7 +457,6 @@ PassResult PartitionSinkPass::run() {
             timing.mark("sink-clones", writers.size(), groups.size(), 0, 0, 0, 0, clones, membershipCount);
             for (const auto& [op, hoist] : hoisted) graph->setAttr(op, "grhsim.hoistEnable", hoist);
             graph->setMetadata("grhsim.sinkConfig", configuration);
-            graph->setMetadata(kStage, std::string("sink-partitioned"));
             verifyPartitionResult(*graph);
             timing.mark("partition-verified", writers.size(), groups.size(), 0, 0, 0, 0, clones, membershipCount);
         }
@@ -466,11 +464,11 @@ PassResult PartitionSinkPass::run() {
         timing.mark("retention-recorded");
         auto schedule = buildSchedule(*graph);
         session()->insert_or_assign(sinkScheduleKey(*graph),
-            std::make_unique<SessionSlotValue<SinkSchedule>>(std::move(schedule)));
+            std::make_unique<core::SessionSlotValue<SinkSchedule>>(std::move(schedule)));
         timing.mark("done");
     } catch (const std::exception& exception) {
         timing.mark("failed");
-        if (graph && result.changed) graph->setMetadata(kStage, std::string("sink-partitioned-failed"));
+        if (graph && result.changed) markExecutionFailed(*graph, id());
         error(exception.what(), graph ? graph->symbol() : std::string{}); result.failed = true;
     }
     return result;

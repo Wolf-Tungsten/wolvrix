@@ -110,30 +110,41 @@ else()
 endif()
 
 # Libraries
-set(WOLVRIX_LIB_SOURCES
+add_library(wolvrix-grh-core-objects OBJECT
     lib/core/allocator.cpp
     lib/core/diagnostics.cpp
-    lib/core/grh.cpp
-    lib/core/comb_array_update.cpp
+    lib/core/wolvrix.cpp
     lib/core/semantic_tree.cpp
-    lib/core/semantic_exchange.cpp
-    lib/core/op_descriptor.cpp
-    lib/core/state.cpp
+    lib/core/op_definition.cpp
     lib/core/load.cpp
     lib/core/emit.cpp
     lib/core/toposort.cpp
+    lib/core/store.cpp
+    lib/core/transform.cpp
+)
+target_include_directories(wolvrix-grh-core-objects PUBLIC include)
+target_link_libraries(wolvrix-grh-core-objects PUBLIC slang::slang)
+
+add_library(wolvrix-grh-core STATIC $<TARGET_OBJECTS:wolvrix-grh-core-objects>)
+target_include_directories(wolvrix-grh-core PUBLIC include)
+target_link_libraries(wolvrix-grh-core PUBLIC slang::slang)
+add_library(wolvrix::grh-core ALIAS wolvrix-grh-core)
+
+set(WOLVRIX_LIB_SOURCES
+    lib/dialect/grh/builders.cpp
+    lib/dialect/grh/ops.cpp
+    lib/dialect/grhsim/ops.cpp
     lib/emit/grhsim_runtime.cpp
     lib/emit/grhsim/cpu-st-cpp.cpp
     lib/emit/grhsim/function-writer.cpp
+    lib/emit/grhsim/readable-store.cpp
     lib/emit/system_verilog.cpp
     lib/emit/verilator_repcut_package.cpp
-    lib/core/store.cpp
-    lib/core/store_text.cpp
     lib/ingest/sv.cpp
     lib/ingest/driver.cpp
     lib/ingest/mixed.cpp
-    lib/ingest/firrtl.cpp
     lib/ingest/node_attributes.cpp
+    lib/ingest/firrtl.cpp
     lib/ingest/firrtl/source.cpp
     lib/ingest/firrtl/lexer.cpp
     lib/ingest/firrtl/parser.cpp
@@ -141,12 +152,12 @@ set(WOLVRIX_LIB_SOURCES
     lib/ingest/firrtl/memory.cpp
     lib/ingest/firrtl/annotations.cpp
     lib/ingest/firrtl/lower.cpp
-    lib/core/transform.cpp
+    lib/transform/pass_factory.cpp
     lib/transform/activity_schedule.cpp
-    lib/transform/grhsim/ops.cpp
+    lib/transform/grhsim/validation.cpp
     lib/transform/grhsim/grh-to-grhsim.cpp
-    lib/transform/grhsim/expr-opt.cpp
-    lib/transform/grhsim/used-bits.cpp
+    lib/transform/expr_opt.cpp
+    lib/transform/used_bits.cpp
     lib/transform/split_nodes.cpp
     lib/transform/grhsim/split-event-and-output.cpp
     lib/transform/grhsim/split-nonsink-and-sink.cpp
@@ -178,11 +189,12 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/mux_tree_fold.cpp
     lib/transform/register_write_normalize.cpp
     lib/transform/strip_debug.cpp
-    lib/transform/verify.cpp
     lib/transform/repcut.cpp
+    lib/transform/semantic_exchange.cpp
+    lib/transform/verify.cpp
 )
 
-add_library(wolvrix-lib SHARED ${WOLVRIX_LIB_SOURCES})
+add_library(wolvrix-lib SHARED $<TARGET_OBJECTS:wolvrix-grh-core-objects> ${WOLVRIX_LIB_SOURCES})
 
 target_include_directories(wolvrix-lib
     PUBLIC
@@ -205,12 +217,12 @@ if (SLANG_USE_MIMALLOC AND TARGET mimalloc-static)
             WOLVRIX_MIMALLOC_GENERIC_COLLECT GREATER 1000000)
             message(FATAL_ERROR "WOLVRIX_MIMALLOC_GENERIC_COLLECT must be in [1, 1000000]")
         endif()
-        target_compile_definitions(wolvrix-lib PRIVATE
+        target_compile_definitions(wolvrix-grh-core-objects PRIVATE
             WOLVRIX_BUNDLED_MIMALLOC_DEFAULTS
             WOLVRIX_MIMALLOC_GENERIC_COLLECT=${WOLVRIX_MIMALLOC_GENERIC_COLLECT})
         if (WOLVRIX_MIMALLOC_STATS)
             target_compile_definitions(mimalloc-static PRIVATE MI_STAT=1)
-            target_compile_definitions(wolvrix-lib PRIVATE WOLVRIX_MIMALLOC_STATS)
+            target_compile_definitions(wolvrix-grh-core-objects PRIVATE WOLVRIX_MIMALLOC_STATS)
             set(WOLVRIX_HAVE_MIMALLOC_STATS ON)
         endif()
     endif()
@@ -441,9 +453,9 @@ add_executable(grh-sim-foundation-tests tests/grh/test_grh_sim_foundation.cpp)
 target_link_libraries(grh-sim-foundation-tests PRIVATE wolvrix-lib)
 register_test_exe(grh-sim-foundation-tests)
 
-add_executable(op-descriptor-tests tests/grh/test_op_descriptor.cpp)
-target_link_libraries(op-descriptor-tests PRIVATE wolvrix-lib)
-register_test_exe(op-descriptor-tests)
+add_executable(op-definition-tests tests/grh/test_op_definition.cpp)
+target_link_libraries(op-definition-tests PRIVATE wolvrix::grh-core)
+register_test_exe(op-definition-tests)
 
 add_executable(grhsim-dialect-tests tests/transform/test_grhsim_dialect.cpp)
 target_link_libraries(grhsim-dialect-tests PRIVATE wolvrix-lib)
@@ -639,10 +651,10 @@ target_compile_definitions(store-json-ir
 
 register_test_exe(store-json-ir)
 
-add_executable(store-text tests/store/test_store_text.cpp)
-target_link_libraries(store-text PRIVATE wolvrix-lib)
-target_compile_definitions(store-text PRIVATE WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}")
-register_test_exe(store-text)
+add_executable(grhsim-readable-store tests/emit/test_grhsim_readable_store.cpp)
+target_link_libraries(grhsim-readable-store PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-readable-store PRIVATE WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}")
+register_test_exe(grhsim-readable-store)
 
 add_executable(store-load-origin-attrs
     tests/store/test_store_load_origin_attrs.cpp

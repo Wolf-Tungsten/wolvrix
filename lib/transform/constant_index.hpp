@@ -1,7 +1,8 @@
 #ifndef WOLVRIX_TRANSFORM_CONSTANT_INDEX_HPP
 #define WOLVRIX_TRANSFORM_CONSTANT_INDEX_HPP
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
 #include "slang/numeric/SVInt.h"
 
 #include <cstdint>
@@ -13,24 +14,24 @@ namespace wolvrix::lib::transform::detail {
 
 // Recover an index only when its producer bits and equal-width assign views
 // establish a known, nonnegative integer. Uncertain indices remain dynamic.
-inline std::optional<uint64_t> constantIndexImpl(const grh::Graph &graph, grh::ValueId value,
+inline std::optional<uint64_t> constantIndexImpl(const core::Graph &graph, core::ValueId value,
                                                bool saturateWide, bool twoState = false) {
-    if (!value.valid() || graph.valueType(value) != grh::ValueType::Logic) return std::nullopt;
+    if (!value.valid() || graph.valueType(value) != core::ValueType::Logic) return std::nullopt;
     const auto width = graph.valueWidth(value);
     const bool isSigned = graph.valueSigned(value);
     if (width <= 0) return std::nullopt;
     for (unsigned depth = 0; depth < 16; ++depth) {
         const auto def = graph.valueDef(value);
         if (!def.valid()) return std::nullopt;
-        if (graph.opKind(def) == grh::OperationKind::kAssign) {
+        if (graph.opKind(def) == ::wolvrix::lib::dialect::grh::op::assign) {
             const auto args = graph.opOperands(def);
             if (args.size() != 1 || !args[0].valid() || graph.valueWidth(args[0]) != width ||
-                graph.valueType(args[0]) != grh::ValueType::Logic)
+                graph.valueType(args[0]) != core::ValueType::Logic)
                 return std::nullopt;
             value = args[0];
             continue;
         }
-        if (graph.opKind(def) != grh::OperationKind::kConstant) return std::nullopt;
+        if (graph.opKind(def) != ::wolvrix::lib::dialect::grh::op::constant) return std::nullopt;
         const auto attr = graph.opAttrRange(def).find("constValue");
         if (!attr) return std::nullopt;
         const auto literal = attr->value().get<std::string>();
@@ -55,23 +56,23 @@ inline std::optional<uint64_t> constantIndexImpl(const grh::Graph &graph, grh::V
     return std::nullopt;
 }
 
-inline std::optional<uint64_t> constantIndex(const grh::Graph &graph, grh::ValueId value) {
+inline std::optional<uint64_t> constantIndex(const core::Graph &graph, core::ValueId value) {
     return constantIndexImpl(graph, value, false);
 }
 
 // Array extents fit int64_t. Saturation preserves every in-bounds index while
 // allowing known wider constants to be classified as out of bounds, not dynamic.
-inline std::optional<uint64_t> boundedConstantIndex(const grh::Graph &graph, grh::ValueId value) {
+inline std::optional<uint64_t> boundedConstantIndex(const core::Graph &graph, core::ValueId value) {
     return constantIndexImpl(graph, value, true);
 }
 
 // Simulation passes use the same X/Z-to-zero policy as the two-state runtime,
 // independently of the frontend's retained logic-domain metadata.
-inline std::optional<uint64_t> simulationConstantIndex(const grh::Graph &graph, grh::ValueId value) {
+inline std::optional<uint64_t> simulationConstantIndex(const core::Graph &graph, core::ValueId value) {
     return constantIndexImpl(graph, value, false, true);
 }
 
-inline std::optional<uint64_t> boundedSimulationConstantIndex(const grh::Graph &graph, grh::ValueId value) {
+inline std::optional<uint64_t> boundedSimulationConstantIndex(const core::Graph &graph, core::ValueId value) {
     return constantIndexImpl(graph, value, true, true);
 }
 

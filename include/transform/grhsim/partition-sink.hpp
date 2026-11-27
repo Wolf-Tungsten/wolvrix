@@ -10,11 +10,11 @@ struct PartitionSinkOptions {
     uint32_t enableGuardMinSize = 8; // Zero disables hoisting shared enables.
 };
 
-class PartitionSinkPass final : public Pass {
+class PartitionSinkPass final : public core::Pass {
 public:
     explicit PartitionSinkPass(PartitionSinkOptions options = {});
-    bool supportsDialect(std::string_view dialect) const noexcept override;
-    PassResult run() override;
+    bool publishesStageMetadata() const noexcept override { return true; }
+    core::PassResult run() override;
 private:
     PartitionSinkOptions options_;
 };

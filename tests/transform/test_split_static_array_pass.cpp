@@ -1,8 +1,10 @@
 #include "grhsim_oracle.hpp"
+#include "dialect/grh/ops.hpp"
 
-#include "core/grh.hpp"
-#include "core/semantic_exchange.hpp"
-#include "core/state.hpp"
+#include "core/wolvrix.hpp"
+#include "transform/pass_factory.hpp"
+#include "transform/semantic_exchange.hpp"
+#include "dialect/grh/builders.hpp"
 #include "core/transform.hpp"
 #include "transform/dead_code_elim.hpp"
 #include "transform/node_evolution.hpp"
@@ -24,7 +26,7 @@
 #include <utility>
 #include <vector>
 
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 using namespace wolvrix::lib::transform;
 
 namespace
@@ -44,7 +46,7 @@ namespace
     ValueId constant(Graph &graph, const std::string &name, int32_t width, const std::string &literal)
     {
         const ValueId value = graph.createValue(graph.internSymbol(name), width, false);
-        const OperationId op = graph.createOperation(OperationKind::kConstant,
+        const OperationId op = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant,
                                                      graph.internSymbol(name + "_op"));
         graph.setAttr(op, "constValue", literal);
         graph.addResult(op, value);
@@ -73,7 +75,7 @@ namespace
         const ValueId value = graph.createValue(graph.internSymbol(name), static_cast<int32_t>(width),
                                                 graph.valueSigned(elements.front()), ValueType::Logic, shape,
                                                 graph.valueDomain(elements.front()));
-        const OperationId op = graph.createOperation(OperationKind::kArrayCreate,
+        const OperationId op = graph.createOperation(::wolvrix::lib::dialect::grh::op::arrayCreate,
                                                      graph.internSymbol(name + "_op"));
         for (const ValueId element : elements) graph.addOperand(op, element);
         graph.addResult(op, value);
@@ -91,7 +93,7 @@ namespace
         const ValueId result = graph.createValue(graph.internSymbol(name), width,
                                                  graph.valueSigned(base), graph.valueType(base), resultShape,
                                                  graph.valueDomain(base));
-        const OperationId op = graph.createOperation(OperationKind::kSliceArray,
+        const OperationId op = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray,
                                                      graph.internSymbol(name + "_op"));
         graph.addOperand(op, base);
         for (const ValueId index : indices) graph.addOperand(op, index);
@@ -100,11 +102,11 @@ namespace
         return result;
     }
 
-    OperationId makeState(Graph &graph, const std::string &name, const LogicalType &type, InitStep init)
+    OperationId makeState(Graph &graph, const std::string &name, const LogicalType &type, ::wolvrix::lib::dialect::grh::InitStep init)
     {
-        const OperationId state = graph.createOperation(OperationKind::kRegister, graph.internSymbol(name));
-        setStateLogicalType(graph, state, type);
-        setStateInitSpec(graph, state, {std::move(init)});
+        const OperationId state = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol(name));
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, state, type);
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, state, {std::move(init)});
         return state;
     }
 
@@ -112,8 +114,8 @@ namespace
                       const LogicalType &resultType, std::span<const ValueId> indices = {}, bool output = true)
     {
         const ValueId result = graph.createValue(graph.internSymbol(name), resultType);
-        const OperationId read = graph.createOperation(indices.empty() ? OperationKind::kRegisterReadPort
-                                                                      : OperationKind::kRegisterReadArrayPort,
+        const OperationId read = graph.createOperation(indices.empty() ? ::wolvrix::lib::dialect::grh::op::registerReadPort
+                                                                      : ::wolvrix::lib::dialect::grh::op::registerReadArrayPort,
                                                        graph.internSymbol(name + "_op"));
         for (const ValueId index : indices) graph.addOperand(read, index);
         graph.addResult(read, result);
@@ -139,7 +141,7 @@ namespace
         const ValueId result = graph.createValue(graph.internSymbol(name), static_cast<int32_t>(width), false,
                                                  graph.valueType(base), std::span<const int64_t>{},
                                                  graph.valueDomain(base));
-        const OperationId slice = graph.createOperation(OperationKind::kSliceStatic,
+        const OperationId slice = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceStatic,
                                                         graph.internSymbol(name + "_op"));
         graph.addOperand(slice, base);
         graph.addResult(slice, result);
@@ -182,7 +184,7 @@ namespace
         }
         for (const OperationId op : graph.operations())
         {
-            if (graph.opKind(op) == OperationKind::kAssign && graph.opOperands(op).size() == 1 &&
+            if (graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::assign && graph.opOperands(op).size() == 1 &&
                 graph.opResults(op).size() == 1 && graph.opOperands(op)[0] == graph.opResults(op)[0])
             {
                 std::cerr << "[split-static-array-tests] self assignment produced at op " << op.index << '\n';
@@ -219,11 +221,11 @@ namespace
             const std::array<int64_t, 1> shape{3};
             const ValueId packed = graph->createValue(graph->internSymbol("packed"), 24, false,
                                                        ValueType::Logic, shape);
-            const OperationId concat = graph->createOperation(OperationKind::kConcat,
+            const OperationId concat = graph->createOperation(::wolvrix::lib::dialect::grh::op::concat,
                                                                graph->internSymbol("packed_op"));
             for (const ValueId element : {e2, e1, e0}) graph->addOperand(concat, element);
             graph->addResult(concat, packed);
-            array = unary(*graph, OperationKind::kAssign, "array", packed, shape);
+            array = unary(*graph, ::wolvrix::lib::dialect::grh::op::assign, "array", packed, shape);
             graph->addDeclaredSymbol(graph->valueSymbol(array));
             const ValueId zero = constant(*graph, "zero", 2, "2'd0");
             read = readElement(*graph, "out", array, std::span<const ValueId>(&zero, 1));
@@ -264,7 +266,7 @@ int main()
         if (nodes.size() != 3 || !nodes.contains("array_0") || !nodes.contains("array_1") ||
             graph.semanticNodeAnchors(nodes.at("array_0")) != std::vector<ValueId>{a} ||
             graph.semanticNodeAnchors(nodes.at("array_1")) != std::vector<ValueId>{b} ||
-            graph.opKind(graph.valueDef(resultValue)) != OperationKind::kAssign)
+            graph.opKind(graph.valueDef(resultValue)) != ::wolvrix::lib::dialect::grh::op::assign)
             return fail("all scalar Node anchors and the retained consumer must be exact");
     }
     {
@@ -284,8 +286,8 @@ int main()
             graph.addResult(operation, value);
             return value;
         };
-        const auto low = binary("low", OperationKind::kAdd, inputs[0], inputs[1]);
-        const auto high = binary("high", OperationKind::kXor, inputs[2], inputs[3]);
+        const auto low = binary("low", ::wolvrix::lib::dialect::grh::op::add, inputs[0], inputs[1]);
+        const auto high = binary("high", ::wolvrix::lib::dialect::grh::op::bitXor, inputs[2], inputs[3]);
         const auto array = arrayCreate(graph, "array", std::array<ValueId, 2>{low, high});
         const auto arrayOperation = graph.valueDef(array);
         const auto zero = constant(graph, "zero", 1, "1'b0");
@@ -340,10 +342,10 @@ int main()
         }
         graph.setOpSemanticIds(graph.valueDef(array), std::span<const SemanticId>(&parent, 1));
         graph.setValueSemanticIds(array, std::span<const SemanticId>(&parent, 1));
-        SemanticExchangeOptions exchangeOptions;
+        ::wolvrix::lib::transform::SemanticExchangeOptions exchangeOptions;
         exchangeOptions.directory = "artifacts/f30-split-preserved-names-" + std::to_string(chainLength);
         exchangeOptions.pass = "split-static-array";
-        SemanticNodeExchange exchange(graph, exchangeOptions);
+        ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, exchangeOptions);
         PassManager manager;
         manager.addPass(std::make_unique<SplitStaticArrayPass>());
         PassDiagnostics diagnostics;
@@ -431,10 +433,10 @@ int main()
         const auto existingOperations = graph.semanticNodeOperations(existing);
         const auto existingAnchors = graph.semanticNodeAnchors(existing);
         graph.replaceOperand(graph.valueDef(selected), 1, zero);
-        SemanticExchangeOptions exchangeOptions;
+        ::wolvrix::lib::transform::SemanticExchangeOptions exchangeOptions;
         exchangeOptions.directory = "artifacts/f30-split-existing-member";
         exchangeOptions.pass = "split-static-array";
-        SemanticNodeExchange exchange(graph, exchangeOptions);
+        ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, exchangeOptions);
         if (!split(graph, design) || tree.contains(second) || !tree.contains(existing) ||
             tree.name(existing) != "r_0_0" ||
             graph.semanticNodeOperations(existing) != existingOperations ||
@@ -466,14 +468,14 @@ int main()
         PassDiagnostics diagnostics;
         const auto result = manager.run(design, diagnostics);
         if (!result.success || result.changed || diagnostics.hasError() || !tree.contains(parent) ||
-            tree.size() != 1 || graph.opKind(graph.valueDef(selected)) != OperationKind::kSliceArray)
+            tree.size() != 1 || graph.opKind(graph.valueDef(selected)) != ::wolvrix::lib::dialect::grh::op::sliceArray)
             return fail("a dynamic array consumer must retain its original Node identity");
     }
     {
         Design design;
         auto &graph = design.createGraph("semantic_state");
         const LogicalType type{ValueType::Logic, 16, false, LogicDomain::FourState, {1, 2}};
-        const auto state = makeState(graph, "r", type, {InitKind::Constant, "16'h1234"});
+        const auto state = makeState(graph, "r", type, {::wolvrix::lib::dialect::grh::InitKind::Constant, "16'h1234"});
         const auto current = readState(graph, "current", "r", type, {}, false);
         const auto a = constant(graph, "a", 8, "8'h56");
         const auto b = constant(graph, "b", 8, "8'h78");
@@ -481,7 +483,7 @@ int main()
         const auto next = arrayCreate(graph, "next", std::array<ValueId, 1>{row}, std::array<int64_t, 1>{2});
         const auto enable = constant(graph, "enable", 1, "1'b1");
         const auto clock = constant(graph, "clock", 1, "1'b1");
-        const auto writer = writeState(graph, "writer", "r", OperationKind::kRegisterWritePort,
+        const auto writer = writeState(graph, "writer", "r", ::wolvrix::lib::dialect::grh::op::registerWritePort,
             std::array<ValueId, 3>{enable, next, clock}, 7);
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", "semantic_state");
         const auto beforeCurrent = tree.addNode(tree.root(), "r");
@@ -530,7 +532,7 @@ int main()
         Design design;
         auto &graph = design.createGraph("semantic_family_collision");
         const LogicalType type{ValueType::Logic, 16, false, LogicDomain::FourState, {2}};
-        const auto state = makeState(graph, "r", type, {InitKind::Constant, "16'h1234"});
+        const auto state = makeState(graph, "r", type, {::wolvrix::lib::dialect::grh::InitKind::Constant, "16'h1234"});
         const auto current = readState(graph, "current", "r", type, {}, false);
         const auto port = graph.createValue(graph.internSymbol("port"), 1, false);
         graph.bindInputPort("port", port);
@@ -560,7 +562,7 @@ int main()
         auto &graph = design.createGraph("indexed_state_forwarder");
         const LogicalType scalar{ValueType::Logic, 8, false, LogicDomain::FourState, {}};
         const LogicalType array{ValueType::Logic, 16, false, LogicDomain::FourState, {2}};
-        const auto declaration = makeState(graph, "r", array, {InitKind::Constant, "16'h5634"});
+        const auto declaration = makeState(graph, "r", array, {::wolvrix::lib::dialect::grh::InitKind::Constant, "16'h5634"});
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto state = graph.addSemanticNode({0, tree.root(), "r", {declaration}, {}});
         const auto zero = constant(graph, "zero", 1, "1'b0");
@@ -588,7 +590,7 @@ int main()
         const auto read = graph.valueDef(first);
         if (!source || bool(view) != observableRead || tree.contains(port))
             return fail("split array did not replace the forwarding member with the expected identity");
-        if (graph.opKind(read) != OperationKind::kRegisterReadPort ||
+        if (graph.opKind(read) != ::wolvrix::lib::dialect::grh::op::registerReadPort ||
             graph.opOperands(selection).size() != 1 || graph.opOperands(selection)[0] != first)
             return fail("split array did not route the original consumer slot to the scalar read");
         if (graph.semanticBoundaryUsesForNode(consumer) !=
@@ -613,7 +615,7 @@ int main()
         graph.addSemanticBoundaryUse({source, packed, input, graph.valueDef(array), 0, "data"});
         const auto index = constant(graph, "index", 1, "1'b0");
         const auto selected = graph.createValue(graph.internSymbol("selected"), 5, false);
-        const auto selection = graph.createOperation(OperationKind::kSliceArray);
+        const auto selection = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray);
         graph.addOperand(selection, array);
         graph.addOperand(selection, index);
         graph.addResult(selection, selected);
@@ -629,7 +631,7 @@ int main()
             return fail("singleton member did not retain the original array name");
         const auto anchor = graph.semanticNodeAnchors(member).front();
         const auto assign = graph.valueDef(anchor);
-        if (!graph.valueShape(anchor).empty() || graph.opKind(assign) != OperationKind::kAssign ||
+        if (!graph.valueShape(anchor).empty() || graph.opKind(assign) != ::wolvrix::lib::dialect::grh::op::assign ||
             graph.opOperands(assign).front() != input ||
             graph.semanticBoundaryUsesForNode(member) !=
                 std::vector<SemanticBoundaryUse>{{source, member, input, assign, 0, "data"}} ||
@@ -649,11 +651,11 @@ int main()
             return graph.addSemanticNode({0, tree.root(), name, {graph.valueDef(value)}, {value}});
         };
         const LogicalType stateType{ValueType::Logic, 8, false, LogicDomain::FourState, {2}};
-        makeState(graph, "r", stateType, {InitKind::Constant, "8'h52"});
+        makeState(graph, "r", stateType, {::wolvrix::lib::dialect::grh::InitKind::Constant, "8'h52"});
         const auto state = readState(graph, "current", "r", stateType, {}, false);
         const auto index = constant(graph, "index", 1, "1'b0");
         const auto word = graph.createValue(graph.internSymbol("word"), 4, false);
-        const auto wordRead = graph.createOperation(OperationKind::kSliceArray);
+        const auto wordRead = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray);
         graph.addOperand(wordRead, state);
         graph.addOperand(wordRead, index);
         graph.addResult(wordRead, word);
@@ -663,7 +665,7 @@ int main()
         const auto source = own("array", array);
         graph.addSemanticBoundaryUse({original, source, word, graph.valueDef(array), 0, "data"});
         const auto selected = graph.createValue(graph.internSymbol("selected"), 4, false);
-        const auto selection = graph.createOperation(OperationKind::kSliceArray);
+        const auto selection = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray);
         graph.addOperand(selection, array);
         graph.addOperand(selection, index);
         graph.addResult(selection, selected);
@@ -681,7 +683,7 @@ int main()
         const auto anchor = graph.semanticNodeAnchors(member).front();
         if (graph.semanticNodeAnchors(original) == std::vector<ValueId>{anchor})
             return fail("named bit slice shares an anchor with its producer");
-        if (!dce(design, false) || graph.opKind(slice) != OperationKind::kSliceStatic ||
+        if (!dce(design, false) || graph.opKind(slice) != ::wolvrix::lib::dialect::grh::op::sliceStatic ||
             graph.opOperands(slice).front() != anchor ||
             graph.opAttrRange(slice).find("sliceStart")->value().get<int64_t>() != 1 ||
             graph.semanticBoundaryUsesForNode(target) !=
@@ -719,7 +721,7 @@ int main()
         graph.addSemanticBoundaryUse({packedNode, laneNode, packed, laneOp, 0, "data"});
 
         const auto alternate = arrayCreate(graph, "alternate", std::array{zero, zero});
-        const auto mux = graph.createOperation(OperationKind::kMux);
+        const auto mux = graph.createOperation(::wolvrix::lib::dialect::grh::op::mux);
         const auto selected = graph.createValue(graph.internSymbol("selected"), graph.valueLogicalType(packed));
         graph.addOperand(mux, select);
         graph.addOperand(mux, packed);
@@ -741,7 +743,7 @@ int main()
             return fail("mixed array consumers lost the selected member");
         const auto anchor = graph.semanticNodeAnchors(member).front();
         const auto assignment = graph.valueDef(anchor);
-        if (graph.opKind(assignment) != OperationKind::kAssign || graph.opOperands(assignment).front() != low ||
+        if (graph.opKind(assignment) != ::wolvrix::lib::dialect::grh::op::assign || graph.opOperands(assignment).front() != low ||
             graph.semanticBoundaryUsesForNode(member) !=
                 std::vector<SemanticBoundaryUse>{{lowNode, member, low, assignment, 0, "data"}} ||
             graph.opOperands(laneOp).front() != anchor || !graph.validateSemanticTree().empty())
@@ -773,7 +775,7 @@ int main()
         std::vector<OperationId> reads;
         if (repack) {
             const auto extract = [&](ValueId index) {
-                const auto op = graph.createOperation(OperationKind::kSliceArray);
+                const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray);
                 const auto row = graph.createValue(graph.valueLogicalType(row0));
                 graph.addOperand(op, upstream);
                 graph.addOperand(op, index);
@@ -783,13 +785,13 @@ int main()
             };
             const auto first = extract(one);
             const auto second = extract(zero);
-            const auto concat = graph.createOperation(OperationKind::kConcat);
+            const auto concat = graph.createOperation(::wolvrix::lib::dialect::grh::op::concat);
             packed = graph.createValue(16, false);
             graph.addOperand(concat, second);
             graph.addOperand(concat, first);
             graph.addResult(concat, packed);
         }
-        const auto downstream = unary(graph, OperationKind::kAssign, "downstream", packed, shape);
+        const auto downstream = unary(graph, ::wolvrix::lib::dialect::grh::op::assign, "downstream", packed, shape);
         const auto downstreamNode = own("downstream", downstream);
         if (!repack) reads.push_back(graph.valueDef(downstream));
         for (const auto read : reads)
@@ -803,7 +805,7 @@ int main()
         const auto sourceValue = graph.semanticNodeAnchors(source).front();
         const auto targetValue = graph.semanticNodeAnchors(target).front();
         const auto assignment = graph.valueDef(targetValue);
-        if (graph.opKind(assignment) != OperationKind::kAssign ||
+        if (graph.opKind(assignment) != ::wolvrix::lib::dialect::grh::op::assign ||
             graph.opOperands(assignment).front() != sourceValue ||
             graph.semanticBoundaryUsesForNode(target) !=
                 std::vector<SemanticBoundaryUse>{{source, target, sourceValue, assignment, 0, "data"}})
@@ -817,7 +819,7 @@ int main()
         const auto a = constant(graph, "a", 8, "8'h12");
         const auto b = constant(graph, "b", 8, "8'h34");
         const auto upstream = arrayCreate(graph, "upstream", std::array<ValueId, 2>{a, b});
-        const auto downstream = unary(graph, OperationKind::kAssign, "downstream", upstream, std::array<int64_t, 1>{2});
+        const auto downstream = unary(graph, ::wolvrix::lib::dialect::grh::op::assign, "downstream", upstream, std::array<int64_t, 1>{2});
         const auto index = graph.createValue(graph.internSymbol("index"), 1, false);
         graph.bindInputPort("index", index);
         const auto zero = constant(graph, "zero", 1, "1'b0");
@@ -840,7 +842,7 @@ int main()
         const auto result = manager.run(design, diagnostics);
         if (!result.success || diagnostics.hasError() || tree.contains(beforeUpstream) != dynamicOnUpstream ||
             !tree.contains(beforeDownstream) || !graph.validateSemanticTree().empty() ||
-            graph.opKind(graph.valueDef(retainedStatic)) != OperationKind::kSliceArray ||
+            graph.opKind(graph.valueDef(retainedStatic)) != ::wolvrix::lib::dialect::grh::op::sliceArray ||
             graph.opOperands(graph.valueDef(retainedStatic))[0] != downstream)
             return fail("array decisions must stop at named boundaries and respect an unsplit upstream Node");
         if (!dynamicOnUpstream && (graph.findValue("upstream") != upstream ||
@@ -932,7 +934,7 @@ int main()
         const ValueId array = arrayCreate(graph, "array", elements);
         const ValueId index = constant(graph, "index", width, literal);
         const ValueId read = readElement(graph, "out", array, std::span<const ValueId>(&index, 1));
-        if (!split(graph, design) || graph.opKind(graph.valueDef(read)) != OperationKind::kAssign ||
+        if (!split(graph, design) || graph.opKind(graph.valueDef(read)) != ::wolvrix::lib::dialect::grh::op::assign ||
             graph.opOperands(graph.valueDef(read))[0] != elements[2])
             return fail("static array index did not respect literal separators and value width");
     }
@@ -946,12 +948,12 @@ int main()
             elements.push_back(constant(graph, "e" + std::to_string(i), 8, "8'd" + std::to_string(i + 1)));
         const ValueId array = arrayCreate(graph, "array", elements);
         const ValueId source = graph.createValue(graph.internSymbol("index_source"), 8, sourceSigned);
-        const OperationId sourceOp = graph.createOperation(OperationKind::kConstant,
+        const OperationId sourceOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant,
                                                            graph.internSymbol("index_source_op"));
         graph.addResult(sourceOp, source);
         graph.setAttr(sourceOp, "constValue", std::string(sourceSigned ? "4'hf" : "4'shf"));
         const ValueId index = graph.createValue(graph.internSymbol("index"), 8, !sourceSigned);
-        const OperationId assign = graph.createOperation(OperationKind::kAssign, graph.internSymbol("index_op"));
+        const OperationId assign = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign, graph.internSymbol("index_op"));
         graph.addOperand(assign, source);
         graph.addResult(assign, index);
         const ValueId read = readElement(graph, "out", array, std::span<const ValueId>(&index, 1));
@@ -965,9 +967,9 @@ int main()
             return fail("split failed on a signedness-changing index assign");
         const OperationId readOp = graph.valueDef(read);
         if (sourceSigned) {
-            if (graph.opKind(readOp) != OperationKind::kSliceArray)
+            if (graph.opKind(readOp) != ::wolvrix::lib::dialect::grh::op::sliceArray)
                 return fail("out-of-range unsigned index 255 was incorrectly split at element 15");
-        } else if (graph.opKind(readOp) != OperationKind::kAssign ||
+        } else if (graph.opKind(readOp) != ::wolvrix::lib::dialect::grh::op::assign ||
                    graph.opOperands(readOp)[0] != elements[15]) {
             return fail("signed index view did not select the producer's zero-extended element 15");
         }
@@ -977,7 +979,7 @@ int main()
         ConcatFixture fixture;
         Graph &graph = *fixture.graph;
         if (!split(graph, fixture.design)) return fail("concat/assign array was not split");
-        if (graph.opKind(graph.valueDef(fixture.read)) != OperationKind::kAssign ||
+        if (graph.opKind(graph.valueDef(fixture.read)) != ::wolvrix::lib::dialect::grh::op::assign ||
             graph.opOperands(graph.valueDef(fixture.read)).size() != 1 ||
             graph.opOperands(graph.valueDef(fixture.read))[0] != graph.findValue("e0"))
             return fail("static concat read did not select element zero directly");
@@ -1019,7 +1021,7 @@ int main()
         const ValueId zero = constant(graph, "zero", 1, "1'd0");
         const std::array<ValueId, 2> indices{one, zero};
         const ValueId read = readElement(graph, "out", array, indices);
-        if (!split(graph, design)) return fail("nested kArrayCreate read was not split");
+        if (!split(graph, design)) return fail("nested grh.arrayCreate read was not split");
         if (graph.opOperands(graph.valueDef(read))[0] != c)
             return fail("multi-index read selected the wrong row-major element");
         if (!dce(design, false)) return fail("nested-array DCE failed");
@@ -1054,7 +1056,7 @@ int main()
                 const ValueId value = graph.createValue(graph.internSymbol(name),
                                                         graph.valueWidth(level[i]) + graph.valueWidth(level[i + 1]),
                                                         false);
-                const OperationId concat = graph.createOperation(OperationKind::kConcat,
+                const OperationId concat = graph.createOperation(::wolvrix::lib::dialect::grh::op::concat,
                                                                   graph.internSymbol(name + "_op"));
                 graph.addOperand(concat, level[i]);
                 graph.addOperand(concat, level[i + 1]);
@@ -1066,7 +1068,7 @@ int main()
         }
         const ValueId packed = level.front();
         const OperationId packedOp = graph.valueDef(packed);
-        const ValueId array = unary(graph, OperationKind::kAssign, "array", packed,
+        const ValueId array = unary(graph, ::wolvrix::lib::dialect::grh::op::assign, "array", packed,
                                     std::array<int64_t, 1>{3});
         const ValueId one = constant(graph, "one", 2, "2'd1");
         const ValueId out = readElement(graph, "out", array, std::span<const ValueId>(&one, 1));
@@ -1080,7 +1082,7 @@ int main()
         if (reinterpret_cast<std::uintptr_t>(graph.opOperands(packedOp).data()) == originalArena)
             return fail("recursive concat fixture did not reallocate the operand arena");
         const OperationId outOp = graph.valueDef(out);
-        if (graph.opKind(outOp) != OperationKind::kAssign ||
+        if (graph.opKind(outOp) != ::wolvrix::lib::dialect::grh::op::assign ||
             graph.valueWidth(graph.opOperands(outOp)[0]) != 512)
             return fail("recursive concat split produced the wrong selected width");
 
@@ -1104,18 +1106,18 @@ int main()
         const ValueId input = graph.createValue(graph.internSymbol("input"), 4, false,
                                                  ValueType::Logic, shape);
         graph.bindInputPort("input", input);
-        const ValueId base = unary(graph, OperationKind::kNot, "opaque", input, shape);
+        const ValueId base = unary(graph, ::wolvrix::lib::dialect::grh::op::bitNot, "opaque", input, shape);
         const ValueId index = constant(graph, "index", 2, "2'd3");
         const ValueId direct = readElement(graph, "direct", base, std::span<const ValueId>(&index, 1));
-        const ValueId alias = unary(graph, OperationKind::kAssign, "alias", base, shape);
+        const ValueId alias = unary(graph, ::wolvrix::lib::dialect::grh::op::assign, "alias", base, shape);
         const ValueId nested = readElement(graph, "nested", alias, std::span<const ValueId>(&index, 1));
         auto reference = design.clone();
 
         // The unsupported direct selection runs first. Its whole-width base
         // must not become a cached result for the recursive alias selection.
         if (!split(graph, design)) return fail("partial selection cache fixture failed");
-        if (graph.opKind(graph.valueDef(direct)) != OperationKind::kSliceArray ||
-            graph.opKind(graph.valueDef(nested)) != OperationKind::kAssign ||
+        if (graph.opKind(graph.valueDef(direct)) != ::wolvrix::lib::dialect::grh::op::sliceArray ||
+            graph.opKind(graph.valueDef(nested)) != ::wolvrix::lib::dialect::grh::op::assign ||
             graph.valueWidth(graph.opOperands(graph.valueDef(nested))[0]) != 1)
             return fail("unsupported partial selection poisoned a recursive selection");
         const auto compareOutputs = [&]() {
@@ -1148,7 +1150,7 @@ int main()
         PassDiagnostics diagnostics;
         const PassManagerResult result = manager.run(design, diagnostics);
         if (!result.success || diagnostics.hasError() || result.changed ||
-            graph.opKind(graph.valueDef(read)) != OperationKind::kSliceArray)
+            graph.opKind(graph.valueDef(read)) != ::wolvrix::lib::dialect::grh::op::sliceArray)
             return fail("dynamic array read was not left intact");
     }
 
@@ -1170,14 +1172,14 @@ int main()
         const ValueId scalarRead = readState(graph, "scalar_out", "r_1", scalar);
         const std::array indexedOperands{enable, zero, data, clock};
         const OperationId indexed = writeState(graph, "early_write", "r",
-            OperationKind::kRegisterWriteArrayPort, indexedOperands, 9);
+            ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, indexedOperands, 9);
         makeState(graph, "r", {ValueType::Logic, 16, false, LogicDomain::FourState, {2}},
-                  {InitKind::Constant, "16'h0201"});
-        makeState(graph, "r_1", scalar, {InitKind::Constant, "8'h0f"});
+                  {::wolvrix::lib::dialect::grh::InitKind::Constant, "16'h0201"});
+        makeState(graph, "r_1", scalar, {::wolvrix::lib::dialect::grh::InitKind::Constant, "8'h0f"});
         const ValueId next = constant(graph, "next", 16, "16'h0304");
         const std::array wholeOperands{enable, next, clock};
         const OperationId whole = writeState(graph, "late_write", "r",
-            OperationKind::kRegisterWritePort, wholeOperands, 3);
+            ::wolvrix::lib::dialect::grh::op::registerWritePort, wholeOperands, 3);
         if (!split(graph, design)) return fail("state references preceding declarations were not collected");
         if (graph.findOperation("r").valid() || !graph.findOperation("r_0").valid() ||
             !graph.findOperation("r_1").valid() || !graph.findOperation("r_1_0").valid())
@@ -1190,7 +1192,7 @@ int main()
             return fail("forward array/scalar references were not retargeted to their actual declarations");
         if (graph.opAttrRange(indexed).find("writerOrder")->value().get<int64_t>() != 9 ||
             graph.opAttrRange(whole).find("writerOrder")->value().get<int64_t>() != 3 ||
-            stateInitSpec(graph, graph.findOperation("r_1_0")).front().value != "8'h0f")
+            ::wolvrix::lib::dialect::grh::stateInitSpec(graph, graph.findOperation("r_1_0")).front().value != "8'h0f")
             return fail("sparse reference collection changed writer order or the colliding scalar initializer");
     }
 
@@ -1200,12 +1202,12 @@ int main()
         const ValueId zero = constant(graph, "zero", 32, "32'd0");
         readState(graph, "out", "r", {ValueType::Logic, 1, false, LogicDomain::FourState, {}}, {&zero, 1});
         const ValueId data = constant(graph, "data", 1, "1'b0");
-        const ValueId ordinary = unary(graph, OperationKind::kAssign, "ordinary", data);
+        const ValueId ordinary = unary(graph, ::wolvrix::lib::dialect::grh::op::assign, "ordinary", data);
         const OperationId reference = graph.valueDef(ordinary);
         if (referenceKind == 0) graph.setAttr(reference, "regSymbol", int64_t{7});
         else graph.setAttr(reference, "regSymbol", std::string(referenceKind == 1 ? "absent" : "r"));
         makeState(graph, "r", {ValueType::Logic, 2, false, LogicDomain::FourState, {2}},
-                  {InitKind::Constant, "2'b00"});
+                  {::wolvrix::lib::dialect::grh::InitKind::Constant, "2'b00"});
         PassManager manager;
         auto pass = std::make_unique<SplitStaticArrayPass>();
         const auto* splitPass = pass.get();
@@ -1231,15 +1233,17 @@ int main()
         if (nonstring) graph.setAttr(read, "regSymbol", int64_t{7});
         else graph.eraseAttr(read, "regSymbol");
         makeState(graph, "r", {ValueType::Logic, 2, false, LogicDomain::FourState, {2}},
-                  {InitKind::Constant, "2'b00"});
+                  {::wolvrix::lib::dialect::grh::InitKind::Constant, "2'b00"});
         PassManager manager;
         manager.addPass(std::make_unique<SplitStaticArrayPass>());
         manager.addPass(std::make_unique<GrhVerifyPass>());
         PassDiagnostics diagnostics;
         const auto result = manager.run(design, diagnostics);
         bool reported = false;
+        const std::string_view expected = nonstring ? "Wrong attribute type for regSymbol" :
+                                                     "Missing attribute regSymbol";
         for (const auto& message : diagnostics.messages())
-            reported = reported || message.message.find("requires a non-empty regSymbol attr") != std::string::npos;
+            reported = reported || message.message.find(expected) != std::string::npos;
         if (result.success || !diagnostics.hasError() || result.changed || !reported ||
             !graph.findOperation("r").valid() || graph.findOperation("r_0").valid())
             return fail("sparse collection hid an invalid register port instead of retaining its verifier error");
@@ -1249,7 +1253,7 @@ int main()
         Design design;
         Graph &graph = design.createGraph("state_whole");
         const LogicalType arrayType{ValueType::Logic, 24, false, LogicDomain::FourState, {3}};
-        makeState(graph, "r", arrayType, {InitKind::Constant, "24'h030201"});
+        makeState(graph, "r", arrayType, {::wolvrix::lib::dialect::grh::InitKind::Constant, "24'h030201"});
         const ValueId enable = constant(graph, "enable", 1, "1'b1");
         const ValueId clock = constant(graph, "clock", 1, "1'b1");
         const ValueId unused = constant(graph, "unused", 8, "8'hff");
@@ -1261,24 +1265,24 @@ int main()
         readState(graph, "one_out", "r", {ValueType::Logic, 8, false, LogicDomain::FourState, {}},
                   std::span<const ValueId>(&one, 1));
         const ValueId next = graph.createValue(graph.internSymbol("next"), 24, false);
-        const OperationId concat = graph.createOperation(OperationKind::kConcat, graph.internSymbol("next_op"));
+        const OperationId concat = graph.createOperation(::wolvrix::lib::dialect::grh::op::concat, graph.internSymbol("next_op"));
         for (const ValueId value : {unused, update, low}) graph.addOperand(concat, value);
         graph.addResult(concat, next);
         const std::array<ValueId, 3> writeOperands{enable, next, clock};
-        const OperationId wholeWrite = writeState(graph, "whole_write", "r", OperationKind::kRegisterWritePort,
+        const OperationId wholeWrite = writeState(graph, "whole_write", "r", ::wolvrix::lib::dialect::grh::op::registerWritePort,
                                                   writeOperands, 7);
         if (!split(graph, design)) return fail("whole state array was not split");
         if (graph.findOperation("r").valid() || !graph.findOperation("r_0").valid() ||
             !graph.findOperation("r_1").valid() || !graph.findOperation("r_2").valid())
             return fail("state members were not created or the aggregate declaration survived");
-        const std::string init0 = stateInitSpec(graph, graph.findOperation("r_0")).front().value;
-        const std::string init1 = stateInitSpec(graph, graph.findOperation("r_1")).front().value;
+        const std::string init0 = ::wolvrix::lib::dialect::grh::stateInitSpec(graph, graph.findOperation("r_0")).front().value;
+        const std::string init1 = ::wolvrix::lib::dialect::grh::stateInitSpec(graph, graph.findOperation("r_1")).front().value;
         if (init0 != "8'h1" || init1 != "8'h2")
             return fail("state initializer was not sliced by element: " + init0 + ", " + init1);
-        if (graph.opKind(graph.valueDef(low)) != OperationKind::kAssign)
+        if (graph.opKind(graph.valueDef(low)) != ::wolvrix::lib::dialect::grh::op::assign)
             return fail("whole-read static slice was not forwarded to a member");
         const std::string wholeTarget(graph.opAttrRange(wholeWrite).find("regSymbol")->value().asString());
-        if (wholeTarget != "r_0" || graph.opKind(wholeWrite) != OperationKind::kRegisterWritePort)
+        if (wholeTarget != "r_0" || graph.opKind(wholeWrite) != ::wolvrix::lib::dialect::grh::op::registerWritePort)
             return fail("whole write was not converted to a scalar member write");
         if (!dce(design, false)) return fail("state-split DCE failed");
         if (!graph.findOperation("r_0").valid() || !graph.findOperation("r_1").valid() ||
@@ -1287,7 +1291,7 @@ int main()
             return fail("DCE did not remove the unread state member and its whole-value cone");
         for (const OperationId op : graph.operations())
         {
-            if (!isRegisterWritePortKind(graph.opKind(op))) continue;
+            if (!::wolvrix::lib::dialect::grh::isRegisterWritePortKind(graph.opKind(op))) continue;
             const auto target = graph.opAttrRange(op).find("regSymbol");
             if (target && target->value().asString() == "r")
                 return fail("a write still targets the removed aggregate state");
@@ -1298,19 +1302,19 @@ int main()
         Design design;
         auto &graph = design.createGraph("named_concat_suffix");
         const LogicalType type{ValueType::Logic, 16, false, LogicDomain::FourState, {2}};
-        makeState(graph, "r", type, {InitKind::Constant, "16'h1234"});
+        makeState(graph, "r", type, {::wolvrix::lib::dialect::grh::InitKind::Constant, "16'h1234"});
         const auto index = constant(graph, "index", 1, "1'b0");
         readState(graph, "lane", "r", {ValueType::Logic, 8, false, LogicDomain::FourState, {}},
                   std::span<const ValueId>(&index, 1));
         const auto current = readState(graph, "current", "r", type, {}, false);
-        const auto high = unary(graph, OperationKind::kAssign, "high", current);
+        const auto high = unary(graph, ::wolvrix::lib::dialect::grh::op::assign, "high", current);
         const auto padding = constant(graph, "padding", 6, "6'b0");
         const auto packed = graph.createValue(graph.internSymbol("packed"), 22, false);
-        const auto concat = graph.createOperation(OperationKind::kConcat);
+        const auto concat = graph.createOperation(::wolvrix::lib::dialect::grh::op::concat);
         graph.addOperand(concat, high);
         graph.addOperand(concat, padding);
         graph.addResult(concat, packed);
-        const auto source = unary(graph, OperationKind::kAssign, "source", packed);
+        const auto source = unary(graph, ::wolvrix::lib::dialect::grh::op::assign, "source", packed);
         const auto result = staticSlice(graph, "out", source, 2, 20, true);
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto sourceNode = graph.addSemanticNode({0, tree.root(), "source", {concat, graph.valueDef(source)},
@@ -1320,7 +1324,7 @@ int main()
         graph.addSemanticBoundaryUse({sourceNode, resultNode, source, {}, std::numeric_limits<uint32_t>::max(), "data"});
         if (!split(graph, design) || graph.findOperation("r"))
             return fail("state used by named concat did not split");
-        if (graph.opKind(slice) != OperationKind::kSliceStatic || graph.opOperands(slice).front() != source ||
+        if (graph.opKind(slice) != ::wolvrix::lib::dialect::grh::op::sliceStatic || graph.opOperands(slice).front() != source ||
             graph.opAttrRange(slice).find("sliceStart")->value().get<int64_t>() != 2 ||
             graph.opAttrRange(slice).find("sliceEnd")->value().get<int64_t>() != 21)
             return fail("packed state projection erased a named scalar concat suffix");
@@ -1330,7 +1334,7 @@ int main()
         Design design;
         auto &graph = design.createGraph("named_narrow_array_member");
         makeState(graph, "state", {ValueType::Logic, 16, false, LogicDomain::FourState, {2}},
-                  {InitKind::Constant, "16'h1234"});
+                  {::wolvrix::lib::dialect::grh::InitKind::Constant, "16'h1234"});
         const auto current = readState(graph, "current", "state",
                                        {ValueType::Logic, 16, false, LogicDomain::FourState, {2}}, {}, false);
         const auto a = staticSlice(graph, "a", current, 0, 8);
@@ -1360,9 +1364,9 @@ int main()
             const auto upstream = tree.findNode(tree.root(), "source_" + std::to_string(i));
             if (!member || !upstream) return fail("named narrow array member lost its source node");
             const auto slice = graph.valueDef(graph.semanticNodeAnchors(member).front());
-            if (graph.opKind(slice) != OperationKind::kSliceStatic ||
+            if (graph.opKind(slice) != ::wolvrix::lib::dialect::grh::op::sliceStatic ||
                 graph.opOperands(slice).front() != graph.semanticNodeAnchors(upstream).front() ||
-                singleSemanticRhsPredecessors(graph, std::array{member}) != std::vector{upstream})
+                ::wolvrix::lib::transform::singleSemanticRhsPredecessors(graph, std::array{member}) != std::vector{upstream})
                 return fail("narrow member slice did not retain its original source boundary");
         }
     }
@@ -1371,17 +1375,17 @@ int main()
         Design design;
         auto &graph = design.createGraph("state_named_mux_slice");
         const LogicalType arrayType{ValueType::Logic, 16, false, LogicDomain::FourState, {2}};
-        makeState(graph, "r", arrayType, {InitKind::Constant, "16'h1234"});
+        makeState(graph, "r", arrayType, {::wolvrix::lib::dialect::grh::InitKind::Constant, "16'h1234"});
         const auto current = readState(graph, "current", "r", arrayType, {}, false);
         const auto member = staticSlice(graph, "member", current, 0, 8);
         const auto condition = graph.createValue(graph.internSymbol("condition"), 1, false);
         graph.bindInputPort("condition", condition);
         const auto other = constant(graph, "other", 8, "8'h5a");
         const auto selected = graph.createTemporaryValue(graph.valueLogicalType(member));
-        const auto mux = graph.createTemporaryOperation(OperationKind::kMux);
+        const auto mux = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::mux);
         for (const auto operand : {condition, member, other}) graph.addOperand(mux, operand);
         graph.addResult(mux, selected);
-        const auto source = unary(graph, OperationKind::kAssign, "source", selected);
+        const auto source = unary(graph, ::wolvrix::lib::dialect::grh::op::assign, "source", selected);
         const auto low = staticSlice(graph, "low", source, 0, 4, true);
         const auto slice = graph.valueDef(low);
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
@@ -1390,7 +1394,7 @@ int main()
         graph.addSemanticBoundaryUse({owner, consumer, source, slice, 0, "data"});
         auto reference = design.clone();
         if (!split(graph, design) || graph.findOperation("r") ||
-            graph.opKind(slice) != OperationKind::kSliceStatic || graph.opOperands(slice).front() != source)
+            graph.opKind(slice) != ::wolvrix::lib::dialect::grh::op::sliceStatic || graph.opOperands(slice).front() != source)
             return fail("state projection crossed a named scalar mux before width narrowing");
         grhsim_test::Oracle before(*reference.findGraph("state_named_mux_slice"));
         grhsim_test::Oracle after(graph);
@@ -1403,7 +1407,7 @@ int main()
         Design design;
         auto &graph = design.createGraph("state_scalar_mux_slice");
         const LogicalType arrayType{ValueType::Logic, 16, false, LogicDomain::FourState, {2}};
-        makeState(graph, "r", arrayType, {InitKind::Constant, "16'h1234"});
+        makeState(graph, "r", arrayType, {::wolvrix::lib::dialect::grh::InitKind::Constant, "16'h1234"});
         const auto current = readState(graph, "current", "r", arrayType, {}, false);
         const auto index = constant(graph, "index", 1, "1'b0");
         const auto member = readElement(graph, "member", current, std::array{index});
@@ -1411,7 +1415,7 @@ int main()
         graph.bindInputPort("condition", condition);
         const auto other = constant(graph, "other", 8, "8'h5a");
         const auto selected = graph.createTemporaryValue(graph.valueLogicalType(member));
-        const auto mux = graph.createTemporaryOperation(OperationKind::kMux);
+        const auto mux = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::mux);
         for (const auto operand : {condition, member, other}) graph.addOperand(mux, operand);
         graph.addResult(mux, selected);
         const auto low = staticSlice(graph, "low", selected, 0, 4, true);
@@ -1422,7 +1426,7 @@ int main()
 
         if (!split(graph, design) || graph.findOperation("r"))
             return fail("aggregate read feeding a scalar mux did not split");
-        if (!dce(design, false) || graph.opKind(slice) != OperationKind::kSliceStatic ||
+        if (!dce(design, false) || graph.opKind(slice) != ::wolvrix::lib::dialect::grh::op::sliceStatic ||
             graph.opOperands(slice).front() != selected || graph.findOperation("r_1"))
             return fail("projection crossed a scalar mux after selecting a state member");
         grhsim_test::Oracle after(graph);
@@ -1434,14 +1438,14 @@ int main()
         Design design;
         Graph &graph = design.createGraph("state_multidim");
         const LogicalType arrayType{ValueType::Logic, 4, false, LogicDomain::FourState, {2, 2}};
-        makeState(graph, "a", arrayType, {InitKind::Constant, "4'b0000"});
+        makeState(graph, "a", arrayType, {::wolvrix::lib::dialect::grh::InitKind::Constant, "4'b0000"});
         const ValueId enable = constant(graph, "enable", 1, "1'b1");
         const ValueId clock = constant(graph, "clock", 1, "1'b1");
         const ValueId zero = constant(graph, "zero", 32, "32'd0");
         const ValueId one = constant(graph, "one", 32, "32'd1");
         const ValueId current = readState(graph, "current", "a", arrayType, {}, false);
         const std::array<ValueId, 3> writeOperands{enable, current, clock};
-        writeState(graph, "hold", "a", OperationKind::kRegisterWritePort, writeOperands, 0);
+        writeState(graph, "hold", "a", ::wolvrix::lib::dialect::grh::op::registerWritePort, writeOperands, 0);
         const std::array<ValueId, 2> indices{one, zero};
         readState(graph, "out", "a", {ValueType::Logic, 1, false, LogicDomain::FourState, {}}, indices);
         if (!split(graph, design)) return fail("multidimensional whole state read was not rebuilt");
@@ -1458,7 +1462,7 @@ int main()
         Design design;
         Graph &graph = design.createGraph("state_degenerate_dimension");
         const LogicalType arrayType{ValueType::Logic, 6, false, LogicDomain::FourState, {1, 3}};
-        makeState(graph, "degenerate", arrayType, {InitKind::Constant, "6'b000000"});
+        makeState(graph, "degenerate", arrayType, {::wolvrix::lib::dialect::grh::InitKind::Constant, "6'b000000"});
         const ValueId zero = constant(graph, "zero", 32, "32'd0");
         const ValueId one = constant(graph, "one", 32, "32'd1");
         const std::array<ValueId, 2> indices{zero, one};
@@ -1478,7 +1482,7 @@ int main()
         Design design;
         Graph &graph = design.createGraph("state_singleton");
         makeState(graph, "single", {ValueType::Logic, 1, false, LogicDomain::FourState, {1}},
-                  {InitKind::Constant, "1'b0"});
+                  {::wolvrix::lib::dialect::grh::InitKind::Constant, "1'b0"});
         const ValueId zero = constant(graph, "zero", 32, "32'd0");
         readState(graph, "out", "single", {ValueType::Logic, 1, false, LogicDomain::FourState, {}},
                   std::span<const ValueId>(&zero, 1));
@@ -1495,7 +1499,7 @@ int main()
         Design design;
         Graph &graph = design.createGraph("state_memory");
         const OperationId memory = makeState(graph, "mem", {ValueType::Logic, 2, false, LogicDomain::FourState, {1, 2}},
-                                             {InitKind::Constant, "2'b00"});
+                                             {::wolvrix::lib::dialect::grh::InitKind::Constant, "2'b00"});
         graph.setAttr(memory, "firrtl.memory", "ram");
         const ValueId zero = constant(graph, "zero", 32, "32'd0");
         const ValueId one = constant(graph, "one", 32, "32'd1");
@@ -1514,8 +1518,8 @@ int main()
         Design design;
         Graph &graph = design.createGraph("state_cross_family_fallback");
         const LogicalType arrayType{ValueType::Logic, 2, false, LogicDomain::FourState, {2}};
-        makeState(graph, "dst", arrayType, {InitKind::Constant, "2'b00"});
-        makeState(graph, "src", arrayType, {InitKind::Constant, "2'b00"});
+        makeState(graph, "dst", arrayType, {::wolvrix::lib::dialect::grh::InitKind::Constant, "2'b00"});
+        makeState(graph, "src", arrayType, {::wolvrix::lib::dialect::grh::InitKind::Constant, "2'b00"});
         const ValueId enable = constant(graph, "enable", 1, "1'b1");
         const ValueId clock = constant(graph, "clock", 1, "1'b1");
         const ValueId zero = constant(graph, "zero", 32, "32'd0");
@@ -1523,7 +1527,7 @@ int main()
                   std::span<const ValueId>(&zero, 1));
         const ValueId current = readState(graph, "current", "src", arrayType, {}, false);
         const std::array<ValueId, 3> writeOperands{enable, current, clock};
-        writeState(graph, "write", "dst", OperationKind::kRegisterWritePort, writeOperands, 0);
+        writeState(graph, "write", "dst", ::wolvrix::lib::dialect::grh::op::registerWritePort, writeOperands, 0);
         staticSlice(graph, "low", current, 0, 1, true);
         if (!split(graph, design)) return fail("cross-family fallback produced an invalid rewrite");
         if (!dce(design, false)) return fail("cross-family fallback DCE failed");
@@ -1536,15 +1540,15 @@ int main()
         Design design;
         Graph &graph = design.createGraph("state_member_group");
         const LogicalType arrayType{ValueType::Logic, 4, false, LogicDomain::FourState, {4}};
-        makeState(graph, "grouped", arrayType, {InitKind::Constant, "4'b0000"});
+        makeState(graph, "grouped", arrayType, {::wolvrix::lib::dialect::grh::InitKind::Constant, "4'b0000"});
         const ValueId current = readState(graph, "current", "grouped", arrayType, {}, false);
         const ValueId middle = staticSlice(graph, "middle", current, 1, 2, true);
         if (!split(graph, design)) return fail("member-group slice was not split");
         ValueId view = graph.opOperands(graph.valueDef(middle))[0];
-        if (graph.opKind(graph.valueDef(view)) == OperationKind::kAssign)
+        if (graph.opKind(graph.valueDef(view)) == ::wolvrix::lib::dialect::grh::op::assign)
             view = graph.opOperands(graph.valueDef(view))[0];
         const OperationId create = graph.valueDef(view);
-        if (graph.opKind(create) != OperationKind::kArrayCreate || graph.opOperands(create).size() != 2)
+        if (graph.opKind(create) != ::wolvrix::lib::dialect::grh::op::arrayCreate || graph.opOperands(create).size() != 2)
             return fail("member-group slice did not become a two-element array view");
         const std::array<std::string_view, 2> expectedMembers{"grouped_1", "grouped_2"};
         for (std::size_t i = 0; i < expectedMembers.size(); ++i)
@@ -1564,11 +1568,11 @@ int main()
         Design design;
         Graph &graph = design.createGraph("state_nested_view_slices");
         const LogicalType arrayType{ValueType::Logic, 4, false, LogicDomain::FourState, {4}};
-        makeState(graph, "nested", arrayType, {InitKind::Constant, "4'b0000"});
+        makeState(graph, "nested", arrayType, {::wolvrix::lib::dialect::grh::InitKind::Constant, "4'b0000"});
         const ValueId high = constant(graph, "high", 1, "1'b0");
         const ValueId current = readState(graph, "current", "nested", arrayType, {}, false);
         const ValueId packed = graph.createValue(graph.internSymbol("packed"), 5, false);
-        const OperationId concat = graph.createOperation(OperationKind::kConcat,
+        const OperationId concat = graph.createOperation(::wolvrix::lib::dialect::grh::op::concat,
                                                          graph.internSymbol("packed_op"));
         graph.addOperand(concat, high);
         graph.addOperand(concat, current);
@@ -1586,12 +1590,12 @@ int main()
         Design design;
         Graph &graph = design.createGraph("state_cross_concat_slice");
         const LogicalType arrayType{ValueType::Logic, 4, false, LogicDomain::FourState, {4}};
-        makeState(graph, "cross", arrayType, {InitKind::Constant, "4'b0000"});
+        makeState(graph, "cross", arrayType, {::wolvrix::lib::dialect::grh::InitKind::Constant, "4'b0000"});
         const ValueId high = constant(graph, "high", 1, "1'b0");
         const ValueId low = constant(graph, "low", 1, "1'b0");
         const ValueId current = readState(graph, "current", "cross", arrayType, {}, false);
         const ValueId packed = graph.createValue(graph.internSymbol("packed"), 6, false);
-        const OperationId concat = graph.createOperation(OperationKind::kConcat,
+        const OperationId concat = graph.createOperation(::wolvrix::lib::dialect::grh::op::concat,
                                                          graph.internSymbol("packed_op"));
         graph.addOperand(concat, high);
         graph.addOperand(concat, current);
@@ -1609,7 +1613,7 @@ int main()
         Design design;
         Graph &graph = design.createGraph("state_writes");
         const LogicalType arrayType{ValueType::Logic, 16, false, LogicDomain::FourState, {2}};
-        makeState(graph, "m", arrayType, {InitKind::Fill, "8'h00"});
+        makeState(graph, "m", arrayType, {::wolvrix::lib::dialect::grh::InitKind::Fill, "8'h00"});
         const ValueId enable = constant(graph, "enable", 1, "1'b1");
         const ValueId clock = constant(graph, "clock", 1, "1'b1");
         const ValueId zero = constant(graph, "zero", 32, "32'd0");
@@ -1621,24 +1625,24 @@ int main()
         const ValueId next = constant(graph, "next", 16, "16'habcd");
         const ValueId mask = constant(graph, "mask", 16, "16'hff00");
         const std::array<ValueId, 4> firstOperands{enable, zero, data0, clock};
-        writeState(graph, "first", "m", OperationKind::kRegisterWriteArrayPort, firstOperands, 3);
+        writeState(graph, "first", "m", ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, firstOperands, 3);
         const std::array<ValueId, 5> secondOperands{enable, one, data1, mask1, clock};
         const OperationId maskedElement = writeState(graph, "second", "m",
-                                                     OperationKind::kRegisterWriteArrayMaskPort,
+                                                     ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort,
                                                      secondOperands, 4);
         const std::array<ValueId, 4> wholeOperands{enable, next, mask, clock};
-        const OperationId wholeMask = writeState(graph, "whole", "m", OperationKind::kRegisterWriteMaskPort,
+        const OperationId wholeMask = writeState(graph, "whole", "m", ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort,
                                                  wholeOperands, 5);
         readState(graph, "out0", "m", {ValueType::Logic, 8, false, LogicDomain::FourState, {}},
                   std::span<const ValueId>(&zero, 1));
         readState(graph, "out1", "m", {ValueType::Logic, 8, false, LogicDomain::FourState, {}},
                   std::span<const ValueId>(&one, 1));
         if (!split(graph, design)) return fail("mixed state writes prevented state splitting");
-        if (graph.opKind(maskedElement) != OperationKind::kRegisterWriteMaskPort ||
+        if (graph.opKind(maskedElement) != ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort ||
             graph.opOperands(maskedElement).size() != 4 ||
             graph.opAttrRange(maskedElement).find("regSymbol")->value().asString() != "m_1")
             return fail("masked array write did not become a scalar member write");
-        if (graph.opKind(wholeMask) != OperationKind::kRegisterWriteMaskPort ||
+        if (graph.opKind(wholeMask) != ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort ||
             graph.opAttrRange(wholeMask).find("regSymbol")->value().asString() != "m_0")
             return fail("whole mask write was not assigned to member zero");
         for (const OperationId op : graph.operations())
@@ -1648,10 +1652,10 @@ int main()
             const std::string_view name = target->value().asString();
             if (name != "m_0" && name != "m_1") continue;
             const OperationKind kind = graph.opKind(op);
-            if (kind == OperationKind::kRegisterReadPort) continue;
-            if (kind != OperationKind::kRegisterWritePort && kind != OperationKind::kRegisterWriteMaskPort)
+            if (kind == ::wolvrix::lib::dialect::grh::op::registerReadPort) continue;
+            if (kind != ::wolvrix::lib::dialect::grh::op::registerWritePort && kind != ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort)
                 return fail("an array or fill write survived state memberization");
-            if (kind == OperationKind::kRegisterWriteMaskPort &&
+            if (kind == ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort &&
                 (graph.valueWidth(graph.opOperands(op)[1]) != 8 ||
                  graph.valueWidth(graph.opOperands(op)[2]) != 8))
                 return fail("whole mask write data or mask was not sliced to member width");
@@ -1662,18 +1666,18 @@ int main()
         Design design;
         Graph &graph = design.createGraph("state_fill");
         const LogicalType arrayType{ValueType::Logic, 2, false, LogicDomain::FourState, {2}};
-        makeState(graph, "f", arrayType, {InitKind::Constant, "2'b00"});
+        makeState(graph, "f", arrayType, {::wolvrix::lib::dialect::grh::InitKind::Constant, "2'b00"});
         const ValueId enable = constant(graph, "enable", 1, "1'b1");
         const ValueId clock = constant(graph, "clock", 1, "1'b1");
         const ValueId zero = constant(graph, "zero", 32, "32'd0");
         const ValueId data = constant(graph, "data", 1, "1'b1");
         const std::array<ValueId, 3> fillOperands{enable, data, clock};
-        const OperationId fill = writeState(graph, "fill", "f", OperationKind::kRegisterFillPort,
+        const OperationId fill = writeState(graph, "fill", "f", ::wolvrix::lib::dialect::grh::op::registerFillPort,
                                             fillOperands, 1);
         readState(graph, "out", "f", {ValueType::Logic, 1, false, LogicDomain::FourState, {}},
                   std::span<const ValueId>(&zero, 1));
         if (!split(graph, design)) return fail("fill write prevented state splitting");
-        if (graph.opKind(fill) != OperationKind::kRegisterWritePort ||
+        if (graph.opKind(fill) != ::wolvrix::lib::dialect::grh::op::registerWritePort ||
             graph.opAttrRange(fill).find("regSymbol")->value().asString() != "f_0")
             return fail("fill was not converted to per-member ordinary writes");
         if (!dce(design, false)) return fail("fill-state DCE failed");
@@ -1685,7 +1689,7 @@ int main()
         Design design;
         Graph &graph = design.createGraph("state_deep_selection");
         const LogicalType arrayType{ValueType::Logic, 2, false, LogicDomain::FourState, {2}};
-        makeState(graph, "deep", arrayType, {InitKind::Constant, "2'b00"});
+        makeState(graph, "deep", arrayType, {::wolvrix::lib::dialect::grh::InitKind::Constant, "2'b00"});
         const ValueId enable = constant(graph, "enable", 1, "1'b1");
         const ValueId clock = constant(graph, "clock", 1, "1'b1");
         const ValueId zero = constant(graph, "zero", 32, "32'd0");
@@ -1694,15 +1698,15 @@ int main()
         const std::array<ValueId, 2> elements{element0, element1};
         ValueId next = arrayCreate(graph, "packed", elements);
         for (int i = 0; i < 80; ++i)
-            next = unary(graph, OperationKind::kAssign, "alias" + std::to_string(i), next);
+            next = unary(graph, ::wolvrix::lib::dialect::grh::op::assign, "alias" + std::to_string(i), next);
         const std::array<ValueId, 3> writeOperands{enable, next, clock};
-        const OperationId write = writeState(graph, "write", "deep", OperationKind::kRegisterWritePort,
+        const OperationId write = writeState(graph, "write", "deep", ::wolvrix::lib::dialect::grh::op::registerWritePort,
                                              writeOperands, 0);
         readState(graph, "out", "deep", {ValueType::Logic, 1, false, LogicDomain::FourState, {}},
                   std::span<const ValueId>(&zero, 1));
         if (!split(graph, design)) return fail("deep state next-value chain was not split");
         const ValueId selected = graph.opOperands(write)[1];
-        if (selected == next || (graph.opKind(graph.valueDef(selected)) == OperationKind::kSliceStatic &&
+        if (selected == next || (graph.opKind(graph.valueDef(selected)) == ::wolvrix::lib::dialect::grh::op::sliceStatic &&
                                  graph.opOperands(graph.valueDef(selected))[0] == next))
             return fail("deep next-value chain fell back to a whole-value slice");
         if (selected != element0) return fail("deep next-value chain selected the wrong member");
@@ -1712,7 +1716,7 @@ int main()
         Design design;
         Graph &graph = design.createGraph("state_run_created_fallback");
         const LogicalType arrayType{ValueType::Logic, 4, false, LogicDomain::FourState, {2, 2}};
-        makeState(graph, "queued", arrayType, {InitKind::Constant, "4'b0000"});
+        makeState(graph, "queued", arrayType, {::wolvrix::lib::dialect::grh::InitKind::Constant, "4'b0000"});
         const ValueId current = readState(graph, "current", "queued", arrayType, {}, false);
         const ValueId zero = constant(graph, "zero", 32, "32'd0");
         const ValueId high = constant(graph, "high", 1, "1'b0");
@@ -1720,31 +1724,31 @@ int main()
             graph.internSymbol("element"), {ValueType::Logic, 2, false, LogicDomain::FourState, {2}});
         const ValueId packed = graph.createValue(graph.internSymbol("packed"), 3, false);
         const ValueId out = staticSlice(graph, "out", packed, 0, 1, true);
-        const OperationId concat = graph.createOperation(OperationKind::kConcat, graph.internSymbol("packed_op"));
+        const OperationId concat = graph.createOperation(::wolvrix::lib::dialect::grh::op::concat, graph.internSymbol("packed_op"));
         graph.addOperand(concat, high);
         graph.addOperand(concat, element);
         graph.addResult(concat, packed);
-        const OperationId indexed = graph.createOperation(OperationKind::kSliceArray,
+        const OperationId indexed = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray,
                                                           graph.internSymbol("element_op"));
         graph.addOperand(indexed, current);
         graph.addOperand(indexed, zero);
         graph.addResult(indexed, element);
         if (!split(graph, design)) return fail("run-created static fallback was not rewritten");
         const OperationId outDef = graph.valueDef(out);
-        if (graph.opKind(outDef) != OperationKind::kAssign || graph.opOperands(outDef).size() != 1)
+        if (graph.opKind(outDef) != ::wolvrix::lib::dialect::grh::op::assign || graph.opOperands(outDef).size() != 1)
             return fail("run-created static fallback did not become an element assignment");
         ValueId selected = graph.opOperands(outDef)[0];
         OperationId selectedDef = graph.valueDef(selected);
         for (int depth = 0; depth < 4 && selectedDef.valid() &&
-             (graph.opKind(selectedDef) == OperationKind::kAssign ||
-              graph.opKind(selectedDef) == OperationKind::kSliceStatic) &&
+             (graph.opKind(selectedDef) == ::wolvrix::lib::dialect::grh::op::assign ||
+              graph.opKind(selectedDef) == ::wolvrix::lib::dialect::grh::op::sliceStatic) &&
              graph.opOperands(selectedDef).size() == 1; ++depth)
         {
             selected = graph.opOperands(selectedDef)[0];
             selectedDef = graph.valueDef(selected);
         }
         const auto target = graph.opAttrRange(selectedDef).find("regSymbol");
-        if (graph.opKind(selectedDef) != OperationKind::kRegisterReadPort || !target ||
+        if (graph.opKind(selectedDef) != ::wolvrix::lib::dialect::grh::op::registerReadPort || !target ||
             target->value().asString() != "queued_0_0")
             return fail("run-created static fallback did not resolve to the first row member");
         if (!dce(design, false)) return fail("run-created static fallback DCE failed");
@@ -1759,9 +1763,9 @@ int main()
         Design design;
         Graph &graph = design.createGraph("state_symbol_collision");
         makeState(graph, "r", {ValueType::Logic, 3, false, LogicDomain::FourState, {3}},
-                  {InitKind::Constant, "3'b000"});
+                  {::wolvrix::lib::dialect::grh::InitKind::Constant, "3'b000"});
         const OperationId other = makeState(graph, "r_2", {ValueType::Logic, 2, false, LogicDomain::FourState, {2}},
-                                            {InitKind::Constant, "2'b00"});
+                                            {::wolvrix::lib::dialect::grh::InitKind::Constant, "2'b00"});
         graph.addDeclaredSymbol(graph.operationSymbol(other));
         const ValueId zero = constant(graph, "zero", 32, "32'd0");
         readState(graph, "first_out", "r", {ValueType::Logic, 1, false, LogicDomain::FourState, {}},
@@ -1774,7 +1778,7 @@ int main()
         const ValueId next = constant(graph, "next", 2, "2'b01");
         const std::array<ValueId, 3> writeOperands{enable, next, clock};
         const OperationId otherWrite = writeState(graph, "other_write", "r_2",
-                                                  OperationKind::kRegisterWritePort, writeOperands, 0);
+                                                  ::wolvrix::lib::dialect::grh::op::registerWritePort, writeOperands, 0);
         if (!split(graph, design)) return fail("state symbol collision prevented all splitting");
         if (!graph.findOperation("r_0").valid() || !graph.findOperation("r_1").valid() ||
             !graph.findOperation("r_2").valid() || graph.findOperation("r_2_0").valid() ||
@@ -1793,7 +1797,7 @@ int main()
         Graph &graph = design.createGraph("state_value_collision");
         const ValueId existing = constant(graph, "v_0", 1, "1'b1");
         makeState(graph, "v", {ValueType::Logic, 2, false, LogicDomain::FourState, {2}},
-                  {InitKind::Constant, "2'b00"});
+                  {::wolvrix::lib::dialect::grh::InitKind::Constant, "2'b00"});
         const ValueId zero = constant(graph, "zero", 32, "32'd0");
         readState(graph, "out", "v", {ValueType::Logic, 1, false, LogicDomain::FourState, {}},
                   std::span<const ValueId>(&zero, 1));
@@ -1809,7 +1813,7 @@ int main()
         const LogicalType type{ValueType::Logic, 48, false, LogicDomain::FourState, {2, 2, 3}};
         const LogicalType rowType{ValueType::Logic, 24, false, LogicDomain::FourState, {2, 3}};
         const LogicalType scalarType{ValueType::Logic, 4, false, LogicDomain::FourState, {}};
-        makeState(graph, "r", type, {InitKind::Fill, "4'h0"});
+        makeState(graph, "r", type, {::wolvrix::lib::dialect::grh::InitKind::Fill, "4'h0"});
         const auto enable = constant(graph, "enable", 1, "1'b1");
         const auto clock = constant(graph, "clock", 1, "1'b0");
         const auto reset = constant(graph, "reset", 1, "1'b0");
@@ -1819,33 +1823,33 @@ int main()
         const auto mask = graph.createValue(graph.internSymbol("mask"), rowType);
         graph.bindInputPort("data", data);
         graph.bindInputPort("mask", mask);
-        const auto prefix = writeState(graph, "prefix", "r", OperationKind::kRegisterWriteArrayMaskPort,
+        const auto prefix = writeState(graph, "prefix", "r", ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort,
             std::array{enable, one, data, mask, clock, reset}, 3);
         graph.setAttr(prefix, "eventEdge", std::vector<std::string>{"posedge", "negedge"});
         const auto overrideData = constant(graph, "override_data", 4, "4'ha");
-        const auto override = writeState(graph, "override", "r", OperationKind::kRegisterWriteArrayPort,
+        const auto override = writeState(graph, "override", "r", ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort,
             std::array{enable, one, one, two, overrideData, clock}, 9);
         const auto row = readState(graph, "row", "r", rowType, std::span<const ValueId>(&one, 1));
         const auto last = readState(graph, "last", "r", scalarType, std::array{one, one, two});
         if (!split(graph, design)) return fail("static multidimensional prefix ports were not split");
         if (graph.findOperation("r") || graph.valueLogicalType(row) != rowType ||
-            graph.opKind(graph.valueDef(last)) != OperationKind::kRegisterReadPort ||
+            graph.opKind(graph.valueDef(last)) != ::wolvrix::lib::dialect::grh::op::registerReadPort ||
             graph.opAttrRange(override).find("regSymbol")->value().asString() != "r_1_1_2")
             return fail("prefix ports changed result shape or global member coordinates");
         std::map<std::string, int> targets;
         std::size_t memberReads = 0;
         for (const auto op : graph.operations()) {
             const auto kind = graph.opKind(op);
-            if (kind == OperationKind::kRegisterReadArrayPort ||
-                kind == OperationKind::kRegisterWriteArrayPort ||
-                kind == OperationKind::kRegisterWriteArrayMaskPort)
+            if (kind == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort ||
+                kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort ||
+                kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort)
                 return fail("a static prefix array port survived state memberization");
-            if (kind == OperationKind::kRegisterReadPort) {
+            if (kind == ::wolvrix::lib::dialect::grh::op::registerReadPort) {
                 const std::string target(graph.opAttrRange(op).find("regSymbol")->value().asString());
                 if (!target.starts_with("r_1_")) return fail("prefix read selected another row");
                 ++memberReads;
             }
-            if (kind != OperationKind::kRegisterWriteMaskPort) continue;
+            if (kind != ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort) continue;
             const auto operands = graph.opOperands(op);
             const auto edges = graph.opAttrRange(op).find("eventEdge")->value().get<std::vector<std::string>>();
             if (operands.size() != 5 || operands[0] != enable || operands[3] != clock || operands[4] != reset ||
@@ -1869,14 +1873,14 @@ int main()
         auto &graph = design.createGraph("state_prefix_bindings");
         const LogicalType type{ValueType::Logic, 12, false, LogicDomain::FourState, {2, 1, 3}};
         const LogicalType rowType{ValueType::Logic, 6, false, LogicDomain::FourState, {1, 3}};
-        const auto declaration = makeState(graph, "r", type, {InitKind::Fill, "2'h0"});
+        const auto declaration = makeState(graph, "r", type, {::wolvrix::lib::dialect::grh::InitKind::Fill, "2'h0"});
         const auto one = constant(graph, "one", 1, "1'b1");
         const auto clock = constant(graph, "clock", 1, "1'b0");
         const auto current = readState(graph, "current", "r", type, {}, false);
         const auto row = readState(graph, "row", "r", rowType, std::span<const ValueId>(&one, 1));
         const auto data = graph.createValue(graph.internSymbol("data"), rowType);
         graph.bindInputPort("data", data);
-        const auto writer = writeState(graph, "writer", "r", OperationKind::kRegisterWriteArrayPort,
+        const auto writer = writeState(graph, "writer", "r", ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort,
             std::array{one, one, data, clock}, 5);
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", "state_prefix_bindings");
         const auto currentOwner = tree.addNode(tree.root(), "r");
@@ -1955,7 +1959,7 @@ int main()
             if (operation) graph.setOpSemanticIds(operation, std::span<const SemanticId>(&owner, 1));
             if (value) graph.setValueSemanticIds(value, std::span<const SemanticId>(&owner, 1));
         };
-        const auto declaration = makeState(graph, "r", type, {InitKind::Constant, "16'h1234"});
+        const auto declaration = makeState(graph, "r", type, {::wolvrix::lib::dialect::grh::InitKind::Constant, "16'h1234"});
         const auto current = readState(graph, "current", "r", type, {}, false);
         const auto currentOwner = tree.addNode(tree.root(), "r");
         const auto nextOwner = tree.addNode(tree.root(), "r$NEXT");
@@ -1964,7 +1968,7 @@ int main()
         ValueId payload;
         SemanticId sourceOwner = 0;
         if (statePayload) {
-            const auto source = makeState(graph, "source", type, {InitKind::Constant, "16'h6789"});
+            const auto source = makeState(graph, "source", type, {::wolvrix::lib::dialect::grh::InitKind::Constant, "16'h6789"});
             const auto sourceValue = readState(graph, "source_current", "source", type, {}, false);
             sourceOwner = tree.addNode(tree.root(), "source");
             const auto sourceNext = tree.addNode(tree.root(), "source$NEXT");
@@ -1973,13 +1977,13 @@ int main()
             const auto dynamicRead = readState(graph, "source_dynamic", "source", scalarType,
                 std::array{index, zero});
             own(graph.valueDef(dynamicRead), dynamicRead, tree.addNode(tree.root(), "source_dynamic"));
-            const auto sourceWriter = writeState(graph, "source_writer", "source", OperationKind::kRegisterWritePort,
+            const auto sourceWriter = writeState(graph, "source_writer", "source", ::wolvrix::lib::dialect::grh::op::registerWritePort,
                 std::array{enable, data, clock}, 0);
             own(sourceWriter, {}, sourceNext);
-            payload = unary(graph, OperationKind::kAssign, "payload", sourceValue, type.shape);
+            payload = unary(graph, ::wolvrix::lib::dialect::grh::op::assign, "payload", sourceValue, type.shape);
         } else {
             payload = graph.createValue(graph.internSymbol("payload"), type);
-            const auto update = graph.createOperation(OperationKind::kCombArrayUpdate, graph.internSymbol("payload_op"));
+            const auto update = graph.createOperation(::wolvrix::lib::dialect::grh::op::combArrayUpdate, graph.internSymbol("payload_op"));
             for (const auto operand : {data, enable, index, row}) graph.addOperand(update, operand);
             graph.addResult(update, payload);
             graph.setAttr(update, "indexCounts", std::vector<int64_t>{1});
@@ -1988,12 +1992,12 @@ int main()
         const auto maskOwner = tree.addNode(tree.root(), "mask");
         own(graph.valueDef(payload), payload, payloadOwner);
         own({}, mask, maskOwner);
-        const auto hold = writeState(graph, "hold", "r", OperationKind::kRegisterWritePort,
+        const auto hold = writeState(graph, "hold", "r", ::wolvrix::lib::dialect::grh::op::registerWritePort,
             std::array{always, current, clock}, 0);
-        const auto writer = writeState(graph, "writer", "r", OperationKind::kRegisterWriteMaskPort,
+        const auto writer = writeState(graph, "writer", "r", ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort,
             std::array{enable, payload, mask, clock, reset}, 3);
         graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge", "negedge"});
-        const auto override = writeState(graph, "override", "r", OperationKind::kRegisterWriteArrayPort,
+        const auto override = writeState(graph, "override", "r", ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort,
             std::array{overrideEnable, one, zero, overrideData, clock}, 9);
         for (const auto op : {hold, writer, override}) own(op, {}, nextOwner);
         for (int rowIndex = 0; rowIndex < 2; ++rowIndex)
@@ -2004,27 +2008,27 @@ int main()
                 own(graph.valueDef(value), value, tree.addNode(tree.root(), name));
             }
         auto reference = design.clone();
-        SemanticExchangeOptions options;
+        ::wolvrix::lib::transform::SemanticExchangeOptions options;
         options.directory = std::filesystem::path("artifacts") / graph.symbol();
         options.pass = "split-static-array";
-        SemanticNodeExchange exchange(graph, options);
+        ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
         if (!split(graph, design) || graph.findOperation("r") || tree.contains(currentOwner) ||
             tree.contains(nextOwner) || !tree.contains(payloadOwner) || !tree.contains(maskOwner) ||
             (statePayload && (!graph.findOperation("source") || !tree.contains(sourceOwner))) ||
-            (!statePayload && graph.opKind(graph.valueDef(payload)) != OperationKind::kCombArrayUpdate))
+            (!statePayload && graph.opKind(graph.valueDef(payload)) != ::wolvrix::lib::dialect::grh::op::combArrayUpdate))
             return fail("retained whole payload prevented state splitting or lost its source boundary");
         std::size_t projectedWriters = 0;
         std::size_t updates = 0;
         for (const auto op : graph.operations()) {
-            if (graph.opKind(op) == OperationKind::kCombArrayUpdate) ++updates;
-            if (graph.opKind(op) != OperationKind::kRegisterWriteMaskPort) continue;
+            if (graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate) ++updates;
+            if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort) continue;
             ++projectedWriters;
             const auto operands = graph.opOperands(op);
             const auto target = graph.opAttrRange(op).find("regSymbol")->value().asString();
             const int64_t element = (target[target.size() - 3] - '0') * 2 + target.back() - '0';
             for (const auto &[selected, base] : {std::pair{operands[1], payload}, std::pair{operands[2], mask}}) {
                 const auto slice = graph.valueDef(selected);
-                if (graph.opKind(slice) != OperationKind::kSliceStatic || graph.opOperands(slice)[0] != base ||
+                if (graph.opKind(slice) != ::wolvrix::lib::dialect::grh::op::sliceStatic || graph.opOperands(slice)[0] != base ||
                     graph.valueWidth(selected) != 4 ||
                     graph.opAttrRange(slice).find("sliceStart")->value().get<int64_t>() != element * 4)
                     return fail("state writer bypassed a retained payload/mask or selected the wrong member");
@@ -2057,7 +2061,7 @@ int main()
         Graph &graph = design.createGraph(dynamicRead ? "state_dynamic_prefix_read" : "state_dynamic_prefix_write");
         const LogicalType type{ValueType::Logic, 12, false, LogicDomain::FourState, {2, 3}};
         const LogicalType rowType{ValueType::Logic, 6, false, LogicDomain::FourState, {3}};
-        const auto declaration = makeState(graph, "d", type, {InitKind::Fill, "2'h0"});
+        const auto declaration = makeState(graph, "d", type, {::wolvrix::lib::dialect::grh::InitKind::Fill, "2'h0"});
         const auto index = graph.createValue(graph.internSymbol("index"), 1, false);
         graph.bindInputPort("index", index);
         const auto zero = constant(graph, "zero", 1, "1'b0");
@@ -2068,7 +2072,7 @@ int main()
         const auto selected = dynamicRead ? index : zero;
         readState(graph, "row", "d", rowType, std::span<const ValueId>(&selected, 1));
         const auto current = readState(graph, "current", "d", type, {}, false);
-        const auto writer = writeState(graph, "writer", "d", OperationKind::kRegisterWriteArrayPort,
+        const auto writer = writeState(graph, "writer", "d", ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort,
             std::array{enable, dynamicRead ? zero : index, data, clock}, 4);
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto currentOwner = tree.addNode(tree.root(), "d");
@@ -2077,10 +2081,10 @@ int main()
         graph.setOpSemanticIds(graph.valueDef(current), std::span<const SemanticId>(&currentOwner, 1));
         graph.setValueSemanticIds(current, std::span<const SemanticId>(&currentOwner, 1));
         graph.setOpSemanticIds(writer, std::span<const SemanticId>(&nextOwner, 1));
-        SemanticExchangeOptions options;
+        ::wolvrix::lib::transform::SemanticExchangeOptions options;
         options.directory = std::filesystem::path("artifacts") / graph.symbol();
         options.pass = "split-static-array";
-        SemanticNodeExchange exchange(graph, options);
+        ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
         PassManager manager;
         manager.addPass(std::make_unique<SplitStaticArrayPass>());
         manager.addPass(std::make_unique<GrhVerifyPass>());
@@ -2100,7 +2104,7 @@ int main()
         Design design;
         Graph &graph = design.createGraph("state_dynamic");
         const LogicalType arrayType{ValueType::Logic, 2, false, LogicDomain::FourState, {2}};
-        makeState(graph, "d", arrayType, {InitKind::Constant, "2'b00"});
+        makeState(graph, "d", arrayType, {::wolvrix::lib::dialect::grh::InitKind::Constant, "2'b00"});
         const ValueId index = graph.createValue(graph.internSymbol("index"), 1, false);
         graph.bindInputPort("index", index);
         readState(graph, "out", "d", {ValueType::Logic, 1, false, LogicDomain::FourState, {}},
@@ -2119,7 +2123,7 @@ int main()
         Design design;
         Graph &graph = design.createGraph("state_declared");
         const LogicalType arrayType{ValueType::Logic, 2, false, LogicDomain::FourState, {2}};
-        const OperationId state = makeState(graph, "p", arrayType, {InitKind::Constant, "2'b00"});
+        const OperationId state = makeState(graph, "p", arrayType, {::wolvrix::lib::dialect::grh::InitKind::Constant, "2'b00"});
         graph.addDeclaredSymbol(graph.operationSymbol(state));
         const ValueId zero = constant(graph, "zero", 32, "32'd0");
         readState(graph, "out", "p", {ValueType::Logic, 1, false, LogicDomain::FourState, {}},

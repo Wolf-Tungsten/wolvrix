@@ -1,4 +1,7 @@
 #include "transform/register_write_normalize.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
+#include "input_validation.hpp"
 
 #include "register_write_internal.hpp"
 
@@ -32,12 +35,12 @@ namespace wolvrix::lib::transform
 
         std::optional<std::string> storageAttr(OperationKind kind)
         {
-            if (kind == OperationKind::kLatchWritePort ||
-                kind == OperationKind::kLatchReadPort)
+            if (kind == ::wolvrix::lib::dialect::grh::op::latchWritePort ||
+                kind == ::wolvrix::lib::dialect::grh::op::latchReadPort)
                 return "latchSymbol";
-            if (grh::isRegisterWritePortKind(kind) ||
-                kind == OperationKind::kRegisterReadPort ||
-                kind == OperationKind::kRegisterReadArrayPort)
+            if (::wolvrix::lib::dialect::grh::isRegisterWritePortKind(kind) ||
+                kind == ::wolvrix::lib::dialect::grh::op::registerReadPort ||
+                kind == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort)
                 return "regSymbol";
             return std::nullopt;
         }
@@ -48,7 +51,7 @@ namespace wolvrix::lib::transform
             data = strip(graph, data);
             const auto def = graph.valueDef(data);
             if (!def.valid() || graph.valueWidth(data) != width) return false;
-            if (graph.opKind(def) != OperationKind::kRegisterReadArrayPort) return false;
+            if (graph.opKind(def) != ::wolvrix::lib::dialect::grh::op::registerReadArrayPort) return false;
             const auto operands = graph.opOperands(def);
             const auto attr = findAttr(graph, def, "regSymbol");
             const auto reg = attr ? attr->get<std::string>() : std::nullopt;
@@ -66,8 +69,8 @@ namespace wolvrix::lib::transform
             const auto attr = findAttr(graph, def, attrName);
             const auto storage = attr ? attr->get<std::string>() : std::nullopt;
             const bool readKind = attrName == "latchSymbol"
-                ? kind == OperationKind::kLatchReadPort
-                : kind == OperationKind::kRegisterReadPort;
+                ? kind == ::wolvrix::lib::dialect::grh::op::latchReadPort
+                : kind == ::wolvrix::lib::dialect::grh::op::registerReadPort;
             return readKind && graph.opOperands(def).empty() && storage && *storage == symbol;
         }
 
@@ -88,7 +91,7 @@ namespace wolvrix::lib::transform
             --budget;
             data = strip(graph, data);
             const auto def = graph.valueDef(data);
-            if (def.valid() && graph.opKind(def) == OperationKind::kMux)
+            if (def.valid() && graph.opKind(def) == ::wolvrix::lib::dialect::grh::op::mux)
             {
                 const auto operands = graph.opOperands(def);
                 if (operands.size() != 3 || graph.valueWidth(operands[0]) != 1) return false;
@@ -118,7 +121,7 @@ namespace wolvrix::lib::transform
             if (holdsIdentity(graph, data, attrName, symbol, row, width))
                 return {{}, booleans.literal(false)};
             const auto def = graph.valueDef(data);
-            if (!def.valid() || graph.opKind(def) != OperationKind::kMux) return {data, booleans.literal(true)};
+            if (!def.valid() || graph.opKind(def) != ::wolvrix::lib::dialect::grh::op::mux) return {data, booleans.literal(true)};
             const auto operands = graph.opOperands(def);
             // Recursive pruning can thaw or grow the graph.
             const auto cond = operands[0], yesInput = operands[1], noInput = operands[2];
@@ -128,17 +131,17 @@ namespace wolvrix::lib::transform
             ValueId active;
             if (yes.active == no.active) active = yes.active;
             else if (constant(graph, yes.active) == 1)
-                active = booleans.combine(OperationKind::kOr, cond, no.active);
+                active = booleans.combine(::wolvrix::lib::dialect::grh::op::bitOr, cond, no.active);
             else if (constant(graph, no.active) == 0)
-                active = booleans.combine(OperationKind::kAnd, cond, yes.active);
+                active = booleans.combine(::wolvrix::lib::dialect::grh::op::bitAnd, cond, yes.active);
             else if (constant(graph, yes.active) == 0)
-                active = booleans.combine(OperationKind::kAnd, booleans.negate(cond), no.active);
+                active = booleans.combine(::wolvrix::lib::dialect::grh::op::bitAnd, booleans.negate(cond), no.active);
             else if (constant(graph, no.active) == 1)
-                active = booleans.combine(OperationKind::kOr, booleans.negate(cond), yes.active);
+                active = booleans.combine(::wolvrix::lib::dialect::grh::op::bitOr, booleans.negate(cond), yes.active);
             else
-                active = booleans.combine(OperationKind::kOr,
-                    booleans.combine(OperationKind::kAnd, cond, yes.active),
-                    booleans.combine(OperationKind::kAnd, booleans.negate(cond), no.active));
+                active = booleans.combine(::wolvrix::lib::dialect::grh::op::bitOr,
+                    booleans.combine(::wolvrix::lib::dialect::grh::op::bitAnd, cond, yes.active),
+                    booleans.combine(::wolvrix::lib::dialect::grh::op::bitAnd, booleans.negate(cond), no.active));
             // On a removed branch the new write enable is false, so either
             // surviving payload is a valid don't-care replacement there.
             if (!yes.data.valid()) return {no.data, active};
@@ -146,7 +149,7 @@ namespace wolvrix::lib::transform
             if (yes.data == yesInput && no.data == noInput) return {data, active};
             const auto result = graph.createValue(width, graph.valueSigned(data),
                                                   graph.valueType(data), graph.valueShape(data));
-            const auto mux = graph.createOperation(OperationKind::kMux, graph.makeInternalOpSym());
+            const auto mux = graph.createOperation(::wolvrix::lib::dialect::grh::op::mux, graph.makeInternalOpSym());
             graph.addOperand(mux, cond);
             graph.addOperand(mux, yes.data);
             graph.addOperand(mux, no.data);
@@ -157,9 +160,9 @@ namespace wolvrix::lib::transform
 
         std::optional<uint64_t> writeRow(const Graph &graph, OperationId op)
         {
-            if (graph.opKind(op) != OperationKind::kRegisterWriteArrayPort &&
-                graph.opKind(op) != OperationKind::kRegisterWriteArrayMaskPort) return std::nullopt;
-            const auto count = grh::arrayPortIndexCount(graph, op);
+            if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort &&
+                graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort) return std::nullopt;
+            const auto count = ::wolvrix::lib::dialect::grh::arrayPortIndexCount(graph, op);
             const auto operands = graph.opOperands(op);
             if (!count || *count != 1 || operands.size() < 2) return std::nullopt;
             return constant(graph, operands[1]);
@@ -167,7 +170,7 @@ namespace wolvrix::lib::transform
 
         bool readsStorage(const Graph &graph, ValueId value, const std::string &attrName,
                           const std::string &symbol,
-                          std::unordered_map<ValueId, bool, grh::ValueIdHash> &memo,
+                          std::unordered_map<ValueId, bool, core::ValueIdHash> &memo,
                            unsigned &budget, unsigned depth = 0)
         {
             value = strip(graph, value);
@@ -191,15 +194,15 @@ namespace wolvrix::lib::transform
     }
 
     RegisterWriteNormalizePass::RegisterWriteNormalizePass(bool twoState)
-        : Pass("register-write-normalize", "register-write-normalize",
-               "Extract guarded array-element writes and remove proven identity paths"),
+        : core::Pass("register-write-normalize", "register-write-normalize",
+               "Extract guarded array-element writes and remove proven identity paths", detail::validateRtlInputWithoutSemanticPartitions),
           twoState_(twoState)
     {
     }
 
-    PassResult RegisterWriteNormalizePass::run()
+    core::PassResult RegisterWriteNormalizePass::run()
     {
-        PassResult result;
+        core::PassResult result;
         if (!twoState_) return result;
         for (Graph* selected : graphs())
         {
@@ -208,7 +211,7 @@ namespace wolvrix::lib::transform
             for (const auto id : graph.operations())
             {
                 const auto kind = graph.opKind(id);
-                if (!(grh::isRegisterWritePortKind(kind) || kind == OperationKind::kLatchWritePort)) continue;
+                if (!(::wolvrix::lib::dialect::grh::isRegisterWritePortKind(kind) || kind == ::wolvrix::lib::dialect::grh::op::latchWritePort)) continue;
                 const auto attrName = storageAttr(kind);
                 if (!attrName) continue;
                 const auto attr = findAttr(graph, id, *attrName);
@@ -231,7 +234,7 @@ namespace wolvrix::lib::transform
                     return order(lhs) < order(rhs);
                 });
                 std::map<uint32_t, Plan> plans;
-                std::unordered_map<ValueId, bool, grh::ValueIdHash> readDependencies;
+                std::unordered_map<ValueId, bool, core::ValueIdHash> readDependencies;
                 std::map<uint64_t, std::vector<std::size_t>> byRow;
                 std::vector<std::size_t> unknownRows;
                 for (std::size_t pos = 0; pos < writes.size(); ++pos)
@@ -244,18 +247,18 @@ namespace wolvrix::lib::transform
                 {
                     const auto kind = graph.opKind(writes[pos]);
                     const auto operands = graph.opOperands(writes[pos]);
-                    const auto indexCount = grh::arrayPortIndexCount(graph, writes[pos]);
+                    const auto indexCount = ::wolvrix::lib::dialect::grh::arrayPortIndexCount(graph, writes[pos]);
                     const bool arrayCandidate =
-                        (kind == OperationKind::kRegisterWriteArrayPort ||
-                         kind == OperationKind::kRegisterWriteArrayMaskPort) &&
+                        (kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort ||
+                         kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort) &&
                         indexCount && *indexCount == 1 && operands.size() >= 3;
                     const bool wholeCandidate =
-                        (attrName == "latchSymbol" && kind == OperationKind::kLatchWritePort &&
+                        (attrName == "latchSymbol" && kind == ::wolvrix::lib::dialect::grh::op::latchWritePort &&
                          operands.size() >= 3) ||
                         (attrName == "regSymbol" &&
-                         ((kind == OperationKind::kRegisterWritePort &&
+                         ((kind == ::wolvrix::lib::dialect::grh::op::registerWritePort &&
                            operands.size() >= 2) ||
-                          (kind == OperationKind::kRegisterWriteMaskPort &&
+                          (kind == ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort &&
                            operands.size() >= 3)));
                     if (!arrayCandidate && !wholeCandidate) continue;
                     const std::optional<uint64_t> row = arrayCandidate
@@ -338,7 +341,7 @@ namespace wolvrix::lib::transform
                             planData.row, graph.valueWidth(op.operands()[planData.dataIndex]));
                         if (payload.data.valid())
                         {
-                            operands[0] = booleans.combine(OperationKind::kAnd, op.operands()[0], payload.active);
+                            operands[0] = booleans.combine(::wolvrix::lib::dialect::grh::op::bitAnd, op.operands()[0], payload.active);
                             operands[planData.dataIndex] = payload.data;
                             copyWrite(graph, op, operands);
                         }

@@ -1,4 +1,6 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
+#include "core/op_definition.hpp"
 #include "core/transform.hpp"
 #include "transform/demo_stats.hpp"
 #include "ingest/node_attributes.hpp"
@@ -8,9 +10,12 @@
 #include <vector>
 
 using namespace wolvrix::lib::transform;
+using namespace wolvrix::lib::core;
 
 namespace
 {
+    constexpr auto foreignKind = static_cast<wolvrix::lib::core::OperationKind>(0x70000);
+
 
     int fail(const std::string &message)
     {
@@ -153,7 +158,12 @@ namespace
         std::unique_ptr<Pass> cloneGraphKernel() const override {
             return std::make_unique<LocalSequence>(id(), rejected_);
         }
-        bool preservesDialects() const noexcept override { return true; }
+        bool allowsFusedGraphPipeline() const noexcept override { return true; }
+        std::string validateInput(const wolvrix::lib::core::Graph& graph) const override {
+            for (const auto operation : graph.operations())
+                if (graph.opKind(operation) == foreignKind) return "Unsupported test operation";
+            return {};
+        }
         PassResult run() override {
             PassResult result;
             for (auto* graph : graphs()) {
@@ -178,21 +188,20 @@ namespace
 
 int main()
 {
-    wolvrix::lib::grh::Design design;
+    wolvrix::lib::core::Design design;
     design.createGraph("top");
 
     // Final compaction remains an explicit API choice. The legacy flatten
     // receipt option alone must not compact a graph or renumber sparse IDs.
     for (const bool compactAtEnd : {false, true}) for (const bool prepare : {false, true}) {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design fixture;
+        ::wolvrix::lib::core::Design fixture;
         auto& graph = fixture.createGraph("source");
         const auto hole = graph.createValue(graph.internSymbol("hole"), 8, false);
         const auto z = graph.createValue(graph.internSymbol("z"), 8, false);
         const auto a = graph.createValue(graph.internSymbol("a"), 8, false);
         const auto y = graph.createValue(graph.internSymbol("y"), 8, false);
-        const auto dead = graph.createOperation(grh::OperationKind::kConstant, graph.internSymbol("dead"));
-        const auto op = graph.createOperation(grh::OperationKind::kNot, graph.internSymbol("not"));
+        const auto dead = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant, graph.internSymbol("dead"));
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot, graph.internSymbol("not"));
         graph.addOperand(op, z); graph.addResult(op, y);
         graph.bindInputPort("z", z); graph.bindInputPort("a", a); graph.bindOutputPort("y", y);
         if (!graph.eraseValue(hole) || !graph.eraseOp(dead)) return fail("explicit compaction fixture lost holes");
@@ -219,14 +228,16 @@ int main()
     // A change in one graph refreshes the census of every graph. An entirely
     // unchanged stage must leave missing/stale census metadata untouched.
     for (const auto stage : {"only-a", "noop"}) {
-        wolvrix::lib::grh::Design serial;
+        wolvrix::lib::core::Design serial;
         for (const auto name : {"a", "untouched"}) {
             auto& graph = serial.createGraph(name);
-            wolvrix::lib::ingest::node::establishPolicy(graph);
+            wolvrix::lib::ingest::node::establishInventory(graph);
             if (std::string_view(name) == "a") graph.setMetadata("firrtl.nodeRetention", std::string("stale"));
         }
         auto parallel = serial.clone();
         PassManager old, fused;
+        wolvrix::lib::ingest::node::configureRetention(old.options());
+        wolvrix::lib::ingest::node::configureRetention(fused.options());
         old.addPass(std::make_unique<LocalSequence>(stage));
         fused.addPass(std::make_unique<LocalSequence>(stage));
         fused.options().graphThreads = 4;
@@ -243,9 +254,9 @@ int main()
     }
 
     for (const bool unsupported : {false, true}) {
-        wolvrix::lib::grh::Design serial;
+        wolvrix::lib::core::Design serial;
         serial.createGraph("a"); serial.createGraph("b");
-        if (unsupported) serial.findGraph("b")->setMetadata("grhsim.stage", std::string("foreign"));
+        if (unsupported) serial.findGraph("b")->createOperation(foreignKind);
         auto parallel = serial.clone();
         PassManager old, fused;
         old.options().stopOnError = false;
@@ -268,38 +279,39 @@ int main()
                 return fail("Failed graph did not run in a later stage");
     }
     {
-        wolvrix::lib::grh::Design owner;
+        wolvrix::lib::core::Design owner;
         auto selected = owner.createUnpublishedGraph("unpublished");
-        wolvrix::lib::ingest::node::establishPolicy(*selected);
+        wolvrix::lib::ingest::node::establishInventory(*selected);
         PassManager manager;
+        wolvrix::lib::ingest::node::configureRetention(manager.options());
         manager.addPass(std::make_unique<LocalSequence>("one"));
         PassDiagnostics diagnostics;
         if (!manager.runGraph(*selected, diagnostics).success ||
             !selected->metadata("firrtl.nodeRetention")) return fail("Unpublished graph missed retention");
-        selected->setMetadata("grhsim.stage", std::string("foreign"));
+        selected->createOperation(foreignKind);
         diagnostics.clear();
         if (manager.runGraph(*selected, diagnostics).success || diagnostics.messages().size() != 1 ||
-            diagnostics.messages().front().message != "Pass does not support dialect grhsim")
-            return fail("Unpublished graph missed dialect admission");
+            diagnostics.messages().front().message.find("Unsupported test operation") == std::string::npos)
+            return fail("Unpublished graph missed input validation");
     }
     {
-        wolvrix::lib::grh::Design mixed;
+        wolvrix::lib::core::Design mixed;
         mixed.createGraph("ordinary");
-        mixed.createGraph("foreign").setMetadata("grhsim.stage", std::string("foreign"));
+        mixed.createGraph("foreign").createOperation(foreignKind);
         PassManager manager;
         manager.options().graphThreads = 4;
         manager.addPass(std::make_unique<LocalSequence>("one"));
         PassDiagnostics diagnostics;
         if (manager.runGraphPipeline(mixed, diagnostics).success || diagnostics.messages().size() != 1)
-            return fail("Whole-design dialect rejection leaked graph kernel diagnostics");
+            return fail("Whole-design input rejection leaked graph kernel diagnostics");
         for (const auto& [name, graph] : mixed.graphs())
-            if (graph->metadata("sequence")) return fail("Kernel ran before whole-design dialect admission");
+            if (graph->metadata("sequence")) return fail("Kernel ran before whole-design input validation");
     }
 
     // A graph may advance through its local chain before other graphs finish,
     // but published diagnostics retain the serial stage and graph order.
     for (const std::size_t threads : {1, 2, 4, 10}) {
-        wolvrix::lib::grh::Design serial;
+        wolvrix::lib::core::Design serial;
         for (const auto name : {"z", "a", "middle"}) serial.createGraph(name);
         auto parallel = serial.clone();
         PassManager baseline, fused;
@@ -333,10 +345,10 @@ int main()
     }
 
     {
-        wolvrix::lib::grh::Design sources;
+        wolvrix::lib::core::Design sources;
         for (const std::string file : {"first.sv", "second.fir"}) {
             auto& graph = sources.createGraph(file);
-            const auto op = graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign);
+            const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign);
             graph.setOpSrcLoc(op, {.file = file, .line = 17, .column = 4});
         }
         PassManager manager;
@@ -530,11 +542,11 @@ int main()
 
     // Case 6: built-in stats pass reports counts
     {
-        wolvrix::lib::grh::Design designStats;
-        wolvrix::lib::grh::Graph &graph = designStats.createGraph("g");
+        wolvrix::lib::core::Design designStats;
+        wolvrix::lib::core::Graph &graph = designStats.createGraph("g");
         graph.createValue(graph.internSymbol("v0"), 1, false);
         graph.createValue(graph.internSymbol("v1"), 1, false);
-        graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign, graph.internSymbol("op0"));
+        graph.createOperation(::wolvrix::lib::dialect::grh::op::assign, graph.internSymbol("op0"));
 
         PassManager manager;
         manager.options().verbosity = PassVerbosity::Info;
@@ -566,7 +578,7 @@ int main()
             message.message.find("\"value_widths\":") == std::string::npos ||
             message.message.find("\"1\":2") == std::string::npos ||
             message.message.find("\"operation_kinds\":") == std::string::npos ||
-            message.message.find("\"kAssign\":1") == std::string::npos ||
+            message.message.find("\"grh.assign\":1") == std::string::npos ||
             message.message.find("\"register_widths\":") == std::string::npos ||
             message.message.find("\"latch_widths\":") == std::string::npos ||
             message.message.find("\"memory_widths\":") == std::string::npos ||
@@ -584,8 +596,8 @@ int main()
 
     // Case 7: stats pass reports direct user distribution for combinational results
     {
-        wolvrix::lib::grh::Design designStats;
-        wolvrix::lib::grh::Graph &graph = designStats.createGraph("g");
+        wolvrix::lib::core::Design designStats;
+        wolvrix::lib::core::Graph &graph = designStats.createGraph("g");
 
         const auto inA = graph.createValue(graph.internSymbol("a"), 1, false);
         const auto inB = graph.createValue(graph.internSymbol("b"), 1, false);
@@ -593,21 +605,21 @@ int main()
         graph.bindInputPort("b", inB);
 
         const auto sum = graph.createValue(graph.internSymbol("sum"), 1, false);
-        const auto add = graph.createOperation(wolvrix::lib::grh::OperationKind::kAdd,
+        const auto add = graph.createOperation(::wolvrix::lib::dialect::grh::op::add,
                                                graph.internSymbol("add0"));
         graph.addOperand(add, inA);
         graph.addOperand(add, inB);
         graph.addResult(add, sum);
 
         const auto neg = graph.createValue(graph.internSymbol("neg"), 1, false);
-        const auto notOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kNot,
+        const auto notOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot,
                                                  graph.internSymbol("not0"));
         graph.addOperand(notOp, sum);
         graph.addResult(notOp, neg);
         graph.bindOutputPort("y", neg);
 
         const auto sysTask =
-            graph.createOperation(wolvrix::lib::grh::OperationKind::kSystemTask,
+            graph.createOperation(::wolvrix::lib::dialect::grh::op::systemTask,
                                   graph.internSymbol("display0"));
         graph.addOperand(sysTask, sum);
         graph.setAttr(sysTask, "name", std::string("$display"));

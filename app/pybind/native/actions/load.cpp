@@ -36,7 +36,7 @@ namespace wolvrix::app::pybind
 
         try
         {
-            wolvrix::lib::load::LoadJson loader;
+            wolvrix::lib::core::LoadJson loader;
             auto design = loader.loadFile(path);
             if (replace)
             {
@@ -49,7 +49,7 @@ namespace wolvrix::app::pybind
         catch (const std::exception &ex)
         {
             return makeActionResult(false,
-                                    singleDiagnostic(wolvrix::lib::diag::DiagnosticKind::Error,
+                                    singleDiagnostic(wolvrix::lib::core::DiagnosticKind::Error,
                                                      ex.what(), "read_json_file"),
                                     nullptr);
         }
@@ -81,7 +81,7 @@ namespace wolvrix::app::pybind
 
         try
         {
-            auto design = wolvrix::lib::grh::Design::fromJsonString(text);
+            auto design = wolvrix::lib::core::Design::fromJsonString(text);
             if (replace)
             {
                 sessionEraseKey(*session, outDesign);
@@ -93,7 +93,7 @@ namespace wolvrix::app::pybind
         catch (const std::exception &ex)
         {
             return makeActionResult(false,
-                                    singleDiagnostic(wolvrix::lib::diag::DiagnosticKind::Error,
+                                    singleDiagnostic(wolvrix::lib::core::DiagnosticKind::Error,
                                                      ex.what(), "load_json_text"),
                                     nullptr);
         }

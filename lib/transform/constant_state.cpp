@@ -1,10 +1,11 @@
 #include "constant_state.hpp"
+#include "dialect/grh/ops.hpp"
 
-#include "core/comb_array_update.hpp"
-#include "core/op_descriptor.hpp"
-#include "core/state.hpp"
+#include "dialect/grh/comb_array_update.hpp"
+#include "core/op_definition.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/system_function.hpp"
 #include "logic_eval.hpp"
-#include "transform/grhsim/ops.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -15,19 +16,19 @@
 
 namespace wolvrix::lib::transform::detail {
 namespace {
-using namespace grh;
+using namespace core;
 using slang::SVInt;
 using Bits = std::optional<SVInt>;
 
 bool isRead(OperationKind kind)
 {
-    return kind == OperationKind::kRegisterReadPort || kind == OperationKind::kRegisterReadArrayPort ||
-        kind == OperationKind::kLatchReadPort;
+    return kind == ::wolvrix::lib::dialect::grh::op::registerReadPort || kind == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort ||
+        kind == ::wolvrix::lib::dialect::grh::op::latchReadPort;
 }
 
 bool isWriter(OperationKind kind)
 {
-    return isRegisterWritePortKind(kind) || kind == OperationKind::kLatchWritePort;
+    return ::wolvrix::lib::dialect::grh::isRegisterWritePortKind(kind) || kind == ::wolvrix::lib::dialect::grh::op::latchWritePort;
 }
 
 SVInt normalize(SVInt bits, int32_t width, bool sign, bool twoState)
@@ -71,12 +72,14 @@ Bits initialBits(const Graph& graph, OperationId declaration, const LogicalType&
     SVInt bits = SVInt::createFillX(type.width, type.isSigned);
     const int64_t rows = type.width / type.leafWidth();
     std::vector<std::pair<int64_t, int64_t>> covered;
-    for (const auto& step : stateInitSpec(graph, declaration)) {
-        if (step.kind == InitKind::Random || step.kind == InitKind::Readmem || step.random) return {};
-        if (step.kind == InitKind::Constant) {
+    auto init = ::wolvrix::lib::dialect::grh::explicitStateInitSpec(graph, declaration);
+    if (init.empty()) init = ::wolvrix::lib::dialect::grh::stateInitSpec(graph, declaration);
+    for (const auto& step : init) {
+        if (step.kind == ::wolvrix::lib::dialect::grh::InitKind::Random || step.kind == ::wolvrix::lib::dialect::grh::InitKind::Readmem || step.random) return {};
+        if (step.kind == ::wolvrix::lib::dialect::grh::InitKind::Constant) {
             bits = literal(step.value, type.width, type.isSigned, twoState);
             covered.emplace_back(0, rows);
-        } else if (step.kind == InitKind::Fill) {
+        } else if (step.kind == ::wolvrix::lib::dialect::grh::InitKind::Fill) {
             const auto begin = step.start.value_or(0), count = step.count.value_or(rows - begin);
             if (!count) continue;
             const auto cell = literal(step.value, type.leafWidth(), type.isSigned, twoState);
@@ -111,8 +114,8 @@ public:
     {
         for (const auto op : graph_.operations()) {
             const auto kind = graph_.opKind(op);
-            if (kind != OperationKind::kRegister && kind != OperationKind::kLatch) continue;
-            State state{op, stateLogicalType(graph_, op), {}, {}, {}, false};
+            if (kind != ::wolvrix::lib::dialect::grh::op::registerDecl && kind != ::wolvrix::lib::dialect::grh::op::latch) continue;
+            State state{op, ::wolvrix::lib::dialect::grh::stateLogicalType(graph_, op), {}, {}, {}, false};
             state.invariant = initialBits(graph_, op, state.type,
                 twoState_ || state.type.domain == LogicDomain::TwoState);
             state.candidate = state.invariant.has_value();
@@ -262,13 +265,13 @@ private:
                 continue;
             }
             const auto kind = graph_.opKind(op);
-            const bool pureFunction = kind == OperationKind::kSystemFunction &&
-                grhsim::systemFunctionEffect(graph_, op) == "pure";
+            const bool pureFunction = kind == ::wolvrix::lib::dialect::grh::op::systemFunction &&
+                ::wolvrix::lib::dialect::grh::systemFunctionEffect(graph_, op) == "pure";
             if (!isRead(kind) && operationEffect(graph_, op) != OpEffect::Pure && !pureFunction) {
                 cache_[current.index] = Unknown;
                 continue;
             }
-            if (!ready && kind != OperationKind::kConstant) {
+            if (!ready && kind != ::wolvrix::lib::dialect::grh::op::constant) {
                 work_.emplace_back(current, true);
                 for (const auto arg : graph_.opOperands(op))
                     if (!cache_[arg.index]) work_.emplace_back(arg, false);
@@ -327,13 +330,13 @@ private:
     {
         const auto kind = graph_.opKind(op);
         const auto args = graph_.opOperands(op);
-        if (kind == OperationKind::kConstant) {
-            const auto text = grhsim::attribute<std::string>(graph_, op, "constValue");
+        if (kind == ::wolvrix::lib::dialect::grh::op::constant) {
+            const auto text = readAttribute<std::string>(graph_, op, "constValue");
             return text ? Bits(literal(*text, graph_.valueWidth(result), graph_.valueSigned(result),
                 twoState_ || graph_.valueDomain(result) == LogicDomain::TwoState)) : Bits{};
         }
         if (isRead(kind)) return read(result, op);
-        if (kind == OperationKind::kMux && args.size() == 3) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::mux && args.size() == 3) {
             const auto commonWidth = std::max(graph_.valueWidth(args[1]), graph_.valueWidth(args[2]));
             const bool bothSigned = graph_.valueSigned(args[1]) && graph_.valueSigned(args[2]);
             const auto arm = [&](std::size_t index) -> Bits {
@@ -363,13 +366,13 @@ private:
         }
         // These operations' four-state evaluator is conservative when X
         // denotes a varying binary bit rather than a literal HDL X.
-        const bool acceptsPartial = twoState_ && (kind == OperationKind::kAssign ||
-            kind == OperationKind::kConcat || kind == OperationKind::kArrayCreate ||
-            kind == OperationKind::kSliceStatic || kind == OperationKind::kSliceArray ||
-            kind == OperationKind::kReplicate);
+        const bool acceptsPartial = twoState_ && (kind == ::wolvrix::lib::dialect::grh::op::assign ||
+            kind == ::wolvrix::lib::dialect::grh::op::concat || kind == ::wolvrix::lib::dialect::grh::op::arrayCreate ||
+            kind == ::wolvrix::lib::dialect::grh::op::sliceStatic || kind == ::wolvrix::lib::dialect::grh::op::sliceArray ||
+            kind == ::wolvrix::lib::dialect::grh::op::replicate);
         if (acceptsPartial && std::ranges::none_of(args, [&](auto arg) { return known(arg); }))
             return {};
-        if (twoState_ && kind == OperationKind::kSliceArray && !args.empty()) {
+        if (twoState_ && kind == ::wolvrix::lib::dialect::grh::op::sliceArray && !args.empty()) {
             const auto shape = graph_.valueShape(args.front());
             if (args.size() <= 1 || args.size() - 1 > shape.size()) return {};
             for (std::size_t axis = 0; axis < args.size() - 1; ++axis) {
@@ -383,7 +386,7 @@ private:
         for (std::size_t index = 0; index < args.size(); ++index) {
             const auto arg = args[index];
             const auto* bits = known(arg);
-            const bool literalRequired = kind == OperationKind::kSliceArray && index != 0;
+            const bool literalRequired = kind == ::wolvrix::lib::dialect::grh::op::sliceArray && index != 0;
             if (bits && (!twoState_ || !bits->hasUnknown() || (acceptsPartial && !literalRequired))) {
                 operands.push_back(*bits);
             } else {
@@ -391,9 +394,9 @@ private:
                 operands.push_back(SVInt::createFillX(graph_.valueWidth(arg), graph_.valueSigned(arg)));
             }
         }
-        if ((kind == OperationKind::kDiv || kind == OperationKind::kMod) && operands.size() == 2 &&
+        if ((kind == ::wolvrix::lib::dialect::grh::op::div || kind == ::wolvrix::lib::dialect::grh::op::mod) && operands.size() == 2 &&
             !operands[1].hasUnknown() && static_cast<bool>(operands[1] == 0)) return {};
-        if (kind == OperationKind::kCombArrayUpdate) return evaluateCombArrayUpdate(graph_, op, operands);
+        if (kind == ::wolvrix::lib::dialect::grh::op::combArrayUpdate) return ::wolvrix::lib::dialect::grh::evaluateCombArrayUpdate(graph_, op, operands);
         return evaluateLogicOperation(graph_, op, operands, kind);
     }
 
@@ -401,14 +404,14 @@ private:
     {
         const auto kind = graph_.opKind(writer);
         const auto args = graph_.opOperands(writer);
-        const auto eventStart = firstEventOperandIndex(graph_, writer);
+        const auto eventStart = ::wolvrix::lib::dialect::grh::firstEventOperandIndex(graph_, writer);
         if (!eventStart || *eventStart > args.size() || args.empty()) return false;
         const auto enabled = value(args.front());
         if (enabled && exactlyEqual(enabled->reductionOr(), slang::logic_t(0))) return true;
-        const bool masked = kind == OperationKind::kRegisterWriteMaskPort ||
-            kind == OperationKind::kRegisterWriteArrayMaskPort || kind == OperationKind::kLatchWritePort;
-        const bool indexed = kind == OperationKind::kRegisterWriteArrayPort ||
-            kind == OperationKind::kRegisterWriteArrayMaskPort;
+        const bool masked = kind == ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort ||
+            kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort || kind == ::wolvrix::lib::dialect::grh::op::latchWritePort;
+        const bool indexed = kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort ||
+            kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort;
         if (*eventStart < (masked ? 3u : 2u)) return false;
         const auto dataIndex = *eventStart - (masked ? 2 : 1);
         const auto rank = indexed ? dataIndex - 1 : 0;
@@ -434,7 +437,7 @@ private:
             if (!twoState_ || !mask) return false;
             data = SVInt::createFillX(width, state.type.isSigned);
         }
-        if (kind == OperationKind::kRegisterFillPort && data->getBitWidth() == static_cast<uint32_t>(state.type.leafWidth()))
+        if (kind == ::wolvrix::lib::dialect::grh::op::registerFillPort && data->getBitWidth() == static_cast<uint32_t>(state.type.leafWidth()))
             *data = data->replicate(SVInt(static_cast<uint64_t>(state.type.width / state.type.leafWidth())));
         *data = normalize(std::move(*data), width, state.type.isSigned,
             !twoState_ && state.type.domain == LogicDomain::TwoState);

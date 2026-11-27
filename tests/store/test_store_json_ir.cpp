@@ -1,14 +1,13 @@
 #include "core/store.hpp"
-#include "core/grh.hpp"
+#include "dialect/grh/ops.hpp"
+#include "core/wolvrix.hpp"
 
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
 
-using namespace wolvrix::lib::store;
-using namespace wolvrix::lib::grh;
-namespace grh_ir = wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -37,8 +36,8 @@ namespace
 
 int main()
 {
-    grh_ir::Design design;
-    grh_ir::Graph &graph = design.createGraph("demo_ir");
+    ::wolvrix::lib::core::Design design;
+    ::wolvrix::lib::core::Graph &graph = design.createGraph("demo_ir");
 
     const auto symA = graph.internSymbol("a");
     const auto symB = graph.internSymbol("b");
@@ -56,13 +55,13 @@ int main()
     graph.bindInputPort("b", vB);
     graph.bindOutputPort("out", vOut);
 
-    const auto opAdd = graph.createOperation(wolvrix::lib::grh::OperationKind::kAdd, symAdd);
+    const auto opAdd = graph.createOperation(::wolvrix::lib::dialect::grh::op::add, symAdd);
     graph.addOperand(opAdd, vA);
     graph.addOperand(opAdd, vB);
     graph.addResult(opAdd, vSum);
     graph.setAttr(opAdd, "weights", AttributeValue(std::vector<int64_t>{1, 2}));
 
-    const auto opAssign = graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign, symAssign);
+    const auto opAssign = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign, symAssign);
     graph.addOperand(opAssign, vSum);
     graph.addResult(opAssign, vOut);
 
@@ -99,7 +98,7 @@ int main()
         return fail("Missing attribute payload in JSON output");
     }
 
-    wolvrix::lib::grh::Design parsed = wolvrix::lib::grh::Design::fromJsonString(jsonText);
+    wolvrix::lib::core::Design parsed = wolvrix::lib::core::Design::fromJsonString(jsonText);
     if (!parsed.findGraph("demo_ir"))
     {
         return fail("Parsed design missing demo_ir graph");

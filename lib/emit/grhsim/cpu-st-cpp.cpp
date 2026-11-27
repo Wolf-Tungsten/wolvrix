@@ -1,12 +1,14 @@
 #include "emit/grhsim/cpu-st-cpp.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include "function-writer.hpp"
 #include "json-writer.hpp"
 #include "emit/readmem.hpp"
-#include "core/op_descriptor.hpp"
-#include "core/state.hpp"
-#include "core/store.hpp"
-#include "transform/grhsim/ops.hpp"
+#include "core/op_definition.hpp"
+#include "dialect/grh/builders.hpp"
+#include "emit/grhsim/readable-store.hpp"
+#include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim/validation.hpp"
 #include "transform/grhsim/sink-schedule.hpp"
 #include "slang/numeric/SVInt.h"
 #include "slang/text/Json.h"
@@ -37,10 +39,10 @@ namespace wolvrix::lib::emit {
 namespace {
 namespace sim = transform::grhsim;
 using namespace grhsim_detail;
-using grh::OperationId;
-using grh::OperationKind;
-using grh::ValueId;
-using grh::LogicalType;
+using core::OperationId;
+using core::OperationKind;
+using core::ValueId;
+using core::LogicalType;
 using Key = sim::PartitionKey;
 const std::vector<std::string> namedStores{
     "smallSinkStore", "largeSinkStore", "inputStore", "nonSinkBoundaryStore",
@@ -101,7 +103,7 @@ std::string quote(std::string_view text) {
     }
     return out.str() + '"';
 }
-std::size_t option(const EmitOptions& options, std::string_view name, std::size_t fallback) {
+std::size_t option(const core::EmitOptions& options, std::string_view name, std::size_t fallback) {
     const auto found = options.attributes.find(name);
     if (found == options.attributes.end()) return fallback;
     std::size_t result = 0;
@@ -110,7 +112,7 @@ std::size_t option(const EmitOptions& options, std::string_view name, std::size_
         throw std::invalid_argument("Invalid emit option " + std::string(name) + ": " + found->second);
     return result;
 }
-bool enabledOption(const EmitOptions& options, std::string_view name, bool fallback = true) {
+bool enabledOption(const core::EmitOptions& options, std::string_view name, bool fallback = true) {
     const auto found = options.attributes.find(name);
     if (found == options.attributes.end()) return fallback;
     if (found->second != "on" && found->second != "off")
@@ -161,9 +163,9 @@ std::string unsignedType(int64_t width) {
 }
 std::string cppType(const LogicalType& type) {
     type.validate();
-    if (type.kind == grh::ValueType::String) return "std::string";
-    if (type.kind == grh::ValueType::Real) return "double";
-    if (type.domain != grh::LogicDomain::TwoState) throw std::invalid_argument("CPU supports only explicit TwoState Logic; run grh-to-grhsim with its 2state policy");
+    if (type.kind == core::ValueType::String) return "std::string";
+    if (type.kind == core::ValueType::Real) return "double";
+    if (type.domain != core::LogicDomain::TwoState) throw std::invalid_argument("CPU supports only explicit TwoState Logic; run grhsim-dialect-translate with its 2state policy");
     const auto width = type.leafWidth();
     std::string result = width == 1 && !type.isSigned ? "bool" : unsignedType(width);
     if (width <= 64 && type.isSigned) result = "std::int" + std::to_string(width <= 8 ? 8 : width <= 16 ? 16 : width <= 32 ? 32 : 64) + "_t";
@@ -174,7 +176,7 @@ std::string cppType(const LogicalType& type) {
 LogicalType scalarType(LogicalType type) { type.shape.clear(); return type; }
 LogicalType leafType(LogicalType type) { type.width = type.leafWidth(); type.shape.clear(); return type; }
 bool packedArrayImage(const LogicalType& type) {
-    if (type.kind != grh::ValueType::Logic || type.shape.empty()) return false;
+    if (type.kind != core::ValueType::Logic || type.shape.empty()) return false;
     const auto width = type.leafWidth();
     return width == 8 || width == 16 || width == 32 || width % 64 == 0;
 }
@@ -188,7 +190,7 @@ std::string mask(int64_t width) {
     return "((~(" + unsignedType(width) + ")0)>>" + std::to_string(container - width) + ")";
 }
 std::string clean(std::string text, const LogicalType& type) {
-    if (type.kind != grh::ValueType::Logic) return text;
+    if (type.kind != core::ValueType::Logic) return text;
     const auto scalar = scalarType(type);
     return "static_cast<" + cppType(scalar) + ">((static_cast<" + unsignedType(type.width) + ">(" + text + "))&" + mask(type.width) + ")";
 }
@@ -200,7 +202,7 @@ std::string signedValue(const std::string& text, int64_t width) {
         std::to_string(container - width) + ")>>" + std::to_string(container - width) + ")";
 }
 std::string convert(const std::string& text, const LogicalType& source, const LogicalType& target) {
-    if (source.kind != grh::ValueType::Logic || target.kind != grh::ValueType::Logic) return text;
+    if (source.kind != core::ValueType::Logic || target.kind != core::ValueType::Logic) return text;
     return clean(source.isSigned && source.width < target.width ? signedValue(text, source.width) : text, target);
 }
 std::string row(const std::string& base, std::span<const int64_t> shape, std::string index) {
@@ -235,7 +237,7 @@ std::string literal(const slang::SVInt& value, const LogicalType& type) {
 
 class CpuStEmitContext {
 public:
-    CpuStEmitContext(const grh::Graph& graph, const sim::SinkSchedule& schedule, const EmitOptions& options,
+    CpuStEmitContext(const core::Graph& graph, const sim::SinkSchedule& schedule, const core::EmitOptions& options,
                      std::string counterSnapshot = {})
         : graph_(graph), schedule_(schedule), options_(options),
           maxLines_(option(options, "max-function-lines", 1024)),
@@ -248,9 +250,9 @@ public:
 
     std::vector<std::string> generate(const std::filesystem::path& staging);
 private:
-    const grh::Graph& graph_;
+    const core::Graph& graph_;
     const sim::SinkSchedule& schedule_;
-    const EmitOptions& options_;
+    const core::EmitOptions& options_;
     std::size_t maxLines_, tuBytes_, maxRounds_;
     std::string prefix_, class_;
     EmitPhaseTiming timing_{"context"};
@@ -271,11 +273,11 @@ private:
     std::vector<const Key*> executionOwners_;
     std::map<Key, std::size_t> ordinal_;
     std::vector<Key> nonsink_;
-    std::unordered_map<ValueId, std::string, grh::ValueIdHash> storage_;
-    std::unordered_map<ValueId, std::string, grh::ValueIdHash> smallEnableBoundary_, smallPayloadBoundary_;
-    std::unordered_map<ValueId, std::size_t, grh::ValueIdHash> smallEnableOrdinal_;
-    std::unordered_map<ValueId, std::set<std::size_t>, grh::ValueIdHash> fanout_;
-    std::unordered_map<OperationId, std::set<std::size_t>, grh::OperationIdHash> stateFanout_;
+    std::unordered_map<ValueId, std::string, core::ValueIdHash> storage_;
+    std::unordered_map<ValueId, std::string, core::ValueIdHash> smallEnableBoundary_, smallPayloadBoundary_;
+    std::unordered_map<ValueId, std::size_t, core::ValueIdHash> smallEnableOrdinal_;
+    std::unordered_map<ValueId, std::set<std::size_t>, core::ValueIdHash> fanout_;
+    std::unordered_map<OperationId, std::set<std::size_t>, core::OperationIdHash> stateFanout_;
     // Ordinals identify exact schedule runs, never their shared partition owner.
     std::vector<std::optional<std::size_t>> sinkRunOrdinal_;
     struct SinkPackedMask { std::size_t word; std::uint64_t bits; };
@@ -294,12 +296,12 @@ private:
         }
         std::size_t size() const { return runCount; }
     };
-    std::unordered_map<ValueId, SinkRunFanout, grh::ValueIdHash> sinkValueFanout_;
-    std::unordered_map<OperationId, SinkRunFanout, grh::OperationIdHash> sinkTargetFanout_;
-    std::unordered_map<OperationId, SinkRunFanout, grh::OperationIdHash> sinkCurrentStateFanout_;
+    std::unordered_map<ValueId, SinkRunFanout, core::ValueIdHash> sinkValueFanout_;
+    std::unordered_map<OperationId, SinkRunFanout, core::OperationIdHash> sinkTargetFanout_;
+    std::unordered_map<OperationId, SinkRunFanout, core::OperationIdHash> sinkCurrentStateFanout_;
     std::map<std::string, std::pair<std::size_t, std::size_t>> sinkRejections_;
-    std::unordered_set<ValueId, grh::ValueIdHash> sinkInputSources_, sinkPublicationSources_;
-    std::unordered_set<OperationId, grh::OperationIdHash> sinkCurrentStatePublicationSources_;
+    std::unordered_set<ValueId, core::ValueIdHash> sinkInputSources_, sinkPublicationSources_;
+    std::unordered_set<OperationId, core::OperationIdHash> sinkCurrentStatePublicationSources_;
     std::size_t sinkActivityRuns_ = 0, sinkActivityWriters_ = 0;
     std::size_t sinkInputMaskSites_ = 0, sinkPublicationMaskSites_ = 0, sinkShadowMaskSites_ = 0;
     std::size_t scalarShadowChangeMaskWriterSites_ = 0;
@@ -315,26 +317,26 @@ private:
     static constexpr std::size_t privateMuxByteLimit_ = 32768;
     std::size_t privateMuxRegions_ = 0, privateMuxFoldedOps_ = 0;
     std::size_t privateMuxMaxNodes_ = 0, privateMuxMaxDepth_ = 0;
-    std::unordered_set<ValueId, grh::ValueIdHash> changePublications_, pulsePublications_;
-    std::unordered_set<OperationId, grh::OperationIdHash> statePublications_;
+    std::unordered_set<ValueId, core::ValueIdHash> changePublications_, pulsePublications_;
+    std::unordered_set<OperationId, core::OperationIdHash> statePublications_;
     std::size_t nonsinkDataEdges_ = 0, nonsinkDependencyEdges_ = 0;
     std::size_t nonsinkEffectFireOwners_ = 0, nonsinkEffectFireEdges_ = 0;
-    std::unordered_set<OperationId, grh::OperationIdHash> stateRound_;
-    std::unordered_map<OperationId, std::size_t, grh::OperationIdHash> stateOrdinal_;
-    std::unordered_set<OperationId, grh::OperationIdHash> wholeArrayStates_;
-    std::unordered_map<OperationId, std::string, grh::OperationIdHash> stateNames_;
-    std::unordered_map<OperationId, std::size_t, grh::OperationIdHash> largeWriteOrdinal_;
-    std::unordered_map<OperationId, std::size_t, grh::OperationIdHash> largeCommitEnableOrdinal_;
-    std::unordered_map<OperationId, std::vector<std::string>, grh::OperationIdHash> largeCaptureLiterals_;
-    std::unordered_map<ValueId, std::string, grh::ValueIdHash> fireExpressions_;
-    std::unordered_map<ValueId, bool, grh::ValueIdHash> viewOnly_;
-    std::unordered_map<ValueId, ValueId, grh::ValueIdHash> snapshotViews_;
-    std::unordered_map<ValueId, std::string, grh::ValueIdHash> constantSources_;
-    std::unordered_map<ValueId, std::string, grh::ValueIdHash> captureConstantSources_;
-    std::unordered_map<ValueId, std::string, grh::ValueIdHash> constantStrings_;
-    std::unordered_set<ValueId, grh::ValueIdHash> publishedConstants_;
-    std::unordered_set<ValueId, grh::ValueIdHash> publishedCaptureConstants_;
-    std::unordered_set<OperationId, grh::OperationIdHash> identityElisions_;
+    std::unordered_set<OperationId, core::OperationIdHash> stateRound_;
+    std::unordered_map<OperationId, std::size_t, core::OperationIdHash> stateOrdinal_;
+    std::unordered_set<OperationId, core::OperationIdHash> wholeArrayStates_;
+    std::unordered_map<OperationId, std::string, core::OperationIdHash> stateNames_;
+    std::unordered_map<OperationId, std::size_t, core::OperationIdHash> largeWriteOrdinal_;
+    std::unordered_map<OperationId, std::size_t, core::OperationIdHash> largeCommitEnableOrdinal_;
+    std::unordered_map<OperationId, std::vector<std::string>, core::OperationIdHash> largeCaptureLiterals_;
+    std::unordered_map<ValueId, std::string, core::ValueIdHash> fireExpressions_;
+    std::unordered_map<ValueId, bool, core::ValueIdHash> viewOnly_;
+    std::unordered_map<ValueId, ValueId, core::ValueIdHash> snapshotViews_;
+    std::unordered_map<ValueId, std::string, core::ValueIdHash> constantSources_;
+    std::unordered_map<ValueId, std::string, core::ValueIdHash> captureConstantSources_;
+    std::unordered_map<ValueId, std::string, core::ValueIdHash> constantStrings_;
+    std::unordered_set<ValueId, core::ValueIdHash> publishedConstants_;
+    std::unordered_set<ValueId, core::ValueIdHash> publishedCaptureConstants_;
+    std::unordered_set<OperationId, core::OperationIdHash> identityElisions_;
     struct LeafPlan {
         enum class Kind { Source, Constant, Concat, Repeat, Mux };
         Kind kind = Kind::Source;
@@ -342,8 +344,8 @@ private:
         int64_t width = 0;
         std::vector<LeafPlan> inputs;
     };
-    std::unordered_map<OperationId, LeafPlan, grh::OperationIdHash> leafPlans_;
-    std::unordered_set<OperationId, grh::OperationIdHash> leafElisions_;
+    std::unordered_map<OperationId, LeafPlan, core::OperationIdHash> leafPlans_;
+    std::unordered_set<OperationId, core::OperationIdHash> leafElisions_;
     std::vector<OperationId> states_, edges_, histories_;
     std::map<std::string, std::vector<Local>> fields_;
     std::map<std::string, std::set<std::string>> fieldDeclarations_;
@@ -380,8 +382,8 @@ private:
     bool sourceComments_ = true;
     bool readableFrames_ = true;
     OperationId currentOperation_;
-    mutable std::unordered_map<OperationId, std::string, grh::OperationIdHash> operationNames_;
-    mutable std::unordered_map<ValueId, std::string, grh::ValueIdHash> valueNames_;
+    mutable std::unordered_map<OperationId, std::string, core::OperationIdHash> operationNames_;
+    mutable std::unordered_map<ValueId, std::string, core::ValueIdHash> valueNames_;
     bool waveform_ = false;
     bool hasTasks_ = false;
     bool activateOnWrite_ = false;
@@ -392,7 +394,7 @@ private:
     std::string counterBinding_;
     std::vector<std::string> counterBindingFiles_;
     std::vector<CounterSite> counterSites_;
-    std::unordered_map<ValueId, std::string, grh::ValueIdHash> packedNames_;
+    std::unordered_map<ValueId, std::string, core::ValueIdHash> packedNames_;
     std::string counterBinding(const std::filesystem::path& staging) const;
     std::string counterMetadata() const;
     std::string activationStats() const;
@@ -421,10 +423,10 @@ private:
         return readableNames_ ? valueName(id) + "_packed_" : "packed" + std::to_string(id.index) + "_";
     }
     std::string attr(OperationId op, std::string_view key, std::string fallback = {}) const {
-        return sim::attribute<std::string>(graph_, op, key).value_or(std::move(fallback));
+        return ::wolvrix::lib::core::readAttribute<std::string>(graph_, op, key).value_or(std::move(fallback));
     }
     bool large(OperationId state) const { return attr(state, "grhsim.statePolicy") == "large-sink"; }
-    bool writeActivation(OperationId state) const { return activateOnWrite_ && graph_.opKind(state) != OperationKind::kLatch; }
+    bool writeActivation(OperationId state) const { return activateOnWrite_ && graph_.opKind(state) != ::wolvrix::lib::dialect::grh::op::latch; }
     std::string fieldRef(const std::string& store, const std::string& member, std::string_view instance = {}) const {
         return std::string(instance.empty() ? std::string_view(store) : instance) + "." + fieldLayouts_.at(store).references.at(member);
     }
@@ -527,7 +529,7 @@ private:
     void publish(std::vector<Code>& code, ValueId value, const std::string& source);
     void syncSmallBoundary(std::vector<Code>& code, ValueId value, const std::string& source);
     std::string fireExpression(ValueId value);
-    using MuxSources = std::unordered_map<ValueId, std::string, grh::ValueIdHash>;
+    using MuxSources = std::unordered_map<ValueId, std::string, core::ValueIdHash>;
     std::string expression(OperationId op, ValueId result, std::vector<Code>& code,
                            const MuxSources* sources = nullptr);
     void operation(std::vector<Code>& code, OperationId op, const MuxSources* sources = nullptr);
@@ -570,7 +572,7 @@ void CpuStEmitContext::analyzeNames() {
 }
 
 std::string CpuStEmitContext::qualifiedName(OperationId op, std::string semantic) const {
-    const auto origins = sim::attribute<std::vector<std::string>>(graph_, op, "originModules");
+    const auto origins = ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph_, op, "originModules");
     std::string provenance = origins && !origins->empty() ? origins->front() : "generated";
     if (origins && !origins->empty() && semantic.starts_with(origins->front() + "$"))
         semantic.erase(0, origins->front().size() + 1);
@@ -583,7 +585,7 @@ const std::string& CpuStEmitContext::name(OperationId op) const {
     std::string result = "s" + std::to_string(op.index);
     if (readableNames_) {
         const auto symbol = graph_.symbolText(graph_.operationSymbol(op));
-        const auto kind = std::string(grh::toString(graph_.opKind(op)));
+        const auto kind = std::string(core::toString(graph_.opKind(op)));
         const auto semantic = graph_.isDeclaredSymbol(graph_.operationSymbol(op)) || (!symbol.empty() && symbol.front() != '_') ?
             std::string(symbol) : attr(op, "regSymbol", attr(op, "latchSymbol", kind));
         result = "op_" + readableIdentifier(qualifiedName(op, semantic)) +
@@ -616,9 +618,9 @@ std::string CpuStEmitContext::valueDescription(ValueId value) const {
 }
 
 std::string CpuStEmitContext::operationDescription(OperationId op) const {
-    std::string text = "op o" + std::to_string(op.index) + " " + std::string(grh::toString(graph_.opKind(op))) +
+    std::string text = "op o" + std::to_string(op.index) + " " + std::string(core::toString(graph_.opKind(op))) +
         " symbol=" + std::string(graph_.symbolText(graph_.operationSymbol(op)));
-    if (const auto origins = sim::attribute<std::vector<std::string>>(graph_, op, "originModules"); origins && !origins->empty()) {
+    if (const auto origins = ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph_, op, "originModules"); origins && !origins->empty()) {
         text += "; origin=" + origins->front();
         if (origins->size() > 1) text += " (+" + std::to_string(origins->size() - 1) + " origins; see grhsim.txt)";
     } else text += "; origin unavailable/generated";
@@ -626,8 +628,8 @@ std::string CpuStEmitContext::operationDescription(OperationId op) const {
         if (!location->file.empty()) text += "; source=" + location->file + ":" + std::to_string(location->line);
         if (!location->pass.empty()) text += "; pass=" + location->pass;
     }
-    if (sim::isWriter(graph_.opKind(op))) text += "; target=" + attr(op, "regSymbol", attr(op, "latchSymbol"));
-    if (const auto order = sim::attribute<int64_t>(graph_, op, "writerOrder")) text += "; writerOrder=" + std::to_string(*order);
+    if (::wolvrix::lib::dialect::grhsim::isWriter(graph_.opKind(op))) text += "; target=" + attr(op, "regSymbol", attr(op, "latchSymbol"));
+    if (const auto order = ::wolvrix::lib::core::readAttribute<int64_t>(graph_, op, "writerOrder")) text += "; writerOrder=" + std::to_string(*order);
     if (text.size() > 420) text = text.substr(0, 390) + "... (full origin in grhsim.txt)";
     return text;
 }
@@ -660,15 +662,15 @@ std::string CpuStEmitContext::captureName(OperationId op, std::optional<std::siz
     if (!operand) return name(op) + "_captured_enable";
     const auto args = graph_.opOperands(op);
     const auto kind = graph_.opKind(op);
-    const bool masked = kind == sim::kLatchWrite || kind == sim::kWriteMask || kind == sim::kWriteArrayMask;
+    const bool masked = kind == ::wolvrix::lib::dialect::grhsim::op::latchWrite || kind == ::wolvrix::lib::dialect::grhsim::op::writeMask || kind == ::wolvrix::lib::dialect::grhsim::op::writeArrayMask;
     const auto data = args.size() - (masked ? 2 : 1);
     const auto role = *operand == data ? "data" : masked && *operand == args.size() - 1 ? "mask" : "index";
     return name(op) + "_captured_" + role + "_arg" + std::to_string(*operand);
 }
 
 std::vector<OperationId> CpuStEmitContext::topological(const std::vector<OperationId>& ops) const {
-    std::unordered_map<OperationId, std::size_t, grh::OperationIdHash> degree;
-    std::unordered_map<OperationId, std::vector<OperationId>, grh::OperationIdHash> successors;
+    std::unordered_map<OperationId, std::size_t, core::OperationIdHash> degree;
+    std::unordered_map<OperationId, std::vector<OperationId>, core::OperationIdHash> successors;
     for (const auto op : ops) degree.emplace(op, 0);
     for (const auto op : ops) for (const auto value : graph_.opOperands(op)) {
         const auto producer = graph_.valueDef(value);
@@ -676,7 +678,7 @@ std::vector<OperationId> CpuStEmitContext::topological(const std::vector<Operati
     }
     std::map<int64_t, OperationId> effects;
     for (const auto op : ops)
-        if (const auto order = sim::attribute<int64_t>(graph_, op, "grhsim.effectOrder")) effects.emplace(*order, op);
+        if (const auto order = ::wolvrix::lib::core::readAttribute<int64_t>(graph_, op, "grhsim.effectOrder")) effects.emplace(*order, op);
     OperationId previous;
     for (const auto& [order, op] : effects) {
         if (previous) { ++degree[op]; successors[previous].push_back(op); } previous = op;
@@ -698,14 +700,12 @@ void CpuStEmitContext::analyze() {
     analyzeNames();
     phase("names-options");
     // requireSinkSchedule already verified this immutable graph and schedule.
-    if (graph_.metadata(sim::kStage) != std::optional<grh::AttributeValue>(std::string("sink-partitioned")))
-        throw std::invalid_argument("grhsim-cpu-st-cpp requires the sink-partitioned stage");
     if (!graph_.inoutPorts().empty()) throw std::invalid_argument("CPU top-level inout ports are not implemented");
     uint32_t lastOperation = 0;
     for (const auto op : graph_.operations()) lastOperation = std::max(lastOperation, op.index);
     executionOwners_.resize(static_cast<std::size_t>(lastOperation) + 1);
     for (const auto op : graph_.operations()) {
-        auto key = sim::attribute<Key>(graph_, op, sim::kPartition).value_or(Key{});
+        auto key = ::wolvrix::lib::core::readAttribute<Key>(graph_, op, sim::kPartition).value_or(Key{});
         // The leaf limits rewrites; execution uses its enclosing supernode.
         if (key.size() == 4 && key[0] == "general" && key[1] == "nonsink") key.resize(3);
         executionOwners_[op.index] = &*executionKeys_.insert(std::move(key)).first;
@@ -732,7 +732,7 @@ void CpuStEmitContext::analyze() {
     for (const auto value : graph_.values()) (void)cppType(graph_.valueLogicalType(value));
     phase("value-types-checked");
     std::set<std::string> ports;
-    const auto bindPort = [&](const grh::Port& port, bool input) {
+    const auto bindPort = [&](const core::Port& port, bool input) {
         const auto sanitized = identifier(port.name);
         if (!ports.insert(sanitized).second) throw std::invalid_argument("CPU port names collide after C++ sanitization: " + port.name);
         if (input) {
@@ -743,14 +743,14 @@ void CpuStEmitContext::analyze() {
     for (const auto& port : graph_.inputPorts()) bindPort(port, true);
     for (const auto& port : graph_.outputPorts()) bindPort(port, false);
     for (const auto op : graph_.operations()) {
-        if (const auto problem = grh::verifyOpDescriptor(graph_, op); !problem.empty()) throw std::invalid_argument(problem);
+        if (const auto problem = core::verifyOpDefinition(graph_, op); !problem.empty()) throw std::invalid_argument(problem);
         const auto kind = graph_.opKind(op);
-        if (kind == OperationKind::kRegister || kind == OperationKind::kLatch) {
-            const auto type = grh::stateLogicalType(graph_, op);
-            if (type.kind != grh::ValueType::Logic && attr(op, "grhsim.history") != "output-end")
+        if (kind == ::wolvrix::lib::dialect::grh::op::registerDecl || kind == ::wolvrix::lib::dialect::grh::op::latch) {
+            const auto type = dialect::grh::stateLogicalType(graph_, op);
+            if (type.kind != core::ValueType::Logic && attr(op, "grhsim.history") != "output-end")
                 throw std::invalid_argument("CPU real/string state is not implemented");
             (void)cppType(type);
-            if (grh::stateInitSpec(graph_, op).empty()) throw std::invalid_argument("CPU state initializer is missing");
+            if (dialect::grh::stateInitSpec(graph_, op).empty()) throw std::invalid_argument("CPU state initializer is missing");
             stateOrdinal_.emplace(op, states_.size());
             states_.push_back(op);
             field(large(op) ? "largeSinkStore" : "smallSinkStore", cppType(type), op);
@@ -758,20 +758,20 @@ void CpuStEmitContext::analyze() {
                 field("largeBeforeImageStore", "std::map<std::size_t," + cppType(leafType(type)) + ">", op);
             continue;
         }
-        if (kind == OperationKind::kDpicImport) continue;
+        if (kind == ::wolvrix::lib::dialect::grh::op::dpicImport) continue;
         const auto& key = executionOwner(op);
         if (key.empty()) throw std::invalid_argument("CPU executable op is missing its virtual partition");
         members_[key].push_back(op);
-        if (kind == sim::kEdgeDetect) {
+        if (kind == ::wolvrix::lib::dialect::grhsim::op::edgeDetect) {
             edges_.push_back(op); field("prevEventStore", "bool", op);
         }
-        if (kind == sim::kHistoryWrite) histories_.push_back(op);
-        if (kind == sim::kSystemTask) {
+        if (kind == ::wolvrix::lib::dialect::grhsim::op::historyWrite) histories_.push_back(op);
+        if (kind == ::wolvrix::lib::dialect::grhsim::op::systemTask) {
             hasTasks_ = true;
             if (attr(op, "grhsim.timeslot") == "event") field("timeslotTriggerStore", "bool", op);
             if (attr(op, "procKind") == "initial") field("onceStore", "bool", op);
         }
-        if (kind == sim::kSystemFunction && sim::systemFunctionEffect(graph_, op) != "pure") field("sampledStore", "bool", op);
+        if (kind == ::wolvrix::lib::dialect::grhsim::op::systemFunction && ::wolvrix::lib::dialect::grh::systemFunctionEffect(graph_, op) != "pure") field("sampledStore", "bool", op);
     }
     phase("operation-members-and-states");
     // Whole-array writes can use the native std::array assignment route.  A
@@ -779,21 +779,21 @@ void CpuStEmitContext::analyze() {
     // phase can compare the complete write without materializing one map entry
     // per element.
     for (const auto op : graph_.operations()) {
-        if (!sim::isWriter(graph_.opKind(op))) continue;
-        const auto state = sim::writerTarget(graph_, op);
-        const auto type = grh::stateLogicalType(graph_, state);
+        if (!::wolvrix::lib::dialect::grhsim::isWriter(graph_.opKind(op))) continue;
+        const auto state = ::wolvrix::lib::dialect::grhsim::writerTarget(graph_, op);
+        const auto type = dialect::grh::stateLogicalType(graph_, state);
         const auto args = graph_.opOperands(op);
-        const bool latch = graph_.opKind(op) == sim::kLatchWrite;
-        const bool masked = latch || graph_.opKind(op) == sim::kWriteMask || graph_.opKind(op) == sim::kWriteArrayMask;
-        const bool indexed = graph_.opKind(op) == sim::kWriteArray || graph_.opKind(op) == sim::kWriteArrayMask;
+        const bool latch = graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::latchWrite;
+        const bool masked = latch || graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::writeMask || graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::writeArrayMask;
+        const bool indexed = graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::writeArray || graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::writeArrayMask;
         const auto dataIndex = args.size() - (masked ? 2 : 1);
         if (type.shape.empty() || indexed || masked || dataIndex >= args.size()) continue;
         const auto dataType = graph_.valueLogicalType(args[dataIndex]);
-        if ((graph_.opKind(op) == sim::kWrite || graph_.opKind(op) == sim::kFill) && dataType == type)
+        if ((graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::write || graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::fill) && dataType == type)
             wholeArrayStates_.insert(state);
     }
     for (const auto state : states_) if (wholeArrayStates_.contains(state) && large(state) && !writeActivation(state)) {
-        const auto type = grh::stateLogicalType(graph_, state);
+        const auto type = dialect::grh::stateLogicalType(graph_, state);
         field("largeWholeBeforeStore", cppType(type), state);
         field("largeWholeDirtyStore", "bool", state);
     }
@@ -810,7 +810,7 @@ void CpuStEmitContext::analyze() {
     std::map<int64_t, Key> effects;
     for (const auto& [key, inputs] : dependencies) nonsinkDataEdges_ += inputs.size();
     for (const auto& [key, ops] : members_) for (const auto op : ops)
-        if (const auto order = sim::attribute<int64_t>(graph_, op, "grhsim.effectOrder")) effects.emplace(*order, key);
+        if (const auto order = ::wolvrix::lib::core::readAttribute<int64_t>(graph_, op, "grhsim.effectOrder")) effects.emplace(*order, key);
     Key previous;
     for (const auto& [order, key] : effects) {
         if (!previous.empty() && previous != key && dependencies.contains(key) && dependencies.contains(previous)) dependencies[key].insert(previous);
@@ -845,11 +845,11 @@ void CpuStEmitContext::analyze() {
     phase("execution-dag-ordered");
     // Classify crossing values by the consumer cone, not just the producer.
     // A value shared by enable, payload and nonsink users needs each view.
-    std::unordered_map<ValueId, unsigned, grh::ValueIdHash> smallRoles;
-    std::map<Key, std::unordered_map<ValueId, unsigned, grh::ValueIdHash>> visitedRoles;
+    std::unordered_map<ValueId, unsigned, core::ValueIdHash> smallRoles;
+    std::map<Key, std::unordered_map<ValueId, unsigned, core::ValueIdHash>> visitedRoles;
     std::function<void(ValueId, const Key&, unsigned)> classify = [&](ValueId value, const Key& key, unsigned role) {
         auto& visited = visitedRoles[key][value];
-        if ((visited & role) || sim::isFire(graph_, value)) return;
+        if ((visited & role) || ::wolvrix::lib::dialect::grhsim::isFire(graph_, value)) return;
         visited |= role;
         const auto producer = graph_.valueDef(value);
         if (!producer || executionOwner(producer) != key) { smallRoles[value] |= role; return; }
@@ -858,7 +858,7 @@ void CpuStEmitContext::analyze() {
     for (const auto& run : schedule_.generalRuns) if (run.partitionKey[1] == "small-sink")
         for (const auto writer : run.orderedWriters) {
             const auto args = graph_.opOperands(writer);
-            const auto enableIndex = graph_.opKind(writer) == sim::kLatchWrite ? 0u : 1u;
+            const auto enableIndex = graph_.opKind(writer) == ::wolvrix::lib::dialect::grhsim::op::latchWrite ? 0u : 1u;
             classify(args[enableIndex], run.partitionKey, 1);
             for (std::size_t i = enableIndex + 1; i < args.size(); ++i) classify(args[i], run.partitionKey, 2);
         }
@@ -880,11 +880,11 @@ void CpuStEmitContext::analyze() {
             // Only direct, externally published writer enables are safe to
             // probe before entering the run. Local enables must be evaluated.
             if (enableBitmap_ && graph_.valueWidth(value) == 1 &&
-                (!producer || graph_.opKind(producer) != OperationKind::kConstant))
+                (!producer || graph_.opKind(producer) != ::wolvrix::lib::dialect::grh::op::constant))
                 for (const auto& user : users) {
                     const auto& key = executionOwner(user.operation);
-                    if (key.size() == 3 && key[1] == "small-sink" && sim::isWriter(graph_.opKind(user.operation)) &&
-                        user.operandIndex == (graph_.opKind(user.operation) == sim::kLatchWrite ? 0u : 1u) &&
+                    if (key.size() == 3 && key[1] == "small-sink" && ::wolvrix::lib::dialect::grhsim::isWriter(graph_.opKind(user.operation)) &&
+                        user.operandIndex == (graph_.opKind(user.operation) == ::wolvrix::lib::dialect::grhsim::op::latchWrite ? 0u : 1u) &&
                         (!producer || executionOwner(producer) != key)) {
                         smallEnableOrdinal_.emplace(value, smallEnableOrdinal_.size()); break;
                     }
@@ -900,7 +900,7 @@ void CpuStEmitContext::analyze() {
             throw std::invalid_argument("CPU value has no input or producer");
         }
         const auto& key = executionOwner(producer);
-        bool boundary = sim::attribute<bool>(graph_, producer, "grhsim.sampleBoundary").value_or(false);
+        bool boundary = ::wolvrix::lib::core::readAttribute<bool>(graph_, producer, "grhsim.sampleBoundary").value_or(false);
         boundary |= waveform_ && graph_.isDeclaredSymbol(graph_.valueSymbol(value));
         for (const auto& use : users) {
             const auto& target = executionOwner(use.operation);
@@ -909,11 +909,11 @@ void CpuStEmitContext::analyze() {
             boundary |= target != key && !(target.size() == 3 && target[1] == "small-sink" && role != smallRoles.end());
         }
         // Random/DPI results must retain their sample even in an inactive leaf.
-        boundary |= graph_.opKind(producer) == sim::kDpiCall ||
-            (graph_.opKind(producer) == sim::kSystemFunction && sim::systemFunctionEffect(graph_, producer) != "pure");
-        if (graph_.opKind(producer) == sim::kEdgeDetect) boundary = true;
+        boundary |= graph_.opKind(producer) == ::wolvrix::lib::dialect::grhsim::op::dpiCall ||
+            (graph_.opKind(producer) == ::wolvrix::lib::dialect::grhsim::op::systemFunction && ::wolvrix::lib::dialect::grh::systemFunctionEffect(graph_, producer) != "pure");
+        if (graph_.opKind(producer) == ::wolvrix::lib::dialect::grhsim::op::edgeDetect) boundary = true;
         if (boundary) {
-            const std::string store = graph_.opKind(producer) == sim::kEdgeDetect ? "eventActStore" : "nonSinkBoundaryStore";
+            const std::string store = graph_.opKind(producer) == ::wolvrix::lib::dialect::grhsim::op::edgeDetect ? "eventActStore" : "nonSinkBoundaryStore";
             storage_[value] = store + "." + valueName(value);
             field(store, cppType(graph_.valueLogicalType(value)), value);
         } else if (smallEnableBoundary_.contains(value)) storage_[value] = smallEnableBoundary_.at(value);
@@ -924,8 +924,8 @@ void CpuStEmitContext::analyze() {
     phase("value-boundaries-and-fanout");
     for (const auto op : graph_.operations()) {
         const auto kind = graph_.opKind(op);
-        if (kind != OperationKind::kRegisterReadPort && kind != OperationKind::kRegisterReadArrayPort && kind != OperationKind::kLatchReadPort) continue;
-        const auto state = graph_.findOperation(attr(op, kind == OperationKind::kLatchReadPort ? "latchSymbol" : "regSymbol"));
+        if (kind != ::wolvrix::lib::dialect::grh::op::registerReadPort && kind != ::wolvrix::lib::dialect::grh::op::registerReadArrayPort && kind != ::wolvrix::lib::dialect::grh::op::latchReadPort) continue;
+        const auto state = graph_.findOperation(attr(op, kind == ::wolvrix::lib::dialect::grh::op::latchReadPort ? "latchSymbol" : "regSymbol"));
         if (!state) throw std::invalid_argument("CPU state read target is missing");
         const auto key = executionOwner(op);
         if (ordinal_.contains(key)) stateFanout_[state].insert(ordinal_.at(key));
@@ -937,7 +937,7 @@ void CpuStEmitContext::analyze() {
     analyzeNonsinkFireActivity();
     analyzeSnapshotViews();
     phase("snapshot-views");
-    for (const auto op : graph_.operations()) if (graph_.opKind(op) == OperationKind::kAssign)
+    for (const auto op : graph_.operations()) if (graph_.opKind(op) == ::wolvrix::lib::dialect::grh::op::assign)
         (void)viewOnly(graph_.opResults(op)[0]);
     phase("assign-views");
     // Remove only dead local projections into the proven identity views.
@@ -948,7 +948,7 @@ void CpuStEmitContext::analyze() {
         removed = false;
         for (const auto op : graph_.operations()) {
             const auto kind = graph_.opKind(op);
-            if (identityElisions_.contains(op) || (kind != OperationKind::kAssign && kind != OperationKind::kSliceStatic)) continue;
+            if (identityElisions_.contains(op) || (kind != ::wolvrix::lib::dialect::grh::op::assign && kind != ::wolvrix::lib::dialect::grh::op::sliceStatic)) continue;
             const auto results = graph_.opResults(op);
             if (results.size() != 1) continue;
             const auto id = results[0];
@@ -967,12 +967,12 @@ void CpuStEmitContext::analyze() {
     analyzeLeafPlans();
     phase("leaf-plans");
     for (const auto op : graph_.operations()) {
-        if (graph_.opKind(op) != OperationKind::kConstant) continue;
+        if (graph_.opKind(op) != ::wolvrix::lib::dialect::grh::op::constant) continue;
         const auto id = graph_.opResults(op)[0];
         const auto type = graph_.valueLogicalType(id);
-        if (type.kind == grh::ValueType::String)
+        if (type.kind == core::ValueType::String)
             constantStrings_.emplace(id, "constant_" + valueName(id));
-        else if (type.kind == grh::ValueType::Logic && type.shape.empty()) {
+        else if (type.kind == core::ValueType::Logic && type.shape.empty()) {
             auto text = literal(bits(attr(op, "constValue"), type.width, type.isSigned), type);
             if (type.width <= 64) constantSources_.emplace(id, text);
             if (specializeLargeCaptures_) captureConstantSources_.emplace(id, std::move(text));
@@ -981,11 +981,11 @@ void CpuStEmitContext::analyze() {
     phase("constant-literals");
     // Register capture fields before rendering accesses. Every function must
     // use the same layout regardless of the order in which writers are emitted.
-    for (const auto op : graph_.operations()) if (sim::isWriter(graph_.opKind(op)) && large(sim::writerTarget(graph_, op))) {
+    for (const auto op : graph_.operations()) if (::wolvrix::lib::dialect::grhsim::isWriter(graph_.opKind(op)) && large(::wolvrix::lib::dialect::grhsim::writerTarget(graph_, op))) {
         if (!enableBitmap_) field("largeSinkEnableBoundaryStore", "bool", captureName(op),
                                  sourceComments_ ? "captured writer enable; " + operationDescription(op) : std::string{});
         const auto args = graph_.opOperands(op);
-        for (std::size_t i = graph_.opKind(op) == sim::kLatchWrite ? 1 : 2; i < args.size(); ++i) {
+        for (std::size_t i = graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::latchWrite ? 1 : 2; i < args.size(); ++i) {
             field("largeSinkPayloadBoundaryStore", cppType(graph_.valueLogicalType(args[i])),
                   captureName(op, i), sourceComments_ ? "captured argument " + std::to_string(i) + " from " + valueName(args[i]) +
                   "; " + operationDescription(op) : std::string{});
@@ -1012,22 +1012,22 @@ void CpuStEmitContext::analyzeNonsinkFireActivity() {
     // A held Or/Assign may remain true between consecutive edge pulses.
     // Effect owners must subscribe to each leaf pulse, not only changes to
     // the held join. Keep normal value publications and effect order intact.
-    std::unordered_map<ValueId, std::vector<ValueId>, grh::ValueIdHash> leaves;
+    std::unordered_map<ValueId, std::vector<ValueId>, core::ValueIdHash> leaves;
     const auto collect = [&](auto&& self, ValueId value) -> const std::vector<ValueId>& {
         if (const auto found = leaves.find(value); found != leaves.end()) return found->second;
         std::vector<ValueId> result;
         const auto producer = graph_.valueDef(value);
         if (!producer) throw std::logic_error("CPU effect fire has no producer");
         const auto kind = graph_.opKind(producer);
-        if (kind == sim::kEdgeDetect) result.push_back(value);
-        else if (kind == OperationKind::kAssign || kind == OperationKind::kOr) {
+        if (kind == ::wolvrix::lib::dialect::grhsim::op::edgeDetect) result.push_back(value);
+        else if (kind == ::wolvrix::lib::dialect::grh::op::assign || kind == ::wolvrix::lib::dialect::grh::op::bitOr) {
             for (const auto input : graph_.opOperands(producer)) {
                 const auto& source = self(self, input);
                 result.insert(result.end(), source.begin(), source.end());
             }
             std::sort(result.begin(), result.end(), [](ValueId a, ValueId b) { return a.index < b.index; });
             result.erase(std::unique(result.begin(), result.end()), result.end());
-        } else if (kind != OperationKind::kConstant) {
+        } else if (kind != ::wolvrix::lib::dialect::grh::op::constant) {
             throw std::logic_error("CPU effect fire has an invalid producer");
         }
         return leaves.emplace(value, std::move(result)).first->second;
@@ -1035,7 +1035,7 @@ void CpuStEmitContext::analyzeNonsinkFireActivity() {
     std::vector<bool> effectOwners(nonsink_.size());
     for (const auto& key : nonsink_) for (const auto op : members_.at(key)) {
         const auto kind = graph_.opKind(op);
-        if (kind != sim::kDpiCall && kind != sim::kSystemTask) continue;
+        if (kind != ::wolvrix::lib::dialect::grhsim::op::dpiCall && kind != ::wolvrix::lib::dialect::grhsim::op::systemTask) continue;
         const auto ordinal = ordinal_.at(key);
         const auto& pulses = collect(collect, graph_.opOperands(op)[0]);
         if (!pulses.empty()) effectOwners[ordinal] = true;
@@ -1050,24 +1050,24 @@ void CpuStEmitContext::analyzeSinkActivity() {
     std::map<Key, const sim::SinkGroup*> groups;
     for (const auto& group : schedule_.sinkGroups) groups.emplace(group.partitionKey, &group);
     struct FireShape { bool grammar = false, hasEdge = false; };
-    std::unordered_map<ValueId, FireShape, grh::ValueIdHash> fireShapes;
+    std::unordered_map<ValueId, FireShape, core::ValueIdHash> fireShapes;
     const auto fireShape = [&](auto&& self, ValueId value) -> FireShape {
         if (const auto found = fireShapes.find(value); found != fireShapes.end()) return found->second;
         FireShape result;
         const auto type = graph_.valueLogicalType(value);
         const auto producer = graph_.valueDef(value);
-        if (producer && type.kind == grh::ValueType::Logic && type.width == 1 && type.shape.empty() &&
-            !type.isSigned && type.domain == grh::LogicDomain::TwoState) {
+        if (producer && type.kind == core::ValueType::Logic && type.width == 1 && type.shape.empty() &&
+            !type.isSigned && type.domain == core::LogicDomain::TwoState) {
             const auto kind = graph_.opKind(producer);
             const auto args = graph_.opOperands(producer);
-            if (kind == sim::kEdgeDetect) result = {true, true};
-            else if (kind == OperationKind::kConstant) {
-                if (const auto text = sim::attribute<std::string>(graph_, producer, "constValue")) {
+            if (kind == ::wolvrix::lib::dialect::grhsim::op::edgeDetect) result = {true, true};
+            else if (kind == ::wolvrix::lib::dialect::grh::op::constant) {
+                if (const auto text = ::wolvrix::lib::core::readAttribute<std::string>(graph_, producer, "constValue")) {
                     const auto literal = slang::SVInt::fromString(*text).resize(1);
                     result.grammar = !literal.hasUnknown() && literal.getRawPtr()[0] == 0;
                 }
-            } else if ((kind == OperationKind::kAssign && args.size() == 1) ||
-                       (kind == OperationKind::kOr && args.size() == 2)) {
+            } else if ((kind == ::wolvrix::lib::dialect::grh::op::assign && args.size() == 1) ||
+                       (kind == ::wolvrix::lib::dialect::grh::op::bitOr && args.size() == 2)) {
                 result.grammar = true;
                 for (const auto arg : args) {
                     const auto input = self(self, arg);
@@ -1081,7 +1081,7 @@ void CpuStEmitContext::analyzeSinkActivity() {
     };
     const auto logicValue = [&](ValueId value) {
         const auto type = graph_.valueLogicalType(value);
-        return type.kind == grh::ValueType::Logic && type.domain == grh::LogicDomain::TwoState;
+        return type.kind == core::ValueType::Logic && type.domain == core::LogicDomain::TwoState;
     };
     for (std::size_t index = 0; index < schedule_.generalRuns.size(); ++index) {
         const auto& run = schedule_.generalRuns[index];
@@ -1097,7 +1097,7 @@ void CpuStEmitContext::analyzeSinkActivity() {
             [](ValueId a, ValueId b) { return a.index < b.index; }};
         std::set<OperationId, bool(*)(OperationId, OperationId)> currentStates{
             [](OperationId a, OperationId b) { return a.index < b.index; }};
-        std::unordered_set<ValueId, grh::ValueIdHash> seen;
+        std::unordered_set<ValueId, core::ValueIdHash> seen;
         const auto visit = [&](auto&& self, ValueId value) -> void {
             if (!rejection.empty() || !seen.insert(value).second) return;
             if (!logicValue(value)) { reject("nonlogic-value"); return; }
@@ -1112,25 +1112,25 @@ void CpuStEmitContext::analyzeSinkActivity() {
                         operationIsElided(producer) || graph_.opResults(producer).size() != 1))) {
                     reject("unpublished-frontier"); return;
                 }
-                if (producer && (graph_.opKind(producer) == sim::kDpiCall || graph_.opKind(producer) == sim::kSystemFunction)) {
+                if (producer && (graph_.opKind(producer) == ::wolvrix::lib::dialect::grhsim::op::dpiCall || graph_.opKind(producer) == ::wolvrix::lib::dialect::grhsim::op::systemFunction)) {
                     reject("sampled-frontier"); return;
                 }
                 frontier.insert(value);
                 return;
             }
-            const auto effect = grh::operationEffect(graph_, producer);
-            if (effect == grh::OpEffect::ReadState) {
+            const auto effect = core::operationEffect(graph_, producer);
+            if (effect == core::OpEffect::ReadState) {
                 const auto kind = graph_.opKind(producer);
-                if (kind != OperationKind::kRegisterReadPort && kind != OperationKind::kRegisterReadArrayPort &&
-                    kind != OperationKind::kLatchReadPort) { reject("effectful-local"); return; }
+                if (kind != ::wolvrix::lib::dialect::grh::op::registerReadPort && kind != ::wolvrix::lib::dialect::grh::op::registerReadArrayPort &&
+                    kind != ::wolvrix::lib::dialect::grh::op::latchReadPort) { reject("effectful-local"); return; }
                 const auto state = graph_.findOperation(attr(producer,
-                    kind == OperationKind::kLatchReadPort ? "latchSymbol" : "regSymbol"));
+                    kind == ::wolvrix::lib::dialect::grh::op::latchReadPort ? "latchSymbol" : "regSymbol"));
                 if (!state) { reject("unsupported-read-state"); return; }
-                const auto type = grh::stateLogicalType(graph_, state);
-                if (type.kind != grh::ValueType::Logic || type.domain != grh::LogicDomain::TwoState ||
+                const auto type = dialect::grh::stateLogicalType(graph_, state);
+                if (type.kind != core::ValueType::Logic || type.domain != core::LogicDomain::TwoState ||
                     !attr(state, "grhsim.history").empty()) { reject("unsupported-read-state"); return; }
                 currentStates.insert(state);
-            } else if (effect != grh::OpEffect::Pure || graph_.opKind(producer) == sim::kSystemFunction) {
+            } else if (effect != core::OpEffect::Pure || graph_.opKind(producer) == ::wolvrix::lib::dialect::grhsim::op::systemFunction) {
                 reject("effectful-local"); return;
             }
             if (identityElisions_.contains(producer) || leafElisions_.contains(producer) || leafPlans_.contains(producer)) {
@@ -1152,10 +1152,10 @@ void CpuStEmitContext::analyzeSinkActivity() {
         };
         for (const auto writer : run.orderedWriters) {
             if (!rejection.empty()) break;
-            if (graph_.opKind(writer) == sim::kLatchWrite) { reject("latch-run"); break; }
-            const auto state = sim::writerTarget(graph_, writer);
-            const auto type = grh::stateLogicalType(graph_, state);
-            if (large(state) || type.kind != grh::ValueType::Logic || type.domain != grh::LogicDomain::TwoState ||
+            if (graph_.opKind(writer) == ::wolvrix::lib::dialect::grhsim::op::latchWrite) { reject("latch-run"); break; }
+            const auto state = ::wolvrix::lib::dialect::grhsim::writerTarget(graph_, writer);
+            const auto type = dialect::grh::stateLogicalType(graph_, state);
+            if (large(state) || type.kind != core::ValueType::Logic || type.domain != core::LogicDomain::TwoState ||
                 !attr(state, "grhsim.history").empty()) { reject("unsupported-target"); break; }
             targets.insert(state);
             const auto args = graph_.opOperands(writer);
@@ -1171,7 +1171,7 @@ void CpuStEmitContext::analyzeSinkActivity() {
         const auto ordinal = sinkActivityRuns_++;
         sinkRunOrdinal_[index] = ordinal;
         sinkActivityWriters_ += run.orderedWriters.size();
-        sinkJoinedFireRuns_ += graph_.opKind(graph_.valueDef(group.fire)) != sim::kEdgeDetect;
+        sinkJoinedFireRuns_ += graph_.opKind(graph_.valueDef(group.fire)) != ::wolvrix::lib::dialect::grhsim::op::edgeDetect;
         sinkCurrentStateRuns_ += !currentStates.empty();
         for (const auto value : frontier) sinkValueFanout_[value].insert(ordinal);
         for (const auto state : targets) sinkTargetFanout_[state].insert(ordinal);
@@ -1186,7 +1186,7 @@ void CpuStEmitContext::analyzeLargeCommitEnables() {
     const auto stable = [&](ValueId value) {
         if (!value || !storage_.contains(value)) return false;
         const auto type = graph_.valueLogicalType(value);
-        if (type.kind != grh::ValueType::Logic || !type.shape.empty()) return false;
+        if (type.kind != core::ValueType::Logic || !type.shape.empty()) return false;
         const auto producer = graph_.valueDef(value);
         if (!producer) return graph_.valueIsInput(value);
         const auto& key = executionOwner(producer);
@@ -1202,7 +1202,7 @@ void CpuStEmitContext::analyzeLargeCommitEnables() {
             !std::all_of(group.guards.begin(), group.guards.end(), stable)) continue;
         for (const auto op : run.orderedWriters) {
             const auto args = graph_.opOperands(op);
-            const bool latch = graph_.opKind(op) == sim::kLatchWrite;
+            const bool latch = graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::latchWrite;
             const auto controls = latch ? 1u : 2u;
             if (!std::all_of(args.begin(), args.begin() + controls, stable)) continue;
             // Include the fresh run fire as well as the held capture operands.
@@ -1232,14 +1232,14 @@ void CpuStEmitContext::analyzeSnapshotViews() {
             !smallEnableBoundary_.contains(value) && !smallPayloadBoundary_.contains(value) && !graph_.valueIsOutput(value);
     };
     for (const auto op : graph_.operations()) {
-        if (graph_.opKind(op) != OperationKind::kArrayCreate) continue;
+        if (graph_.opKind(op) != ::wolvrix::lib::dialect::grh::op::arrayCreate) continue;
         const auto id = graph_.opResults(op)[0];
         const auto type = graph_.valueLogicalType(id);
         const auto& key = executionOwner(op);
-        if (type.shape.empty() || type.kind != grh::ValueType::Logic || !localView(id, key)) continue;
+        if (type.shape.empty() || type.kind != core::ValueType::Logic || !localView(id, key)) continue;
         ValueId source; int64_t offset = 0; bool valid = true;
         for (auto arg : graph_.opOperands(op)) {
-            while (localView(arg, key) && graph_.opKind(graph_.valueDef(arg)) == OperationKind::kAssign) {
+            while (localView(arg, key) && graph_.opKind(graph_.valueDef(arg)) == ::wolvrix::lib::dialect::grh::op::assign) {
                 const auto input = graph_.opOperands(graph_.valueDef(arg))[0];
                 if (graph_.valueLogicalType(input) != graph_.valueLogicalType(arg)) break;
                 arg = input;
@@ -1247,9 +1247,9 @@ void CpuStEmitContext::analyzeSnapshotViews() {
             const auto slice = graph_.valueDef(arg);
             const auto partType = graph_.valueLogicalType(arg);
             if (!localView(arg, key) || !partType.shape.empty() || partType != leafType(type) ||
-                graph_.opKind(slice) != OperationKind::kSliceStatic ||
-                sim::attribute<int64_t>(graph_, slice, "sliceStart").value_or(-1) != offset ||
-                sim::attribute<int64_t>(graph_, slice, "sliceEnd").value_or(-1) != offset + partType.width - 1) { valid = false; break; }
+                graph_.opKind(slice) != ::wolvrix::lib::dialect::grh::op::sliceStatic ||
+                ::wolvrix::lib::core::readAttribute<int64_t>(graph_, slice, "sliceStart").value_or(-1) != offset ||
+                ::wolvrix::lib::core::readAttribute<int64_t>(graph_, slice, "sliceEnd").value_or(-1) != offset + partType.width - 1) { valid = false; break; }
             const auto input = graph_.opOperands(slice)[0];
             if (!storage_.contains(input) || graph_.valueLogicalType(input) != type || (source && source != input)) { valid = false; break; }
             source = input; offset += partType.width;
@@ -1265,13 +1265,13 @@ void CpuStEmitContext::analyzeSnapshotViews() {
         ++rounds;
         changed = false;
         for (const auto op : graph_.operations()) {
-            if (graph_.opKind(op) != OperationKind::kAssign) continue;
+            if (graph_.opKind(op) != ::wolvrix::lib::dialect::grh::op::assign) continue;
             const auto id = graph_.opResults(op)[0]; const auto type = graph_.valueLogicalType(id);
             const auto& key = executionOwner(op);
             if (type.shape.empty() || snapshotViews_.contains(id) || !localView(id, key)) continue;
             auto value = graph_.opOperands(op)[0];
             while (graph_.valueShape(value).empty() && localView(value, key) &&
-                   graph_.opKind(graph_.valueDef(value)) == OperationKind::kAssign) {
+                   graph_.opKind(graph_.valueDef(value)) == ::wolvrix::lib::dialect::grh::op::assign) {
                 const auto input = graph_.opOperands(graph_.valueDef(value))[0];
                 if (scalarType(graph_.valueLogicalType(value)) != scalarType(type) ||
                     scalarType(graph_.valueLogicalType(input)) != scalarType(type)) break;
@@ -1288,10 +1288,10 @@ void CpuStEmitContext::analyzeSnapshotViews() {
 
 void CpuStEmitContext::analyzeLeafPlans() {
     phase("leaf-plans-start");
-    std::unordered_set<OperationId, grh::OperationIdHash> candidates;
+    std::unordered_set<OperationId, core::OperationIdHash> candidates;
     std::size_t scanned = 0, attempted = 0;
     const auto dataUse = [&](OperationId op, std::size_t index) {
-        return graph_.opKind(op) != OperationKind::kMux || index != 0;
+        return graph_.opKind(op) != ::wolvrix::lib::dialect::grh::op::mux || index != 0;
     };
     for (const auto root : graph_.operations()) {
         ++scanned;
@@ -1299,12 +1299,12 @@ void CpuStEmitContext::analyzeLeafPlans() {
             timing_.mark("leaf-plan-progress", {{"scanned", scanned}, {"attempted", attempted},
                 {"plans", leafPlans_.size()}, {"candidates", candidates.size()}});
         const auto kind = graph_.opKind(root);
-        if (kind != OperationKind::kAssign && kind != OperationKind::kConcat &&
-            kind != OperationKind::kReplicate && kind != OperationKind::kMux) continue;
+        if (kind != ::wolvrix::lib::dialect::grh::op::assign && kind != ::wolvrix::lib::dialect::grh::op::concat &&
+            kind != ::wolvrix::lib::dialect::grh::op::replicate && kind != ::wolvrix::lib::dialect::grh::op::mux) continue;
         const auto results = graph_.opResults(root);
         if (results.size() != 1 || identityElisions_.contains(root)) continue;
         const auto target = graph_.valueLogicalType(results[0]);
-        if (target.kind != grh::ValueType::Logic || target.shape.empty() ||
+        if (target.kind != core::ValueType::Logic || target.shape.empty() ||
             target.width <= 64 || target.leafWidth() > 64) continue;
         ++attempted;
         const auto& key = executionOwner(root);
@@ -1312,7 +1312,7 @@ void CpuStEmitContext::analyzeLeafPlans() {
             return type.kind == target.kind && type.domain == target.domain &&
                 type.width % target.leafWidth() == 0;
         };
-        std::unordered_set<OperationId, grh::OperationIdHash> followed;
+        std::unordered_set<OperationId, core::OperationIdHash> followed;
         std::size_t nodes = 0;
         std::function<std::optional<LeafPlan>(ValueId, std::size_t)> valuePlan;
         std::function<std::optional<LeafPlan>(OperationId, std::size_t)> operationPlan;
@@ -1322,15 +1322,15 @@ void CpuStEmitContext::analyzeLeafPlans() {
             const auto type = graph_.valueLogicalType(graph_.opResults(op)[0]);
             if (!compatible(type)) return {};
             const auto kind = graph_.opKind(op);
-            if (kind == OperationKind::kAssign) {
+            if (kind == ::wolvrix::lib::dialect::grh::op::assign) {
                 if (args.size() != 1 || graph_.valueWidth(args[0]) != type.width) return {};
                 return valuePlan(args[0], depth + 1);
             }
             LeafPlan plan; plan.width = type.width;
-            if (kind == OperationKind::kConstant) {
-                if (!args.empty() || type.domain != grh::LogicDomain::TwoState || type.width <= 64) return {};
+            if (kind == ::wolvrix::lib::dialect::grh::op::constant) {
+                if (!args.empty() || type.domain != core::LogicDomain::TwoState || type.width <= 64) return {};
                 plan.kind = LeafPlan::Kind::Constant; plan.source = graph_.opResults(op)[0];
-            } else if (kind == OperationKind::kConcat) {
+            } else if (kind == ::wolvrix::lib::dialect::grh::op::concat) {
                 plan.kind = LeafPlan::Kind::Concat;
                 int64_t width = 0;
                 // The last concat operand supplies the low array leaves.
@@ -1340,13 +1340,13 @@ void CpuStEmitContext::analyzeLeafPlans() {
                     width += input->width; plan.inputs.push_back(std::move(*input));
                 }
                 if (width != type.width || plan.inputs.empty()) return {};
-            } else if (kind == OperationKind::kReplicate) {
+            } else if (kind == ::wolvrix::lib::dialect::grh::op::replicate) {
                 if (args.size() != 1) return {};
                 auto input = valuePlan(args[0], depth + 1);
-                const auto count = sim::attribute<int64_t>(graph_, op, "rep").value_or(0);
+                const auto count = ::wolvrix::lib::core::readAttribute<int64_t>(graph_, op, "rep").value_or(0);
                 if (!input || count <= 0 || type.width / count != input->width || type.width % count) return {};
                 plan.kind = LeafPlan::Kind::Repeat; plan.inputs.push_back(std::move(*input));
-            } else if (kind == OperationKind::kMux) {
+            } else if (kind == ::wolvrix::lib::dialect::grh::op::mux) {
                 if (args.size() != 3 || graph_.valueWidth(args[1]) != type.width || graph_.valueWidth(args[2]) != type.width) return {};
                 auto yes = valuePlan(args[1], depth + 1), no = valuePlan(args[2], depth + 1);
                 if (!yes || !no) return {};
@@ -1384,7 +1384,7 @@ void CpuStEmitContext::analyzeLeafPlans() {
     // One target may expand a private scalar while another leaf width must
     // read its materialized value. Pin every terminal in the final plans,
     // including mux controls; a successful root alone is not use coverage.
-    std::unordered_set<OperationId, grh::OperationIdHash> materialized;
+    std::unordered_set<OperationId, core::OperationIdHash> materialized;
     const auto retain = [&](auto&& self, const LeafPlan& plan) -> void {
         if (plan.kind == LeafPlan::Kind::Source || plan.kind == LeafPlan::Kind::Mux)
             materialized.insert(graph_.valueDef(plan.source));
@@ -1398,7 +1398,7 @@ void CpuStEmitContext::analyzeLeafPlans() {
         bool blocked = false;
         std::vector<OperationId> waiting;
     };
-    std::unordered_map<OperationId, Coverage, grh::OperationIdHash> coverage;
+    std::unordered_map<OperationId, Coverage, core::OperationIdHash> coverage;
     coverage.reserve(candidates.size());
     for (const auto op : candidates) coverage.try_emplace(op);
     std::size_t pendingUses = 0, blocked = 0;
@@ -1515,7 +1515,7 @@ ValueId CpuStEmitContext::arrayView(ValueId value) const {
         if (!graph_.valueShape(value).empty()) return value;
         if (storage_.contains(value)) return {};
         const auto producer = graph_.valueDef(value);
-        if (!producer || graph_.opKind(producer) != OperationKind::kAssign) return {};
+        if (!producer || graph_.opKind(producer) != ::wolvrix::lib::dialect::grh::op::assign) return {};
         value = graph_.opOperands(producer)[0];
     }
 }
@@ -1528,7 +1528,7 @@ bool CpuStEmitContext::viewOnly(ValueId value) {
     if (!source) return false;
     const auto width = graph_.valueLogicalType(source).leafWidth();
     for (const auto& user : graph_.valueUsers(value)) {
-        if (graph_.opKind(user.operation) != OperationKind::kAssign) return false;
+        if (graph_.opKind(user.operation) != ::wolvrix::lib::dialect::grh::op::assign) return false;
         const auto target = graph_.opResults(user.operation)[0];
         const auto type = graph_.valueLogicalType(target);
         if (type.shape.empty() ? !viewOnly(target) : type.leafWidth() != width) return false;
@@ -1604,25 +1604,25 @@ void CpuStEmitContext::syncSmallBoundary(std::vector<Code>& code, ValueId id, co
 }
 bool CpuStEmitContext::operationIsElided(OperationId op) const {
     const auto kind = graph_.opKind(op);
-    if (sim::isWriter(kind) || kind == sim::kHistoryWrite || identityElisions_.contains(op) || leafElisions_.contains(op)) return true;
+    if (::wolvrix::lib::dialect::grhsim::isWriter(kind) || kind == ::wolvrix::lib::dialect::grhsim::op::historyWrite || identityElisions_.contains(op) || leafElisions_.contains(op)) return true;
     const auto results = graph_.opResults(op);
-    return kind == OperationKind::kAssign && results.size() == 1 && viewOnly_.at(results[0]);
+    return kind == ::wolvrix::lib::dialect::grh::op::assign && results.size() == 1 && viewOnly_.at(results[0]);
 }
 bool CpuStEmitContext::scalarPublication(ValueId id) const {
     if (!storage_.contains(id) || smallEnableOrdinal_.contains(id)) return false;
     const auto type = graph_.valueLogicalType(id);
-    return type.kind == grh::ValueType::Logic && type.domain == grh::LogicDomain::TwoState &&
+    return type.kind == core::ValueType::Logic && type.domain == core::LogicDomain::TwoState &&
         type.shape.empty() && type.width > 0 && type.width <= 64;
 }
 void CpuStEmitContext::beginPublications(std::vector<Code>& code, const std::vector<OperationId>& ops) {
     // An external call or string allocation can leave an owner before its
     // activation flush. Keep every publication in such owners immediate.
     for (const auto op : ops) {
-        if (grh::operationEffect(graph_, op) == grh::OpEffect::External) return;
+        if (core::operationEffect(graph_, op) == core::OpEffect::External) return;
         for (const auto value : graph_.opOperands(op))
-            if (graph_.valueLogicalType(value).kind == grh::ValueType::String) return;
+            if (graph_.valueLogicalType(value).kind == core::ValueType::String) return;
         for (const auto value : graph_.opResults(op))
-            if (graph_.valueLogicalType(value).kind == grh::ValueType::String) return;
+            if (graph_.valueLogicalType(value).kind == core::ValueType::String) return;
     }
     groupPublications_ = true;
     // Count actual publication sites, using the same elisions as operation().
@@ -1671,7 +1671,7 @@ void CpuStEmitContext::publish(std::vector<Code>& code, ValueId id, const std::s
         if (sinkSubscribers == sinkValueFanout_.end()) return;
         dirtySinkRuns(changed, sinkSubscribers->second.masks, sinkPublicationMaskSites_);
     };
-    if (owner_ == Key{"event"} && sim::isFire(graph_, id)) {
+    if (owner_ == Key{"event"} && ::wolvrix::lib::dialect::grhsim::isFire(graph_, id)) {
         if (sinkSubscribers != sinkValueFanout_.end())
             throw std::logic_error("CPU sink activity subscribed to an event pulse");
         if (!fanout_[id].empty()) pulsePublications_.insert(id);
@@ -1716,10 +1716,10 @@ std::string CpuStEmitContext::fireExpression(ValueId value) {
     const auto kind = graph_.opKind(producer);
     const auto args = graph_.opOperands(producer);
     std::string result;
-    if (kind == sim::kEdgeDetect) result = read(value);
-    else if (kind == OperationKind::kConstant) result = bits(attr(producer, "constValue"), 1, false).getRawPtr()[0] ? "true" : "false";
-    else if (kind == OperationKind::kAssign) result = fireExpression(args[0]);
-    else if (kind == OperationKind::kOr) result = "(" + fireExpression(args[0]) + " || " + fireExpression(args[1]) + ")";
+    if (kind == ::wolvrix::lib::dialect::grhsim::op::edgeDetect) result = read(value);
+    else if (kind == ::wolvrix::lib::dialect::grh::op::constant) result = bits(attr(producer, "constValue"), 1, false).getRawPtr()[0] ? "true" : "false";
+    else if (kind == ::wolvrix::lib::dialect::grh::op::assign) result = fireExpression(args[0]);
+    else if (kind == ::wolvrix::lib::dialect::grh::op::bitOr) result = "(" + fireExpression(args[0]) + " || " + fireExpression(args[1]) + ")";
     else throw std::invalid_argument("CPU fire has an invalid producer");
     fireExpressions_.emplace(value, result);
     return result;
@@ -1745,7 +1745,7 @@ std::string CpuStEmitContext::packed(ValueId id, std::vector<Code>& code, bool a
     const auto type = graph_.valueLogicalType(id);
     if (type.shape.empty()) return addressable ? read(id) : readSource(id);
     const auto producer = graph_.valueDef(id);
-    if (!addressable && type.kind == grh::ValueType::Logic && producer && graph_.opKind(producer) == OperationKind::kConstant) {
+    if (!addressable && type.kind == core::ValueType::Logic && producer && graph_.opKind(producer) == ::wolvrix::lib::dialect::grh::op::constant) {
         auto packedType = scalarType(type); packedType.isSigned = false;
         // Constants are immutable; concatenating their cleaned leaf patterns
         // is their original normalized bit pattern, with no signed host cast.
@@ -1771,7 +1771,7 @@ void CpuStEmitContext::unpack(std::vector<Code>& code, const std::string& destin
         code.push_back(Code::line("std::memcpy(&(" + destination + "), &(" + scalar + "), " + std::to_string(type.width / 8) + ");"));
         return;
     }
-    if (type.kind == grh::ValueType::Logic && type.domain == grh::LogicDomain::TwoState &&
+    if (type.kind == core::ValueType::Logic && type.domain == core::LogicDomain::TwoState &&
         !type.isSigned && type.leafWidth() == 1 && type.width > 64 && sourceWidth >= type.width) {
         // Keep the scalar reference in the loop so chunk liveness preserves
         // its lifetime when the loop moves to a helper.
@@ -1825,10 +1825,10 @@ std::string CpuStEmitContext::expression(OperationId op, ValueId result, std::ve
     };
     const auto t = [&](std::size_t i) { return scalarType(graph_.valueLogicalType(args[i])); };
     const auto c = [&](std::size_t i) { return convert(a(i), t(i), type); };
-    const auto number = [&](std::string_view name) { return sim::attribute<int64_t>(graph_, op, name).value(); };
+    const auto number = [&](std::string_view name) { return ::wolvrix::lib::core::readAttribute<int64_t>(graph_, op, name).value(); };
     const auto staticSlice = [&](ValueId value, int64_t offset, int64_t width) -> std::optional<std::string> {
         const auto sourceType = graph_.valueLogicalType(value);
-        if (sourceType.kind != grh::ValueType::Logic || offset < 0 || width <= 0 ||
+        if (sourceType.kind != core::ValueType::Logic || offset < 0 || width <= 0 ||
             width > sourceType.width || offset > sourceType.width - width) return std::nullopt;
         const auto leaf = leafType(sourceType);
         const auto start = sourceType.shape.empty() ? offset : offset % leaf.width;
@@ -1870,45 +1870,45 @@ std::string CpuStEmitContext::expression(OperationId op, ValueId result, std::ve
         return clean(pieces.front(), target);
     };
     static const std::map<OperationKind, std::string> binary{
-        {OperationKind::kAdd, "+"}, {OperationKind::kSub, "-"}, {OperationKind::kMul, "*"},
-        {OperationKind::kAnd, "&"}, {OperationKind::kOr, "|"}, {OperationKind::kXor, "^"},
-        {OperationKind::kLogicAnd, "&&"}, {OperationKind::kLogicOr, "||"}
+        {::wolvrix::lib::dialect::grh::op::add, "+"}, {::wolvrix::lib::dialect::grh::op::sub, "-"}, {::wolvrix::lib::dialect::grh::op::mul, "*"},
+        {::wolvrix::lib::dialect::grh::op::bitAnd, "&"}, {::wolvrix::lib::dialect::grh::op::bitOr, "|"}, {::wolvrix::lib::dialect::grh::op::bitXor, "^"},
+        {::wolvrix::lib::dialect::grh::op::logicAnd, "&&"}, {::wolvrix::lib::dialect::grh::op::logicOr, "||"}
     };
     if (const auto found = binary.find(kind); found != binary.end()) {
-        if (type.kind == grh::ValueType::Real) {
-            if (kind != OperationKind::kAdd && kind != OperationKind::kSub && kind != OperationKind::kMul)
+        if (type.kind == core::ValueType::Real) {
+            if (kind != ::wolvrix::lib::dialect::grh::op::add && kind != ::wolvrix::lib::dialect::grh::op::sub && kind != ::wolvrix::lib::dialect::grh::op::mul)
                 throw std::invalid_argument("Unsupported CPU Real operation");
             return "(" + a(0) + found->second + a(1) + ")";
         }
-        const bool logical = kind == OperationKind::kLogicAnd || kind == OperationKind::kLogicOr;
+        const bool logical = kind == ::wolvrix::lib::dialect::grh::op::logicAnd || kind == ::wolvrix::lib::dialect::grh::op::logicOr;
         // Promote narrow operands before arithmetic to avoid signed C++ integer
         // promotion and keep unsigned overflow at the semantic result width.
         const auto lhs = logical ? a(0) : "static_cast<" + unsignedType(std::max(type.width, 64)) + ">(" + c(0) + ")";
         const auto rhs = logical ? a(1) : "static_cast<" + unsignedType(std::max(type.width, 64)) + ">(" + c(1) + ")";
         return "(" + lhs + found->second + rhs + ")";
     }
-    if (kind == OperationKind::kNot || kind == OperationKind::kLogicNot) return "(" + std::string(kind == OperationKind::kNot ? "~" : "!") + a(0) + ")";
-    if (kind == OperationKind::kXnor) return "~(" + c(0) + "^" + c(1) + ")";
+    if (kind == ::wolvrix::lib::dialect::grh::op::bitNot || kind == ::wolvrix::lib::dialect::grh::op::logicNot) return "(" + std::string(kind == ::wolvrix::lib::dialect::grh::op::bitNot ? "~" : "!") + a(0) + ")";
+    if (kind == ::wolvrix::lib::dialect::grh::op::bitXnor) return "~(" + c(0) + "^" + c(1) + ")";
     const auto select = [&](const std::string& condition, const std::string& yes, const std::string& no) {
-        if (type.kind == grh::ValueType::Logic && type.width <= 64 && graph_.valueShape(result).empty())
+        if (type.kind == core::ValueType::Logic && type.width <= 64 && graph_.valueShape(result).empty())
             return "numeric_select(" + condition + ", " + yes + ", " + no + ")";
         return "(" + condition + " ? " + yes + " : " + no + ")";
     };
-    if (kind == OperationKind::kMux) return select(a(0), c(1), c(2));
-    if (kind == sim::kBitSelect) return "((" + c(0) + "&" + c(1) + ")|(~" + c(0) + "&" + c(2) + "))";
-    if (kind == sim::kPrioritySelect) {
+    if (kind == ::wolvrix::lib::dialect::grh::op::mux) return select(a(0), c(1), c(2));
+    if (kind == ::wolvrix::lib::dialect::grhsim::op::bitSelect) return "((" + c(0) + "&" + c(1) + ")|(~" + c(0) + "&" + c(2) + "))";
+    if (kind == ::wolvrix::lib::dialect::grhsim::op::prioritySelect) {
         const auto count = (args.size() - 1) / 2;
         std::string text = c(args.size() - 1);
         for (std::size_t i = count; i-- > 0;) text = select(a(i), c(count + i), text);
         return text;
     }
     static const std::map<OperationKind, std::string> compare{
-        {OperationKind::kEq, "=="}, {OperationKind::kNe, "!="}, {OperationKind::kCaseEq, "=="},
-        {OperationKind::kCaseNe, "!="}, {OperationKind::kWildcardEq, "=="}, {OperationKind::kWildcardNe, "!="},
-        {OperationKind::kLt, "<"}, {OperationKind::kLe, "<="}, {OperationKind::kGt, ">"}, {OperationKind::kGe, ">="}
+        {::wolvrix::lib::dialect::grh::op::eq, "=="}, {::wolvrix::lib::dialect::grh::op::ne, "!="}, {::wolvrix::lib::dialect::grh::op::caseEq, "=="},
+        {::wolvrix::lib::dialect::grh::op::caseNe, "!="}, {::wolvrix::lib::dialect::grh::op::wildcardEq, "=="}, {::wolvrix::lib::dialect::grh::op::wildcardNe, "!="},
+        {::wolvrix::lib::dialect::grh::op::lt, "<"}, {::wolvrix::lib::dialect::grh::op::le, "<="}, {::wolvrix::lib::dialect::grh::op::gt, ">"}, {::wolvrix::lib::dialect::grh::op::ge, ">="}
     };
     if (const auto found = compare.find(kind); found != compare.end()) {
-        if (t(0).kind != grh::ValueType::Logic) return "(" + a(0) + found->second + a(1) + ")";
+        if (t(0).kind != core::ValueType::Logic) return "(" + a(0) + found->second + a(1) + ")";
         const auto width = std::max(t(0).width, t(1).width);
         auto target = t(0); target.width = width; target.isSigned = t(0).isSigned && t(1).isSigned;
         const auto extend = [&](std::size_t i) {
@@ -1917,29 +1917,29 @@ std::string CpuStEmitContext::expression(OperationId op, ValueId result, std::ve
         };
         return "(" + extend(0) + found->second + extend(1) + ")";
     }
-    if (kind == OperationKind::kDiv || kind == OperationKind::kMod) {
-        if (type.kind == grh::ValueType::Real) return "(" + a(0) + (kind == OperationKind::kDiv ? "/" : "%") + a(1) + ")";
+    if (kind == ::wolvrix::lib::dialect::grh::op::div || kind == ::wolvrix::lib::dialect::grh::op::mod) {
+        if (type.kind == core::ValueType::Real) return "(" + a(0) + (kind == ::wolvrix::lib::dialect::grh::op::div ? "/" : "%") + a(1) + ")";
         const auto lhs = "static_cast<" + unsignedType(std::max(type.width, 64)) + ">(" + c(0) + ")";
         const auto rhs = "static_cast<" + unsignedType(std::max(type.width, 64)) + ">(" + c(1) + ")";
         if (!t(0).isSigned || !t(1).isSigned)
-            return "(" + rhs + " == 0 ? 0 : " + lhs + (kind == OperationKind::kDiv ? "/" : "%") + rhs + ")";
+            return "(" + rhs + " == 0 ? 0 : " + lhs + (kind == ::wolvrix::lib::dialect::grh::op::div ? "/" : "%") + rhs + ")";
         const auto negativeLhs = "(" + signedValue(c(0), type.width) + "<0)";
         const auto negativeRhs = "(" + signedValue(c(1), type.width) + "<0)";
         const auto magnitudeLhs = "(" + negativeLhs + " ? ((0-" + lhs + ")&" + mask(type.width) + ") : " + lhs + ")";
         const auto magnitudeRhs = "(" + negativeRhs + " ? ((0-" + rhs + ")&" + mask(type.width) + ") : " + rhs + ")";
-        const auto magnitude = "(" + magnitudeLhs + (kind == OperationKind::kDiv ? "/" : "%") + magnitudeRhs + ")";
-        const auto negative = kind == OperationKind::kDiv ? "(" + negativeLhs + "!=" + negativeRhs + ")" : negativeLhs;
+        const auto magnitude = "(" + magnitudeLhs + (kind == ::wolvrix::lib::dialect::grh::op::div ? "/" : "%") + magnitudeRhs + ")";
+        const auto negative = kind == ::wolvrix::lib::dialect::grh::op::div ? "(" + negativeLhs + "!=" + negativeRhs + ")" : negativeLhs;
         return "(" + rhs + " == 0 ? 0 : (" + negative + " ? 0-" + magnitude + " : " + magnitude + "))";
     }
-    if (kind == OperationKind::kShl || kind == OperationKind::kLShr || kind == OperationKind::kAShr) {
+    if (kind == ::wolvrix::lib::dialect::grh::op::shl || kind == ::wolvrix::lib::dialect::grh::op::lShr || kind == ::wolvrix::lib::dialect::grh::op::aShr) {
         const auto amount = "static_cast<" + unsignedType(t(1).width) + ">(" + a(1) + ")";
         const auto source = a(0);
         const auto converted = convert(source, t(0), type);
-        const auto shifted = kind == OperationKind::kAShr ? signedValue(converted, type.width) :
+        const auto shifted = kind == ::wolvrix::lib::dialect::grh::op::aShr ? signedValue(converted, type.width) :
             "static_cast<" + unsignedType(std::max(type.width, 64)) + ">(" + converted + ")";
-        const auto overflow = kind == OperationKind::kAShr ? "(" + shifted + "<0 ? " + mask(type.width) + " : 0)" : "0";
+        const auto overflow = kind == ::wolvrix::lib::dialect::grh::op::aShr ? "(" + shifted + "<0 ? " + mask(type.width) + " : 0)" : "0";
         auto guardWidth = type.width;
-        if (kind == OperationKind::kLShr && !type.isSigned && type.width < 64) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::lShr && !type.isSigned && type.width < 64) {
             const auto literal = constantSources_.find(args[0]);
             // A zero-extended constant naturally shifts to zero at its logical
             // width. Guard the uint64 container instead: Clang 22 can fail
@@ -1947,26 +1947,26 @@ std::string CpuStEmitContext::expression(OperationId op, ValueId result, std::ve
             if (literal != constantSources_.end() && source == literal->second) guardWidth = 64;
         }
         return "(" + amount + ">=" + std::to_string(guardWidth) + " ? " + overflow + " : (" + shifted +
-            (kind == OperationKind::kShl ? " << " : " >> ") + "static_cast<std::size_t>(" + amount + ")))";
+            (kind == ::wolvrix::lib::dialect::grh::op::shl ? " << " : " >> ") + "static_cast<std::size_t>(" + amount + ")))";
     }
-    if (kind >= OperationKind::kReduceAnd && kind <= OperationKind::kReduceXnor) {
+    if (kind >= ::wolvrix::lib::dialect::grh::op::reduceAnd && kind <= ::wolvrix::lib::dialect::grh::op::reduceXnor) {
         const auto raw = a(0); const auto width = t(0).width;
-        if (kind == OperationKind::kReduceAnd || kind == OperationKind::kReduceNand)
-            return "(" + raw + (kind == OperationKind::kReduceAnd ? "==" : "!=") + mask(width) + ")";
-        if (kind == OperationKind::kReduceOr || kind == OperationKind::kReduceNor)
-            return "(" + raw + (kind == OperationKind::kReduceOr ? "!=0)" : "==0)");
+        if (kind == ::wolvrix::lib::dialect::grh::op::reduceAnd || kind == ::wolvrix::lib::dialect::grh::op::reduceNand)
+            return "(" + raw + (kind == ::wolvrix::lib::dialect::grh::op::reduceAnd ? "==" : "!=") + mask(width) + ")";
+        if (kind == ::wolvrix::lib::dialect::grh::op::reduceOr || kind == ::wolvrix::lib::dialect::grh::op::reduceNor)
+            return "(" + raw + (kind == ::wolvrix::lib::dialect::grh::op::reduceOr ? "!=0)" : "==0)");
         std::string parity = "__builtin_parityll(static_cast<std::uint64_t>(" + raw + "))";
         for (int64_t shift = 64; shift < width; shift += 64)
             parity = "(" + parity + "^__builtin_parityll(static_cast<std::uint64_t>((" + raw + ")>>" + std::to_string(shift) + ")))";
-        return kind == OperationKind::kReduceXor ? parity : "!(" + parity + ")";
+        return kind == ::wolvrix::lib::dialect::grh::op::reduceXor ? parity : "!(" + parity + ")";
     }
-    if (kind == OperationKind::kConcat || kind == OperationKind::kReplicate) {
-        if (kind == OperationKind::kReplicate && t(0).width == 1) return "(0-static_cast<" + unsignedType(std::max(type.width, 64)) + ">(" + a(0) + "))";
-        const auto count = kind == OperationKind::kConcat ? args.size() : std::size_t(number("rep"));
+    if (kind == ::wolvrix::lib::dialect::grh::op::concat || kind == ::wolvrix::lib::dialect::grh::op::replicate) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::replicate && t(0).width == 1) return "(0-static_cast<" + unsignedType(std::max(type.width, 64)) + ">(" + a(0) + "))";
+        const auto count = kind == ::wolvrix::lib::dialect::grh::op::concat ? args.size() : std::size_t(number("rep"));
         std::vector<std::pair<std::string, int64_t>> terms;
         terms.reserve(count);
         for (std::size_t i = 0; i < count; ++i) {
-            const auto index = kind == OperationKind::kConcat ? i : 0;
+            const auto index = kind == ::wolvrix::lib::dialect::grh::op::concat ? i : 0;
             terms.emplace_back("static_cast<" + unsignedType(type.width) + ">(" + a(index) + ")", t(index).width);
         }
         // Keep native wide expressions, but bound parser/AST depth for large
@@ -1985,13 +1985,13 @@ std::string CpuStEmitContext::expression(OperationId op, ValueId result, std::ve
         }
         return terms.empty() ? "((" + unsignedType(type.width) + ")0)" : std::move(terms[0].first);
     }
-    if (kind == OperationKind::kSliceStatic || kind == OperationKind::kSliceDynamic) {
-        if (kind == OperationKind::kSliceStatic && !graph_.valueLogicalType(args[0]).shape.empty())
+    if (kind == ::wolvrix::lib::dialect::grh::op::sliceStatic || kind == ::wolvrix::lib::dialect::grh::op::sliceDynamic) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::sliceStatic && !graph_.valueLogicalType(args[0]).shape.empty())
             if (const auto selected = staticSlice(args[0], number("sliceStart"), type.width)) return *selected;
-        const auto offset = kind == OperationKind::kSliceStatic ? std::to_string(number("sliceStart")) :
+        const auto offset = kind == ::wolvrix::lib::dialect::grh::op::sliceStatic ? std::to_string(number("sliceStart")) :
             "static_cast<" + unsignedType(t(1).width) + ">(" + a(1) + ")";
         const auto sourceType = graph_.valueLogicalType(args[0]);
-        if (kind == OperationKind::kSliceDynamic && !sourceType.shape.empty() && type.width == 1) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::sliceDynamic && !sourceType.shape.empty() && type.width == 1) {
             const auto leaf = leafType(sourceType);
             const auto index = "static_cast<std::size_t>(" + offset + ")";
             const auto source = row(readSource(args[0]), sourceType.shape, "(" + index + " / " + std::to_string(leaf.width) + ")");
@@ -2010,10 +2010,10 @@ std::string CpuStEmitContext::expression(OperationId op, ValueId result, std::ve
             "(static_cast<" + unsignedType(container) + ">(" + source + ") >> static_cast<std::size_t>(" + offset + "))";
         return "((" + offset + ") >= " + std::to_string(container) + " ? 0 : " + shifted + ")";
     }
-    if (kind == sim::kMaskedOr) {
+    if (kind == ::wolvrix::lib::dialect::grhsim::op::maskedOr) {
         const auto accumulator = temporary(unsignedType(type.width), "packed_bits");
         code.push_back(Code::line(accumulator + " = 0;"));
-        if (const auto views = sim::attribute<std::vector<int64_t>>(graph_, op, "views")) {
+        if (const auto views = ::wolvrix::lib::core::readAttribute<std::vector<int64_t>>(graph_, op, "views")) {
             for (std::size_t i = 0; i < views->size(); i += 4) {
                 const auto control = staticSlice(args[(*views)[i]], (*views)[i + 1], 1).value();
                 const auto selected = staticSlice(args[(*views)[i + 2]], (*views)[i + 3], type.width);
@@ -2034,18 +2034,18 @@ std::string CpuStEmitContext::expression(OperationId op, ValueId result, std::ve
         }
         return accumulator;
     }
-    throw std::invalid_argument("CPU operation is not implemented: " + std::string(grh::toString(kind)) + " at " + std::string(graph_.getOperation(op).symbolText()));
+    throw std::invalid_argument("CPU operation is not implemented: " + std::string(core::toString(kind)) + " at " + std::string(graph_.getOperation(op).symbolText()));
 }
 
 bool CpuStEmitContext::privateScalarMux(OperationId op) const {
-    if (graph_.opKind(op) != OperationKind::kMux ||
-        grh::operationEffect(graph_, op) != grh::OpEffect::Pure ||
+    if (graph_.opKind(op) != ::wolvrix::lib::dialect::grh::op::mux ||
+        core::operationEffect(graph_, op) != core::OpEffect::Pure ||
         operationIsElided(op) || leafPlans_.contains(op)) return false;
     const auto args = graph_.opOperands(op), results = graph_.opResults(op);
     if (args.size() != 3 || results.size() != 1) return false;
     const auto scalar = [&](ValueId value) {
         const auto type = graph_.valueLogicalType(value);
-        return type.kind == grh::ValueType::Logic && type.domain == grh::LogicDomain::TwoState &&
+        return type.kind == core::ValueType::Logic && type.domain == core::LogicDomain::TwoState &&
             type.shape.empty() && type.width > 0 && type.width <= 64;
     };
     const auto result = results[0];
@@ -2062,8 +2062,8 @@ void CpuStEmitContext::privateMuxRegion(std::vector<Code>& code, const std::vect
     // payload Demand. Values remain private; all writer applications follow it.
     ++privateMuxRegions_;
     struct Cost { std::size_t nodes = 1, depth = 1; };
-    std::unordered_map<OperationId, Cost, grh::OperationIdHash> costs;
-    std::unordered_set<OperationId, grh::OperationIdHash> deferred;
+    std::unordered_map<OperationId, Cost, core::OperationIdHash> costs;
+    std::unordered_set<OperationId, core::OperationIdHash> deferred;
     for (const auto op : ops) {
         Cost cost;
         const auto args = graph_.opOperands(op);
@@ -2084,8 +2084,8 @@ void CpuStEmitContext::privateMuxRegion(std::vector<Code>& code, const std::vect
         costs.emplace(op, cost);
     }
     MuxSources sources;
-    std::unordered_map<ValueId, Cost, grh::ValueIdHash> sourceCosts;
-    std::unordered_map<ValueId, std::vector<std::string>, grh::ValueIdHash> origins;
+    std::unordered_map<ValueId, Cost, core::ValueIdHash> sourceCosts;
+    std::unordered_map<ValueId, std::vector<std::string>, core::ValueIdHash> origins;
     for (const auto op : ops) {
         const auto args = graph_.opOperands(op);
         const auto result = graph_.opResults(op)[0];
@@ -2152,8 +2152,8 @@ void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op, const 
     const auto args = graph_.opOperands(op), results = graph_.opResults(op);
     if (operationIsElided(op)) return;
     countOperation(code, op);
-    if (kind == sim::kSystemTask) { task(code, op); return; }
-    if (kind == sim::kDpiCall) { dpi(code, op); return; }
+    if (kind == ::wolvrix::lib::dialect::grhsim::op::systemTask) { task(code, op); return; }
+    if (kind == ::wolvrix::lib::dialect::grhsim::op::dpiCall) { dpi(code, op); return; }
     if (results.size() != 1) throw std::invalid_argument("CPU expects one result for compute/read operation");
     const auto id = results[0]; const auto type = graph_.valueLogicalType(id);
     if (const auto source = constantStrings_.find(id); source != constantStrings_.end()) {
@@ -2166,9 +2166,9 @@ void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op, const 
     const auto destination = storage_.contains(id) ? temporary(cppType(type), "computed", id) : read(id);
     if (const auto plan = leafPlans_.find(op); plan != leafPlans_.end()) {
         emitLeaves(code, destination, type, plan->second);
-    } else if (kind == OperationKind::kConstant) {
-        if (type.kind == grh::ValueType::String) code.push_back(Code::line(destination + " = " + quote(attr(op, "constValue")) + ";"));
-        else if (type.kind == grh::ValueType::Real) {
+    } else if (kind == ::wolvrix::lib::dialect::grh::op::constant) {
+        if (type.kind == core::ValueType::String) code.push_back(Code::line(destination + " = " + quote(attr(op, "constValue")) + ";"));
+        else if (type.kind == core::ValueType::Real) {
                 const auto raw = graph_.getOperation(op).attr("constValue");
             const auto text = std::holds_alternative<double>(*raw) ? std::to_string(std::get<double>(*raw)) : std::get<std::string>(*raw);
             code.push_back(Code::line(destination + " = " + text + ";"));
@@ -2181,14 +2181,14 @@ void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op, const 
                     code.push_back(Code::line(row(destination, type.shape, std::to_string(i)) + " = " + literal(value.slice((i + 1) * element.width - 1, i * element.width), element) + ";"));
             }
         }
-    } else if (kind == OperationKind::kAssign) {
+    } else if (kind == ::wolvrix::lib::dialect::grh::op::assign) {
         const auto view = type.shape.empty() ? ValueId{} : arrayView(args[0]);
         const auto source = view && graph_.valueLogicalType(view).leafWidth() == type.leafWidth() ? view : args[0];
         // Packed array copies may take the source address for memcpy.
         // Keep their physical scalar source instead of an rvalue literal.
         copy(code, destination, type, type.shape.empty() ? readSource(source) : read(source), graph_.valueLogicalType(source));
     }
-    else if (kind == OperationKind::kArrayCreate) {
+    else if (kind == ::wolvrix::lib::dialect::grh::op::arrayCreate) {
         int64_t first = 0;
         for (const auto arg : args) {
             const auto sourceType = graph_.valueLogicalType(arg);
@@ -2200,9 +2200,9 @@ void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op, const 
                     convert(sourceType.shape.empty() ? source : row(source, sourceType.shape, i), leafType(sourceType), leafType(type)) + ";")
             })); first += rows;
         }
-    } else if (kind == OperationKind::kRegisterReadPort || kind == OperationKind::kRegisterReadArrayPort || kind == OperationKind::kLatchReadPort) {
-        const auto state = graph_.findOperation(attr(op, kind == OperationKind::kLatchReadPort ? "latchSymbol" : "regSymbol"));
-        auto sourceType = grh::stateLogicalType(graph_, state);
+    } else if (kind == ::wolvrix::lib::dialect::grh::op::registerReadPort || kind == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort || kind == ::wolvrix::lib::dialect::grh::op::latchReadPort) {
+        const auto state = graph_.findOperation(attr(op, kind == ::wolvrix::lib::dialect::grh::op::latchReadPort ? "latchSymbol" : "regSymbol"));
+        auto sourceType = dialect::grh::stateLogicalType(graph_, state);
         std::string source = stateRef(state), condition = "true";
         for (std::size_t i = 0; i < args.size(); ++i) {
             const auto index = "static_cast<" + unsignedType(graph_.valueWidth(args[i])) + ">(" + readSource(args[i]) + ")";
@@ -2216,7 +2216,7 @@ void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op, const 
             std::vector<Code> valid; copy(valid, destination, type, source, sourceType);
             code.push_back(Code::block("if (" + condition + ")", std::move(valid)));
         } else copy(code, destination, type, source, sourceType);
-    } else if (kind == OperationKind::kSliceArray) {
+    } else if (kind == ::wolvrix::lib::dialect::grh::op::sliceArray) {
         const auto sourceType = graph_.valueLogicalType(args[0]);
         int64_t blocks = 1;
         for (std::size_t i = 1; i < args.size(); ++i) blocks *= sourceType.shape[i - 1];
@@ -2238,13 +2238,13 @@ void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op, const 
             }));
         }
         code.push_back(Code::block("if (" + index + " < " + std::to_string(blocks) + ")", std::move(valid)));
-    } else if (kind == sim::kEdgeDetect) {
+    } else if (kind == ::wolvrix::lib::dialect::grhsim::op::edgeDetect) {
         const auto previous = fieldRef("prevEventStore", name(op)), current = read(args[0]);
         const auto mode = attr(op, "edge");
         const auto text = mode == "posedge" ? "(!" + previous + " && " + current + ")" : mode == "negedge" ? "(" + previous + " && !" + current + ")" : "(" + previous + " != " + current + ")";
         code.push_back(Code::line(destination + " = " + text + ";"));
         code.push_back(Code::line(previous + " = " + current + ";"));
-    } else if (kind == sim::kSystemFunction) {
+    } else if (kind == ::wolvrix::lib::dialect::grhsim::op::systemFunction) {
         const auto name = attr(op, "name");
         if (name != "random" || !args.empty() || type.width > 32 || !type.shape.empty())
             throw std::invalid_argument("CPU system function is not implemented: " + name);
@@ -2275,16 +2275,16 @@ void CpuStEmitContext::writer(std::vector<Code>& code, OperationId op, bool comm
     countOperation(code, op, commit ? "writer-commit" : "writer-sample");
     const auto kind = graph_.opKind(op);
     const auto args = graph_.opOperands(op);
-    const auto state = sim::writerTarget(graph_, op);
-    const auto type = grh::stateLogicalType(graph_, state);
-    const bool latch = kind == sim::kLatchWrite;
-    const bool masked = latch || kind == sim::kWriteMask || kind == sim::kWriteArrayMask;
-    const bool indexed = kind == sim::kWriteArray || kind == sim::kWriteArrayMask;
+    const auto state = ::wolvrix::lib::dialect::grhsim::writerTarget(graph_, op);
+    const auto type = dialect::grh::stateLogicalType(graph_, state);
+    const bool latch = kind == ::wolvrix::lib::dialect::grhsim::op::latchWrite;
+    const bool masked = latch || kind == ::wolvrix::lib::dialect::grhsim::op::writeMask || kind == ::wolvrix::lib::dialect::grhsim::op::writeArrayMask;
+    const bool indexed = kind == ::wolvrix::lib::dialect::grhsim::op::writeArray || kind == ::wolvrix::lib::dialect::grhsim::op::writeArrayMask;
     const auto dataIndex = args.size() - (masked ? 2 : 1);
     const auto indexCount = indexed ? dataIndex - 2 : 0;
     const auto dataType = graph_.valueLogicalType(args[dataIndex]);
     const bool wholeArray = !type.shape.empty() && !indexed && !masked &&
-        (kind == sim::kWrite || kind == sim::kFill) && dataType == type;
+        (kind == ::wolvrix::lib::dialect::grhsim::op::write || kind == ::wolvrix::lib::dialect::grhsim::op::fill) && dataType == type;
     const bool inPlace = large(state);
     if (freshFire && (inPlace || commit || latch))
         throw std::logic_error("Fresh writer fire requires an eligible clocked small run");
@@ -2382,7 +2382,7 @@ void CpuStEmitContext::writer(std::vector<Code>& code, OperationId op, bool comm
         if (count == 1) return clean(sourceType.shape.empty() ? source : packedSource, element);
         return clean("(" + (sourceType.shape.empty() ? source : packedSource) + ") >> (" + i + " * " + std::to_string(element.width) + ")", element);
     };
-    const bool broadcast = kind == sim::kFill && dataType.width == type.leafWidth();
+    const bool broadcast = kind == ::wolvrix::lib::dialect::grhsim::op::fill && dataType.width == type.leafWidth();
     const auto payload = elementFrom(data, dataType, dataPacked, broadcast);
     const auto changed = temporary(cppType(element), "previous_leaf");
     const auto replacement = masked ? clean("(" + destination + " & ~" + elementFrom(maskData, maskType, packedMask, false) + ") | (" + payload + " & " + elementFrom(maskData, maskType, packedMask, false) + ")", element) : payload;
@@ -2400,7 +2400,7 @@ void CpuStEmitContext::writer(std::vector<Code>& code, OperationId op, bool comm
             write.push_back(Code::block("if (" + changed + " != " + destination + ")", std::move(changedWrite)));
         }
     } else if (freshFire && count == 1 && type.shape.empty() &&
-               type.kind == grh::ValueType::Logic && type.domain == grh::LogicDomain::TwoState &&
+               type.kind == core::ValueType::Logic && type.domain == core::LogicDomain::TwoState &&
                type.width > 0 && type.width <= 64) {
         // Compare against the preceding writer's pending value before storing.
         // Zero masks retain already dirty bits; every notification stays here.
@@ -2425,13 +2425,13 @@ void CpuStEmitContext::writer(std::vector<Code>& code, OperationId op, bool comm
 
 void CpuStEmitContext::dpi(std::vector<Code>& code, OperationId op) {
     const auto imported = graph_.findOperation(attr(op, "targetImportSymbol"));
-    const auto directions = sim::attribute<std::vector<std::string>>(graph_, imported, "argsDirection").value();
-    const auto widths = sim::attribute<std::vector<int64_t>>(graph_, imported, "argsWidth").value();
-    const auto signs = sim::attribute<std::vector<bool>>(graph_, imported, "argsSigned").value();
-    const auto kinds = sim::attribute<std::vector<std::string>>(graph_, imported, "argsType").value_or(std::vector<std::string>(directions.size(), "logic"));
+    const auto directions = ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph_, imported, "argsDirection").value();
+    const auto widths = ::wolvrix::lib::core::readAttribute<std::vector<int64_t>>(graph_, imported, "argsWidth").value();
+    const auto signs = ::wolvrix::lib::core::readAttribute<std::vector<bool>>(graph_, imported, "argsSigned").value();
+    const auto kinds = ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph_, imported, "argsType").value_or(std::vector<std::string>(directions.size(), "logic"));
     const auto args = graph_.opOperands(op), results = graph_.opResults(op);
-    const bool returned = sim::attribute<bool>(graph_, imported, "hasReturn").value_or(false);
-    const auto dpiType = [](const LogicalType& type) { return type.kind == grh::ValueType::Logic && type.width == 1 ? "std::uint8_t" : cppType(type); };
+    const bool returned = ::wolvrix::lib::core::readAttribute<bool>(graph_, imported, "hasReturn").value_or(false);
+    const auto dpiType = [](const LogicalType& type) { return type.kind == core::ValueType::Logic && type.width == 1 ? "std::uint8_t" : cppType(type); };
     const auto symbol = identifier(graph_.getOperation(imported).symbolText());
     std::string declaration = "extern \"C\" " + (returned ? dpiType(graph_.valueLogicalType(results[0])) : "void") + " " + symbol + "(";
     std::string call = "::" + symbol + "(";
@@ -2442,12 +2442,12 @@ void CpuStEmitContext::dpi(std::vector<Code>& code, OperationId op) {
     std::vector<std::pair<ValueId, std::string>> produced;
     for (std::size_t i = 0; i < directions.size(); ++i) {
         if (i) { declaration += ","; call += ","; }
-        LogicalType target{*sim::parseDpiValueType(kinds[i]), int32_t(widths[i]), signs[i], grh::LogicDomain::TwoState, {}};
+        LogicalType target{*::wolvrix::lib::dialect::grhsim::parseDpiValueType(kinds[i]), int32_t(widths[i]), signs[i], core::LogicDomain::TwoState, {}};
         const auto base = dpiType(target);
         if (directions[i] == "input") {
-            declaration += target.kind == grh::ValueType::String ? "const char*" : target.width > 64 && target.kind == grh::ValueType::Logic ? "const " + base + "&" : base;
+            declaration += target.kind == core::ValueType::String ? "const char*" : target.width > 64 && target.kind == core::ValueType::Logic ? "const " + base + "&" : base;
             const auto source = args[input++];
-            if (target.kind == grh::ValueType::String) call += "(" + readSource(source) + ").c_str()";
+            if (target.kind == core::ValueType::String) call += "(" + readSource(source) + ").c_str()";
             else {
                 const auto argument = temporary(base, "dpi_argument");
                 body.push_back(Code::line(argument + " = " + convert(readSource(source), graph_.valueLogicalType(source), target) + ";"));
@@ -2457,7 +2457,7 @@ void CpuStEmitContext::dpi(std::vector<Code>& code, OperationId op) {
             declaration += base + "*";
             const auto argument = temporary(base, "dpi_argument");
             const auto initial = directions[i] == "inout" ? convert(readSource(args[inoutInput]), graph_.valueLogicalType(args[inoutInput]), target) :
-                target.kind == grh::ValueType::String ? "std::string{}" : "0";
+                target.kind == core::ValueType::String ? "std::string{}" : "0";
             body.push_back(Code::line(argument + " = " + initial + ";"));
             if (directions[i] == "inout") ++inoutInput;
             produced.emplace_back(results[directions[i] == "output" ? output++ : inoutOutput++], argument);
@@ -2490,7 +2490,7 @@ void CpuStEmitContext::task(std::vector<Code>& code, OperationId op) {
     std::vector<Code> body;
     countOperation(body, op, "effect");
     std::string call = "system_task(" + quote(name) + ", {";
-    const auto literalFormat = sim::attribute<std::string>(graph_, op, sim::kLiteralFormat);
+    const auto literalFormat = ::wolvrix::lib::core::readAttribute<std::string>(graph_, op, ::wolvrix::lib::dialect::grhsim::kLiteralFormat);
     if (literalFormat) {
         // Legacy constant getters construct std::string from a C string, so
         // embedded NUL terminates the format even though the IR retains it.
@@ -2502,7 +2502,7 @@ void CpuStEmitContext::task(std::vector<Code>& code, OperationId op) {
         if (i != 2 || literalFormat) call += ",";
         const auto type = scalarType(graph_.valueLogicalType(args[i]));
         const auto source = packed(args[i], body, true);
-        call += "TaskArg{'" + std::string(type.kind == grh::ValueType::Logic ? "l" : type.kind == grh::ValueType::Real ? "r" : "s") +
+        call += "TaskArg{'" + std::string(type.kind == core::ValueType::Logic ? "l" : type.kind == core::ValueType::Real ? "r" : "s") +
             "', &" + source + ", sizeof(" + source + "), " + std::to_string(type.width) + ", " + (type.isSigned ? "true" : "false") + "}";
     }
     body.push_back(Code::line(call + "});"));
@@ -2574,14 +2574,14 @@ void CpuStEmitContext::buildPhases() {
                     if (constantSources_.contains(value)) publishedConstants_.insert(value);
                     if (captureConstantSources_.contains(value)) publishedCaptureConstants_.insert(value);
                 }
-                const auto effect = grh::operationEffect(graph_, op);
-                if ((effect != grh::OpEffect::Pure && effect != grh::OpEffect::ReadState) ||
-                    graph_.opKind(op) == sim::kSystemFunction)
+                const auto effect = core::operationEffect(graph_, op);
+                if ((effect != core::OpEffect::Pure && effect != core::OpEffect::ReadState) ||
+                    graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::systemFunction)
                     nonthrowingPrefix = false;
                 for (const auto value : graph_.opOperands(op))
-                    if (graph_.valueLogicalType(value).kind != grh::ValueType::Logic) nonthrowingPrefix = false;
+                    if (graph_.valueLogicalType(value).kind != core::ValueType::Logic) nonthrowingPrefix = false;
                 for (const auto value : graph_.opResults(op))
-                    if (graph_.valueLogicalType(value).kind != grh::ValueType::Logic) nonthrowingPrefix = false;
+                    if (graph_.valueLogicalType(value).kind != core::ValueType::Logic) nonthrowingPrefix = false;
             }
             // Pure numeric operations only borrow local buffers for immediate
             // copies; no local address survives an extracted function part.
@@ -2634,25 +2634,25 @@ void CpuStEmitContext::buildPhases() {
     std::map<Key, const sim::SinkGroup*> sinkGroups;
     for (const auto& group : schedule_.sinkGroups) sinkGroups.emplace(group.partitionKey, &group);
     using FireKey = std::vector<ValueId>;
-    std::unordered_map<ValueId, std::optional<FireKey>, grh::ValueIdHash> fireKeys;
+    std::unordered_map<ValueId, std::optional<FireKey>, core::ValueIdHash> fireKeys;
     const auto collectFireKey = [&](auto&& self, ValueId value) -> const std::optional<FireKey>& {
         if (const auto found = fireKeys.find(value); found != fireKeys.end()) return found->second;
         std::optional<FireKey> result;
         const auto type = graph_.valueLogicalType(value);
         const auto producer = graph_.valueDef(value);
-        if (producer && type.kind == grh::ValueType::Logic && type.domain == grh::LogicDomain::TwoState &&
+        if (producer && type.kind == core::ValueType::Logic && type.domain == core::LogicDomain::TwoState &&
             type.width == 1 && type.shape.empty() && !type.isSigned) {
             const auto kind = graph_.opKind(producer);
             const auto args = graph_.opOperands(producer);
-            if (kind == sim::kEdgeDetect && executionOwner(producer) == Key{"event"} && storage_.contains(value))
+            if (kind == ::wolvrix::lib::dialect::grhsim::op::edgeDetect && executionOwner(producer) == Key{"event"} && storage_.contains(value))
                 result = FireKey{value};
-            else if (kind == OperationKind::kConstant) {
-                if (const auto text = sim::attribute<std::string>(graph_, producer, "constValue")) {
+            else if (kind == ::wolvrix::lib::dialect::grh::op::constant) {
+                if (const auto text = ::wolvrix::lib::core::readAttribute<std::string>(graph_, producer, "constValue")) {
                     const auto literal = slang::SVInt::fromString(*text).resize(1);
                     if (!literal.hasUnknown() && literal.getRawPtr()[0] == 0) result.emplace();
                 }
-            } else if ((kind == OperationKind::kAssign && args.size() == 1) ||
-                       (kind == OperationKind::kOr && args.size() == 2)) {
+            } else if ((kind == ::wolvrix::lib::dialect::grh::op::assign && args.size() == 1) ||
+                       (kind == ::wolvrix::lib::dialect::grh::op::bitOr && args.size() == 2)) {
                 result.emplace();
                 for (const auto arg : args) {
                     const auto& input = self(self, arg);
@@ -2694,7 +2694,7 @@ void CpuStEmitContext::buildPhases() {
     const auto smallEnableBit = [&](OperationId writerOp, const Key& key) -> std::optional<std::size_t> {
         if (key[1] != "small-sink") return {};
         const auto args = graph_.opOperands(writerOp);
-        const auto enable = args[graph_.opKind(writerOp) == sim::kLatchWrite ? 0 : 1];
+        const auto enable = args[graph_.opKind(writerOp) == ::wolvrix::lib::dialect::grhsim::op::latchWrite ? 0 : 1];
         const auto found = smallEnableOrdinal_.find(enable);
         const auto producer = graph_.valueDef(enable);
         if (found == smallEnableOrdinal_.end() || (producer && executionOwner(producer) == key)) return {};
@@ -2802,7 +2802,7 @@ void CpuStEmitContext::buildPhases() {
             std::function<void(ValueId)> visit = [&](ValueId value) {
                 const auto producer = graph_.valueDef(value);
                 if (!producer || executionOwner(producer) != run.partitionKey || !seen.insert(producer.index).second) return;
-                if (grh::operationEffect(graph_, producer) == grh::OpEffect::External)
+                if (core::operationEffect(graph_, producer) == core::OpEffect::External)
                     privateNumericAddresses = false;
                 for (const auto arg : graph_.opOperands(producer)) visit(arg);
                 cone.push_back(producer);
@@ -2817,7 +2817,7 @@ void CpuStEmitContext::buildPhases() {
             const auto ordered = topological(cone);
             using EnableSet = std::map<uint32_t, ValueId>;
             struct Demand { EnableSet enables; bool unconditional = false; };
-            std::unordered_map<OperationId, Demand, grh::OperationIdHash> demand;
+            std::unordered_map<OperationId, Demand, core::OperationIdHash> demand;
             for (const auto op : ordered) demand.emplace(op, Demand{});
             const auto require = [&](ValueId value, const Demand& needed) {
                 const auto found = demand.find(graph_.valueDef(value));
@@ -2828,7 +2828,7 @@ void CpuStEmitContext::buildPhases() {
             };
             for (const auto writerOp : run.orderedWriters) {
                 const auto args = graph_.opOperands(writerOp);
-                const bool latch = graph_.opKind(writerOp) == sim::kLatchWrite;
+                const bool latch = graph_.opKind(writerOp) == ::wolvrix::lib::dialect::grhsim::op::latchWrite;
                 const auto enable = args[latch ? 0 : 1];
                 for (std::size_t i = 0; i < args.size(); ++i) {
                     Demand needed;
@@ -2898,7 +2898,7 @@ void CpuStEmitContext::buildPhases() {
                 packed_ = unconditionalPacked;
                 packedNames_ = unconditionalPackedNames;
                 const auto args = graph_.opOperands(writerOp);
-                const auto enable = args[graph_.opKind(writerOp) == sim::kLatchWrite ? 0 : 1];
+                const auto enable = args[graph_.opKind(writerOp) == ::wolvrix::lib::dialect::grhsim::op::latchWrite ? 0 : 1];
                 const auto bit = smallEnableBit(writerOp, run.partitionKey);
                 // Keep probes bounded and never bridge a constant or a local
                 // enable. In particular A/B/A priority runs stay A/B/A.
@@ -2949,7 +2949,7 @@ void CpuStEmitContext::buildPhases() {
             for (const auto value : group.guards) guard += (guard.empty() ? "" : " && ") + storage_.at(value);
         if (group.guards.empty() && !hasObservedPayload) {
             const auto enableOf = [&](OperationId writer) {
-                return graph_.opOperands(writer)[graph_.opKind(writer) == sim::kLatchWrite ? 0 : 1];
+                return graph_.opOperands(writer)[graph_.opKind(writer) == ::wolvrix::lib::dialect::grhsim::op::latchWrite ? 0 : 1];
             };
             const auto enable = enableOf(run.orderedWriters.front());
             if (boundaryGuard(enable) && std::all_of(run.orderedWriters.begin(), run.orderedWriters.end(),
@@ -2966,18 +2966,18 @@ void CpuStEmitContext::buildPhases() {
                     std::set<uint32_t> seen;
                     const auto visitFactor = [&](auto&& self, ValueId value) -> void {
                         const auto type = graph_.valueLogicalType(value);
-                        if (type.kind != grh::ValueType::Logic || type.domain != grh::LogicDomain::TwoState ||
+                        if (type.kind != core::ValueType::Logic || type.domain != core::LogicDomain::TwoState ||
                             type.width != 1 || !type.shape.empty() || !seen.insert(value.index).second) return;
                         const auto producer = graph_.valueDef(value);
-                        if (producer && graph_.opKind(producer) == OperationKind::kConstant) return;
+                        if (producer && graph_.opKind(producer) == ::wolvrix::lib::dialect::grh::op::constant) return;
                         if (boundaryGuard(value)) {
                             result.emplace(value.index, value);
                             return;
                         }
                         if (!producer || executionOwner(producer) != run.partitionKey) return;
                         const auto kind = graph_.opKind(producer);
-                        if (kind != OperationKind::kAnd && kind != OperationKind::kLogicAnd &&
-                            kind != OperationKind::kAssign) return;
+                        if (kind != ::wolvrix::lib::dialect::grh::op::bitAnd && kind != ::wolvrix::lib::dialect::grh::op::logicAnd &&
+                            kind != ::wolvrix::lib::dialect::grh::op::assign) return;
                         for (const auto value : graph_.opOperands(producer)) self(self, value);
                     };
                     visitFactor(visitFactor, root);
@@ -3172,8 +3172,8 @@ void CpuStEmitContext::buildPhases() {
             std::array<bool, publishBatchWords> snapshotWords;
             snapshotWords.fill(true);
             for (std::size_t ordinal = firstWord * 8; ordinal < std::min(states_.size(), lastWord * 8); ++ordinal) {
-                const auto type = grh::stateLogicalType(graph_, states_[ordinal]);
-                if (type.kind != grh::ValueType::Logic && type.kind != grh::ValueType::Real)
+                const auto type = dialect::grh::stateLogicalType(graph_, states_[ordinal]);
+                if (type.kind != core::ValueType::Logic && type.kind != core::ValueType::Real)
                     snapshotWords[ordinal / 8 - firstWord] = false;
             }
             std::vector<std::pair<std::size_t, std::vector<Code>>> dirtyCases;
@@ -3212,7 +3212,7 @@ void CpuStEmitContext::buildPhases() {
                     return result;
                 };
                 if (large(state)) {
-                    const auto type = grh::stateLogicalType(graph_, state);
+                    const auto type = dialect::grh::stateLogicalType(graph_, state);
                     if (writeActivation(state)) {
                         auto stateChanged = changed();
                         body.insert(body.end(), std::make_move_iterator(stateChanged.begin()),
@@ -3306,14 +3306,14 @@ void CpuStEmitContext::buildPhases() {
             CodeOrigin annotation{code, code.size(), "o" + std::to_string(op.index), sourceComments_ ?
                 "snapshot history after all output observations; " + operationDescription(op) : std::string{}};
             countOperation(code, op, "history-write");
-            const auto state = sim::writerTarget(graph_, op);
-            const auto type = grh::stateLogicalType(graph_, state);
+            const auto state = ::wolvrix::lib::dialect::grhsim::writerTarget(graph_, op);
+            const auto type = dialect::grh::stateLogicalType(graph_, state);
             const auto snapshot = temporary(cppType(type), "history_snapshot");
             copy(code, snapshot, type, read(graph_.opOperands(op)[0]), type);
             staged.emplace_back(op, snapshot);
         }
         for (const auto& [op, snapshot] : staged) {
-            const auto state = sim::writerTarget(graph_, op);
+            const auto state = ::wolvrix::lib::dialect::grhsim::writerTarget(graph_, op);
             CodeOrigin annotation{code, code.size(), "o" + std::to_string(op.index), sourceComments_ ?
                 "commit staged history; " + operationDescription(op) : std::string{}};
             code.push_back(Code::line(stateRef(state) + " = " + snapshot + ";"));
@@ -3331,7 +3331,7 @@ void CpuStEmitContext::buildPhases() {
         for (std::size_t ordinal = 0; ordinal < nonsink_.size(); ++ordinal) {
             const auto& ops = members_.at(nonsink_[ordinal]);
             if (std::any_of(ops.begin(), ops.end(), [&](OperationId op) {
-                    return graph_.opKind(op) == sim::kSystemFunction && sim::systemFunctionEffect(graph_, op) != "pure";
+                    return graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::systemFunction && ::wolvrix::lib::dialect::grh::systemFunctionEffect(graph_, op) != "pure";
                 }))
                 activate(code, {ordinal});
         }
@@ -3356,7 +3356,7 @@ void CpuStEmitContext::buildConstantSources() {
     // Definitions alone do not construct the local static. The original
     // constant operation remains the first call in each execution path.
     for (const auto op : graph_.operations()) {
-        if (graph_.opKind(op) != OperationKind::kConstant) continue;
+        if (graph_.opKind(op) != ::wolvrix::lib::dialect::grh::op::constant) continue;
         const auto id = graph_.opResults(op)[0];
         const auto found = constantStrings_.find(id);
         if (found == constantStrings_.end()) continue;
@@ -3395,9 +3395,9 @@ void CpuStEmitContext::buildInit() {
         code.push_back(Code::line("sampledStore = {};"));
         code.push_back(Code::line("timeslotTriggerStore = {};"));
         code.push_back(Code::line("onceStore = {};"));
-        const auto resetPort = [&](const grh::Port& port) {
+        const auto resetPort = [&](const core::Port& port) {
             const auto target = "this->" + identifier(port.name);
-            if (graph_.valueType(port.value) == grh::ValueType::String)
+            if (graph_.valueType(port.value) == core::ValueType::String)
                 code.push_back(Code::line(target + ".clear();"));
             else code.push_back(Code::line("std::memset(&" + target + ", 0, sizeof(" + target + "));"));
         };
@@ -3416,10 +3416,10 @@ void CpuStEmitContext::buildInit() {
             OperationScope origin(currentOperation_, state);
             CodeOrigin annotation{code, code.size(), "o" + std::to_string(state.index), sourceComments_ ?
                 "initialize state; " + operationDescription(state) : std::string{}};
-            const auto type = grh::stateLogicalType(graph_, state);
+            const auto type = dialect::grh::stateLogicalType(graph_, state);
             const auto element = leafType(type);
             const auto slot = stateRef(state);
-            if (type.kind != grh::ValueType::Logic) {
+            if (type.kind != core::ValueType::Logic) {
                 if (attr(state, "grhsim.history") != "output-end") throw std::invalid_argument("Unsupported non-Logic initializer");
                 code.push_back(Code::line(slot + " = {};")); continue;
             }
@@ -3429,11 +3429,11 @@ void CpuStEmitContext::buildInit() {
             const auto rows = type.width / element.width;
             std::vector<std::pair<int64_t, int64_t>> covered;
             bool dirty = false;
-            for (const auto& step : grh::stateInitSpec(graph_, state)) {
+            for (const auto& step : dialect::grh::stateInitSpec(graph_, state)) {
                 const auto first = step.start.value_or(0), count = step.count.value_or(rows - first);
                 const auto finish = first + count;
                 if (first < 0 || first > rows || count < 0 || count > rows - first) throw std::invalid_argument("CPU initializer range exceeds state");
-                if (step.kind == grh::InitKind::Constant) {
+                if (step.kind == dialect::grh::InitKind::Constant) {
                     covered.emplace_back(0, rows);
                     const auto value = bits(step.value, type.width, type.isSigned);
                     if (value == 0 && !dirty) continue;
@@ -3442,9 +3442,9 @@ void CpuStEmitContext::buildInit() {
                         code.push_back(Code::line(cell + " = " + literal(value.slice((i + 1) * element.width - 1, i * element.width), element) + ";"));
                     }
                     dirty = true;
-                } else if (step.kind == grh::InitKind::Fill || step.kind == grh::InitKind::Random) {
+                } else if (step.kind == dialect::grh::InitKind::Fill || step.kind == dialect::grh::InitKind::Random) {
                     covered.emplace_back(first, finish);
-                    const bool random = step.kind == grh::InitKind::Random || step.random;
+                    const bool random = step.kind == dialect::grh::InitKind::Random || step.random;
                     const auto value = random ? slang::SVInt(element.width, 0, element.isSigned) : bits(step.value, element.width, element.isSigned);
                     if (!random && value == 0 && !dirty) continue;
                     const auto index = temporary("std::size_t", "leaf_index");
@@ -3463,7 +3463,7 @@ void CpuStEmitContext::buildInit() {
                     } else fill.push_back(Code::line(cell + " = " + (random ? clean("random_next(" + rng + ")", element) : literal(value, element)) + ";"));
                     code.push_back(Code::block("for (" + index + " = " + std::to_string(first) + "; " + index + " < " + std::to_string(finish) + "; ++" + index + ")", std::move(fill)));
                     dirty = true;
-                } else if (step.kind == grh::InitKind::Readmem) {
+                } else if (step.kind == dialect::grh::InitKind::Readmem) {
                     std::ifstream stream(step.file, std::ios::binary);
                     if (!stream) throw std::invalid_argument("CPU readmem failed to open: " + step.file);
                     const std::string text{std::istreambuf_iterator<char>(stream), {}};
@@ -3692,8 +3692,8 @@ void CpuStEmitContext::buildObservers() {
         std::vector<Code> body;
         const auto dumpValue = [&](const std::string& label, const std::string& value, const LogicalType& type) {
             body.push_back(Code::line("std::fputs(" + quote(label + "=") + ", @stream@);"));
-            if (type.kind == grh::ValueType::String) body.push_back(Code::line("std::fputs(" + value + ".c_str(), @stream@);"));
-            else if (type.kind == grh::ValueType::Real) {
+            if (type.kind == core::ValueType::String) body.push_back(Code::line("std::fputs(" + value + ".c_str(), @stream@);"));
+            else if (type.kind == core::ValueType::Real) {
                 const auto raw = temporary("std::uint64_t", "real_bit_image");
                 body.push_back(Code::line("std::memcpy(&" + raw + ", &" + value + ", sizeof(" + raw + "));"));
                 body.push_back(Code::line("std::fprintf(@stream@, \"%016llx\", static_cast<unsigned long long>(" + raw + "));"));
@@ -3717,7 +3717,7 @@ void CpuStEmitContext::buildObservers() {
         };
         for (const auto& port : graph_.inputPorts()) dumpValue("input/" + port.name, "this->" + identifier(port.name), graph_.valueLogicalType(port.value));
         for (const auto& port : graph_.outputPorts()) dumpValue("output/" + port.name, "this->" + identifier(port.name), graph_.valueLogicalType(port.value));
-        for (const auto state : states_) dumpValue("state/" + std::string(graph_.getOperation(state).symbolText()), stateRef(state), grh::stateLogicalType(graph_, state));
+        for (const auto state : states_) dumpValue("state/" + std::string(graph_.getOperation(state).symbolText()), stateRef(state), dialect::grh::stateLogicalType(graph_, state));
         code.push_back(Code::block("if (@stream@)", std::move(body)));
     }); addFunction(std::move(dump), true);
     Function counters{"perf_counters", "", class_ + "::PerfCounters", true};
@@ -3778,15 +3778,15 @@ void CpuStEmitContext::buildObservers() {
             const auto text = std::string(graph_.symbolText(symbol));
             if (!options_.traceUnderscoreValues && !text.empty() && text.front() == '_') continue;
             std::string source; LogicalType type;
-            if (const auto state = graph_.findOperation(symbol); state && (graph_.opKind(state) == OperationKind::kRegister || graph_.opKind(state) == OperationKind::kLatch)) {
-                type = grh::stateLogicalType(graph_, state); source = stateRef(state);
+            if (const auto state = graph_.findOperation(symbol); state && (graph_.opKind(state) == ::wolvrix::lib::dialect::grh::op::registerDecl || graph_.opKind(state) == ::wolvrix::lib::dialect::grh::op::latch)) {
+                type = dialect::grh::stateLogicalType(graph_, state); source = stateRef(state);
             } else if (const auto value = graph_.findValue(symbol); value && storage_.contains(value)) {
                 type = graph_.valueLogicalType(value); source = storage_.at(value);
             } else continue;
-            if (type.kind == grh::ValueType::String) continue;
+            if (type.kind == core::ValueType::String) continue;
             const auto element = leafType(type);
-            const auto hostWidth = element.kind == grh::ValueType::Real ? 64 : element.width <= 8 ? 8 : element.width <= 16 ? 16 : element.width <= 32 ? 32 : (element.width + 63) / 64 * 64;
-            const auto rows = type.kind == grh::ValueType::Logic ? type.width / element.width : 1;
+            const auto hostWidth = element.kind == core::ValueType::Real ? 64 : element.width <= 8 ? 8 : element.width <= 16 ? 16 : element.width <= 32 ? 32 : (element.width + 63) / 64 * 64;
+            const auto rows = type.kind == core::ValueType::Logic ? type.width / element.width : 1;
             if (rows * hostWidth / 8 > 512) continue;
             for (int64_t i = 0; i < rows; ++i) {
                 const auto cell = type.shape.empty() ? source : row(source, type.shape, std::to_string(i));
@@ -3794,7 +3794,7 @@ void CpuStEmitContext::buildObservers() {
                 int64_t stride = rows;
                 for (const auto size : type.shape) { stride /= size; label += '[' + std::to_string((i / stride) % size) + ']'; }
                 open.push_back(Code::line("wave_register(" + quote(label) + ", &" + cell + ", sizeof(" + cell + "), " +
-                    std::to_string(element.kind == grh::ValueType::Real ? 64 : element.width) + ", " + (element.kind == grh::ValueType::Real ? "true" : "false") + ");"));
+                    std::to_string(element.kind == core::ValueType::Real ? 64 : element.width) + ", " + (element.kind == core::ValueType::Real ? "true" : "false") + ");"));
             }
         }
         open.push_back(Code::line("fstWriterSetUpscope(waveform_ctx_);"));
@@ -3868,8 +3868,8 @@ std::string CpuStEmitContext::counterMetadata() const {
     json.endArray();
     json.writeProperty("elided_operations"); json.startArray();
     for (const auto op : graph_.operations())
-        if ((identityElisions_.contains(op) || leafElisions_.contains(op) || (graph_.opKind(op) == OperationKind::kAssign && graph_.opResults(op).size() == 1 &&
-            viewOnly_.at(graph_.opResults(op)[0]))) && sim::attribute<Key>(graph_, op, sim::kPartition))
+        if ((identityElisions_.contains(op) || leafElisions_.contains(op) || (graph_.opKind(op) == ::wolvrix::lib::dialect::grh::op::assign && graph_.opResults(op).size() == 1 &&
+            viewOnly_.at(graph_.opResults(op)[0]))) && ::wolvrix::lib::core::readAttribute<Key>(graph_, op, sim::kPartition))
             json.writeValue(graph_.getOperation(op).symbolText());
     json.endArray(); json.endObject();
     return std::string(json.view());
@@ -3884,7 +3884,7 @@ void CpuStEmitContext::codeMap(std::ostream& output, const std::vector<WrittenFu
         for (const auto& value : values) json.writeValue(std::string_view(value));
         json.endArray();
     };
-    const auto location = [&](const std::optional<grh::SrcLoc>& loc) {
+    const auto location = [&](const std::optional<core::SrcLoc>& loc) {
         json.writeProperty("source_location"); json.startObject();
         if (loc) {
             text("file", loc->file);
@@ -3897,7 +3897,7 @@ void CpuStEmitContext::codeMap(std::ostream& output, const std::vector<WrittenFu
         json.endObject();
     };
     const auto owner = [&](OperationId op) {
-        strings("logical_partition", sim::attribute<Key>(graph_, op, sim::kPartition).value_or(Key{}));
+        strings("logical_partition", ::wolvrix::lib::core::readAttribute<Key>(graph_, op, sim::kPartition).value_or(Key{}));
         strings("execution_owner", executionOwner(op));
     };
     const auto reference = [&](std::string_view role, const std::string& ref) {
@@ -3909,7 +3909,7 @@ void CpuStEmitContext::codeMap(std::ostream& output, const std::vector<WrittenFu
     json.writeProperty("readable_names"); json.writeValue(readableNames_);
     std::map<std::vector<std::string>, std::size_t> originSets;
     for (const auto op : graph_.operations()) {
-        const auto origins = sim::attribute<std::vector<std::string>>(graph_, op, "originModules").value_or(std::vector<std::string>{});
+        const auto origins = ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph_, op, "originModules").value_or(std::vector<std::string>{});
         if (!originSets.contains(origins)) originSets.emplace(origins, originSets.size());
     }
     json.writeProperty("origin_sets"); json.startArray();
@@ -3948,10 +3948,10 @@ void CpuStEmitContext::codeMap(std::ostream& output, const std::vector<WrittenFu
     json.writeProperty("operations"); json.startArray();
     for (const auto op : graph_.operations()) {
         json.startObject(); text("operation_id", "o" + std::to_string(op.index)); text("cpp_name", name(op));
-        text("symbol", graph_.symbolText(graph_.operationSymbol(op))); text("kind", grh::toString(graph_.opKind(op)));
+        text("symbol", graph_.symbolText(graph_.operationSymbol(op))); text("kind", core::toString(graph_.opKind(op)));
         json.writeProperty("generation"); json.writeValue(uint64_t(op.generation));
         json.writeProperty("origin_set"); json.writeValue(uint64_t(originSets.at(
-            sim::attribute<std::vector<std::string>>(graph_, op, "originModules").value_or(std::vector<std::string>{}))));
+            ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph_, op, "originModules").value_or(std::vector<std::string>{}))));
         json.writeProperty("operands"); json.startArray();
         for (const auto arg : graph_.opOperands(op)) json.writeValue("v" + std::to_string(arg.index));
         json.endArray();
@@ -3960,7 +3960,7 @@ void CpuStEmitContext::codeMap(std::ostream& output, const std::vector<WrittenFu
         json.endArray();
         location(graph_.opSrcLoc(op)); owner(op);
         const bool elided = identityElisions_.contains(op) || leafElisions_.contains(op) ||
-            (graph_.opKind(op) == OperationKind::kAssign && graph_.opResults(op).size() == 1 && viewOnly_.at(graph_.opResults(op)[0]));
+            (graph_.opKind(op) == ::wolvrix::lib::dialect::grh::op::assign && graph_.opResults(op).size() == 1 && viewOnly_.at(graph_.opResults(op)[0]));
         json.writeProperty("elided"); json.writeValue(elided);
         if (const auto ordinal = stateOrdinal_.find(op); ordinal != stateOrdinal_.end()) {
             text("state_reference", stateRef(op));
@@ -3970,7 +3970,7 @@ void CpuStEmitContext::codeMap(std::ostream& output, const std::vector<WrittenFu
             json.writeProperty("enable_bit"); json.writeValue(uint64_t(bit->second));
             json.writeProperty("commit_enable_bit"); json.writeValue(uint64_t(largeCommitEnableOrdinal_.at(op)));
             json.writeProperty("captures"); json.startArray();
-            for (std::size_t i = graph_.opKind(op) == sim::kLatchWrite ? 1 : 2; i < graph_.opOperands(op).size(); ++i)
+            for (std::size_t i = graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::latchWrite ? 1 : 2; i < graph_.opOperands(op).size(); ++i)
                 reference("argument-" + std::to_string(i), largeCaptureSource(op, i));
             json.endArray();
         }
@@ -3989,7 +3989,7 @@ void CpuStEmitContext::codeMap(std::ostream& output, const std::vector<WrittenFu
                 reference("captured-commit-enable", "(largeSinkEnableBoundaryStore.words[" + std::to_string(commitBit / 64) +
                     "] & (UINT64_C(1)<<" + std::to_string(commitBit % 64) + "))");
             } else reference("captured-enable", fieldRef("largeSinkEnableBoundaryStore", captureName(op)));
-            for (std::size_t i = graph_.opKind(op) == sim::kLatchWrite ? 1 : 2; i < graph_.opOperands(op).size(); ++i)
+            for (std::size_t i = graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::latchWrite ? 1 : 2; i < graph_.opOperands(op).size(); ++i)
                 reference("captured-argument-" + std::to_string(i), largeCaptureSource(op, i));
         }
         json.endArray();
@@ -4127,7 +4127,7 @@ std::string CpuStEmitContext::activationStats() const {
         const auto producer = graph_.valueDef(value);
         if (!producer) inputEdges += targets.size();
         else {
-            if (graph_.opKind(producer) == OperationKind::kConstant) constantEdges += targets.size();
+            if (graph_.opKind(producer) == ::wolvrix::lib::dialect::grh::op::constant) constantEdges += targets.size();
             const auto& source = executionOwner(producer);
             if (ordinal_.contains(source)) {
                 computeEdges += targets.size();
@@ -4236,7 +4236,7 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     if (!counterSnapshot_.empty()) { memberNames.insert("opExecCounts_"); memberNames.insert("opExecEvals_"); }
     for (const auto& [store, fields] : fields_) memberNames.insert(store);
     for (const auto& name : functionNames_) memberNames.insert(name);
-    const auto port = [&](const grh::Port& port) {
+    const auto port = [&](const core::Port& port) {
         const auto name = identifier(port.name);
         if (!memberNames.insert(name).second) throw std::invalid_argument("CPU port collides with a generated member: " + name);
         header << "    " << cppType(graph_.valueLogicalType(port.value)) << ' ' << name << "{};\n";
@@ -4419,7 +4419,7 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
 
 } // namespace
 
-EmitResult GrhSimCpuStCpp::emitImpl(const grh::Design& design, std::span<const grh::Graph* const> tops, const EmitOptions& options) {
+core::EmitResult GrhSimCpuStCpp::emitImpl(const core::Design& design, std::span<const core::Graph* const> tops, const core::EmitOptions& options) {
     EmitPhaseTiming timing("emit");
     timing.mark("start");
     std::filesystem::path staging;
@@ -4427,6 +4427,10 @@ EmitResult GrhSimCpuStCpp::emitImpl(const grh::Design& design, std::span<const g
     try {
         if (tops.size() != 1) throw std::invalid_argument("grhsim-cpu-st-cpp requires exactly one flattened top graph");
         const auto& graph = *tops[0];
+        for (const auto operation : graph.operations()) {
+            if (graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate)
+                throw std::invalid_argument("GRHSIM CPU emission does not support grh.combArrayUpdate");
+        }
         timing.mark("schedule-verification-start");
         const auto& schedule = sim::requireSinkSchedule(options.session, graph);
         timing.mark("schedule-verified", {{"dag_nodes", schedule.nonsinkKeys.size()},
@@ -4440,8 +4444,8 @@ EmitResult GrhSimCpuStCpp::emitImpl(const grh::Design& design, std::span<const g
         if (const auto found = options.attributes.find("execution-counters"); found != options.attributes.end()) {
             if (found->second != "on" && found->second != "off") throw std::invalid_argument("execution-counters must be on or off");
             if (found->second == "on") {
-                store::StoreJson serializer;
-                store::StoreOptions storeOptions;
+                core::StoreJson serializer;
+                core::StoreOptions storeOptions;
                 storeOptions.topOverrides = {std::string(graph.symbol())};
                 auto snapshot = serializer.storeToString(design, storeOptions);
                 if (!snapshot) throw std::invalid_argument("Cannot bind execution counters to the native GRH snapshot");
@@ -4461,8 +4465,8 @@ EmitResult GrhSimCpuStCpp::emitImpl(const grh::Design& design, std::span<const g
         timing.mark("context-released", {{"files", files.size()}});
         if (enabledOption(options, "readable-dump")) {
             timing.mark("readable-dump-start");
-            store::StoreText serializer(nullptr, options.session);
-            store::StoreOptions snapshotOptions;
+            GrhsimReadableStore serializer(nullptr, options.session);
+            core::StoreOptions snapshotOptions;
             snapshotOptions.topOverrides = {std::string(graph.symbol())};
             snapshotOptions.outputDir = staging.string();
             snapshotOptions.outputFilename = "grhsim.txt";
@@ -4473,7 +4477,7 @@ EmitResult GrhSimCpuStCpp::emitImpl(const grh::Design& design, std::span<const g
             files.push_back("grhsim.txt");
             timing.mark("readable-dump-done");
         }
-        EmitResult result;
+        core::EmitResult result;
         for (const auto& path : files) {
             result.artifacts.push_back((destination / path).string());
         }

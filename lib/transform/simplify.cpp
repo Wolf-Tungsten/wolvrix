@@ -1,4 +1,6 @@
 #include "transform/simplify.hpp"
+#include "input_validation.hpp"
+#include "dirty_worklist.hpp"
 
 #include <chrono>
 #include <utility>
@@ -12,44 +14,44 @@ namespace wolvrix::lib::transform
 {
 
     SimplifyPass::SimplifyPass()
-        : Pass("simplify", "simplify", "Iteratively fold constants, remove redundancies, and eliminate dead code"),
+        : core::Pass("simplify", "simplify", "Iteratively fold constants, remove redundancies, and eliminate dead code", detail::validateRtlInputWithoutSemanticPartitions),
           options_({})
     {
     }
 
     SimplifyPass::SimplifyPass(SimplifyOptions options)
-        : Pass("simplify", "simplify", "Iteratively fold constants, remove redundancies, and eliminate dead code"),
+        : core::Pass("simplify", "simplify", "Iteratively fold constants, remove redundancies, and eliminate dead code", detail::validateRtlInputWithoutSemanticPartitions),
           options_(options)
     {
     }
 
-    PassResult SimplifyPass::run()
+    core::PassResult SimplifyPass::run()
     {
-        PassResult result;
+        core::PassResult result;
         const std::size_t graphCount = design().graphs().size();
         logDebug("begin graphs=" + std::to_string(graphCount));
 
         // All child pass managers share a short-lived validation cache.  The
         // cache is revision keyed, so any graph mutation naturally invalidates
         // the entry while stable graphs can skip repeated node scans.
-        SessionStore simplifySession;
-        auto validationSlot = std::make_unique<SessionSlotValue<ingest::node::ValidationCache>>(
+        core::SessionStore simplifySession;
+        auto validationSlot = std::make_unique<core::SessionSlotValue<ingest::node::ValidationCache>>(
             ingest::node::ValidationCache{}, "firrtl-node-validation");
         auto *validationCache = &validationSlot->value;
         simplifySession.emplace("firrtl.node.validation", std::move(validationSlot));
-        auto dirtySlot = std::make_unique<SessionSlotValue<DirtyWorklist>>(DirtyWorklist{}, "simplify-dirty-worklist");
+        auto dirtySlot = std::make_unique<core::SessionSlotValue<detail::DirtyWorklist>>(detail::DirtyWorklist{}, "simplify-dirty-worklist");
         auto *dirty = &dirtySlot->value;
         simplifySession.emplace("simplify.dirty", std::move(dirtySlot));
         dirty->seed(design(), {"const-fold", "redundant-elim", "dead-code-elim"});
 
-        PassManagerOptions pmOptions;
+        core::PassManagerOptions pmOptions;
         pmOptions.stopOnError = true;
         pmOptions.emitTiming = false;
         pmOptions.verbosity = verbosity();
-        pmOptions.logLevel = LogLevel::Warn;
+        pmOptions.logLevel = core::LogLevel::Warn;
         pmOptions.session = &simplifySession;
         pmOptions.keepDeclaredSymbols = keepDeclaredSymbols();
-        pmOptions.logSink = [this](LogLevel level, std::string_view tag, std::string_view message) {
+        pmOptions.logSink = [this](core::LogLevel level, std::string_view tag, std::string_view message) {
             this->log(level, tag, std::string(message));
         };
 
@@ -60,7 +62,7 @@ namespace wolvrix::lib::transform
         {
             foldOptions.xFold = ConstantFoldOptions::XFoldMode::Strict;
         }
-        PassManager fold(pmOptions), redundant(pmOptions), dead(pmOptions);
+        core::PassManager fold(pmOptions), redundant(pmOptions), dead(pmOptions);
         auto foldPass = std::make_unique<ConstantFoldPass>(foldOptions);
         const auto *foldState = foldPass.get();
         fold.addPass(std::move(foldPass));
@@ -88,10 +90,10 @@ namespace wolvrix::lib::transform
                 }
                 return std::pair{operations, values};
             };
-            auto runStep = [&](PassManager &pm, std::string_view name) {
+            auto runStep = [&](core::PassManager &pm, std::string_view name) {
                 const auto beforeShape = graphShape();
                 const auto start = std::chrono::steady_clock::now();
-                const PassManagerResult step = pm.run(design(), diags());
+                const core::PassManagerResult step = pm.run(design(), diags());
                 const auto afterShape = graphShape();
                 const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::steady_clock::now() - start).count();

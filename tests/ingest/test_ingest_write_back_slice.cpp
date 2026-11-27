@@ -1,4 +1,6 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -117,7 +119,7 @@ bool buildWriteBackPlan(const std::filesystem::path& sourcePath, std::string_vie
         return false;
     }
 
-    wolvrix::lib::Logger logger;
+    wolvrix::lib::core::Logger logger;
     wolvrix::lib::ingest::PlanCache planCache;
     wolvrix::lib::ingest::PlanTaskQueue planQueue;
     planQueue.reset();
@@ -145,7 +147,7 @@ bool buildWriteBackPlan(const std::filesystem::path& sourcePath, std::string_vie
     return true;
 }
 
-const wolvrix::lib::grh::Port* findOutputPort(const wolvrix::lib::grh::Graph& graph,
+const wolvrix::lib::core::Port* findOutputPort(const wolvrix::lib::core::Graph& graph,
                                               std::string_view name) {
     for (const auto& port : graph.outputPorts()) {
         if (port.name == name) {
@@ -155,7 +157,7 @@ const wolvrix::lib::grh::Port* findOutputPort(const wolvrix::lib::grh::Graph& gr
     return nullptr;
 }
 
-const wolvrix::lib::grh::Port* findInputPort(const wolvrix::lib::grh::Graph& graph,
+const wolvrix::lib::core::Port* findInputPort(const wolvrix::lib::core::Graph& graph,
                                              std::string_view name) {
     for (const auto& port : graph.inputPorts()) {
         if (port.name == name) {
@@ -165,17 +167,17 @@ const wolvrix::lib::grh::Port* findInputPort(const wolvrix::lib::grh::Graph& gra
     return nullptr;
 }
 
-std::optional<int64_t> constLogicInt(const wolvrix::lib::grh::Graph& graph,
-                                     wolvrix::lib::grh::ValueId value) {
+std::optional<int64_t> constLogicInt(const wolvrix::lib::core::Graph& graph,
+                                     wolvrix::lib::core::ValueId value) {
     if (!value.valid()) {
         return std::nullopt;
     }
-    const wolvrix::lib::grh::OperationId defId = graph.getValue(value).definingOp();
+    const wolvrix::lib::core::OperationId defId = graph.getValue(value).definingOp();
     if (!defId.valid()) {
         return std::nullopt;
     }
-    const wolvrix::lib::grh::Operation op = graph.getOperation(defId);
-    if (op.kind() != wolvrix::lib::grh::OperationKind::kConstant) {
+    const wolvrix::lib::core::Operation op = graph.getOperation(defId);
+    if (op.kind() != ::wolvrix::lib::dialect::grh::op::constant) {
         return std::nullopt;
     }
     const auto attr = op.attr("constValue");
@@ -201,19 +203,7 @@ std::optional<int64_t> constLogicInt(const wolvrix::lib::grh::Graph& graph,
     return std::nullopt;
 }
 
-std::optional<std::vector<std::string>> getAttrStrings(const wolvrix::lib::grh::Operation& op,
-                                                       std::string_view key) {
-    auto attr = op.attr(key);
-    if (!attr) {
-        return std::nullopt;
-    }
-    if (const auto* value = std::get_if<std::vector<std::string>>(&*attr)) {
-        return *value;
-    }
-    return std::nullopt;
-}
-
-std::optional<std::vector<int64_t>> getAttrInts(const wolvrix::lib::grh::Operation& op,
+std::optional<std::vector<int64_t>> getAttrInts(const wolvrix::lib::core::Operation& op,
                                                 std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
@@ -241,20 +231,20 @@ std::optional<int64_t> parseLogicLiteralInt(const std::string& text) {
     return std::nullopt;
 }
 
-void collectMemoryReadAddresses(const wolvrix::lib::grh::Graph& graph,
-                                wolvrix::lib::grh::ValueId value,
+void collectMemoryReadAddresses(const wolvrix::lib::core::Graph& graph,
+                                wolvrix::lib::core::ValueId value,
                                 std::vector<std::optional<int64_t>>& addresses,
-                                std::unordered_set<wolvrix::lib::grh::ValueId,
-                                                   wolvrix::lib::grh::ValueIdHash>& seen) {
+                                std::unordered_set<wolvrix::lib::core::ValueId,
+                                                   wolvrix::lib::core::ValueIdHash>& seen) {
     if (!value.valid() || !seen.insert(value).second) {
         return;
     }
-    const wolvrix::lib::grh::OperationId defId = graph.getValue(value).definingOp();
+    const wolvrix::lib::core::OperationId defId = graph.getValue(value).definingOp();
     if (!defId.valid()) {
         return;
     }
-    const wolvrix::lib::grh::Operation op = graph.getOperation(defId);
-    if (op.kind() == wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort) {
+    const wolvrix::lib::core::Operation op = graph.getOperation(defId);
+    if (op.kind() == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort) {
         if (op.operands().empty()) {
             addresses.push_back(std::nullopt);
         }
@@ -263,20 +253,20 @@ void collectMemoryReadAddresses(const wolvrix::lib::grh::Graph& graph,
         }
         return;
     }
-    for (wolvrix::lib::grh::ValueId operand : op.operands()) {
+    for (wolvrix::lib::core::ValueId operand : op.operands()) {
         collectMemoryReadAddresses(graph, operand, addresses, seen);
     }
 }
 
-int expectSingleMemoryReadAddress(const wolvrix::lib::grh::Graph& graph,
+int expectSingleMemoryReadAddress(const wolvrix::lib::core::Graph& graph,
                                   std::string_view outputName,
                                   int64_t expectedAddress) {
-    const wolvrix::lib::grh::Port* port = findOutputPort(graph, outputName);
+    const wolvrix::lib::core::Port* port = findOutputPort(graph, outputName);
     if (!port || !port->value.valid()) {
         return fail("Missing output port " + std::string(outputName));
     }
     std::vector<std::optional<int64_t>> addresses;
-    std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> seen;
+    std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> seen;
     collectMemoryReadAddresses(graph, port->value, addresses, seen);
     if (addresses.size() != 1) {
         return fail(std::string(outputName) + " should depend on exactly one memory row read, saw " +
@@ -289,7 +279,7 @@ int expectSingleMemoryReadAddress(const wolvrix::lib::grh::Graph& graph,
     return 0;
 }
 
-bool hasOp(const wolvrix::lib::ingest::LoweringPlan& lowering, wolvrix::lib::grh::OperationKind kind) {
+bool hasOp(const wolvrix::lib::ingest::LoweringPlan& lowering, wolvrix::lib::core::OperationKind kind) {
     for (const auto& node : lowering.values) {
         if (node.kind == wolvrix::lib::ingest::ExprNodeKind::Operation && node.op == kind) {
             return true;
@@ -300,7 +290,7 @@ bool hasOp(const wolvrix::lib::ingest::LoweringPlan& lowering, wolvrix::lib::grh
 
 bool exprHasOpWidth(const wolvrix::lib::ingest::LoweringPlan& lowering,
                     wolvrix::lib::ingest::ExprNodeId root,
-                    wolvrix::lib::grh::OperationKind kind,
+                    wolvrix::lib::core::OperationKind kind,
                     int32_t widthHint) {
     if (root == wolvrix::lib::ingest::kInvalidPlanIndex) {
         return false;
@@ -407,11 +397,11 @@ int testWriteBackSliceStatic(const std::filesystem::path& sourcePath) {
     if (hasWarningMessage(diagnostics, "Write-back merge with slices")) {
         return fail("Unexpected slice warning in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kConcat)) {
-        return fail("Missing kConcat in static slice write-back");
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::concat)) {
+        return fail("Missing grh.concat in static slice write-back");
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kSliceDynamic)) {
-        return fail("Missing kSliceDynamic in static slice write-back");
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::sliceDynamic)) {
+        return fail("Missing grh.sliceDynamic in static slice write-back");
     }
     return 0;
 }
@@ -429,8 +419,8 @@ int testWriteBackSliceDynamic(const std::filesystem::path& sourcePath) {
     if (writeBack.entries.size() != 1) {
         return fail("Expected 1 write-back entry for dynamic slices in " + sourcePath.string());
     }
-    if (!hasOp(lowering, wolvrix::lib::grh::OperationKind::kShl)) {
-        return fail("Missing kShl in dynamic slice write-back");
+    if (!hasOp(lowering, ::wolvrix::lib::dialect::grh::op::shl)) {
+        return fail("Missing grh.shl in dynamic slice write-back");
     }
     return 0;
 }
@@ -610,7 +600,7 @@ int testOldestArbiterResetPackedArray(const std::filesystem::path& sourcePath,
     }
 
     // stage-04: the whole-array reset write is a write port with empty
-    // addressIndices (kRegisterWritePort), not a memory fill.
+    // addressIndices (grh.registerWritePort), not a memory fill.
     const wolvrix::lib::ingest::MemoryWritePort* priorityWholeWrite = nullptr;
     for (const auto& write : lowering.memoryWrites) {
         if (write.memory.index == prioritySymbol.index && write.addressIndices.empty()) {
@@ -631,7 +621,7 @@ int testOldestArbiterResetPackedArray(const std::filesystem::path& sourcePath,
                     std::string(moduleName));
     }
     if (!exprHasOpWidth(lowering, priorityWholeWrite->data,
-                        wolvrix::lib::grh::OperationKind::kArrayCreate, priorityWidth)) {
+                        ::wolvrix::lib::dialect::grh::op::arrayCreate, priorityWidth)) {
         return fail("priorityVecReg whole write is missing packed-array construction width " +
                     std::to_string(priorityWidth) + " for " + std::string(moduleName));
     }
@@ -666,38 +656,38 @@ int testOldestArbiterResetGraphWholeRead(const std::filesystem::path& sourcePath
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
-    const wolvrix::lib::grh::Graph* graph = design.findGraph(moduleName);
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
+    const wolvrix::lib::core::Graph* graph = design.findGraph(moduleName);
     if (!graph) {
         return fail("Missing graph for " + std::string(moduleName));
     }
 
-    const wolvrix::lib::grh::Port* priorityPort = findOutputPort(*graph, "priority_flat");
+    const wolvrix::lib::core::Port* priorityPort = findOutputPort(*graph, "priority_flat");
     if (!priorityPort || !priorityPort->value.valid()) {
         return fail("Missing priority_flat output port for " + std::string(moduleName));
     }
-    const wolvrix::lib::grh::OperationId assignId =
+    const wolvrix::lib::core::OperationId assignId =
         graph->getValue(priorityPort->value).definingOp();
     if (!assignId.valid()) {
         return fail("priority_flat output has no defining op for " + std::string(moduleName));
     }
-    const wolvrix::lib::grh::Operation assignOp = graph->getOperation(assignId);
-    if (assignOp.kind() != wolvrix::lib::grh::OperationKind::kAssign ||
+    const wolvrix::lib::core::Operation assignOp = graph->getOperation(assignId);
+    if (assignOp.kind() != ::wolvrix::lib::dialect::grh::op::assign ||
         assignOp.operands().size() != 1) {
         return fail("priority_flat output should be assigned from aggregate whole read for " +
                     std::string(moduleName));
     }
-    const wolvrix::lib::grh::ValueId aggregateValue = assignOp.operands().front();
-    const wolvrix::lib::grh::OperationId readId =
+    const wolvrix::lib::core::ValueId aggregateValue = assignOp.operands().front();
+    const wolvrix::lib::core::OperationId readId =
         graph->getValue(aggregateValue).definingOp();
     if (!readId.valid()) {
         return fail("priority_flat aggregate whole read has no defining op for " +
                     std::string(moduleName));
     }
     // stage-04: whole read of an array-state signal is a single
-    // kRegisterReadPort, not a per-row concat.
-    const wolvrix::lib::grh::Operation readOp = graph->getOperation(readId);
-    if (readOp.kind() != wolvrix::lib::grh::OperationKind::kRegisterReadPort) {
+    // grh.registerReadPort, not a per-row concat.
+    const wolvrix::lib::core::Operation readOp = graph->getOperation(readId);
+    if (readOp.kind() != ::wolvrix::lib::dialect::grh::op::registerReadPort) {
         return fail("priority_flat aggregate whole read should be a register read port for " +
                     std::string(moduleName));
     }
@@ -715,26 +705,26 @@ int testOldestArbiterInitialResetMemoryInit(const std::filesystem::path& sourceP
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
-    const wolvrix::lib::grh::Graph* graph = design.findGraph(moduleName);
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
+    const wolvrix::lib::core::Graph* graph = design.findGraph(moduleName);
     if (!graph) {
         return fail("Missing graph for " + std::string(moduleName));
     }
 
-    const wolvrix::lib::grh::Port* resetPort = findInputPort(*graph, "reset");
+    const wolvrix::lib::core::Port* resetPort = findInputPort(*graph, "reset");
     if (!resetPort || !resetPort->value.valid()) {
         return fail("reset input port should be preserved for " + std::string(moduleName));
     }
 
-    std::optional<wolvrix::lib::grh::Operation> priorityMemory;
-    for (wolvrix::lib::grh::OperationId opId : graph->operations()) {
-        const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kRegister &&
+    std::optional<wolvrix::lib::core::Operation> priorityMemory;
+    for (wolvrix::lib::core::OperationId opId : graph->operations()) {
+        const wolvrix::lib::core::Operation op = graph->getOperation(opId);
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::registerDecl &&
             op.symbolText() == std::string_view("reset")) {
-            return fail("reset input should not be converted to kRegister for " +
+            return fail("reset input should not be converted to grh.registerDecl for " +
                         std::string(moduleName));
         }
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kRegister &&
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::registerDecl &&
             op.symbolText() == std::string_view("priorityVecReg") &&
             getAttrInts(op, "shape")) {
             priorityMemory = op;
@@ -744,40 +734,29 @@ int testOldestArbiterInitialResetMemoryInit(const std::filesystem::path& sourceP
         return fail("Missing priorityVecReg array register for " + std::string(moduleName));
     }
 
-    auto kinds = getAttrStrings(*priorityMemory, "initKind");
-    auto values = getAttrStrings(*priorityMemory, "initValue");
-    auto starts = getAttrInts(*priorityMemory, "initStart");
-    auto lens = getAttrInts(*priorityMemory, "initLen");
-    if (!kinds || !values || !starts || !lens) {
-        return fail("priorityVecReg missing array init attrs for " + std::string(moduleName));
-    }
-    if (kinds->size() != values->size() || values->size() != starts->size() ||
-        starts->size() != lens->size()) {
-        return fail("priorityVecReg array init attr size mismatch for " +
-                    std::string(moduleName));
-    }
-
+    using ::wolvrix::lib::dialect::grh::InitKind;
+    const auto steps = ::wolvrix::lib::dialect::grh::explicitStateInitSpec(*graph, priorityMemory->id());
     std::map<int64_t, int64_t> rows;
-    for (std::size_t i = 0; i < values->size(); ++i) {
-        if ((*kinds)[i] != "literal") {
+    for (const auto& step : steps) {
+        if (step.kind != ::wolvrix::lib::dialect::grh::InitKind::Fill || step.random) {
             return fail("priorityVecReg init should be literal for " + std::string(moduleName));
         }
-        auto parsed = parseLogicLiteralInt((*values)[i]);
+        auto parsed = parseLogicLiteralInt(step.value);
         if (!parsed) {
             return fail("priorityVecReg init literal did not parse for " +
                         std::string(moduleName));
         }
-        if ((*starts)[i] < 0) {
+        if (!step.start && !step.count) {
             for (std::size_t row = 0; row < expectedRows.size(); ++row) {
                 rows[static_cast<int64_t>(row)] = *parsed;
             }
             continue;
         }
-        if ((*lens)[i] != 1) {
+        if (!step.start || step.count != 1) {
             return fail("priorityVecReg per-row init should have len=1 for " +
                         std::string(moduleName));
         }
-        rows[(*starts)[i]] = *parsed;
+        rows[*step.start] = *parsed;
     }
 
     if (rows.size() != expectedRows.size()) {
@@ -801,8 +780,8 @@ int testPackedAggregateBitSelectGraph(const std::filesystem::path& sourcePath) {
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
-    const wolvrix::lib::grh::Graph* graph = design.findGraph("PackedAggregateBitSelectCase011");
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
+    const wolvrix::lib::core::Graph* graph = design.findGraph("PackedAggregateBitSelectCase011");
     if (!graph) {
         return fail("Missing graph for PackedAggregateBitSelectCase011");
     }

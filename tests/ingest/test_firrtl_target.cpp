@@ -1,4 +1,5 @@
 #include "firrtl_emit_fixture.hpp"
+#include "dialect/grh/ops.hpp"
 #include "../transform/grhsim_oracle.hpp"
 #include "data/firrtl/memory/target_workload.hpp"
 
@@ -15,12 +16,12 @@ void test(const std::filesystem::path& input) {
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
     const auto output = artifact("firrtl-target");
-    wolvrix::lib::store::StoreJson store;
+    wolvrix::lib::core::StoreJson store;
     std::ofstream(output / "selected.json") << *store.storeToString(restored);
     for (const auto& name : request.tops) {
         const auto& graph = *restored.findGraph(name);
         if (name != "MbistClockGateCell")
-            require(count(graph, OperationKind::kInstance) == 0 && count(graph, OperationKind::kBlackbox) == 0, "target accepted a fake external implementation");
+            require(count(graph, ::wolvrix::lib::dialect::grh::op::instance) == 0 && count(graph, ::wolvrix::lib::dialect::grh::op::blackbox) == 0, "target accepted a fake external implementation");
         require(graph.metadata("firrtl.pendingExternalAnnotations").has_value(), "external binding payload was not retained");
     }
     auto queue = restored.clone();
@@ -73,7 +74,7 @@ if(m.RW0__DOT__rdata!=result)throw std::runtime_error("frozen masked 138-bit SRA
     jtag.cloneGraph(request.tops[2], "top");
     for (const auto& name : request.tops) jtag.deleteGraph(name);
     jtag.markAsTop("top");
-    require(count(*jtag.findGraph("top"), OperationKind::kSystemTask) == 1, "frozen verification layer lost its intrinsic");
+    require(count(*jtag.findGraph("top"), ::wolvrix::lib::dialect::grh::op::systemTask) == 1, "frozen verification layer lost its intrinsic");
     grhsim_test::Oracle jtagOracle(*jtag.findGraph("top"));
     firrtl_memory_test::jtagTrace([&](const firrtl_memory_test::Values& inputs, const firrtl_memory_test::Values& expected) {
         const auto observation = jtagOracle.eval(inputs);
@@ -93,11 +94,11 @@ if(m.RW0__DOT__rdata!=result)throw std::runtime_error("frozen masked 138-bit SRA
     clockgate.cloneGraph("MbistClockGateCell", "top");
     for (const auto& name : request.tops) { clockgate.unmarkAsTop(name); }
     clockgate.markAsTop("top");
-    tx::SessionStore clockgateSession;
+    ::wolvrix::lib::core::SessionStore clockgateSession;
     pass(clockgate, clockgateSession, "hier-flatten");
     pass(clockgate, clockgateSession, "latch-transparent-read");
     const auto& clockgraph = *clockgate.findGraph("top");
-    require(count(clockgraph, OperationKind::kInstance) == 0 && count(clockgraph, OperationKind::kBlackbox) == 0,
+    require(count(clockgraph, ::wolvrix::lib::dialect::grh::op::instance) == 0 && count(clockgraph, ::wolvrix::lib::dialect::grh::op::blackbox) == 0,
         "frozen ClockGate did not bind a real SV implementation");
     require(!node::inspect(clockgraph).nodes.empty(), "frozen clockgate lost FIRRTL node provenance");
     require(std::count_if(result.dependencies.begin(), result.dependencies.end(), [](const auto& entry) { return entry.starts_with("inline:"); }) == 1,

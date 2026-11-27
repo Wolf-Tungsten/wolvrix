@@ -1,7 +1,11 @@
 #include "grhsim_oracle.hpp"
+#include "core/detail/rewrite_provenance.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "../../lib/transform/grhsim/rewrite.hpp"
 
 #include "core/store.hpp"
+#include "transform/pass_factory.hpp"
 #include "transform/grhsim/grh-to-grhsim.hpp"
 #include "transform/grhsim/expr-opt.hpp"
 #include "transform/grhsim/used-bits.hpp"
@@ -18,100 +22,96 @@
 #include <iostream>
 #include <random>
 
-namespace grh = wolvrix::lib::grh;
 namespace transform = wolvrix::lib::transform;
 namespace sim = transform::grhsim;
-using grh::OperationKind;
+using ::wolvrix::lib::core::OperationKind;
 
 namespace {
 void require(bool condition, const std::string& message) { if (!condition) throw std::runtime_error(message); }
 
 struct Builder {
-    grh::Design design;
-    grh::Graph& graph = design.createGraph("top");
+    ::wolvrix::lib::core::Design design;
+    ::wolvrix::lib::core::Graph& graph = design.createGraph("top");
+    ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
     Builder() { design.markAsTop("top"); }
-    grh::LogicalType type(int32_t width, std::vector<int64_t> shape = {}, bool sign = false) {
-        return {grh::ValueType::Logic, width, sign, grh::LogicDomain::FourState, std::move(shape)};
+    ::wolvrix::lib::core::LogicalType type(int32_t width, std::vector<int64_t> shape = {}, bool sign = false) {
+        return {::wolvrix::lib::core::ValueType::Logic, width, sign, ::wolvrix::lib::core::LogicDomain::FourState, std::move(shape)};
     }
-    grh::ValueId input(std::string name, int32_t width = 1) {
+    ::wolvrix::lib::core::ValueId input(std::string name, int32_t width = 1) {
         const auto value = graph.createValue(graph.internSymbol(name), type(width)); graph.bindInputPort(name, value); return value;
     }
-    grh::ValueId compute(OperationKind kind, grh::LogicalType type, std::initializer_list<grh::ValueId> args, std::string name = {}) {
+    ::wolvrix::lib::core::ValueId compute(OperationKind kind, ::wolvrix::lib::core::LogicalType type, std::initializer_list<::wolvrix::lib::core::ValueId> args, std::string name = {}) {
         const auto op = name.empty() ? graph.createOperation(kind) : graph.createOperation(kind, graph.internSymbol(name));
         const auto value = graph.createValue(type);
         for (const auto arg : args) graph.addOperand(op, arg);
         graph.addResult(op, value); return value;
     }
-    grh::ValueId constant(int32_t width, std::string literal, std::vector<int64_t> shape = {}) {
-        const auto value = compute(OperationKind::kConstant, type(width, std::move(shape)), {});
+    ::wolvrix::lib::core::ValueId constant(int32_t width, std::string literal, std::vector<int64_t> shape = {}) {
+        const auto value = compute(::wolvrix::lib::dialect::grh::op::constant, type(width, std::move(shape)), {});
         graph.setAttr(graph.valueDef(value), "constValue", std::move(literal)); return value;
     }
-    grh::ValueId slice(grh::ValueId source, int32_t lo, int32_t width) {
-        const auto value = compute(OperationKind::kSliceStatic, type(width), {source});
+    ::wolvrix::lib::core::ValueId slice(::wolvrix::lib::core::ValueId source, int32_t lo, int32_t width) {
+        const auto value = compute(::wolvrix::lib::dialect::grh::op::sliceStatic, type(width), {source});
         graph.setAttr(graph.valueDef(value), "sliceStart", static_cast<int64_t>(lo));
         graph.setAttr(graph.valueDef(value), "sliceEnd", static_cast<int64_t>(lo + width - 1)); return value;
     }
-    grh::OperationId state(std::string name, grh::LogicalType type, std::string initial, bool anchor = true, bool latch = false) {
-        const auto op = graph.createOperation(latch ? OperationKind::kLatch : OperationKind::kRegister, graph.internSymbol(name));
-        grh::setStateLogicalType(graph, op, type);
-        if (type.shape.empty()) graph.setAttr(op, "initValue", initial);
-        else {
-            graph.setAttr(op, "initKind", std::vector<std::string>{"literal"});
-            graph.setAttr(op, "initValue", std::vector<std::string>{initial});
-        }
+    ::wolvrix::lib::core::OperationId state(std::string name, ::wolvrix::lib::core::LogicalType type, ::wolvrix::lib::dialect::grh::InitStep initial, bool anchor = true, bool latch = false) {
+        const auto op = graph.createOperation(latch ? ::wolvrix::lib::dialect::grh::op::latch : ::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol(name));
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, op, type);
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, op, {std::move(initial)});
         if (anchor) graph.addDeclaredSymbol(graph.operationSymbol(op));
         graph.setAttr(op, "originModules", std::vector<std::string>{"top$" + name}); return op;
     }
-    grh::ValueId read(grh::OperationId state, std::initializer_list<grh::ValueId> indices = {}) {
-        const auto stateType = grh::stateLogicalType(graph, state);
+    ::wolvrix::lib::core::ValueId read(::wolvrix::lib::core::OperationId state, std::initializer_list<::wolvrix::lib::core::ValueId> indices = {}) {
+        const auto stateType = ::wolvrix::lib::dialect::grh::stateLogicalType(graph, state);
         auto resultType = stateType;
         for (std::size_t i = 0; i < indices.size(); ++i) resultType.width /= resultType.shape[i];
         resultType.shape.erase(resultType.shape.begin(), resultType.shape.begin() + indices.size());
-        const auto kind = graph.opKind(state) == OperationKind::kLatch ? OperationKind::kLatchReadPort :
-            indices.size() ? OperationKind::kRegisterReadArrayPort : OperationKind::kRegisterReadPort;
+        const auto kind = graph.opKind(state) == ::wolvrix::lib::dialect::grh::op::latch ? ::wolvrix::lib::dialect::grh::op::latchReadPort :
+            indices.size() ? ::wolvrix::lib::dialect::grh::op::registerReadArrayPort : ::wolvrix::lib::dialect::grh::op::registerReadPort;
         const auto value = compute(kind, resultType, indices);
-        graph.setAttr(graph.valueDef(value), kind == OperationKind::kLatchReadPort ? "latchSymbol" : "regSymbol", std::string(graph.getOperation(state).symbolText()));
+        graph.setAttr(graph.valueDef(value), kind == ::wolvrix::lib::dialect::grh::op::latchReadPort ? "latchSymbol" : "regSymbol", std::string(graph.getOperation(state).symbolText()));
         return value;
     }
-    grh::OperationId write(OperationKind kind, grh::OperationId target, std::initializer_list<grh::ValueId> args,
+    ::wolvrix::lib::core::OperationId write(OperationKind kind, ::wolvrix::lib::core::OperationId target, std::initializer_list<::wolvrix::lib::core::ValueId> args,
                            std::vector<std::string> edges = {"posedge"}) {
         const auto op = graph.createOperation(kind);
         for (const auto arg : args) graph.addOperand(op, arg);
         const std::string symbol(graph.getOperation(target).symbolText());
-        graph.setAttr(op, kind == OperationKind::kLatchWritePort ? "latchSymbol" : "regSymbol", symbol);
-        graph.assignWriterOrder(op, symbol);
-        if (kind != OperationKind::kLatchWritePort) graph.setAttr(op, "eventEdge", std::move(edges));
+        graph.setAttr(op, kind == ::wolvrix::lib::dialect::grh::op::latchWritePort ? "latchSymbol" : "regSymbol", symbol);
+        writerOrder.assign(graph, op, symbol);
+        if (kind != ::wolvrix::lib::dialect::grh::op::latchWritePort) graph.setAttr(op, "eventEdge", std::move(edges));
         return op;
     }
-    void output(std::string name, grh::ValueId value) { graph.bindOutputPort(name, value); }
+    void output(std::string name, ::wolvrix::lib::core::ValueId value) { graph.bindOutputPort(name, value); }
 };
 
-bool run(grh::Design& design, std::unique_ptr<transform::Pass> pass, bool* changed = nullptr,
+bool run(::wolvrix::lib::core::Design& design, std::unique_ptr<::wolvrix::lib::core::Pass> pass, bool* changed = nullptr,
          std::optional<bool> keepDeclaredSymbols = std::nullopt) {
-    transform::PassManager manager; manager.options().keepDeclaredSymbols = keepDeclaredSymbols;
-    manager.addPass(std::move(pass)); transform::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassManager manager; manager.options().keepDeclaredSymbols = keepDeclaredSymbols;
+    manager.addPass(std::move(pass)); ::wolvrix::lib::core::PassDiagnostics diagnostics;
     const auto result = manager.run(design, diagnostics);
     if (changed) *changed = result.changed;
     if (!result.success) for (const auto& message : diagnostics.messages()) std::cerr << message.message << '\n';
     return result.success;
 }
-std::size_t count(const grh::Graph& graph, OperationKind kind) {
+std::size_t count(const ::wolvrix::lib::core::Graph& graph, OperationKind kind) {
     return std::count_if(graph.operations().begin(), graph.operations().end(), [&](auto op) { return graph.opKind(op) == kind; });
 }
-grh::Design roundTrip(const grh::Design& design) {
-    wolvrix::lib::store::StoreJson store;
+::wolvrix::lib::core::Design roundTrip(const ::wolvrix::lib::core::Design& design) {
+    wolvrix::lib::core::StoreJson store;
     const auto json = store.storeToString(design); require(json.has_value(), "checkpoint store failed");
-    auto loaded = grh::Design::fromJsonString(*json);
+    auto loaded = ::wolvrix::lib::core::Design::fromJsonString(*json);
     require(run(loaded, std::make_unique<transform::GrhVerifyPass>()), "checkpoint verify failed"); return loaded;
 }
-void convert(grh::Design& design) { require(run(design, std::make_unique<sim::GrhToGrhsimPass>()), "conversion failed"); }
+void convert(::wolvrix::lib::core::Design& design) { require(run(design, std::make_unique<sim::GrhToGrhsimPass>()), "conversion failed"); }
 
 void testOperandReplacement() {
     Builder b;
     const auto a = b.input("a", 8), c = b.input("c", 8), d = b.input("d", 8);
-    const auto value = b.compute(OperationKind::kConcat, b.type(32), {a, c, a, d});
+    const auto value = b.compute(::wolvrix::lib::dialect::grh::op::concat, b.type(32), {a, c, a, d});
     const auto op = b.graph.valueDef(value);
-    const auto check = [&](std::initializer_list<grh::ValueId> expected) {
+    const auto check = [&](std::initializer_list<::wolvrix::lib::core::ValueId> expected) {
         require(std::equal(expected.begin(), expected.end(), b.graph.opOperands(op).begin(),
                            b.graph.opOperands(op).end()), "replacement operands differ");
         for (const auto input : {a, c, d}) {
@@ -140,9 +140,9 @@ void testOperandReplacement() {
 
     // Repeated arguments and non-creation-order erasure exercise the moved
     // use's backlink, including insert/erase index shifts and bulk aliases.
-    std::vector<grh::OperationId> consumers;
+    std::vector<::wolvrix::lib::core::OperationId> consumers;
     for (unsigned i = 0; i < 1024; ++i)
-        consumers.push_back(b.graph.valueDef(b.compute(OperationKind::kConcat, b.type(24), {a, a, c})));
+        consumers.push_back(b.graph.valueDef(b.compute(::wolvrix::lib::dialect::grh::op::concat, b.type(24), {a, a, c})));
     for (std::size_t i = 0; i < consumers.size(); i += 2) {
         b.graph.insertOperand(consumers[i], 1, d);
         b.graph.eraseOperand(consumers[i], 0);
@@ -156,7 +156,7 @@ void testOperandReplacement() {
         require(view.users().empty(), "high fanout erasure left stale uses");
     }
     b.graph.freeze();
-    const auto appended = b.compute(OperationKind::kConcat, b.type(24), {a, c, c});
+    const auto appended = b.compute(::wolvrix::lib::dialect::grh::op::concat, b.type(24), {a, c, c});
     const auto appendedOp = b.graph.valueDef(appended);
     b.graph.replaceOperand(appendedOp, 0, c);
     b.graph.freeze();
@@ -164,7 +164,7 @@ void testOperandReplacement() {
     require(b.graph.eraseOp(b.graph.valueDef(appended)), "reloaded use backlinks differ");
 }
 
-void compare(const grh::Design& reference, const grh::Design& candidate, const std::vector<std::string>& probes,
+void compare(const ::wolvrix::lib::core::Design& reference, const ::wolvrix::lib::core::Design& candidate, const std::vector<std::string>& probes,
              uint32_t samples, std::string_view stem) {
     grhsim_test::Oracle old(*reference.findGraph("top"), probes), current(*candidate.findGraph("top"), probes);
     std::mt19937_64 random(417);
@@ -227,14 +227,14 @@ void testF22Passes() {
     {
         Builder b;
         const auto input = b.input("input", 8);
-        const auto base = b.compute(OperationKind::kAssign, b.type(8), {input});
-        const auto mux = b.compute(OperationKind::kMux, b.type(8), {base, base, base});
+        const auto base = b.compute(::wolvrix::lib::dialect::grh::op::assign, b.type(8), {input});
+        const auto mux = b.compute(::wolvrix::lib::dialect::grh::op::mux, b.type(8), {base, base, base});
         const auto muxOp = b.graph.valueDef(mux);
-        const auto view = b.compute(OperationKind::kAssign, b.type(8), {mux});
+        const auto view = b.compute(::wolvrix::lib::dialect::grh::op::assign, b.type(8), {mux});
         b.output("out", view);
         require(run(b.design, std::make_unique<sim::ExprOptPass>()), "F22 ExprOpt failed");
         require(std::find(b.graph.operations().begin(), b.graph.operations().end(), muxOp) != b.graph.operations().end() &&
-                    b.graph.opKind(muxOp) == OperationKind::kAssign,
+                    b.graph.opKind(muxOp) == ::wolvrix::lib::dialect::grh::op::assign,
                 "F22 ExprOpt did not rewrite the same-arm mux without hidden DCE");
     }
 
@@ -244,16 +244,16 @@ void testF22Passes() {
     {
         Builder b;
         const auto input = b.input("input", 8), select = b.input("select");
-        const auto left = b.compute(OperationKind::kNot, b.type(8), {input});
-        const auto right = b.compute(OperationKind::kNot, b.type(8), {input});
+        const auto left = b.compute(::wolvrix::lib::dialect::grh::op::bitNot, b.type(8), {input});
+        const auto right = b.compute(::wolvrix::lib::dialect::grh::op::bitNot, b.type(8), {input});
         const auto rightOp = b.graph.valueDef(right);
-        const auto mux = b.compute(OperationKind::kMux, b.type(8), {select, left, right});
+        const auto mux = b.compute(::wolvrix::lib::dialect::grh::op::mux, b.type(8), {select, left, right});
         const auto muxOp = b.graph.valueDef(mux);
-        const auto view = b.compute(OperationKind::kAssign, b.type(8), {mux});
+        const auto view = b.compute(::wolvrix::lib::dialect::grh::op::assign, b.type(8), {mux});
         b.output("out", view);
         require(run(b.design, std::make_unique<sim::ExprOptPass>()), "F22 structural ExprOpt failed");
         require(std::find(b.graph.operations().begin(), b.graph.operations().end(), muxOp) !=
-                    b.graph.operations().end() && b.graph.opKind(muxOp) == OperationKind::kAssign,
+                    b.graph.operations().end() && b.graph.opKind(muxOp) == ::wolvrix::lib::dialect::grh::op::assign,
                 "F22 ExprOpt did not rewrite a structurally redundant mux without hidden DCE");
         require(run(b.design, std::make_unique<transform::DeadCodeElimPass>()),
                 "explicit DCE after F22 ExprOpt failed");
@@ -268,19 +268,19 @@ void testF22Passes() {
     {
         Builder b;
         const auto clk = b.input("clk"), enable = b.input("enable"), data = b.input("data", 8);
-        auto twoState = b.type(8); twoState.domain = grh::LogicDomain::TwoState;
-        auto dataType = b.graph.valueLogicalType(data); dataType.domain = grh::LogicDomain::TwoState;
+        auto twoState = b.type(8); twoState.domain = ::wolvrix::lib::core::LogicDomain::TwoState;
+        auto dataType = b.graph.valueLogicalType(data); dataType.domain = ::wolvrix::lib::core::LogicDomain::TwoState;
         b.graph.setValueLogicalType(data, dataType);
-        const auto state = b.state("declared_wide", twoState, "8'h00", true);
+        const auto state = b.state("declared_wide", twoState, {::wolvrix::lib::dialect::grh::InitKind::Constant, "8'h00"});
         const auto readValue = b.read(state);
         const auto lowValue = b.slice(readValue, 0, 3);
         b.output("low", lowValue);
-        b.write(OperationKind::kRegisterWritePort, state, {enable, data, clk});
-        const auto deadPure = b.compute(OperationKind::kNot, b.type(8), {data});
+        b.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {enable, data, clk});
+        const auto deadPure = b.compute(::wolvrix::lib::dialect::grh::op::bitNot, b.type(8), {data});
         const auto deadPureOp = b.graph.valueDef(deadPure);
         const bool usedBitsOk = run(b.design, std::make_unique<sim::UsedBitsPass>(), nullptr, false);
         require(usedBitsOk, "F22 UsedBits failed");
-        require(grh::stateLogicalType(b.graph, state).width == 3,
+        require(::wolvrix::lib::dialect::grh::stateLogicalType(b.graph, state).width == 3,
                 "F22 UsedBits kept a declared state at its original width");
         require(std::find(b.graph.operations().begin(), b.graph.operations().end(), deadPureOp) !=
                     b.graph.operations().end(), "F22 UsedBits performed hidden DCE");
@@ -294,11 +294,11 @@ void testF22Passes() {
     // eligible for the same prefix narrowing as a literal initializer.
     {
         Builder b;
-        auto twoState = b.type(8); twoState.domain = grh::LogicDomain::TwoState;
-        const auto state = b.state("random_wide", twoState, "$random", true);
+        auto twoState = b.type(8); twoState.domain = ::wolvrix::lib::core::LogicDomain::TwoState;
+        const auto state = b.state("random_wide", twoState, {::wolvrix::lib::dialect::grh::InitKind::Random});
         b.output("low", b.slice(b.read(state), 0, 3));
         require(run(b.design, std::make_unique<sim::UsedBitsPass>(), nullptr, false), "F22 random UsedBits failed");
-        require(grh::stateLogicalType(b.graph, state).width == 3,
+        require(::wolvrix::lib::dialect::grh::stateLogicalType(b.graph, state).width == 3,
                 "F22 UsedBits rejected a random scalar initializer");
     }
 }
@@ -306,11 +306,11 @@ void testF22Passes() {
 void testF24UsedBitsIndexedReadKeepsFullIndex() {
     Builder b;
     const auto rawIndex = b.input("index", 4);
-    const auto computedIndex = b.compute(OperationKind::kOr, b.type(4),
+    const auto computedIndex = b.compute(::wolvrix::lib::dialect::grh::op::bitOr, b.type(4),
                                           {rawIndex, b.constant(4, "4'b0000")});
-    const auto indexView = b.compute(OperationKind::kAssign, b.type(4), {computedIndex});
+    const auto indexView = b.compute(::wolvrix::lib::dialect::grh::op::assign, b.type(4), {computedIndex});
     const auto state = b.state("rows", b.type(128, {16}),
-        "128'h0f0e0d0c0b0a09080706050403020100", false);
+        {::wolvrix::lib::dialect::grh::InitKind::Constant, "128'h0f0e0d0c0b0a09080706050403020100"}, false);
     b.output("selected", b.read(state, {indexView}));
     b.output("index_low", b.slice(computedIndex, 0, 1));
     auto reference = roundTrip(b.design);
@@ -344,12 +344,12 @@ void testF24UsedBitsIndexedReadKeepsFullIndex() {
 }
 
 void testF24UsedBitsPreservesFourStateArithmetic() {
-    for (const auto kind : {OperationKind::kAdd, OperationKind::kSub, OperationKind::kMul}) {
+    for (const auto kind : {::wolvrix::lib::dialect::grh::op::add, ::wolvrix::lib::dialect::grh::op::sub, ::wolvrix::lib::dialect::grh::op::mul}) {
         Builder b;
-        const auto packed = b.compute(OperationKind::kConcat, b.type(8),
+        const auto packed = b.compute(::wolvrix::lib::dialect::grh::op::concat, b.type(8),
                                       {b.constant(4, "4'bxxxx"), b.constant(4, "4'b0011")});
-        const bool multiply = kind == OperationKind::kMul;
-        const auto lhs = multiply ? packed : b.compute(OperationKind::kConcat, b.type(9),
+        const bool multiply = kind == ::wolvrix::lib::dialect::grh::op::mul;
+        const auto lhs = multiply ? packed : b.compute(::wolvrix::lib::dialect::grh::op::concat, b.type(9),
                                                         {b.constant(1, "1'b0"), packed});
         const auto rhs = b.constant(multiply ? 8 : 9, multiply ? "8'd3" : "9'd1");
         const auto result = b.compute(kind, b.type(multiply ? 16 : 9), {lhs, rhs});
@@ -393,13 +393,13 @@ void testF24UsedBitsPreservesFourStateArithmetic() {
     }
 
     // TwoState arithmetic retains the modular low-prefix optimization.
-    for (const auto kind : {OperationKind::kAdd, OperationKind::kSub, OperationKind::kMul}) {
+    for (const auto kind : {::wolvrix::lib::dialect::grh::op::add, ::wolvrix::lib::dialect::grh::op::sub, ::wolvrix::lib::dialect::grh::op::mul}) {
         Builder b;
         const auto lhs = b.input("lhs", 8), rhs = b.input("rhs", 8);
-        const auto result = b.compute(kind, b.type(kind == OperationKind::kMul ? 16 : 8), {lhs, rhs});
+        const auto result = b.compute(kind, b.type(kind == ::wolvrix::lib::dialect::grh::op::mul ? 16 : 8), {lhs, rhs});
         b.output("low", b.slice(result, 0, 4));
         for (const auto value : b.graph.values()) {
-            auto type = b.graph.valueLogicalType(value); type.domain = grh::LogicDomain::TwoState;
+            auto type = b.graph.valueLogicalType(value); type.domain = ::wolvrix::lib::core::LogicDomain::TwoState;
             b.graph.setValueLogicalType(value, type);
         }
         auto reference = roundTrip(b.design);
@@ -422,11 +422,11 @@ void testGrhToGrhsimSemanticTree() {
     {
         Builder b;
         const auto zero = b.constant(8, "8'h00"), input = b.input("input", 8);
-        const auto value = b.compute(OperationKind::kAnd, b.type(8), {input, zero});
+        const auto value = b.compute(::wolvrix::lib::dialect::grh::op::bitAnd, b.type(8), {input, zero});
         b.output("out", value);
         auto& tree = b.graph.getOrCreateSemanticTree("unit.fir", "Circuit", "top");
         const auto node = b.graph.addSemanticNode({0, tree.root(), "out", {b.graph.valueDef(value)}, {value}});
-        grh::SemanticBinding binding;
+        ::wolvrix::lib::core::SemanticBinding binding;
         binding.semantic = node;
         binding.value = value;
         binding.sourceWidth = 8;
@@ -438,7 +438,7 @@ void testGrhToGrhsimSemanticTree() {
         auto pass = transform::makePass("constant-analysis", {}, error);
         require(bool(pass) && error.empty(), "missing constant-analysis factory");
         require(run(b.design, std::move(pass)), "constant-analysis rejected supported F28 Nodes");
-        require(b.graph.opKind(operation) == OperationKind::kConstant &&
+        require(b.graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::constant &&
                 b.graph.operations().size() == opCount && b.graph.semanticNodeState(node) == state &&
                 b.graph.semanticBindings().size() == 1 && b.graph.semanticBindings().front() == binding,
                 "constant-analysis changed result identity, source binding or performed hidden DCE");
@@ -446,38 +446,38 @@ void testGrhToGrhsimSemanticTree() {
         require(slang::SVInt::fromString(oracle.eval({{"input", 123}}).outputs.at("out")).as<uint64_t>() == 0,
                 "constant-analysis failed independent and-zero result");
     }
-    for (const std::string name : {
-            "grh-to-grhsim", "simplify"}) {
+    {
+        const std::string name = "simplify";
         Builder b;
         const auto input = b.input("input", 8);
-        const auto value = b.compute(OperationKind::kNot, b.type(8), {input});
+        const auto value = b.compute(::wolvrix::lib::dialect::grh::op::bitNot, b.type(8), {input});
         b.output("out", value);
         auto &tree = b.graph.getOrCreateSemanticTree("unit.fir", "Circuit", "top");
         const auto node = tree.addNode(tree.root(), "out");
         b.graph.setOpSemanticIds(b.graph.valueDef(value), std::array{node});
-        const auto stamp = transform::DesignStamp::capture(b.graph);
+        const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(b.graph);
         std::string error;
         auto pass = transform::makePass(name, {}, error);
         require(bool(pass), "missing pass factory: " + name);
-        transform::PassManager manager;
+        ::wolvrix::lib::core::PassManager manager;
         manager.addPass(std::move(pass));
-        transform::PassDiagnostics diagnostics;
+        ::wolvrix::lib::core::PassDiagnostics diagnostics;
         const auto result = manager.run(b.design, diagnostics);
         require(!result.success && !result.changed && diagnostics.hasError() && stamp.matches(b.graph) &&
-                diagnostics.messages().front().message.find("F28 SemanticTree") != std::string::npos,
-                "unmigrated pass ran on F28 Nodes: " + name);
+                diagnostics.messages().front().message.find("SemanticTree Node membership") != std::string::npos,
+                "pass accepted unsupported SemanticTree Nodes: " + name);
     }
 
     // A plain SV-style graph has no SemanticTree. Conversion must keep that
     // representation valid and must not invent source identities.
     Builder plain;
     const auto plainClk = plain.input("clk"), plainEnable = plain.input("enable"), plainData = plain.input("data", 8);
-    const auto plainState = plain.state("plain_state", plain.type(8), "8'h00");
+    const auto plainState = plain.state("plain_state", plain.type(8), {::wolvrix::lib::dialect::grh::InitKind::Constant, "8'h00"});
     const auto plainRead = plain.read(plainState);
     plain.output("out", plainRead);
-    plain.write(OperationKind::kRegisterWritePort, plainState, {plainEnable, plainData, plainClk});
+    plain.write(::wolvrix::lib::dialect::grh::op::registerWritePort, plainState, {plainEnable, plainData, plainClk});
     convert(plain.design);
-    require(!plain.graph.semanticTree(), "grh-to-grhsim created a SemanticTree for a plain graph");
+    require(!plain.graph.semanticTree(), "grhsim-dialect-translate created a SemanticTree for a plain graph");
     for (const auto op : plain.graph.operations())
         require(plain.graph.opSemanticIds(op).empty(), "plain conversion invented operation SemanticIds");
     for (const auto value : plain.graph.values())
@@ -487,7 +487,7 @@ void testGrhToGrhsimSemanticTree() {
 void testF23SplitNodes() {
     Builder b;
     const auto lhs = b.input("lhs", 8), rhs = b.input("rhs", 8);
-    const auto wide = b.compute(OperationKind::kAnd, b.type(8), {lhs, rhs});
+    const auto wide = b.compute(::wolvrix::lib::dialect::grh::op::bitAnd, b.type(8), {lhs, rhs});
     const auto low = b.slice(wide, 0, 3), high = b.slice(wide, 5, 2);
     // Independent static readers make these small cuts profitable under the
     // GSIM boundary/crossing/delta policy while preserving the observed ports.
@@ -499,8 +499,8 @@ void testF23SplitNodes() {
     const auto wideOp = b.graph.valueDef(wide);
     require(run(b.design, std::make_unique<transform::SplitNodesPass>()),
             "F23 SplitNodes failed");
-    require(b.graph.opKind(b.graph.valueDef(low)) == OperationKind::kAssign &&
-                b.graph.opKind(b.graph.valueDef(high)) == OperationKind::kAssign,
+    require(b.graph.opKind(b.graph.valueDef(low)) == ::wolvrix::lib::dialect::grh::op::assign &&
+                b.graph.opKind(b.graph.valueDef(high)) == ::wolvrix::lib::dialect::grh::op::assign,
             "F23 SplitNodes did not retarget static slices");
     require(b.graph.valueWidth(b.graph.opOperands(b.graph.valueDef(low))[0]) == 3 &&
                 b.graph.valueWidth(b.graph.opOperands(b.graph.valueDef(high))[0]) == 2,
@@ -524,7 +524,7 @@ void testF24SplitNodesShapedInputView() {
         Builder b;
         const auto input = b.graph.createValue(b.graph.internSymbol("array"), b.type(24, {3}, sign));
         b.graph.bindInputPort("array", input);
-        const auto flat = b.compute(OperationKind::kAssign, b.type(24), {input});
+        const auto flat = b.compute(::wolvrix::lib::dialect::grh::op::assign, b.type(24), {input});
         const auto selected = b.slice(flat, 9, 5);
         for (int copy = 0; copy < 18; ++copy)
             for (const auto [lo, width] : std::array{std::pair{0, 9}, std::pair{9, 5}, std::pair{14, 10}})
@@ -535,13 +535,13 @@ void testF24SplitNodesShapedInputView() {
         require(run(b.design, std::make_unique<transform::SplitNodesPass>()),
                 "SplitNodes failed to slice an array through a scalar assignment");
         const auto selectedOp = b.graph.valueDef(selected);
-        require(b.graph.opKind(selectedOp) == OperationKind::kAssign,
+        require(b.graph.opKind(selectedOp) == ::wolvrix::lib::dialect::grh::op::assign,
                 "SplitNodes did not replace the scalar view's slice");
         const auto replacement = b.graph.opOperands(selectedOp)[0];
         require(b.graph.valueLogicalType(replacement) == b.type(5),
                 "SplitNodes retained array shape or signedness on a bit-range view");
         const auto view = b.graph.valueDef(replacement);
-        require(b.graph.opKind(view) == OperationKind::kSliceStatic &&
+        require(b.graph.opKind(view) == ::wolvrix::lib::dialect::grh::op::sliceStatic &&
                     b.graph.opOperands(view)[0] == input,
                 "SplitNodes did not preserve the shaped source of the scalar slice");
 
@@ -560,10 +560,10 @@ void testF24SplitNodesRecursiveOperandsAndAttributes() {
     const auto select = b.input("select");
     auto left = a, right = c;
     for (int i = 0; i < 32; ++i) {
-        left = b.compute(OperationKind::kXor, b.type(16), {left, c});
-        right = b.compute(OperationKind::kAnd, b.type(16), {right, a});
+        left = b.compute(::wolvrix::lib::dialect::grh::op::bitXor, b.type(16), {left, c});
+        right = b.compute(::wolvrix::lib::dialect::grh::op::bitAnd, b.type(16), {right, a});
     }
-    const auto joined = b.compute(OperationKind::kMux, b.type(16), {select, left, right});
+    const auto joined = b.compute(::wolvrix::lib::dialect::grh::op::mux, b.type(16), {select, left, right});
     const auto source = b.graph.valueDef(joined);
     b.graph.setAttr(source, "originModules", std::vector<std::string>{"top$source"});
     b.graph.setAttr(source, "splitFixture", std::string("copied"));
@@ -579,11 +579,11 @@ void testF24SplitNodesRecursiveOperandsAndAttributes() {
     for (const auto value : {low, high}) {
         const auto replacement = b.graph.opOperands(b.graph.valueDef(value))[0];
         const auto clone = b.graph.valueDef(replacement);
-        require(b.graph.opKind(clone) == OperationKind::kMux &&
-                    sim::attribute<std::string>(b.graph, clone, "splitFixture") == "copied" &&
-                    sim::attribute<std::vector<int64_t>>(b.graph, clone, "splitFixtureBits") ==
+        require(b.graph.opKind(clone) == ::wolvrix::lib::dialect::grh::op::mux &&
+                    ::wolvrix::lib::core::readAttribute<std::string>(b.graph, clone, "splitFixture") == "copied" &&
+                    ::wolvrix::lib::core::readAttribute<std::vector<int64_t>>(b.graph, clone, "splitFixtureBits") ==
                         std::vector<int64_t>{2, 3, 5} &&
-                    sim::attribute<std::vector<std::string>>(b.graph, clone, "originModules") ==
+                    ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(b.graph, clone, "originModules") ==
                         std::vector<std::string>{"top$source"},
                 "SplitNodes did not preserve source attributes across graph pool growth");
     }
@@ -599,18 +599,18 @@ void testF24SplitNodesRecursiveOperandsAndAttributes() {
 void testF23PatternDetect() {
     Builder b;
     const auto high = b.input("high", 4), low = b.input("low", 4);
-    const auto joined = b.compute(OperationKind::kConcat, b.type(8), {high, low}, "joined");
+    const auto joined = b.compute(::wolvrix::lib::dialect::grh::op::concat, b.type(8), {high, low}, "joined");
     const auto expected = b.constant(8, "8'hA5");
-    const auto match = b.compute(OperationKind::kEq, b.type(1), {joined, expected}, "match");
+    const auto match = b.compute(::wolvrix::lib::dialect::grh::op::eq, b.type(1), {joined, expected}, "match");
     b.output("match", match);
     const auto joinedOp = b.graph.valueDef(joined), matchOp = b.graph.valueDef(match);
     require(run(b.design, std::make_unique<transform::PatternDetectPass>()),
             "F23 PatternDetect failed");
-    require(b.graph.opKind(matchOp) == OperationKind::kAnd &&
+    require(b.graph.opKind(matchOp) == ::wolvrix::lib::dialect::grh::op::bitAnd &&
                 b.graph.opOperands(matchOp).size() == 2,
             "F23 PatternDetect did not split concat equality");
     for (const auto operand : b.graph.opOperands(matchOp))
-        require(b.graph.opKind(b.graph.valueDef(operand)) == OperationKind::kEq,
+        require(b.graph.opKind(b.graph.valueDef(operand)) == ::wolvrix::lib::dialect::grh::op::eq,
                 "F23 PatternDetect did not create equality tests");
     require(std::find(b.graph.operations().begin(), b.graph.operations().end(), joinedOp) !=
                 b.graph.operations().end(),
@@ -625,19 +625,19 @@ void testF23PatternDetect() {
 void testF23AliasAnalysis() {
     Builder b;
     const auto input = b.input("input", 8);
-    const auto alias = b.compute(OperationKind::kAssign, b.type(8), {input}, "alias");
+    const auto alias = b.compute(::wolvrix::lib::dialect::grh::op::assign, b.type(8), {input}, "alias");
     const auto full = b.slice(alias, 0, 8);
-    const auto consumer = b.compute(OperationKind::kNot, b.type(8), {full}, "consumer");
-    const auto unused = b.compute(OperationKind::kNot, b.type(8), {input}, "unused");
+    const auto consumer = b.compute(::wolvrix::lib::dialect::grh::op::bitNot, b.type(8), {full}, "consumer");
+    const auto unused = b.compute(::wolvrix::lib::dialect::grh::op::bitNot, b.type(8), {input}, "unused");
     b.output("out", consumer);
     const auto aliasOp = b.graph.valueDef(alias), fullOp = b.graph.valueDef(full);
     const auto unusedOp = b.graph.valueDef(unused);
     require(run(b.design, std::make_unique<transform::AliasAnalysisPass>()),
             "F23 AliasAnalysis failed");
-    const auto hasOp = [&](grh::OperationId op) {
+    const auto hasOp = [&](::wolvrix::lib::core::OperationId op) {
         return std::ranges::find(b.graph.operations(), op) != b.graph.operations().end();
     };
-    const auto hasValue = [&](grh::ValueId value) {
+    const auto hasValue = [&](::wolvrix::lib::core::ValueId value) {
         return std::ranges::find(b.graph.values(), value) != b.graph.values().end();
     };
     require(hasOp(aliasOp) && hasOp(fullOp) && hasOp(unusedOp) && hasValue(alias) && hasValue(full),
@@ -652,19 +652,19 @@ void testF23AliasAnalysis() {
 
 void testF23ConstantAnalysis() {
     // A pure scalar expression whose complete input cone is literal constants
-    // becomes a kConstant in place.  The pass must preserve the output value
+    // becomes a grh.constant in place.  The pass must preserve the output value
     // identity so callers can inspect the folded producer directly.
     {
         Builder b;
-        const auto sum = b.compute(OperationKind::kAdd, b.type(8),
+        const auto sum = b.compute(::wolvrix::lib::dialect::grh::op::add, b.type(8),
                                    {b.constant(8, "8'h03"), b.constant(8, "8'h04")}, "sum");
         b.output("sum", sum);
         require(run(b.design, std::make_unique<transform::ConstantAnalysisPass>()),
                 "F23 constant analysis failed on a pure expression");
         const auto op = b.graph.valueDef(sum);
-        require(b.graph.opKind(op) == OperationKind::kConstant,
+        require(b.graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::constant,
                 "F23 pure expression was not rewritten to a constant");
-        const auto folded = slang::SVInt::fromString(sim::attribute<std::string>(b.graph, op, "constValue").value());
+        const auto folded = slang::SVInt::fromString(::wolvrix::lib::core::readAttribute<std::string>(b.graph, op, "constValue").value());
         require(folded.as<uint64_t>() == std::optional<uint64_t>(7),
                 "F23 pure expression produced the wrong literal");
     }
@@ -675,16 +675,16 @@ void testF23ConstantAnalysis() {
     {
         Builder b;
         const auto input = b.constant(32, "32'd17");
-        const auto pure = b.compute(OperationKind::kSystemFunction, b.type(32), {input}, "clog2");
+        const auto pure = b.compute(::wolvrix::lib::dialect::grh::op::systemFunction, b.type(32), {input}, "clog2");
         b.graph.setAttr(b.graph.valueDef(pure), "name", std::string("clog2"));
-        const auto sampled = b.compute(OperationKind::kSystemFunction, b.type(32), {input}, "random");
+        const auto sampled = b.compute(::wolvrix::lib::dialect::grh::op::systemFunction, b.type(32), {input}, "random");
         b.graph.setAttr(b.graph.valueDef(sampled), "name", std::string("random"));
         b.output("pure", pure); b.output("sampled", sampled);
         require(run(b.design, std::make_unique<transform::ConstantAnalysisPass>()),
                 "F23 system-function constant analysis failed");
-        require(b.graph.opKind(b.graph.valueDef(pure)) == OperationKind::kConstant,
+        require(b.graph.opKind(b.graph.valueDef(pure)) == ::wolvrix::lib::dialect::grh::op::constant,
                 "F23 pure system function was not folded");
-        require(b.graph.opKind(b.graph.valueDef(sampled)) == OperationKind::kSystemFunction,
+        require(b.graph.opKind(b.graph.valueDef(sampled)) == ::wolvrix::lib::dialect::grh::op::systemFunction,
                 "F23 sampled system function was folded unsafely");
     }
 
@@ -693,18 +693,18 @@ void testF23ConstantAnalysis() {
     // result is not a compile-time constant.
     {
         Builder b;
-        const auto selected = b.compute(OperationKind::kMux, b.type(8),
+        const auto selected = b.compute(::wolvrix::lib::dialect::grh::op::mux, b.type(8),
                                         {b.constant(1, "1'b1"), b.constant(8, "8'h11"),
                                          b.constant(8, "8'h22")}, "selected");
         const auto select = b.input("select");
-        const auto dynamic = b.compute(OperationKind::kMux, b.type(8),
+        const auto dynamic = b.compute(::wolvrix::lib::dialect::grh::op::mux, b.type(8),
                                        {select, b.constant(8, "8'h11"), b.constant(8, "8'h22")}, "dynamic");
         b.output("selected", selected); b.output("dynamic", dynamic);
         require(run(b.design, std::make_unique<transform::ConstantAnalysisPass>()),
                 "F23 constant analysis failed on muxes");
-        require(b.graph.opKind(b.graph.valueDef(selected)) == OperationKind::kConstant,
+        require(b.graph.opKind(b.graph.valueDef(selected)) == ::wolvrix::lib::dialect::grh::op::constant,
                 "F23 constant-select mux was not folded");
-        require(b.graph.opKind(b.graph.valueDef(dynamic)) == OperationKind::kMux,
+        require(b.graph.opKind(b.graph.valueDef(dynamic)) == ::wolvrix::lib::dialect::grh::op::mux,
                 "F23 dynamic-select mux was folded unsafely");
     }
 
@@ -713,16 +713,16 @@ void testF23ConstantAnalysis() {
     // until an explicit DCE pass is requested.
     {
         Builder b;
-        const auto dead = b.compute(OperationKind::kAdd, b.type(8),
+        const auto dead = b.compute(::wolvrix::lib::dialect::grh::op::add, b.type(8),
                                     {b.constant(8, "8'h09"), b.constant(8, "8'h01")}, "declared_dead");
         b.graph.addDeclaredSymbol(b.graph.operationSymbol(b.graph.valueDef(dead)));
         const auto deadOp = b.graph.valueDef(dead);
-        const auto live = b.compute(OperationKind::kNot, b.type(8), {b.constant(8, "8'h00")}, "live");
+        const auto live = b.compute(::wolvrix::lib::dialect::grh::op::bitNot, b.type(8), {b.constant(8, "8'h00")}, "live");
         b.output("live", live);
         require(run(b.design, std::make_unique<transform::ConstantAnalysisPass>()),
                 "F23 constant analysis failed on an anchored dead cone");
         require(std::find(b.graph.operations().begin(), b.graph.operations().end(), deadOp) !=
-                    b.graph.operations().end() && b.graph.opKind(deadOp) == OperationKind::kConstant,
+                    b.graph.operations().end() && b.graph.opKind(deadOp) == ::wolvrix::lib::dialect::grh::op::constant,
                 "F23 constant analysis performed hidden DCE or lost the declared cone");
         require(b.graph.validateDeclaredSymbols().empty(),
                 "F23 constant analysis invalidated a declared symbol");
@@ -734,7 +734,7 @@ void testConstantAnalysisTopology() {
         Builder b;
         constexpr int32_t repetitions = 32768;
         const auto one = b.constant(1, "1'b1");
-        const auto concat = b.graph.createOperation(OperationKind::kConcat);
+        const auto concat = b.graph.createOperation(::wolvrix::lib::dialect::grh::op::concat);
         const auto value = b.graph.createValue(b.type(repetitions));
         b.graph.addResult(concat, value);
         for (int32_t i = 0; i < repetitions; ++i) b.graph.addOperand(concat, one);
@@ -743,23 +743,23 @@ void testConstantAnalysisTopology() {
                 "ConstantAnalysis repeated-input fixture is invalid GRH");
         require(run(b.design, std::make_unique<transform::ConstantAnalysisPass>()),
                 "ConstantAnalysis failed on a high-fanin repeated input");
-        require(b.graph.opKind(concat) == OperationKind::kConstant,
+        require(b.graph.opKind(concat) == ::wolvrix::lib::dialect::grh::op::constant,
                 "ConstantAnalysis did not fold the high-fanin concat");
-        const auto folded = slang::SVInt::fromString(sim::attribute<std::string>(b.graph, concat, "constValue").value());
+        const auto folded = slang::SVInt::fromString(::wolvrix::lib::core::readAttribute<std::string>(b.graph, concat, "constValue").value());
         require(folded.getBitWidth() == repetitions && !folded.hasUnknown() && folded.countOnes() == repetitions,
                 "ConstantAnalysis produced incorrect repeated concat bits");
     }
     {
         Builder b;
         constexpr int32_t count = 4096;
-        std::vector<grh::ValueId> inputs;
+        std::vector<::wolvrix::lib::core::ValueId> inputs;
         for (int32_t i = 0; i < count; ++i) inputs.push_back(b.graph.createValue(b.type(1)));
-        const auto concat = b.graph.createOperation(OperationKind::kConcat);
+        const auto concat = b.graph.createOperation(::wolvrix::lib::dialect::grh::op::concat);
         const auto value = b.graph.createValue(b.type(count));
         b.graph.addResult(concat, value);
         for (const auto input : inputs) b.graph.addOperand(concat, input);
         for (int32_t i = count; i-- > 0;) {
-            const auto constant = b.graph.createOperation(OperationKind::kConstant);
+            const auto constant = b.graph.createOperation(::wolvrix::lib::dialect::grh::op::constant);
             b.graph.addResult(constant, inputs[i]);
             b.graph.setAttr(constant, "constValue", std::string(i % 2 == 0 ? "1'b1" : "1'b0"));
         }
@@ -768,9 +768,9 @@ void testConstantAnalysisTopology() {
                 "ConstantAnalysis reverse-defined fixture is invalid GRH");
         require(run(b.design, std::make_unique<transform::ConstantAnalysisPass>()),
                 "ConstantAnalysis failed on reverse-defined distinct producers");
-        require(b.graph.opKind(concat) == OperationKind::kConstant,
+        require(b.graph.opKind(concat) == ::wolvrix::lib::dialect::grh::op::constant,
                 "ConstantAnalysis did not topologically fold the reverse-defined concat");
-        const auto folded = slang::SVInt::fromString(sim::attribute<std::string>(b.graph, concat, "constValue").value());
+        const auto folded = slang::SVInt::fromString(::wolvrix::lib::core::readAttribute<std::string>(b.graph, concat, "constValue").value());
         require(folded.countOnes() == count / 2 &&
                     folded.slice(63, 0).as<uint64_t>() == std::optional<uint64_t>(0xaaaaaaaaaaaaaaaaULL),
                 "ConstantAnalysis changed reverse-defined concat operand order");
@@ -782,45 +782,45 @@ void testConstantAnalysisTopology() {
         // A real external producer has several results. Its consumer is
         // deliberately defined first and repeats each result, plus an input
         // with no producer, so decrement multiplicities must match uses.
-        const auto dynamic = b.compute(OperationKind::kConcat, b.type(56), {lhs, lhs, rhs, input, lhs, rhs, rhs});
+        const auto dynamic = b.compute(::wolvrix::lib::dialect::grh::op::concat, b.type(56), {lhs, lhs, rhs, input, lhs, rhs, rhs});
         b.output("dynamic", dynamic);
-        const auto imported = b.graph.createOperation(OperationKind::kDpicImport, b.graph.internSymbol("dpi"));
+        const auto imported = b.graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, b.graph.internSymbol("dpi"));
         b.graph.setAttr(imported, "argsName", std::vector<std::string>{"lhs", "rhs"});
         b.graph.setAttr(imported, "argsDirection", std::vector<std::string>{"output", "output"});
         b.graph.setAttr(imported, "argsWidth", std::vector<int64_t>{8, 8});
         b.graph.setAttr(imported, "argsSigned", std::vector<bool>{false, false});
         b.graph.setAttr(imported, "hasReturn", false);
-        const auto call = b.graph.createOperation(OperationKind::kDpicCall);
+        const auto call = b.graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
         b.graph.addOperand(call, b.constant(1, "1'b1"));
         b.graph.addResult(call, lhs);
         b.graph.addResult(call, rhs);
         b.graph.setAttr(call, "targetImportSymbol", std::string("dpi"));
-        const auto sum = b.compute(OperationKind::kAdd, b.type(8), {b.constant(8, "8'd7"), b.constant(8, "8'd8")});
+        const auto sum = b.compute(::wolvrix::lib::dialect::grh::op::add, b.type(8), {b.constant(8, "8'd7"), b.constant(8, "8'd8")});
         b.output("sum", sum);
         require(run(b.design, std::make_unique<transform::GrhVerifyPass>()),
                 "ConstantAnalysis multi-result fixture is invalid GRH");
         require(run(b.design, std::make_unique<transform::ConstantAnalysisPass>()),
                 "ConstantAnalysis incorrectly rejected multi-result/repeated input topology");
-        require(b.graph.opKind(b.graph.valueDef(dynamic)) == OperationKind::kConcat &&
+        require(b.graph.opKind(b.graph.valueDef(dynamic)) == ::wolvrix::lib::dialect::grh::op::concat &&
                     b.graph.opOperands(b.graph.valueDef(dynamic)).size() == 7,
                 "ConstantAnalysis folded a dynamic multi-result producer");
-        const auto folded = slang::SVInt::fromString(sim::attribute<std::string>(b.graph, b.graph.valueDef(sum), "constValue").value());
+        const auto folded = slang::SVInt::fromString(::wolvrix::lib::core::readAttribute<std::string>(b.graph, b.graph.valueDef(sum), "constValue").value());
         require(folded.as<uint64_t>() == std::optional<uint64_t>(15),
                 "ConstantAnalysis lost an independent constant cone");
     }
     {
         Builder b;
         const auto lhs = b.graph.createValue(b.type(8)), rhs = b.graph.createValue(b.type(8));
-        const auto left = b.graph.createOperation(OperationKind::kNot);
+        const auto left = b.graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot);
         b.graph.addOperand(left, rhs);
         b.graph.addResult(left, lhs);
-        const auto right = b.graph.createOperation(OperationKind::kNot);
+        const auto right = b.graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot);
         b.graph.addOperand(right, lhs);
         b.graph.addResult(right, rhs);
         b.output("out", lhs);
-        transform::PassManager manager;
+        ::wolvrix::lib::core::PassManager manager;
         manager.addPass(std::make_unique<transform::ConstantAnalysisPass>());
-        transform::PassDiagnostics diagnostics;
+        ::wolvrix::lib::core::PassDiagnostics diagnostics;
         require(!manager.run(b.design, diagnostics).success,
                 "ConstantAnalysis accepted a combinational cycle");
         require(std::any_of(diagnostics.messages().begin(), diagnostics.messages().end(), [](const auto& message) {
@@ -832,13 +832,13 @@ void testConstantAnalysisTopology() {
 void testF23CommonExpr() {
     Builder b;
     const auto input = b.input("input", 8);
-    std::vector<grh::OperationId> duplicateOps;
+    std::vector<::wolvrix::lib::core::OperationId> duplicateOps;
     for (int i = 0; i < 5; ++i) {
-        const auto value = b.compute(OperationKind::kNot, b.type(8), {input}, "common" + std::to_string(i));
+        const auto value = b.compute(::wolvrix::lib::dialect::grh::op::bitNot, b.type(8), {input}, "common" + std::to_string(i));
         duplicateOps.push_back(b.graph.valueDef(value));
         b.graph.setAttr(duplicateOps.back(), "originModules", std::vector<std::string>{"origin" + std::to_string(i)});
         if (i == 4) b.graph.addDeclaredSymbol(b.graph.operationSymbol(duplicateOps.back()));
-        b.output("out" + std::to_string(i), b.compute(OperationKind::kAssign, b.type(8), {value}));
+        b.output("out" + std::to_string(i), b.compute(::wolvrix::lib::dialect::grh::op::assign, b.type(8), {value}));
     }
     require(run(b.design, std::make_unique<transform::CommonExprPass>()),
             "F23 CommonExpr failed on repeated pure expressions");
@@ -853,7 +853,7 @@ void testF23CommonExpr() {
         if (!b.graph.valueUsers(b.graph.opResults(op)[0]).empty()) ++liveNot;
     require(liveNot == 1, "F23 CommonExpr did not redirect duplicate users");
     const auto representative = duplicateOps.front();
-    require(transform::getOriginModules(b.graph, representative).value_or(std::vector<std::string>{}).size() == 5,
+    require(::wolvrix::lib::core::detail::getOriginModules(b.graph, representative).value_or(std::vector<std::string>{}).size() == 5,
             "F23 CommonExpr dropped merged origins");
     require(run(b.design, std::make_unique<transform::DeadCodeElimPass>(), nullptr, false),
             "explicit DCE after CommonExpr failed");
@@ -869,8 +869,8 @@ void testCommonExprSharedDagAndDeepChain() {
         Builder b;
         auto value = b.input("input", 8);
         for (int i = 0; i < 48; ++i)
-            value = b.compute(OperationKind::kAdd, b.type(8), {value, value});
-        b.output("out", b.compute(OperationKind::kAssign, b.type(8), {value}));
+            value = b.compute(::wolvrix::lib::dialect::grh::op::add, b.type(8), {value, value});
+        b.output("out", b.compute(::wolvrix::lib::dialect::grh::op::assign, b.type(8), {value}));
         const auto size = b.graph.operations().size();
         bool changed = true;
         require(run(b.design, std::make_unique<transform::CommonExprPass>(), &changed),
@@ -881,16 +881,16 @@ void testCommonExprSharedDagAndDeepChain() {
     {
         Builder b;
         constexpr std::size_t depth = 16000;
-        std::vector<grh::ValueId> values{b.input("input", 8)};
+        std::vector<::wolvrix::lib::core::ValueId> values{b.input("input", 8)};
         for (std::size_t i = 0; i < depth; ++i) values.push_back(b.graph.createValue(b.type(8)));
         // Define consumers first so the first candidate requires the complete
         // postorder traversal rather than hitting already-memoized children.
         for (std::size_t i = depth; i != 0; --i) {
-            const auto op = b.graph.createOperation(OperationKind::kNot);
+            const auto op = b.graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot);
             b.graph.addOperand(op, values[i - 1]);
             b.graph.addResult(op, values[i]);
         }
-        b.output("out", b.compute(OperationKind::kAssign, b.type(8), {values.back()}));
+        b.output("out", b.compute(::wolvrix::lib::dialect::grh::op::assign, b.type(8), {values.back()}));
         bool changed = true;
         require(run(b.design, std::make_unique<transform::CommonExprPass>(), &changed),
                 "CommonExpr failed on a reverse-defined deep unary chain");
@@ -902,13 +902,13 @@ void testCommonExprPolicyAndExactAttributes() {
     const auto policy = [](int copies, int width, bool fanout, bool expected) {
         Builder b;
         const auto input = b.input("input", width);
-        std::vector<grh::OperationId> ops;
+        std::vector<::wolvrix::lib::core::OperationId> ops;
         for (int i = 0; i < copies; ++i) {
-            const auto value = b.compute(OperationKind::kNot, b.type(width), {input});
+            const auto value = b.compute(::wolvrix::lib::dialect::grh::op::bitNot, b.type(width), {input});
             ops.push_back(b.graph.valueDef(value));
-            b.output("out" + std::to_string(i), b.compute(OperationKind::kAssign, b.type(width), {value}));
+            b.output("out" + std::to_string(i), b.compute(::wolvrix::lib::dialect::grh::op::assign, b.type(width), {value}));
             if (fanout && i == 0)
-                b.output("extra", b.compute(OperationKind::kAssign, b.type(width), {value}));
+                b.output("extra", b.compute(::wolvrix::lib::dialect::grh::op::assign, b.type(width), {value}));
         }
         bool changed = false;
         require(run(b.design, std::make_unique<transform::CommonExprPass>(), &changed),
@@ -926,8 +926,8 @@ void testCommonExprPolicyAndExactAttributes() {
         Builder b;
         const auto input = b.input("input", 8);
         for (int i = 0; i < 2; ++i) {
-            const auto value = b.compute(OperationKind::kNot, b.type(8), {input});
-            b.output("out" + std::to_string(i), b.compute(OperationKind::kAdd, b.type(8), {value, value}));
+            const auto value = b.compute(::wolvrix::lib::dialect::grh::op::bitNot, b.type(8), {input});
+            b.output("out" + std::to_string(i), b.compute(::wolvrix::lib::dialect::grh::op::add, b.type(8), {value, value}));
         }
         bool changed = true;
         require(run(b.design, std::make_unique<transform::CommonExprPass>(), &changed),
@@ -940,18 +940,18 @@ void testCommonExprPolicyAndExactAttributes() {
         const std::array values{b.graph.createValue(b.type(8)), b.graph.createValue(b.type(8))};
         const auto defineSources = [&]() {
             for (const auto value : values) {
-                const auto op = b.graph.createOperation(OperationKind::kNot);
+                const auto op = b.graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot);
                 b.graph.addOperand(op, input);
                 b.graph.addResult(op, value);
             }
         };
         if (!reverseDefinitions) defineSources();
-        std::vector<grh::OperationId> sums, users;
+        std::vector<::wolvrix::lib::core::OperationId> sums, users;
         for (int i = 0; i < 2; ++i) {
-            const auto sum = b.compute(OperationKind::kAdd, b.type(8), {values[i], values[i]});
+            const auto sum = b.compute(::wolvrix::lib::dialect::grh::op::add, b.type(8), {values[i], values[i]});
             sums.push_back(b.graph.valueDef(sum));
             for (int j = 0; j < 2; ++j) {
-                const auto user = b.compute(OperationKind::kAssign, b.type(8), {sum});
+                const auto user = b.compute(::wolvrix::lib::dialect::grh::op::assign, b.type(8), {sum});
                 users.push_back(b.graph.valueDef(user));
                 b.output("out" + std::to_string(users.size()), user);
             }
@@ -968,12 +968,12 @@ void testCommonExprPolicyAndExactAttributes() {
         Builder b;
         const auto input = b.input("input", 8);
         for (int i = 0; i < 5; ++i) {
-            const auto value = b.compute(OperationKind::kNot, b.type(8), {input});
+            const auto value = b.compute(::wolvrix::lib::dialect::grh::op::bitNot, b.type(8), {input});
             if (vectorAttribute)
                 b.graph.setAttr(b.graph.valueDef(value), "exact", std::vector<double>{2.0000001 + i * 0.0000001});
             else
                 b.graph.setAttr(b.graph.valueDef(value), "exact", 1.0000001 + i * 0.0000001);
-            b.output("out" + std::to_string(i), b.compute(OperationKind::kAssign, b.type(8), {value}));
+            b.output("out" + std::to_string(i), b.compute(::wolvrix::lib::dialect::grh::op::assign, b.type(8), {value}));
         }
         bool changed = true;
         require(run(b.design, std::make_unique<transform::CommonExprPass>(), &changed),
@@ -983,12 +983,12 @@ void testCommonExprPolicyAndExactAttributes() {
     {
         Builder b;
         const auto lhs = b.input("lhs", 8), rhs = b.input("rhs", 8);
-        std::vector<grh::OperationId> users;
+        std::vector<::wolvrix::lib::core::OperationId> users;
         for (int direction = 0; direction < 2; ++direction)
             for (int i = 0; i < 5; ++i) {
-                const auto value = b.compute(OperationKind::kSub, b.type(8),
+                const auto value = b.compute(::wolvrix::lib::dialect::grh::op::sub, b.type(8),
                                               {direction ? rhs : lhs, direction ? lhs : rhs});
-                const auto user = b.compute(OperationKind::kAssign, b.type(8), {value});
+                const auto user = b.compute(::wolvrix::lib::dialect::grh::op::assign, b.type(8), {value});
                 users.push_back(b.graph.valueDef(user));
                 b.output("out" + std::to_string(users.size()), user);
             }

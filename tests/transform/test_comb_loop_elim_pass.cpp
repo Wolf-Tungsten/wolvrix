@@ -1,6 +1,7 @@
-#include "core/comb_array_update.hpp"
-#include "core/grh.hpp"
-#include "core/semantic_exchange.hpp"
+#include "dialect/grh/comb_array_update.hpp"
+#include "dialect/grh/ops.hpp"
+#include "core/wolvrix.hpp"
+#include "transform/semantic_exchange.hpp"
 #include "core/store.hpp"
 #include "transform/comb_loop_elim.hpp"
 #include "core/transform.hpp"
@@ -27,6 +28,7 @@
 #include <vector>
 
 using namespace wolvrix::lib::transform;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -39,14 +41,14 @@ namespace
 
     struct SemanticSnapshot
     {
-        std::vector<wolvrix::lib::grh::SemanticId> nodes;
-        std::vector<wolvrix::lib::grh::ValueId> endpoints;
+        std::vector<wolvrix::lib::core::SemanticId> nodes;
+        std::vector<wolvrix::lib::core::ValueId> endpoints;
         std::vector<std::string> names;
     };
 
-    SemanticSnapshot addSemanticNodes(wolvrix::lib::grh::Graph& graph)
+    SemanticSnapshot addSemanticNodes(wolvrix::lib::core::Graph& graph)
     {
-        using namespace wolvrix::lib::grh;
+        using namespace wolvrix::lib::core;
         auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         SemanticSnapshot snapshot;
         for (const auto value : graph.values())
@@ -65,7 +67,7 @@ namespace
         for (const auto value : graph.values())
         {
             const auto operation = graph.valueDef(value);
-            if (!operation.valid() || graph.opKind(operation) == OperationKind::kConstant) continue;
+            if (!operation.valid() || graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::constant) continue;
             const auto node = tree.addNode(tree.root(), "shared-alias");
             graph.addValueSemanticIds(value, std::span<const SemanticId>(&node, 1));
             graph.addOpSemanticIds(operation, std::span<const SemanticId>(&node, 1));
@@ -77,7 +79,7 @@ namespace
         return snapshot;
     }
 
-    int verifySemanticNodes(const wolvrix::lib::grh::Graph& graph,
+    int verifySemanticNodes(const wolvrix::lib::core::Graph& graph,
                             const SemanticSnapshot& snapshot)
     {
         if (!graph.semanticTree() || !graph.validateSemanticTree().empty())
@@ -108,24 +110,24 @@ namespace
         return 0;
     }
 
-    wolvrix::lib::grh::ValueId makeValue(wolvrix::lib::grh::Graph &graph,
+    wolvrix::lib::core::ValueId makeValue(wolvrix::lib::core::Graph &graph,
                                          const std::string &name,
                                          int32_t width)
     {
-        const wolvrix::lib::grh::SymbolId sym = graph.internSymbol(name);
+        const wolvrix::lib::core::SymbolId sym = graph.internSymbol(name);
         return graph.createValue(sym, width, false);
     }
 
-    wolvrix::lib::grh::OperationId makeSliceStatic(wolvrix::lib::grh::Graph &graph,
-                                                   wolvrix::lib::grh::ValueId base,
-                                                   wolvrix::lib::grh::ValueId result,
+    wolvrix::lib::core::OperationId makeSliceStatic(wolvrix::lib::core::Graph &graph,
+                                                   wolvrix::lib::core::ValueId base,
+                                                   wolvrix::lib::core::ValueId result,
                                                    int64_t low,
                                                    int64_t high,
                                                    const std::string &name)
     {
-        const wolvrix::lib::grh::SymbolId sym = graph.internSymbol(name);
-        const wolvrix::lib::grh::OperationId op =
-            graph.createOperation(wolvrix::lib::grh::OperationKind::kSliceStatic, sym);
+        const wolvrix::lib::core::SymbolId sym = graph.internSymbol(name);
+        const wolvrix::lib::core::OperationId op =
+            graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceStatic, sym);
         graph.addOperand(op, base);
         graph.addResult(op, result);
         graph.setAttr(op, "sliceStart", low);
@@ -133,14 +135,14 @@ namespace
         return op;
     }
 
-    wolvrix::lib::grh::OperationId makeConcat(wolvrix::lib::grh::Graph &graph,
+    wolvrix::lib::core::OperationId makeConcat(wolvrix::lib::core::Graph &graph,
                                               const std::string &name,
-                                              const std::vector<wolvrix::lib::grh::ValueId> &operands,
-                                              wolvrix::lib::grh::ValueId result)
+                                              const std::vector<wolvrix::lib::core::ValueId> &operands,
+                                              wolvrix::lib::core::ValueId result)
     {
-        const wolvrix::lib::grh::SymbolId sym = graph.internSymbol(name);
-        const wolvrix::lib::grh::OperationId op =
-            graph.createOperation(wolvrix::lib::grh::OperationKind::kConcat, sym);
+        const wolvrix::lib::core::SymbolId sym = graph.internSymbol(name);
+        const wolvrix::lib::core::OperationId op =
+            graph.createOperation(::wolvrix::lib::dialect::grh::op::concat, sym);
         for (const auto operand : operands)
         {
             graph.addOperand(op, operand);
@@ -149,27 +151,27 @@ namespace
         return op;
     }
 
-    wolvrix::lib::grh::ValueId makeConst(wolvrix::lib::grh::Graph &graph,
+    wolvrix::lib::core::ValueId makeConst(wolvrix::lib::core::Graph &graph,
                                          const std::string &name,
                                          int32_t width,
                                          const std::string &literal)
     {
         const auto value = makeValue(graph, name, width);
-        const auto op = graph.createOperation(wolvrix::lib::grh::OperationKind::kConstant,
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant,
                                               graph.internSymbol(name + "_op"));
         graph.addResult(op, value);
         graph.setAttr(op, "constValue", literal);
         return value;
     }
 
-    wolvrix::lib::grh::OperationId makeSliceDynamic(wolvrix::lib::grh::Graph &graph,
-                                                    wolvrix::lib::grh::ValueId base,
-                                                    wolvrix::lib::grh::ValueId index,
-                                                    wolvrix::lib::grh::ValueId result,
+    wolvrix::lib::core::OperationId makeSliceDynamic(wolvrix::lib::core::Graph &graph,
+                                                    wolvrix::lib::core::ValueId base,
+                                                    wolvrix::lib::core::ValueId index,
+                                                    wolvrix::lib::core::ValueId result,
                                                     int64_t width,
                                                     const std::string &name)
     {
-        const auto op = graph.createOperation(wolvrix::lib::grh::OperationKind::kSliceDynamic,
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceDynamic,
                                               graph.internSymbol(name));
         graph.addOperand(op, base);
         graph.addOperand(op, index);
@@ -180,8 +182,8 @@ namespace
 
     int test_false_loop_fixed(bool arrayCreate = false, bool semantic = false)
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("g_false");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("g_false");
 
         auto a_high = makeValue(graph, "a_high", 4);
         auto b_high = makeValue(graph, "b_high", 4);
@@ -195,7 +197,7 @@ namespace
         const auto concatA = makeConcat(graph, "concat_a", {a_high, a_low_from_b}, a);
         if (arrayCreate)
         {
-            graph.setOpKind(concatA, wolvrix::lib::grh::OperationKind::kArrayCreate);
+            graph.setOpKind(concatA, ::wolvrix::lib::dialect::grh::op::arrayCreate);
             graph.replaceOperand(concatA, 0, a_low_from_b);
             graph.replaceOperand(concatA, 1, a_high);
             graph.setValueShape(a, std::vector<int64_t>{2});
@@ -205,19 +207,19 @@ namespace
         const auto concatB = makeConcat(graph, "concat_b", {b_high, b_low_from_a}, b);
         if (arrayCreate)
         {
-            graph.setOpKind(concatB, wolvrix::lib::grh::OperationKind::kArrayCreate);
+            graph.setOpKind(concatB, ::wolvrix::lib::dialect::grh::op::arrayCreate);
             graph.replaceOperand(concatB, 0, b_low_from_a);
             graph.replaceOperand(concatB, 1, b_high);
             graph.setValueShape(b, std::vector<int64_t>{2});
         }
 
-        auto externalOperation = wolvrix::lib::grh::OperationId::invalid();
-        auto externalEndpoint = wolvrix::lib::grh::ValueId::invalid();
+        auto externalOperation = wolvrix::lib::core::OperationId::invalid();
+        auto externalEndpoint = wolvrix::lib::core::ValueId::invalid();
         if (semantic && arrayCreate)
         {
             externalEndpoint = makeValue(graph, "external_consumer", 8);
             graph.setValueShape(externalEndpoint, std::vector<int64_t>{2});
-            externalOperation = graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign,
+            externalOperation = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                       graph.internSymbol("consume_a"));
             graph.addOperand(externalOperation, a);
             graph.addResult(externalOperation, externalEndpoint);
@@ -239,24 +241,24 @@ namespace
         }
         const auto externalState = externalEndpoint.valid() ?
             graph.semanticNodeState(graph.valueSemanticIds(externalEndpoint).front()) :
-            wolvrix::lib::grh::SemanticNodeState{};
+            wolvrix::lib::core::SemanticNodeState{};
         auto plainDesign = design.clone();
         CombLoopElimOptions options;
         std::filesystem::path tracePath;
         std::filesystem::path publicDirectory;
-        std::unique_ptr<wolvrix::lib::grh::SemanticNodeExchange> publicExchange;
+        std::unique_ptr<::wolvrix::lib::transform::SemanticNodeExchange> publicExchange;
         if (semantic)
         {
             tracePath = std::filesystem::path(WOLF_SV_TEST_ARTIFACT_DIR) /
                 (arrayCreate ? "comb-f29-array.jsonl" : "comb-f29-scalar.jsonl");
             options.traceSemanticNodes = tracePath.string();
-            wolvrix::lib::grh::SemanticExchangeOptions publicOptions;
+            ::wolvrix::lib::transform::SemanticExchangeOptions publicOptions;
             publicDirectory = std::filesystem::path(WOLF_SV_TEST_ARTIFACT_DIR) /
                 (arrayCreate ? "comb-f29-array-public" : "comb-f29-scalar-public");
             publicOptions.directory = publicDirectory;
             publicOptions.pass = "comb-loop-elim";
             publicOptions.initialStage = "before-comb-loop-elim";
-            publicExchange = std::make_unique<wolvrix::lib::grh::SemanticNodeExchange>(graph, std::move(publicOptions));
+            publicExchange = std::make_unique<::wolvrix::lib::transform::SemanticNodeExchange>(graph, std::move(publicOptions));
         }
         PassManager manager;
         manager.addPass(std::make_unique<CombLoopElimPass>(options));
@@ -385,8 +387,8 @@ namespace
             PassDiagnostics plainDiagnostics;
             if (!plainManager.run(plainDesign, plainDiagnostics).success)
                 return fail("Untraced semantic repair failed");
-            wolvrix::lib::store::StoreJson writer;
-            wolvrix::lib::store::StoreOptions storeOptions;
+            wolvrix::lib::core::StoreJson writer;
+            wolvrix::lib::core::StoreOptions storeOptions;
             storeOptions.topOverrides = {graph.symbol()};
             const auto tracedJson = writer.storeToString(design, storeOptions);
             const auto plainJson = writer.storeToString(plainDesign, storeOptions);
@@ -421,7 +423,7 @@ namespace
 
     int test_semantic_loop_split(bool twoState = false)
     {
-        using namespace wolvrix::lib::grh;
+        using namespace wolvrix::lib::core;
         Design design;
         auto &graph = design.createGraph("g_semantic");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", "g_semantic");
@@ -432,13 +434,13 @@ namespace
             type.domain = LogicDomain::TwoState;
             graph.setValueLogicalType(value, type);
         }
-        const auto op = graph.createOperation(OperationKind::kNot);
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot);
         graph.addOperand(op, value);
         graph.addResult(op, value);
         graph.setOpSemanticIds(op, std::span<const SemanticId>(&node, 1));
         graph.setValueSemanticIds(value, std::span<const SemanticId>(&node, 1));
         graph.addSemanticBoundaryUse({node, node, value, op, 0, "data"});
-        const auto stamp = wolvrix::lib::transform::DesignStamp::capture(graph);
+        const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(graph);
         PassManager manager;
         manager.addPass(std::make_unique<CombLoopElimPass>());
         PassDiagnostics diagnostics;
@@ -458,14 +460,14 @@ namespace
 
     int test_semantic_acyclic_identity()
     {
-        using namespace wolvrix::lib::grh;
+        using namespace wolvrix::lib::core;
         Design design;
         auto& graph = design.createGraph("semantic_acyclic");
         const auto input = makeValue(graph, "input", 8);
         const auto output = makeValue(graph, "output", 8);
         graph.bindInputPort("input", input);
         graph.bindOutputPort("output", output);
-        const auto operation = graph.createOperation(OperationKind::kNot);
+        const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot);
         graph.addOperand(operation, input);
         graph.addResult(operation, output);
         const auto snapshot = addSemanticNodes(graph);
@@ -481,11 +483,11 @@ namespace
 
     int test_graph_selection()
     {
-        wolvrix::lib::grh::Design source;
+        wolvrix::lib::core::Design source;
         for (const auto name : {"selected", "excluded"}) {
             auto& graph = source.createGraph(name);
             const auto value = makeValue(graph, "feedback", 1);
-            const auto op = graph.createOperation(wolvrix::lib::grh::OperationKind::kNot);
+            const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot);
             graph.addOperand(op, value); graph.addResult(op, value);
         }
         CombLoopElimOptions options;
@@ -516,20 +518,20 @@ namespace
 
     int test_true_loop_reported()
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("g_true");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("g_true");
 
         auto a = makeValue(graph, "a", 1);
         auto x = makeValue(graph, "x", 1);
         auto y = makeValue(graph, "y", 1);
 
-        const auto xorOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kXor,
+        const auto xorOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitXor,
                                                  graph.internSymbol("xor_xy"));
         graph.addOperand(xorOp, a);
         graph.addOperand(xorOp, y);
         graph.addResult(xorOp, x);
 
-        const auto notOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kNot,
+        const auto notOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot,
                                                  graph.internSymbol("not_x"));
         graph.addOperand(notOp, x);
         graph.addResult(notOp, y);
@@ -590,7 +592,7 @@ namespace
 
     int test_sparse_dependency_graphs()
     {
-        using namespace wolvrix::lib::grh;
+        using namespace wolvrix::lib::core;
         for (const bool cyclic : {false, true})
         {
             Design design;
@@ -605,7 +607,7 @@ namespace
             if (!graph.eraseValue(firstHole) || !graph.eraseValue(secondHole) || !graph.eraseValue(tail))
                 return fail("Could not create sparse dependency fixture");
             const auto connect = [&](ValueId input, ValueId output) {
-                const auto operation = graph.createOperation(OperationKind::kNot);
+                const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot);
                 graph.addOperand(operation, input);
                 graph.addResult(operation, output);
             };
@@ -638,7 +640,7 @@ namespace
     int test_fix_iteration_limit(std::size_t maxIterations, bool includeTrueLoop,
                                  bool fixFalseLoops = true)
     {
-        using namespace wolvrix::lib::grh;
+        using namespace wolvrix::lib::core;
         Design design;
         auto& graph = design.createGraph("iteration_limit");
         const auto input = makeValue(graph, "input", 1);
@@ -654,7 +656,7 @@ namespace
         if (includeTrueLoop)
         {
             feedback = makeValue(graph, "true_feedback", 1);
-            invert = graph.createOperation(OperationKind::kNot, graph.internSymbol("invert_feedback"));
+            invert = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot, graph.internSymbol("invert_feedback"));
             graph.addOperand(invert, feedback);
             graph.addResult(invert, feedback);
         }
@@ -679,10 +681,10 @@ namespace
             return fail("Iteration limit changed the expected repair/failure result: " + context);
         if (!repaired && !before.matches(graph))
             return fail("A disabled or exhausted repair modified the graph: " + context);
-        if (repaired && (graph.opKind(select) != OperationKind::kAssign ||
+        if (repaired && (graph.opKind(select) != ::wolvrix::lib::dialect::grh::op::assign ||
                          graph.opOperands(select).size() != 1 || graph.opOperands(select).front() != input))
             return fail("The last permitted iteration did not publish the repaired dependency: " + context);
-        if (includeTrueLoop && (graph.opKind(invert) != OperationKind::kNot ||
+        if (includeTrueLoop && (graph.opKind(invert) != ::wolvrix::lib::dialect::grh::op::bitNot ||
                                graph.opOperands(invert).front() != feedback ||
                                graph.opResults(invert).front() != feedback))
             return fail("Repairing an independent false loop changed real feedback: " + context);
@@ -746,7 +748,7 @@ namespace
 
     int test_false_loop_dynamic_slice_nested_offset()
     {
-        using namespace wolvrix::lib::grh;
+        using namespace wolvrix::lib::core;
         for (const int64_t index : {0, 11})
         {
             Design design;
@@ -774,7 +776,7 @@ namespace
                 return fail("Nested constant-index slice should eliminate the false loop");
 
             const auto rewritten = graph.getOperation(select);
-            if (rewritten.kind() != OperationKind::kSliceStatic ||
+            if (rewritten.kind() != ::wolvrix::lib::dialect::grh::op::sliceStatic ||
                 rewritten.operands().size() != 1 || rewritten.operands()[0] != input)
                 return fail("Retargeted constant-index slice must select the input with a static offset");
             const auto low = rewritten.attr("sliceStart");
@@ -788,8 +790,8 @@ namespace
 
     int test_false_loop_dynamic_slice_retargeted()
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("g_dyn_false");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("g_dyn_false");
 
         const auto ext = makeValue(graph, "ext", 1);
         graph.bindInputPort("ext", ext);
@@ -800,13 +802,13 @@ namespace
         const auto bus = makeValue(graph, "bus", 2);
         const auto idx0 = makeConst(graph, "idx0", 32, "32'd0");
 
-        const auto notOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kNot,
+        const auto notOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot,
                                                  graph.internSymbol("not_low"));
         graph.addOperand(notOp, low);
         graph.addResult(notOp, hi);
 
         makeConcat(graph, "concat_bus_view", {hi, ext}, busView);
-        const auto assignBus = graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign,
+        const auto assignBus = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                      graph.internSymbol("assign_bus"));
         graph.addOperand(assignBus, busView);
         graph.addResult(assignBus, bus);
@@ -836,7 +838,7 @@ namespace
         }
 
         const auto rewritten = graph.getOperation(sliceOp);
-        if (rewritten.kind() != wolvrix::lib::grh::OperationKind::kAssign)
+        if (rewritten.kind() != ::wolvrix::lib::dialect::grh::op::assign)
         {
             return fail("Expected dynamic slice to retarget into a direct assign");
         }
@@ -904,8 +906,8 @@ namespace
 
     int test_false_loop_bitwise_partition_propagation()
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("g_bitwise_false");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("g_bitwise_false");
 
         const auto mask = makeValue(graph, "mask", 6);
         const auto ext = makeValue(graph, "ext", 4);
@@ -916,7 +918,7 @@ namespace
         const auto x = makeValue(graph, "x", 6);
         const auto mid = makeValue(graph, "mid", 2);
 
-        const auto xorOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kXor,
+        const auto xorOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitXor,
                                                  graph.internSymbol("xor_y_mask"));
         graph.addOperand(xorOp, y);
         graph.addOperand(xorOp, mask);
@@ -1003,8 +1005,8 @@ namespace
 
     int test_false_loop_compare_split()
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("g_compare_false");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("g_compare_false");
 
         const auto mask = makeValue(graph, "mask", 4);
         const auto ext = makeValue(graph, "ext", 3);
@@ -1017,7 +1019,7 @@ namespace
         const auto low = makeValue(graph, "low", 3);
         const auto bit = makeValue(graph, "bit", 1);
 
-        const auto xorOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kXor,
+        const auto xorOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitXor,
                                                  graph.internSymbol("xor_y_mask"));
         graph.addOperand(xorOp, y);
         graph.addOperand(xorOp, mask);
@@ -1025,7 +1027,7 @@ namespace
 
         makeSliceStatic(graph, x, low, 0, 2, "slice_x_low");
 
-        const auto eqOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kEq,
+        const auto eqOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::eq,
                                                 graph.internSymbol("eq_x_rhs"));
         graph.addOperand(eqOp, low);
         graph.addOperand(eqOp, rhs);
@@ -1066,8 +1068,8 @@ namespace
 
     int test_false_loop_replicate_split()
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("g_replicate_false");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("g_replicate_false");
 
         const auto ext = makeValue(graph, "ext", 2);
         graph.bindInputPort("ext", ext);
@@ -1078,7 +1080,7 @@ namespace
 
         makeSliceStatic(graph, y, low, 0, 0, "slice_y_low");
 
-        const auto repOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kReplicate,
+        const auto repOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::replicate,
                                                  graph.internSymbol("rep_low"));
         graph.addOperand(repOp, low);
         graph.addResult(repOp, repeated);
@@ -1119,8 +1121,8 @@ namespace
 
     int test_false_loop_reduce_split()
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("g_reduce_false");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("g_reduce_false");
 
         const auto ext = makeValue(graph, "ext", 2);
         graph.bindInputPort("ext", ext);
@@ -1135,7 +1137,7 @@ namespace
         makeSliceStatic(graph, y, high, 1, 1, "slice_y_high");
         makeConcat(graph, "concat_pair", {high, low}, pair);
 
-        const auto reduceOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kReduceAnd,
+        const auto reduceOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::reduceAnd,
                                                     graph.internSymbol("reduce_pair"));
         graph.addOperand(reduceOp, pair);
         graph.addResult(reduceOp, bit);
@@ -1173,7 +1175,7 @@ namespace
         return 0;
     }
 
-    wolvrix::lib::grh::ValueId makeArrayValue(wolvrix::lib::grh::Graph &graph,
+    wolvrix::lib::core::ValueId makeArrayValue(wolvrix::lib::core::Graph &graph,
                                               const std::string &name,
                                               int32_t elementWidth,
                                               std::vector<int64_t> shape)
@@ -1183,18 +1185,18 @@ namespace
         {
             total *= dim;
         }
-        const wolvrix::lib::grh::SymbolId sym = graph.internSymbol(name);
+        const wolvrix::lib::core::SymbolId sym = graph.internSymbol(name);
         return graph.createValue(sym, static_cast<int32_t>(total), false,
-                                 wolvrix::lib::grh::ValueType::Logic, shape);
+                                 wolvrix::lib::core::ValueType::Logic, shape);
     }
 
-    wolvrix::lib::grh::OperationId makeSliceArray(wolvrix::lib::grh::Graph &graph,
-                                                  wolvrix::lib::grh::ValueId base,
-                                                  const std::vector<wolvrix::lib::grh::ValueId> &indices,
-                                                  wolvrix::lib::grh::ValueId result,
+    wolvrix::lib::core::OperationId makeSliceArray(wolvrix::lib::core::Graph &graph,
+                                                  wolvrix::lib::core::ValueId base,
+                                                  const std::vector<wolvrix::lib::core::ValueId> &indices,
+                                                  wolvrix::lib::core::ValueId result,
                                                   const std::string &name)
     {
-        const auto op = graph.createOperation(wolvrix::lib::grh::OperationKind::kSliceArray,
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray,
                                               graph.internSymbol(name));
         graph.addOperand(op, base);
         for (const auto index : indices)
@@ -1205,10 +1207,10 @@ namespace
         return op;
     }
 
-    wolvrix::lib::grh::OperationId makeUnaryOp(wolvrix::lib::grh::Graph &graph,
-                                               wolvrix::lib::grh::OperationKind kind,
-                                               wolvrix::lib::grh::ValueId operand,
-                                               wolvrix::lib::grh::ValueId result,
+    wolvrix::lib::core::OperationId makeUnaryOp(wolvrix::lib::core::Graph &graph,
+                                               wolvrix::lib::core::OperationKind kind,
+                                               wolvrix::lib::core::ValueId operand,
+                                               wolvrix::lib::core::ValueId result,
                                                const std::string &name)
     {
         const auto op = graph.createOperation(kind, graph.internSymbol(name));
@@ -1217,11 +1219,11 @@ namespace
         return op;
     }
 
-    wolvrix::lib::grh::OperationId makeBinaryOp(wolvrix::lib::grh::Graph &graph,
-                                                wolvrix::lib::grh::OperationKind kind,
-                                                wolvrix::lib::grh::ValueId lhs,
-                                                wolvrix::lib::grh::ValueId rhs,
-                                                wolvrix::lib::grh::ValueId result,
+    wolvrix::lib::core::OperationId makeBinaryOp(wolvrix::lib::core::Graph &graph,
+                                                wolvrix::lib::core::OperationKind kind,
+                                                wolvrix::lib::core::ValueId lhs,
+                                                wolvrix::lib::core::ValueId rhs,
+                                                wolvrix::lib::core::ValueId result,
                                                 const std::string &name)
     {
         const auto op = graph.createOperation(kind, graph.internSymbol(name));
@@ -1233,7 +1235,7 @@ namespace
 
     // Shared checker: a second pass run with fixing disabled must observe no
     // remaining loop, and the graph must stay verifier-clean.
-    int verifyLoopFreeAndLegal(wolvrix::lib::grh::Design &design, const std::string &caseName)
+    int verifyLoopFreeAndLegal(wolvrix::lib::core::Design &design, const std::string &caseName)
     {
         CombLoopElimOptions verifyOptions;
         verifyOptions.fixFalseLoops = false;
@@ -1279,12 +1281,12 @@ namespace
         return 0;
     }
 
-    slang::SVInt evaluateCombArrayUpdateResult(const wolvrix::lib::grh::Graph& graph,
-                                         wolvrix::lib::grh::ValueId result,
-                                         std::unordered_map<wolvrix::lib::grh::ValueId, slang::SVInt,
-                                                            wolvrix::lib::grh::ValueIdHash> values)
+    slang::SVInt evaluateCombArrayUpdateResult(const wolvrix::lib::core::Graph& graph,
+                                         wolvrix::lib::core::ValueId result,
+                                         std::unordered_map<wolvrix::lib::core::ValueId, slang::SVInt,
+                                                            wolvrix::lib::core::ValueIdHash> values)
     {
-        using namespace wolvrix::lib::grh;
+        using namespace wolvrix::lib::core;
         std::unordered_set<ValueId, ValueIdHash> active;
         std::function<slang::SVInt(ValueId)> evaluate = [&](ValueId value) -> slang::SVInt {
             if (const auto found = values.find(value); found != values.end()) return found->second;
@@ -1297,21 +1299,21 @@ namespace
             auto output = slang::SVInt(graph.valueWidth(value), 0, graph.valueSigned(value));
             switch (op.kind())
             {
-            case OperationKind::kConstant:
+            case ::wolvrix::lib::dialect::grh::op::constant:
                 output = slang::SVInt::fromString(std::get<std::string>(*op.attr("constValue")));
                 break;
-            case OperationKind::kAssign: output = operands.front(); break;
-            case OperationKind::kConcat: output = slang::SVInt::concat(operands); break;
-            case OperationKind::kSliceStatic:
+            case ::wolvrix::lib::dialect::grh::op::assign: output = operands.front(); break;
+            case ::wolvrix::lib::dialect::grh::op::concat: output = slang::SVInt::concat(operands); break;
+            case ::wolvrix::lib::dialect::grh::op::sliceStatic:
                 output = operands.front().slice(static_cast<int32_t>(std::get<int64_t>(*op.attr("sliceEnd"))),
                                                 static_cast<int32_t>(std::get<int64_t>(*op.attr("sliceStart"))));
                 break;
-            case OperationKind::kMux:
+            case ::wolvrix::lib::dialect::grh::op::mux:
                 output = slang::SVInt::conditional(operands[0], operands[1], operands[2]);
                 break;
-            case OperationKind::kEq: output = slang::SVInt(operands[0] == operands[1]); break;
-            case OperationKind::kAnd: output = operands[0] & operands[1]; break;
-            case OperationKind::kCombArrayUpdate: output = evaluateCombArrayUpdate(graph, operation, operands); break;
+            case ::wolvrix::lib::dialect::grh::op::eq: output = slang::SVInt(operands[0] == operands[1]); break;
+            case ::wolvrix::lib::dialect::grh::op::bitAnd: output = operands[0] & operands[1]; break;
+            case ::wolvrix::lib::dialect::grh::op::combArrayUpdate: output = ::wolvrix::lib::dialect::grh::evaluateCombArrayUpdate(graph, operation, operands); break;
             default: throw std::runtime_error("unexpected CombArrayUpdate repair primitive");
             }
             output = output.resize(graph.valueWidth(value));
@@ -1326,7 +1328,7 @@ namespace
     int test_array_update_loop(bool dynamic, bool semantic, bool overwritten, bool trueLoop,
                                bool conditional = false)
     {
-        using namespace wolvrix::lib::grh;
+        using namespace wolvrix::lib::core;
         Design design;
         auto& graph = design.createGraph("array_update_loop");
         const auto enabled = makeConst(graph, "enabled", 1, "1'b1");
@@ -1346,8 +1348,8 @@ namespace
         makeSliceStatic(graph, a, readA, trueLoop ? 0 : 8, trueLoop ? 3 : 11, "read_a_slice");
         makeSliceStatic(graph, b, readB, 12, 15, "read_b_slice");
         makeSliceStatic(graph, a, overwrittenData, 0, 3, "read_overwritten_data");
-        const auto update = [&](ValueId result, const std::vector<CombArrayUpdateEntry>& writes) {
-            const auto value = graph.createCombArrayUpdate(initial, writes);
+        const auto update = [&](ValueId result, const std::vector<::wolvrix::lib::dialect::grh::CombArrayUpdateEntry>& writes) {
+            const auto value = ::wolvrix::lib::dialect::grh::createCombArrayUpdate(graph, initial, writes);
             const auto operation = graph.valueDef(value);
             graph.replaceImplementationResult(operation, 0, result);
             graph.eraseValue(value);
@@ -1361,15 +1363,15 @@ namespace
         graph.bindOutputPort("a", a);
         graph.bindOutputPort("b", b);
         const auto snapshot = semantic ? addSemanticNodes(graph) : SemanticSnapshot{};
-        wolvrix::lib::store::StoreJson writer;
-        wolvrix::lib::store::StoreOptions storeOptions;
+        wolvrix::lib::core::StoreJson writer;
+        wolvrix::lib::core::StoreOptions storeOptions;
         storeOptions.topOverrides = {graph.symbol()};
         storeOptions.emitDefUsers = true;
         storeOptions.emitSourceLocations = true;
         const auto beforeJson = trueLoop ? writer.storeToString(design, storeOptions) : std::optional<std::string>{};
         if (trueLoop && !beforeJson) return fail("Could not snapshot CombArrayUpdate true-loop preimage");
         const auto beforeConnections = trueLoop && semantic ?
-            std::optional<SemanticConnectionSnapshot>(semanticConnections(graph)) : std::nullopt;
+            std::optional<::wolvrix::lib::transform::SemanticConnectionSnapshot>(::wolvrix::lib::transform::semanticConnections(graph)) : std::nullopt;
         CombLoopElimOptions options;
         options.failOnTrueLoop = trueLoop;
         if (semantic && !trueLoop)
@@ -1392,7 +1394,7 @@ namespace
             if (beforeConnections)
             {
                 if (const auto result = verifySemanticNodes(graph, snapshot)) return result;
-                const auto afterConnections = semanticConnections(graph);
+                const auto afterConnections = ::wolvrix::lib::transform::semanticConnections(graph);
                 if (beforeConnections->connections != afterConnections.connections ||
                     beforeConnections->complete != afterConnections.complete ||
                     beforeConnections->kindComplete != afterConnections.kindComplete)
@@ -1407,7 +1409,7 @@ namespace
                 return fail("CombArrayUpdate false loop remained unresolved: " + message.message);
         if (semantic) if (const auto result = verifySemanticNodes(graph, snapshot)) return result;
         for (const auto operation : graph.operations())
-            if (graph.opKind(operation) == OperationKind::kShl || graph.opKind(operation) == OperationKind::kLShr)
+            if (graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::shl || graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::lShr)
                 return fail("CombArrayUpdate repair introduced a packed shift");
         try
         {
@@ -1452,7 +1454,7 @@ namespace
 
     int test_array_update_dead_dependency(bool wholeOverwrite, bool disabled)
     {
-        using namespace wolvrix::lib::grh;
+        using namespace wolvrix::lib::core;
         Design design;
         auto& graph = design.createGraph("array_update_dead_dependency");
         const auto initial = makeConst(graph, "initial", 8, "8'h34");
@@ -1462,13 +1464,13 @@ namespace
         const auto enable = makeConst(graph, "enable", 1, disabled ? "1'b0" : "1'b1");
         const auto index = makeConst(graph, "index", 128, "128'h10000000000000000");
         const std::array<ValueId, 1> target{index};
-        const CombArrayUpdateEntry write{enable, wholeOverwrite ? std::span<const ValueId>{} : target,
+        const ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry write{enable, wholeOverwrite ? std::span<const ValueId>{} : target,
                                      wholeOverwrite ? initial : b};
-        const auto temporary = graph.createCombArrayUpdate(wholeOverwrite ? b : initial,
-                                                      std::span<const CombArrayUpdateEntry>(&write, 1));
+        const auto temporary = ::wolvrix::lib::dialect::grh::createCombArrayUpdate(graph, wholeOverwrite ? b : initial,
+                                                      std::span<const ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry>(&write, 1));
         graph.replaceImplementationResult(graph.valueDef(temporary), 0, a);
         graph.eraseValue(temporary);
-        if (wholeOverwrite) makeUnaryOp(graph, OperationKind::kAssign, a, b, "feedback");
+        if (wholeOverwrite) makeUnaryOp(graph, ::wolvrix::lib::dialect::grh::op::assign, a, b, "feedback");
         else makeSliceStatic(graph, a, b, 0, 3, "feedback");
         graph.bindOutputPort("a", a);
         const auto snapshot = addSemanticNodes(graph);
@@ -1489,13 +1491,13 @@ namespace
     }
 
     // stage-05: arrays whose value-level SCC is bit-disjoint at element
-    // granularity are false loops; constant kSliceArray indices participate
+    // granularity are false loops; constant grh.sliceArray indices participate
     // in the exact bit-range analysis.
     //
-    //   r1    = b[1]            (kSliceArray const)
+    //   r1    = b[1]            (grh.sliceArray const)
     //   xv    = r1 ^ in0        (a[0])
     //   a     = {a1in, xv}      (concat + assign, shape [2])
-    //   r2    = a[0]            (kSliceArray const)
+    //   r2    = a[0]            (grh.sliceArray const)
     //   yv    = r2 | in0        (b[0])
     //   b     = {b1in, yv}      (shape [2])
     //
@@ -1503,8 +1505,8 @@ namespace
     // b[1] -> a[0] -> b[0] is acyclic (a[1]/b[1] come from outside).
     int test_array_false_loop_const_index_fixed(bool semantic = false)
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("g_array_const_false");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("g_array_const_false");
 
         const auto in0 = makeValue(graph, "in0", 8);
         const auto a1in = makeValue(graph, "a1in", 8);
@@ -1525,13 +1527,13 @@ namespace
         const auto bflat = makeValue(graph, "bflat", 16);
 
         makeSliceArray(graph, b, {idx1}, r1, "read_b1");
-        makeBinaryOp(graph, wolvrix::lib::grh::OperationKind::kXor, r1, in0, xv, "xor_r1");
+        makeBinaryOp(graph, ::wolvrix::lib::dialect::grh::op::bitXor, r1, in0, xv, "xor_r1");
         makeConcat(graph, "concat_a", {a1in, xv}, aflat);
-        makeUnaryOp(graph, wolvrix::lib::grh::OperationKind::kAssign, aflat, a, "assign_a");
+        makeUnaryOp(graph, ::wolvrix::lib::dialect::grh::op::assign, aflat, a, "assign_a");
         makeSliceArray(graph, a, {idx0}, r2, "read_a0");
-        makeBinaryOp(graph, wolvrix::lib::grh::OperationKind::kOr, r2, in0, yv, "or_r2");
+        makeBinaryOp(graph, ::wolvrix::lib::dialect::grh::op::bitOr, r2, in0, yv, "or_r2");
         makeConcat(graph, "concat_b", {b1in, yv}, bflat);
-        makeUnaryOp(graph, wolvrix::lib::grh::OperationKind::kAssign, bflat, b, "assign_b");
+        makeUnaryOp(graph, ::wolvrix::lib::dialect::grh::op::assign, bflat, b, "assign_b");
 
         // External consumers keep using the array values (exercise the
         // shape-carrying reassembly view).
@@ -1540,7 +1542,7 @@ namespace
         const auto outv = makeValue(graph, "outv", 8);
         makeSliceArray(graph, a, {idx0}, e0, "ext_read_a0");
         makeSliceArray(graph, b, {idx1}, e1, "ext_read_b1");
-        makeBinaryOp(graph, wolvrix::lib::grh::OperationKind::kXor, e0, e1, outv, "xor_out");
+        makeBinaryOp(graph, ::wolvrix::lib::dialect::grh::op::bitXor, e0, e1, outv, "xor_out");
         graph.bindOutputPort("out", outv);
 
         const auto snapshot = semantic ? addSemanticNodes(graph) : SemanticSnapshot{};
@@ -1592,10 +1594,10 @@ namespace
 
     int test_array_false_loop_const_index_retargeted(bool semantic = false, int32_t width = 8)
     {
-        using wolvrix::lib::grh::OperationKind;
+        using wolvrix::lib::core::OperationKind;
 
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("g_array_const_retarget");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("g_array_const_retarget");
         const auto in0 = makeValue(graph, "in0", width);
         const auto a1in = makeValue(graph, "a1in", width);
         const auto b1in = makeValue(graph, "b1in", width);
@@ -1615,13 +1617,13 @@ namespace
         const auto yv = makeValue(graph, "yv", width);
 
         const auto readB = makeSliceArray(graph, b, {idx1}, r1, "read_b1");
-        makeBinaryOp(graph, OperationKind::kXor, r1, in0, xv, "xor_r1");
+        makeBinaryOp(graph, ::wolvrix::lib::dialect::grh::op::bitXor, r1, in0, xv, "xor_r1");
         makeConcat(graph, "concat_a", {a1in, xv}, aflat);
-        makeUnaryOp(graph, OperationKind::kAssign, aflat, a, "assign_a");
+        makeUnaryOp(graph, ::wolvrix::lib::dialect::grh::op::assign, aflat, a, "assign_a");
         const auto readA = makeSliceArray(graph, a, {idx0}, r2, "read_a0");
-        makeBinaryOp(graph, OperationKind::kOr, r2, in0, yv, "or_r2");
+        makeBinaryOp(graph, ::wolvrix::lib::dialect::grh::op::bitOr, r2, in0, yv, "or_r2");
         makeConcat(graph, "concat_b", {b1in, yv}, bflat);
-        makeUnaryOp(graph, OperationKind::kAssign, bflat, b, "assign_b");
+        makeUnaryOp(graph, ::wolvrix::lib::dialect::grh::op::assign, bflat, b, "assign_b");
         graph.bindOutputPort("out", yv);
 
         const auto snapshot = semantic ? addSemanticNodes(graph) : SemanticSnapshot{};
@@ -1639,8 +1641,8 @@ namespace
         {
             return fail("Expected shaped const-index false loop to be retargeted");
         }
-        if (graph.opKind(readB) != OperationKind::kAssign ||
-            graph.opKind(readA) != OperationKind::kAssign ||
+        if (graph.opKind(readB) != ::wolvrix::lib::dialect::grh::op::assign ||
+            graph.opKind(readA) != ::wolvrix::lib::dialect::grh::op::assign ||
             graph.opOperands(readB)[0] != b1in ||
             graph.opOperands(readA)[0] != xv)
         {
@@ -1657,10 +1659,10 @@ namespace
 
     int test_array_false_loop_selected_operand_feedback(bool semantic = false)
     {
-        using wolvrix::lib::grh::OperationKind;
+        using wolvrix::lib::core::OperationKind;
 
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("g_array_selected_feedback");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("g_array_selected_feedback");
         const auto feedbackWidth = semantic ? 1 : 4;
         const auto inHigh = makeValue(graph, "in_high", 8 - feedbackWidth);
         const auto inLow = makeValue(graph, "in_low", 8);
@@ -1687,12 +1689,12 @@ namespace
         {
             return fail("Expected selected-operand feedback false loop to be resolved");
         }
-        if (graph.opKind(read) != OperationKind::kAssign ||
+        if (graph.opKind(read) != ::wolvrix::lib::dialect::grh::op::assign ||
             graph.opOperands(read)[0] != selected)
         {
             return fail("Expected array selection to reach its concat operand");
         }
-        if (semantic && (graph.opKind(projection) != OperationKind::kSliceStatic ||
+        if (semantic && (graph.opKind(projection) != ::wolvrix::lib::dialect::grh::op::sliceStatic ||
                          !graph.validateSemanticTree().empty()))
         {
             return fail("Preserve the original bit projection in the repaired semantic graph");
@@ -1702,10 +1704,10 @@ namespace
 
     int test_array_false_loop_flat_alias_fallback()
     {
-        using wolvrix::lib::grh::OperationKind;
+        using wolvrix::lib::core::OperationKind;
 
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("g_array_flat_alias");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("g_array_flat_alias");
         const auto inHigh = makeValue(graph, "in_high", 4);
         const auto inLow = makeValue(graph, "in_low", 8);
         graph.bindInputPort("in_high", inHigh);
@@ -1721,7 +1723,7 @@ namespace
         makeSliceStatic(graph, readResult, feedback, 4, 7, "feedback_high");
         makeConcat(graph, "selected_concat", {inHigh, feedback}, selected);
         makeConcat(graph, "array_concat", {selected, inLow}, flat);
-        makeUnaryOp(graph, OperationKind::kAssign, flat, base, "array_alias");
+        makeUnaryOp(graph, ::wolvrix::lib::dialect::grh::op::assign, flat, base, "array_alias");
         graph.bindOutputPort("out", readResult);
 
         PassManager manager;
@@ -1729,31 +1731,31 @@ namespace
         PassDiagnostics diags;
         const PassManagerResult res = manager.run(design, diags);
         if (!res.success || diags.hasError() || !res.changed ||
-            graph.opKind(read) == OperationKind::kSliceArray)
+            graph.opKind(read) == ::wolvrix::lib::dialect::grh::op::sliceArray)
         {
             return fail("Expected flat array alias false loop to select a static range");
         }
         return verifyLoopFreeAndLegal(design, "array-flat-alias");
     }
 
-    // stage-05: a dynamic-index kSliceArray inside a loop keeps its result as
+    // stage-05: a dynamic-index grh.sliceArray inside a loop keeps its result as
     // one whole fragment and reads the reassembled base view; when no fragment
     // of the base depends on the read result, the loop is fixed.
     //
     //   r1 = b[idx]   (dynamic)
     //   xv = r1 ^ in0           (a[0])
     //   a  = {a1in, xv}
-    //   r2 = a[1]             (const kSliceArray, = a1in, outside the cycle)
+    //   r2 = a[1]             (const grh.sliceArray, = a1in, outside the cycle)
     //   yv = r2 | in0           (b[0])
     //   b  = {b1in, yv}
     //
-    // The back-edge uses a constant kSliceArray (not kSliceStatic) so the
+    // The back-edge uses a constant grh.sliceArray (not grh.sliceStatic) so the
     // slice-retarget fast path cannot dissolve the loop and the generic split
     // path is exercised.
     int test_array_false_loop_dynamic_index_fixed(bool semantic = false)
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("g_array_dyn_false");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("g_array_dyn_false");
 
         const auto in0 = makeValue(graph, "in0", 8);
         const auto a1in = makeValue(graph, "a1in", 8);
@@ -1775,18 +1777,18 @@ namespace
         const auto bflat = makeValue(graph, "bflat", 16);
 
         makeSliceArray(graph, b, {idx}, r1, "read_b_dyn");
-        makeBinaryOp(graph, wolvrix::lib::grh::OperationKind::kXor, r1, in0, xv, "xor_r1");
+        makeBinaryOp(graph, ::wolvrix::lib::dialect::grh::op::bitXor, r1, in0, xv, "xor_r1");
         makeConcat(graph, "concat_a", {a1in, xv}, aflat);
-        makeUnaryOp(graph, wolvrix::lib::grh::OperationKind::kAssign, aflat, a, "assign_a");
+        makeUnaryOp(graph, ::wolvrix::lib::dialect::grh::op::assign, aflat, a, "assign_a");
         makeSliceArray(graph, a, {idx1}, s2, "read_a1");
-        makeBinaryOp(graph, wolvrix::lib::grh::OperationKind::kOr, s2, in0, yv, "or_s2");
+        makeBinaryOp(graph, ::wolvrix::lib::dialect::grh::op::bitOr, s2, in0, yv, "or_s2");
         makeConcat(graph, "concat_b", {b1in, yv}, bflat);
-        makeUnaryOp(graph, wolvrix::lib::grh::OperationKind::kAssign, bflat, b, "assign_b");
+        makeUnaryOp(graph, ::wolvrix::lib::dialect::grh::op::assign, bflat, b, "assign_b");
 
         const auto e0 = makeValue(graph, "e0", 8);
         const auto outv = makeValue(graph, "outv", 8);
         makeSliceArray(graph, a, {idx}, e0, "ext_read_a_dyn");
-        makeUnaryOp(graph, wolvrix::lib::grh::OperationKind::kAssign, e0, outv, "assign_out");
+        makeUnaryOp(graph, ::wolvrix::lib::dialect::grh::op::assign, e0, outv, "assign_out");
         graph.bindOutputPort("out", outv);
 
         const auto snapshot = semantic ? addSemanticNodes(graph) : SemanticSnapshot{};
@@ -1858,8 +1860,8 @@ namespace
     //   b  = {b1in, yv}
     int test_array_true_loop_dynamic_index_reported()
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("g_array_dyn_true");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("g_array_dyn_true");
 
         const auto in0 = makeValue(graph, "in0", 8);
         const auto a1in = makeValue(graph, "a1in", 8);
@@ -1880,13 +1882,13 @@ namespace
         const auto bflat = makeValue(graph, "bflat", 16);
 
         makeSliceArray(graph, b, {idx}, r1, "read_b_dyn");
-        makeBinaryOp(graph, wolvrix::lib::grh::OperationKind::kXor, r1, in0, xv, "xor_r1");
+        makeBinaryOp(graph, ::wolvrix::lib::dialect::grh::op::bitXor, r1, in0, xv, "xor_r1");
         makeConcat(graph, "concat_a", {a1in, xv}, aflat);
-        makeUnaryOp(graph, wolvrix::lib::grh::OperationKind::kAssign, aflat, a, "assign_a");
+        makeUnaryOp(graph, ::wolvrix::lib::dialect::grh::op::assign, aflat, a, "assign_a");
         makeSliceStatic(graph, a, s2, 0, 7, "read_a0");
-        makeBinaryOp(graph, wolvrix::lib::grh::OperationKind::kOr, s2, in0, yv, "or_s2");
+        makeBinaryOp(graph, ::wolvrix::lib::dialect::grh::op::bitOr, s2, in0, yv, "or_s2");
         makeConcat(graph, "concat_b", {b1in, yv}, bflat);
-        makeUnaryOp(graph, wolvrix::lib::grh::OperationKind::kAssign, bflat, b, "assign_b");
+        makeUnaryOp(graph, ::wolvrix::lib::dialect::grh::op::assign, bflat, b, "assign_b");
 
         const auto e0 = makeValue(graph, "e0", 8);
         makeSliceArray(graph, a, {idx}, e0, "ext_read_a_dyn");
@@ -1957,8 +1959,8 @@ namespace
     // intact and reported unresolved.
     int test_fragment_cap_blocks_split(bool semantic = false)
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("g_fragment_cap");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("g_fragment_cap");
         const auto mask = makeValue(graph, "mask", 6);
         const auto ext = makeValue(graph, "ext", 4);
         graph.bindInputPort("mask", mask);
@@ -1966,7 +1968,7 @@ namespace
         const auto y = makeValue(graph, "y", 6);
         const auto x = makeValue(graph, "x", 6);
         const auto mid = makeValue(graph, "mid", 2);
-        makeBinaryOp(graph, wolvrix::lib::grh::OperationKind::kXor, y, mask, x, "xor_y_mask");
+        makeBinaryOp(graph, ::wolvrix::lib::dialect::grh::op::bitXor, y, mask, x, "xor_y_mask");
         makeSliceStatic(graph, x, mid, 1, 2, "slice_x_mid");
         makeConcat(graph, "concat_y", {mid, ext}, y);
 
@@ -2013,11 +2015,11 @@ namespace
     }
 
     // stage-05: with enableArrayFragmentation=false the pass keeps the legacy
-    // behavior (kSliceArray aborts the bit-range analysis as incomplete).
+    // behavior (grh.sliceArray aborts the bit-range analysis as incomplete).
     int test_array_fragmentation_disabled()
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("g_array_off");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("g_array_off");
 
         const auto in0 = makeValue(graph, "in0", 8);
         const auto a1in = makeValue(graph, "a1in", 8);
@@ -2038,13 +2040,13 @@ namespace
         const auto bflat = makeValue(graph, "bflat", 16);
 
         makeSliceArray(graph, b, {idx1}, r1, "read_b1");
-        makeBinaryOp(graph, wolvrix::lib::grh::OperationKind::kXor, r1, in0, xv, "xor_r1");
+        makeBinaryOp(graph, ::wolvrix::lib::dialect::grh::op::bitXor, r1, in0, xv, "xor_r1");
         makeConcat(graph, "concat_a", {a1in, xv}, aflat);
-        makeUnaryOp(graph, wolvrix::lib::grh::OperationKind::kAssign, aflat, a, "assign_a");
+        makeUnaryOp(graph, ::wolvrix::lib::dialect::grh::op::assign, aflat, a, "assign_a");
         makeSliceArray(graph, a, {idx0}, r2, "read_a0");
-        makeBinaryOp(graph, wolvrix::lib::grh::OperationKind::kOr, r2, in0, yv, "or_r2");
+        makeBinaryOp(graph, ::wolvrix::lib::dialect::grh::op::bitOr, r2, in0, yv, "or_r2");
         makeConcat(graph, "concat_b", {b1in, yv}, bflat);
-        makeUnaryOp(graph, wolvrix::lib::grh::OperationKind::kAssign, bflat, b, "assign_b");
+        makeUnaryOp(graph, ::wolvrix::lib::dialect::grh::op::assign, bflat, b, "assign_b");
 
         CombLoopElimOptions options;
         options.enableArrayFragmentation = false;
@@ -2090,8 +2092,8 @@ namespace
     // equivalence-preserving and the residual loop re-appears as a warning.
     int test_array_true_loop_const_index_reported()
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("g_array_const_true");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("g_array_const_true");
 
         const auto in0 = makeValue(graph, "in0", 8);
         const auto a1in = makeValue(graph, "a1in", 8);
@@ -2111,13 +2113,13 @@ namespace
         const auto bflat = makeValue(graph, "bflat", 16);
 
         makeSliceArray(graph, b, {idx0}, r1, "read_b0");
-        makeBinaryOp(graph, wolvrix::lib::grh::OperationKind::kXor, r1, in0, xv, "xor_r1");
+        makeBinaryOp(graph, ::wolvrix::lib::dialect::grh::op::bitXor, r1, in0, xv, "xor_r1");
         makeConcat(graph, "concat_a", {a1in, xv}, aflat);
-        makeUnaryOp(graph, wolvrix::lib::grh::OperationKind::kAssign, aflat, a, "assign_a");
+        makeUnaryOp(graph, ::wolvrix::lib::dialect::grh::op::assign, aflat, a, "assign_a");
         makeSliceArray(graph, a, {idx0}, r2, "read_a0");
-        makeBinaryOp(graph, wolvrix::lib::grh::OperationKind::kOr, r2, in0, yv, "or_r2");
+        makeBinaryOp(graph, ::wolvrix::lib::dialect::grh::op::bitOr, r2, in0, yv, "or_r2");
         makeConcat(graph, "concat_b", {b1in, yv}, bflat);
-        makeUnaryOp(graph, wolvrix::lib::grh::OperationKind::kAssign, bflat, b, "assign_b");
+        makeUnaryOp(graph, ::wolvrix::lib::dialect::grh::op::assign, bflat, b, "assign_b");
 
         PassManager manager;
         manager.addPass(std::make_unique<CombLoopElimPass>());
@@ -2170,7 +2172,7 @@ namespace
 
     int test_instance_boundary(bool crossModuleLoop)
     {
-        using namespace wolvrix::lib::grh;
+        using namespace wolvrix::lib::core;
         Design design;
         auto &child = design.createGraph("child");
         const auto enq = makeValue(child, "enq", 1);
@@ -2180,8 +2182,8 @@ namespace
         child.bindOutputPort("ready", ready);
         child.bindOutputPort("echo", echo);
         const auto readySource = crossModuleLoop ? enq : makeConst(child, "one", 1, "1'b1");
-        makeUnaryOp(child, OperationKind::kAssign, readySource, ready, "drive_ready");
-        makeUnaryOp(child, OperationKind::kAssign, enq, echo, "drive_echo");
+        makeUnaryOp(child, ::wolvrix::lib::dialect::grh::op::assign, readySource, ready, "drive_ready");
+        makeUnaryOp(child, ::wolvrix::lib::dialect::grh::op::assign, enq, echo, "drive_echo");
 
         auto &top = design.createGraph("top");
         design.markAsTop("top");
@@ -2189,7 +2191,7 @@ namespace
         const auto observed = makeValue(top, "observed", 1);
         top.bindOutputPort("ready", feedback);
         top.bindOutputPort("echo", observed);
-        const auto instance = top.createOperation(OperationKind::kInstance, top.internSymbol("child_op"));
+        const auto instance = top.createOperation(::wolvrix::lib::dialect::grh::op::instance, top.internSymbol("child_op"));
         top.addOperand(instance, feedback);
         top.addResult(instance, feedback);
         top.addResult(instance, observed);
@@ -2238,11 +2240,11 @@ namespace
 
     int test_instance_boundary_keeps_local_loop()
     {
-        using namespace wolvrix::lib::grh;
+        using namespace wolvrix::lib::core;
         Design design;
         auto &graph = design.createGraph("local_loop");
         const auto value = makeValue(graph, "value", 1);
-        makeUnaryOp(graph, OperationKind::kNot, value, value, "invert");
+        makeUnaryOp(graph, ::wolvrix::lib::dialect::grh::op::bitNot, value, value, "invert");
         CombLoopElimOptions options;
         options.failOnTrueLoop = true;
         options.treatInstancesAsBoundary = true;

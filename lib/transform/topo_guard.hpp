@@ -13,7 +13,7 @@
 // belonging to residual comb cycles carry no rank and fall back to the
 // precise (lean, stamp-based) DFS.
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -27,7 +27,7 @@ namespace wolvrix::lib::transform::topo_guard
         std::vector<uint64_t> stamp;
         std::vector<uint32_t> generation;
         uint64_t nextStamp = 0;
-        std::vector<grh::ValueId> stack;
+        std::vector<core::ValueId> stack;
         // Diagnostics: newly visited nodes across all queries on this scratch.
         uint64_t nodesExpanded = 0;
     };
@@ -35,9 +35,9 @@ namespace wolvrix::lib::transform::topo_guard
     // Lean cone-dependency DFS: Graph id/span accessors only (no Value/
     // Operation materialization), stamp-marked visited array instead of a
     // fresh unordered_set per query.
-    inline bool dependsTransitivelyOn(const grh::Graph &graph,
-                                      grh::ValueId valueId,
-                                      grh::ValueId targetId,
+    inline bool dependsTransitivelyOn(const core::Graph &graph,
+                                      core::ValueId valueId,
+                                      core::ValueId targetId,
                                       ConeDfsScratch &scratch)
     {
         if (!valueId.valid() || !targetId.valid())
@@ -52,7 +52,7 @@ namespace wolvrix::lib::transform::topo_guard
         const uint64_t stamp = ++scratch.nextStamp;
         scratch.stack.clear();
         scratch.stack.push_back(valueId);
-        auto markVisited = [&](grh::ValueId id) -> bool {
+        auto markVisited = [&](core::ValueId id) -> bool {
             if (id.index >= scratch.stamp.size())
             {
                 scratch.stamp.resize(id.index + 1, 0);
@@ -72,7 +72,7 @@ namespace wolvrix::lib::transform::topo_guard
         };
         while (!scratch.stack.empty())
         {
-            const grh::ValueId current = scratch.stack.back();
+            const core::ValueId current = scratch.stack.back();
             scratch.stack.pop_back();
             if (!current.valid())
             {
@@ -87,7 +87,7 @@ namespace wolvrix::lib::transform::topo_guard
                 continue;
             }
             ++scratch.nodesExpanded;
-            const grh::OperationId defOpId = graph.valueDef(current);
+            const core::OperationId defOpId = graph.valueDef(current);
             if (!defOpId.valid())
             {
                 continue;
@@ -117,7 +117,7 @@ namespace wolvrix::lib::transform::topo_guard
         mutable std::size_t fallbackOrdered = 0;
 
         // Rank of a value, or -1 for invalid/stale-generation/unranked ids.
-        int64_t rankOf(grh::ValueId value) const
+        int64_t rankOf(core::ValueId value) const
         {
             if (!value.valid() || value.index >= rank.size()
                 || generation[value.index] != value.generation)
@@ -127,7 +127,7 @@ namespace wolvrix::lib::transform::topo_guard
             return rank[value.index];
         }
 
-        bool definitelyNotDependent(grh::ValueId operand, grh::ValueId target) const
+        bool definitelyNotDependent(core::ValueId operand, core::ValueId target) const
         {
             if (!operand.valid() || !target.valid())
             {
@@ -160,7 +160,7 @@ namespace wolvrix::lib::transform::topo_guard
     // consumers exist), or when `to` is flat (the core backfills `from`'s
     // shape). Two different non-empty shapes may never alias — the rewrite
     // must keep a conversion op between the two views instead.
-    inline bool shapesAliasable(const grh::Graph &graph, grh::ValueId from, grh::ValueId to)
+    inline bool shapesAliasable(const core::Graph &graph, core::ValueId from, core::ValueId to)
     {
         if (!from.valid() || !to.valid())
         {
@@ -182,7 +182,7 @@ namespace wolvrix::lib::transform::topo_guard
         return std::equal(fromShape.begin(), fromShape.end(), toShape.begin(), toShape.end());
     }
 
-    inline TopoValueRanks computeTopoValueRanks(const grh::Graph &graph)
+    inline TopoValueRanks computeTopoValueRanks(const core::Graph &graph)
     {
         TopoValueRanks result;
         const auto ops = graph.operations();
@@ -208,7 +208,7 @@ namespace wolvrix::lib::transform::topo_guard
         {
             for (const auto operand : graph.opOperands(op))
             {
-                const grh::OperationId def = graph.valueDef(operand);
+                const core::OperationId def = graph.valueDef(operand);
                 if (def.valid() && def != op)
                 {
                     ++outdegree[def.index];
@@ -221,13 +221,13 @@ namespace wolvrix::lib::transform::topo_guard
         {
             offsets[i + 1] = offsets[i] + outdegree[i];
         }
-        std::vector<grh::OperationId> successors(offsets.back());
+        std::vector<core::OperationId> successors(offsets.back());
         std::vector<uint64_t> cursor(offsets.begin(), offsets.end() - 1);
         for (const auto op : ops)
         {
             for (const auto operand : graph.opOperands(op))
             {
-                const grh::OperationId def = graph.valueDef(operand);
+                const core::OperationId def = graph.valueDef(operand);
                 if (def.valid() && def != op)
                 {
                     successors[cursor[def.index]++] = op;
@@ -236,7 +236,7 @@ namespace wolvrix::lib::transform::topo_guard
         }
 
         std::vector<int64_t> opRank(opSlots, -1);
-        std::vector<grh::OperationId> ready;
+        std::vector<core::OperationId> ready;
         ready.reserve(ops.size());
         for (const auto op : ops)
         {
@@ -248,10 +248,10 @@ namespace wolvrix::lib::transform::topo_guard
         }
         for (std::size_t head = 0; head < ready.size(); ++head)
         {
-            const grh::OperationId current = ready[head];
+            const core::OperationId current = ready[head];
             for (std::size_t i = offsets[current.index]; i < offsets[current.index + 1]; ++i)
             {
-                const grh::OperationId next = successors[i];
+                const core::OperationId next = successors[i];
                 opRank[next.index] = std::max(opRank[next.index], opRank[current.index] + 1);
                 if (--indegree[next.index] == 0)
                 {
@@ -265,7 +265,7 @@ namespace wolvrix::lib::transform::topo_guard
         for (const auto value : values)
         {
             result.generation[value.index] = value.generation;
-            const grh::OperationId def = graph.valueDef(value);
+            const core::OperationId def = graph.valueDef(value);
             if (!def.valid())
             {
                 result.rank[value.index] = 0;

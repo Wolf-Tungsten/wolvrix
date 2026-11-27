@@ -1,5 +1,7 @@
-#include "core/semantic_exchange.hpp"
-#include "core/state.hpp"
+#include "transform/pass_factory.hpp"
+#include "transform/semantic_exchange.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "transform/verify.hpp"
 #include "grhsim_oracle.hpp"
@@ -16,7 +18,7 @@
 #include <tuple>
 
 namespace {
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 namespace transform = wolvrix::lib::transform;
 namespace sim = transform::grhsim;
 
@@ -76,6 +78,7 @@ std::vector<Sample> samples()
 struct Fixture {
     Design design;
     Graph& graph = design.createGraph("top");
+    ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
     bool annotated;
     std::map<std::string, SemanticId> nodes;
     ValueId narrowData, effectData, formalData, payload, clock, reset, update;
@@ -88,18 +91,18 @@ struct Fixture {
         const auto clockBus = input("clock_bus", 8), resetBus = input("reset_bus", 8);
         const auto enableBus = input("enable_bus", 8), callBus = input("call_enable_bus", 8);
         const auto taskBus = input("task_enable_bus", 8), tag = input("tag", 8);
-        clock = compute("clock", OperationKind::kReduceOr, 1, {clockBus});
-        reset = compute("reset", OperationKind::kReduceOr, 1, {resetBus});
-        const auto enable = compute("enable", OperationKind::kReduceOr, 1, {enableBus});
-        const auto callEnable = compute("call_enable", OperationKind::kReduceOr, 1, {callBus});
-        const auto taskEnable = compute("task_enable", OperationKind::kReduceOr, 1, {taskBus});
-        const auto raw = compute("raw", OperationKind::kConcat, 128, {high, low});
+        clock = compute("clock", ::wolvrix::lib::dialect::grh::op::reduceOr, 1, {clockBus});
+        reset = compute("reset", ::wolvrix::lib::dialect::grh::op::reduceOr, 1, {resetBus});
+        const auto enable = compute("enable", ::wolvrix::lib::dialect::grh::op::reduceOr, 1, {enableBus});
+        const auto callEnable = compute("call_enable", ::wolvrix::lib::dialect::grh::op::reduceOr, 1, {callBus});
+        const auto taskEnable = compute("task_enable", ::wolvrix::lib::dialect::grh::op::reduceOr, 1, {taskBus});
+        const auto raw = compute("raw", ::wolvrix::lib::dialect::grh::op::concat, 128, {high, low});
         const auto bias = constant("bias", "128'h9abcdef0123456780123456789abcdef");
-        effectData = compute("effect_data", OperationKind::kXor, 128, {raw, bias});
-        const auto taskData = compute("task_data", OperationKind::kOr, 128, {raw, bias});
-        const auto taskOther = compute("task_other", OperationKind::kAnd, 128, {raw, bias});
-        formalData = compute("formal_data", OperationKind::kNot, 128, {raw});
-        narrowData = compute("narrow_data", OperationKind::kXor, 128,
+        effectData = compute("effect_data", ::wolvrix::lib::dialect::grh::op::bitXor, 128, {raw, bias});
+        const auto taskData = compute("task_data", ::wolvrix::lib::dialect::grh::op::bitOr, 128, {raw, bias});
+        const auto taskOther = compute("task_other", ::wolvrix::lib::dialect::grh::op::bitAnd, 128, {raw, bias});
+        formalData = compute("formal_data", ::wolvrix::lib::dialect::grh::op::bitNot, 128, {raw});
+        narrowData = compute("narrow_data", ::wolvrix::lib::dialect::grh::op::bitXor, 128,
             {raw, constant("five", "128'h5")});
         slice("narrow_low", narrowData, 3);
         slice("effect_low", effectData, 3);
@@ -109,22 +112,22 @@ struct Fixture {
         // A formal output port is itself a complete packed-value observer.
         graph.bindOutputPort("formal", formalData);
 
-        const auto resetActive = compute("reset_active", OperationKind::kLogicNot, 1, {reset});
-        update = compute("update", OperationKind::kOr, 1, {enable, resetActive});
-        payload = compute("payload", OperationKind::kMux, 128,
+        const auto resetActive = compute("reset_active", ::wolvrix::lib::dialect::grh::op::logicNot, 1, {reset});
+        update = compute("update", ::wolvrix::lib::dialect::grh::op::bitOr, 1, {enable, resetActive});
+        payload = compute("payload", ::wolvrix::lib::dialect::grh::op::mux, 128,
             {reset, narrowData, constant("zero", "128'h0")});
-        state = graph.createOperation(OperationKind::kRegister, graph.internSymbol("state"));
-        setStateLogicalType(graph, state, type(128));
-        graph.setAttr(state, "initValue", std::string("128'h5"));
-        const auto current = compute("current", OperationKind::kRegisterReadPort, 128, {});
+        state = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol("state"));
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, state, type(128));
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "128'h5"}});
+        const auto current = compute("current", ::wolvrix::lib::dialect::grh::op::registerReadPort, 128, {});
         graph.setAttr(graph.valueDef(current), "regSymbol", std::string("state"));
         bind("current", SemanticBindingRole::RegisterCurrent, current, graph.valueDef(current), 128);
         slice("state_low", current, 3);
-        writer = graph.createOperation(OperationKind::kRegisterWritePort, graph.internSymbol("writer"));
+        writer = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort, graph.internSymbol("writer"));
         for (const auto value : {update, payload, clock, reset}) graph.addOperand(writer, value);
         graph.setAttr(writer, "regSymbol", std::string("state"));
         graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge", "negedge"});
-        graph.assignWriterOrder(writer, "state");
+        writerOrder.assign(graph, writer, "state");
         own("next", writer, {});
         bind("next", SemanticBindingRole::RegisterNext, payload, writer, 128);
         bind("next", SemanticBindingRole::Clock, clock, writer, 1);
@@ -133,7 +136,7 @@ struct Fixture {
         if (annotated) graph.addSemanticBoundaryUse({nodes.at("next"), nodes.at("current"), {}, {},
             std::numeric_limits<uint32_t>::max(), "state_update"});
 
-        const auto imported = graph.createOperation(OperationKind::kDpicImport, graph.internSymbol("dpi"));
+        const auto imported = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, graph.internSymbol("dpi"));
         graph.setAttr(imported, "argsName", std::vector<std::string>{"wide", "tag"});
         graph.setAttr(imported, "argsDirection", std::vector<std::string>{"input", "input"});
         graph.setAttr(imported, "argsWidth", std::vector<int64_t>{128, 8});
@@ -143,7 +146,7 @@ struct Fixture {
         graph.setAttr(imported, "returnWidth", int64_t{8});
         graph.setAttr(imported, "returnSigned", false);
         graph.setAttr(imported, "returnType", std::string("logic"));
-        const auto result = compute("dpi_result", OperationKind::kDpicCall, 8, {callEnable, effectData, tag, clock});
+        const auto result = compute("dpi_result", ::wolvrix::lib::dialect::grh::op::dpicCall, 8, {callEnable, effectData, tag, clock});
         call = graph.valueDef(result);
         graph.setAttr(call, "targetImportSymbol", std::string("dpi"));
         graph.setAttr(call, "eventEdge", std::vector<std::string>{"posedge"});
@@ -152,7 +155,7 @@ struct Fixture {
         bind("dpi_result", SemanticBindingRole::Effect, {}, call, 0);
         bind("dpi_result", SemanticBindingRole::Clock, clock, call, 1);
         boundaries("dpi_result", call, {"dependency", "data", "data", "clock"});
-        task = graph.createOperation(OperationKind::kSystemTask, graph.internSymbol("display"));
+        task = graph.createOperation(::wolvrix::lib::dialect::grh::op::systemTask, graph.internSymbol("display"));
         for (const auto value : {taskEnable, taskData, taskOther, reset}) graph.addOperand(task, value);
         graph.setAttr(task, "name", std::string("display"));
         graph.setAttr(task, "hasReturn", false);
@@ -214,19 +217,19 @@ struct Fixture {
         own(name, operation, value);
         bind(name, SemanticBindingRole::Value, value, operation, width);
         // Calls get their precise data/event kinds after their attrs exist.
-        if (kind != OperationKind::kDpicCall) boundaries(name, operation);
+        if (kind != ::wolvrix::lib::dialect::grh::op::dpicCall) boundaries(name, operation);
         return value;
     }
     ValueId constant(const std::string& name, const std::string& literal)
     {
         const auto bits = slang::SVInt::fromString(literal);
-        const auto value = compute(name, OperationKind::kConstant, bits.getBitWidth(), {});
+        const auto value = compute(name, ::wolvrix::lib::dialect::grh::op::constant, bits.getBitWidth(), {});
         graph.setAttr(graph.valueDef(value), "constValue", literal);
         return value;
     }
     void slice(const std::string& name, ValueId source, int32_t width)
     {
-        const auto value = compute(name, OperationKind::kSliceStatic, width, {source});
+        const auto value = compute(name, ::wolvrix::lib::dialect::grh::op::sliceStatic, width, {source});
         graph.setAttr(graph.valueDef(value), "sliceStart", int64_t{0});
         graph.setAttr(graph.valueDef(value), "sliceEnd", int64_t{width - 1});
         graph.bindOutputPort(name, value);
@@ -234,7 +237,7 @@ struct Fixture {
 
     void run(const std::string& passName)
     {
-        transform::PassManager manager;
+        ::wolvrix::lib::core::PassManager manager;
         manager.options().keepDeclaredSymbols = false;
         if (!passName.empty()) {
             std::string error;
@@ -243,7 +246,7 @@ struct Fixture {
             manager.addPass(std::move(pass));
         }
         manager.addPass(std::make_unique<transform::GrhVerifyPass>());
-        transform::PassDiagnostics diagnostics;
+        ::wolvrix::lib::core::PassDiagnostics diagnostics;
         const auto result = manager.run(design, diagnostics);
         if (!result.success)
             for (const auto& message : diagnostics.messages()) std::cerr << message.message << '\n';
@@ -266,7 +269,7 @@ void checkNativeBoundaries(const Fixture& f, uint32_t stage)
     for (const auto name : {"clock_bus", "reset_bus", "enable_bus", "call_enable_bus", "task_enable_bus", "tag"})
         require(graph.valueWidth(graph.inputPortValue(name)) == 8, "control or ABI input was narrowed");
     require(graph.valueWidth(f.narrowData) == (stage < 2 ? 128 : 3) &&
-            stateLogicalType(graph, f.state).width == (stage < 2 ? 128 : 3),
+            ::wolvrix::lib::dialect::grh::stateLogicalType(graph, f.state).width == (stage < 2 ? 128 : 3),
         "low-only cone/state did not retain the expected F32 narrowing");
     if (!f.annotated) return;
     const auto nextBindings = graph.semanticBindingsForNode(f.nodes.at("next"));
@@ -276,7 +279,7 @@ void checkNativeBoundaries(const Fixture& f, uint32_t stage)
             binding.sourceBitOffset == 0 && binding.sourceBitWidth == (stage < 2 ? -1 : 3);
     }) == 1, "sampled writer endpoint lost its original source width or retained interval");
     const std::array targets{f.nodes.at("next"), f.nodes.at("dpi_result"), f.nodes.at("display")};
-    const auto connections = semanticConnections(graph, targets);
+    const auto connections = ::wolvrix::lib::transform::semanticConnections(graph, targets);
     require(connections.complete, "observable target connections have unresolved native references");
     for (const auto [operation, target, names, kinds] : {
         std::tuple{f.writer, std::string("next"), std::array{"update", "payload", "clock", "reset"},

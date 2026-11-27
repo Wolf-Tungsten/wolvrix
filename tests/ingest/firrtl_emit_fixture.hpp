@@ -1,53 +1,55 @@
 #ifndef WOLVRIX_FIRRTL_EMIT_FIXTURE_HPP
 #define WOLVRIX_FIRRTL_EMIT_FIXTURE_HPP
 
+#include "transform/pass_factory.hpp"
 #include "firrtl_test_fixture.hpp"
+#include "dialect/grh/ops.hpp"
 #include "emit/grhsim/cpu-st-cpp.hpp"
 
 namespace firrtl_test {
-inline void requireCombArrayUpdateConversionRejected(grh::Design& design, std::string_view name) {
-    require(count(*design.findGraph("top"), grh::OperationKind::kCombArrayUpdate) > 0,
+inline void requireCombArrayUpdateConversionRejected(::wolvrix::lib::core::Design& design, std::string_view name) {
+    require(count(*design.findGraph("top"), ::wolvrix::lib::dialect::grh::op::combArrayUpdate) > 0,
             std::string(name) + " no longer exercises the F30 operation boundary");
-    const auto before = wolvrix::lib::store::StoreJson{}.storeToString(design);
+    const auto before = wolvrix::lib::core::StoreJson{}.storeToString(design);
     require(before.has_value(), "F30 conversion preflight snapshot failed");
-    tx::PassManager manager;
+    ::wolvrix::lib::core::PassManager manager;
     std::string error;
-    auto conversion = tx::makePass("grh-to-grhsim", {}, error);
+    auto conversion = tx::makePass("grhsim-dialect-translate", {}, error);
     require(bool(conversion), error);
     manager.addPass(std::move(conversion));
-    tx::PassDiagnostics rejected;
+    ::wolvrix::lib::core::PassDiagnostics rejected;
     const auto outcome = manager.run(design, rejected);
     require(!outcome.success && !outcome.changed && outcome.stages.empty(),
             "F30 conversion did not fail before executing the unsupported pass");
     require(std::any_of(rejected.messages().begin(), rejected.messages().end(), [](const auto& entry) {
-        return entry.message.find("F30 kCombArrayUpdate is not supported by pass grh-to-grhsim") != std::string::npos;
+        return entry.passName == "grhsim-dialect-translate" && entry.message.find("grh.combArrayUpdate") != std::string::npos;
     }), "F30 conversion failed without the explicit preflight diagnostic");
-    require(wolvrix::lib::store::StoreJson{}.storeToString(design) == before,
+    require(wolvrix::lib::core::StoreJson{}.storeToString(design) == before,
             "F30 conversion preflight changed the graph");
 }
 
-inline void pass(grh::Design& design, tx::SessionStore& session, std::string_view name,
+inline void pass(::wolvrix::lib::core::Design& design, ::wolvrix::lib::core::SessionStore& session, std::string_view name,
                  std::initializer_list<std::string_view> arguments = {}) {
-    tx::PassManagerOptions options; options.session = &session;
-    tx::PassManager manager(options); std::string error;
+    ::wolvrix::lib::core::PassManagerOptions options; options.session = &session;
+    ::wolvrix::lib::core::PassManager manager(options); std::string error;
     auto implementation = tx::makePass(name, std::span(arguments.begin(), arguments.size()), error); require(bool(implementation), error);
     manager.addPass(std::move(implementation)); manager.addPass(std::make_unique<tx::GrhVerifyPass>());
-    tx::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     if (!manager.run(design, diagnostics).success) {
         std::string text; for (const auto& entry : diagnostics.messages()) text += entry.message + '\n';
         throw std::runtime_error(std::string(name) + ": " + text);
     }
 }
-inline void generate(grh::Design& design, const std::filesystem::path& path, std::string_view driverText,
+inline void generate(::wolvrix::lib::core::Design& design, const std::filesystem::path& path, std::string_view driverText,
                      std::initializer_list<std::string_view> partitionOptions = {}) {
-    tx::SessionStore session;
-    for (const auto name : {"grh-to-grhsim", "grhsim-split-event-and-output", "grhsim-split-nonsink-and-sink", "grhsim-partition-nonsink", "grhsim-partition-sink"})
-        pass(design, session, name, std::string_view(name) == "grhsim-partition-nonsink" ? partitionOptions : std::initializer_list<std::string_view>{});
+    ::wolvrix::lib::core::SessionStore session;
+    for (const auto name : {"grhsim-dialect-translate", "split-event-and-output", "split-nonsink-and-sink", "partition-nonsink", "partition-sink"})
+        pass(design, session, name, std::string_view(name) == "partition-nonsink" ? partitionOptions : std::initializer_list<std::string_view>{});
     valid(design);
     std::filesystem::remove_all(path); std::filesystem::create_directories(path);
     namespace emit = wolvrix::lib::emit;
-    emit::EmitDiagnostics diagnostics; emit::GrhSimCpuStCpp emitter(&diagnostics);
-    emit::EmitOptions options; options.outputDir = (path / "model").string(); options.session = &session; options.attributes = {{"waveform", "none"}};
+    ::wolvrix::lib::core::EmitDiagnostics diagnostics; emit::GrhSimCpuStCpp emitter(&diagnostics);
+    ::wolvrix::lib::core::EmitOptions options; options.outputDir = (path / "model").string(); options.session = &session; options.attributes = {{"waveform", "none"}};
     if (!emitter.emit(design, options).success) {
         std::string text; for (const auto& entry : diagnostics.messages()) text += entry.message + '\n';
         throw std::runtime_error(text);

@@ -41,7 +41,7 @@ namespace wolvrix::app::pybind
         if (!session) return nullptr;
         auto *design = sessionDesign(*session, designKey);
         if (!design) { PyErr_Format(PyExc_KeyError, "design key not found: %s", designKey); return nullptr; }
-        wolvrix::lib::emit::EmitOptions options;
+        wolvrix::lib::core::EmitOptions options;
         std::string error;
         if (!parseStringList(topObj, options.topOverrides, error)) {
             PyErr_SetString(PyExc_ValueError, error.c_str()); return nullptr;
@@ -57,7 +57,7 @@ namespace wolvrix::app::pybind
                               {"readable-names", readableNames ? "on" : "off"}, {"source-comments", sourceComments ? "on" : "off"},
                               {"readable-dump", readableDump ? "on" : "off"}, {"readable-frames", readableFrames ? "on" : "off"}};
         if (executionCounters) options.attributes["execution-counters"] = "on";
-        wolvrix::lib::emit::EmitDiagnostics diagnostics;
+        wolvrix::lib::core::EmitDiagnostics diagnostics;
         wolvrix::lib::emit::GrhSimCpuStCpp emitter(&diagnostics);
         const auto result = emitter.emit(*design, options);
         return makeActionResult(result.success && !diagnostics.hasError(), diagnostics.messages(),
@@ -97,9 +97,9 @@ namespace wolvrix::app::pybind
             return nullptr;
         }
 
-        wolvrix::lib::emit::EmitDiagnostics diagnostics;
+        wolvrix::lib::core::EmitDiagnostics diagnostics;
         wolvrix::lib::emit::EmitSystemVerilog emitter(&diagnostics);
-        wolvrix::lib::emit::EmitOptions options;
+        wolvrix::lib::core::EmitOptions options;
         options.splitModules = splitModules != 0;
         const std::filesystem::path outPath(output);
         if (options.splitModules)
@@ -167,9 +167,9 @@ namespace wolvrix::app::pybind
             return nullptr;
         }
 
-        wolvrix::lib::emit::EmitDiagnostics diagnostics;
+        wolvrix::lib::core::EmitDiagnostics diagnostics;
         wolvrix::lib::emit::EmitVerilatorRepCutPackage emitter(&diagnostics);
-        wolvrix::lib::emit::EmitOptions options;
+        wolvrix::lib::core::EmitOptions options;
         const std::filesystem::path outPath(output);
         if (outPath.empty())
         {

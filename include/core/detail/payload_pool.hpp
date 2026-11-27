@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace wolvrix::lib::grh::detail {
+namespace wolvrix::lib::core::detail {
 
 // Append-only scalar payload storage. Each list occupies one contiguous range;
 // imported graph segments retain their buffers without copying their elements.
@@ -94,6 +94,6 @@ private:
     std::size_t size_ = 0;
 };
 
-} // namespace wolvrix::lib::grh::detail
+} // namespace wolvrix::lib::core::detail
 
 #endif

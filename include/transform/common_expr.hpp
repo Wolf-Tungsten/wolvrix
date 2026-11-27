@@ -12,12 +12,11 @@ struct CommonExprOptions {
 // Share repeated pure scalar expression trees in an ordinary GRH graph.  The
 // pass rewires proven duplicate producers but keeps their rows; general
 // liveness cleanup stays with the caller's explicit dead-code-elim pass.
-class CommonExprPass final : public Pass {
+class CommonExprPass final : public core::Pass {
 public:
     explicit CommonExprPass(CommonExprOptions options = {});
 
-    PassResult run() override;
-    bool supportsDialect(std::string_view dialect) const noexcept override;
+    core::PassResult run() override;
 
 private:
     CommonExprOptions options_;

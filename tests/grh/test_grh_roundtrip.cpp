@@ -1,11 +1,12 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <algorithm>
 #include <iostream>
 #include <optional>
 #include <string>
 
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -40,7 +41,7 @@ namespace
     {
         Design design;
         Graph& graph = design.createGraph("borrowed_locations");
-        const auto op = graph.createOperation(OperationKind::kConstant, graph.internSymbol("op"));
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant, graph.internSymbol("op"));
         const auto value = graph.createValue(graph.internSymbol("value"), 8, false);
         graph.addResult(op, value);
         const SrcLoc expected{std::string(2048, 'f'), 5, 6, 7, 8,
@@ -66,12 +67,12 @@ namespace
             catch (const std::exception&) { return true; }
             return false;
         };
-        const auto erasedOp = graph.createOperation(OperationKind::kConstant);
+        const auto erasedOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant);
         const auto erasedValue = graph.createValue(8, false);
         graph.eraseOp(erasedOp);
         graph.eraseValue(erasedValue);
         Graph& foreign = design.createGraph("foreign_locations");
-        const auto foreignOp = foreign.createOperation(OperationKind::kConstant);
+        const auto foreignOp = foreign.createOperation(::wolvrix::lib::dialect::grh::op::constant);
         const auto foreignValue = foreign.createValue(8, false);
         for (const auto invalid : {OperationId::invalid(), erasedOp, foreignOp}) {
             if (!rejects([&] { graph.setOpAndValueSrcLocView(invalid, value, SrcLocView(replacement)); }) ||
@@ -102,18 +103,18 @@ namespace
             std::string(4096, 'o'), std::string(2048, 'p'), std::string(16384, 'n')};
         Design destination;
         Graph& target = destination.createGraph("destination");
-        auto targetOp = target.createOperation(OperationKind::kConstant, target.internSymbol("imported_op"));
+        auto targetOp = target.createOperation(::wolvrix::lib::dialect::grh::op::constant, target.internSymbol("imported_op"));
         auto targetValue = target.createValue(target.internSymbol("imported_value"), 8, false);
-        auto copiedOp = target.createOperation(OperationKind::kConstant, target.internSymbol("copied_op"));
+        auto copiedOp = target.createOperation(::wolvrix::lib::dialect::grh::op::constant, target.internSymbol("copied_op"));
         auto copiedValue = target.createValue(target.internSymbol("copied_value"), 8, false);
         {
             Design origin;
             Graph& source = origin.createGraph("source");
-            const auto erasedOp = source.createOperation(OperationKind::kConstant, source.internSymbol("erased_op"));
+            const auto erasedOp = source.createOperation(::wolvrix::lib::dialect::grh::op::constant, source.internSymbol("erased_op"));
             const auto erasedValue = source.createValue(source.internSymbol("erased_value"), 8, false);
-            auto sourceOp = source.createOperation(OperationKind::kConstant, source.internSymbol("source_op"));
+            auto sourceOp = source.createOperation(::wolvrix::lib::dialect::grh::op::constant, source.internSymbol("source_op"));
             auto sourceValue = source.createValue(source.internSymbol("source_value"), 8, false);
-            const auto emptyOp = source.createOperation(OperationKind::kConstant);
+            const auto emptyOp = source.createOperation(::wolvrix::lib::dialect::grh::op::constant);
             const auto emptyValue = source.createValue(8, false);
             source.setOpSrcLoc(sourceOp, expected);
             source.setValueSrcLoc(sourceValue, expected);
@@ -144,7 +145,7 @@ namespace
                 return fail("copying an absent source location did not clear the destination");
             target.copyOpSrcLoc(copiedOp, target, targetOp);
             target.copyValueSrcLoc(copiedValue, target, targetValue);
-            const auto localEmptyOp = target.createOperation(OperationKind::kConstant);
+            const auto localEmptyOp = target.createOperation(::wolvrix::lib::dialect::grh::op::constant);
             const auto localEmptyValue = target.createValue(8, false);
             target.copyOpSrcLoc(copiedOp, target, localEmptyOp);
             target.copyValueSrcLoc(copiedValue, target, localEmptyValue);
@@ -152,7 +153,7 @@ namespace
                 return fail("same-graph absent source location did not clear the destination");
 
             Graph& foreign = origin.createGraph("foreign");
-            const auto foreignOp = foreign.createOperation(OperationKind::kConstant);
+            const auto foreignOp = foreign.createOperation(::wolvrix::lib::dialect::grh::op::constant);
             const auto foreignValue = foreign.createValue(8, false);
             const auto rejects = [](auto&& copy) {
                 try { copy(); }
@@ -204,7 +205,7 @@ namespace
         {
             Design design;
             Graph& graph = design.createGraph("payload_first");
-            auto holder = graph.createOperation(OperationKind::kConstant, graph.internSymbol("holder"));
+            auto holder = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant, graph.internSymbol("holder"));
             for (int index = 0; index < 32; ++index)
                 graph.setAttr(holder, "dynamic-key-" + std::to_string(index),
                     "discarded-payload-" + std::to_string(index));
@@ -470,10 +471,9 @@ int main()
         if (borrowedSourceLocations() != 0) return 1;
         if (copiedSourceLocations() != 0) return 1;
         if (payloadFirstSymbols() != 0) return 1;
-        namespace grh_ir = wolvrix::lib::grh;
 
-        grh_ir::Design design;
-        grh_ir::Graph& builder = design.createGraph("roundtrip");
+        ::wolvrix::lib::core::Design design;
+        ::wolvrix::lib::core::Graph& builder = design.createGraph("roundtrip");
 
         auto symA = builder.internSymbol("a");
         auto symB = builder.internSymbol("b");
@@ -495,12 +495,12 @@ int main()
         (void)vArr;
         (void)vArr2;
 
-        auto opAdd = builder.createOperation(OperationKind::kAdd, symAdd);
+        auto opAdd = builder.createOperation(::wolvrix::lib::dialect::grh::op::add, symAdd);
         builder.addOperand(opAdd, vA);
         builder.addOperand(opAdd, vB);
         builder.addResult(opAdd, vTmp);
 
-        auto opAssign = builder.createOperation(OperationKind::kAssign, symAssign);
+        auto opAssign = builder.createOperation(::wolvrix::lib::dialect::grh::op::assign, symAssign);
         builder.addOperand(opAssign, vTmp);
         builder.addResult(opAssign, vOut);
 
@@ -524,8 +524,8 @@ int main()
         builder.setValueSrcLoc(vA, valLoc);
 
         builder.compact();
-        grh_ir::Design rebuilt = design.clone();
-        grh_ir::Graph& roundTrip = *rebuilt.findGraph("roundtrip");
+        ::wolvrix::lib::core::Design rebuilt = design.clone();
+        ::wolvrix::lib::core::Graph& roundTrip = *rebuilt.findGraph("roundtrip");
         roundTrip.compact();
 
         const std::string mismatch = compareGraphs(builder, roundTrip);

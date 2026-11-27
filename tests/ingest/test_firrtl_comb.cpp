@@ -1,4 +1,5 @@
 #include "firrtl_emit_fixture.hpp"
+#include "dialect/grh/ops.hpp"
 #include "../transform/grhsim_oracle.hpp"
 
 #include <tuple>
@@ -21,7 +22,7 @@ int main() {
     }
 }
 )CPP";
-void checkAggregate(const grh::Graph& graph) {
+void checkAggregate(const ::wolvrix::lib::core::Graph& graph) {
     for (unsigned epoch=0; epoch<3; ++epoch) {
         Oracle oracle(graph);
         grhsim_test::Oracle sharedOracle(graph);
@@ -119,14 +120,14 @@ void sourceInfoOwnership() {
         "    connect y, add(and(n, n), or(n, n)) " + second + "\n");
     require(result.success(), diagnostics(result));
     result.sourceOwners.clear();
-    const auto check = [&](const grh::Graph& graph) {
+    const auto check = [&](const ::wolvrix::lib::core::Graph& graph) {
         unsigned checked = 0;
         for (const auto op : graph.operations()) {
             const auto kind = graph.opKind(op);
-            if (kind != OperationKind::kAnd && kind != OperationKind::kOr && kind != OperationKind::kAdd) continue;
+            if (kind != ::wolvrix::lib::dialect::grh::op::bitAnd && kind != ::wolvrix::lib::dialect::grh::op::bitOr && kind != ::wolvrix::lib::dialect::grh::op::add) continue;
             const auto loc = graph.opSrcLoc(op);
             require(loc && (loc->line == 7 || loc->line == 8),
-                    "nested expression source line lost: " + std::string(grh::toString(kind)) +
+                    "nested expression source line lost: " + std::string(::wolvrix::lib::core::toString(kind)) +
                     " line=" + (loc ? std::to_string(loc->line) : "<missing>"));
             const auto& expected = loc->line == 7 ? first : second;
             require(loc->note == expected, "nested expression source info borrowed temporary storage");
@@ -139,11 +140,11 @@ void sourceInfoOwnership() {
         require(checked == 6, "source info fixture did not exercise nested expressions on both lines");
     };
     check(*result.design->findGraph("top"));
-    wolvrix::lib::store::StoreOptions options;
+    wolvrix::lib::core::StoreOptions options;
     options.emitSourceLocations = true;
-    const auto serialized = wolvrix::lib::store::StoreJson().storeToString(*result.design, options);
+    const auto serialized = wolvrix::lib::core::StoreJson().storeToString(*result.design, options);
     require(serialized.has_value(), "source info checkpoint store failed");
-    auto stored = grh::Design::fromJsonString(*serialized);
+    auto stored = ::wolvrix::lib::core::Design::fromJsonString(*serialized);
     check(*stored.findGraph("top"));
 }
 void symbolLookupSemantics() {
@@ -222,7 +223,7 @@ circuit top :
             }
         };
         check("leaf", 8); check("middle", 10); check("top", 10);
-        wolvrix::lib::store::StoreJson store;
+        wolvrix::lib::core::StoreJson store;
         const auto json = store.storeToString(*result.design);
         require(json.has_value(), "summary result could not be stored");
         if (!expected) expected = *json;
@@ -276,7 +277,7 @@ void test() {
     const auto path = std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "comb/basic.fir";
     auto source = design(path); auto& graph = *source.findGraph("top");
     require(graph.valueWidth(graph.findValue("selected")) == 6, "inferred wire width lost FIRRTL add carry");
-    for (const auto value : graph.values()) require(graph.valueDomain(value) == grh::LogicDomain::FourState, "FIRRTL silently projected to TwoState");
+    for (const auto value : graph.values()) require(graph.valueDomain(value) == ::wolvrix::lib::core::LogicDomain::FourState, "FIRRTL silently projected to TwoState");
     auto inspection = node::inspect(graph); require(inspection.errors.empty(), inspection.report(graph));
     require(graph.semanticTree(), "FIRRTL node annotations have no SemanticTree");
     for (const std::string_view name : {"n0", "n1", "repeated", "alias", "constant", "result"}) {
@@ -286,7 +287,7 @@ void test() {
                 std::vector<std::string>({"top", std::string(name)}),
                 "named computation or alias lost its leaf Node before simplify");
     }
-    require(count(graph, OperationKind::kAnd) == 4, "node expressions copied or prematurely shared");
+    require(count(graph, ::wolvrix::lib::dialect::grh::op::bitAnd) == 4, "node expressions copied or prematurely shared");
     bool sourceInfo = false;
     for (const auto op : graph.operations()) if (auto loc = graph.opSrcLoc(op); loc && loc->note.find("comb.scala") != std::string::npos) sourceInfo = true;
     require(sourceInfo, "source info did not reach ordinary GRH");
@@ -303,7 +304,7 @@ void test() {
     auto unannotated = design(path, false);
     require(!unannotated.findGraph("top")->semanticTree(), "disabled node annotations still present");
     run(unannotated, std::make_unique<tx::SimplifyPass>());
-    valid(unannotated); require(count(*unannotated.findGraph("top"), OperationKind::kAnd) == 1,
+    valid(unannotated); require(count(*unannotated.findGraph("top"), ::wolvrix::lib::dialect::grh::op::bitAnd) == 1,
                               "ordinary cross-source CSE changed");
     auto stored = roundTrip(unannotated); valid(stored); run(stored, std::make_unique<tx::GrhVerifyPass>());
     const auto output = artifact("firrtl-comb");

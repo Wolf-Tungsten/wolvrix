@@ -1,4 +1,5 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "transform/activity_schedule.hpp"
 #include "transform/hier_flatten.hpp"
@@ -66,7 +67,7 @@ std::unique_ptr<CompilationBundle> compileInput(const std::filesystem::path& sou
     return bundle;
 }
 
-std::string diagnosticsText(const wolvrix::lib::transform::PassDiagnostics& diags) {
+std::string diagnosticsText(const ::wolvrix::lib::core::PassDiagnostics& diags) {
     std::ostringstream out;
     for (const auto& message : diags.messages()) {
         out << message.message << ';';
@@ -74,7 +75,7 @@ std::string diagnosticsText(const wolvrix::lib::transform::PassDiagnostics& diag
     return out.str();
 }
 
-std::optional<int64_t> intAttr(const wolvrix::lib::grh::Operation& op, std::string_view key) {
+std::optional<int64_t> intAttr(const wolvrix::lib::core::Operation& op, std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
         return std::nullopt;
@@ -85,7 +86,7 @@ std::optional<int64_t> intAttr(const wolvrix::lib::grh::Operation& op, std::stri
     return std::nullopt;
 }
 
-std::string locText(const wolvrix::lib::grh::Operation& op) {
+std::string locText(const wolvrix::lib::core::Operation& op) {
     const auto& loc = op.srcLoc();
     if (!loc) {
         return "<no-src-loc>";
@@ -95,13 +96,13 @@ std::string locText(const wolvrix::lib::grh::Operation& op) {
     return out.str();
 }
 
-int assertNoDynamicSlices(const wolvrix::lib::grh::Design& design) {
+int assertNoDynamicSlices(const wolvrix::lib::core::Design& design) {
     for (const auto& entry : design.graphs()) {
-        const wolvrix::lib::grh::Graph& graph = *entry.second;
-        for (wolvrix::lib::grh::OperationId opId : graph.operations()) {
-            const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-            if (op.kind() == wolvrix::lib::grh::OperationKind::kSliceDynamic) {
-                return fail("Expected constant packed lane selects to emit kSliceStatic, found kSliceDynamic in " +
+        const wolvrix::lib::core::Graph& graph = *entry.second;
+        for (wolvrix::lib::core::OperationId opId : graph.operations()) {
+            const wolvrix::lib::core::Operation op = graph.getOperation(opId);
+            if (op.kind() == ::wolvrix::lib::dialect::grh::op::sliceDynamic) {
+                return fail("Expected constant packed lane selects to emit grh.sliceStatic, found grh.sliceDynamic in " +
                             graph.symbol() + " at " + locText(op));
             }
         }
@@ -109,10 +110,10 @@ int assertNoDynamicSlices(const wolvrix::lib::grh::Design& design) {
     return 0;
 }
 
-bool hasStaticSlice(const wolvrix::lib::grh::Graph& graph, int64_t start, int64_t end) {
-    for (wolvrix::lib::grh::OperationId opId : graph.operations()) {
-        const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-        if (op.kind() != wolvrix::lib::grh::OperationKind::kSliceStatic) {
+bool hasStaticSlice(const wolvrix::lib::core::Graph& graph, int64_t start, int64_t end) {
+    for (wolvrix::lib::core::OperationId opId : graph.operations()) {
+        const wolvrix::lib::core::Operation op = graph.getOperation(opId);
+        if (op.kind() != ::wolvrix::lib::dialect::grh::op::sliceStatic) {
             continue;
         }
         const auto sliceStart = intAttr(op, "sliceStart");
@@ -124,12 +125,12 @@ bool hasStaticSlice(const wolvrix::lib::grh::Graph& graph, int64_t start, int64_
     return false;
 }
 
-std::string describeStaticSlices(const wolvrix::lib::grh::Graph& graph) {
+std::string describeStaticSlices(const wolvrix::lib::core::Graph& graph) {
     std::ostringstream out;
     bool first = true;
-    for (wolvrix::lib::grh::OperationId opId : graph.operations()) {
-        const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-        if (op.kind() != wolvrix::lib::grh::OperationKind::kSliceStatic) {
+    for (wolvrix::lib::core::OperationId opId : graph.operations()) {
+        const wolvrix::lib::core::Operation op = graph.getOperation(opId);
+        if (op.kind() != ::wolvrix::lib::dialect::grh::op::sliceStatic) {
             continue;
         }
         const auto sliceStart = intAttr(op, "sliceStart");
@@ -154,7 +155,7 @@ int testGraphAssemblyAggregatePortSlice(const std::filesystem::path& sourcePath)
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
     if (!driver.diagnostics().empty()) {
         std::ostringstream out;
         for (const auto& message : driver.diagnostics().messages()) {
@@ -170,18 +171,18 @@ int testGraphAssemblyAggregatePortSlice(const std::filesystem::path& sourcePath)
     if (int status = assertNoDynamicSlices(design); status != 0) {
         return status;
     }
-    const wolvrix::lib::grh::Graph* graph =
+    const wolvrix::lib::core::Graph* graph =
         design.findGraph("graph_assembly_aggregate_port_slice");
     if (!graph) {
         return fail("Missing graph_assembly_aggregate_port_slice graph after ingest");
     }
     if (!hasStaticSlice(*graph, 12, 17)) {
-        return fail("Missing top kSliceStatic [12:17] for packed_req_net[2'h2]; saw " +
+        return fail("Missing top grh.sliceStatic [12:17] for packed_req_net[2'h2]; saw " +
                     describeStaticSlices(*graph));
     }
 
-    wolvrix::lib::transform::SessionStore session;
-    wolvrix::lib::transform::PassManager manager;
+    ::wolvrix::lib::core::SessionStore session;
+    ::wolvrix::lib::core::PassManager manager;
     manager.options().session = &session;
     manager.addPass(std::make_unique<wolvrix::lib::transform::HierFlattenPass>());
     manager.addPass(std::make_unique<wolvrix::lib::transform::SimplifyPass>());
@@ -192,8 +193,8 @@ int testGraphAssemblyAggregatePortSlice(const std::filesystem::path& sourcePath)
             .enableCoarsen = false,
         }));
 
-    wolvrix::lib::transform::PassDiagnostics diags;
-    const wolvrix::lib::transform::PassManagerResult result = manager.run(design, diags);
+    ::wolvrix::lib::core::PassDiagnostics diags;
+    const ::wolvrix::lib::core::PassManagerResult result = manager.run(design, diags);
     if (!result.success || diags.hasError()) {
         return fail("Expected flattened aggregate port slice schedule to be acyclic; diagnostics=" +
                     diagnosticsText(diags));

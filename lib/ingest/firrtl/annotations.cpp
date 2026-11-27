@@ -1,4 +1,5 @@
 #include "annotations.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -146,7 +147,7 @@ void validateAnnotations(const Source& source, const AnnotationIndex& result) {
             throw Error(record.range, "malformed annotation component target");
     }
 }
-void applyAnnotations(const Source&, const Module& module, const AnnotationIndex& annotations, grh::Graph& graph) {
+void applyAnnotations(const Source&, const Module& module, const AnnotationIndex& annotations, core::Graph& graph) {
     std::vector<std::string> counts, records;
     for (const auto& [kind, count] : annotations.counts) counts.push_back(kind + "=" + std::to_string(count));
     std::vector<const Annotation*> targets;
@@ -157,14 +158,14 @@ void applyAnnotations(const Source&, const Module& module, const AnnotationIndex
         if (record.kind == "firrtl.transforms.DontTouchAnnotation" && record.target.find('>') != std::string::npos)
             targets.push_back(&record);
     }
-    std::map<std::string_view, std::vector<grh::SymbolId>, std::less<>> anchors;
+    std::map<std::string_view, std::vector<core::SymbolId>, std::less<>> anchors;
     if (!targets.empty()) {
         for (const auto value : graph.values()) {
             const auto symbol = graph.valueSymbol(value);
             anchors[graph.symbolText(symbol)].push_back(symbol);
         }
         for (const auto op : graph.operations()) {
-            if (graph.opKind(op) != grh::OperationKind::kRegister) continue;
+            if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::registerDecl) continue;
             const auto symbol = graph.operationSymbol(op);
             anchors[graph.symbolText(symbol)].push_back(symbol);
             for (const auto& attribute : graph.opAttrRange(op)) {

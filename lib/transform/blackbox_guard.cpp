@@ -1,6 +1,8 @@
 #include "transform/blackbox_guard.hpp"
+#include "dialect/grh/ops.hpp"
+#include "input_validation.hpp"
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -20,7 +22,7 @@ namespace wolvrix::lib::transform
             std::string name;
             int32_t width = 1;
             bool isSigned = false;
-            wolvrix::lib::grh::ValueType type = wolvrix::lib::grh::ValueType::Logic;
+            wolvrix::lib::core::ValueType type = wolvrix::lib::core::ValueType::Logic;
         };
 
         struct InoutSpec
@@ -39,7 +41,7 @@ namespace wolvrix::lib::transform
             std::vector<InoutSpec> inouts;
         };
 
-        std::optional<std::string_view> getAttrString(wolvrix::lib::grh::AttrRange attrs,
+        std::optional<std::string_view> getAttrString(wolvrix::lib::core::AttrRange attrs,
                                                       std::string_view key)
         {
             for (const auto &entry : attrs)
@@ -56,7 +58,7 @@ namespace wolvrix::lib::transform
             return std::nullopt;
         }
 
-        std::optional<wolvrix::lib::grh::StringListView> getAttrStrings(wolvrix::lib::grh::AttrRange attrs,
+        std::optional<wolvrix::lib::core::StringListView> getAttrStrings(wolvrix::lib::core::AttrRange attrs,
                                                        std::string_view key)
         {
             for (const auto &entry : attrs)
@@ -69,15 +71,15 @@ namespace wolvrix::lib::transform
             return std::nullopt;
         }
 
-        std::string opContext(const wolvrix::lib::grh::Graph &graph,
-                              wolvrix::lib::grh::OperationId opId)
+        std::string opContext(const wolvrix::lib::core::Graph &graph,
+                              wolvrix::lib::core::OperationId opId)
         {
             std::string ctx = graph.symbol();
             if (!ctx.empty())
             {
                 ctx.append("::");
             }
-            const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
+            const wolvrix::lib::core::Operation op = graph.getOperation(opId);
             std::string sym = std::string(op.symbolText());
             if (sym.empty())
             {
@@ -87,9 +89,9 @@ namespace wolvrix::lib::transform
             return ctx;
         }
 
-        PortSpec makePortSpec(const wolvrix::lib::grh::Graph &graph,
+        PortSpec makePortSpec(const wolvrix::lib::core::Graph &graph,
                               std::string_view name,
-                              wolvrix::lib::grh::ValueId valueId,
+                              wolvrix::lib::core::ValueId valueId,
                               bool fallback)
         {
             PortSpec spec;
@@ -104,11 +106,11 @@ namespace wolvrix::lib::transform
             return spec;
         }
 
-        wolvrix::lib::grh::ValueId createNamedValue(wolvrix::lib::grh::Graph &graph,
+        wolvrix::lib::core::ValueId createNamedValue(wolvrix::lib::core::Graph &graph,
                                                     const std::string &base,
                                                     int32_t width,
                                                     bool isSigned,
-                                                    wolvrix::lib::grh::ValueType type)
+                                                    wolvrix::lib::core::ValueType type)
         {
             for (int i = 0; i < 16; ++i)
             {
@@ -118,7 +120,7 @@ namespace wolvrix::lib::transform
                     candidate.push_back('_');
                     candidate.append(std::to_string(i));
                 }
-                wolvrix::lib::grh::SymbolId sym = graph.internSymbol(candidate);
+                wolvrix::lib::core::SymbolId sym = graph.internSymbol(candidate);
                 if (sym.valid())
                 {
                     return graph.createValue(sym, width, isSigned, type);
@@ -165,14 +167,14 @@ namespace wolvrix::lib::transform
     } // namespace
 
     BlackboxGuardPass::BlackboxGuardPass()
-        : Pass("blackbox-guard", "blackbox-guard",
-               "Create stub graphs for unresolved blackbox modules")
+        : core::Pass("blackbox-guard", "blackbox-guard",
+               "Create stub graphs for unresolved blackbox modules", detail::validateRtlInput)
     {
     }
 
-    PassResult BlackboxGuardPass::run()
+    core::PassResult BlackboxGuardPass::run()
     {
-        PassResult result;
+        core::PassResult result;
         std::unordered_map<std::string, StubSpec> stubs;
         std::unordered_set<std::string> convertibleModules;
 
@@ -182,10 +184,10 @@ namespace wolvrix::lib::transform
             {
                 continue;
             }
-            const wolvrix::lib::grh::Graph &graph = *entry.second;
+            const wolvrix::lib::core::Graph &graph = *entry.second;
             for (const auto opId : graph.operations())
             {
-                if (graph.opKind(opId) != wolvrix::lib::grh::OperationKind::kBlackbox)
+                if (graph.opKind(opId) != ::wolvrix::lib::dialect::grh::op::blackbox)
                 {
                     continue;
                 }
@@ -227,8 +229,8 @@ namespace wolvrix::lib::transform
                 for (std::size_t i = 0; i < inCount; ++i)
                 {
                     bool fallback = false;
-                    wolvrix::lib::grh::ValueId valueId =
-                        i < operands.size() ? operands[i] : wolvrix::lib::grh::ValueId::invalid();
+                    wolvrix::lib::core::ValueId valueId =
+                        i < operands.size() ? operands[i] : wolvrix::lib::core::ValueId::invalid();
                     fallback = !valueId.valid();
                     if (fallback)
                     {
@@ -239,8 +241,8 @@ namespace wolvrix::lib::transform
                 for (std::size_t i = 0; i < outCount; ++i)
                 {
                     bool fallback = false;
-                    wolvrix::lib::grh::ValueId valueId =
-                        i < results.size() ? results[i] : wolvrix::lib::grh::ValueId::invalid();
+                    wolvrix::lib::core::ValueId valueId =
+                        i < results.size() ? results[i] : wolvrix::lib::core::ValueId::invalid();
                     fallback = !valueId.valid();
                     if (fallback)
                     {
@@ -255,12 +257,12 @@ namespace wolvrix::lib::transform
                         const std::size_t inIndex = inCount + i;
                         const std::size_t outIndex = outCount + i;
                         const std::size_t oeIndex = outCount + inoutCount + i;
-                        wolvrix::lib::grh::ValueId inValue =
-                            inIndex < operands.size() ? operands[inIndex] : wolvrix::lib::grh::ValueId::invalid();
-                        wolvrix::lib::grh::ValueId outValue =
-                            outIndex < results.size() ? results[outIndex] : wolvrix::lib::grh::ValueId::invalid();
-                        wolvrix::lib::grh::ValueId oeValue =
-                            oeIndex < results.size() ? results[oeIndex] : wolvrix::lib::grh::ValueId::invalid();
+                        wolvrix::lib::core::ValueId inValue =
+                            inIndex < operands.size() ? operands[inIndex] : wolvrix::lib::core::ValueId::invalid();
+                        wolvrix::lib::core::ValueId outValue =
+                            outIndex < results.size() ? results[outIndex] : wolvrix::lib::core::ValueId::invalid();
+                        wolvrix::lib::core::ValueId oeValue =
+                            oeIndex < results.size() ? results[oeIndex] : wolvrix::lib::core::ValueId::invalid();
                         bool inFallback = !inValue.valid();
                         bool outFallback = !outValue.valid();
                         bool oeFallback = !oeValue.valid();
@@ -301,26 +303,26 @@ namespace wolvrix::lib::transform
             {
                 continue;
             }
-            wolvrix::lib::grh::Graph &stub = design().createGraph(spec.moduleName);
+            wolvrix::lib::core::Graph &stub = design().createGraph(spec.moduleName);
             for (const auto &port : spec.inputs)
             {
-                wolvrix::lib::grh::ValueId value =
+                wolvrix::lib::core::ValueId value =
                     createNamedValue(stub, port.name, port.width, port.isSigned, port.type);
                 stub.bindInputPort(port.name, value);
             }
             for (const auto &port : spec.outputs)
             {
-                wolvrix::lib::grh::ValueId value =
+                wolvrix::lib::core::ValueId value =
                     createNamedValue(stub, port.name, port.width, port.isSigned, port.type);
                 stub.bindOutputPort(port.name, value);
             }
             for (const auto &port : spec.inouts)
             {
-                wolvrix::lib::grh::ValueId inValue =
+                wolvrix::lib::core::ValueId inValue =
                     createNamedValue(stub, port.in.name, port.in.width, port.in.isSigned, port.in.type);
-                wolvrix::lib::grh::ValueId outValue =
+                wolvrix::lib::core::ValueId outValue =
                     createNamedValue(stub, port.out.name, port.out.width, port.out.isSigned, port.out.type);
-                wolvrix::lib::grh::ValueId oeValue =
+                wolvrix::lib::core::ValueId oeValue =
                     createNamedValue(stub, port.oe.name, port.oe.width, port.oe.isSigned, port.oe.type);
                 stub.bindInoutPort(port.name, inValue, outValue, oeValue);
             }
@@ -336,10 +338,10 @@ namespace wolvrix::lib::transform
                 {
                     continue;
                 }
-                wolvrix::lib::grh::Graph &graph = *entry.second;
+                wolvrix::lib::core::Graph &graph = *entry.second;
                 for (const auto opId : graph.operations())
                 {
-                    if (graph.opKind(opId) != wolvrix::lib::grh::OperationKind::kBlackbox)
+                    if (graph.opKind(opId) != ::wolvrix::lib::dialect::grh::op::blackbox)
                     {
                         continue;
                     }
@@ -353,7 +355,7 @@ namespace wolvrix::lib::transform
                     {
                         continue;
                     }
-                    graph.setOpKind(opId, wolvrix::lib::grh::OperationKind::kInstance);
+                    graph.setOpKind(opId, ::wolvrix::lib::dialect::grh::op::instance);
                     result.changed = true;
                 }
             }

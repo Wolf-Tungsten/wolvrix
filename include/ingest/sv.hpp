@@ -1,7 +1,8 @@
 #ifndef WOLVRIX_INGEST_SV_HPP
 #define WOLVRIX_INGEST_SV_HPP
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/logging.hpp"
 #include "core/diagnostics.hpp"
 #include "ingest/ingest.hpp"
@@ -61,22 +62,22 @@ IngestResult readSystemVerilog(const IngestRequest& request,
                              const std::unordered_set<std::string>& declarations,
                              const std::function<std::filesystem::path(const std::vector<std::string>&)>& resolveInterfaces = {});
 
-using ValueId = wolvrix::lib::grh::ValueId;
-using OperationId = wolvrix::lib::grh::OperationId;
-using SymbolId = wolvrix::lib::grh::SymbolId;
+using ValueId = wolvrix::lib::core::ValueId;
+using OperationId = wolvrix::lib::core::OperationId;
+using SymbolId = wolvrix::lib::core::SymbolId;
 
 class InstanceRegistry;
 
-using ConvertDiagnosticKind = wolvrix::lib::diag::DiagnosticKind;
-using ConvertDiagnostic = wolvrix::lib::diag::Diagnostic;
+using ConvertDiagnosticKind = wolvrix::lib::core::DiagnosticKind;
+using ConvertDiagnostic = wolvrix::lib::core::Diagnostic;
 
-class ConvertDiagnostics : public wolvrix::lib::diag::Diagnostics {
+class ConvertDiagnostics : public wolvrix::lib::core::Diagnostics {
 public:
-    using wolvrix::lib::diag::Diagnostics::Diagnostics;
-    using wolvrix::lib::diag::Diagnostics::error;
-    using wolvrix::lib::diag::Diagnostics::warning;
-    using wolvrix::lib::diag::Diagnostics::info;
-    using wolvrix::lib::diag::Diagnostics::debug;
+    using wolvrix::lib::core::Diagnostics::Diagnostics;
+    using wolvrix::lib::core::Diagnostics::error;
+    using wolvrix::lib::core::Diagnostics::warning;
+    using wolvrix::lib::core::Diagnostics::info;
+    using wolvrix::lib::core::Diagnostics::debug;
 
     void error(const slang::ast::Symbol& symbol, std::string message);
     void warn(const slang::ast::Symbol& symbol, std::string message);
@@ -130,7 +131,7 @@ struct ConvertOptions {
     bool abortOnError = true;
     bool enableLogging = false;
     bool enableTiming = false;
-    LogLevel logLevel = LogLevel::Warn;
+    core::LogLevel logLevel = core::LogLevel::Warn;
     uint32_t maxLoopIterations = 131072;
     uint32_t threadCount = 32;
     bool singleThread = false;
@@ -145,7 +146,7 @@ struct ConvertContext {
     const slang::ast::RootSymbol* root = nullptr;
     ConvertOptions options{};
     ConvertDiagnostics* diagnostics = nullptr;
-    Logger* logger = nullptr;
+    core::Logger* logger = nullptr;
     PlanCache* planCache = nullptr;
     PlanTaskQueue* planQueue = nullptr;
     InstanceRegistry* instanceRegistry = nullptr;
@@ -199,7 +200,7 @@ struct PortInfo {
     PortDirection direction = PortDirection::Input;
     int32_t width = 0;  // total flat width (element width * product of shape dims)
     bool isSigned = false;
-    wolvrix::lib::grh::ValueType valueType = wolvrix::lib::grh::ValueType::Logic;
+    wolvrix::lib::core::ValueType valueType = wolvrix::lib::core::ValueType::Logic;
     // stage-04: array ports keep their shape instead of being flattened.
     // shape = unpacked extents (leading) + packed dims (trailing, innermost
     // scalar-element dim excluded); empty means scalar port.
@@ -224,7 +225,7 @@ struct SignalInfo {
     SignalKind kind = SignalKind::Net;
     int32_t width = 0;  // element width (innermost bit type) for arrays; total width for scalars
     bool isSigned = false;
-    wolvrix::lib::grh::ValueType valueType = wolvrix::lib::grh::ValueType::Logic;
+    wolvrix::lib::core::ValueType valueType = wolvrix::lib::core::ValueType::Logic;
     int64_t memoryRows = 0;
     // stage-04: GRH array shape = unpacked extents (leading) + packed dims
     // (trailing, innermost scalar-element dim excluded). Empty means scalar.
@@ -353,7 +354,7 @@ enum class ExprNodeKind {
 
 struct ExprNode {
     ExprNodeKind kind = ExprNodeKind::Invalid;
-    wolvrix::lib::grh::OperationKind op = wolvrix::lib::grh::OperationKind::kConstant;
+    wolvrix::lib::core::OperationKind op = ::wolvrix::lib::dialect::grh::op::constant;
     PlanSymbolId symbol;
     PlanSymbolId tempSymbol;
     std::string literal;
@@ -362,11 +363,11 @@ struct ExprNode {
     std::vector<ExprNodeId> operands;
     // Source element geometry for typed array constructors. Flat struct-field
     // slices need an explicit equal-width assign before entering arrayCreate.
-    std::optional<wolvrix::lib::grh::LogicalType> arrayElementType;
+    std::optional<wolvrix::lib::core::LogicalType> arrayElementType;
     int32_t widthHint = 0;
     int32_t sliceWidth = 0;
     bool isSigned = false;
-    wolvrix::lib::grh::ValueType valueType = wolvrix::lib::grh::ValueType::Logic;
+    wolvrix::lib::core::ValueType valueType = wolvrix::lib::core::ValueType::Logic;
     bool hasSideEffects = false;
     ProcKind procKind = ProcKind::Unknown;
     bool hasTiming = false;
@@ -450,7 +451,7 @@ enum class LoweredStmtKind {
 
 struct LoweredStmt {
     LoweredStmtKind kind = LoweredStmtKind::Write;
-    wolvrix::lib::grh::OperationKind op = wolvrix::lib::grh::OperationKind::kAssign;
+    wolvrix::lib::core::OperationKind op = ::wolvrix::lib::dialect::grh::op::assign;
     ExprNodeId updateCond = kInvalidPlanIndex;
     ProcKind procKind = ProcKind::Unknown;
     bool hasTiming = false;
@@ -679,18 +680,18 @@ private:
 
 class GraphAssembler {
 public:
-    explicit GraphAssembler(ConvertContext& context, wolvrix::lib::grh::Design& design,
+    explicit GraphAssembler(ConvertContext& context, wolvrix::lib::core::Design& design,
                             std::mutex* designMutex = nullptr)
         : context_(context), design_(design), designMutex_(designMutex) {}
 
     const std::string& resolveGraphName(const PlanKey& key, std::string_view moduleName);
 
-    wolvrix::lib::grh::Graph& build(const PlanKey& key, const ModulePlan& plan, LoweringPlan& lowering,
+    wolvrix::lib::core::Graph& build(const PlanKey& key, const ModulePlan& plan, LoweringPlan& lowering,
                           const WriteBackPlan& writeBack);
 
 private:
     ConvertContext& context_;
-    wolvrix::lib::grh::Design& design_;
+    wolvrix::lib::core::Design& design_;
     std::mutex* designMutex_ = nullptr;
     std::size_t nextAnonymousId_ = 0;
     std::unordered_map<PlanKey, std::string, PlanKeyHash> graphNames_{};
@@ -702,15 +703,15 @@ class ConvertDriver {
 public:
     explicit ConvertDriver(ConvertOptions options = {});
 
-    wolvrix::lib::grh::Design convert(const slang::ast::RootSymbol& root);
+    wolvrix::lib::core::Design convert(const slang::ast::RootSymbol& root);
 
     ConvertDiagnostics& diagnostics() noexcept { return diagnostics_; }
-    Logger& logger() noexcept { return logger_; }
+    core::Logger& logger() noexcept { return logger_; }
 
 private:
     ConvertOptions options_{};
     ConvertDiagnostics diagnostics_{};
-    Logger logger_{};
+    core::Logger logger_{};
     PlanCache planCache_{};
     PlanTaskQueue planQueue_{};
 };

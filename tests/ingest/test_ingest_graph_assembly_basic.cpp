@@ -1,4 +1,5 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -61,7 +62,7 @@ std::unique_ptr<CompilationBundle> compileInput(const std::filesystem::path& sou
     return bundle;
 }
 
-bool hasPort(std::span<const wolvrix::lib::grh::Port> ports, std::string_view name) {
+bool hasPort(std::span<const wolvrix::lib::core::Port> ports, std::string_view name) {
     for (const auto& port : ports) {
         if (port.name == name) {
             return true;
@@ -77,7 +78,7 @@ int testGraphAssemblyBasic(const std::filesystem::path& sourcePath) {
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
 
     if (design.topGraphs().size() != 1) {
         return fail("Expected exactly one top graph");
@@ -86,7 +87,7 @@ int testGraphAssemblyBasic(const std::filesystem::path& sourcePath) {
         return fail("Unexpected top graph name");
     }
 
-    const wolvrix::lib::grh::Graph* graph = design.findGraph("graph_assembly_basic");
+    const wolvrix::lib::core::Graph* graph = design.findGraph("graph_assembly_basic");
     if (!graph) {
         return fail("Missing graph_assembly_basic graph");
     }
@@ -112,64 +113,64 @@ int testGraphAssemblyBasic(const std::filesystem::path& sourcePath) {
     int latchReads = 0;
     int latchWrites = 0;
 
-    for (wolvrix::lib::grh::OperationId opId : graph->operations()) {
-        wolvrix::lib::grh::Operation op = graph->getOperation(opId);
+    for (wolvrix::lib::core::OperationId opId : graph->operations()) {
+        wolvrix::lib::core::Operation op = graph->getOperation(opId);
         switch (op.kind()) {
-        case wolvrix::lib::grh::OperationKind::kAssign:
+        case ::wolvrix::lib::dialect::grh::op::assign:
             hasAssign = true;
             break;
-        case wolvrix::lib::grh::OperationKind::kRegister:
+        case ::wolvrix::lib::dialect::grh::op::registerDecl:
             ++regDecls;
             if (!op.operands().empty() || !op.results().empty()) {
-                return fail("kRegister should not have operands or results");
+                return fail("grh.registerDecl should not have operands or results");
             }
             if (!op.attr("width") || !op.attr("isSigned")) {
-                return fail("kRegister missing width/isSigned attributes");
+                return fail("grh.registerDecl missing width/isSigned attributes");
             }
             break;
-        case wolvrix::lib::grh::OperationKind::kRegisterReadPort:
+        case ::wolvrix::lib::dialect::grh::op::registerReadPort:
             ++regReads;
             if (!op.operands().empty() || op.results().size() != 1) {
-                return fail("kRegisterReadPort should have 0 operands and 1 result");
+                return fail("grh.registerReadPort should have 0 operands and 1 result");
             }
             if (!op.attr("regSymbol")) {
-                return fail("kRegisterReadPort missing regSymbol attribute");
+                return fail("grh.registerReadPort missing regSymbol attribute");
             }
             break;
-        case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
+        case ::wolvrix::lib::dialect::grh::op::registerWritePort:
             ++regWrites;
             if (op.operands().size() < 3 || !op.results().empty()) {
-                return fail("kRegisterWritePort missing operands or has results");
+                return fail("grh.registerWritePort missing operands or has results");
             }
             if (!op.attr("regSymbol") || !op.attr("eventEdge")) {
-                return fail("kRegisterWritePort missing regSymbol/eventEdge attributes");
+                return fail("grh.registerWritePort missing regSymbol/eventEdge attributes");
             }
             break;
-        case wolvrix::lib::grh::OperationKind::kLatch:
+        case ::wolvrix::lib::dialect::grh::op::latch:
             ++latchDecls;
             if (!op.operands().empty() || !op.results().empty()) {
-                return fail("kLatch should not have operands or results");
+                return fail("grh.latch should not have operands or results");
             }
             if (!op.attr("width") || !op.attr("isSigned")) {
-                return fail("kLatch missing width/isSigned attributes");
+                return fail("grh.latch missing width/isSigned attributes");
             }
             break;
-        case wolvrix::lib::grh::OperationKind::kLatchReadPort:
+        case ::wolvrix::lib::dialect::grh::op::latchReadPort:
             ++latchReads;
             if (!op.operands().empty() || op.results().size() != 1) {
-                return fail("kLatchReadPort should have 0 operands and 1 result");
+                return fail("grh.latchReadPort should have 0 operands and 1 result");
             }
             if (!op.attr("latchSymbol")) {
-                return fail("kLatchReadPort missing latchSymbol attribute");
+                return fail("grh.latchReadPort missing latchSymbol attribute");
             }
             break;
-        case wolvrix::lib::grh::OperationKind::kLatchWritePort:
+        case ::wolvrix::lib::dialect::grh::op::latchWritePort:
             ++latchWrites;
             if (op.operands().size() < 3 || !op.results().empty()) {
-                return fail("kLatchWritePort missing operands or has results");
+                return fail("grh.latchWritePort missing operands or has results");
             }
             if (!op.attr("latchSymbol")) {
-                return fail("kLatchWritePort missing latchSymbol attribute");
+                return fail("grh.latchWritePort missing latchSymbol attribute");
             }
             break;
         default:
@@ -197,9 +198,9 @@ int testGraphAssemblyProceduralLocal(const std::filesystem::path& sourcePath) {
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
 
-    const wolvrix::lib::grh::Graph* graph =
+    const wolvrix::lib::core::Graph* graph =
         design.findGraph("graph_assembly_procedural_local");
     if (!graph) {
         return fail("Missing graph_assembly_procedural_local graph");
@@ -214,9 +215,9 @@ int testGraphAssemblyProceduralLocal(const std::filesystem::path& sourcePath) {
     }
 
     int regWrites = 0;
-    for (wolvrix::lib::grh::OperationId opId : graph->operations()) {
-        wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kRegisterWritePort) {
+    for (wolvrix::lib::core::OperationId opId : graph->operations()) {
+        wolvrix::lib::core::Operation op = graph->getOperation(opId);
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::registerWritePort) {
             ++regWrites;
         }
     }

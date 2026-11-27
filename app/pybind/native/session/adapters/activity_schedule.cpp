@@ -11,7 +11,7 @@ namespace wolvrix::app::pybind
     namespace
     {
 
-        PyObject *exportActivityScheduleSupernodeToOps(const wolvrix::lib::transform::SessionSlot &slot,
+        PyObject *exportActivityScheduleSupernodeToOps(const wolvrix::lib::core::SessionSlot &slot,
                                                        std::string_view key,
                                                        std::string_view view)
         {
@@ -24,7 +24,7 @@ namespace wolvrix::app::pybind
             }
 
             const auto *typed =
-                dynamic_cast<const wolvrix::lib::transform::SessionSlotValue<
+                dynamic_cast<const wolvrix::lib::core::SessionSlotValue<
                     wolvrix::lib::transform::ActivityScheduleSupernodeToOps> *>(&slot);
             if (!typed)
             {
@@ -69,7 +69,7 @@ namespace wolvrix::app::pybind
         }
 
         template <typename NestedVector>
-        PyObject *exportNestedUint32Vector(const wolvrix::lib::transform::SessionSlot &slot,
+        PyObject *exportNestedUint32Vector(const wolvrix::lib::core::SessionSlot &slot,
                                            std::string_view key,
                                            std::string_view view)
         {
@@ -82,7 +82,7 @@ namespace wolvrix::app::pybind
             }
 
             const auto *typed =
-                dynamic_cast<const wolvrix::lib::transform::SessionSlotValue<NestedVector> *>(&slot);
+                dynamic_cast<const wolvrix::lib::core::SessionSlotValue<NestedVector> *>(&slot);
             if (!typed)
             {
                 PyErr_Format(PyExc_TypeError,
@@ -125,7 +125,7 @@ namespace wolvrix::app::pybind
             return outer;
         }
 
-        PyObject *exportActivityScheduleSupernodeKinds(const wolvrix::lib::transform::SessionSlot &slot,
+        PyObject *exportActivityScheduleSupernodeKinds(const wolvrix::lib::core::SessionSlot &slot,
                                                        std::string_view key,
                                                        std::string_view view)
         {
@@ -138,7 +138,7 @@ namespace wolvrix::app::pybind
             }
 
             const auto *typed =
-                dynamic_cast<const wolvrix::lib::transform::SessionSlotValue<
+                dynamic_cast<const wolvrix::lib::core::SessionSlotValue<
                     wolvrix::lib::transform::ActivityScheduleSupernodeKinds> *>(&slot);
             if (!typed)
             {

@@ -1,10 +1,10 @@
 #include "transform/pattern_detect.hpp"
+#include "core/detail/rewrite_provenance.hpp"
+#include "dialect/grh/ops.hpp"
 #include "transform/node_evolution.hpp"
 
-#include "core/op_descriptor.hpp"
-#include "grhsim/rewrite.hpp"
-#include "transform/grhsim/ops.hpp"
-#include "transform/verify.hpp"
+#include "core/op_definition.hpp"
+#include "rewrite.hpp"
 
 #include "slang/util/SmallVector.h"
 
@@ -20,25 +20,7 @@
 namespace wolvrix::lib::transform {
 namespace {
 
-using namespace grh;
-
-void requireWholeGrh(Graph& graph)
-{
-    if (graph.metadata(grhsim::kStage))
-        throw std::invalid_argument("pattern-detect requires an unpartitioned GRH graph before grh-to-grhsim");
-    for (const auto op : graph.operations())
-        if (grhsim::attribute<std::vector<std::string>>(graph, op, grhsim::kPartition))
-            throw std::invalid_argument("pattern-detect requires an unpartitioned GRH graph");
-}
-
-void verifyWhole(Graph& graph)
-{
-    if (const auto problem = grhsim::verifyGraph(graph); !problem.empty())
-        throw std::invalid_argument(problem);
-    for (const auto op : graph.operations())
-        if (const auto problem = verifyOpDescriptor(graph, op); !problem.empty())
-            throw std::invalid_argument(problem);
-}
+using namespace core;
 
 bool scalarLogic(const Graph& graph, ValueId value)
 {
@@ -52,15 +34,15 @@ ValueId makeConstant(Graph& graph, OperationId owner, ValueId prototype, ValueId
     bits.setSigned(type.isSigned);
     bits = bits.resize(static_cast<slang::bitwidth_t>(type.width));
     if (type.domain == LogicDomain::TwoState) bits.flattenUnknowns();
-    const auto op = graph.createOperation(OperationKind::kConstant);
+    const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant);
     const auto value = graph.createValue(type);
     graph.addResult(op, value);
     graph.setAttr(op, "constValue",
                   bits.toString(slang::LiteralBase::Hex, true, bits.getBitWidth()));
-    inheritOrigin(graph, op, {owner});
+    core::detail::inheritOrigin(graph, op, {owner});
     const auto sourceOp = graph.valueDef(source);
-    if (const auto origins = getOriginModules(graph, sourceOp))
-        mergeOriginModules(graph, op, *origins);
+    if (const auto origins = core::detail::getOriginModules(graph, sourceOp))
+        core::detail::mergeOriginModules(graph, op, *origins);
     if (const auto location = graph.opSrcLoc(sourceOp)) graph.setOpSrcLoc(op, *location);
     if (const auto location = graph.valueSrcLoc(source)) graph.setValueSrcLoc(value, *location);
     return value;
@@ -68,12 +50,12 @@ ValueId makeConstant(Graph& graph, OperationId owner, ValueId prototype, ValueId
 
 ValueId makeComparison(Graph& graph, OperationId owner, ValueId result, ValueId input, ValueId literal)
 {
-    const auto op = graph.createOperation(OperationKind::kEq);
+    const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::eq);
     const auto value = graph.createValue(graph.valueLogicalType(result));
     graph.addOperand(op, input);
     graph.addOperand(op, literal);
     graph.addResult(op, value);
-    inheritOrigin(graph, op, {owner});
+    core::detail::inheritOrigin(graph, op, {owner});
     ingest::node::copyMembers(graph, owner, op);
     if (const auto location = graph.opSrcLoc(owner)) graph.setOpSrcLoc(op, *location);
     if (const auto location = graph.valueSrcLoc(result)) graph.setValueSrcLoc(value, *location);
@@ -125,19 +107,19 @@ void rewriteOperands(Graph& graph, OperationId op, OperationKind kind,
     // Drop the old slot witnesses. A Boolean result is not the named source
     // concat, shift, or constant whose old bits it consumed.
     while (!graph.opOperands(op).empty()) graph.eraseOperand(op, graph.opOperands(op).size() - 1);
-    grhsim::detail::rewrite(graph, op, kind, operands);
+    detail::rewrite(graph, op, kind, operands);
 }
 
 bool splitConcatEquality(Graph& graph, OperationId op)
 {
-    if (graph.opKind(op) != OperationKind::kEq || operationEffect(graph, op) != OpEffect::Pure ||
+    if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::eq || operationEffect(graph, op) != OpEffect::Pure ||
         graph.opOperands(op).size() != 2 || graph.opResults(op).size() != 1)
         return false;
     const auto result = graph.opResults(op)[0];
     if (!scalarLogic(graph, result) || graph.valueWidth(result) != 1) return false;
     const auto lhs = graph.opOperands(op)[0], rhs = graph.opOperands(op)[1];
     const auto concat = graph.valueDef(lhs);
-    if (!concat || graph.opKind(concat) != OperationKind::kConcat || !scalarLogic(graph, lhs) ||
+    if (!concat || graph.opKind(concat) != ::wolvrix::lib::dialect::grh::op::concat || !scalarLogic(graph, lhs) ||
         graph.opOperands(concat).size() != 2 || graph.opResults(concat).size() != 1)
         return false;
     const auto high = graph.opOperands(concat)[0], low = graph.opOperands(concat)[1];
@@ -151,7 +133,7 @@ bool splitConcatEquality(Graph& graph, OperationId op)
     if (graph.valueDomain(lhs) == LogicDomain::TwoState &&
         (graph.valueDomain(high) != LogicDomain::TwoState || graph.valueDomain(low) != LogicDomain::TwoState))
         return false;
-    const auto constant = grhsim::detail::constantBits(graph, rhs);
+    const auto constant = detail::constantBits(graph, rhs);
     if (!constant || constant->hasUnknown()) return false;
 
     const auto highBits = constant->slice(static_cast<slang::bitwidth_t>(highWidth + lowWidth - 1),
@@ -163,7 +145,7 @@ bool splitConcatEquality(Graph& graph, OperationId op)
     const auto lowEq = makeComparison(graph, op, result, low, lowConstant);
     forwardOperandSource(graph, concat, 0, graph.valueDef(highEq), high);
     forwardOperandSource(graph, concat, 1, graph.valueDef(lowEq), low);
-    rewriteOperands(graph, op, OperationKind::kAnd, {highEq, lowEq}, "pattern_concat_equality");
+    rewriteOperands(graph, op, ::wolvrix::lib::dialect::grh::op::bitAnd, {highEq, lowEq}, "pattern_concat_equality");
     return true;
 }
 
@@ -171,7 +153,7 @@ ValueId oneHotSource(const Graph& graph, ValueId value)
 {
     slang::SmallVector<ValueId, 4> visited;
     while (const auto op = graph.valueDef(value)) {
-        if (graph.opKind(op) != OperationKind::kAssign || graph.opOperands(op).size() != 1 ||
+        if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::assign || graph.opOperands(op).size() != 1 ||
             graph.opResults(op).size() != 1 || operationEffect(graph, op) != OpEffect::Pure ||
             graph.valueIsInput(value) || graph.valueIsInout(value))
             break;
@@ -233,30 +215,30 @@ void dropUnusedSliceBoundary(Graph& graph, OperationId op, ValueId value)
 
 bool simplifyOneHotSlice(Graph& graph, OperationId op, bool twoState)
 {
-    if (graph.opKind(op) != OperationKind::kSliceStatic || graph.opOperands(op).size() != 1 ||
+    if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::sliceStatic || graph.opOperands(op).size() != 1 ||
         graph.opResults(op).size() != 1) return false;
     const auto result = graph.opResults(op)[0];
     if (!scalarLogic(graph, result) || graph.valueWidth(result) != 1) return false;
     const auto sliceInput = graph.opOperands(op)[0];
     auto shifted = sliceInput;
     if (!scalarLogic(graph, shifted)) return false;
-    const auto start = grhsim::attribute<int64_t>(graph, op, "sliceStart");
-    const auto end = grhsim::attribute<int64_t>(graph, op, "sliceEnd");
+    const auto start = readAttribute<int64_t>(graph, op, "sliceStart");
+    const auto end = readAttribute<int64_t>(graph, op, "sliceEnd");
     if (!start || start != end || *start < 0 || *start >= graph.valueWidth(shifted)) return false;
     shifted = oneHotSource(graph, shifted);
     if (!shifted) return false;
     auto shift = graph.valueDef(shifted);
     // FIRRTL's UIntToOH can truncate the shift before the one-bit use.
-    if (shift && graph.opKind(shift) == OperationKind::kSliceStatic &&
+    if (shift && graph.opKind(shift) == ::wolvrix::lib::dialect::grh::op::sliceStatic &&
         graph.opOperands(shift).size() == 1 &&
-        grhsim::attribute<int64_t>(graph, shift, "sliceStart") == 0 &&
-        grhsim::attribute<int64_t>(graph, shift, "sliceEnd") == graph.valueWidth(shifted) - 1) {
+        readAttribute<int64_t>(graph, shift, "sliceStart") == 0 &&
+        readAttribute<int64_t>(graph, shift, "sliceEnd") == graph.valueWidth(shifted) - 1) {
         if (!twoState && graph.valueDomain(shifted) == LogicDomain::TwoState) return false;
         shifted = oneHotSource(graph, graph.opOperands(shift)[0]);
         if (!shifted) return false;
         shift = graph.valueDef(shifted);
     }
-    if (!shift || graph.opKind(shift) != OperationKind::kShl ||
+    if (!shift || graph.opKind(shift) != ::wolvrix::lib::dialect::grh::op::shl ||
         graph.opOperands(shift).size() != 2 || graph.opResults(shift).size() != 1 ||
         !scalarLogic(graph, shifted) || *start >= graph.valueWidth(shifted)) return false;
     const auto unit = graph.opOperands(shift)[0], amount = graph.opOperands(shift)[1];
@@ -266,11 +248,11 @@ bool simplifyOneHotSlice(Graph& graph, OperationId op, bool twoState)
     const auto index = static_cast<uint64_t>(*start);
     const auto width = graph.valueWidth(amount);
     if (width < 64 && index >= (uint64_t{1} << width)) return false;
-    const auto one = grhsim::detail::constantBits(graph, unit);
+    const auto one = detail::constantBits(graph, unit);
     if (!one || one->hasUnknown() || *one != 1) return false;
     const auto match = makeConstant(graph, op, amount, unit,
         slang::SVInt(static_cast<slang::bitwidth_t>(width), index, false));
-    rewriteOperands(graph, op, OperationKind::kEq, {amount, match}, "pattern_one_hot_bit");
+    rewriteOperands(graph, op, ::wolvrix::lib::dialect::grh::op::eq, {amount, match}, "pattern_one_hot_bit");
     dropUnusedSliceBoundary(graph, op, sliceInput);
     forwardOperandSource(graph, shift, 1, op, amount);
     return true;
@@ -296,18 +278,14 @@ PatternCounts analyze(Graph& graph, bool twoState)
 } // namespace
 
 PatternDetectPass::PatternDetectPass(PatternDetectOptions options)
-    : Pass("pattern-detect", "pattern-detect", "GSIM-compatible local expression pattern detection"),
+    : core::Pass("pattern-detect", "pattern-detect", "GSIM-compatible local expression pattern detection", nullptr, false),
       options_(std::move(options))
 {}
 
-bool PatternDetectPass::supportsDialect(std::string_view dialect) const noexcept
-{
-    return dialect == "grh";
-}
 
-PassResult PatternDetectPass::run()
+core::PassResult PatternDetectPass::run()
 {
-    PassResult result;
+    core::PassResult result;
     try {
         Graph& graph = [&]() -> Graph& {
             if (options_.top.empty()) {
@@ -319,13 +297,12 @@ PassResult PatternDetectPass::run()
             if (!selected) throw std::invalid_argument("Top graph does not exist: " + options_.top);
             return *selected;
         }();
-        requireWholeGrh(graph);
-        verifyWhole(graph);
+        detail::verifyBaseOperations(graph, id());
         SemanticNodeEvolution evolution(graph, {}, id(), {}, true);
         evolution.begin("rewrite-expression-patterns");
         const auto patterns = analyze(graph, options_.twoStateSemantics);
         result.changed = patterns.concatEquality || patterns.oneHotSlice;
-        verifyWhole(graph);
+        detail::verifyBaseOperations(graph, id());
         evolution.finish();
         const auto summary = "concat-equality-patterns=" + std::to_string(patterns.concatEquality) +
             " one-hot-slice-patterns=" + std::to_string(patterns.oneHotSlice) +

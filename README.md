@@ -1,6 +1,9 @@
 # wolvrix
 
-Wolvrix parses SystemVerilog into GRH (Graph RTL Hierarchy), runs transform passes on that IR, and writes results back out through emitters and storage backends.
+Wolvrix IR provides shared graph, operation, value, and semantic partition
+structures. The SystemVerilog and FIRRTL frontends produce operations in the
+GRH (Graph RTL Hierarchy) dialect. The simulation pipeline adds GRHSIM
+operations, applies transforms, and emits C++ from the same design.
 
 Today, the main way to use Wolvrix is the Python API.
 
@@ -150,8 +153,8 @@ sess.emit_grhsim_cpu_st_cpp(*, design: str, output: str, top=None, **options)
 ```
 
 The simulation emitter requires the SinkSchedule published by
-`grhsim-partition-sink` for the current design in the same session. Simulation
-uses ordinary `run_pass` and GRH JSON; independent model APIs have been removed.
+`partition-sink` for the current design in the same session. Simulation
+uses ordinary `run_pass` and Wolvrix IR JSON.
 See the [simulation workflow](docs/grhsim.md) for conversion, checkpoints and
 execution boundaries. Unsupported session arguments raise an error.
 

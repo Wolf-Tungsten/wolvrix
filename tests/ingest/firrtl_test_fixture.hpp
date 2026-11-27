@@ -2,6 +2,7 @@
 #define WOLVRIX_FIRRTL_TEST_FIXTURE_HPP
 
 #include "node_test_fixture.hpp"
+#include "dialect/grh/ops.hpp"
 #include "ingest/firrtl.hpp"
 #include "ingest/firrtl_syntax.hpp"
 #include "transform/simplify.hpp"
@@ -30,7 +31,7 @@ inline std::string diagnostics(const ingest::IngestResult& result) {
     for (const auto& entry : result.diagnostics) text += entry.context + ": " + entry.message + '\n';
     return text;
 }
-inline grh::Design design(const std::filesystem::path& path, bool annotations = true) {
+inline ::wolvrix::lib::core::Design design(const std::filesystem::path& path, bool annotations = true) {
     auto result = read(path, annotations);
     require(result.success(), diagnostics(result)); return std::move(*result.design);
 }
@@ -62,28 +63,28 @@ inline void error(std::string_view name, std::string_view body, std::string_view
 // mathematical FIRRTL expectations. Shaped values are packed low-element first.
 class Oracle {
 public:
-    explicit Oracle(const grh::Graph& graph) : graph_(graph) {}
+    explicit Oracle(const ::wolvrix::lib::core::Graph& graph) : graph_(graph) {}
     uint64_t output(std::string_view name, const std::map<std::string, uint64_t>& inputs) {
         inputs_ = &inputs; cache_.clear(); return eval(graph_.outputPortValue(name));
     }
     static uint64_t mask(int width) { return width >= 64 ? ~uint64_t{0} : (uint64_t{1} << width) - 1; }
 private:
-    const grh::Graph& graph_;
+    const ::wolvrix::lib::core::Graph& graph_;
     const std::map<std::string, uint64_t>* inputs_ = nullptr;
-    std::unordered_map<grh::ValueId, uint64_t, grh::ValueIdHash> cache_;
-    int64_t signedValue(grh::ValueId id, uint64_t value) const {
+    std::unordered_map<::wolvrix::lib::core::ValueId, uint64_t, ::wolvrix::lib::core::ValueIdHash> cache_;
+    int64_t signedValue(::wolvrix::lib::core::ValueId id, uint64_t value) const {
         const auto width = graph_.valueWidth(id);
         if (graph_.valueSigned(id) && width < 64 && (value & (uint64_t{1} << (width - 1)))) value |= ~mask(width);
         return static_cast<int64_t>(value);
     }
-    uint64_t eval(grh::ValueId id) {
+    uint64_t eval(::wolvrix::lib::core::ValueId id) {
         require(bool(id), "oracle missing output"); require(graph_.valueWidth(id) <= 64, "oracle fixture exceeds 64 bits");
         if (const auto found = cache_.find(id); found != cache_.end()) return found->second;
         if (graph_.valueIsInput(id)) return cache_[id] = inputs_->at(std::string(graph_.symbolText(graph_.valueSymbol(id)))) & mask(graph_.valueWidth(id));
         const auto op = graph_.valueDef(id); require(bool(op), "oracle encountered undriven value");
         const auto args = graph_.opOperands(op); const auto kind = graph_.opKind(op);
         uint64_t result = 0;
-        if (kind == OperationKind::kConstant) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::constant) {
             const auto attrs = graph_.getOperation(op).attr("constValue");
             auto bits = std::get<std::string>(*attrs); const auto quote = bits.find('\'');
             if (quote == std::string::npos) result = std::stoull(bits);
@@ -92,8 +93,8 @@ private:
                 const char radix = bits[at++];
                 if (bits[at] != 'x' && bits[at] != 'z') result = std::stoull(bits.substr(at), nullptr, radix == 'b' ? 2 : radix == 'h' ? 16 : 10);
             }
-        } else if (kind == OperationKind::kMux) result = eval(args[eval(args[0]) ? 1 : 2]);
-        else if (kind == OperationKind::kCombArrayUpdate) {
+        } else if (kind == ::wolvrix::lib::dialect::grh::op::mux) result = eval(args[eval(args[0]) ? 1 : 2]);
+        else if (kind == ::wolvrix::lib::dialect::grh::op::combArrayUpdate) {
             result = eval(args[0]);
             const auto shape = graph_.valueShape(args[0]);
             const auto counts = std::get<std::vector<int64_t>>(*graph_.getOperation(op).attr("indexCounts"));
@@ -125,10 +126,10 @@ private:
                 operand = data + 1;
             }
         }
-        else if (kind == OperationKind::kConcat || kind == OperationKind::kArrayCreate) {
+        else if (kind == ::wolvrix::lib::dialect::grh::op::concat || kind == ::wolvrix::lib::dialect::grh::op::arrayCreate) {
             unsigned offset = 0;
             for (std::size_t i = 0; i < args.size(); ++i) {
-                const auto arg = kind == OperationKind::kConcat ? args[args.size() - 1 - i] : args[i];
+                const auto arg = kind == ::wolvrix::lib::dialect::grh::op::concat ? args[args.size() - 1 - i] : args[i];
                 if (offset < 64) result |= eval(arg) << offset;
                 offset += graph_.valueWidth(arg);
             }
@@ -137,42 +138,42 @@ private:
             const auto sa = signedValue(args[0], a), sb = args.size() > 1 ? signedValue(args[1], b) : 0;
             const bool sign = graph_.valueSigned(args[0]);
             switch (kind) {
-            case OperationKind::kAssign: result = a; break;
-            case OperationKind::kAdd: result = a + b; break;
-            case OperationKind::kSub: result = a - b; break;
-            case OperationKind::kMul: result = sign ? static_cast<uint64_t>(sa * sb) : a * b; break;
-            case OperationKind::kDiv: result = b ? (sign ? static_cast<uint64_t>(sa / sb) : a / b) : 0; break;
-            case OperationKind::kMod: result = b ? (sign ? static_cast<uint64_t>(sa % sb) : a % b) : 0; break;
-            case OperationKind::kEq: result = a == b; break;
-            case OperationKind::kNe: result = a != b; break;
-            case OperationKind::kLt: result = sign ? sa < sb : a < b; break;
-            case OperationKind::kLe: result = sign ? sa <= sb : a <= b; break;
-            case OperationKind::kGt: result = sign ? sa > sb : a > b; break;
-            case OperationKind::kGe: result = sign ? sa >= sb : a >= b; break;
-            case OperationKind::kAnd: result = a & b; break;
-            case OperationKind::kOr: result = a | b; break;
-            case OperationKind::kXor: result = a ^ b; break;
-            case OperationKind::kNot: result = ~a; break;
-            case OperationKind::kLogicNot: result = !a; break;
-            case OperationKind::kLogicAnd: result = a && b; break;
-            case OperationKind::kLogicOr: result = a || b; break;
-            case OperationKind::kShl: result = b >= 64 ? 0 : a << b; break;
-            case OperationKind::kLShr: result = b >= 64 ? 0 : a >> b; break;
-            case OperationKind::kAShr: result = static_cast<uint64_t>(sa >> std::min<uint64_t>(b, 63)); break;
-            case OperationKind::kReduceAnd: result = a == mask(graph_.valueWidth(args[0])); break;
-            case OperationKind::kReduceOr: result = a != 0; break;
-            case OperationKind::kReduceXor: result = std::popcount(a) & 1; break;
-            case OperationKind::kSliceStatic: result = a >> std::get<int64_t>(*graph_.getOperation(op).attr("sliceStart")); break;
-            case OperationKind::kSliceArray: {
+            case ::wolvrix::lib::dialect::grh::op::assign: result = a; break;
+            case ::wolvrix::lib::dialect::grh::op::add: result = a + b; break;
+            case ::wolvrix::lib::dialect::grh::op::sub: result = a - b; break;
+            case ::wolvrix::lib::dialect::grh::op::mul: result = sign ? static_cast<uint64_t>(sa * sb) : a * b; break;
+            case ::wolvrix::lib::dialect::grh::op::div: result = b ? (sign ? static_cast<uint64_t>(sa / sb) : a / b) : 0; break;
+            case ::wolvrix::lib::dialect::grh::op::mod: result = b ? (sign ? static_cast<uint64_t>(sa % sb) : a % b) : 0; break;
+            case ::wolvrix::lib::dialect::grh::op::eq: result = a == b; break;
+            case ::wolvrix::lib::dialect::grh::op::ne: result = a != b; break;
+            case ::wolvrix::lib::dialect::grh::op::lt: result = sign ? sa < sb : a < b; break;
+            case ::wolvrix::lib::dialect::grh::op::le: result = sign ? sa <= sb : a <= b; break;
+            case ::wolvrix::lib::dialect::grh::op::gt: result = sign ? sa > sb : a > b; break;
+            case ::wolvrix::lib::dialect::grh::op::ge: result = sign ? sa >= sb : a >= b; break;
+            case ::wolvrix::lib::dialect::grh::op::bitAnd: result = a & b; break;
+            case ::wolvrix::lib::dialect::grh::op::bitOr: result = a | b; break;
+            case ::wolvrix::lib::dialect::grh::op::bitXor: result = a ^ b; break;
+            case ::wolvrix::lib::dialect::grh::op::bitNot: result = ~a; break;
+            case ::wolvrix::lib::dialect::grh::op::logicNot: result = !a; break;
+            case ::wolvrix::lib::dialect::grh::op::logicAnd: result = a && b; break;
+            case ::wolvrix::lib::dialect::grh::op::logicOr: result = a || b; break;
+            case ::wolvrix::lib::dialect::grh::op::shl: result = b >= 64 ? 0 : a << b; break;
+            case ::wolvrix::lib::dialect::grh::op::lShr: result = b >= 64 ? 0 : a >> b; break;
+            case ::wolvrix::lib::dialect::grh::op::aShr: result = static_cast<uint64_t>(sa >> std::min<uint64_t>(b, 63)); break;
+            case ::wolvrix::lib::dialect::grh::op::reduceAnd: result = a == mask(graph_.valueWidth(args[0])); break;
+            case ::wolvrix::lib::dialect::grh::op::reduceOr: result = a != 0; break;
+            case ::wolvrix::lib::dialect::grh::op::reduceXor: result = std::popcount(a) & 1; break;
+            case ::wolvrix::lib::dialect::grh::op::sliceStatic: result = a >> std::get<int64_t>(*graph_.getOperation(op).attr("sliceStart")); break;
+            case ::wolvrix::lib::dialect::grh::op::sliceArray: {
                 uint64_t offset = 0, stride = graph_.valueWidth(args[0]);
                 for (std::size_t i = 1; i < args.size(); ++i) { stride /= graph_.valueShape(args[0])[i - 1]; offset += eval(args[i]) * stride; }
                 result = offset >= 64 ? 0 : a >> offset; break;
             }
-            case OperationKind::kReplicate: {
+            case ::wolvrix::lib::dialect::grh::op::replicate: {
                 const auto repeat = std::get<int64_t>(*graph_.getOperation(op).attr("rep"));
                 for (int64_t i = 0; i < repeat; ++i) result |= a << (i * graph_.valueWidth(args[0])); break;
             }
-            default: throw std::runtime_error("oracle unsupported " + std::string(grh::toString(kind)));
+            default: throw std::runtime_error("oracle unsupported " + std::string(::wolvrix::lib::core::toString(kind)));
             }
         }
         return cache_[id] = result & mask(graph_.valueWidth(id));

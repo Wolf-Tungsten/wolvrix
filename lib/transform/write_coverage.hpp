@@ -1,8 +1,8 @@
 #ifndef WOLVRIX_TRANSFORM_WRITE_COVERAGE_HPP
 #define WOLVRIX_TRANSFORM_WRITE_COVERAGE_HPP
 
-#include "core/grh.hpp"
-#include "core/state.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/builders.hpp"
 #include "ingest/node_attributes.hpp"
 #include "slang/numeric/SVInt.h"
 
@@ -22,9 +22,9 @@ namespace wolvrix::lib::transform::detail {
 // This analysis only filters the liveness seed list. The normal DCE sweep
 // erases dead writers and their exclusive enable/data cones afterwards.
 class RegisterWriteCoverage {
-    using ValueId = grh::ValueId;
-    using OperationId = grh::OperationId;
-    using Kind = grh::OperationKind;
+    using ValueId = core::ValueId;
+    using OperationId = core::OperationId;
+    using Kind = core::OperationKind;
     struct Term {
         uint64_t one = 0, zero = 0;
         bool operator==(const Term &) const = default;
@@ -33,9 +33,9 @@ class RegisterWriteCoverage {
     struct Truth { Dnf one, zero; };
     struct Expression {
         Kind kind;
-        grh::LogicalType type;
+        core::LogicalType type;
         std::vector<uint32_t> operands;
-        std::vector<std::pair<std::string, grh::AttributeValue>> attrs;
+        std::vector<std::pair<std::string, core::AttributeValue>> attrs;
         bool operator==(const Expression &) const = default;
     };
     struct ExpressionHash {
@@ -46,14 +46,14 @@ class RegisterWriteCoverage {
             return hash;
         }
     };
-    const grh::Graph &graph_;
+    const core::Graph &graph_;
     bool failed_ = false;
     unsigned work_ = 0;
     uint32_t nextIdentity_ = 1;
-    std::unordered_map<ValueId, uint32_t, grh::ValueIdHash> identities_;
+    std::unordered_map<ValueId, uint32_t, core::ValueIdHash> identities_;
     std::unordered_map<Expression, uint32_t, ExpressionHash> expressions_;
     std::unordered_map<uint32_t, unsigned> atoms_;
-    std::unordered_map<ValueId, Truth, grh::ValueIdHash> truths_;
+    std::unordered_map<ValueId, Truth, core::ValueIdHash> truths_;
 
     bool step() {
         if (++work_ > 100000) failed_ = true;
@@ -118,15 +118,15 @@ class RegisterWriteCoverage {
     }
     static bool structuralKind(Kind kind) {
         switch (kind) {
-        case Kind::kConstant: case Kind::kRegisterReadPort:
-        case Kind::kEq: case Kind::kNe: case Kind::kCaseEq: case Kind::kCaseNe:
-        case Kind::kLt: case Kind::kLe: case Kind::kGt: case Kind::kGe:
-        case Kind::kAnd: case Kind::kOr: case Kind::kXor: case Kind::kXnor:
-        case Kind::kNot: case Kind::kLogicAnd: case Kind::kLogicOr:
-        case Kind::kLogicNot: case Kind::kReduceAnd: case Kind::kReduceOr:
-        case Kind::kReduceXor: case Kind::kReduceNor: case Kind::kReduceNand:
-        case Kind::kReduceXnor: case Kind::kConcat: case Kind::kSliceStatic:
-        case Kind::kMux: case Kind::kAssign:
+        case wolvrix::lib::dialect::grh::op::constant: case wolvrix::lib::dialect::grh::op::registerReadPort:
+        case wolvrix::lib::dialect::grh::op::eq: case wolvrix::lib::dialect::grh::op::ne: case wolvrix::lib::dialect::grh::op::caseEq: case wolvrix::lib::dialect::grh::op::caseNe:
+        case wolvrix::lib::dialect::grh::op::lt: case wolvrix::lib::dialect::grh::op::le: case wolvrix::lib::dialect::grh::op::gt: case wolvrix::lib::dialect::grh::op::ge:
+        case wolvrix::lib::dialect::grh::op::bitAnd: case wolvrix::lib::dialect::grh::op::bitOr: case wolvrix::lib::dialect::grh::op::bitXor: case wolvrix::lib::dialect::grh::op::bitXnor:
+        case wolvrix::lib::dialect::grh::op::bitNot: case wolvrix::lib::dialect::grh::op::logicAnd: case wolvrix::lib::dialect::grh::op::logicOr:
+        case wolvrix::lib::dialect::grh::op::logicNot: case wolvrix::lib::dialect::grh::op::reduceAnd: case wolvrix::lib::dialect::grh::op::reduceOr:
+        case wolvrix::lib::dialect::grh::op::reduceXor: case wolvrix::lib::dialect::grh::op::reduceNor: case wolvrix::lib::dialect::grh::op::reduceNand:
+        case wolvrix::lib::dialect::grh::op::reduceXnor: case wolvrix::lib::dialect::grh::op::concat: case wolvrix::lib::dialect::grh::op::sliceStatic:
+        case wolvrix::lib::dialect::grh::op::mux: case wolvrix::lib::dialect::grh::op::assign:
             return true;
         default: return false;
         }
@@ -142,7 +142,7 @@ class RegisterWriteCoverage {
             graph_.opResults(operation).size() != 1) return unique;
         const auto args = graph_.opOperands(operation);
         const auto type = graph_.valueLogicalType(value);
-        if (graph_.opKind(operation) == Kind::kAssign && args.size() == 1 &&
+        if (graph_.opKind(operation) == wolvrix::lib::dialect::grh::op::assign && args.size() == 1 &&
             graph_.valueLogicalType(args[0]) == type) {
             const auto source = identity(args[0], depth + 1);
             identities_[value] = source;
@@ -175,14 +175,14 @@ class RegisterWriteCoverage {
             truths_.emplace(value, result);
             return result;
         };
-        if (depth >= 32 || graph_.valueType(value) != grh::ValueType::Logic ||
+        if (depth >= 32 || graph_.valueType(value) != core::ValueType::Logic ||
             graph_.valueWidth(value) != 1 || !graph_.valueShape(value).empty())
             return finish(atom(value));
         const auto operation = graph_.valueDef(value);
         if (!operation.valid()) return finish(atom(value));
         const auto kind = graph_.opKind(operation);
         const auto args = graph_.opOperands(operation);
-        if (kind == Kind::kConstant) {
+        if (kind == wolvrix::lib::dialect::grh::op::constant) {
             const auto attr = graph_.opAttrRange(operation).find("constValue");
             const auto literal = attr ? attr->value().get<std::string>() : std::nullopt;
             if (literal) {
@@ -196,27 +196,27 @@ class RegisterWriteCoverage {
             }
             return finish(atom(value));
         }
-        if (kind == Kind::kAssign && args.size() == 1 &&
+        if (kind == wolvrix::lib::dialect::grh::op::assign && args.size() == 1 &&
             graph_.valueLogicalType(args[0]) == graph_.valueLogicalType(value))
             return finish(truth(args[0], depth + 1));
         for (const auto arg : args) {
-            if (graph_.valueType(arg) != grh::ValueType::Logic || graph_.valueWidth(arg) != 1 ||
+            if (graph_.valueType(arg) != core::ValueType::Logic || graph_.valueWidth(arg) != 1 ||
                 !graph_.valueShape(arg).empty())
                 return finish(atom(value));
         }
-        if ((kind == Kind::kNot || kind == Kind::kLogicNot) && args.size() == 1) {
+        if ((kind == wolvrix::lib::dialect::grh::op::bitNot || kind == wolvrix::lib::dialect::grh::op::logicNot) && args.size() == 1) {
             auto result = truth(args[0], depth + 1);
             std::swap(result.one, result.zero);
             return finish(std::move(result));
         }
-        if ((kind == Kind::kAnd || kind == Kind::kLogicAnd ||
-             kind == Kind::kOr || kind == Kind::kLogicOr) && args.size() == 2) {
+        if ((kind == wolvrix::lib::dialect::grh::op::bitAnd || kind == wolvrix::lib::dialect::grh::op::logicAnd ||
+             kind == wolvrix::lib::dialect::grh::op::bitOr || kind == wolvrix::lib::dialect::grh::op::logicOr) && args.size() == 2) {
             const auto a = truth(args[0], depth + 1), b = truth(args[1], depth + 1);
-            if (kind == Kind::kAnd || kind == Kind::kLogicAnd)
+            if (kind == wolvrix::lib::dialect::grh::op::bitAnd || kind == wolvrix::lib::dialect::grh::op::logicAnd)
                 return finish({both(a.one, b.one), either(a.zero, b.zero)});
             return finish({either(a.one, b.one), both(a.zero, b.zero)});
         }
-        if (kind == Kind::kMux && args.size() == 3) {
+        if (kind == wolvrix::lib::dialect::grh::op::mux && args.size() == 3) {
             const auto c = truth(args[0], depth + 1), a = truth(args[1], depth + 1),
                        b = truth(args[2], depth + 1);
             return finish({either(both(c.one, a.one), both(c.zero, b.one)),
@@ -227,7 +227,7 @@ class RegisterWriteCoverage {
     ValueId stripAssign(ValueId value) const {
         for (unsigned depth = 0; depth < 32; ++depth) {
             const auto op = graph_.valueDef(value);
-            if (!op.valid() || graph_.opKind(op) != Kind::kAssign) break;
+            if (!op.valid() || graph_.opKind(op) != wolvrix::lib::dialect::grh::op::assign) break;
             const auto args = graph_.opOperands(op);
             if (args.size() != 1 || graph_.valueLogicalType(args[0]) != graph_.valueLogicalType(value)) break;
             value = args[0];
@@ -236,16 +236,16 @@ class RegisterWriteCoverage {
     }
 
 public:
-    explicit RegisterWriteCoverage(const grh::Graph &graph) : graph_(graph) {}
+    explicit RegisterWriteCoverage(const core::Graph &graph) : graph_(graph) {}
 
     std::size_t prune(std::string_view symbol, OperationId declaration,
                       std::vector<OperationId> &ports) {
         if (ports.size() < 2 || ports.size() > 64 || !declaration.valid() ||
-            graph_.opKind(declaration) != Kind::kRegister) return 0;
-        grh::LogicalType type;
-        try { type = grh::stateLogicalType(graph_, declaration); }
+            graph_.opKind(declaration) != wolvrix::lib::dialect::grh::op::registerDecl) return 0;
+        core::LogicalType type;
+        try { type = ::wolvrix::lib::dialect::grh::stateLogicalType(graph_, declaration); }
         catch (const std::exception &) { return 0; }
-        if (type.kind != grh::ValueType::Logic || !type.shape.empty()) return 0;
+        if (type.kind != core::ValueType::Logic || !type.shape.empty()) return 0;
         struct Writer {
             OperationId id;
             int64_t order;
@@ -260,7 +260,7 @@ public:
         for (const auto port : ports) {
             // Partial masks and indexed destinations require a separate bit/
             // address coverage proof; exclude their entire storage family.
-            if (graph_.opKind(port) != Kind::kRegisterWritePort) return 0;
+            if (graph_.opKind(port) != wolvrix::lib::dialect::grh::op::registerWritePort) return 0;
             const auto attrs = graph_.opAttrRange(port);
             const auto orderAttr = attrs.find("writerOrder"), edgesAttr = attrs.find("eventEdge");
             const auto order = orderAttr ? orderAttr->value().get<int64_t>() : std::nullopt;
@@ -268,7 +268,7 @@ public:
             const auto args = graph_.opOperands(port);
             if (!order || *order < 0 || !edges || edges->empty() || args.size() != 2 + edges->size() ||
                 graph_.valueLogicalType(args[1]) != type || graph_.valueWidth(args[0]) != 1 ||
-                graph_.valueType(args[0]) != grh::ValueType::Logic || !graph_.valueShape(args[0]).empty())
+                graph_.valueType(args[0]) != core::ValueType::Logic || !graph_.valueShape(args[0]).empty())
                 return 0;
             Writer writer{port, *order, args[0], args[1], {}, {}, {}, false, false};
             for (std::size_t i = 2; i < args.size(); ++i) writer.events.push_back(stripAssign(args[i]));
@@ -322,7 +322,7 @@ public:
             if (writer.removed) continue;
             const auto data = stripAssign(writer.data);
             const auto read = graph_.valueDef(data);
-            const auto storage = read.valid() && graph_.opKind(read) == Kind::kRegisterReadPort ?
+            const auto storage = read.valid() && graph_.opKind(read) == wolvrix::lib::dialect::grh::op::registerReadPort ?
                 graph_.opAttrRange(read).find("regSymbol") : std::nullopt;
             const auto name = storage ? storage->value().get<std::string>() : std::nullopt;
             // Qold is a real overwrite after another active writer. Only a
@@ -339,9 +339,9 @@ public:
     }
 };
 
-inline std::size_t pruneShadowedRegisterWrites(const grh::Graph &graph, std::string_view symbol,
-                                             grh::OperationId declaration,
-                                             std::vector<grh::OperationId> &ports) {
+inline std::size_t pruneShadowedRegisterWrites(const core::Graph &graph, std::string_view symbol,
+                                             core::OperationId declaration,
+                                             std::vector<core::OperationId> &ports) {
     return RegisterWriteCoverage(graph).prune(symbol, declaration, ports);
 }
 

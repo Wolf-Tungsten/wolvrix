@@ -1,4 +1,6 @@
 #include "emit/grhsim/cpu-st-cpp.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "function-writer.hpp"
 #include "grhsim_partition_fixture.hpp"
 #include "json-writer.hpp"
@@ -93,15 +95,15 @@ std::string mappedName(const std::filesystem::path& directory, std::string_view 
     return found[1].str();
 }
 
-std::string mappedValue(const std::filesystem::path& directory, grh::ValueId value) {
+std::string mappedValue(const std::filesystem::path& directory, ::wolvrix::lib::core::ValueId value) {
     return mappedName(directory, "value", value.index);
 }
 
-std::string mappedOperation(const std::filesystem::path& directory, grh::OperationId op) {
+std::string mappedOperation(const std::filesystem::path& directory, ::wolvrix::lib::core::OperationId op) {
     return mappedName(directory, "operation", op.index);
 }
 
-std::string mappedPackedPrefix(const std::filesystem::path& directory, grh::ValueId value) {
+std::string mappedPackedPrefix(const std::filesystem::path& directory, ::wolvrix::lib::core::ValueId value) {
     const auto map = readFile(directory / "code-map.json");
     const std::regex record("\"value_id\":\"v" + std::to_string(value.index) +
         "\",\"cpp_name\":\"[A-Za-z_][A-Za-z0-9_]*\",\"packed_prefix\":\"([A-Za-z_][A-Za-z0-9_]*)\"");
@@ -143,7 +145,7 @@ std::vector<std::string> mappedRecords(const std::string& map, std::string_view 
     throw std::runtime_error("Unterminated code-map array");
 }
 
-void inspectOperationStorage(const std::filesystem::path& directory, const grh::Graph& graph) {
+void inspectOperationStorage(const std::filesystem::path& directory, const ::wolvrix::lib::core::Graph& graph) {
     const auto map = readFile(directory / "code-map.json");
     const auto header = readFile(directory / "grhsim_top.hpp");
     const auto records = mappedRecords(map, "operations");
@@ -225,18 +227,18 @@ void inspectOperationStorage(const std::filesystem::path& directory, const grh::
                 return record.find("\"reference\":\"" + reference + "\"") != std::string::npos;
             }), "Code map omitted actual operation storage: " + reference);
         }
-        if (graph.opKind(op) == sim::kHistoryWrite) {
+        if (graph.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::historyWrite) {
             require(phaseOperations["pOutput"].contains(id),
                     "Output history write is absent from output function provenance: " + id);
         }
-        if (graph.opKind(op) == OperationKind::kRegister || graph.opKind(op) == OperationKind::kLatch) {
+        if (graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::registerDecl || graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::latch) {
             require(phaseOperations["init"].contains(id), "State initializer is absent from function provenance: " + id);
-            if (sim::attribute<std::string>(graph, op, "grhsim.history").value_or("") != "output-end")
+            if (::wolvrix::lib::core::readAttribute<std::string>(graph, op, "grhsim.history").value_or("") != "output-end")
                 require(std::any_of(phaseOperations.begin(), phaseOperations.end(), [&](const auto& phase) {
                     return phase.first.starts_with("pPublish") && phase.second.contains(id);
                 }), "State publisher is absent from function provenance: " + id);
         }
-        if (graph.opKind(op) == sim::kEdgeDetect || entry->second.first->find("\"subscription\":") != std::string::npos)
+        if (graph.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::edgeDetect || entry->second.first->find("\"subscription\":") != std::string::npos)
             require(phaseOperations["init"].contains(id), "Detector/subscription initialization lost provenance: " + id);
     }
 }
@@ -298,27 +300,27 @@ void testExecutionCounters() {
     const auto clock = fixture.input("clock"), enable = fixture.input("enable"), data = fixture.input("data", 8);
     const auto scalar = fixture.state("scalar", 8), array = fixture.state("array", 8192, {1024});
     const auto index = fixture.constant(10, "0");
-    const auto sum = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, fixture.read(scalar)});
-    fixture.write(OperationKind::kRegisterWritePort, scalar, {enable, sum, clock});
-    fixture.write(OperationKind::kRegisterWriteArrayPort, array, {enable, index, sum, clock});
+    const auto sum = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, fixture.read(scalar)});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, scalar, {enable, sum, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, array, {enable, index, sum, clock});
     fixture.graph.bindOutputPort("scalar_out", fixture.read(scalar));
     fixture.graph.bindOutputPort("array_out", fixture.read(array, {index}));
-    const auto format = fixture.graph.createOperation(OperationKind::kConstant);
-    const auto text = fixture.graph.createValue({grh::ValueType::String, 0, false, grh::LogicDomain::TwoState, {}});
+    const auto format = fixture.graph.createOperation(::wolvrix::lib::dialect::grh::op::constant);
+    const auto text = fixture.graph.createValue({::wolvrix::lib::core::ValueType::String, 0, false, ::wolvrix::lib::core::LogicDomain::TwoState, {}});
     fixture.graph.addResult(format, text); fixture.graph.setAttr(format, "constValue", std::string("count=%d"));
     fixture.task("display", {enable, text, data, clock}, {"posedge"});
     fixture.task("strobe", {enable, text, data, clock}, {"posedge"});
     fixture.task("monitor", {enable, text, data});
-    const auto random = fixture.compute(OperationKind::kSystemFunction, Fixture::type(32), {});
+    const auto random = fixture.compute(::wolvrix::lib::dialect::grh::op::systemFunction, Fixture::type(32), {});
     fixture.graph.setAttr(fixture.graph.valueDef(random), "name", std::string("random"));
     fixture.graph.bindOutputPort("random_out", random);
-    const auto imported = fixture.graph.createOperation(OperationKind::kDpicImport, fixture.graph.internSymbol("count_dpi"));
+    const auto imported = fixture.graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, fixture.graph.internSymbol("count_dpi"));
     fixture.graph.setAttr(imported, "argsName", std::vector<std::string>{});
     fixture.graph.setAttr(imported, "argsDirection", std::vector<std::string>{});
     fixture.graph.setAttr(imported, "argsWidth", std::vector<int64_t>{});
     fixture.graph.setAttr(imported, "argsSigned", std::vector<bool>{});
     fixture.graph.setAttr(imported, "hasReturn", false);
-    const auto call = fixture.graph.createOperation(OperationKind::kDpicCall);
+    const auto call = fixture.graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
     fixture.graph.addOperand(call, enable); fixture.graph.addOperand(call, clock);
     fixture.graph.setAttr(call, "targetImportSymbol", std::string("count_dpi"));
     fixture.graph.setAttr(call, "eventEdge", std::vector<std::string>{"posedge"});
@@ -327,8 +329,8 @@ void testExecutionCounters() {
     for (const bool explicitOff : {false, true}) {
         const auto path = artifact(explicitOff ? "execution-counts-off" : "execution-counts-default");
         std::filesystem::remove_all(path);
-        emit::EmitDiagnostics diagnostics; emit::GrhSimCpuStCpp emitter(&diagnostics);
-        emit::EmitOptions options; options.outputDir = path.string(); options.session = &fixture.session;
+        ::wolvrix::lib::core::EmitDiagnostics diagnostics; emit::GrhSimCpuStCpp emitter(&diagnostics);
+        ::wolvrix::lib::core::EmitOptions options; options.outputDir = path.string(); options.session = &fixture.session;
         if (explicitOff) options.attributes["execution-counters"] = "off";
         const auto result = emitter.emit(fixture.design, options);
         require(result.success, "Failed to emit disabled counter model");
@@ -363,8 +365,8 @@ void manualCase(Fixture& fixture, std::string label, std::size_t budget,
                 const std::map<std::string, std::string>& attributes = {}) {
     const auto path = artifact(label);
     std::filesystem::remove_all(path); std::filesystem::create_directories(path);
-    emit::EmitDiagnostics diagnostics; emit::GrhSimCpuStCpp emitter(&diagnostics);
-    emit::EmitOptions options;
+    ::wolvrix::lib::core::EmitDiagnostics diagnostics; emit::GrhSimCpuStCpp emitter(&diagnostics);
+    ::wolvrix::lib::core::EmitOptions options;
     options.outputDir = (path / "model").string(); options.session = &fixture.session;
     options.attributes = {{"max-function-lines", std::to_string(budget)}, {"max-tu-bytes", "4096"}, {"waveform", waveform ? "declared-symbols" : "none"}};
     for (const auto& [key, value] : attributes) options.attributes[key] = value;
@@ -384,20 +386,20 @@ void manualCase(Fixture& fixture, std::string label, std::size_t budget,
 
 // Expected results are calculated on the pre-partition logical graph. The
 // generated program is compiled/executed by the outer project Make target.
-void writeCase(Fixture& fixture, const grh::Design& reference,
+void writeCase(Fixture& fixture, const ::wolvrix::lib::core::Design& reference,
                const std::vector<std::map<std::string, uint64_t>>& inputs,
                const std::string& label, std::size_t budget, std::size_t tuBytes,
                const std::map<std::string, std::string>& attributes = {}) {
     const auto path = artifact(label);
     std::filesystem::remove_all(path); std::filesystem::create_directories(path);
-    emit::EmitDiagnostics diagnostics;
+    ::wolvrix::lib::core::EmitDiagnostics diagnostics;
     emit::GrhSimCpuStCpp emitter(&diagnostics);
-    emit::EmitOptions options;
+    ::wolvrix::lib::core::EmitOptions options;
     options.outputDir = (path / "model").string(); options.session = &fixture.session;
     options.attributes = {{"max-function-lines", std::to_string(budget)}, {"max-tu-bytes", std::to_string(tuBytes)}, {"waveform", "declared-symbols"}};
     for (const auto& [key, value] : attributes) options.attributes[key] = value;
     const auto checkpoint = json(fixture.design);
-    const auto stamp = tx::DesignStamp::capture(fixture.graph);
+    const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(fixture.graph);
     const auto result = emitter.emit(fixture.design, options);
     if (!result.success) {
         std::string message;
@@ -558,31 +560,31 @@ void testModels() {
     const auto signedMask = fixture.graph.createValue(fixture.graph.internSymbol("signed_mask"), signedType);
     fixture.graph.bindInputPort("signed_data", signedData); fixture.graph.bindInputPort("signed_mask", signedMask);
     const auto signedQ = fixture.state("signed_q", 5);
-    grh::setStateLogicalType(fixture.graph, signedQ, signedType);
-    const auto latch = fixture.state("latch", 8); fixture.graph.setOpKind(latch, OperationKind::kLatch);
+    ::wolvrix::lib::dialect::grh::setStateLogicalType(fixture.graph, signedQ, signedType);
+    const auto latch = fixture.state("latch", 8); fixture.graph.setOpKind(latch, ::wolvrix::lib::dialect::grh::op::latch);
     const auto mask = fixture.constant(8, "8'h5a");
     const auto qRead = fixture.read(q);
-    const auto sum = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, qRead});
-    fixture.write(OperationKind::kRegisterWritePort, q, {enable, data, clock0});
-    fixture.write(OperationKind::kRegisterWriteMaskPort, q, {enable, sum, mask, clock1});
-    fixture.write(OperationKind::kRegisterWritePort, signedQ, {enable, signedData, clock0});
-    fixture.write(OperationKind::kRegisterWriteMaskPort, signedQ, {enable, signedData, signedMask, clock1});
-    fixture.write(OperationKind::kRegisterFillPort, memory, {enable, sum, clock0});
-    fixture.write(OperationKind::kRegisterWriteArrayMaskPort, memory, {enable, i, j, qRead, mask, clock1});
+    const auto sum = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, qRead});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, q, {enable, data, clock0});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteMaskPort, q, {enable, sum, mask, clock1});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, signedQ, {enable, signedData, clock0});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteMaskPort, signedQ, {enable, signedData, signedMask, clock1});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerFillPort, memory, {enable, sum, clock0});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort, memory, {enable, i, j, qRead, mask, clock1});
     const auto addressed = fixture.read(memory, {i, j});
-    fixture.write(OperationKind::kLatchWritePort, latch, {enable, addressed, mask});
+    fixture.write(::wolvrix::lib::dialect::grh::op::latchWritePort, latch, {enable, addressed, mask});
     fixture.graph.bindOutputPort("q", qRead);
     fixture.graph.bindOutputPort("memory", fixture.read(memory));
     fixture.graph.bindOutputPort("latch", fixture.read(latch));
     fixture.graph.bindOutputPort("addressed", addressed);
     fixture.graph.bindOutputPort("partial", fixture.read(memory, {i}));
     fixture.graph.bindOutputPort("signed_q", fixture.read(signedQ));
-    fixture.graph.bindOutputPort("single_leaf", fixture.compute(OperationKind::kAssign, Fixture::type(5, {1}), {signedData}));
+    fixture.graph.bindOutputPort("single_leaf", fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(5, {1}), {signedData}));
     fixture.convert(); const auto reference = fixture.design.clone();
-    run(fixture.design, "grhsim-split-event-and-output", fixture.session);
-    run(fixture.design, "grhsim-split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=8"});
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session, {"-max-supernode-nodes=4"});
-    run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=2"});
+    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=8"});
+    run(fixture.design, "partition-nonsink", fixture.session, {"-max-supernode-nodes=4"});
+    run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=2"});
     std::vector<std::map<std::string, uint64_t>> inputs;
     for (unsigned step = 0; step < 48; ++step) inputs.push_back({{"clock0", step / 2 & 1}, {"clock1", step / 3 & 1},
         {"enable", step % 7 != 0}, {"i", step / 4 & 3}, {"j", step / 5 & 7}, {"data", step * 17 & 255},
@@ -600,7 +602,7 @@ void testModels() {
     for (const auto& label : labels) make << ".PHONY: " << label << '\n' << label << ":\n\t$(MAKE) -C " << label << " -f run.mk run\n";
     // Missing/stale schedules and impossible options must leave no output.
     emit::GrhSimCpuStCpp emitter;
-    emit::EmitOptions options; options.outputDir = artifact("invalid").string();
+    ::wolvrix::lib::core::EmitOptions options; options.outputDir = artifact("invalid").string();
     std::filesystem::remove_all(*options.outputDir);
     require(!emitter.emit(fixture.design, options).success && !std::filesystem::exists(*options.outputDir), "Missing schedule wrote files");
     options.session = &fixture.session; options.attributes["max-function-lines"] = "4";
@@ -612,7 +614,7 @@ void testModels() {
     options.attributes.clear(); options.maxOutputFileBytes = 1;
     require(!emitter.emit(fixture.design, options).success, "Artifact byte budget was ignored");
     require(std::filesystem::is_empty(failureParent), "Failed streaming emission left output or staging");
-    options.maxOutputFileBytes = emit::EmitOptions{}.maxOutputFileBytes;
+    options.maxOutputFileBytes = ::wolvrix::lib::core::EmitOptions{}.maxOutputFileBytes;
     require(emitter.emit(fixture.design, options).success, "Emission did not recover after staging cleanup");
     require(std::distance(std::filesystem::directory_iterator(failureParent), std::filesystem::directory_iterator{}) == 1,
             "Successful streaming emission left staging");
@@ -632,19 +634,19 @@ void testMultipleNonsinkActivation() {
     const auto source0 = fixture.state("source0", 8), source1 = fixture.state("source1", 8);
     const auto sink0a = fixture.state("sink0a", 8), sink0b = fixture.state("sink0b", 8);
     const auto sink1a = fixture.state("sink1a", 8), sink1b = fixture.state("sink1b", 8);
-    const auto sum0 = fixture.compute(OperationKind::kAdd, Fixture::type(8), {fixture.read(source0), data0});
-    const auto sum1 = fixture.compute(OperationKind::kAdd, Fixture::type(8), {fixture.read(source1), data1});
-    fixture.write(OperationKind::kRegisterWritePort, source0, {enable, data0, clock0});
-    fixture.write(OperationKind::kRegisterWritePort, source1, {enable, data1, clock1});
-    fixture.write(OperationKind::kRegisterWritePort, sink0a, {enable, sum0, clock0});
-    fixture.write(OperationKind::kRegisterWritePort, sink0b, {enable, sum0, clock0});
-    fixture.write(OperationKind::kRegisterWritePort, sink1a, {enable, sum1, clock1});
-    fixture.write(OperationKind::kRegisterWritePort, sink1b, {enable, sum1, clock1});
+    const auto sum0 = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {fixture.read(source0), data0});
+    const auto sum1 = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {fixture.read(source1), data1});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, source0, {enable, data0, clock0});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, source1, {enable, data1, clock1});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, sink0a, {enable, sum0, clock0});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, sink0b, {enable, sum0, clock0});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, sink1a, {enable, sum1, clock1});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, sink1b, {enable, sum1, clock1});
     graph.bindOutputPort("sum0", sum0); graph.bindOutputPort("sum1", sum1);
     fixture.convert(); fixture.split();
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session,
+    run(fixture.design, "partition-nonsink", fixture.session,
         {"-max-supernode-nodes=1"});
-    run(fixture.design, "grhsim-partition-sink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session);
     std::set<Owner> nonsinks;
     for (const auto op : graph.operations()) {
         const auto path = owner(graph, op);
@@ -680,8 +682,8 @@ void testChunkExecution() {
     Fixture fixture;
     fixture.graph.bindOutputPort("one", fixture.constant(1, "1'b1"));
     fixture.convert(); fixture.split();
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session);
-    run(fixture.design, "grhsim-partition-sink", fixture.session);
+    run(fixture.design, "partition-nonsink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session);
     Function function{"run", "unsigned stop", "std::uint64_t"};
     function.locals = {{"unsigned", "stop", "{}", true}, {"std::size_t", "i"}, {"std::uint64_t", "sum"},
                        {"unsigned", "calls"}, {"std::array<std::uint64_t,17>", "values"}};
@@ -942,22 +944,22 @@ void testReadableEmission() {
     const auto distant = fixture.state("distant_state", 8);
     graph.setAttr(distant, "originModules", std::vector<std::string>{longPath});
     for (const auto state : {first, second, distant, keyword, unicode})
-        fixture.write(OperationKind::kRegisterWritePort, state, {enable, data, clock});
-    const auto sum = fixture.compute(OperationKind::kAdd, Fixture::type(8), {fixture.read(first), data});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {enable, data, clock});
+    const auto sum = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {fixture.read(first), data});
     const auto sumOp = graph.valueDef(sum);
     graph.setAttr(sumOp, "originModules", std::vector<std::string>{"top$core0$alu", "top$core1$alu"});
-    grh::SrcLoc location; location.file = "rtl/original @ghost@ */ INJECTED /* \n\r\t\\";
+    ::wolvrix::lib::core::SrcLoc location; location.file = "rtl/original @ghost@ */ INJECTED /* \n\r\t\\";
     location.line = 37; location.column = 9; location.origin = "rtl";
     graph.setOpSrcLoc(sumOp, location);
     graph.setValueSymbol(sum, graph.internSymbol("top$execute$sum"));
     graph.addDeclaredSymbol(graph.valueSymbol(sum));
-    const auto missing = fixture.compute(OperationKind::kXor, Fixture::type(8), {fixture.read(second), data});
+    const auto missing = fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(8), {fixture.read(second), data});
     const auto missingOp = graph.valueDef(missing);
     graph.bindOutputPort("sum", sum); graph.bindOutputPort("missing", missing);
     graph.bindOutputPort("distant", fixture.read(distant));
-    run(fixture.design, "grh-to-grhsim", fixture.session); fixture.split(); fixture.partition();
+    run(fixture.design, "grhsim-dialect-translate", fixture.session); fixture.split(); fixture.partition();
     const auto checkpoint = json(fixture.design);
-    const auto stamp = tx::DesignStamp::capture(graph);
+    const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(graph);
     const std::string body = R"CPP(
 for (unsigned epoch = 0; epoch < 2; ++epoch) {
     model.init(); model.clock = 0; model.enable = 1; model.data = 7; model.eval();
@@ -1088,19 +1090,19 @@ void testNamedModelStores() {
     for (unsigned i = 0; i < 1100; ++i) {
         const auto scalar = fixture.state("scalar" + std::to_string(i), 8);
         const auto memory = fixture.state("memory" + std::to_string(i), 1024, {128});
-        fixture.write(OperationKind::kRegisterWritePort, scalar, {en, data, clk});
-        fixture.write(OperationKind::kRegisterWriteArrayPort, memory, {en, address, data, clk});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, scalar, {en, data, clk});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, memory, {en, address, data, clk});
         const auto first = fixture.read(scalar), second = fixture.read(memory, {address});
-        const auto a = fixture.compute(OperationKind::kAdd, Fixture::type(8), {first, one});
-        const auto b = fixture.compute(OperationKind::kAdd, Fixture::type(8), {second, one});
-        const auto wide = [&](grh::ValueId value) {
-            return fixture.compute(OperationKind::kConcat, Fixture::type(32), {fixture.constant(24, "0"), value});
+        const auto a = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {first, one});
+        const auto b = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {second, one});
+        const auto wide = [&](::wolvrix::lib::core::ValueId value) {
+            return fixture.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(32), {fixture.constant(24, "0"), value});
         };
-        sum = fixture.compute(OperationKind::kAdd, Fixture::type(32), {sum, wide(a)});
-        sum = fixture.compute(OperationKind::kAdd, Fixture::type(32), {sum, wide(b)});
+        sum = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(32), {sum, wide(a)});
+        sum = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(32), {sum, wide(b)});
     }
     fixture.graph.bindOutputPort("sum", sum);
-    run(fixture.design, "grh-to-grhsim", fixture.session);
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
     fixture.split(); fixture.partition();
     manualCase(fixture, "named-model-stores", 1024, "", R"(
 for (unsigned epoch = 0; epoch < 2; ++epoch) {
@@ -1137,24 +1139,24 @@ void testActivityBatchOrder() {
     const auto clk = fixture.input("clk"), enable = fixture.input("enable");
     const auto input = fixture.input("input", 8), one = fixture.constant(8, "1");
     auto previous = input;
-    std::vector<grh::ValueId> values;
+    std::vector<::wolvrix::lib::core::ValueId> values;
     for (unsigned i = 0; i < 400; ++i) {
-        const auto value = fixture.compute(OperationKind::kAdd, Fixture::type(8), {previous, one});
+        const auto value = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {previous, one});
         const auto state = fixture.state("state" + std::to_string(i), 8);
-        fixture.write(OperationKind::kRegisterWritePort, state, {enable, value, clk});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {enable, value, clk});
         fixture.graph.bindOutputPort("state" + std::to_string(i), fixture.read(state));
         if (i) {
             const auto peer = fixture.state("peer" + std::to_string(i), 8);
-            fixture.write(OperationKind::kRegisterWritePort, peer, {enable, previous, clk});
+            fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, peer, {enable, previous, clk});
             fixture.graph.bindOutputPort("peer" + std::to_string(i), fixture.read(peer));
         }
         values.push_back(value); previous = value;
     }
     fixture.graph.bindOutputPort("result", previous);
     fixture.convert(); fixture.split();
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session,
+    run(fixture.design, "partition-nonsink", fixture.session,
         {"-max-supernode-nodes=1", "-clone-shared=0"});
-    run(fixture.design, "grhsim-partition-sink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session);
     std::set<Owner> owners;
     for (const auto value : values) {
         auto path = owner(fixture.graph, fixture.graph.valueDef(value));
@@ -1190,11 +1192,11 @@ void testFirrtlLiteralFormats() {
     Fixture fixture; auto& graph = fixture.graph;
     const auto clock = fixture.input("clock"), enable = fixture.input("enable"), data = fixture.input("data", 8);
     const auto letter = fixture.constant(8, "8'd90");
-    const auto literal = [&](std::string text, const std::vector<grh::ValueId>& payload) {
-        const auto format = fixture.compute(OperationKind::kConstant,
-            {grh::ValueType::String, 1, false, grh::LogicDomain::TwoState, {}}, {});
+    const auto literal = [&](std::string text, const std::vector<::wolvrix::lib::core::ValueId>& payload) {
+        const auto format = fixture.compute(::wolvrix::lib::dialect::grh::op::constant,
+            {::wolvrix::lib::core::ValueType::String, 1, false, ::wolvrix::lib::core::LogicDomain::TwoState, {}}, {});
         graph.setAttr(graph.valueDef(format), "constValue", std::move(text));
-        const auto task = graph.createOperation(OperationKind::kSystemTask);
+        const auto task = graph.createOperation(::wolvrix::lib::dialect::grh::op::systemTask);
         for (const auto value : {enable, format}) graph.addOperand(task, value);
         for (const auto value : payload) graph.addOperand(task, value);
         graph.addOperand(task, clock);
@@ -1208,12 +1210,12 @@ void testFirrtlLiteralFormats() {
     literal(std::string("NUL=%0d\0hidden=%0d", sizeof("NUL=%0d\0hidden=%0d") - 1), {data, data});
     literal("\n", {});
     std::string large(8192, 'L'); large += "|";
-    const std::vector<grh::ValueId> arguments(80, data);
+    const std::vector<::wolvrix::lib::core::ValueId> arguments(80, data);
     for (std::size_t i = 0; i < arguments.size(); ++i) large += "%0d,";
     large += "\n"; literal(large, arguments);
     fixture.convert(); fixture.split(); fixture.partition();
     for (const auto value : graph.values())
-        require(graph.valueType(value) != grh::ValueType::String, "literal printf retained String dataflow");
+        require(graph.valueType(value) != ::wolvrix::lib::core::ValueType::String, "literal printf retained String dataflow");
     const std::string support = R"CPP(
 #include <cstdlib>
 #include <iostream>
@@ -1265,21 +1267,21 @@ for(unsigned epoch=0;epoch<3;++epoch) {
     Fixture interrupted; auto& interruptedGraph = interrupted.graph;
     const auto interruptedClock = interrupted.input("clock"), interruptedEnable = interrupted.input("enable");
     const auto orderedWrite = [&](const std::string& text) {
-        const auto format = interrupted.compute(OperationKind::kConstant,
-            {grh::ValueType::String, 1, false, grh::LogicDomain::TwoState, {}}, {});
+        const auto format = interrupted.compute(::wolvrix::lib::dialect::grh::op::constant,
+            {::wolvrix::lib::core::ValueType::String, 1, false, ::wolvrix::lib::core::LogicDomain::TwoState, {}}, {});
         interruptedGraph.setAttr(interruptedGraph.valueDef(format), "constValue", text);
         const auto task = interrupted.task("write", {interruptedEnable, format, interruptedClock}, {"posedge"});
         interruptedGraph.setAttr(task, "firrtl.effectKind", std::string("printf"));
     };
     orderedWrite("before\n");
-    const auto imported = interruptedGraph.createOperation(OperationKind::kDpicImport,
+    const auto imported = interruptedGraph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport,
         interruptedGraph.internSymbol("literal_format_interrupt"));
     interruptedGraph.setAttr(imported, "argsName", std::vector<std::string>{});
     interruptedGraph.setAttr(imported, "argsDirection", std::vector<std::string>{});
     interruptedGraph.setAttr(imported, "argsWidth", std::vector<int64_t>{});
     interruptedGraph.setAttr(imported, "argsSigned", std::vector<bool>{});
     interruptedGraph.setAttr(imported, "hasReturn", false);
-    const auto call = interruptedGraph.createOperation(OperationKind::kDpicCall);
+    const auto call = interruptedGraph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
     for (const auto value : {interruptedEnable, interruptedClock}) interruptedGraph.addOperand(call, value);
     interruptedGraph.setAttr(call, "targetImportSymbol", std::string("literal_format_interrupt"));
     interruptedGraph.setAttr(call, "eventEdge", std::vector<std::string>{"posedge"});
@@ -1315,11 +1317,11 @@ void testEffectsAndCalls() {
     Fixture fixture;
     const auto clk = fixture.input("clk"), en = fixture.input("en"), input = fixture.input("input", 8);
     const auto one = fixture.constant(1, "1'b1");
-    const auto wide = fixture.compute(OperationKind::kReplicate, Fixture::type(128), {input});
+    const auto wide = fixture.compute(::wolvrix::lib::dialect::grh::op::replicate, Fixture::type(128), {input});
     fixture.graph.setAttr(fixture.graph.valueDef(wide), "rep", int64_t{16});
-    const auto text = fixture.compute(OperationKind::kConstant, {grh::ValueType::String, 1, false, grh::LogicDomain::TwoState, {}}, {});
+    const auto text = fixture.compute(::wolvrix::lib::dialect::grh::op::constant, {::wolvrix::lib::core::ValueType::String, 1, false, ::wolvrix::lib::core::LogicDomain::TwoState, {}}, {});
     fixture.graph.setAttr(fixture.graph.valueDef(text), "constValue", std::string("wide=%0h bit=%0d @tick"));
-    const auto imported = fixture.graph.createOperation(OperationKind::kDpicImport, fixture.graph.internSymbol("test_dpi"));
+    const auto imported = fixture.graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, fixture.graph.internSymbol("test_dpi"));
     fixture.graph.setAttr(imported, "argsName", std::vector<std::string>{"wide", "bit", "out", "io", "text"});
     fixture.graph.setAttr(imported, "argsDirection", std::vector<std::string>{"input", "input", "output", "inout", "input"});
     fixture.graph.setAttr(imported, "argsWidth", std::vector<int64_t>{128, 1, 1, 8, 1});
@@ -1327,14 +1329,14 @@ void testEffectsAndCalls() {
     fixture.graph.setAttr(imported, "argsType", std::vector<std::string>{"logic", "bit", "bit", "byte", "string"});
     fixture.graph.setAttr(imported, "hasReturn", true); fixture.graph.setAttr(imported, "returnWidth", int64_t{1});
     fixture.graph.setAttr(imported, "returnSigned", false);
-    const auto call = fixture.graph.createOperation(OperationKind::kDpicCall, fixture.graph.internSymbol("call"));
+    const auto call = fixture.graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall, fixture.graph.internSymbol("call"));
     for (const auto value : {en, wide, one, text, input, clk}) fixture.graph.addOperand(call, value);
     fixture.graph.setAttr(call, "targetImportSymbol", std::string("test_dpi"));
     fixture.graph.setAttr(call, "eventEdge", std::vector<std::string>{"posedge"});
     const auto returned = fixture.graph.createValue(Fixture::type(1)), out = fixture.graph.createValue(Fixture::type(1)), io = fixture.graph.createValue(Fixture::type(8));
     for (const auto value : {returned, out, io}) fixture.graph.addResult(call, value);
     fixture.graph.bindOutputPort("returned", returned); fixture.graph.bindOutputPort("out", out); fixture.graph.bindOutputPort("io", io);
-    const auto random = fixture.compute(OperationKind::kSystemFunction, Fixture::type(32), {});
+    const auto random = fixture.compute(::wolvrix::lib::dialect::grh::op::systemFunction, Fixture::type(32), {});
     fixture.graph.setAttr(fixture.graph.valueDef(random), "name", std::string("random"));
     fixture.graph.bindOutputPort("random", random);
     fixture.task("display", {en, text, wide, returned, clk}, {"posedge"});
@@ -1383,14 +1385,14 @@ void testDpiTriggerActivation() {
     auto& graph = fixture.graph;
     const auto clk = fixture.input("clk"), a = fixture.input("a", 8), d = fixture.input("d", 8);
     const auto one = fixture.constant(1, "1'b1"), mask = fixture.constant(8, "8'hff");
-    const auto call = [&](std::string name, grh::ValueId input, bool clocked) {
-        const auto imported = graph.createOperation(OperationKind::kDpicImport, graph.internSymbol(name));
+    const auto call = [&](std::string name, ::wolvrix::lib::core::ValueId input, bool clocked) {
+        const auto imported = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, graph.internSymbol(name));
         graph.setAttr(imported, "argsName", std::vector<std::string>{"input"});
         graph.setAttr(imported, "argsDirection", std::vector<std::string>{"input"});
         graph.setAttr(imported, "argsWidth", std::vector<int64_t>{8});
         graph.setAttr(imported, "argsSigned", std::vector<bool>{false});
         graph.setAttr(imported, "hasReturn", true); graph.setAttr(imported, "returnWidth", int64_t{8});
-        const auto op = graph.createOperation(OperationKind::kDpicCall);
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
         graph.setAttr(op, "targetImportSymbol", name);
         graph.addOperand(op, one); graph.addOperand(op, input);
         if (clocked) { graph.addOperand(op, clk); graph.setAttr(op, "eventEdge", std::vector<std::string>{"posedge"}); }
@@ -1399,9 +1401,9 @@ void testDpiTriggerActivation() {
     };
     const auto y = call("trigger_inc", a, false), z = call("trigger_dbl", d, true);
     const auto q = fixture.state("q", 8), q2 = fixture.state("q2", 8);
-    graph.setOpKind(q, OperationKind::kLatch); graph.setOpKind(q2, OperationKind::kLatch);
-    fixture.write(OperationKind::kLatchWritePort, q, {one, y, mask});
-    fixture.write(OperationKind::kLatchWritePort, q2, {one, z, mask});
+    graph.setOpKind(q, ::wolvrix::lib::dialect::grh::op::latch); graph.setOpKind(q2, ::wolvrix::lib::dialect::grh::op::latch);
+    fixture.write(::wolvrix::lib::dialect::grh::op::latchWritePort, q, {one, y, mask});
+    fixture.write(::wolvrix::lib::dialect::grh::op::latchWritePort, q2, {one, z, mask});
     graph.bindOutputPort("o", fixture.read(q)); graph.bindOutputPort("o2", fixture.read(q2));
     fixture.convert(); fixture.split(); fixture.partition();
     const auto unclockedOwner = owner(graph, graph.valueDef(y)), clockedOwner = owner(graph, graph.valueDef(z));
@@ -1438,7 +1440,7 @@ void testDpiIntegralAliases() {
     const auto signedType = [](int width) { auto type = Fixture::type(width); type.isSigned = true; return type; };
     fixture.graph.setValueLogicalType(io, signedType(16));
     const auto condition = fixture.input("condition", 32);
-    const auto imported = fixture.graph.createOperation(OperationKind::kDpicImport, fixture.graph.internSymbol("test_integral_dpi"));
+    const auto imported = fixture.graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, fixture.graph.internSymbol("test_integral_dpi"));
     fixture.graph.setAttr(imported, "argsName", std::vector<std::string>{"a", "io", "b"});
     fixture.graph.setAttr(imported, "argsDirection", std::vector<std::string>{"input", "inout", "output"});
     fixture.graph.setAttr(imported, "argsWidth", std::vector<int64_t>{32, 16, 8});
@@ -1448,7 +1450,7 @@ void testDpiIntegralAliases() {
     fixture.graph.setAttr(imported, "returnType", std::string("longint"));
     fixture.graph.setAttr(imported, "returnWidth", int64_t{64});
     fixture.graph.setAttr(imported, "returnSigned", true);
-    const auto call = fixture.graph.createOperation(OperationKind::kDpicCall);
+    const auto call = fixture.graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
     for (const auto value : {condition, input, io, clk}) fixture.graph.addOperand(call, value);
     fixture.graph.setAttr(call, "targetImportSymbol", std::string("test_integral_dpi"));
     fixture.graph.setAttr(call, "eventEdge", std::vector<std::string>{"posedge"});
@@ -1484,14 +1486,14 @@ void testDpiMixedTypes() {
     Fixture fixture;
     auto& graph = fixture.graph;
     const auto clk = fixture.input("clk"), enable = fixture.input("enable"), wide = fixture.input("wide", 128);
-    const grh::LogicalType realType{grh::ValueType::Real, 64, false, grh::LogicDomain::TwoState, {}};
-    const grh::LogicalType stringType{grh::ValueType::String, 0, false, grh::LogicDomain::TwoState, {}};
+    const ::wolvrix::lib::core::LogicalType realType{::wolvrix::lib::core::ValueType::Real, 64, false, ::wolvrix::lib::core::LogicDomain::TwoState, {}};
+    const ::wolvrix::lib::core::LogicalType stringType{::wolvrix::lib::core::ValueType::String, 0, false, ::wolvrix::lib::core::LogicDomain::TwoState, {}};
     const auto real = graph.createValue(realType), text = graph.createValue(stringType);
     graph.bindInputPort("real", real); graph.bindInputPort("text", text);
     const auto imported = [&](std::string name, std::vector<std::string> directions,
                               std::vector<std::string> kinds, std::vector<int64_t> widths,
-                              std::optional<grh::LogicalType> returned) {
-        const auto target = graph.createOperation(OperationKind::kDpicImport, graph.internSymbol(name));
+                              std::optional<::wolvrix::lib::core::LogicalType> returned) {
+        const auto target = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, graph.internSymbol(name));
         std::vector<std::string> names;
         for (std::size_t i = 0; i < kinds.size(); ++i) names.push_back("arg" + std::to_string(i));
         graph.setAttr(target, "argsName", names); graph.setAttr(target, "argsDirection", directions);
@@ -1499,10 +1501,10 @@ void testDpiMixedTypes() {
         graph.setAttr(target, "argsSigned", std::vector<bool>(kinds.size(), false));
         graph.setAttr(target, "hasReturn", returned.has_value());
         if (returned) {
-            graph.setAttr(target, "returnType", std::string(returned->kind == grh::ValueType::Real ? "real" : "string"));
+            graph.setAttr(target, "returnType", std::string(returned->kind == ::wolvrix::lib::core::ValueType::Real ? "real" : "string"));
             graph.setAttr(target, "returnWidth", int64_t{returned->width});
         }
-        const auto call = graph.createOperation(OperationKind::kDpicCall);
+        const auto call = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
         graph.setAttr(call, "targetImportSymbol", name);
         graph.setAttr(call, "eventEdge", std::vector<std::string>{"posedge"});
         graph.addOperand(call, enable);
@@ -1511,7 +1513,7 @@ void testDpiMixedTypes() {
     const auto call = imported("mixed_void", {"output", "input", "inout", "input", "output", "output", "inout", "inout"},
         {"logic", "real", "logic", "string", "real", "string", "real", "string"}, {128, 64, 128, 0, 64, 0, 64, 0}, {});
     for (const auto input : {real, text, wide, real, text, clk}) graph.addOperand(call, input);
-    for (const auto& [name, type] : std::vector<std::pair<std::string, grh::LogicalType>>{
+    for (const auto& [name, type] : std::vector<std::pair<std::string, ::wolvrix::lib::core::LogicalType>>{
             {"wide_out", Fixture::type(128)}, {"real_out", realType}, {"text_out", stringType},
             {"wide_io", Fixture::type(128)}, {"real_io", realType}, {"text_io", stringType}}) {
         const auto value = graph.createValue(type); graph.addResult(call, value); graph.bindOutputPort(name, value);
@@ -1560,47 +1562,47 @@ void testSmallSinkBoundaries() {
     auto& graph = fixture.graph;
     const auto clk = fixture.input("clk"), otherClk = fixture.input("other_clk");
     const auto data = fixture.input("data", 8), raw = fixture.input("raw"), gate = fixture.input("gate");
-    const auto shared = fixture.compute(OperationKind::kAnd, Fixture::type(1), {raw, gate});
+    const auto shared = fixture.compute(::wolvrix::lib::dialect::grh::op::bitAnd, Fixture::type(1), {raw, gate});
     const auto one = fixture.constant(1, "1'b1"), zero = fixture.constant(1, "1'b0");
-    std::vector<grh::ValueId> enables;
+    std::vector<::wolvrix::lib::core::ValueId> enables;
     std::vector<std::string> payloadNames;
-    const auto outputs = graph.createOperation(OperationKind::kArrayCreate);
+    const auto outputs = graph.createOperation(::wolvrix::lib::dialect::grh::op::arrayCreate);
     for (unsigned i = 0; i < 70; ++i) {
         const auto enable = fixture.input("enable" + std::to_string(i)); enables.push_back(enable);
         const auto state = fixture.state("dense" + std::to_string(i), 8);
-        grh::setStateInitSpec(graph, state, {{grh::InitKind::Constant, "8'd" + std::to_string(i)}});
-        const auto payload = fixture.compute(OperationKind::kXor, Fixture::type(8),
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "8'd" + std::to_string(i)}});
+        const auto payload = fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(8),
             {data, fixture.constant(8, "8'd" + std::to_string(i))});
         payloadNames.emplace_back(graph.symbolText(graph.operationSymbol(graph.valueDef(payload))));
-        fixture.write(OperationKind::kRegisterWritePort, state, {enable, payload, clk});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {enable, payload, clk});
         graph.addOperand(outputs, fixture.read(state));
     }
     const auto result = graph.createValue(Fixture::type(560, {70}));
     graph.addResult(outputs, result); graph.bindOutputPort("dense", result);
-    const auto makeState = [&](const std::string& name, grh::ValueId enable, grh::ValueId payload) {
+    const auto makeState = [&](const std::string& name, ::wolvrix::lib::core::ValueId enable, ::wolvrix::lib::core::ValueId payload) {
         const auto state = fixture.state(name, graph.valueWidth(payload));
-        fixture.write(OperationKind::kRegisterWritePort, state, {enable, payload, clk});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {enable, payload, clk});
         graph.bindOutputPort(name, fixture.read(state)); return state;
     };
     makeState("shared_enable", shared, data);
     makeState("shared_payload", one, shared);
     makeState("always_on", one, data);
     makeState("always_off", zero, data);
-    const auto localEnable = fixture.compute(OperationKind::kEq, Fixture::type(1),
+    const auto localEnable = fixture.compute(::wolvrix::lib::dialect::grh::op::eq, Fixture::type(1),
         {data, fixture.constant(8, "8'd7")});
     makeState("local_enable", localEnable, data);
     const auto priority = makeState("priority", enables[0], data);
-    fixture.write(OperationKind::kRegisterWritePort, priority, {enables[1], fixture.constant(8, "8'd91"), otherClk});
-    fixture.write(OperationKind::kRegisterWritePort, priority, {shared, fixture.constant(8, "8'd173"), clk});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, priority, {enables[1], fixture.constant(8, "8'd91"), otherClk});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, priority, {shared, fixture.constant(8, "8'd173"), clk});
     // A large consumer keeps shared in nonsink and requires its original
     // boundary view as well as the small enable and payload views.
     const auto large = fixture.state("large", 8192, {1024});
-    fixture.write(OperationKind::kRegisterFillPort, large, {shared, data, clk});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerFillPort, large, {shared, data, clk});
     graph.bindOutputPort("large", fixture.read(large, {fixture.constant(10, "0")}));
-    run(fixture.design, "grh-to-grhsim", fixture.session);
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
     fixture.split();
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session);
-    run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=0"});
+    run(fixture.design, "partition-nonsink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=0"});
     require(owner(graph, graph.valueDef(shared))[1] == "nonsink" &&
             owner(graph, graph.valueDef(localEnable))[1] == "small-sink", "Boundary test lost external/local enable cases");
     std::string support = "#include <vector>\nstatic void setEnables(GrhSIM_top& model, unsigned selected) {\n";
@@ -1686,33 +1688,33 @@ void testSmallSinkPublishedEnables() {
     auto& graph = fixture.graph;
     const auto clk = fixture.input("clk"), enable = fixture.input("enable"), data = fixture.input("data",8);
     const auto one = fixture.constant(1,"1'b1");
-    const auto imported = graph.createOperation(OperationKind::kDpicImport,graph.internSymbol("sink_gate"));
+    const auto imported = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport,graph.internSymbol("sink_gate"));
     graph.setAttr(imported,"argsName",std::vector<std::string>{"enable"});
     graph.setAttr(imported,"argsDirection",std::vector<std::string>{"input"});
     graph.setAttr(imported,"argsWidth",std::vector<int64_t>{1});
     graph.setAttr(imported,"argsSigned",std::vector<bool>{false});
     graph.setAttr(imported,"hasReturn",true); graph.setAttr(imported,"returnWidth",int64_t{1});
-    const auto call = graph.createOperation(OperationKind::kDpicCall);
+    const auto call = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
     graph.setAttr(call,"targetImportSymbol",std::string("sink_gate"));
     graph.addOperand(call,one); graph.addOperand(call,enable);
     const auto sampledEnable = graph.createValue(Fixture::type(1)); graph.addResult(call,sampledEnable);
     const auto initial = fixture.state("initial_gate",1);
-    grh::setStateInitSpec(graph,initial,{{grh::InitKind::Constant,"1'b1"}});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph,initial,{{::wolvrix::lib::dialect::grh::InitKind::Constant,"1'b1"}});
     const auto initializedEnable = fixture.read(initial);
-    const auto negative = fixture.compute(OperationKind::kNot,Fixture::type(1),{enable});
-    for (const auto& [name,guard] : std::vector<std::pair<std::string,grh::ValueId>>{
+    const auto negative = fixture.compute(::wolvrix::lib::dialect::grh::op::bitNot,Fixture::type(1),{enable});
+    for (const auto& [name,guard] : std::vector<std::pair<std::string,::wolvrix::lib::core::ValueId>>{
              {"sampled",sampledEnable},{"initialized",initializedEnable},{"inverted",negative}}) {
         for (unsigned i=0;i<2;++i) {
             const auto suffix=name+std::to_string(i);
             const auto state=fixture.state(suffix,8);
-            grh::setStateInitSpec(graph,state,{{grh::InitKind::Constant,i?"8'd2":"8'd1"}});
-            fixture.write(OperationKind::kRegisterWritePort,state,{guard,data,clk});
+            ::wolvrix::lib::dialect::grh::setStateInitSpec(graph,state,{{::wolvrix::lib::dialect::grh::InitKind::Constant,i?"8'd2":"8'd1"}});
+            fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,state,{guard,data,clk});
             graph.bindOutputPort(suffix,fixture.read(state));
         }
     }
-    run(fixture.design,"grh-to-grhsim",fixture.session); fixture.split();
-    run(fixture.design,"grhsim-partition-nonsink",fixture.session);
-    run(fixture.design,"grhsim-partition-sink",fixture.session,{"-enable-guard-min-size=2"});
+    run(fixture.design,"grhsim-dialect-translate",fixture.session); fixture.split();
+    run(fixture.design,"partition-nonsink",fixture.session);
+    run(fixture.design,"partition-sink",fixture.session,{"-enable-guard-min-size=2"});
     const std::string support=R"CPP(
 extern "C" std::uint8_t sink_gate(std::uint8_t enable) { return enable; }
 )CPP";
@@ -1751,40 +1753,40 @@ void testSmallShadowWritePriority() {
     const auto indexed = fixture.state("small_shadow_indexed", 32, {4});
     const auto gate = fixture.state("small_shadow_gate", 1);
     const auto sampled = fixture.state("small_shadow_sampled", 8), derived = fixture.state("small_shadow_derived", 8);
-    const auto lowBit = [&](grh::ValueId value) {
-        const auto result = fixture.compute(OperationKind::kSliceStatic, Fixture::type(1), {value});
+    const auto lowBit = [&](::wolvrix::lib::core::ValueId value) {
+        const auto result = fixture.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, Fixture::type(1), {value});
         graph.setAttr(graph.valueDef(result), "sliceStart", int64_t{0});
         graph.setAttr(graph.valueDef(result), "sliceEnd", int64_t{0});
         return result;
     };
-    const std::array<grh::ValueId, 3> enables{enableA, enableB, enableC}, data{dataA, dataB, dataC};
+    const std::array<::wolvrix::lib::core::ValueId, 3> enables{enableA, enableB, enableC}, data{dataA, dataB, dataC};
     for (std::size_t i = 0; i < data.size(); ++i) {
-        const auto payload = fixture.compute(OperationKind::kArrayCreate, Fixture::type(32, {4}),
+        const auto payload = fixture.compute(::wolvrix::lib::dialect::grh::op::arrayCreate, Fixture::type(32, {4}),
             {data[i], data[i], data[i], data[i]});
-        fixture.write(OperationKind::kRegisterWritePort, whole, {enables[i], payload, clock});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, whole, {enables[i], payload, clock});
         if (i != 2) {
-            fixture.write(OperationKind::kRegisterWritePort, scalar, {enables[i], data[i], clock});
-            fixture.write(OperationKind::kRegisterWriteArrayPort, indexed, {enables[i], address, data[i], clock});
-            fixture.write(OperationKind::kRegisterWritePort, gate, {enables[i], lowBit(data[i]), clock});
+            fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, scalar, {enables[i], data[i], clock});
+            fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, indexed, {enables[i], address, data[i], clock});
+            fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, gate, {enables[i], lowBit(data[i]), clock});
         } else {
-            fixture.write(OperationKind::kRegisterWriteMaskPort, scalar, {enables[i], data[i], mask, clock});
-            fixture.write(OperationKind::kRegisterWriteArrayMaskPort, indexed, {enables[i], address, data[i], mask, clock});
-            fixture.write(OperationKind::kRegisterWriteMaskPort, gate, {enables[i], lowBit(data[i]), lowBit(mask), clock});
+            fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteMaskPort, scalar, {enables[i], data[i], mask, clock});
+            fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort, indexed, {enables[i], address, data[i], mask, clock});
+            fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteMaskPort, gate, {enables[i], lowBit(data[i]), lowBit(mask), clock});
         }
     }
     const auto scalarRead = fixture.read(scalar), gateRead = fixture.read(gate);
-    fixture.write(OperationKind::kRegisterWritePort, sampled, {one, scalarRead, clock});
-    fixture.write(OperationKind::kRegisterWritePort, derived, {one, scalarRead, gateRead});
-    for (const auto& [name, state] : std::vector<std::pair<std::string, grh::OperationId>>{
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, sampled, {one, scalarRead, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, derived, {one, scalarRead, gateRead});
+    for (const auto& [name, state] : std::vector<std::pair<std::string, ::wolvrix::lib::core::OperationId>>{
             {"ss_scalar", scalar}, {"ss_whole", whole}, {"ss_indexed", indexed},
             {"ss_gate", gate}, {"ss_sampled", sampled}, {"ss_derived", derived}})
         graph.bindOutputPort(name, fixture.read(state));
-    run(fixture.design, "grh-to-grhsim", fixture.session);
-    run(fixture.design, "grhsim-split-event-and-output", fixture.session);
-    run(fixture.design, "grhsim-split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=4096"});
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
+    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=4096"});
     fixture.partition();
     for (const auto state : {scalar, whole, indexed, gate, sampled, derived})
-        require(sim::attribute<std::string>(graph, state, "grhsim.statePolicy")==std::optional<std::string>("small-sink"),
+        require(::wolvrix::lib::core::readAttribute<std::string>(graph, state, "grhsim.statePolicy")==std::optional<std::string>("small-sink"),
                 "Small shadow regression lost its current/next state policy");
     const std::string body = R"CPP(
 for (unsigned epoch=0; epoch<3; ++epoch) {
@@ -1909,21 +1911,21 @@ void testSmallSinkActivityExactRuns() {
     Fixture fixture;
     auto& graph = fixture.graph;
     const auto clockA = fixture.input("activity_clock_a"), clockB = fixture.input("activity_clock_b");
-    std::array<grh::ValueId,3> payloads;
-    std::array<grh::OperationId,3> states;
+    std::array<::wolvrix::lib::core::ValueId,3> payloads;
+    std::array<::wolvrix::lib::core::OperationId,3> states;
     const std::array<std::string,3> names{"q", "peer", "extra"};
     for (unsigned i = 0; i < names.size(); ++i) {
         const auto data = fixture.input("activity_data_" + names[i], 8);
-        payloads[i] = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, data});
+        payloads[i] = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, data});
         states[i] = fixture.state("activity_" + names[i], 8);
-        grh::setStateInitSpec(graph, states[i], {{grh::InitKind::Constant, "8'd" + std::to_string(17 + i * 2)}});
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, states[i], {{::wolvrix::lib::dialect::grh::InitKind::Constant, "8'd" + std::to_string(17 + i * 2)}});
         // Private true constants keep the first zero-data edge independent of
         // any nonsink constant publication that could mask missing init bits.
         const auto one = fixture.constant(1, "1'b1");
-        fixture.write(OperationKind::kRegisterWritePort, states[i], {one, payloads[i], i == 1 ? clockB : clockA});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, states[i], {one, payloads[i], i == 1 ? clockB : clockA});
         graph.bindOutputPort("activity_" + names[i], fixture.read(states[i]));
     }
-    run(fixture.design,"grh-to-grhsim",fixture.session);
+    run(fixture.design,"grhsim-dialect-translate",fixture.session);
     fixture.split(); fixture.partition();
     const auto& schedule = sim::requireSinkSchedule(&fixture.session, graph);
     require(schedule.generalRuns.size() == 3 && schedule.generalRuns[0].partitionKey == schedule.generalRuns[2].partitionKey &&
@@ -1932,13 +1934,13 @@ void testSmallSinkActivityExactRuns() {
     std::vector<std::pair<std::string,std::string>> sites;
     for (unsigned i = 0; i < payloads.size(); ++i) {
         const auto& run = schedule.generalRuns[i];
-        require(run.orderedWriters.size() == 1 && sim::writerTarget(graph, run.orderedWriters.front()) == states[i],
+        require(run.orderedWriters.size() == 1 && ::wolvrix::lib::dialect::grhsim::writerTarget(graph, run.orderedWriters.front()) == states[i],
                 "Sink activity exact-run regression changed writer positions");
         const auto enable = graph.valueDef(graph.opOperands(run.orderedWriters.front())[1]);
-        require(enable && graph.opKind(enable) == OperationKind::kConstant && owner(graph,enable) == run.partitionKey,
+        require(enable && graph.opKind(enable) == ::wolvrix::lib::dialect::grh::op::constant && owner(graph,enable) == run.partitionKey,
                 "Sink activity init regression lost its private true enable");
         const auto payload = graph.valueDef(payloads[i]);
-        require(graph.opKind(payload) == OperationKind::kAdd && owner(graph, payload) == run.partitionKey,
+        require(graph.opKind(payload) == ::wolvrix::lib::dialect::grh::op::add && owner(graph, payload) == run.partitionKey,
                 "Sink activity exact-run regression lost its private counted Add");
         sites.emplace_back(graph.symbolText(graph.operationSymbol(run.orderedWriters.front())), "writer-sample");
         sites.emplace_back(graph.symbolText(graph.operationSymbol(payload)), "operation");
@@ -1990,13 +1992,13 @@ void testSmallSinkActivityCompetition() {
     const auto enableA = fixture.input("activity_enable_a"), enableC = fixture.input("activity_enable_c");
     const auto one = fixture.constant(1, "1'b1");
     const auto state = fixture.state("activity_q", 8);
-    grh::setStateInitSpec(graph, state, {{grh::InitKind::Constant,"8'd17"}});
-    std::array<grh::ValueId,3> payloads;
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Constant,"8'd17"}});
+    std::array<::wolvrix::lib::core::ValueId,3> payloads;
     const std::array<std::string,3> names{"a", "b", "c"};
     for (unsigned i = 0; i < names.size(); ++i) {
         const auto data = fixture.input("activity_data_" + names[i], 8);
-        payloads[i] = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, data});
-        fixture.write(OperationKind::kRegisterWritePort,state,
+        payloads[i] = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, data});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,state,
             {i == 0 ? enableA : i == 1 ? one : enableC,payloads[i],i == 1 ? clockB : clockA});
     }
     graph.bindOutputPort("activity_q",fixture.read(state));
@@ -2007,10 +2009,10 @@ void testSmallSinkActivityCompetition() {
     std::vector<std::pair<std::string,std::string>> sites;
     for (unsigned i = 0; i < payloads.size(); ++i) {
         const auto& run = schedule.generalRuns[i];
-        require(run.orderedWriters.size() == 1 && sim::writerTarget(graph,run.orderedWriters.front()) == state,
+        require(run.orderedWriters.size() == 1 && ::wolvrix::lib::dialect::grhsim::writerTarget(graph,run.orderedWriters.front()) == state,
                 "Sink activity competition regression changed its shared target");
         const auto payload = graph.valueDef(payloads[i]);
-        require(graph.opKind(payload) == OperationKind::kAdd && owner(graph,payload) == run.partitionKey,
+        require(graph.opKind(payload) == ::wolvrix::lib::dialect::grh::op::add && owner(graph,payload) == run.partitionKey,
                 "Sink activity competition regression lost its private counted Add");
         sites.emplace_back(graph.symbolText(graph.operationSymbol(run.orderedWriters.front())),"writer-sample");
         sites.emplace_back(graph.symbolText(graph.operationSymbol(payload)),"operation");
@@ -2080,39 +2082,39 @@ void testSmallSinkActivityInterruptedFallback() {
     const auto clock = fixture.input("fallback_clock"), fireClock = fixture.input("fallback_fire_clock");
     const auto data = fixture.input("fallback_data",8), dummy = fixture.input("fallback_dummy");
     const auto one = fixture.constant(1,"1'b1"), mask = fixture.constant(8,"8'd90");
-    const auto published = fixture.compute(OperationKind::kXor,Fixture::type(8),{data,mask});
-    const auto imported = graph.createOperation(OperationKind::kDpicImport,graph.internSymbol("sink_activity_throw_once"));
+    const auto published = fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor,Fixture::type(8),{data,mask});
+    const auto imported = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport,graph.internSymbol("sink_activity_throw_once"));
     graph.setAttr(imported,"argsName",std::vector<std::string>{"published"});
     graph.setAttr(imported,"argsDirection",std::vector<std::string>{"input"});
     graph.setAttr(imported,"argsWidth",std::vector<int64_t>{8});
     graph.setAttr(imported,"argsSigned",std::vector<bool>{false});
     graph.setAttr(imported,"hasReturn",false);
-    const auto call = graph.createOperation(OperationKind::kDpicCall);
+    const auto call = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
     graph.setAttr(call,"targetImportSymbol",std::string("sink_activity_throw_once"));
     graph.addOperand(call,one); graph.addOperand(call,published);
-    const auto payload = fixture.compute(OperationKind::kAdd,Fixture::type(8),{published,published});
+    const auto payload = fixture.compute(::wolvrix::lib::dialect::grh::op::add,Fixture::type(8),{published,published});
     const auto peer = fixture.state("fallback_peer",8), fireState = fixture.state("fallback_fire",1);
-    grh::setStateInitSpec(graph,peer,{{grh::InitKind::Constant,"8'd17"}});
-    fixture.write(OperationKind::kRegisterWritePort,peer,{one,payload,clock});
-    const auto fireWriter = fixture.write(OperationKind::kRegisterWritePort,fireState,{one,dummy,fireClock});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph,peer,{{::wolvrix::lib::dialect::grh::InitKind::Constant,"8'd17"}});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,peer,{one,payload,clock});
+    const auto fireWriter = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,fireState,{one,dummy,fireClock});
     graph.bindOutputPort("fallback_peer",fixture.read(peer));
     graph.bindOutputPort("fallback_fire",fixture.read(fireState));
-    run(fixture.design,"grh-to-grhsim",fixture.session);
+    run(fixture.design,"grhsim-dialect-translate",fixture.session);
     // Fire used as payload must retain the original per-edge execution path.
     graph.replaceOperand(fireWriter,2,graph.opOperands(fireWriter)[0]);
     fixture.split();
-    run(fixture.design,"grhsim-partition-nonsink",fixture.session,{"-clone-shared=0"});
+    run(fixture.design,"partition-nonsink",fixture.session,{"-clone-shared=0"});
     for (const auto op : {graph.valueDef(one),graph.valueDef(mask),graph.valueDef(published),call}) {
         require(owner(graph,op).size()==4 && owner(graph,op)[1]=="nonsink",
                 "Interrupted sink activity fixture lost its publication source");
         graph.setAttr(op,sim::kPartition,Owner{"general","nonsink","sink_activity_throw_source","source"});
     }
-    run(fixture.design,"grhsim-partition-sink",fixture.session);
+    run(fixture.design,"partition-sink",fixture.session);
     const auto& schedule = sim::requireSinkSchedule(&fixture.session,graph);
     require(schedule.generalRuns.size()==2,"Interrupted sink activity fixture lost its two exact runs");
-    grh::OperationId peerWriter;
+    ::wolvrix::lib::core::OperationId peerWriter;
     for (const auto& run : schedule.generalRuns) for (const auto writer : run.orderedWriters)
-        if (sim::writerTarget(graph,writer)==peer) {
+        if (::wolvrix::lib::dialect::grhsim::writerTarget(graph,writer)==peer) {
             peerWriter=writer;
             require(owner(graph,graph.valueDef(payload))==run.partitionKey,
                     "Interrupted sink activity fixture lost its private counted Add");
@@ -2183,7 +2185,7 @@ for(unsigned epoch=0;epoch<3;++epoch) {
                     stats.find("\"publication_change_sources\": 2")!=std::string::npos,
                 "Interrupted sink activity regression lost its eligible peer or fire-as-data fallback");
         const auto functions = mappedRecords(readFile(directory/"code-map.json"),"functions");
-        const auto root = [&](grh::OperationId op) {
+        const auto root = [&](::wolvrix::lib::core::OperationId op) {
             const auto id="\"o"+std::to_string(op.index)+"\"";
             for (const auto& function : functions) if (function.find(id)!=std::string::npos) {
                 std::smatch match;
@@ -2199,7 +2201,7 @@ for(unsigned epoch=0;epoch<3;++epoch) {
         const auto guard = source.find("if (smallSinkPayloadBoundaryStore."+mappedValue(directory,published)+" != ");
         require(guard!=std::string::npos && source.substr(guard,source.find('}',guard)-guard).find("sinkDirty[")!=std::string::npos,
                 "Interrupted sink activity publication lost its immediate dirty route");
-        const std::array<std::pair<grh::OperationId,std::string>,3> requested{{
+        const std::array<std::pair<::wolvrix::lib::core::OperationId,std::string>,3> requested{{
             {peerWriter,"writer-sample"},{graph.valueDef(payload),"operation"},{fireWriter,"writer-sample"}}};
         const auto sites = mappedRecords(readFile(directory/"manifest.json"),"sites");
         std::string declaration="static const std::array<unsigned,3> fallbackSites{";
@@ -2239,8 +2241,8 @@ static auto batchCounts(GrhSIM_top& instance) {
 )CPP";
 }
 
-void bindBatchActivityCounters(const std::string& label, const grh::Graph& graph,
-                              const std::vector<std::pair<grh::OperationId,std::string>>& requested) {
+void bindBatchActivityCounters(const std::string& label, const ::wolvrix::lib::core::Graph& graph,
+                              const std::vector<std::pair<::wolvrix::lib::core::OperationId,std::string>>& requested) {
     const auto directory=artifact(label)/"model";
     const auto sites=mappedRecords(readFile(directory/"manifest.json"),"sites");
     std::string declaration="static const std::array<unsigned,"+std::to_string(requested.size())+"> batchSites{";
@@ -2261,7 +2263,7 @@ void bindBatchActivityCounters(const std::string& label, const grh::Graph& graph
     driver.replace(position,placeholder.size(),declaration); std::ofstream(path)<<driver;
 }
 
-std::string batchActivityRoot(const std::filesystem::path& directory, grh::OperationId op) {
+std::string batchActivityRoot(const std::filesystem::path& directory, ::wolvrix::lib::core::OperationId op) {
     const auto functions=mappedRecords(readFile(directory/"code-map.json"),"functions");
     const auto id="\"o"+std::to_string(op.index)+"\"";
     for(const auto& function : functions) if(function.find(id)!=std::string::npos) {
@@ -2366,25 +2368,25 @@ void testWriterDispatchFreshFireGroups() {
     const auto clockA = fixture.input("dispatch_clock_a"), clockB = fixture.input("dispatch_clock_b");
     const auto clockC = fixture.input("dispatch_clock_c");
     const auto raw = fixture.input("dispatch_raw"), gate = fixture.input("dispatch_gate");
-    const auto enable = fixture.compute(OperationKind::kAnd, Fixture::type(1), {raw, gate});
+    const auto enable = fixture.compute(::wolvrix::lib::dialect::grh::op::bitAnd, Fixture::type(1), {raw, gate});
     const auto data = fixture.input("dispatch_data", 8);
     const auto target = fixture.state("dispatch_q", 8), fallback = fixture.state("dispatch_fallback", 8);
-    graph.setOpKind(fallback, OperationKind::kLatch);
-    grh::setStateInitSpec(graph, target, {{grh::InitKind::Constant, "8'd17"}});
-    std::vector<grh::OperationId> writers;
+    graph.setOpKind(fallback, ::wolvrix::lib::dialect::grh::op::latch);
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, target, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "8'd17"}});
+    std::vector<::wolvrix::lib::core::OperationId> writers;
     for (unsigned i = 0; i < 97; ++i) {
         const auto offset = fixture.constant(8, "8'd" + std::to_string(i));
-        const auto payload = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, offset});
+        const auto payload = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, offset});
         if (i == 64)
-            writers.push_back(fixture.write(OperationKind::kLatchWritePort, fallback,
+            writers.push_back(fixture.write(::wolvrix::lib::dialect::grh::op::latchWritePort, fallback,
                 {enable, payload, fixture.constant(8, "8'hff")}));
         else
-            writers.push_back(fixture.write(OperationKind::kRegisterWritePort, target,
+            writers.push_back(fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, target,
                 {enable, payload, clockA, clockB}, {"posedge", "posedge"}));
     }
     graph.bindOutputPort("dispatch_q", fixture.read(target));
     graph.bindOutputPort("dispatch_fallback", fixture.read(fallback));
-    const auto imported = graph.createOperation(OperationKind::kDpicImport,
+    const auto imported = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport,
         graph.internSymbol("dispatch_hold_join_false"));
     graph.setAttr(imported, "argsName", std::vector<std::string>{"held"});
     graph.setAttr(imported, "argsDirection", std::vector<std::string>{"input"});
@@ -2392,29 +2394,29 @@ void testWriterDispatchFreshFireGroups() {
     graph.setAttr(imported, "argsSigned", std::vector<bool>{false});
     graph.setAttr(imported, "hasReturn", false);
     const auto one = fixture.constant(1, "1'b1");
-    const auto call = graph.createOperation(OperationKind::kDpicCall);
+    const auto call = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
     graph.setAttr(call, "targetImportSymbol", std::string("dispatch_hold_join_false"));
     graph.addOperand(call, one); graph.addOperand(call, one);
     const auto edgeCarrier = fixture.state("dispatch_edge_carrier", 1);
-    const auto carrierWriter = fixture.write(OperationKind::kRegisterWritePort, edgeCarrier, {one, one, clockC});
-    run(fixture.design, "grh-to-grhsim", fixture.session);
+    const auto carrierWriter = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, edgeCarrier, {one, one, clockC});
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
     const auto joined = graph.opOperands(writers.front())[0];
     const auto edgeArgs = graph.opOperands(graph.valueDef(joined));
-    require(graph.opKind(graph.valueDef(joined)) == OperationKind::kOr && edgeArgs.size() == 2,
+    require(graph.opKind(graph.valueDef(joined)) == ::wolvrix::lib::dialect::grh::op::bitOr && edgeArgs.size() == 2,
             "Dispatch fixture lost its two fresh edge leaves");
-    const std::array<grh::ValueId, 2> edges{edgeArgs[0], edgeArgs[1]};
+    const std::array<::wolvrix::lib::core::ValueId, 2> edges{edgeArgs[0], edgeArgs[1]};
     const auto edgeC = graph.opOperands(carrierWriter)[0];
     // The carrier only supplies a genuine EventEdge, and remains the last
     // singleton batch so a nonadjacent caller group cannot consume it.
-    const auto held = fixture.compute(OperationKind::kAssign, Fixture::type(1), {joined});
+    const auto held = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(1), {joined});
     graph.replaceOperand(call, 2, held);
     const auto zero = fixture.constant(1, "1'b0");
-    const auto fire = [&](grh::ValueId base, unsigned variant) {
+    const auto fire = [&](::wolvrix::lib::core::ValueId base, unsigned variant) {
         auto result = base;
         for (unsigned bit = 0; bit < 7; ++bit)
-            result = variant & (1u << bit) ? fixture.compute(OperationKind::kOr, Fixture::type(1), {zero, result}) :
-                fixture.compute(OperationKind::kOr, Fixture::type(1), {result, zero});
-        return fixture.compute(OperationKind::kAssign, Fixture::type(1), {result});
+            result = variant & (1u << bit) ? fixture.compute(::wolvrix::lib::dialect::grh::op::bitOr, Fixture::type(1), {zero, result}) :
+                fixture.compute(::wolvrix::lib::dialect::grh::op::bitOr, Fixture::type(1), {result, zero});
+        return fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(1), {result});
     };
     for (unsigned i = 0; i < writers.size(); ++i) {
         if (i == 64) continue;
@@ -2427,12 +2429,12 @@ void testWriterDispatchFreshFireGroups() {
     require(schedule.generalRuns.size() == writers.size() + 1,
             "Dispatch fixture lost its exact ordered writer runs");
     for (unsigned i = 0; i < writers.size(); ++i)
-        require(schedule.generalRuns[i].orderedWriters == std::vector<grh::OperationId>{writers[i]},
+        require(schedule.generalRuns[i].orderedWriters == std::vector<::wolvrix::lib::core::OperationId>{writers[i]},
                 "Dispatch fixture changed the A/other/A writer sequence");
     require(owner(graph, graph.valueDef(enable)).size() == 4 &&
                 owner(graph, graph.valueDef(held)).size() == 4,
             "Dispatch fixture lost its nonsink enable or held fire boundary");
-    std::vector<std::pair<grh::OperationId, std::string>> sites;
+    std::vector<std::pair<::wolvrix::lib::core::OperationId, std::string>> sites;
     for (unsigned i = 0; i < writers.size(); ++i)
         if (i != 64) sites.emplace_back(writers[i], "writer-sample");
     const std::string support = batchActivityCounterSupport(sites.size()) + R"CPP(
@@ -2529,45 +2531,45 @@ void testWriterDispatchNontrivialLocalFallback() {
     const auto selector = fixture.input("dispatch_string_select");
     const auto data = fixture.input("dispatch_string_data", 8);
     const auto target = fixture.state("dispatch_string_q", 8);
-    grh::setStateInitSpec(graph, target, {{grh::InitKind::Constant, "8'd17"}});
-    const grh::LogicalType stringType{grh::ValueType::String, 1, false, grh::LogicDomain::TwoState, {}};
-    std::vector<grh::OperationId> writers;
-    grh::ValueId stringMux;
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, target, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "8'd17"}});
+    const ::wolvrix::lib::core::LogicalType stringType{::wolvrix::lib::core::ValueType::String, 1, false, ::wolvrix::lib::core::LogicDomain::TwoState, {}};
+    std::vector<::wolvrix::lib::core::OperationId> writers;
+    ::wolvrix::lib::core::ValueId stringMux;
     for (unsigned i = 0; i < 80; ++i) {
-        grh::ValueId payload;
+        ::wolvrix::lib::core::ValueId payload;
         if (i == 40) {
-            const auto left = fixture.compute(OperationKind::kConstant, stringType, {});
-            const auto right = fixture.compute(OperationKind::kConstant, stringType, {});
+            const auto left = fixture.compute(::wolvrix::lib::dialect::grh::op::constant, stringType, {});
+            const auto right = fixture.compute(::wolvrix::lib::dialect::grh::op::constant, stringType, {});
             graph.setAttr(graph.valueDef(left), "constValue", std::string(64, 'a'));
             graph.setAttr(graph.valueDef(right), "constValue", std::string(64, 'b'));
-            stringMux = fixture.compute(OperationKind::kMux, stringType, {selector, left, right});
-            const auto equal = fixture.compute(OperationKind::kEq, Fixture::type(1), {stringMux, left});
-            payload = fixture.compute(OperationKind::kMux, Fixture::type(8),
+            stringMux = fixture.compute(::wolvrix::lib::dialect::grh::op::mux, stringType, {selector, left, right});
+            const auto equal = fixture.compute(::wolvrix::lib::dialect::grh::op::eq, Fixture::type(1), {stringMux, left});
+            payload = fixture.compute(::wolvrix::lib::dialect::grh::op::mux, Fixture::type(8),
                 {equal, fixture.constant(8, "8'd1"), fixture.constant(8, "8'd0")});
         } else {
             const auto offset = fixture.constant(8, "8'd" + std::to_string(i));
-            payload = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, offset});
+            payload = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, offset});
         }
-        writers.push_back(fixture.write(OperationKind::kRegisterWritePort, target,
+        writers.push_back(fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, target,
             {enable, payload, clockA, clockB}, {"posedge", "posedge"}));
     }
     graph.bindOutputPort("dispatch_string_q", fixture.read(target));
-    run(fixture.design, "grh-to-grhsim", fixture.session);
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
     const auto joined = graph.opOperands(writers.front())[0];
     const auto zero = fixture.constant(1, "1'b0");
     for (unsigned i = 0; i < writers.size(); ++i) {
         auto fire = joined;
         for (unsigned bit = 0; bit < 7; ++bit)
-            fire = i & (1u << bit) ? fixture.compute(OperationKind::kOr, Fixture::type(1), {zero, fire}) :
-                fixture.compute(OperationKind::kOr, Fixture::type(1), {fire, zero});
-        graph.replaceOperand(writers[i], 0, fixture.compute(OperationKind::kAssign, Fixture::type(1), {fire}));
+            fire = i & (1u << bit) ? fixture.compute(::wolvrix::lib::dialect::grh::op::bitOr, Fixture::type(1), {zero, fire}) :
+                fixture.compute(::wolvrix::lib::dialect::grh::op::bitOr, Fixture::type(1), {fire, zero});
+        graph.replaceOperand(writers[i], 0, fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(1), {fire}));
     }
     fixture.split(); fixture.partition();
     const auto& schedule = sim::requireSinkSchedule(&fixture.session, graph);
     require(schedule.generalRuns.size() == writers.size() &&
                 owner(graph, graph.valueDef(stringMux)) == schedule.generalRuns[40].partitionKey,
             "Nontrivial dispatch fixture lost its real private String local");
-    std::vector<std::pair<grh::OperationId, std::string>> sites;
+    std::vector<std::pair<::wolvrix::lib::core::OperationId, std::string>> sites;
     for (const auto writer : writers) sites.emplace_back(writer, "writer-sample");
     sites.emplace_back(graph.valueDef(stringMux), "operation");
     const std::string body = R"CPP(
@@ -2642,27 +2644,27 @@ void testScalarShadowChangeMasks() {
         return value;
     };
     const auto signedA = signedInput("scm_signed_a", 7), signedB = signedInput("scm_signed_b", 3);
-    const auto convertBits = [&](grh::ValueId source, const grh::LogicalType& target) {
+    const auto convertBits = [&](::wolvrix::lib::core::ValueId source, const ::wolvrix::lib::core::LogicalType& target) {
         const auto input = graph.valueLogicalType(source);
         if (input.width == target.width) return source;
-        const auto slice = [&](int32_t width, int64_t offset, const grh::LogicalType& type) {
-            const auto result = fixture.compute(OperationKind::kSliceStatic, type, {source});
+        const auto slice = [&](int32_t width, int64_t offset, const ::wolvrix::lib::core::LogicalType& type) {
+            const auto result = fixture.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, type, {source});
             graph.setAttr(graph.valueDef(result), "sliceStart", offset);
             graph.setAttr(graph.valueDef(result), "sliceEnd", offset + width - 1);
             return result;
         };
         if (input.width > target.width) return slice(target.width, 0, target);
         const auto padding = target.width - input.width;
-        grh::ValueId high;
+        ::wolvrix::lib::core::ValueId high;
         if (input.isSigned) {
             const auto sign = slice(1, input.width - 1, Fixture::type(1));
-            high = fixture.compute(OperationKind::kReplicate, Fixture::type(padding), {sign});
+            high = fixture.compute(::wolvrix::lib::dialect::grh::op::replicate, Fixture::type(padding), {sign});
             graph.setAttr(graph.valueDef(high), "rep", int64_t{padding});
         } else high = fixture.constant(padding, std::to_string(padding) + "'d0");
-        return fixture.compute(OperationKind::kConcat, target, {high, source});
+        return fixture.compute(::wolvrix::lib::dialect::grh::op::concat, target, {high, source});
     };
     const std::array<int32_t, 8> widths{1, 3, 7, 8, 17, 32, 63, 64};
-    std::vector<std::pair<grh::OperationId, std::string>> sites;
+    std::vector<std::pair<::wolvrix::lib::core::OperationId, std::string>> sites;
     std::string checks;
     std::size_t index = 0;
     for (const bool isSigned : {false, true}) for (const auto width : widths) {
@@ -2670,8 +2672,8 @@ void testScalarShadowChangeMasks() {
         const auto state = fixture.state("scm_state_" + suffix, width);
         auto type = Fixture::type(width);
         type.isSigned = isSigned;
-        grh::setStateLogicalType(graph, state, type);
-        grh::setStateInitSpec(graph, state, {{grh::InitKind::Constant, std::to_string(width) + "'d1"}});
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, state, type);
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Constant, std::to_string(width) + "'d1"}});
         // Slice truncates; sign-bit replication plus concat extends. Assign
         // is an equal-width view and is deliberately not used for conversion.
         const auto payloadA = convertBits(isSigned ? signedA : dataA, type);
@@ -2679,17 +2681,17 @@ void testScalarShadowChangeMasks() {
         const auto current = fixture.read(state);
         require(graph.valueLogicalType(current) == type,
                 "Scalar shadow change fixture lost the signed current-read type");
-        const auto payloadC = fixture.compute(OperationKind::kMux, type, {restore, current, payloadB});
+        const auto payloadC = fixture.compute(::wolvrix::lib::dialect::grh::op::mux, type, {restore, current, payloadB});
         const auto writeMask = convertBits(mask, Fixture::type(width));
-        const auto writerA = fixture.write(OperationKind::kRegisterWritePort, state, {enableA, payloadA, clockA});
-        const auto writerB = fixture.write(OperationKind::kRegisterWritePort, state, {enableB, payloadB, clockB});
-        const auto writerC = fixture.write(OperationKind::kRegisterWriteMaskPort, state, {enableC, payloadC, writeMask, clockA});
+        const auto writerA = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {enableA, payloadA, clockA});
+        const auto writerB = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {enableB, payloadB, clockB});
+        const auto writerC = fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteMaskPort, state, {enableC, payloadC, writeMask, clockA});
         for (const auto writer : {writerA, writerB, writerC}) sites.emplace_back(writer, "writer-sample");
         graph.bindOutputPort("scm_q_" + suffix, fixture.read(state));
         checks += "assert(scmBits(static_cast<std::uint64_t>(instance.scm_q_" + suffix + ")," +
             std::to_string(width) + ")==expected[" + std::to_string(index++) + "]);\n";
     }
-    run(fixture.design, "grh-to-grhsim", fixture.session);
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
     fixture.split();
     fixture.partition();
     const std::string support = batchActivityCounterSupport(sites.size()) + R"CPP(
@@ -2803,28 +2805,28 @@ void testSinkActivityBatchCompetition() {
     Fixture fixture; auto& graph=fixture.graph;
     const auto clock=fixture.input("batch_clock");
     const auto state=fixture.state("batch_q",8);
-    grh::setStateInitSpec(graph,state,{{grh::InitKind::Constant,"8'd17"}});
-    std::vector<grh::ValueId> payloads;
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph,state,{{::wolvrix::lib::dialect::grh::InitKind::Constant,"8'd17"}});
+    std::vector<::wolvrix::lib::core::ValueId> payloads;
     for(unsigned i=0;i<130;++i) {
         const auto data=fixture.input("batch_data_"+std::to_string(i),8);
-        const auto payload=fixture.compute(OperationKind::kAdd,Fixture::type(8),{data,data});
+        const auto payload=fixture.compute(::wolvrix::lib::dialect::grh::op::add,Fixture::type(8),{data,data});
         payloads.push_back(payload);
-        fixture.write(OperationKind::kRegisterWritePort,state,{fixture.constant(1,"1'b1"),payload,clock});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,state,{fixture.constant(1,"1'b1"),payload,clock});
     }
     graph.bindOutputPort("batch_q",fixture.read(state));
     // Keep each true enable private so init is the only initial dirty source.
-    run(fixture.design,"grh-to-grhsim",fixture.session); fixture.split(); fixture.partition();
+    run(fixture.design,"grhsim-dialect-translate",fixture.session); fixture.split(); fixture.partition();
     const auto& schedule=sim::requireSinkSchedule(&fixture.session,graph);
     require(schedule.generalRuns.size()==130,"Batch competition lost its exact priority runs");
-    std::vector<grh::OperationId> writers;
-    std::vector<std::pair<grh::OperationId,std::string>> sites;
+    std::vector<::wolvrix::lib::core::OperationId> writers;
+    std::vector<std::pair<::wolvrix::lib::core::OperationId,std::string>> sites;
     for(unsigned i=0;i<130;++i) {
         const auto& run=schedule.generalRuns[i];
-        require(run.orderedWriters.size()==1 && sim::writerTarget(graph,run.orderedWriters.front())==state,
+        require(run.orderedWriters.size()==1 && ::wolvrix::lib::dialect::grhsim::writerTarget(graph,run.orderedWriters.front())==state,
                 "Batch competition lost ordered writes to one target");
         const auto writer=run.orderedWriters.front(); writers.push_back(writer);
         const auto payload=graph.valueDef(graph.opOperands(writer)[2]);
-        require(graph.opKind(payload)==OperationKind::kAdd && owner(graph,payload)==run.partitionKey,
+        require(graph.opKind(payload)==::wolvrix::lib::dialect::grh::op::add && owner(graph,payload)==run.partitionKey,
                 "Batch competition lost its private counted payload");
         sites.emplace_back(writer,"writer-sample"); sites.emplace_back(payload,"operation");
     }
@@ -2883,40 +2885,40 @@ void testNonsinkClockIsolation() {
         Fixture fixture; auto& graph = fixture.graph;
         const auto clockA = fixture.input("cold_clock_a"), clockB = fixture.input("cold_clock_b");
         const auto enable = fixture.input("cold_enable"), data = fixture.input("cold_data", 8);
-        const auto payload = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, data});
-        const auto inverted = fixture.compute(OperationKind::kLogicNot, Fixture::type(1), {clockA});
-        const auto call = [&](const std::string& name, grh::ValueId clock) {
-            const auto imported = graph.createOperation(OperationKind::kDpicImport, graph.internSymbol(name));
+        const auto payload = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, data});
+        const auto inverted = fixture.compute(::wolvrix::lib::dialect::grh::op::logicNot, Fixture::type(1), {clockA});
+        const auto call = [&](const std::string& name, ::wolvrix::lib::core::ValueId clock) {
+            const auto imported = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, graph.internSymbol(name));
             graph.setAttr(imported, "argsName", std::vector<std::string>{"data", "inverted"});
             graph.setAttr(imported, "argsDirection", std::vector<std::string>{"input", "input"});
             graph.setAttr(imported, "argsWidth", std::vector<int64_t>{8, 1});
             graph.setAttr(imported, "argsSigned", std::vector<bool>{false, false});
             graph.setAttr(imported, "hasReturn", false);
-            const auto op = graph.createOperation(OperationKind::kDpicCall);
+            const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
             graph.setAttr(op, "targetImportSymbol", name);
             graph.setAttr(op, "eventEdge", std::vector<std::string>{"posedge"});
             for (const auto value : {enable, payload, inverted, clock}) graph.addOperand(op, value);
             return op;
         };
         const auto first = call("cold_capture_a", clockA), second = call("cold_capture_b", clockB);
-        run(fixture.design, "grh-to-grhsim", fixture.session);
+        run(fixture.design, "grhsim-dialect-translate", fixture.session);
         const auto fireA = graph.opOperands(first)[0], fireB = graph.opOperands(second)[0];
-        const auto joined = fixture.compute(OperationKind::kOr, Fixture::type(1), {fireA, fireB});
-        const auto alias = fixture.compute(OperationKind::kAssign, Fixture::type(1), {joined});
+        const auto joined = fixture.compute(::wolvrix::lib::dialect::grh::op::bitOr, Fixture::type(1), {fireA, fireB});
+        const auto alias = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(1), {joined});
         graph.replaceOperand(first, 0, alias); graph.replaceOperand(second, 0, alias);
         graph.setAttr(first, "grhsim.effectOrder", int64_t{0});
         graph.setAttr(second, "grhsim.effectOrder", int64_t{1});
         fixture.split();
-        run(fixture.design, "grhsim-partition-nonsink", fixture.session,
+        run(fixture.design, "partition-nonsink", fixture.session,
             {"-max-supernode-nodes=" + std::to_string(nodes), "-clone-shared=" + std::to_string(clone)});
-        run(fixture.design, "grhsim-partition-sink", fixture.session);
+        run(fixture.design, "partition-sink", fixture.session);
         const auto dataOwner = owner(graph, graph.valueDef(payload)), firstOwner = owner(graph, first),
             secondOwner = owner(graph, second), invertedOwner = owner(graph, graph.valueDef(inverted));
         require(dataOwner.size() == 4 && firstOwner.size() == 4 && secondOwner.size() == 4 && invertedOwner.size() == 4 &&
                     dataOwner[2] != firstOwner[2] && dataOwner[2] != secondOwner[2] && dataOwner[2] != invertedOwner[2],
                 "Clock activity still shares an owner with unrelated data");
         unsigned adds = 0;
-        for (const auto op : graph.operations()) adds += graph.opKind(op) == OperationKind::kAdd;
+        for (const auto op : graph.operations()) adds += graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::add;
         require(adds == 1, "Cold data was cloned into a clock owner");
         if (nodes == 1 && !clone) require(owner(graph, first)[2] != owner(graph, second)[2] &&
                     owner(graph, first)[2] != owner(graph, graph.valueDef(alias))[2],
@@ -2976,35 +2978,35 @@ void testSinkActivityJoinedFire() {
     const auto clockA = fixture.input("joined_clock_a"), clockB = fixture.input("joined_clock_b");
     const auto enable = fixture.input("joined_enable"), data = fixture.input("joined_data", 8);
     const auto one = fixture.constant(1, "1'b1");
-    const auto payload = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, data});
+    const auto payload = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, data});
     const auto state = fixture.state("joined_q", 8), peer = fixture.state("joined_peer", 8);
-    grh::setStateInitSpec(graph, state, {{grh::InitKind::Constant, "8'd17"}});
-    const auto writer = fixture.write(OperationKind::kRegisterWritePort, state,
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "8'd17"}});
+    const auto writer = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state,
         {enable, payload, clockA, clockB}, {"posedge", "posedge"});
-    const auto peerWriter = fixture.write(OperationKind::kRegisterWritePort, peer,
+    const auto peerWriter = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, peer,
         {enable, data, clockA, clockB}, {"posedge", "posedge"});
-    const auto imported = graph.createOperation(OperationKind::kDpicImport,
+    const auto imported = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport,
         graph.internSymbol("activity_hold_join_false"));
     graph.setAttr(imported, "argsName", std::vector<std::string>{"fire"});
     graph.setAttr(imported, "argsDirection", std::vector<std::string>{"input"});
     graph.setAttr(imported, "argsWidth", std::vector<int64_t>{1});
     graph.setAttr(imported, "argsSigned", std::vector<bool>{false});
     graph.setAttr(imported, "hasReturn", false);
-    const auto call = graph.createOperation(OperationKind::kDpicCall);
+    const auto call = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
     graph.setAttr(call, "targetImportSymbol", std::string("activity_hold_join_false"));
     graph.addOperand(call, one); graph.addOperand(call, enable);
     graph.bindOutputPort("joined_q", fixture.read(state));
-    run(fixture.design, "grh-to-grhsim", fixture.session);
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
     const auto joined = graph.opOperands(writer)[0];
-    require(graph.opKind(graph.valueDef(joined)) == OperationKind::kOr,
+    require(graph.opKind(graph.valueDef(joined)) == ::wolvrix::lib::dialect::grh::op::bitOr,
             "Joined activity fixture lost its two EventEdge leaves");
-    const auto alias = fixture.compute(OperationKind::kAssign, Fixture::type(1), {joined});
+    const auto alias = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(1), {joined});
     graph.replaceOperand(writer, 0, alias); graph.replaceOperand(peerWriter, 0, alias);
     graph.replaceOperand(call, 2, alias);
     fixture.split(); fixture.partition();
     require(owner(graph, graph.valueDef(alias)).size() == 4 && owner(graph, graph.valueDef(alias))[1] == "nonsink",
             "Joined activity fixture lost its held shared Assign snapshot");
-    const std::vector<std::pair<grh::OperationId, std::string>> sites{
+    const std::vector<std::pair<::wolvrix::lib::core::OperationId, std::string>> sites{
         {writer, "writer-sample"}, {graph.valueDef(payload), "operation"}};
     const std::string support = batchActivityCounterSupport(sites.size()) + R"CPP(
 static GrhSIM_top* joinedInstance;
@@ -3069,21 +3071,21 @@ void testSinkActivityJoinedCompetition() {
     Fixture fixture; auto& graph = fixture.graph;
     const auto clockA = fixture.input("joined_comp_clock_a"), clockB = fixture.input("joined_comp_clock_b");
     const auto target = fixture.state("joined_comp_q", 8);
-    grh::setStateInitSpec(graph, target, {{grh::InitKind::Constant, "8'd17"}});
-    std::array<grh::ValueId, 3> payloads;
-    std::array<grh::OperationId, 3> writers;
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, target, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "8'd17"}});
+    std::array<::wolvrix::lib::core::ValueId, 3> payloads;
+    std::array<::wolvrix::lib::core::OperationId, 3> writers;
     const std::array<std::string, 3> names{"a", "b", "c"};
     for (unsigned i = 0; i < names.size(); ++i) {
         const auto enable = fixture.input("joined_comp_enable_" + names[i]);
         const auto data = fixture.input("joined_comp_data_" + names[i], 8);
-        payloads[i] = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, data});
-        writers[i] = fixture.write(OperationKind::kRegisterWritePort, target,
+        payloads[i] = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, data});
+        writers[i] = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, target,
             {enable, payloads[i], clockA, clockB}, {"posedge", "posedge"});
     }
     graph.bindOutputPort("joined_comp_q", fixture.read(target));
-    run(fixture.design, "grh-to-grhsim", fixture.session);
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
     const auto joined = graph.opOperands(writers[0])[0];
-    const auto alias = fixture.compute(OperationKind::kAssign, Fixture::type(1), {joined});
+    const auto alias = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(1), {joined});
     for (const auto writer : writers) graph.replaceOperand(writer, 0, alias);
     fixture.split(); fixture.partition();
     const auto& schedule = sim::requireSinkSchedule(&fixture.session, graph);
@@ -3138,30 +3140,30 @@ void testSinkActivityCurrentReads() {
     const auto source = fixture.state("current_source", 1024, {128});
     const auto mode = fixture.state("current_mode", 8), target = fixture.state("current_q", 8);
     const auto feedback = fixture.state("current_feedback", 8);
-    grh::setStateInitSpec(graph, source, {{grh::InitKind::Fill, "8'd7"}});
-    grh::setStateInitSpec(graph, mode, {{grh::InitKind::Constant, "8'd1"}});
-    grh::setStateInitSpec(graph, target, {{grh::InitKind::Constant, "8'd17"}});
-    fixture.write(OperationKind::kRegisterWriteArrayPort, source, {writeEnable, writeIndex, writeData, writeClock});
-    fixture.write(OperationKind::kRegisterWritePort, mode, {modeEnable, modeData, writeClock});
-    fixture.write(OperationKind::kRegisterWritePort, mode, {modeCancel, fixture.constant(8, "8'd0"), writeClock});
-    fixture.write(OperationKind::kRegisterWritePort, mode, {modeCancel, modeData, writeClock});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, source, {{::wolvrix::lib::dialect::grh::InitKind::Fill, "8'd7"}});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, mode, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "8'd1"}});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, target, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "8'd17"}});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, source, {writeEnable, writeIndex, writeData, writeClock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, mode, {modeEnable, modeData, writeClock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, mode, {modeCancel, fixture.constant(8, "8'd0"), writeClock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, mode, {modeCancel, modeData, writeClock});
     const auto modeRead = fixture.read(mode);
-    const auto localEnable = fixture.compute(OperationKind::kSliceStatic, Fixture::type(1), {modeRead});
+    const auto localEnable = fixture.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, Fixture::type(1), {modeRead});
     graph.setAttr(graph.valueDef(localEnable), "sliceStart", int64_t{0});
     graph.setAttr(graph.valueDef(localEnable), "sliceEnd", int64_t{0});
-    const auto offset = fixture.compute(OperationKind::kLShr, Fixture::type(8), {modeRead, one});
-    const auto index = fixture.compute(OperationKind::kAdd, Fixture::type(8), {readIndex, offset});
+    const auto offset = fixture.compute(::wolvrix::lib::dialect::grh::op::lShr, Fixture::type(8), {modeRead, one});
+    const auto index = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {readIndex, offset});
     const auto read = fixture.read(source, {index});
-    const auto payload = fixture.compute(OperationKind::kAdd, Fixture::type(8), {read, fixture.constant(8, "8'd0")});
-    const auto writer = fixture.write(OperationKind::kRegisterWritePort, target, {localEnable, payload, readClock});
-    const auto increment = fixture.compute(OperationKind::kAdd, Fixture::type(8), {fixture.read(feedback), one});
-    fixture.write(OperationKind::kRegisterWritePort, feedback, {selfEnable, increment, selfClock});
+    const auto payload = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {read, fixture.constant(8, "8'd0")});
+    const auto writer = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, target, {localEnable, payload, readClock});
+    const auto increment = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {fixture.read(feedback), one});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, feedback, {selfEnable, increment, selfClock});
     graph.bindOutputPort("current_q", fixture.read(target));
     graph.bindOutputPort("current_feedback", fixture.read(feedback));
-    run(fixture.design, "grh-to-grhsim", fixture.session); fixture.split(); fixture.partition();
+    run(fixture.design, "grhsim-dialect-translate", fixture.session); fixture.split(); fixture.partition();
     require(owner(graph, graph.valueDef(read)).size() == 3 && owner(graph, graph.valueDef(read))[1] == "small-sink",
             "Current-read activity lost its private large source read");
-    const std::vector<std::pair<grh::OperationId, std::string>> sites{
+    const std::vector<std::pair<::wolvrix::lib::core::OperationId, std::string>> sites{
         {writer, "writer-sample"}, {graph.valueDef(payload), "operation"}};
     const std::string body = R"CPP(
 const auto evaluate = [&](GrhSIM_top& instance,unsigned clocks,unsigned work,unsigned value) {
@@ -3240,14 +3242,14 @@ void testSinkActivityLargeCurrentInterrupted() {
     const auto dataB = fixture.input("partial_data_b", 8), one = fixture.constant(1, "1'b1");
     const auto zero = fixture.constant(8, "8'd0"), first = fixture.constant(8, "8'd1");
     const auto source = fixture.state("partial_source", 1024, {128}), target = fixture.state("partial_q", 8);
-    fixture.write(OperationKind::kRegisterWriteArrayPort, source, {enable, zero, dataA, writeClock});
-    fixture.write(OperationKind::kRegisterWriteArrayPort, source, {enable, first, dataB, writeClock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, source, {enable, zero, dataA, writeClock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, source, {enable, first, dataB, writeClock});
     const auto payload = fixture.read(source, {zero});
-    const auto writer = fixture.write(OperationKind::kRegisterWritePort, target, {one, payload, readClock});
+    const auto writer = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, target, {one, payload, readClock});
     graph.bindOutputPort("partial_q", fixture.read(target));
     graph.bindOutputPort("partial_tail", fixture.read(source, {first}));
-    run(fixture.design, "grh-to-grhsim", fixture.session); fixture.split(); fixture.partition();
-    const std::vector<std::pair<grh::OperationId, std::string>> sites{
+    run(fixture.design, "grhsim-dialect-translate", fixture.session); fixture.split(); fixture.partition();
+    const std::vector<std::pair<::wolvrix::lib::core::OperationId, std::string>> sites{
         {writer, "writer-sample"}, {graph.valueDef(payload), "operation"}};
     const std::string support = R"CPP(
 #include <cstdlib>
@@ -3310,16 +3312,16 @@ void testSinkActivityWholeCurrentWrites() {
     const auto one = fixture.constant(1, "1'b1"), zero = fixture.constant(8, "8'd0");
     const auto fill = fixture.constant(1024, "1024'h" + std::string(256, 'd'), {128});
     const auto source = fixture.state("whole_source", 1024, {128}), target = fixture.state("whole_q", 8);
-    grh::setStateInitSpec(graph, source, {{grh::InitKind::Fill, "8'd3"}});
-    grh::setStateInitSpec(graph, target, {{grh::InitKind::Constant, "8'd17"}});
-    fixture.write(OperationKind::kRegisterWritePort, source, {enable, data, writeClock});
-    fixture.write(OperationKind::kRegisterWritePort, source, {cancel, fill, writeClock});
-    fixture.write(OperationKind::kRegisterWritePort, source, {cancel, data, writeClock});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, source, {{::wolvrix::lib::dialect::grh::InitKind::Fill, "8'd3"}});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, target, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "8'd17"}});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, source, {enable, data, writeClock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, source, {cancel, fill, writeClock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, source, {cancel, data, writeClock});
     const auto payload = fixture.read(source, {zero});
-    const auto writer = fixture.write(OperationKind::kRegisterWritePort, target, {one, payload, readClock});
+    const auto writer = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, target, {one, payload, readClock});
     graph.bindOutputPort("whole_q", fixture.read(target));
-    run(fixture.design, "grh-to-grhsim", fixture.session); fixture.split(); fixture.partition();
-    const std::vector<std::pair<grh::OperationId, std::string>> sites{
+    run(fixture.design, "grhsim-dialect-translate", fixture.session); fixture.split(); fixture.partition();
+    const std::vector<std::pair<::wolvrix::lib::core::OperationId, std::string>> sites{
         {writer, "writer-sample"}, {graph.valueDef(payload), "operation"}};
     const std::string body = R"CPP(
 model.init();
@@ -3360,35 +3362,35 @@ evaluate(0,0,9); evaluate(1,0,9);
 
 void testSinkActivityBatchMasksAndFallback() {
     Fixture fixture; auto& graph=fixture.graph;
-    std::vector<grh::ValueId> clocks;
-    std::vector<grh::OperationId> states;
+    std::vector<::wolvrix::lib::core::ValueId> clocks;
+    std::vector<::wolvrix::lib::core::OperationId> states;
     for(unsigned i=0;i<34;++i) clocks.push_back(fixture.input("batch_clock_"+std::to_string(i)));
     for(unsigned i=0;i<33;++i) {
         const auto data=fixture.input("batch_data_"+std::to_string(i),8);
-        const auto payload=fixture.compute(OperationKind::kAdd,Fixture::type(8),{data,data});
+        const auto payload=fixture.compute(::wolvrix::lib::dialect::grh::op::add,Fixture::type(8),{data,data});
         const auto state=fixture.state("batch_q_"+std::to_string(i),8); states.push_back(state);
-        grh::setStateInitSpec(graph,state,{{grh::InitKind::Constant,"8'd"+std::to_string(i+17)}});
-        fixture.write(OperationKind::kRegisterWritePort,state,{fixture.constant(1,"1'b1"),payload,clocks[i]});
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(graph,state,{{::wolvrix::lib::dialect::grh::InitKind::Constant,"8'd"+std::to_string(i+17)}});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,state,{fixture.constant(1,"1'b1"),payload,clocks[i]});
         graph.bindOutputPort("batch_q_"+std::to_string(i),fixture.read(state));
     }
     const auto fallback=fixture.state("batch_fallback",1);
-    const auto fallbackWriter=fixture.write(OperationKind::kRegisterWritePort,fallback,
+    const auto fallbackWriter=fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,fallback,
         {fixture.constant(1,"1'b1"),fixture.input("batch_unused"),clocks.back()});
     graph.bindOutputPort("batch_fallback",fixture.read(fallback));
-    run(fixture.design,"grh-to-grhsim",fixture.session);
+    run(fixture.design,"grhsim-dialect-translate",fixture.session);
     graph.replaceOperand(fallbackWriter,2,graph.opOperands(fallbackWriter)[0]);
     fixture.split(); fixture.partition();
     const auto& schedule=sim::requireSinkSchedule(&fixture.session,graph);
     require(schedule.generalRuns.size()==34,"Batch masks lost their distinct fire runs");
-    std::vector<grh::OperationId> writers;
-    std::vector<std::pair<grh::OperationId,std::string>> sites;
+    std::vector<::wolvrix::lib::core::OperationId> writers;
+    std::vector<std::pair<::wolvrix::lib::core::OperationId,std::string>> sites;
     for(unsigned i=0;i<33;++i) {
         const auto& run=schedule.generalRuns[i];
-        require(run.orderedWriters.size()==1 && sim::writerTarget(graph,run.orderedWriters.front())==states[i],
+        require(run.orderedWriters.size()==1 && ::wolvrix::lib::dialect::grhsim::writerTarget(graph,run.orderedWriters.front())==states[i],
                 "Batch masks changed original run positions");
         const auto writer=run.orderedWriters.front(); writers.push_back(writer);
         const auto payload=graph.valueDef(graph.opOperands(writer)[2]);
-        require(graph.opKind(payload)==OperationKind::kAdd && owner(graph,payload)==run.partitionKey,
+        require(graph.opKind(payload)==::wolvrix::lib::dialect::grh::op::add && owner(graph,payload)==run.partitionKey,
                 "Batch masks lost their private counted payload");
         sites.emplace_back(writer,"writer-sample"); sites.emplace_back(payload,"operation");
     }
@@ -3468,16 +3470,16 @@ void testSparsePhaseDispatch() {
     const auto one = fixture.constant(1, "1'b1"), zero = fixture.constant(1, "1'b0");
     const auto three = fixture.constant(8, "8'd3"), seven = fixture.constant(8, "8'd7");
     const auto priorityMask = fixture.constant(8, "8'hf0");
-    const auto dataB = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, three});
-    const auto dataLastA = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, seven});
-    const auto packedStates = graph.createOperation(OperationKind::kArrayCreate);
-    std::vector<grh::OperationId> states;
+    const auto dataB = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, three});
+    const auto dataLastA = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, seven});
+    const auto packedStates = graph.createOperation(::wolvrix::lib::dialect::grh::op::arrayCreate);
+    std::vector<::wolvrix::lib::core::OperationId> states;
     for (unsigned i = 0; i < 145; ++i) {
         const auto state = fixture.state("sparse" + std::to_string(i), 8);
         states.push_back(state);
         // Distinct initial values keep 145 independent current/next fields.
-        grh::setStateInitSpec(graph, state, {{grh::InitKind::Constant, "8'd" + std::to_string(i + 1)}});
-        fixture.write(OperationKind::kRegisterWritePort, state,
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "8'd" + std::to_string(i + 1)}});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state,
             {i < 128 ? bulk : tail, data, i % 2 ? clockB : clockA});
         graph.addOperand(packedStates, fixture.read(state));
     }
@@ -3488,51 +3490,51 @@ void testSparsePhaseDispatch() {
     const auto localState = fixture.state("local_enable", 8);
     const auto mixedState = fixture.state("mixed_fire", 8);
     const auto priority = fixture.state("priority", 8);
-    const auto localEnable = fixture.compute(OperationKind::kAnd, Fixture::type(1),
-        {enableA, fixture.compute(OperationKind::kNot, Fixture::type(1), {bulk})});
-    fixture.write(OperationKind::kRegisterWritePort, constantOn, {one, data, clockB});
-    fixture.write(OperationKind::kRegisterWritePort, constantOff, {zero, data, clockB});
-    fixture.write(OperationKind::kRegisterWritePort, localState, {localEnable, dataB, clockA});
-    fixture.write(OperationKind::kRegisterWritePort, mixedState, {enableB, dataLastA, clockA, clockB},
+    const auto localEnable = fixture.compute(::wolvrix::lib::dialect::grh::op::bitAnd, Fixture::type(1),
+        {enableA, fixture.compute(::wolvrix::lib::dialect::grh::op::bitNot, Fixture::type(1), {bulk})});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, constantOn, {one, data, clockB});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, constantOff, {zero, data, clockB});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, localState, {localEnable, dataB, clockA});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, mixedState, {enableB, dataLastA, clockA, clockB},
         {"posedge", "negedge"});
     // Preserve A/B/A priority when enabled runs are skipped or grouped.
-    fixture.write(OperationKind::kRegisterWritePort, priority, {enableA, data, clockA});
-    fixture.write(OperationKind::kRegisterWritePort, priority, {enableB, dataB, clockA});
-    fixture.write(OperationKind::kRegisterWriteMaskPort, priority, {enableA, dataLastA, priorityMask, clockA});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, priority, {enableA, data, clockA});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, priority, {enableB, dataB, clockA});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteMaskPort, priority, {enableA, dataLastA, priorityMask, clockA});
     const auto gate = fixture.state("derived_gate", 1);
     const auto derived = fixture.state("derived_sink", 8);
     const auto gateRead = fixture.read(gate);
-    fixture.write(OperationKind::kRegisterWritePort, gate, {gateEnable, gateData, clockA});
-    const auto derivedData = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, fixture.read(states.front())});
-    fixture.write(OperationKind::kRegisterWritePort, derived, {one, derivedData, gateRead});
-    for (const auto& [name, state] : std::vector<std::pair<std::string, grh::OperationId>>{
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, gate, {gateEnable, gateData, clockA});
+    const auto derivedData = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, fixture.read(states.front())});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, derived, {one, derivedData, gateRead});
+    for (const auto& [name, state] : std::vector<std::pair<std::string, ::wolvrix::lib::core::OperationId>>{
             {"constant_on", constantOn}, {"constant_off", constantOff}, {"local", localState},
             {"mixed", mixedState}, {"priority", priority}, {"gate", gate}, {"derived", derived}})
         graph.bindOutputPort(name, fixture.read(state));
     const auto memoryA = fixture.state("memory_a", 128, {16});
     const auto memoryB = fixture.state("memory_b", 128, {16});
     const auto memoryPriority = fixture.state("memory_priority", 128, {16});
-    grh::setStateInitSpec(graph, memoryA, {{grh::InitKind::Fill, "8'd17"}});
-    grh::setStateInitSpec(graph, memoryB, {{grh::InitKind::Fill, "8'd33"}});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, memoryA, {{::wolvrix::lib::dialect::grh::InitKind::Fill, "8'd17"}});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, memoryB, {{::wolvrix::lib::dialect::grh::InitKind::Fill, "8'd33"}});
     // Both payloads must be captured before either large state is committed.
-    fixture.write(OperationKind::kRegisterWriteArrayPort, memoryA,
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, memoryA,
         {enableA, address, fixture.read(memoryB, {address}), clockA});
-    fixture.write(OperationKind::kRegisterWriteArrayPort, memoryB,
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, memoryB,
         {enableB, address, fixture.read(memoryA, {address}), clockA});
-    fixture.write(OperationKind::kRegisterWriteArrayPort, memoryPriority, {enableA, address, data, clockA});
-    fixture.write(OperationKind::kRegisterWriteArrayPort, memoryPriority, {enableB, address, dataB, clockA});
-    fixture.write(OperationKind::kRegisterWriteArrayMaskPort, memoryPriority,
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, memoryPriority, {enableA, address, data, clockA});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, memoryPriority, {enableB, address, dataB, clockA});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort, memoryPriority,
         {enableA, address, dataLastA, priorityMask, clockA});
-    fixture.write(OperationKind::kRegisterWriteArrayPort, memoryPriority, {tail, address, derivedData, gateRead});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, memoryPriority, {tail, address, derivedData, gateRead});
     graph.bindOutputPort("memory_a", fixture.read(memoryA));
     graph.bindOutputPort("memory_b", fixture.read(memoryB));
     graph.bindOutputPort("memory_priority", fixture.read(memoryPriority));
     fixture.convert(); const auto reference = fixture.design.clone();
-    run(fixture.design, "grhsim-split-event-and-output", fixture.session);
-    run(fixture.design, "grhsim-split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=8"});
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session,
+    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=8"});
+    run(fixture.design, "partition-nonsink", fixture.session,
         {"-max-supernode-nodes=4"});
-    run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=0"});
+    run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=0"});
     const auto localOwner = owner(graph, graph.valueDef(localEnable));
     require(localOwner.size() > 1 && localOwner[1] == "small-sink",
         "Sparse dispatch regression lost its sink-local enable cone");
@@ -3607,19 +3609,19 @@ void testSinkRunCommonEnableFactors() {
     const auto factorIndexC = fixture.input("factor_index_c", 5);
     const auto one = fixture.constant(1, "1'b1"), mask = fixture.constant(8, "8'hf0");
     const auto three = fixture.constant(8, "8'd3"), seven = fixture.constant(8, "8'd7");
-    const auto dataB = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, three});
-    const auto dataLastA = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, seven});
-    std::vector<grh::ValueId> localEnables;
-    const auto enable = [&](grh::ValueId index) {
-        const auto selected = fixture.compute(OperationKind::kSliceDynamic, Fixture::type(1), {bits, index});
-        const auto result = fixture.compute(OperationKind::kAnd, Fixture::type(1), {gate, selected});
+    const auto dataB = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, three});
+    const auto dataLastA = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, seven});
+    std::vector<::wolvrix::lib::core::ValueId> localEnables;
+    const auto enable = [&](::wolvrix::lib::core::ValueId index) {
+        const auto selected = fixture.compute(::wolvrix::lib::dialect::grh::op::sliceDynamic, Fixture::type(1), {bits, index});
+        const auto result = fixture.compute(::wolvrix::lib::dialect::grh::op::bitAnd, Fixture::type(1), {gate, selected});
         localEnables.push_back(result);
         return result;
     };
     for (unsigned i = 0; i < 3; ++i) {
         const auto state = fixture.state("factor" + std::to_string(i), 8);
-        grh::setStateInitSpec(graph, state, {{grh::InitKind::Constant, "8'd" + std::to_string(i + 1)}});
-        fixture.write(OperationKind::kRegisterWritePort, state,
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "8'd" + std::to_string(i + 1)}});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state,
             {enable(i == 0 ? factorIndexA : i == 1 ? factorIndexB : factorIndexC), data, clockA});
         graph.bindOutputPort("factor" + std::to_string(i), fixture.read(state));
     }
@@ -3629,32 +3631,32 @@ void testSinkRunCommonEnableFactors() {
     // Shared A belongs in nonsink; only the first three private enables
     // above are used to prove the common-factor extraction structure.
     localEnables.resize(3);
-    fixture.write(OperationKind::kRegisterWritePort, priority, {enableA, data, clockB});
-    fixture.write(OperationKind::kRegisterWritePort, priority, {enableB, dataB, clockB});
-    fixture.write(OperationKind::kRegisterWriteMaskPort, priority, {enableA, dataLastA, mask, clockB});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, priority, {enableA, data, clockB});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, priority, {enableB, dataB, clockB});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteMaskPort, priority, {enableA, dataLastA, mask, clockB});
     graph.bindOutputPort("priority", fixture.read(priority));
     const auto clockState = fixture.state("factor_clock", 1);
     const auto derived = fixture.state("factor_derived", 8);
-    fixture.write(OperationKind::kRegisterWritePort, clockState, {one, nextClock, clockA});
-    fixture.write(OperationKind::kRegisterWritePort, derived,
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, clockState, {one, nextClock, clockA});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, derived,
         {enable(indexC), dataLastA, fixture.read(clockState)});
     graph.bindOutputPort("derived_clock", fixture.read(clockState));
     graph.bindOutputPort("derived", fixture.read(derived));
     const auto observed = fixture.state("factor_observed", 8);
-    const auto observedBit = fixture.compute(OperationKind::kSliceDynamic, Fixture::type(1), {bits, observedIndex});
-    const auto observedEnable = fixture.compute(OperationKind::kLogicAnd, Fixture::type(1), {gate, observedBit});
+    const auto observedBit = fixture.compute(::wolvrix::lib::dialect::grh::op::sliceDynamic, Fixture::type(1), {bits, observedIndex});
+    const auto observedEnable = fixture.compute(::wolvrix::lib::dialect::grh::op::logicAnd, Fixture::type(1), {gate, observedBit});
     graph.setValueSymbol(observedBit, graph.internSymbol("factor_observed_bit"));
     graph.addDeclaredSymbol(graph.valueSymbol(observedBit));
     graph.setValueSymbol(observedEnable, graph.internSymbol("factor_observed_enable"));
     graph.addDeclaredSymbol(graph.valueSymbol(observedEnable));
-    fixture.write(OperationKind::kRegisterWritePort, observed, {observedEnable, dataB, clockB});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, observed, {observedEnable, dataB, clockB});
     graph.bindOutputPort("observed", fixture.read(observed));
     fixture.convert(); const auto reference = fixture.design.clone();
-    run(fixture.design, "grhsim-split-event-and-output", fixture.session);
-    run(fixture.design, "grhsim-split-nonsink-and-sink", fixture.session);
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session,
+    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-nonsink-and-sink", fixture.session);
+    run(fixture.design, "partition-nonsink", fixture.session,
         {"-max-supernode-nodes=4"});
-    run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=0"});
+    run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=0"});
     for (const auto value : localEnables) {
         const auto key = owner(graph, graph.valueDef(value));
         require(key.size() == 3 && key[1] == "small-sink",
@@ -3784,17 +3786,17 @@ void testSinkRunSharedCones() {
     const auto clk = fixture.input("clk"), enableA = fixture.input("enable_a"), enableB = fixture.input("enable_b");
     const auto data = fixture.input("data", 8), three = fixture.constant(8, "8'h3"), mask = fixture.constant(8, "8'h55");
     for (const bool array : {false, true}) {
-        const auto output = graph.createOperation(OperationKind::kArrayCreate);
+        const auto output = graph.createOperation(::wolvrix::lib::dialect::grh::op::arrayCreate);
         for (unsigned i = 0; i < 48; ++i) {
             const auto state = fixture.state(std::string(array ? "large" : "small") + std::to_string(i), array ? 32 : 8,
                                              array ? std::vector<int64_t>{4} : std::vector<int64_t>{});
             // Distinct init values prevent legal whole-state merging from
             // collapsing the intended writer batches before cone sharing.
-            grh::setStateInitSpec(graph, state, {{array ? grh::InitKind::Fill : grh::InitKind::Constant,
+            ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, state, {{array ? ::wolvrix::lib::dialect::grh::InitKind::Fill : ::wolvrix::lib::dialect::grh::InitKind::Constant,
                                                "8'd" + std::to_string(i)}});
-            const auto sum = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, three});
-            const auto payload = fixture.compute(OperationKind::kXor, Fixture::type(8), {sum, mask});
-            fixture.write(array ? OperationKind::kRegisterFillPort : OperationKind::kRegisterWritePort,
+            const auto sum = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, three});
+            const auto payload = fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(8), {sum, mask});
+            fixture.write(array ? ::wolvrix::lib::dialect::grh::op::registerFillPort : ::wolvrix::lib::dialect::grh::op::registerWritePort,
                           state, {i < 24 ? enableA : enableB, payload, clk});
             graph.addOperand(output, fixture.read(state));
         }
@@ -3803,12 +3805,12 @@ void testSinkRunSharedCones() {
         graph.addResult(output, result); graph.bindOutputPort(array ? "large" : "small", result);
     }
     fixture.convert();
-    run(fixture.design, "grhsim-split-event-and-output", fixture.session);
-    run(fixture.design, "grhsim-split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=2"});
+    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=2"});
     // Each original payload is private. Coarse-owner CSE makes it shared
     // before final clock/guard groups, as in the production pipeline.
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session);
-    run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=2"});
+    run(fixture.design, "partition-nonsink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=2"});
     const auto& schedule = sim::requireSinkSchedule(&fixture.session, graph);
     require(schedule.generalRuns.size() == 4 && schedule.largeCommitRuns.size() == 2,
             "Shared-cone test did not form the intended small/large ordered runs");
@@ -3845,19 +3847,19 @@ void testSinkPrivatePayloads() {
         for (const bool second : {false, true}) {
             const std::string label = std::string(array ? "large_" : "small_") + (second ? "b" : "a");
             const auto state = fixture.state(label, array ? 8192 : 8, array ? std::vector<int64_t>{1024} : std::vector<int64_t>{});
-            grh::setStateInitSpec(graph, state, {{array ? grh::InitKind::Fill : grh::InitKind::Constant, second ? "8'd9" : "8'd3"}});
-            const auto shared = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, one});
-            const auto payload = fixture.compute(OperationKind::kXor, Fixture::type(8), {shared, second ? maskB : maskA});
+            ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, state, {{array ? ::wolvrix::lib::dialect::grh::InitKind::Fill : ::wolvrix::lib::dialect::grh::InitKind::Constant, second ? "8'd9" : "8'd3"}});
+            const auto shared = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, one});
+            const auto payload = fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(8), {shared, second ? maskB : maskA});
             payloadNames.emplace_back(graph.symbolText(graph.operationSymbol(graph.valueDef(payload))));
-            fixture.write(array ? OperationKind::kRegisterFillPort : OperationKind::kRegisterWritePort, state, {second ? enableB : enableA, payload, clk});
+            fixture.write(array ? ::wolvrix::lib::dialect::grh::op::registerFillPort : ::wolvrix::lib::dialect::grh::op::registerWritePort, state, {second ? enableB : enableA, payload, clk});
             graph.bindOutputPort(label, array ? fixture.read(state, {fixture.constant(10, "0")}) : fixture.read(state));
         }
     }
-    run(fixture.design, "grh-to-grhsim", fixture.session);
-    run(fixture.design, "grhsim-split-event-and-output", fixture.session);
-    run(fixture.design, "grhsim-split-nonsink-and-sink", fixture.session);
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session);
-    run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=0"});
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
+    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-nonsink-and-sink", fixture.session);
+    run(fixture.design, "partition-nonsink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=0"});
     for (const auto& name : payloadNames) require(bool(graph.findOperation(name)), "Payload counter test lost its private operation");
     const std::string body = R"CPP(
 for (unsigned epoch = 0; epoch < 3; ++epoch) {
@@ -3910,33 +3912,33 @@ void testArrayViewsAndWide() {
     const auto i = fixture.input("i", 3), j = fixture.input("j", 3), k = fixture.input("k", 3);
     const auto a = fixture.state("a", 88, {2, 2, 2}), b = fixture.state("b", 88, {8});
     const auto wide = fixture.state("wide", 260, {2});
-    grh::setStateInitSpec(fixture.graph, a, {{grh::InitKind::Fill, "11'h4b3"}});
-    grh::setStateInitSpec(fixture.graph, b, {{grh::InitKind::Constant, "88'h1234567890abcdefabcdef"}});
-    grh::setStateInitSpec(fixture.graph, wide, {{grh::InitKind::Fill, "130'h2abcdef0123456789abcdef00123456789"}});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(fixture.graph, a, {{::wolvrix::lib::dialect::grh::InitKind::Fill, "11'h4b3"}});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(fixture.graph, b, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "88'h1234567890abcdefabcdef"}});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(fixture.graph, wide, {{::wolvrix::lib::dialect::grh::InitKind::Fill, "130'h2abcdef0123456789abcdef00123456789"}});
     const auto whole = fixture.read(a), bRead = fixture.read(b);
-    const auto assembled = fixture.compute(OperationKind::kArrayCreate, Fixture::type(176, {2, 2, 2, 2}), {whole, whole});
-    const auto flat = fixture.compute(OperationKind::kAssign, Fixture::type(176), {assembled});
-    const auto regroup = fixture.compute(OperationKind::kAssign, Fixture::type(176, {4, 4}), {flat});
-    const auto one = fixture.compute(OperationKind::kSliceArray, Fixture::type(11), {whole, i, j, k});
-    const auto partial = fixture.compute(OperationKind::kSliceArray, Fixture::type(44, {2, 2}), {whole, i});
-    fixture.write(OperationKind::kRegisterWriteArrayPort, a, {enable, i, j, k, x, clk});
+    const auto assembled = fixture.compute(::wolvrix::lib::dialect::grh::op::arrayCreate, Fixture::type(176, {2, 2, 2, 2}), {whole, whole});
+    const auto flat = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(176), {assembled});
+    const auto regroup = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(176, {4, 4}), {flat});
+    const auto one = fixture.compute(::wolvrix::lib::dialect::grh::op::sliceArray, Fixture::type(11), {whole, i, j, k});
+    const auto partial = fixture.compute(::wolvrix::lib::dialect::grh::op::sliceArray, Fixture::type(44, {2, 2}), {whole, i});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, a, {enable, i, j, k, x, clk});
     // Swap views whose source state will be overwritten by another writer in
     // the same LargeSink round; both must observe General snapshots.
-    fixture.write(OperationKind::kRegisterWritePort, b, {enable, whole, clk});
-    fixture.write(OperationKind::kRegisterWritePort, a, {enable, bRead, clk});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, b, {enable, whole, clk});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, a, {enable, bRead, clk});
     auto wideType = Fixture::type(130); wideType.isSigned = true;
-    const auto replicated = fixture.compute(OperationKind::kReplicate, Fixture::type(132), {x});
+    const auto replicated = fixture.compute(::wolvrix::lib::dialect::grh::op::replicate, Fixture::type(132), {x});
     fixture.graph.setAttr(fixture.graph.valueDef(replicated), "rep", int64_t{12});
-    const auto d130 = fixture.compute(OperationKind::kSliceStatic, wideType, {replicated});
+    const auto d130 = fixture.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, wideType, {replicated});
     fixture.graph.setAttr(fixture.graph.valueDef(d130), "sliceStart", int64_t{0});
     fixture.graph.setAttr(fixture.graph.valueDef(d130), "sliceEnd", int64_t{129});
-    fixture.write(OperationKind::kRegisterWriteArrayPort, wide, {enable, i, d130, clk});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, wide, {enable, i, d130, clk});
     fixture.graph.bindOutputPort("a", whole); fixture.graph.bindOutputPort("b", bRead);
     fixture.graph.bindOutputPort("flat", flat); fixture.graph.bindOutputPort("regroup", regroup);
     fixture.graph.bindOutputPort("one", one); fixture.graph.bindOutputPort("partial", partial);
     fixture.graph.bindOutputPort("wide", fixture.read(wide));
     fixture.graph.bindOutputPort("wideRead", fixture.read(wide, {i}));
-    const auto singleton = fixture.compute(OperationKind::kArrayCreate, Fixture::type(11, {1}), {x});
+    const auto singleton = fixture.compute(::wolvrix::lib::dialect::grh::op::arrayCreate, Fixture::type(11, {1}), {x});
     fixture.graph.bindOutputPort("singleton", singleton);
     fixture.convert(); const auto reference = fixture.design.clone();
     checkpoint(fixture.design, "arrays-before-split");
@@ -3959,12 +3961,12 @@ void testContiguousArrayImages() {
         const auto suffix = std::to_string(width);
         const auto input = fixture.graph.createValue(fixture.graph.internSymbol("input" + suffix), Fixture::type(width * 6, {2, 3}));
         fixture.graph.bindInputPort("input" + suffix, input);
-        const auto flat = fixture.compute(OperationKind::kAssign, Fixture::type(width * 6), {input});
+        const auto flat = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(width * 6), {input});
         fixture.graph.bindOutputPort("flat" + suffix, flat);
         fixture.graph.bindOutputPort("shaped" + suffix,
-            fixture.compute(OperationKind::kAssign, Fixture::type(width * 6, {3, 2}), {flat}));
+            fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(width * 6, {3, 2}), {flat}));
         fixture.graph.bindOutputPort("reshaped" + suffix,
-            fixture.compute(OperationKind::kAssign, Fixture::type(width * 6, {3, 2}), {input}));
+            fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(width * 6, {3, 2}), {input}));
         const auto cell = "model.input" + suffix + "[i/3][i%3]";
         prepare += "for (unsigned i=0;i<6;++i) { const auto word=static_cast<unsigned _BitInt(128)>((epoch+1)*193+step*37+i*51); "
             + cell + "=static_cast<std::remove_reference_t<decltype(" + cell + ")>>((word<<64)|word); }\n";
@@ -3976,15 +3978,15 @@ void testContiguousArrayImages() {
     }
     const auto bytes = fixture.graph.createValue(fixture.graph.internSymbol("bytes"), Fixture::type(8192, {128, 8}));
     fixture.graph.bindInputPort("bytes", bytes);
-    const auto flat = fixture.compute(OperationKind::kAssign, Fixture::type(8192), {bytes});
+    const auto flat = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(8192), {bytes});
     fixture.graph.bindOutputPort("flatBytes", flat);
     fixture.graph.bindOutputPort("shapedBytes",
-        fixture.compute(OperationKind::kAssign, Fixture::type(8192, {32, 32}), {flat}));
+        fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(8192, {32, 32}), {flat}));
     prepare += "for (unsigned i=0;i<1024;++i) model.bytes[i/8][i%8]=static_cast<std::uint8_t>(epoch*197+step*39+i*17);\n";
     verify += "for (unsigned i=0;i<1024;++i) { assert(model.shapedBytes[i/32][i%32]==model.bytes[i/8][i%8]); "
         "assert(static_cast<std::uint8_t>(model.flatBytes>>(i*8))==model.bytes[i/8][i%8]); }\n";
     // Keep the equal-width views in the graph: this is an emitter/layout test.
-    run(fixture.design, "grh-to-grhsim", fixture.session);
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
     fixture.split(); fixture.partition();
     for (const auto budget : {16, 1024})
         manualCase(fixture, "contiguous-arrays-b" + std::to_string(budget), budget, "#include <type_traits>",
@@ -4015,14 +4017,14 @@ void testPackedBoolUnpack() {
         const auto& item = cases[index];
         const auto input = fixture.input("packed_" + item.name, item.sourceWidth);
         const auto type = Fixture::type(item.width, item.shape);
-        grh::ValueId result;
+        ::wolvrix::lib::core::ValueId result;
         if (item.sourceWidth != item.width) {
             // Assign requires equal widths. A wider source is sliced before
             // the expression-result unpack materializes its bool leaves.
-            result = fixture.compute(OperationKind::kSliceStatic, type, {input});
+            result = fixture.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, type, {input});
             fixture.graph.setAttr(fixture.graph.valueDef(result), "sliceStart", item.offset);
             fixture.graph.setAttr(fixture.graph.valueDef(result), "sliceEnd", item.offset + item.width - 1);
-        } else result = fixture.compute(item.complement ? OperationKind::kNot : OperationKind::kAssign, type, {input});
+        } else result = fixture.compute(item.complement ? ::wolvrix::lib::dialect::grh::op::bitNot : ::wolvrix::lib::dialect::grh::op::assign, type, {input});
         fixture.graph.bindOutputPort("bits_" + item.name, result);
 
         const auto words = "words_" + item.name;
@@ -4093,7 +4095,7 @@ void testPackedArrayConstants() {
     Fixture fixture;
     auto& graph = fixture.graph;
     const auto choose = fixture.input("choose");
-    struct ConstantCase { std::string name; grh::LogicalType type; std::string text; };
+    struct ConstantCase { std::string name; ::wolvrix::lib::core::LogicalType type; std::string text; };
     auto signed3 = Fixture::type(72, {2, 3, 4}); signed3.isSigned = true;
     auto signed8 = Fixture::type(8, {2, 4}); signed8.isSigned = true;
     auto signed16 = Fixture::type(16, {2, 8}); signed16.isSigned = true;
@@ -4106,22 +4108,22 @@ void testPackedArrayConstants() {
         {"signed_sixteen", signed16, "'1"},
         {"bytes", Fixture::type(128, {2, 4}), "128'h0123456789abcdefa569c3f00f965ab4"}
     }};
-    std::vector<grh::ValueId> constants;
+    std::vector<::wolvrix::lib::core::ValueId> constants;
     for (const auto& item : cases) {
-        const auto value = fixture.compute(OperationKind::kConstant, item.type, {});
+        const auto value = fixture.compute(::wolvrix::lib::dialect::grh::op::constant, item.type, {});
         graph.setAttr(graph.valueDef(value), "constValue", item.text);
         graph.setValueSymbol(value, graph.internSymbol("packed_constant_" + item.name));
         graph.addDeclaredSymbol(graph.valueSymbol(value));
         constants.push_back(value);
         const auto data = fixture.input("data_" + item.name, item.type.width);
-        const auto source = fixture.compute(OperationKind::kAssign, item.type, {data});
-        graph.bindOutputPort(item.name + "_mux", fixture.compute(OperationKind::kMux, item.type, {choose, source, value}));
+        const auto source = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, item.type, {data});
+        graph.bindOutputPort(item.name + "_mux", fixture.compute(::wolvrix::lib::dialect::grh::op::mux, item.type, {choose, source, value}));
         graph.bindOutputPort(item.name + "_whole", value);
-        graph.bindOutputPort(item.name + "_and", fixture.compute(OperationKind::kReduceAnd, Fixture::type(1), {value}));
-        graph.bindOutputPort(item.name + "_or", fixture.compute(OperationKind::kReduceOr, Fixture::type(1), {value}));
-        graph.bindOutputPort(item.name + "_xor", fixture.compute(OperationKind::kReduceXor, Fixture::type(1), {value}));
+        graph.bindOutputPort(item.name + "_and", fixture.compute(::wolvrix::lib::dialect::grh::op::reduceAnd, Fixture::type(1), {value}));
+        graph.bindOutputPort(item.name + "_or", fixture.compute(::wolvrix::lib::dialect::grh::op::reduceOr, Fixture::type(1), {value}));
+        graph.bindOutputPort(item.name + "_xor", fixture.compute(::wolvrix::lib::dialect::grh::op::reduceXor, Fixture::type(1), {value}));
     }
-    run(fixture.design, "grh-to-grhsim", fixture.session);
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
     const auto reference = fixture.design.clone();
     fixture.split(); fixture.partition();
     std::vector<std::map<std::string, uint64_t>> inputs;
@@ -4153,21 +4155,21 @@ void testStaticArrayWindows() {
     const auto clock = fixture.input("clock"), enable = fixture.input("enable");
     const auto low = fixture.input("low", 64), middle = fixture.input("middle", 64);
     const auto high = fixture.input("high", 64), top = fixture.input("top", 64);
-    const auto slice = [&](grh::ValueId source, int64_t first, grh::LogicalType type) {
-        const auto value = fixture.compute(OperationKind::kSliceStatic, type, {source});
+    const auto slice = [&](::wolvrix::lib::core::ValueId source, int64_t first, ::wolvrix::lib::core::LogicalType type) {
+        const auto value = fixture.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, type, {source});
         graph.setAttr(graph.valueDef(value), "sliceStart", first);
         graph.setAttr(graph.valueDef(value), "sliceEnd", first + type.width - 1);
         return value;
     };
-    const auto flat192 = fixture.compute(OperationKind::kConcat, Fixture::type(192), {high, middle, low});
-    const auto flat256 = fixture.compute(OperationKind::kConcat, Fixture::type(256), {top, high, middle, low});
+    const auto flat192 = fixture.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(192), {high, middle, low});
+    const auto flat256 = fixture.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(256), {top, high, middle, low});
     const auto flat144 = slice(flat192, 0, Fixture::type(144));
     const auto flat96 = slice(flat192, 0, Fixture::type(96));
     auto signed3 = Fixture::type(144, {2, 3, 8}); signed3.isSigned = true;
     auto signed6 = Fixture::type(96, {2, 8}); signed6.isSigned = true;
     auto signed64 = Fixture::type(256, {2, 2}); signed64.isSigned = true;
-    const auto saved = [&](std::string name, const grh::LogicalType& type, grh::ValueId flat) {
-        const auto value = fixture.compute(OperationKind::kAssign, type, {flat});
+    const auto saved = [&](std::string name, const ::wolvrix::lib::core::LogicalType& type, ::wolvrix::lib::core::ValueId flat) {
+        const auto value = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, type, {flat});
         graph.setValueSymbol(value, graph.internSymbol(name));
         graph.addDeclaredSymbol(graph.valueSymbol(value));
         return value;
@@ -4177,7 +4179,7 @@ void testStaticArrayWindows() {
     const auto three = saved("saved_static_three", signed3, flat144);
     const auto six = saved("saved_static_six", signed6, flat96);
     const auto words = saved("saved_static_words", signed64, flat256);
-    const auto output = [&](std::string name, grh::ValueId source, int64_t first, grh::LogicalType type) {
+    const auto output = [&](std::string name, ::wolvrix::lib::core::ValueId source, int64_t first, ::wolvrix::lib::core::LogicalType type) {
         graph.bindOutputPort(name, slice(source, first, type));
     };
     output("bool_first", flags, 0, Fixture::type(1));
@@ -4205,30 +4207,30 @@ void testStaticArrayWindows() {
     output("words_wide", words, 63, Fixture::type(193));
     auto signedResult64 = Fixture::type(64); signedResult64.isSigned = true;
     output("words_signed", words, 63, signedResult64);
-    const auto localFlags = fixture.compute(OperationKind::kAssign, Fixture::type(192, {2, 3, 32}), {flat192});
-    const auto localSix = fixture.compute(OperationKind::kAssign, signed6, {flat96});
+    const auto localFlags = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(192, {2, 3, 32}), {flat192});
+    const auto localSix = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, signed6, {flat96});
     output("local_bool_cross", localFlags, 31, Fixture::type(9));
     output("local_six_cross", localSix, 5, Fixture::type(48));
     const auto arrayState = fixture.state("static_snapshot_array", 96, {2, 8});
-    grh::setStateLogicalType(graph, arrayState, signed6);
+    ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, arrayState, signed6);
     const auto capture48 = fixture.state("static_capture48", 48);
     const auto capture65 = fixture.state("static_capture65", 65);
     const auto stateSample = fixture.read(arrayState);
     graph.setValueSymbol(stateSample, graph.internSymbol("saved_static_state"));
     graph.addDeclaredSymbol(graph.valueSymbol(stateSample));
-    fixture.write(OperationKind::kRegisterWritePort, arrayState, {enable, six, clock});
-    fixture.write(OperationKind::kRegisterWritePort, capture48,
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, arrayState, {enable, six, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, capture48,
         {enable, slice(stateSample, 1, Fixture::type(48)), clock});
-    fixture.write(OperationKind::kRegisterWritePort, capture65,
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, capture65,
         {enable, slice(stateSample, 29, Fixture::type(65)), clock});
     graph.bindOutputPort("captured48", fixture.read(capture48));
     graph.bindOutputPort("captured65", fixture.read(capture65));
     output("current48", stateSample, 1, Fixture::type(48));
     output("current65", stateSample, 29, Fixture::type(65));
-    run(fixture.design, "grh-to-grhsim", fixture.session);
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
     const auto reference = fixture.design.clone();
-    run(fixture.design, "grhsim-split-event-and-output", fixture.session);
-    run(fixture.design, "grhsim-split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=4096"});
+    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=4096"});
     fixture.partition();
     std::vector<std::map<std::string, uint64_t>> inputs;
     uint64_t random = UINT64_C(0x967a3c5921e4bf08);
@@ -4268,28 +4270,28 @@ void testDynamicArrayBits() {
     auto signedIndexType = Fixture::type(10); signedIndexType.isSigned = true;
     graph.setValueLogicalType(signedIndex, signedIndexType);
     const auto high = fixture.input("index_high", 64), low = fixture.input("index_low", 64);
-    const auto wideIndex = fixture.compute(OperationKind::kConcat, Fixture::type(128), {high, low});
+    const auto wideIndex = fixture.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(128), {high, low});
     auto signedWideType = Fixture::type(128); signedWideType.isSigned = true;
-    const auto signedWideIndex = fixture.compute(OperationKind::kAssign, signedWideType, {wideIndex});
-    const auto repeated = fixture.compute(OperationKind::kReplicate, Fixture::type(384), {flags});
+    const auto signedWideIndex = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, signedWideType, {wideIndex});
+    const auto repeated = fixture.compute(::wolvrix::lib::dialect::grh::op::replicate, Fixture::type(384), {flags});
     graph.setAttr(graph.valueDef(repeated), "rep", int64_t{6});
-    const auto packed = fixture.compute(OperationKind::kSliceStatic, Fixture::type(352), {repeated});
+    const auto packed = fixture.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, Fixture::type(352), {repeated});
     graph.setAttr(graph.valueDef(packed), "sliceStart", int64_t{0});
     graph.setAttr(graph.valueDef(packed), "sliceEnd", int64_t{351});
-    const auto controls = fixture.compute(OperationKind::kAssign, Fixture::type(352, {2, 176}), {packed});
+    const auto controls = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(352, {2, 176}), {packed});
     auto signed3 = Fixture::type(36, {2, 2, 3}); signed3.isSigned = true;
-    const auto leaves3 = fixture.compute(OperationKind::kAssign, signed3, {bits3});
-    const auto savedControls = fixture.compute(OperationKind::kAssign, Fixture::type(352, {2, 176}), {controls});
-    const auto savedLeaves3 = fixture.compute(OperationKind::kAssign, signed3, {leaves3});
+    const auto leaves3 = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, signed3, {bits3});
+    const auto savedControls = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(352, {2, 176}), {controls});
+    const auto savedLeaves3 = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, signed3, {leaves3});
     graph.setValueSymbol(savedControls, graph.internSymbol("saved_dynamic_controls"));
     graph.setValueSymbol(savedLeaves3, graph.internSymbol("saved_dynamic_leaves"));
     graph.addDeclaredSymbol(graph.valueSymbol(savedControls));
     graph.addDeclaredSymbol(graph.valueSymbol(savedLeaves3));
-    const auto bit = [&](grh::ValueId source, grh::ValueId offset) {
-        return fixture.compute(OperationKind::kSliceDynamic, Fixture::type(1), {source, offset});
+    const auto bit = [&](::wolvrix::lib::core::ValueId source, ::wolvrix::lib::core::ValueId offset) {
+        return fixture.compute(::wolvrix::lib::dialect::grh::op::sliceDynamic, Fixture::type(1), {source, offset});
     };
-    const auto localControls = fixture.compute(OperationKind::kAssign, Fixture::type(352, {2, 176}), {packed});
-    const auto localLeaves3 = fixture.compute(OperationKind::kAssign, signed3, {bits3});
+    const auto localControls = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(352, {2, 176}), {packed});
+    const auto localLeaves3 = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, signed3, {bits3});
     graph.bindOutputPort("local_bool", bit(localControls, index));
     graph.bindOutputPort("saved_bool", bit(savedControls, index));
     graph.bindOutputPort("signed_index_bool", bit(controls, signedIndex));
@@ -4299,21 +4301,21 @@ void testDynamicArrayBits() {
     graph.bindOutputPort("saved_three", bit(savedLeaves3, signedIndex));
     graph.bindOutputPort("wide_index_three", bit(savedLeaves3, wideIndex));
     // More than one result bit retains the existing cross-leaf path.
-    const auto fallback = fixture.compute(OperationKind::kAssign, signed3, {bits3});
-    graph.bindOutputPort("cross_leaf", fixture.compute(OperationKind::kSliceDynamic, Fixture::type(4), {fallback, index}));
+    const auto fallback = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, signed3, {bits3});
+    graph.bindOutputPort("cross_leaf", fixture.compute(::wolvrix::lib::dialect::grh::op::sliceDynamic, Fixture::type(4), {fallback, index}));
     const auto arrayState = fixture.state("snapshot_array", 352, {2, 176});
     const auto capturedState = fixture.state("snapshot_bit", 1);
     const auto stateSample = fixture.read(arrayState);
     graph.setValueSymbol(stateSample, graph.internSymbol("saved_dynamic_state"));
     graph.addDeclaredSymbol(graph.valueSymbol(stateSample));
-    fixture.write(OperationKind::kRegisterWritePort, arrayState, {enable, controls, clock});
-    fixture.write(OperationKind::kRegisterWritePort, capturedState, {enable, bit(stateSample, index), clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, arrayState, {enable, controls, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, capturedState, {enable, bit(stateSample, index), clock});
     graph.bindOutputPort("captured", fixture.read(capturedState));
     graph.bindOutputPort("state_bit", bit(stateSample, index));
-    run(fixture.design, "grh-to-grhsim", fixture.session);
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
     const auto reference = fixture.design.clone();
-    run(fixture.design, "grhsim-split-event-and-output", fixture.session);
-    run(fixture.design, "grhsim-split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=4096"});
+    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=4096"});
     fixture.partition();
     std::vector<std::map<std::string, uint64_t>> inputs;
     const std::array<unsigned, 23> offsets{0, 1, 2, 3, 31, 32, 34, 35, 36, 63, 64, 127, 175, 176, 255, 350, 351, 352, 353, 383, 384, 511, 1023};
@@ -4353,33 +4355,33 @@ void testMaskedViewBits() {
     Fixture fixture;
     const auto flags = fixture.input("flags", 64), bits3 = fixture.input("bits3", 36);
     const auto bits5 = fixture.input("bits5", 60), bits56 = fixture.input("bits56", 56);
-    const auto slice = [&](grh::ValueId source, int64_t first, const grh::LogicalType& type) {
-        const auto result = fixture.compute(OperationKind::kSliceStatic, type, {source});
+    const auto slice = [&](::wolvrix::lib::core::ValueId source, int64_t first, const ::wolvrix::lib::core::LogicalType& type) {
+        const auto result = fixture.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, type, {source});
         fixture.graph.setAttr(fixture.graph.valueDef(result), "sliceStart", first);
         fixture.graph.setAttr(fixture.graph.valueDef(result), "sliceEnd", first + type.width - 1);
         return result;
     };
-    const auto repeatedFlags = fixture.compute(OperationKind::kReplicate, Fixture::type(384), {flags});
+    const auto repeatedFlags = fixture.compute(::wolvrix::lib::dialect::grh::op::replicate, Fixture::type(384), {flags});
     fixture.graph.setAttr(fixture.graph.valueDef(repeatedFlags), "rep", int64_t{6});
     const auto scalarControl = slice(repeatedFlags, 0, Fixture::type(352));
-    const auto controls = fixture.compute(OperationKind::kAssign, Fixture::type(352, {2, 176}), {scalarControl});
+    const auto controls = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(352, {2, 176}), {scalarControl});
     auto signed3 = Fixture::type(36, {2, 2, 3}); signed3.isSigned = true;
     auto signed56 = Fixture::type(336, {2, 3}); signed56.isSigned = true;
-    const auto data3 = fixture.compute(OperationKind::kAssign, signed3, {bits3});
-    const auto data5 = fixture.compute(OperationKind::kAssign, Fixture::type(60, {3, 4}), {bits5});
-    std::array<grh::ValueId, 6> leaves;
+    const auto data3 = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, signed3, {bits3});
+    const auto data5 = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(60, {3, 4}), {bits5});
+    std::array<::wolvrix::lib::core::ValueId, 6> leaves;
     for (unsigned i = 0; i < leaves.size(); ++i) {
         const auto delta = fixture.constant(56, "56'd" + std::to_string(UINT64_C(0x125a53e7951b) * i));
-        leaves[i] = fixture.compute(OperationKind::kXor, Fixture::type(56), {bits56, delta});
+        leaves[i] = fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(56), {bits56, delta});
     }
-    const auto flat56 = fixture.compute(OperationKind::kConcat, Fixture::type(336),
+    const auto flat56 = fixture.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(336),
         {leaves[5], leaves[4], leaves[3], leaves[2], leaves[1], leaves[0]});
-    const auto data56 = fixture.compute(OperationKind::kAssign, signed56, {flat56});
+    const auto data56 = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, signed56, {flat56});
     // Keep the typed array views intact and append dialect operations only
     // after conversion has checked the base GRH contract.
-    run(fixture.design, "grh-to-grhsim", fixture.session);
-    const auto masked = [&](std::string name, const grh::LogicalType& type, std::vector<int64_t> views) {
-        const auto result = fixture.compute(sim::kMaskedOr, type,
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
+    const auto masked = [&](std::string name, const ::wolvrix::lib::core::LogicalType& type, std::vector<int64_t> views) {
+        const auto result = fixture.compute(::wolvrix::lib::dialect::grhsim::op::maskedOr, type,
             {controls, scalarControl, data3, data5, data56, bits56});
         fixture.graph.setAttr(fixture.graph.valueDef(result), "views", std::move(views));
         fixture.graph.bindOutputPort(name, result);
@@ -4433,21 +4435,21 @@ void testLargeConcatExpressions() {
     Fixture fixture;
     const auto bit = fixture.input("bit");
     const auto byte = fixture.input("byte", 8);
-    std::vector<grh::ValueId> operands;
+    std::vector<::wolvrix::lib::core::ValueId> operands;
     int32_t width = 0;
     for (unsigned i = 0; i < 1217; ++i) {
         operands.push_back(i % 3 ? bit : byte);
         width += i % 3 ? 1 : 8;
     }
-    const auto concat = fixture.graph.createOperation(OperationKind::kConcat);
+    const auto concat = fixture.graph.createOperation(::wolvrix::lib::dialect::grh::op::concat);
     for (const auto operand : operands) fixture.graph.addOperand(concat, operand);
     const auto joined = fixture.graph.createValue(Fixture::type(width));
     fixture.graph.addResult(concat, joined);
     fixture.graph.bindOutputPort("joined", joined);
-    const auto repeated = fixture.compute(OperationKind::kReplicate, Fixture::type(8 * 1217), {byte});
+    const auto repeated = fixture.compute(::wolvrix::lib::dialect::grh::op::replicate, Fixture::type(8 * 1217), {byte});
     fixture.graph.setAttr(fixture.graph.valueDef(repeated), "rep", int64_t(1217));
     fixture.graph.bindOutputPort("repeated", repeated);
-    run(fixture.design, "grh-to-grhsim", fixture.session);
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
     fixture.split(); fixture.partition();
     for (const auto budget : {16, 1024})
         manualCase(fixture, "large-concat-b" + std::to_string(budget), budget, "", R"CPP(
@@ -4472,9 +4474,9 @@ void testArrayViewElision() {
     Fixture fixture;
     std::string prepare, verify;
     const auto scalarSource = fixture.input("scalar_source", 48);
-    const auto localShape = fixture.compute(OperationKind::kAssign, Fixture::type(48, {2, 4}), {scalarSource});
-    const auto localFlat = fixture.compute(OperationKind::kAssign, Fixture::type(48), {localShape});
-    const auto localView = fixture.compute(OperationKind::kAssign, Fixture::type(48, {4, 2}), {localFlat});
+    const auto localShape = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(48, {2, 4}), {scalarSource});
+    const auto localFlat = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(48), {localShape});
+    const auto localView = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(48, {4, 2}), {localFlat});
     fixture.graph.bindOutputPort("local_view", localView);
     prepare += "model.scalar_source=UINT64_C(0x123456789abc)^step;\n";
     verify += "for(unsigned i=0;i<8;++i) assert(model.local_view[i/2][i%2]==((model.scalar_source>>(i*6))&63));\n";
@@ -4482,10 +4484,10 @@ void testArrayViewElision() {
     // so iterating a span from a destroyed temporary cannot pass accidentally.
     const auto shared = fixture.graph.createValue(fixture.graph.internSymbol("shared"), Fixture::type(48, {2, 4}));
     fixture.graph.bindInputPort("shared", shared);
-    const auto packedShared = fixture.compute(OperationKind::kAssign, Fixture::type(48), {shared});
+    const auto packedShared = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(48), {shared});
     for (unsigned index = 0; index < 96; ++index) {
         const auto name = "sharedView" + std::to_string(index);
-        const auto reshaped = fixture.compute(OperationKind::kAssign, Fixture::type(48, {4, 2}), {packedShared});
+        const auto reshaped = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(48, {4, 2}), {packedShared});
         fixture.graph.bindOutputPort(name, reshaped);
         verify += "for (unsigned i=0;i<8;++i) assert(model." + name + "[i/2][i%2]==model.shared[i/4][i%4]);\n";
     }
@@ -4494,15 +4496,15 @@ void testArrayViewElision() {
         const auto suffix = std::to_string(width);
         const auto input = fixture.graph.createValue(fixture.graph.internSymbol("input" + suffix), Fixture::type(width * 12, {2, 2, 3}));
         fixture.graph.bindInputPort("input" + suffix, input);
-        const auto flattened = fixture.compute(OperationKind::kAssign, Fixture::type(width * 12), {input});
-        const auto scalarAlias = fixture.compute(OperationKind::kAssign, Fixture::type(width * 12), {flattened});
-        const auto reshaped = fixture.compute(OperationKind::kAssign, Fixture::type(width * 12, {3, 4}), {scalarAlias});
+        const auto flattened = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(width * 12), {input});
+        const auto scalarAlias = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(width * 12), {flattened});
+        const auto reshaped = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(width * 12, {3, 4}), {scalarAlias});
         fixture.graph.bindOutputPort("view" + suffix, reshaped);
         // This sibling must retain a real packed value for a scalar consumer.
-        const auto packed = fixture.compute(OperationKind::kAssign, Fixture::type(width * 12), {input});
+        const auto packed = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(width * 12), {input});
         fixture.graph.bindOutputPort("packed" + suffix, packed);
         fixture.graph.bindOutputPort("zero" + suffix,
-            fixture.compute(OperationKind::kLogicNot, Fixture::type(1), {packed}));
+            fixture.compute(::wolvrix::lib::dialect::grh::op::logicNot, Fixture::type(1), {packed}));
         const auto cell = "model.input" + suffix + "[i/6][(i/3)%2][i%3]";
         prepare += "for (unsigned i=0;i<12;++i) { unsigned _BitInt(" + std::to_string(std::max(width, 64)) + ") word="
             "(epoch*197+step*37+i*17); ";
@@ -4515,7 +4517,7 @@ void testArrayViewElision() {
             "assert(model.view" + suffix + "[i/4][i%4]==" + cell + "); } "
             "assert(model.packed" + suffix + "==expected); assert(model.zero" + suffix + "==(expected==0)); }\n";
     }
-    run(fixture.design, "grh-to-grhsim", fixture.session);
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
     fixture.split(); fixture.partition();
     for (const auto budget : {16, 1024}) {
         const auto label = "array-views-b" + std::to_string(budget);
@@ -4534,12 +4536,12 @@ void testReadmemAndRandomInit() {
     const auto random = fixture.state("random", 130);
     const auto file = artifact("init.hex");
     { std::ofstream out(file); out << "// duplicate absolute addresses and partial overlay\n@1 123 456 @1 789\n"; }
-    grh::InitStep fill{grh::InitKind::Fill, "11'h55"}, readmem{grh::InitKind::Readmem};
+    ::wolvrix::lib::dialect::grh::InitStep fill{::wolvrix::lib::dialect::grh::InitKind::Fill, "11'h55"}, readmem{::wolvrix::lib::dialect::grh::InitKind::Readmem};
     readmem.file = file.string(); readmem.format = "hex"; readmem.start = 1; readmem.count = 2;
-    grh::setStateInitSpec(fixture.graph, memory, {fill, readmem});
-    grh::InitStep local{grh::InitKind::Fill}; local.random = true; local.seed = 53;
-    grh::setStateInitSpec(fixture.graph, other, {local});
-    grh::setStateInitSpec(fixture.graph, random, {{grh::InitKind::Random}});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(fixture.graph, memory, {fill, readmem});
+    ::wolvrix::lib::dialect::grh::InitStep local{::wolvrix::lib::dialect::grh::InitKind::Fill}; local.random = true; local.seed = 53;
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(fixture.graph, other, {local});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(fixture.graph, random, {{::wolvrix::lib::dialect::grh::InitKind::Random}});
     fixture.graph.bindOutputPort("memory", fixture.read(memory));
     fixture.graph.bindOutputPort("other", fixture.read(other)); fixture.graph.bindOutputPort("random", fixture.read(random));
     fixture.convert(); fixture.split(); fixture.partition();
@@ -4571,10 +4573,10 @@ void testNonconvergence() {
     Fixture fixture;
     const auto one = fixture.constant(1, "1'b1");
     const auto state = fixture.state("oscillating", 1);
-    fixture.graph.setOpKind(state, OperationKind::kLatch);
+    fixture.graph.setOpKind(state, ::wolvrix::lib::dialect::grh::op::latch);
     const auto value = fixture.read(state);
-    const auto inverted = fixture.compute(OperationKind::kNot, Fixture::type(1), {value});
-    fixture.write(OperationKind::kLatchWritePort, state, {one, inverted, one});
+    const auto inverted = fixture.compute(::wolvrix::lib::dialect::grh::op::bitNot, Fixture::type(1), {value});
+    fixture.write(::wolvrix::lib::dialect::grh::op::latchWritePort, state, {one, inverted, one});
     fixture.graph.bindOutputPort("value", value);
     fixture.convert(); fixture.split(); fixture.partition();
     for (const auto budget : {16, 1024}) manualCase(fixture, "nonconvergence-b" + std::to_string(budget), budget, "", R"CPP(
@@ -4592,12 +4594,12 @@ void testMemoryActivationAndCancellation() {
     const auto clock = fixture.input("clock"), enable = fixture.input("enable"), address = fixture.input("address", 5);
     const auto high = fixture.constant(8, "8'hff"), low = fixture.constant(8, "8'h0");
     const auto state = fixture.state("memory", 128, {16});
-    fixture.write(OperationKind::kRegisterWriteArrayPort, state, {enable, address, high, clock});
-    fixture.write(OperationKind::kRegisterWriteArrayPort, state, {enable, address, low, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, state, {enable, address, high, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, state, {enable, address, low, clock});
     fixture.graph.bindOutputPort("memory", fixture.read(state));
-    run(fixture.design, "grh-to-grhsim", fixture.session);
-    run(fixture.design, "grhsim-split-event-and-output", fixture.session);
-    run(fixture.design, "grhsim-split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=1"});
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
+    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=1"});
     fixture.partition();
     for (const auto budget : {16, 1024}) for (const std::string mode : {"on-change", "on-write"})
         for (const std::string bitmap : {"on", "off"}) {
@@ -4628,8 +4630,8 @@ void testWholeArrayBeforeImage() {
     auto& graph = fixture.graph;
     const auto clock = fixture.input("whole_clock"), enable = fixture.input("whole_enable");
     const auto zero = fixture.constant(8, "8'h00"), one = fixture.constant(8, "8'h01");
-    const auto makeArray = [&](grh::ValueId element) {
-        const auto op = graph.createOperation(OperationKind::kArrayCreate);
+    const auto makeArray = [&](::wolvrix::lib::core::ValueId element) {
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::arrayCreate);
         for (unsigned i = 0; i < 1024; ++i) graph.addOperand(op, element);
         const auto value = graph.createValue(Fixture::type(8192, {1024}));
         graph.addResult(op, value);
@@ -4637,12 +4639,12 @@ void testWholeArrayBeforeImage() {
     };
     const auto ones = makeArray(one), zeros = makeArray(zero);
     const auto state = fixture.state("whole_memory", 8192, {1024});
-    fixture.write(OperationKind::kRegisterWritePort, state, {enable, ones, clock});
-    fixture.write(OperationKind::kRegisterWritePort, state, {enable, zeros, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {enable, ones, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {enable, zeros, clock});
     graph.bindOutputPort("whole", fixture.read(state));
     fixture.convert(); fixture.split();
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session);
-    run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=0"});
+    run(fixture.design, "partition-nonsink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=0"});
     const std::string body = R"CPP(
 for (unsigned epoch = 0; epoch < 3; ++epoch) {
     model.init(); model.whole_enable = true; model.whole_clock = false; model.eval();
@@ -4666,21 +4668,21 @@ void testWaveformContents() {
     fixture.graph.addDeclaredSymbol(fixture.graph.valueSymbol(wide));
     const auto one = fixture.constant(1, "1'b1");
     const auto state = fixture.state("memory", 16, {2});
-    fixture.write(OperationKind::kRegisterFillPort, state, {one, data, clock});
-    const auto inverse = fixture.compute(OperationKind::kNot, Fixture::type(8), {data});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerFillPort, state, {one, data, clock});
+    const auto inverse = fixture.compute(::wolvrix::lib::dialect::grh::op::bitNot, Fixture::type(8), {data});
     fixture.graph.setValueSymbol(inverse, fixture.graph.internSymbol("child$inverse"));
     fixture.graph.addDeclaredSymbol(fixture.graph.valueSymbol(inverse));
     fixture.graph.bindOutputPort("inverse", inverse);
     fixture.graph.bindOutputPort("memory", fixture.read(state));
     const auto held = fixture.state("held", 8);
-    const auto payload = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, fixture.constant(8, "8'd7")});
+    const auto payload = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, fixture.constant(8, "8'd7")});
     fixture.graph.setValueSymbol(payload, fixture.graph.internSymbol("sink_payload"));
     fixture.graph.addDeclaredSymbol(fixture.graph.valueSymbol(payload));
-    fixture.write(OperationKind::kRegisterWritePort, held, {enable, payload, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, held, {enable, payload, clock});
     fixture.graph.bindOutputPort("held", fixture.read(held));
     fixture.convert(); fixture.split();
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session);
-    run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=0"});
+    run(fixture.design, "partition-nonsink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=0"});
     require(owner(fixture.graph, fixture.graph.valueDef(payload))[1] == "small-sink",
             "Observed payload regression did not retain a sink-local value");
     const std::string support = R"CPP(
@@ -4745,7 +4747,7 @@ void generateObservationModels() {
         const auto one = fixture.constant(1, "1'b1");
         const auto imported = [&](std::string name, const std::vector<std::string>& directions,
                                    const std::vector<int64_t>& widths, int64_t resultWidth) {
-            const auto op = graph.createOperation(OperationKind::kDpicImport, graph.internSymbol(name));
+            const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, graph.internSymbol(name));
             graph.setAttr(op, "argsDirection", directions); graph.setAttr(op, "argsWidth", widths);
             graph.setAttr(op, "argsSigned", std::vector<bool>(widths.size(), false));
             std::vector<std::string> names;
@@ -4754,13 +4756,13 @@ void generateObservationModels() {
             graph.setAttr(op, "hasReturn", true); graph.setAttr(op, "returnWidth", resultWidth);
             return op;
         };
-        const auto call = [&](grh::OperationId target, std::initializer_list<grh::ValueId> args,
+        const auto call = [&](::wolvrix::lib::core::OperationId target, std::initializer_list<::wolvrix::lib::core::ValueId> args,
                                const std::vector<int32_t>& widths, bool event = false) {
-            const auto op = graph.createOperation(OperationKind::kDpicCall);
+            const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
             graph.setAttr(op, "targetImportSymbol", std::string(graph.getOperation(target).symbolText()));
             if (event) graph.setAttr(op, "eventEdge", std::vector<std::string>{"posedge"});
             for (const auto value : args) graph.addOperand(op, value);
-            std::vector<grh::ValueId> results;
+            std::vector<::wolvrix::lib::core::ValueId> results;
             for (const auto width : widths) {
                 results.push_back(graph.createValue(Fixture::type(width))); graph.addResult(op, results.back());
             }
@@ -4773,9 +4775,9 @@ void generateObservationModels() {
             const auto y = call(inc, {one, a}, {8})[0], z = call(dbl, {one, d, clk}, {8}, true)[0];
             const auto mask = fixture.constant(8, "8'hff");
             const auto q = fixture.state("q", 8), q2 = fixture.state("q2", 8);
-            graph.setOpKind(q, OperationKind::kLatch); graph.setOpKind(q2, OperationKind::kLatch);
-            fixture.write(OperationKind::kLatchWritePort, q, {one, y, mask});
-            fixture.write(OperationKind::kLatchWritePort, q2, {one, z, mask});
+            graph.setOpKind(q, ::wolvrix::lib::dialect::grh::op::latch); graph.setOpKind(q2, ::wolvrix::lib::dialect::grh::op::latch);
+            fixture.write(::wolvrix::lib::dialect::grh::op::latchWritePort, q, {one, y, mask});
+            fixture.write(::wolvrix::lib::dialect::grh::op::latchWritePort, q2, {one, z, mask});
             graph.bindOutputPort("o", fixture.read(q)); graph.bindOutputPort("o2", fixture.read(q2));
         } else if (label == "dpi_bit_abi") {
             const auto input = fixture.input("input");
@@ -4784,11 +4786,11 @@ void generateObservationModels() {
             graph.bindOutputPort("returned", results[0]); graph.bindOutputPort("output", results[1]);
         } else if (label.starts_with("random_function")) {
             graph.bindOutputPort("echo", fixture.input("input"));
-            const auto result = fixture.compute(OperationKind::kSystemFunction, Fixture::type(32), {});
+            const auto result = fixture.compute(::wolvrix::lib::dialect::grh::op::systemFunction, Fixture::type(32), {});
             graph.setAttr(graph.valueDef(result), "name", std::string("random"));
             graph.setAttr(graph.valueDef(result), "hasSideEffects", true);
             graph.bindOutputPort("o", result);
-            graph.bindOutputPort("samples", fixture.compute(OperationKind::kArrayCreate,
+            graph.bindOutputPort("samples", fixture.compute(::wolvrix::lib::dialect::grh::op::arrayCreate,
                 Fixture::type(128, {4}), {result, result, result, result}));
         } else if (label == "monitor_free") {
             const auto a = fixture.input("a"), b = fixture.input("b");
@@ -4803,8 +4805,8 @@ void generateObservationModels() {
         const auto path = artifact("observations") / label;
         std::filesystem::remove_all(path); std::filesystem::create_directories(path);
         { std::ofstream out(path / "graph.json"); out << json(fixture.design); }
-        emit::EmitDiagnostics diagnostics; emit::GrhSimCpuStCpp emitter(&diagnostics);
-        emit::EmitOptions options;
+        ::wolvrix::lib::core::EmitDiagnostics diagnostics; emit::GrhSimCpuStCpp emitter(&diagnostics);
+        ::wolvrix::lib::core::EmitOptions options;
         options.outputDir = (path / "model").string(); options.session = &fixture.session;
         const bool split = label.ends_with("_tu");
         options.attributes = {{"max-function-lines", split ? "16" : "1024"},
@@ -4833,21 +4835,21 @@ void testSharedPayloadEnableSets() {
     const auto seven = fixture.constant(8, "8'd7"), maskA = fixture.constant(12, "12'h135");
     const auto maskC = fixture.constant(12, "12'h276"), priorityMask = fixture.constant(12, "12'hff0");
     const auto source = fixture.state("sets_source", 12);
-    fixture.write(OperationKind::kRegisterWritePort, source, {one, next, clockA});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, source, {one, next, clockA});
     graph.bindOutputPort("sets_source_out", fixture.read(source));
-    const auto tag = [&](grh::ValueId value, const std::string& role) {
+    const auto tag = [&](::wolvrix::lib::core::ValueId value, const std::string& role) {
         graph.setAttr(graph.valueDef(value), "test.sharedRole", role);
         return value;
     };
-    std::vector<std::pair<grh::OperationId, std::string>> sharedCones;
+    std::vector<std::pair<::wolvrix::lib::core::OperationId, std::string>> sharedCones;
     for (const bool large : {false, true}) {
         const std::string prefix = large ? "large" : "small";
         // Construct an actually shared DAG. Separate equivalent shaped roots
         // are not merged by common-expr, and cannot use a union-demand oracle.
-        const auto root = tag(fixture.compute(OperationKind::kXor, Fixture::type(16, {2}),
+        const auto root = tag(fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(16, {2}),
                                               {data, fixture.read(source)}), prefix + "/root");
         const auto slice = [&](unsigned offset, const std::string& role) {
-            const auto value = tag(fixture.compute(OperationKind::kSliceStatic, Fixture::type(12), {root}), prefix + '/' + role);
+            const auto value = tag(fixture.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, Fixture::type(12), {root}), prefix + '/' + role);
             graph.setAttr(graph.valueDef(value), "sliceStart", int64_t{offset});
             graph.setAttr(graph.valueDef(value), "sliceEnd", int64_t{offset + 11});
             return value;
@@ -4855,29 +4857,29 @@ void testSharedPayloadEnableSets() {
         const auto ab = slice(0, "ab"), bc = slice(4, "bc");
         for (const auto value : {root, ab, bc})
             sharedCones.emplace_back(graph.valueDef(value), large ? "large-sink" : "small-sink");
-        std::array<grh::ValueId,3> payloads;
+        std::array<::wolvrix::lib::core::ValueId,3> payloads;
         for (unsigned writer = 0; writer < 4; ++writer) {
             const auto width = writer == 3 ? 8 : 12;
             const auto state = fixture.state("sets_" + prefix + std::to_string(writer), large ? width * 8 : width,
                                              large ? std::vector<int64_t>{8} : std::vector<int64_t>{});
             const auto index = fixture.input("sets_" + prefix + "_index" + std::to_string(writer), 5);
-            const auto enable = tag(fixture.compute(OperationKind::kSliceDynamic, Fixture::type(1), {controls, index}),
+            const auto enable = tag(fixture.compute(::wolvrix::lib::dialect::grh::op::sliceDynamic, Fixture::type(1), {controls, index}),
                                     prefix + "/enable" + std::to_string(writer));
-            grh::ValueId payload;
+            ::wolvrix::lib::core::ValueId payload;
             if (writer < 3) {
-                if (writer == 0) payload = tag(fixture.compute(OperationKind::kXor, Fixture::type(12),
+                if (writer == 0) payload = tag(fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(12),
                                                                {ab, maskA}), prefix + "/a");
-                else if (writer == 1) payload = tag(fixture.compute(OperationKind::kXor, Fixture::type(12),
+                else if (writer == 1) payload = tag(fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(12),
                                                                     {ab, bc}), prefix + "/b");
-                else payload = tag(fixture.compute(OperationKind::kXor, Fixture::type(12),
+                else payload = tag(fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(12),
                                                     {bc, maskC}), prefix + "/c");
                 payloads[writer] = payload;
             } else {
-                payload = tag(fixture.compute(OperationKind::kAdd, Fixture::type(8), {observedData, seven}), prefix + "/observed");
+                payload = tag(fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {observedData, seven}), prefix + "/observed");
                 graph.setValueSymbol(payload, graph.internSymbol("sets_" + prefix + "_observed"));
                 graph.addDeclaredSymbol(graph.valueSymbol(payload));
             }
-            fixture.write(large ? OperationKind::kRegisterFillPort : OperationKind::kRegisterWritePort,
+            fixture.write(large ? ::wolvrix::lib::dialect::grh::op::registerFillPort : ::wolvrix::lib::dialect::grh::op::registerWritePort,
                           state, {enable, payload, clockA});
             graph.bindOutputPort("sets_" + prefix + std::to_string(writer), fixture.read(state));
         }
@@ -4889,23 +4891,23 @@ void testSharedPayloadEnableSets() {
                 "Shared enable-set fixture must share producers across A, B and C");
     }
     const auto priority = fixture.state("sets_priority", 12);
-    fixture.write(OperationKind::kRegisterWritePort, priority, {priorityA, priorityData, clockB});
-    fixture.write(OperationKind::kRegisterWritePort, priority, {priorityB, next, clockB});
-    fixture.write(OperationKind::kRegisterWriteMaskPort, priority, {priorityA, priorityData, priorityMask, clockB});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, priority, {priorityA, priorityData, clockB});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, priority, {priorityB, next, clockB});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteMaskPort, priority, {priorityA, priorityData, priorityMask, clockB});
     graph.bindOutputPort("sets_priority_out", fixture.read(priority));
-    run(fixture.design, "grh-to-grhsim", fixture.session);
-    run(fixture.design, "grhsim-split-event-and-output", fixture.session);
-    run(fixture.design, "grhsim-split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=8"});
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
+    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=8"});
     // The generic split keeps multi-writer sharing in nonsink. Exercise the
     // emitter's legal sink-local shared DAG explicitly, before scheduling.
     for (const auto& [op, category] : sharedCones)
         graph.setAttr(op, sim::kPartition, Owner{"general", category});
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session);
-    run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=0"});
+    run(fixture.design, "partition-nonsink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=0"});
     std::map<std::string, std::string> siteNames;
     std::map<std::string, Owner> owners;
     for (const auto op : graph.operations()) {
-        const auto role = sim::attribute<std::string>(graph, op, "test.sharedRole");
+        const auto role = ::wolvrix::lib::core::readAttribute<std::string>(graph, op, "test.sharedRole");
         if (!role) continue;
         siteNames[*role] = std::string(graph.symbolText(graph.operationSymbol(op)));
         const auto path = owner(graph, op);
@@ -5031,29 +5033,29 @@ void testSnapshotIdentityViews() {
     graph.bindInputPort("identity_next", next);
     const auto source = fixture.state("identity_source", 512, {8});
     const auto saved = fixture.read(source); graph.bindOutputPort("identity_source_out", saved);
-    fixture.write(OperationKind::kRegisterWritePort, source, {enable, next, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, source, {enable, next, clock});
     const auto assemble = [&](bool reverse, std::string role) {
-        std::vector<grh::ValueId> parts;
+        std::vector<::wolvrix::lib::core::ValueId> parts;
         for (int64_t i = 0; i < 8; ++i) {
-            const auto part = fixture.compute(OperationKind::kSliceStatic, Fixture::type(64), {saved});
+            const auto part = fixture.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, Fixture::type(64), {saved});
             graph.setAttr(graph.valueDef(part), "sliceStart", i * 64);
             graph.setAttr(graph.valueDef(part), "sliceEnd", i * 64 + 63); parts.push_back(part);
         }
-        const auto op = graph.createOperation(OperationKind::kArrayCreate, graph.internSymbol("identity_create_" + role));
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::arrayCreate, graph.internSymbol("identity_create_" + role));
         for (unsigned i = 0; i < 8; ++i) graph.addOperand(op, parts[reverse ? 7 - i : i]);
         const auto value = graph.createValue(Fixture::type(512, {8})); graph.addResult(op, value); return value;
     };
     const auto identity = assemble(false, "identity"), reordered = assemble(true, "reordered");
     const auto observed = assemble(false, "observed"); graph.bindOutputPort("identity_observed", observed);
-    const auto flat = fixture.compute(OperationKind::kAssign, Fixture::type(512), {identity});
-    const auto shaped = fixture.compute(OperationKind::kAssign, Fixture::type(512, {8}), {flat});
-    const auto payload = fixture.compute(OperationKind::kMux, Fixture::type(512), {select, shaped, fixture.constant(512, "0")});
+    const auto flat = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(512), {identity});
+    const auto shaped = fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(512, {8}), {flat});
+    const auto payload = fixture.compute(::wolvrix::lib::dialect::grh::op::mux, Fixture::type(512), {select, shaped, fixture.constant(512, "0")});
     const auto target = fixture.state("identity_target", 512, {8}), reverseTarget = fixture.state("identity_reverse", 512, {8});
-    fixture.write(OperationKind::kRegisterWritePort, target, {enable, payload, clock});
-    fixture.write(OperationKind::kRegisterWritePort, reverseTarget, {enable, reordered, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, target, {enable, payload, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, reverseTarget, {enable, reordered, clock});
     graph.bindOutputPort("identity_target_out", fixture.read(target));
     graph.bindOutputPort("identity_reverse_out", fixture.read(reverseTarget));
-    run(fixture.design, "grh-to-grhsim", fixture.session); fixture.split(); fixture.partition();
+    run(fixture.design, "grhsim-dialect-translate", fixture.session); fixture.split(); fixture.partition();
     for (const auto budget : {16, 1024}) {
         const auto label = "snapshot-identity-b" + std::to_string(budget);
         manualCase(fixture, label, budget, "", R"CPP(
@@ -5096,10 +5098,10 @@ void testLeafAssemblyViews() {
     const auto next = graph.createValue(graph.internSymbol("leaf_next"), Fixture::type(1344, {224, 3}));
     graph.bindInputPort("leaf_next", next);
     const auto source = fixture.state("leaf_source", 1344, {224, 3});
-    fixture.write(OperationKind::kRegisterWritePort, source, {enableA, next, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, source, {enableA, next, clock});
     graph.bindOutputPort("leaf_source_out", fixture.read(source));
     std::map<std::string, std::vector<std::string>> sites;
-    const auto tag = [&](grh::ValueId value, const std::string& role) {
+    const auto tag = [&](::wolvrix::lib::core::ValueId value, const std::string& role) {
         const auto name = "leaf_" + role;
         graph.setOpSymbol(graph.valueDef(value), graph.internSymbol(name)); sites[role].push_back(name); return value;
     };
@@ -5107,26 +5109,26 @@ void testLeafAssemblyViews() {
     // repeated 32 times above the complete old-state snapshot.
     const auto assemble = [&](const std::string& role) {
         const auto row = fixture.read(source, {index});
-        const auto flat = tag(fixture.compute(OperationKind::kAssign, Fixture::type(6), {row}), role + "_row");
-        const auto repeat = tag(fixture.compute(OperationKind::kReplicate, Fixture::type(192), {flat}), role + "_repeat");
+        const auto flat = tag(fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(6), {row}), role + "_row");
+        const auto repeat = tag(fixture.compute(::wolvrix::lib::dialect::grh::op::replicate, Fixture::type(192), {flat}), role + "_repeat");
         graph.setAttr(graph.valueDef(repeat), "rep", int64_t{32});
         const auto whole = tag(fixture.read(source), role + "_snapshot");
-        const auto concat = tag(fixture.compute(OperationKind::kConcat, Fixture::type(1536), {repeat, whole}), role + "_concat");
-        return tag(fixture.compute(OperationKind::kAssign, Fixture::type(1536, {256, 3}), {concat}), role + "_result");
+        const auto concat = tag(fixture.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(1536), {repeat, whole}), role + "_concat");
+        return tag(fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(1536, {256, 3}), {concat}), role + "_result");
     };
     graph.bindOutputPort("leaf_live", assemble("live"));
-    std::vector<grh::OperationId> writers;
+    std::vector<::wolvrix::lib::core::OperationId> writers;
     for (unsigned i = 0; i < 3; ++i) {
         const auto target = fixture.state("leaf_target" + std::to_string(i), 1536, {256, 3});
         const auto payload = assemble("target" + std::to_string(i));
-        writers.push_back(fixture.write(OperationKind::kRegisterWritePort, target, {i == 1 ? enableB : enableA, payload, clock}));
+        writers.push_back(fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, target, {i == 1 ? enableB : enableA, payload, clock}));
         graph.bindOutputPort("leaf_target" + std::to_string(i), fixture.read(target));
     }
-    run(fixture.design, "grh-to-grhsim", fixture.session);
-    run(fixture.design, "grhsim-split-event-and-output", fixture.session);
-    run(fixture.design, "grhsim-split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=4096"});
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session);
-    run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=0"});
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
+    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=4096"});
+    run(fixture.design, "partition-nonsink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=0"});
     const auto writerOwner = owner(graph, writers[0]);
     require(owner(graph, writers[1]) == writerOwner && owner(graph, writers[2]) == writerOwner,
             "Leaf assembly A/B/A writers did not share an execution owner");
@@ -5185,11 +5187,11 @@ for (unsigned epoch = 0; epoch < 3; ++epoch) {
 void testLeafAssemblyEdges() {
     Fixture edges; auto& edgeGraph = edges.graph;
     std::map<std::string, std::vector<std::string>> edgeSites;
-    const auto edgeInput = [&](std::string_view name, const grh::LogicalType& type) {
+    const auto edgeInput = [&](std::string_view name, const ::wolvrix::lib::core::LogicalType& type) {
         const auto value = edgeGraph.createValue(edgeGraph.internSymbol(name), type);
         edgeGraph.bindInputPort(name, value); return value;
     };
-    const auto edgeTag = [&](grh::ValueId value, const std::string& role) {
+    const auto edgeTag = [&](::wolvrix::lib::core::ValueId value, const std::string& role) {
         const auto name = "leaf_edge_" + role;
         edgeGraph.setOpSymbol(edgeGraph.valueDef(value), edgeGraph.internSymbol(name)); edgeSites[role].push_back(name); return value;
     };
@@ -5199,29 +5201,29 @@ void testLeafAssemblyEdges() {
     auto signedLeaves = Fixture::type(64, {2, 8}); signedLeaves.isSigned = true;
     const auto signedData = edgeInput("edge_signed", signedLeaves);
     const auto tiny = edgeInput("edge_tiny", Fixture::type(16, {2, 2}));
-    const auto repeated = edgeTag(edges.compute(OperationKind::kReplicate, Fixture::type(16), {nibble}), "signed_repeat");
+    const auto repeated = edgeTag(edges.compute(::wolvrix::lib::dialect::grh::op::replicate, Fixture::type(16), {nibble}), "signed_repeat");
     edgeGraph.setAttr(edgeGraph.valueDef(repeated), "rep", int64_t{4});
     auto signedNibbleType = Fixture::type(4); signedNibbleType.isSigned = true;
-    const auto signedNibble = edgeTag(edges.compute(OperationKind::kSliceStatic, signedNibbleType, {signedData}), "single_signed");
+    const auto signedNibble = edgeTag(edges.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, signedNibbleType, {signedData}), "single_signed");
     edgeGraph.setAttr(edgeGraph.valueDef(signedNibble), "sliceStart", int64_t{0});
     edgeGraph.setAttr(edgeGraph.valueDef(signedNibble), "sliceEnd", int64_t{3});
-    const auto lowNibbles = edges.compute(OperationKind::kReplicate, Fixture::type(124), {nibble});
+    const auto lowNibbles = edges.compute(::wolvrix::lib::dialect::grh::op::replicate, Fixture::type(124), {nibble});
     edgeGraph.setAttr(edgeGraph.valueDef(lowNibbles), "rep", int64_t{31});
-    const auto singleSignedConcat = edges.compute(OperationKind::kConcat, Fixture::type(128), {signedNibble, lowNibbles});
-    edgeGraph.bindOutputPort("edge_single_signed", edges.compute(OperationKind::kAssign, Fixture::type(128, {32}), {singleSignedConcat}));
-    const auto forward = edgeTag(edges.compute(OperationKind::kConcat, Fixture::type(96), {tiny, repeated, signedData}), "signed_forward");
-    const auto reverse = edgeTag(edges.compute(OperationKind::kConcat, Fixture::type(96), {signedData, repeated, tiny}), "signed_reverse");
-    const auto chosen = edgeTag(edges.compute(OperationKind::kMux, Fixture::type(96), {select, forward, reverse}), "signed_mux");
+    const auto singleSignedConcat = edges.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(128), {signedNibble, lowNibbles});
+    edgeGraph.bindOutputPort("edge_single_signed", edges.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(128, {32}), {singleSignedConcat}));
+    const auto forward = edgeTag(edges.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(96), {tiny, repeated, signedData}), "signed_forward");
+    const auto reverse = edgeTag(edges.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(96), {signedData, repeated, tiny}), "signed_reverse");
+    const auto chosen = edgeTag(edges.compute(::wolvrix::lib::dialect::grh::op::mux, Fixture::type(96), {select, forward, reverse}), "signed_mux");
     auto signedResult = Fixture::type(96, {2, 3, 4}); signedResult.isSigned = true;
-    edgeGraph.bindOutputPort("edge_signed_result", edges.compute(OperationKind::kAssign, signedResult, {chosen}));
-    edgeGraph.bindOutputPort("edge_shaped_mux", edgeTag(edges.compute(OperationKind::kMux, signedResult,
+    edgeGraph.bindOutputPort("edge_signed_result", edges.compute(::wolvrix::lib::dialect::grh::op::assign, signedResult, {chosen}));
+    edgeGraph.bindOutputPort("edge_shaped_mux", edgeTag(edges.compute(::wolvrix::lib::dialect::grh::op::mux, signedResult,
         {select, forward, reverse}), "root_shaped_mux"));
     const auto five = edges.input("edge_five", 5), low70 = edgeInput("edge_low70", Fixture::type(70, {14}));
-    const auto bad = edgeTag(edges.compute(OperationKind::kConcat, Fixture::type(75), {five, low70}), "misaligned");
-    edgeGraph.bindOutputPort("edge_misaligned", edges.compute(OperationKind::kAssign, Fixture::type(75, {25}), {bad}));
+    const auto bad = edgeTag(edges.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(75), {five, low70}), "misaligned");
+    edgeGraph.bindOutputPort("edge_misaligned", edges.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(75, {25}), {bad}));
     const auto stopData = edgeInput("edge_stop_data", Fixture::type(64, {8}));
     const auto wideScalar = [&](const std::string& role) {
-        return edgeTag(edges.compute(OperationKind::kConcat, Fixture::type(128), {stopData, stopData}), role);
+        return edgeTag(edges.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(128), {stopData, stopData}), role);
     };
     const auto stored = wideScalar("stored");
     edgeGraph.setValueSymbol(stored, edgeGraph.internSymbol("edge_stored_value"));
@@ -5229,37 +5231,37 @@ void testLeafAssemblyEdges() {
     const auto observed = wideScalar("observed");
     edgeGraph.setValueSymbol(observed, edgeGraph.internSymbol("edge_observed_value"));
     edgeGraph.addDeclaredSymbol(edgeGraph.valueSymbol(observed));
-    edgeGraph.bindOutputPort("edge_stored", edges.compute(OperationKind::kAssign, Fixture::type(128, {16}), {stored}));
-    edgeGraph.bindOutputPort("edge_observed", edges.compute(OperationKind::kAssign, Fixture::type(128, {16}), {observed}));
+    edgeGraph.bindOutputPort("edge_stored", edges.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(128, {16}), {stored}));
+    edgeGraph.bindOutputPort("edge_observed", edges.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(128, {16}), {observed}));
     const auto cross = wideScalar("cross_owner");
-    edgeGraph.bindOutputPort("edge_cross_live", edges.compute(OperationKind::kAssign, Fixture::type(128, {16}), {cross}));
+    edgeGraph.bindOutputPort("edge_cross_live", edges.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(128, {16}), {cross}));
     const auto crossTarget = edges.state("edge_cross_target", 128, {16});
-    const auto crossPayload = edges.compute(OperationKind::kAssign, Fixture::type(128, {16}), {cross});
-    edges.write(OperationKind::kRegisterWritePort, crossTarget,
+    const auto crossPayload = edges.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(128, {16}), {cross});
+    edges.write(::wolvrix::lib::dialect::grh::op::registerWritePort, crossTarget,
                 {edgeEnable, crossPayload, edgeClock});
     edgeGraph.bindOutputPort("edge_cross_saved", edges.read(crossTarget));
     const auto crossSecond = edges.state("edge_cross_second", 128, {16});
-    const auto secondPayload = edges.compute(OperationKind::kAssign, Fixture::type(128, {16}), {cross});
-    edges.write(OperationKind::kRegisterWritePort, crossSecond,
+    const auto secondPayload = edges.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(128, {16}), {cross});
+    edges.write(::wolvrix::lib::dialect::grh::op::registerWritePort, crossSecond,
                 {edgeEnable, secondPayload, secondClock});
     edgeGraph.bindOutputPort("edge_cross_second", edges.read(crossSecond));
 
     // One 64-bit intermediate can be a terminal for 32-bit leaves and an
     // expandable concat for 1-bit leaves. The first plan still needs its value.
     const auto high3 = edges.input("edge_high3", 3), low61 = edges.input("edge_low61", 61);
-    const auto mixed = edgeTag(edges.compute(OperationKind::kConcat, Fixture::type(64), {high3, low61}), "mixed_terminal");
-    const auto mixedConcat = edges.compute(OperationKind::kConcat, Fixture::type(128), {mixed, mixed});
-    const auto mixedWords = edges.compute(OperationKind::kAssign, Fixture::type(128, {4}), {mixedConcat});
-    const auto mixedBits = edges.compute(OperationKind::kAssign, Fixture::type(128, {128}), {mixedConcat});
+    const auto mixed = edgeTag(edges.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(64), {high3, low61}), "mixed_terminal");
+    const auto mixedConcat = edges.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(128), {mixed, mixed});
+    const auto mixedWords = edges.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(128, {4}), {mixedConcat});
+    const auto mixedBits = edges.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(128, {128}), {mixedConcat});
     edgeGraph.bindOutputPort("edge_mixed_words", mixedWords);
     edgeGraph.bindOutputPort("edge_mixed_bits", mixedBits);
-    const auto control = edgeTag(edges.compute(OperationKind::kAssign, Fixture::type(1), {select}), "mux_control");
-    const auto controlRepeat = edges.compute(OperationKind::kReplicate, Fixture::type(128), {control});
+    const auto control = edgeTag(edges.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(1), {select}), "mux_control");
+    const auto controlRepeat = edges.compute(::wolvrix::lib::dialect::grh::op::replicate, Fixture::type(128), {control});
     edgeGraph.setAttr(edgeGraph.valueDef(controlRepeat), "rep", int64_t{128});
-    const auto controlMux = edges.compute(OperationKind::kMux, Fixture::type(128), {control, controlRepeat, mixedConcat});
-    edgeGraph.bindOutputPort("edge_control_bits", edges.compute(OperationKind::kAssign, Fixture::type(128, {128}), {controlMux}));
+    const auto controlMux = edges.compute(::wolvrix::lib::dialect::grh::op::mux, Fixture::type(128), {control, controlRepeat, mixedConcat});
+    edgeGraph.bindOutputPort("edge_control_bits", edges.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(128, {128}), {controlMux}));
 
-    run(edges.design, "grh-to-grhsim", edges.session); edges.split(); edges.partition();
+    run(edges.design, "grhsim-dialect-translate", edges.session); edges.split(); edges.partition();
     require(owner(edgeGraph, edgeGraph.valueDef(mixed)) == owner(edgeGraph, edgeGraph.valueDef(mixedWords)) &&
                 owner(edgeGraph, edgeGraph.valueDef(mixed)) == owner(edgeGraph, edgeGraph.valueDef(mixedBits)),
             "Mixed-leaf terminal fixture unexpectedly crossed an execution owner");
@@ -5334,9 +5336,9 @@ for (unsigned epoch = 0; epoch < 3; ++epoch) {
 
 void testLeafAssemblyConstants() {
     Fixture fixture; auto& graph = fixture.graph;
-    std::vector<std::pair<grh::OperationId, std::string>> placements;
-    std::map<std::string, grh::OperationId> sites;
-    const auto place = [&](grh::ValueId value, const std::string& role, const std::string& key = "main") {
+    std::vector<std::pair<::wolvrix::lib::core::OperationId, std::string>> placements;
+    std::map<std::string, ::wolvrix::lib::core::OperationId> sites;
+    const auto place = [&](::wolvrix::lib::core::ValueId value, const std::string& role, const std::string& key = "main") {
         const auto op = graph.valueDef(value);
         graph.setOpSymbol(op, graph.internSymbol("leaf_constant_" + role));
         placements.emplace_back(op, key); sites.emplace(role, op); return value;
@@ -5344,11 +5346,11 @@ void testLeafAssemblyConstants() {
     const auto constant = [&](const std::string& role, const std::string& text, int width = 80,
                               const std::string& key = "main") {
         auto type = Fixture::type(width); type.isSigned = true;
-        const auto value = place(fixture.compute(OperationKind::kConstant, type, {}), role, key);
+        const auto value = place(fixture.compute(::wolvrix::lib::dialect::grh::op::constant, type, {}), role, key);
         graph.setAttr(graph.valueDef(value), "constValue", text); return value;
     };
     const auto select = fixture.input("leaf_constant_select");
-    std::vector<grh::ValueId> inputs;
+    std::vector<::wolvrix::lib::core::ValueId> inputs;
     std::string prepare;
     for (unsigned i = 0; i < 16; ++i) {
         const auto name = "leaf_constant_input" + std::to_string(i);
@@ -5356,7 +5358,7 @@ void testLeafAssemblyConstants() {
         prepare += "m." + name + "=((step*13+epoch*7) >> " + std::to_string(i % 5) + ")&1; "
             "low|=unsigned(m." + name + ")<<" + std::to_string(i) + ";\n";
     }
-    const auto lowOp = graph.createOperation(OperationKind::kConcat);
+    const auto lowOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::concat);
     const auto low = graph.createValue(Fixture::type(16));
     for (auto i = inputs.rbegin(); i != inputs.rend(); ++i) graph.addOperand(lowOp, *i);
     graph.addResult(lowOp, low); place(low, "low");
@@ -5365,23 +5367,23 @@ void testLeafAssemblyConstants() {
     const std::string image = "80'sh" "aaaa" "aaaaaafffffe0000";
     const std::string inverse = "80'sh" "5555" "555555000001ffff";
     const auto a = constant("private_a", image), b = constant("private_b", inverse);
-    const auto direct = place(fixture.compute(OperationKind::kConcat, Fixture::type(96), {a, low}), "direct_concat");
-    graph.bindOutputPort("leaf_constant_bits", place(fixture.compute(OperationKind::kAssign,
+    const auto direct = place(fixture.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(96), {a, low}), "direct_concat");
+    graph.bindOutputPort("leaf_constant_bits", place(fixture.compute(::wolvrix::lib::dialect::grh::op::assign,
         Fixture::type(96, {96}), {direct}), "direct_result"));
-    auto duplicate = place(fixture.compute(OperationKind::kConcat, Fixture::type(160), {a, a}), "private_duplicate_concat");
+    auto duplicate = place(fixture.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(160), {a, a}), "private_duplicate_concat");
     for (unsigned i = 0; i < 24; ++i)
-        duplicate = place(fixture.compute(OperationKind::kAssign, Fixture::type(160), {duplicate}),
+        duplicate = place(fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(160), {duplicate}),
             "private_chain" + std::to_string(i));
-    graph.bindOutputPort("leaf_constant_duplicate", place(fixture.compute(OperationKind::kAssign,
+    graph.bindOutputPort("leaf_constant_duplicate", place(fixture.compute(::wolvrix::lib::dialect::grh::op::assign,
         Fixture::type(160, {160}), {duplicate}), "duplicate_result"));
-    const auto chosen = place(fixture.compute(OperationKind::kMux, Fixture::type(80), {select, a, b}), "private_mux");
-    const auto assembled = place(fixture.compute(OperationKind::kConcat, Fixture::type(96), {chosen, low}), "private_concat");
+    const auto chosen = place(fixture.compute(::wolvrix::lib::dialect::grh::op::mux, Fixture::type(80), {select, a, b}), "private_mux");
+    const auto assembled = place(fixture.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(96), {chosen, low}), "private_concat");
     std::string verify;
     for (const int width : {1, 2, 4, 8}) {
         auto type = Fixture::type(96, {2, 48 / width}); type.isSigned = true;
         const auto role = "signed" + std::to_string(width);
         graph.bindOutputPort("leaf_constant_" + role,
-            place(fixture.compute(OperationKind::kAssign, type, {assembled}), role + "_result"));
+            place(fixture.compute(::wolvrix::lib::dialect::grh::op::assign, type, {assembled}), role + "_result"));
         verify += "for(unsigned i=0;i<" + std::to_string(96 / width) + ";++i) assert((unsigned(m.leaf_constant_" + role +
             "[i/" + std::to_string(48 / width) + "][i%" + std::to_string(48 / width) + "])&" +
             std::to_string((1u << width) - 1) + ")==leafConstantExpected(low,i*" + std::to_string(width) + ',' +
@@ -5390,30 +5392,30 @@ void testLeafAssemblyConstants() {
     // Long equal runs must become bounded loops, including explicit zero writes.
     const auto pressure = constant("private_pressure", "4096'h" + std::string(512, 'a') +
         std::string(256, 'f') + std::string(256, '0'), 4096);
-    const auto pressureConcat = place(fixture.compute(OperationKind::kConcat, Fixture::type(4112),
+    const auto pressureConcat = place(fixture.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(4112),
         {pressure, low}), "pressure_concat");
-    graph.bindOutputPort("leaf_constant_pressure", place(fixture.compute(OperationKind::kAssign,
+    graph.bindOutputPort("leaf_constant_pressure", place(fixture.compute(::wolvrix::lib::dialect::grh::op::assign,
         Fixture::type(4112, {4112}), {pressureConcat}), "pressure_result"));
 
     const auto preserved = [&](const std::string& role, const std::string& sourceOwner = "main",
                                const std::string& resultOwner = "main") {
         const auto value = constant(role + "_constant", image, 80, sourceOwner);
-        const auto concat = place(fixture.compute(OperationKind::kConcat, Fixture::type(96),
+        const auto concat = place(fixture.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(96),
             {value, low}), role + "_concat", sourceOwner);
-        graph.bindOutputPort("leaf_constant_" + role, place(fixture.compute(OperationKind::kAssign,
+        graph.bindOutputPort("leaf_constant_" + role, place(fixture.compute(::wolvrix::lib::dialect::grh::op::assign,
             Fixture::type(96, {96}), {concat}), role + "_result", resultOwner));
         return std::pair{value, concat};
     };
     const auto [live, liveConcat] = preserved("live");
-    const auto mask = place(fixture.compute(OperationKind::kReplicate, Fixture::type(96), {select}), "packed_mask");
+    const auto mask = place(fixture.compute(::wolvrix::lib::dialect::grh::op::replicate, Fixture::type(96), {select}), "packed_mask");
     graph.setAttr(graph.valueDef(mask), "rep", int64_t{96});
-    graph.bindOutputPort("leaf_constant_packed", place(fixture.compute(OperationKind::kXor,
+    graph.bindOutputPort("leaf_constant_packed", place(fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor,
         Fixture::type(96), {liveConcat, mask}), "packed_result"));
     // A live scalar constant consumer separately pins the old literal operation.
-    graph.bindOutputPort("leaf_constant_scalar", place(fixture.compute(OperationKind::kXor,
+    graph.bindOutputPort("leaf_constant_scalar", place(fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor,
         Fixture::type(80), {live, low}), "scalar_result"));
     const auto [cross, crossConcat] = preserved("cross", "cross_source", "cross_remote");
-    graph.bindOutputPort("leaf_constant_cross_local", place(fixture.compute(OperationKind::kAssign,
+    graph.bindOutputPort("leaf_constant_cross_local", place(fixture.compute(::wolvrix::lib::dialect::grh::op::assign,
         Fixture::type(96, {96}), {crossConcat}), "cross_local_result", "cross_source"));
     const auto [observed, observedConcat] = preserved("observed");
     for (const auto value : {observed, observedConcat}) {
@@ -5428,24 +5430,24 @@ void testLeafAssemblyConstants() {
 
     const auto clock = fixture.input("leaf_constant_clock"), enable = fixture.input("leaf_constant_enable");
     const auto saved = fixture.state("leaf_constant_saved", 96, {96});
-    const auto sinkTag = [&](grh::ValueId value, const std::string& role) {
+    const auto sinkTag = [&](::wolvrix::lib::core::ValueId value, const std::string& role) {
         const auto op = graph.valueDef(value);
         graph.setOpSymbol(op, graph.internSymbol("leaf_constant_" + role)); sites.emplace(role, op); return value;
     };
     const auto sinkA = sinkTag(fixture.constant(80, image), "sink_private_a");
     const auto sinkB = sinkTag(fixture.constant(80, inverse), "sink_private_b");
-    const auto sinkMux = sinkTag(fixture.compute(OperationKind::kMux, Fixture::type(80),
+    const auto sinkMux = sinkTag(fixture.compute(::wolvrix::lib::dialect::grh::op::mux, Fixture::type(80),
         {select, sinkA, sinkB}), "sink_private_mux");
-    const auto sinkConcat = sinkTag(fixture.compute(OperationKind::kConcat, Fixture::type(96),
+    const auto sinkConcat = sinkTag(fixture.compute(::wolvrix::lib::dialect::grh::op::concat, Fixture::type(96),
         {sinkMux, low}), "sink_private_concat");
-    const auto sinkPayload = sinkTag(fixture.compute(OperationKind::kAssign, Fixture::type(96, {96}),
+    const auto sinkPayload = sinkTag(fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(96, {96}),
         {sinkConcat}), "sink_payload");
-    fixture.write(OperationKind::kRegisterWritePort, saved, {enable, sinkPayload, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, saved, {enable, sinkPayload, clock});
     graph.bindOutputPort("leaf_constant_saved", fixture.read(saved));
 
     // Anchor each original output cone in General with a scalar DPI consumer.
     // Array probes select one leaf without adding a pressure-width packed ABI.
-    std::vector<grh::ValueId> arguments;
+    std::vector<::wolvrix::lib::core::ValueId> arguments;
     std::vector<std::string> argumentNames;
     std::vector<int64_t> argumentWidths;
     std::vector<bool> argumentSigns;
@@ -5453,7 +5455,7 @@ void testLeafAssemblyConstants() {
     for (const auto& port : graph.outputPorts()) {
         auto value = port.value;
         if (!graph.valueShape(value).empty()) {
-            value = place(fixture.compute(OperationKind::kSliceStatic, Fixture::type(1), {value}),
+            value = place(fixture.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, Fixture::type(1), {value}),
                 "probe_" + port.name, "audit");
             graph.setAttr(graph.valueDef(value), "sliceStart", int64_t{0});
             graph.setAttr(graph.valueDef(value), "sliceEnd", int64_t{0});
@@ -5470,26 +5472,26 @@ void testLeafAssemblyConstants() {
     argumentNames.push_back("p" + std::to_string(arguments.size()));
     argumentWidths.push_back(80); argumentSigns.push_back(true); arguments.push_back(stored);
     anchorSupport += ") { return 0; }\n";
-    const auto imported = graph.createOperation(OperationKind::kDpicImport, graph.internSymbol("leaf_constant_anchor"));
+    const auto imported = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, graph.internSymbol("leaf_constant_anchor"));
     graph.setAttr(imported, "argsName", argumentNames);
     graph.setAttr(imported, "argsDirection", std::vector<std::string>(arguments.size(), "input"));
     graph.setAttr(imported, "argsWidth", argumentWidths); graph.setAttr(imported, "argsSigned", argumentSigns);
     graph.setAttr(imported, "hasReturn", true); graph.setAttr(imported, "returnWidth", int64_t{8});
-    const auto call = graph.createOperation(OperationKind::kDpicCall);
+    const auto call = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
     graph.setAttr(call, "targetImportSymbol", std::string("leaf_constant_anchor")); graph.addOperand(call, select);
     for (const auto value : arguments) graph.addOperand(call, value);
     const auto called = graph.createValue(Fixture::type(8)); graph.addResult(call, called); place(called, "anchor_result", "audit");
     graph.bindOutputPort("leaf_constant_anchor_result", called);
 
-    run(fixture.design, "grh-to-grhsim", fixture.session); fixture.split();
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session, {"-clone-shared=0"});
+    run(fixture.design, "grhsim-dialect-translate", fixture.session); fixture.split();
+    run(fixture.design, "partition-nonsink", fixture.session, {"-clone-shared=0"});
     for (const auto& [op, key] : placements) {
         const auto path = owner(graph, op);
         require(path.size() == 4 && path[0] == "general" && path[1] == "nonsink",
                 "Constant leaf fixture lost an original General nonsink operation");
         graph.setAttr(op, sim::kPartition, Owner{"general", "nonsink", "leaf_constants_" + key, "node_" + key});
     }
-    run(fixture.design, "grhsim-partition-sink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session);
     require(owner(graph, graph.valueDef(a)) == owner(graph, graph.valueDef(direct)) &&
                 owner(graph, graph.valueDef(crossConcat)) != owner(graph, sites.at("cross_result")),
             "Constant leaf fixture lost its private or crossing consumer");
@@ -5645,33 +5647,33 @@ void testIndexedMemoryWake() {
     };
     const auto wholeData = shapedInput("iw_whole_data", 768, {8,12}), rowData = shapedInput("iw_row_data", 96, {12});
     const auto memory = fixture.state("indexed_memory", 768, {8,12});
-    const auto tag = [&](grh::ValueId value, const std::string& name) {
+    const auto tag = [&](::wolvrix::lib::core::ValueId value, const std::string& name) {
         graph.setOpSymbol(graph.valueDef(value), graph.internSymbol(name)); return value;
     };
     const auto a = tag(fixture.read(memory, {aRow, aCol}), "indexed_wake_read_a");
     const auto b = tag(fixture.read(memory, {bRow, bCol}), "indexed_wake_read_b");
     const auto row = tag(fixture.read(memory, {readRow}), "indexed_wake_read_row");
-    const auto aResult=tag(fixture.compute(OperationKind::kXor, Fixture::type(8), {a, extra}), "indexed_wake_extra_fanout");
+    const auto aResult=tag(fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(8), {a, extra}), "indexed_wake_extra_fanout");
     graph.bindOutputPort("iw_a", aResult);
     graph.bindOutputPort("iw_b", b); graph.bindOutputPort("iw_row", row);
-    for (const auto& [name,value] : std::vector<std::pair<std::string,grh::ValueId>>{{"a",aResult},{"b",b},{"row",row}}) {
+    for (const auto& [name,value] : std::vector<std::pair<std::string,::wolvrix::lib::core::ValueId>>{{"a",aResult},{"b",b},{"row",row}}) {
         const auto type=graph.valueLogicalType(value);
         const auto first=fixture.state("indexed_capture_"+name+"_a",type.width,type.shape);
         const auto second=fixture.state("indexed_capture_"+name+"_b",type.width,type.shape);
-        fixture.write(OperationKind::kRegisterWritePort,first,{sampleEnable,value,clock});
-        fixture.write(OperationKind::kRegisterWritePort,second,{sampleEnable,value,sampleClock});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,first,{sampleEnable,value,clock});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,second,{sampleEnable,value,sampleClock});
     }
-    fixture.write(OperationKind::kRegisterWriteArrayMaskPort, memory, {enable, writeRow, writeCol, data, mask, clock});
-    fixture.write(OperationKind::kRegisterWriteArrayPort, memory, {middle, writeRow, writeCol, middleData, clock});
-    fixture.write(OperationKind::kRegisterWriteArrayMaskPort, memory, {last, writeRow, writeCol, lastData, mask, clock});
-    fixture.write(OperationKind::kRegisterWriteArrayPort, memory, {rowEnable, writeRow, rowData, clock});
-    fixture.write(OperationKind::kRegisterWritePort, memory, {wholeEnable, wholeData, clock});
-    run(fixture.design, "grh-to-grhsim", fixture.session);
-    run(fixture.design, "grhsim-split-event-and-output", fixture.session);
-    run(fixture.design, "grhsim-split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=1"});
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session,
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort, memory, {enable, writeRow, writeCol, data, mask, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, memory, {middle, writeRow, writeCol, middleData, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort, memory, {last, writeRow, writeCol, lastData, mask, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, memory, {rowEnable, writeRow, rowData, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, memory, {wholeEnable, wholeData, clock});
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
+    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=1"});
+    run(fixture.design, "partition-nonsink", fixture.session,
         {"-max-supernode-nodes=1", "-clone-shared=0"});
-    run(fixture.design, "grhsim-partition-sink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session);
     std::set<Owner> readers;
     for (const auto value : {a,b,row}) {
         const auto path = owner(graph, graph.valueDef(value));
@@ -5759,50 +5761,50 @@ void testIndexedMemoryWakeTemporal() {
     const auto index=fixture.input("it_index",4), address=fixture.input("it_address",4), data=fixture.input("it_data",8);
     const auto one=fixture.constant(1,"1'b1");
     const auto memory=fixture.state("temporal_memory",64,{8}), peer=fixture.state("temporal_peer",64,{8});
-    grh::setStateInitSpec(graph,memory,{{grh::InitKind::Fill,"8'd17"}});
-    grh::setStateInitSpec(graph,peer,{{grh::InitKind::Fill,"8'd33"}});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph,memory,{{::wolvrix::lib::dialect::grh::InitKind::Fill,"8'd17"}});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph,peer,{{::wolvrix::lib::dialect::grh::InitKind::Fill,"8'd33"}});
     const auto full=fixture.read(memory), selected=fixture.read(memory,{index}), peerRead=fixture.read(peer,{address});
     graph.setOpSymbol(graph.valueDef(full),graph.internSymbol("indexed_wake_full"));
     graph.setOpSymbol(graph.valueDef(selected),graph.internSymbol("indexed_wake_mixed"));
-    const auto parity=fixture.compute(OperationKind::kReduceXor,Fixture::type(1),{full});
-    const auto combined=fixture.compute(OperationKind::kAdd,Fixture::type(8),{selected,parity});
+    const auto parity=fixture.compute(::wolvrix::lib::dialect::grh::op::reduceXor,Fixture::type(1),{full});
+    const auto combined=fixture.compute(::wolvrix::lib::dialect::grh::op::add,Fixture::type(8),{selected,parity});
     graph.bindOutputPort("it_combined",combined);
     // Keep the indexed and full reads in one execution owner. Its full read must
     // override any narrower subscription inferred from its indexed peer.
     const auto savedA=fixture.state("temporal_saved_a",8), savedB=fixture.state("temporal_saved_b",8);
-    fixture.write(OperationKind::kRegisterWritePort,savedA,{one,combined,clockA});
-    fixture.write(OperationKind::kRegisterWritePort,savedB,{one,combined,clockB});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,savedA,{one,combined,clockA});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,savedB,{one,combined,clockB});
     const auto selective=fixture.read(memory,{index});
     graph.setOpSymbol(graph.valueDef(selective),graph.internSymbol("indexed_wake_selective"));
     graph.bindOutputPort("it_selective",selective);
     for(const auto captureClock : {clockA,clockB}) {
         const auto capture=fixture.state(captureClock==clockA?"temporal_selective_a":"temporal_selective_b",8);
-        fixture.write(OperationKind::kRegisterWritePort,capture,{one,selective,captureClock});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,capture,{one,selective,captureClock});
     }
-    fixture.write(OperationKind::kRegisterWriteArrayPort,memory,{enableA,address,data,clockA});
-    fixture.write(OperationKind::kRegisterWriteArrayPort,peer,{enableA,address,selected,clockA});
-    fixture.write(OperationKind::kRegisterWriteArrayPort,memory,{enableB,address,peerRead,clockB});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort,memory,{enableA,address,data,clockA});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort,peer,{enableA,address,selected,clockA});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort,memory,{enableB,address,peerRead,clockB});
     const auto gate=fixture.state("temporal_gate",1), derived=fixture.state("temporal_derived",8);
     const auto gateRead=fixture.read(gate);
-    fixture.write(OperationKind::kRegisterWritePort,gate,{gateEnable,gateData,clockA});
-    fixture.write(OperationKind::kRegisterWritePort,derived,{one,selected,gateRead});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,gate,{gateEnable,gateData,clockA});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,derived,{one,selected,gateRead});
     const auto fullOnly=fixture.read(peer);
     graph.setOpSymbol(graph.valueDef(fullOnly),graph.internSymbol("indexed_wake_full_only"));
-    const auto peerParity=fixture.compute(OperationKind::kReduceXor,Fixture::type(1),{fullOnly});
+    const auto peerParity=fixture.compute(::wolvrix::lib::dialect::grh::op::reduceXor,Fixture::type(1),{fullOnly});
     graph.bindOutputPort("it_peer_parity",peerParity);
     for(const auto captureClock : {clockA,clockB}) {
         const auto capture=fixture.state(captureClock==clockA?"temporal_full_a":"temporal_full_b",1);
-        fixture.write(OperationKind::kRegisterWritePort,capture,{one,peerParity,captureClock});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,capture,{one,peerParity,captureClock});
     }
-    for(const auto& [name,state] : std::vector<std::pair<std::string,grh::OperationId>>{
+    for(const auto& [name,state] : std::vector<std::pair<std::string,::wolvrix::lib::core::OperationId>>{
             {"it_saved_a",savedA},{"it_saved_b",savedB},{"it_derived",derived},{"it_gate",gate}})
         graph.bindOutputPort(name,fixture.read(state));
-    run(fixture.design,"grh-to-grhsim",fixture.session);
+    run(fixture.design,"grhsim-dialect-translate",fixture.session);
     const auto reference=fixture.design.clone();
-    run(fixture.design,"grhsim-split-event-and-output",fixture.session);
-    run(fixture.design,"grhsim-split-nonsink-and-sink",fixture.session,{"-mem-min-bytes=1"});
-    run(fixture.design,"grhsim-partition-nonsink",fixture.session,{"-max-supernode-nodes=4","-clone-shared=0"});
-    run(fixture.design,"grhsim-partition-sink",fixture.session);
+    run(fixture.design,"split-event-and-output",fixture.session);
+    run(fixture.design,"split-nonsink-and-sink",fixture.session,{"-mem-min-bytes=1"});
+    run(fixture.design,"partition-nonsink",fixture.session,{"-max-supernode-nodes=4","-clone-shared=0"});
+    run(fixture.design,"partition-sink",fixture.session);
     auto mixedOwner=owner(graph,graph.valueDef(selected));
     auto fullOwner=owner(graph,graph.valueDef(full));
     require(mixedOwner.size()==4 && mixedOwner[1]=="nonsink" && fullOwner.size()==4 && fullOwner[1]=="nonsink",
@@ -5868,17 +5870,17 @@ void testConditionalPackedScopes() {
     const auto data = graph.createValue(graph.internSymbol("data"), Fixture::type(16, {2}));
     graph.bindInputPort("data", data);
     const auto offsetA = fixture.input("offset_a", 4), offsetB = fixture.input("offset_b", 4), offsetLast = fixture.input("offset_last", 4);
-    std::vector<grh::ValueId> payloads;
+    std::vector<::wolvrix::lib::core::ValueId> payloads;
     for (unsigned i = 0; i < 3; ++i) {
         const auto state = fixture.state("packed_state" + std::to_string(i), 12);
-        const auto payload = fixture.compute(OperationKind::kSliceDynamic, Fixture::type(12), {data, i == 1 ? offsetB : i == 2 ? offsetLast : offsetA});
+        const auto payload = fixture.compute(::wolvrix::lib::dialect::grh::op::sliceDynamic, Fixture::type(12), {data, i == 1 ? offsetB : i == 2 ? offsetLast : offsetA});
         payloads.push_back(payload);
-        fixture.write(OperationKind::kRegisterWritePort, state, {i == 1 ? enableB : enableA, payload, clock});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {i == 1 ? enableB : enableA, payload, clock});
         graph.bindOutputPort("state" + std::to_string(i), fixture.read(state));
     }
     fixture.convert(); fixture.split();
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session);
-    run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=0"});
+    run(fixture.design, "partition-nonsink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=0"});
     const auto& schedule = sim::requireSinkSchedule(&fixture.session, graph);
     require(schedule.generalRuns.size() == 1 && schedule.generalRuns.front().orderedWriters.size() == 3,
             "Conditional packing fixture must keep its A/B/A writers in one run");
@@ -5925,83 +5927,83 @@ void testGroupedNonsinkPublications() {
     const auto clock = fixture.input("group_clock");
     const auto head = fixture.input("group_head", 16), middle = fixture.input("group_middle", 16);
     const auto tail = fixture.input("group_tail", 16), other = fixture.input("group_other", 16);
-    std::vector<std::pair<grh::OperationId, std::string>> placements;
-    const auto place = [&](grh::ValueId value, std::string key) {
+    std::vector<std::pair<::wolvrix::lib::core::OperationId, std::string>> placements;
+    const auto place = [&](::wolvrix::lib::core::ValueId value, std::string key) {
         placements.emplace_back(graph.valueDef(value), std::move(key)); return value;
     };
     const auto constant = [&](unsigned width, unsigned value, const std::string& key) {
         return place(fixture.constant(width, std::to_string(width) + "'d" + std::to_string(value)), key);
     };
-    const auto binary = [&](OperationKind kind, unsigned width, grh::ValueId a, grh::ValueId b,
+    const auto binary = [&](OperationKind kind, unsigned width, ::wolvrix::lib::core::ValueId a, ::wolvrix::lib::core::ValueId b,
                             const std::string& key) {
         return place(fixture.compute(kind, Fixture::type(width), {a, b}), key);
     };
-    const auto slice = [&](grh::ValueId value, unsigned width) {
-        const auto result = place(fixture.compute(OperationKind::kSliceStatic, Fixture::type(width), {value}), "source");
+    const auto slice = [&](::wolvrix::lib::core::ValueId value, unsigned width) {
+        const auto result = place(fixture.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, Fixture::type(width), {value}), "source");
         graph.setAttr(graph.valueDef(result), "sliceStart", int64_t{0});
         graph.setAttr(graph.valueDef(result), "sliceEnd", int64_t{width - 1}); return result;
     };
     const auto headLow = slice(head, 8), middleLow = slice(middle, 8), tailLow = slice(tail, 8), otherLow = slice(other, 8);
     const auto enabled = slice(other, 1), one = constant(1, 1, "source");
-    std::vector<grh::ValueId> firstGroup, secondGroup;
+    std::vector<::wolvrix::lib::core::ValueId> firstGroup, secondGroup;
     auto sumA = constant(16, 0, "consumer_a");
     // More than 1024 emitted lines even at the production budget. The first
     // and final snapshots change independently, while the same dirty flag
     // must survive all intervening helpers.
     for (unsigned i = 0; i < 400; ++i) {
         const auto input = i == 0 ? headLow : i == 399 ? tailLow : middleLow;
-        const auto value = binary(OperationKind::kXor, 8, input, constant(8, (i * 17 + 3) & 255, "source"), "source");
+        const auto value = binary(::wolvrix::lib::dialect::grh::op::bitXor, 8, input, constant(8, (i * 17 + 3) & 255, "source"), "source");
         firstGroup.push_back(value);
-        sumA = binary(OperationKind::kAdd, 16, sumA, value, "consumer_a");
+        sumA = binary(::wolvrix::lib::dialect::grh::op::add, 16, sumA, value, "consumer_a");
     }
     auto sumB = constant(16, 0, "consumer_b");
     for (unsigned i = 0; i < 4; ++i) {
-        const auto value = binary(OperationKind::kAdd, 8, otherLow, constant(8, i * 29 + 7, "source"), "source");
+        const auto value = binary(::wolvrix::lib::dialect::grh::op::add, 8, otherLow, constant(8, i * 29 + 7, "source"), "source");
         secondGroup.push_back(value);
-        sumB = binary(OperationKind::kAdd, 16, sumB, value, "consumer_b");
+        sumB = binary(::wolvrix::lib::dialect::grh::op::add, 16, sumB, value, "consumer_b");
     }
-    const auto singleton = binary(OperationKind::kXor, 8, headLow, constant(8, 90, "source"), "source");
-    const auto payload = binary(OperationKind::kAdd, 8, headLow, constant(8, 7, "source"), "source");
-    const auto emptyPayload = binary(OperationKind::kAdd, 8, headLow, constant(8, 19, "source"), "source");
+    const auto singleton = binary(::wolvrix::lib::dialect::grh::op::bitXor, 8, headLow, constant(8, 90, "source"), "source");
+    const auto payload = binary(::wolvrix::lib::dialect::grh::op::add, 8, headLow, constant(8, 7, "source"), "source");
+    const auto emptyPayload = binary(::wolvrix::lib::dialect::grh::op::add, 8, headLow, constant(8, 19, "source"), "source");
 
     // These owners each have two matching scalar publications, but one also
     // handles String and the other External. They must retain ordinary
     // publication paths even beside an eligible grouped owner.
-    const grh::LogicalType stringType{grh::ValueType::String, 0, false, grh::LogicDomain::TwoState, {}};
-    const auto text = place(fixture.compute(OperationKind::kConstant, stringType, {}), "string");
+    const ::wolvrix::lib::core::LogicalType stringType{::wolvrix::lib::core::ValueType::String, 0, false, ::wolvrix::lib::core::LogicDomain::TwoState, {}};
+    const auto text = place(fixture.compute(::wolvrix::lib::dialect::grh::op::constant, stringType, {}), "string");
     graph.setAttr(graph.valueDef(text), "constValue", std::string("publication"));
-    const auto stringA = binary(OperationKind::kXor, 8, otherLow, constant(8, 51, "string"), "string");
-    const auto stringB = binary(OperationKind::kXor, 8, otherLow, constant(8, 119, "string"), "string");
-    const auto imported = graph.createOperation(OperationKind::kDpicImport, graph.internSymbol("group_publication_effect"));
+    const auto stringA = binary(::wolvrix::lib::dialect::grh::op::bitXor, 8, otherLow, constant(8, 51, "string"), "string");
+    const auto stringB = binary(::wolvrix::lib::dialect::grh::op::bitXor, 8, otherLow, constant(8, 119, "string"), "string");
+    const auto imported = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, graph.internSymbol("group_publication_effect"));
     graph.setAttr(imported, "argsName", std::vector<std::string>{"input", "text"});
     graph.setAttr(imported, "argsDirection", std::vector<std::string>{"input", "input"});
     graph.setAttr(imported, "argsType", std::vector<std::string>{"logic", "string"});
     graph.setAttr(imported, "argsWidth", std::vector<int64_t>{8, 0});
     graph.setAttr(imported, "argsSigned", std::vector<bool>{false, false});
     graph.setAttr(imported, "hasReturn", true); graph.setAttr(imported, "returnWidth", int64_t{8});
-    const auto call = graph.createOperation(OperationKind::kDpicCall);
+    const auto call = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
     graph.setAttr(call, "targetImportSymbol", std::string("group_publication_effect"));
     for (const auto value : {one, headLow, text}) graph.addOperand(call, value);
     const auto sampled = graph.createValue(Fixture::type(8)); graph.addResult(call, sampled); place(sampled, "effect");
-    const auto effectA = binary(OperationKind::kXor, 8, sampled, constant(8, 3, "effect"), "effect");
-    const auto effectB = binary(OperationKind::kAdd, 8, sampled, constant(8, 5, "effect"), "effect");
-    auto sumC = binary(OperationKind::kAdd, 16, singleton, effectA, "consumer_c");
+    const auto effectA = binary(::wolvrix::lib::dialect::grh::op::bitXor, 8, sampled, constant(8, 3, "effect"), "effect");
+    const auto effectB = binary(::wolvrix::lib::dialect::grh::op::add, 8, sampled, constant(8, 5, "effect"), "effect");
+    auto sumC = binary(::wolvrix::lib::dialect::grh::op::add, 16, singleton, effectA, "consumer_c");
     for (const auto value : {effectB, stringA, stringB})
-        sumC = binary(OperationKind::kAdd, 16, sumC, value, "consumer_c");
+        sumC = binary(::wolvrix::lib::dialect::grh::op::add, 16, sumC, value, "consumer_c");
     graph.setOpSymbol(graph.valueDef(sumA), graph.internSymbol("group_consumer_a"));
     graph.setOpSymbol(graph.valueDef(sumB), graph.internSymbol("group_consumer_b"));
-    for (const auto& [name, value] : std::vector<std::pair<std::string, grh::ValueId>>{
+    for (const auto& [name, value] : std::vector<std::pair<std::string, ::wolvrix::lib::core::ValueId>>{
             {"group_sum_a", sumA}, {"group_sum_b", sumB}, {"group_sum_c", sumC}}) {
         graph.bindOutputPort(name, value);
         for (unsigned copy = 0; copy < 2; ++copy) {
             const auto state = fixture.state(name + std::to_string(copy), 16);
-            fixture.write(OperationKind::kRegisterWritePort, state, {one, value, clock});
+            fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {one, value, clock});
             graph.bindOutputPort(name + std::to_string(copy), fixture.read(state));
         }
     }
     for (unsigned copy = 0; copy < 2; ++copy) {
         const auto state = fixture.state("group_small" + std::to_string(copy), 8);
-        fixture.write(OperationKind::kRegisterWritePort, state, {enabled, payload, clock});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {enabled, payload, clock});
         graph.bindOutputPort("group_small" + std::to_string(copy), fixture.read(state));
     }
     // Two large consumers keep this value in nonsink, with neither ordinary
@@ -6009,11 +6011,11 @@ void testGroupedNonsinkPublications() {
     for (unsigned copy = 0; copy < 2; ++copy) {
         const auto name = "group_large" + std::to_string(copy);
         const auto state = fixture.state(name,8192,{1024});
-        fixture.write(OperationKind::kRegisterFillPort,state,{one,emptyPayload,clock});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerFillPort,state,{one,emptyPayload,clock});
         graph.bindOutputPort(name,fixture.read(state,{fixture.constant(10,"0")}));
     }
-    run(fixture.design, "grh-to-grhsim", fixture.session); fixture.split();
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session, {"-clone-shared=0"});
+    run(fixture.design, "grhsim-dialect-translate", fixture.session); fixture.split();
+    run(fixture.design, "partition-nonsink", fixture.session, {"-clone-shared=0"});
     // Fix only the activity partition, after the ordinary extraction has
     // proved these operations belong to nonsink. This makes exact fanout
     // groups independent of the partitioner's cost-model choices.
@@ -6023,8 +6025,8 @@ void testGroupedNonsinkPublications() {
                 "Grouped-publication fixture lost a nonsink operation");
         graph.setAttr(op, sim::kPartition, Owner{"general", "nonsink", "group_" + key, "node_" + key});
     }
-    run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=0"});
-    const auto fanout = [&](grh::ValueId value) {
+    run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=0"});
+    const auto fanout = [&](::wolvrix::lib::core::ValueId value) {
         std::set<Owner> result;
         auto source = owner(graph, graph.valueDef(value)); source.resize(3);
         for (const auto& use : graph.valueUsers(value)) {
@@ -6045,7 +6047,7 @@ void testGroupedNonsinkPublications() {
     require(graph.valueUsers(emptyPayload).size() == 2,
             "Grouped-publication empty payload lost its two large consumers");
     for (const auto& use : graph.valueUsers(emptyPayload))
-        require(sim::isWriter(graph.opKind(use.operation)) && owner(graph,use.operation)[1] == "large-sink",
+        require(::wolvrix::lib::dialect::grhsim::isWriter(graph.opKind(use.operation)) && owner(graph,use.operation)[1] == "large-sink",
                 "Grouped-publication empty payload acquired a sink activity subscriber");
     const std::string support = R"CPP(
 extern "C" std::uint8_t group_publication_effect(std::uint8_t input, const char* text) {
@@ -6111,7 +6113,7 @@ for (unsigned epoch=0;epoch<3;++epoch) {
                    body, false, {{"execution-counters", "on"}});
         const auto directory = artifact(label) / "model";
         const auto functions = mappedRecords(readFile(directory / "code-map.json"), "functions");
-        const auto location = [&](grh::OperationId op) {
+        const auto location = [&](::wolvrix::lib::core::OperationId op) {
             const auto id = "\"o" + std::to_string(op.index) + "\"";
             std::pair<std::string,std::string> result;
             for (const auto& function : functions) if (function.find(id)!=std::string::npos) {
@@ -6137,7 +6139,7 @@ for (unsigned epoch=0;epoch<3;++epoch) {
                     header.substr(frame,end-frame).find("publication_changed")!=std::string::npos,
                 "Grouped-publication fixture did not retain a dirty flag across helper frames");
         const auto source = generatedCpp(directory);
-        for (const auto& [value, store] : std::vector<std::pair<grh::ValueId,std::string>>{
+        for (const auto& [value, store] : std::vector<std::pair<::wolvrix::lib::core::ValueId,std::string>>{
                  {enabled,"smallSinkEnableBoundaryStore"}, {singleton,"nonSinkBoundaryStore"}})
             require(source.find("if ("+store+"."+mappedValue(directory,value)+" != ")!=std::string::npos,
                     "Packed enable or singleton publication lost its ordinary change guard");
@@ -6182,32 +6184,32 @@ for (unsigned epoch=0;epoch<3;++epoch) {
 void testCompletePublicationKeys() {
     Fixture fixture;
     auto& graph = fixture.graph;
-    std::vector<std::pair<grh::OperationId,std::string>> placements;
-    const auto place = [&](grh::ValueId value, const std::string& key) {
+    std::vector<std::pair<::wolvrix::lib::core::OperationId,std::string>> placements;
+    const auto place = [&](::wolvrix::lib::core::ValueId value, const std::string& key) {
         placements.emplace_back(graph.valueDef(value),key); return value;
     };
     const auto constant = [&](unsigned value) {
         return place(fixture.constant(8,"8'd"+std::to_string(value)),"source");
     };
-    std::array<std::array<grh::ValueId,2>,3> pairs;
+    std::array<std::array<::wolvrix::lib::core::ValueId,2>,3> pairs;
     for (unsigned group=0;group<3;++group) {
         const auto input=fixture.input("complete_data_"+std::to_string(group),8);
         for (unsigned i=0;i<2;++i)
-            pairs[group][i]=place(fixture.compute(OperationKind::kAdd,Fixture::type(8),
+            pairs[group][i]=place(fixture.compute(::wolvrix::lib::dialect::grh::op::add,Fixture::type(8),
                 {input,constant(4*group+2*i+1)}),"source");
     }
-    const auto addConsumer = [&](grh::ValueId a,grh::ValueId b) {
-        return place(fixture.compute(OperationKind::kAdd,Fixture::type(16),{a,b}),"consumer");
+    const auto addConsumer = [&](::wolvrix::lib::core::ValueId a,::wolvrix::lib::core::ValueId b) {
+        return place(fixture.compute(::wolvrix::lib::dialect::grh::op::add,Fixture::type(16),{a,b}),"consumer");
     };
     const auto consumer=addConsumer(addConsumer(pairs[0][0],pairs[0][1]),
                                     addConsumer(pairs[1][0],pairs[1][1]));
     graph.bindOutputPort("complete_sum",consumer);
-    std::vector<grh::OperationId> writers;
+    std::vector<::wolvrix::lib::core::OperationId> writers;
     const auto writePair = [&](unsigned group,unsigned clock) {
-        const auto data=fixture.compute(OperationKind::kAdd,Fixture::type(8),{pairs[group][0],pairs[group][1]});
+        const auto data=fixture.compute(::wolvrix::lib::dialect::grh::op::add,Fixture::type(8),{pairs[group][0],pairs[group][1]});
         const auto name="complete_q_"+std::to_string(writers.size());
         const auto state=fixture.state(name,8);
-        const auto writer=fixture.write(OperationKind::kRegisterWritePort,state,
+        const auto writer=fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,state,
             {fixture.constant(1,"1'b1"),data,fixture.input("complete_clock_"+std::to_string(clock))});
         graph.bindOutputPort(name,fixture.read(state)); writers.push_back(writer);
     };
@@ -6215,21 +6217,21 @@ void testCompletePublicationKeys() {
     const auto observedClock=fixture.input("complete_clock_4");
     for (unsigned i=0;i<2;++i) {
         const auto state=fixture.state("complete_observed_"+std::to_string(i),16);
-        fixture.write(OperationKind::kRegisterWritePort,state,{fixture.constant(1,"1'b1"),consumer,observedClock});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,state,{fixture.constant(1,"1'b1"),consumer,observedClock});
         graph.bindOutputPort("complete_observed_"+std::to_string(i),fixture.read(state));
     }
-    run(fixture.design,"grh-to-grhsim",fixture.session); fixture.split();
-    run(fixture.design,"grhsim-partition-nonsink",fixture.session,{"-clone-shared=0"});
+    run(fixture.design,"grhsim-dialect-translate",fixture.session); fixture.split();
+    run(fixture.design,"partition-nonsink",fixture.session,{"-clone-shared=0"});
     for (const auto& [op,key] : placements) {
         const auto path=owner(graph,op);
         require(path.size()==4 && path[0]=="general" && path[1]=="nonsink",
                 "Complete-key fixture lost its original nonsink publication");
         graph.setAttr(op,sim::kPartition,Owner{"general","nonsink","complete_"+key,"node_"+key});
     }
-    run(fixture.design,"grhsim-partition-sink",fixture.session,{"-enable-guard-min-size=0"});
+    run(fixture.design,"partition-sink",fixture.session,{"-enable-guard-min-size=0"});
     const auto& schedule=sim::requireSinkSchedule(&fixture.session,graph);
     require(schedule.generalRuns.size()==5,"Complete-key fixture lost its five exact clock runs");
-    const auto nonsinkFanout = [&](grh::ValueId value) {
+    const auto nonsinkFanout = [&](::wolvrix::lib::core::ValueId value) {
         std::set<Owner> result;
         auto source=owner(graph,graph.valueDef(value)); source.resize(3);
         for (const auto& use : graph.valueUsers(value)) {
@@ -6245,7 +6247,7 @@ void testCompletePublicationKeys() {
                 nonsinkFanout(pairs[2][0]).empty() && nonsinkFanout(pairs[2][1]).empty(),
             "Complete-key fixture lost equal NS fanouts or empty-NS sink publications");
     std::array<std::uint64_t,3> sinkMasks{};
-    std::vector<std::pair<grh::OperationId,std::string>> sites;
+    std::vector<std::pair<::wolvrix::lib::core::OperationId,std::string>> sites;
     for (unsigned i=0;i<writers.size();++i) {
         std::optional<std::size_t> runOrdinal;
         for (std::size_t run=0;run<schedule.generalRuns.size();++run)
@@ -6254,7 +6256,7 @@ void testCompletePublicationKeys() {
         require(runOrdinal.has_value(),"Complete-key writer lost its exact run");
         sinkMasks[i<2 ? i : 2] |= std::uint64_t{1} << *runOrdinal;
         const auto payload=graph.valueDef(graph.opOperands(writers[i])[2]);
-        require(graph.opKind(payload)==OperationKind::kAdd && owner(graph,payload)==schedule.generalRuns[*runOrdinal].partitionKey,
+        require(graph.opKind(payload)==::wolvrix::lib::dialect::grh::op::add && owner(graph,payload)==schedule.generalRuns[*runOrdinal].partitionKey,
                 "Complete-key fixture lost its private counted payload");
         sites.emplace_back(writers[i],"writer-sample"); sites.emplace_back(payload,"operation");
     }
@@ -6311,7 +6313,7 @@ for(unsigned epoch=0;epoch<2;++epoch) {
         const auto sourceRoot=batchActivityRoot(directory,graph.valueDef(pairs[0][0]));
         const auto cpp=batchActivityRootCpp(directory,sourceRoot);
         const auto map=readFile(directory/"code-map.json");
-        const auto primary = [&](grh::ValueId value) {
+        const auto primary = [&](::wolvrix::lib::core::ValueId value) {
             const auto prefix="{\"value_id\":\"v"+std::to_string(value.index)+"\",";
             for (const auto& record : mappedRecords(map,"values")) if (record.starts_with(prefix))
                 for (const auto& storage : mappedRecords(record,"storage")) {
@@ -6321,7 +6323,7 @@ for(unsigned epoch=0;epoch<2;++epoch) {
                 }
             throw std::runtime_error("Complete-key source lost its primary snapshot");
         };
-        const auto flagFor = [&](grh::ValueId value) {
+        const auto flagFor = [&](::wolvrix::lib::core::ValueId value) {
             require(batchActivityRoot(directory,graph.valueDef(value))==sourceRoot,
                     "Complete-key source publications no longer share one owner");
             const auto term=" |= "+primary(value)+" != ";
@@ -6361,13 +6363,13 @@ for(unsigned epoch=0;epoch<2;++epoch) {
 }
 
 void testImmutableConstantSources() {
-    const auto valueRecord = [](const std::filesystem::path& directory, grh::ValueId value) {
+    const auto valueRecord = [](const std::filesystem::path& directory, ::wolvrix::lib::core::ValueId value) {
         const auto prefix = "{\"value_id\":\"v" + std::to_string(value.index) + "\",";
         for (const auto& record : mappedRecords(readFile(directory / "code-map.json"), "values"))
             if (record.starts_with(prefix)) return record;
         throw std::runtime_error("Immutable-source value is absent from code map");
     };
-    const auto primary = [&](const std::filesystem::path& directory, grh::ValueId value) {
+    const auto primary = [&](const std::filesystem::path& directory, ::wolvrix::lib::core::ValueId value) {
         for (const auto& record : mappedRecords(valueRecord(directory, value), "storage")) {
             std::smatch match;
             if (record.find("\"role\":\"primary\"") != std::string::npos &&
@@ -6376,7 +6378,7 @@ void testImmutableConstantSources() {
         }
         return std::string{};
     };
-    const auto operationBlock = [](const std::string& cpp, grh::OperationId op) {
+    const auto operationBlock = [](const std::string& cpp, ::wolvrix::lib::core::OperationId op) {
         const auto marker = "/* op o" + std::to_string(op.index) + ' ';
         std::istringstream input(cpp); std::string line, result; bool collecting = false;
         while (std::getline(input, line)) {
@@ -6389,7 +6391,7 @@ void testImmutableConstantSources() {
         require(!result.empty(), "Immutable-source operation lost its counter/provenance site");
         return result;
     };
-    const auto rootFunction = [](const std::filesystem::path& directory, grh::OperationId op) {
+    const auto rootFunction = [](const std::filesystem::path& directory, ::wolvrix::lib::core::OperationId op) {
         const auto id = "\"o" + std::to_string(op.index) + "\"";
         for (const auto& record : mappedRecords(readFile(directory / "code-map.json"), "functions")) {
             if (record.find(id) == std::string::npos) continue;
@@ -6404,14 +6406,14 @@ void testImmutableConstantSources() {
     Fixture fixture; auto& graph = fixture.graph;
     const auto clock = fixture.input("immutable_clock"), enable = fixture.input("immutable_enable");
     const auto marker = fixture.input("immutable_marker", 8);
-    std::vector<std::pair<grh::OperationId, std::string>> placements;
-    const auto place = [&](grh::ValueId value, const std::string& key) {
+    std::vector<std::pair<::wolvrix::lib::core::OperationId, std::string>> placements;
+    const auto place = [&](::wolvrix::lib::core::ValueId value, const std::string& key) {
         placements.emplace_back(graph.valueDef(value), key); return value;
     };
     const auto one = place(fixture.constant(1, "1'b1"), "root");
     struct NumericCase {
         unsigned width; bool sign; std::string text, bits;
-        grh::ValueId constant{}, same{}, cross{};
+        ::wolvrix::lib::core::ValueId constant{}, same{}, cross{};
     };
     std::vector<NumericCase> cases{
         {1, false, "1'b1", "1"},
@@ -6430,18 +6432,18 @@ void testImmutableConstantSources() {
         auto type = Fixture::type(item.width); type.isSigned = item.sign;
         const auto input = graph.createValue(graph.internSymbol("immutable_input_" + suffix), type);
         graph.bindInputPort("immutable_input_" + suffix, input);
-        item.constant = place(fixture.compute(OperationKind::kConstant, type, {}), "source_" + suffix);
+        item.constant = place(fixture.compute(::wolvrix::lib::dialect::grh::op::constant, type, {}), "source_" + suffix);
         graph.setAttr(graph.valueDef(item.constant), "constValue", item.text);
         graph.setOpSymbol(graph.valueDef(item.constant), graph.internSymbol("immutable_constant_" + suffix));
-        item.same = place(fixture.compute(OperationKind::kAdd, type, {input, item.constant}), "source_" + suffix);
-        item.cross = place(fixture.compute(OperationKind::kXor, type, {input, item.constant}), "consumer_" + suffix);
-        const auto target = graph.createOperation(OperationKind::kDpicImport, graph.internSymbol("immutable_numeric_" + suffix));
+        item.same = place(fixture.compute(::wolvrix::lib::dialect::grh::op::add, type, {input, item.constant}), "source_" + suffix);
+        item.cross = place(fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, type, {input, item.constant}), "consumer_" + suffix);
+        const auto target = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, graph.internSymbol("immutable_numeric_" + suffix));
         graph.setAttr(target, "argsName", std::vector<std::string>{"input", "sum", "cross"});
         graph.setAttr(target, "argsDirection", std::vector<std::string>(3, "input"));
         graph.setAttr(target, "argsWidth", std::vector<int64_t>(3, item.width));
         graph.setAttr(target, "argsSigned", std::vector<bool>(3, item.sign));
         graph.setAttr(target, "hasReturn", true); graph.setAttr(target, "returnWidth", int64_t{8});
-        const auto call = graph.createOperation(OperationKind::kDpicCall);
+        const auto call = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
         graph.setAttr(call, "targetImportSymbol", "immutable_numeric_" + suffix);
         for (const auto value : {one, input, item.same, item.cross}) graph.addOperand(call, value);
         const auto result = graph.createValue(Fixture::type(8)); graph.addResult(call, result); place(result, "audit_" + suffix);
@@ -6461,13 +6463,13 @@ void testImmutableConstantSources() {
     }
     // Byte-contiguous array assignment copies from the physical scalar by
     // address; its immutable RHS shortcut must not feed memcpy an rvalue.
-    const auto copiedArray = place(fixture.compute(OperationKind::kAssign, Fixture::type(64, {8}),
+    const auto copiedArray = place(fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(64, {8}),
         {cases[4].constant}), "array_copy");
-    const auto copiedScalar = place(fixture.compute(OperationKind::kAssign, Fixture::type(64),
+    const auto copiedScalar = place(fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(64),
         {copiedArray}), "array_copy");
-    const grh::LogicalType stringType{grh::ValueType::String, 0, false, grh::LogicDomain::TwoState, {}};
+    const ::wolvrix::lib::core::LogicalType stringType{::wolvrix::lib::core::ValueType::String, 0, false, ::wolvrix::lib::core::LogicDomain::TwoState, {}};
     const auto textConstant = [&](const std::string& text) {
-        const auto value = place(fixture.compute(OperationKind::kConstant, stringType, {}), "strings");
+        const auto value = place(fixture.compute(::wolvrix::lib::dialect::grh::op::constant, stringType, {}), "strings");
         graph.setAttr(graph.valueDef(value), "constValue", text); return value;
     };
     const auto localText = textConstant(std::string(160, 'L') + "/\"\\\n\t@\xc3\xa9");
@@ -6475,13 +6477,13 @@ void testImmutableConstantSources() {
     const auto nulText = textConstant(std::string("A\0B", 3));
     const auto format = textConstant("immutable %s %s %s %d %h %h packed=%h");
     auto packedType = Fixture::type(72, {2, 3, 4}); packedType.isSigned = true;
-    const auto packedConstant = place(fixture.compute(OperationKind::kConstant, packedType, {}), "strings");
+    const auto packedConstant = place(fixture.compute(::wolvrix::lib::dialect::grh::op::constant, packedType, {}), "strings");
     graph.setAttr(graph.valueDef(packedConstant), "constValue", std::string("72'hd792e4a3b65c1987af"));
     graph.setValueSymbol(storedText, graph.internSymbol("immutable_stored_text"));
     graph.addDeclaredSymbol(graph.valueSymbol(storedText));
     const auto imported = [&](const std::string& name, const std::vector<std::string>& kinds,
                               const std::vector<int64_t>& widths) {
-        const auto target = graph.createOperation(OperationKind::kDpicImport, graph.internSymbol(name));
+        const auto target = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, graph.internSymbol(name));
         std::vector<std::string> names;
         for (std::size_t i = 0; i < widths.size(); ++i) names.push_back("arg" + std::to_string(i));
         graph.setAttr(target, "argsName", names); graph.setAttr(target, "argsType", kinds);
@@ -6491,7 +6493,7 @@ void testImmutableConstantSources() {
         return target;
     };
     const auto stringsTarget = imported("immutable_strings", {"string", "string", "string", "logic"}, {0, 0, 0, 8});
-    const auto stringsCall = graph.createOperation(OperationKind::kDpicCall);
+    const auto stringsCall = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
     graph.setAttr(stringsCall, "targetImportSymbol", std::string(graph.getOperation(stringsTarget).symbolText()));
     for (const auto value : {one, localText, storedText, nulText, marker}) graph.addOperand(stringsCall, value);
     const auto stringsResult = graph.createValue(Fixture::type(8)); graph.addResult(stringsCall, stringsResult); place(stringsResult, "strings");
@@ -6502,13 +6504,13 @@ void testImmutableConstantSources() {
         cases[1].constant, cases[4].constant, cases[7].constant, packedConstant, clock}, {"posedge"});
     placements.emplace_back(task, "strings");
     const auto storedTarget = imported("immutable_stored", {"string"}, {0});
-    const auto storedCall = graph.createOperation(OperationKind::kDpicCall);
+    const auto storedCall = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
     graph.setAttr(storedCall, "targetImportSymbol", std::string(graph.getOperation(storedTarget).symbolText()));
     for (const auto value : {one, storedText}) graph.addOperand(storedCall, value);
     const auto storedResult = graph.createValue(Fixture::type(8)); graph.addResult(storedCall, storedResult); place(storedResult, "strings_consumer");
     graph.bindOutputPort("immutable_stored_result", storedResult);
     const auto copiedTarget = imported("immutable_copied_constant", {"logic"}, {64});
-    const auto copiedCall = graph.createOperation(OperationKind::kDpicCall);
+    const auto copiedCall = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
     graph.setAttr(copiedCall, "targetImportSymbol", std::string(graph.getOperation(copiedTarget).symbolText()));
     for (const auto value : {one, copiedScalar}) graph.addOperand(copiedCall, value);
     const auto copiedResult = graph.createValue(Fixture::type(8)); graph.addResult(copiedCall, copiedResult); place(copiedResult, "array_copy_audit");
@@ -6537,15 +6539,15 @@ static std::array<unsigned long long,2> immutableCounts(GrhSIM_top& model) {
     std::fclose(stream); assert(found[0] && found[1]); return result;
 }
 )CPP";
-    run(fixture.design, "grh-to-grhsim", fixture.session); fixture.split();
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session, {"-clone-shared=0"});
+    run(fixture.design, "grhsim-dialect-translate", fixture.session); fixture.split();
+    run(fixture.design, "partition-nonsink", fixture.session, {"-clone-shared=0"});
     for (const auto& [op, key] : placements) {
         const auto path = owner(graph, op);
         require(path.size() == 4 && path[0] == "general" && path[1] == "nonsink",
                 "Immutable-source fixture lost an original General nonsink operation");
         graph.setAttr(op, sim::kPartition, Owner{"general", "nonsink", "immutable_" + key, "node_" + key});
     }
-    run(fixture.design, "grhsim-partition-sink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session);
     const std::string body = "GrhSIM_top peer;\nauto exercise=[&](GrhSIM_top& m,unsigned step) {\n" + prepare +
         "m.immutable_marker=step*13; m.immutable_enable=true; m.immutable_clock=false; m.eval();\n" + verify +
         "assert(m.immutable_strings_result==static_cast<std::uint8_t>(m.immutable_marker+3)); "
@@ -6630,10 +6632,10 @@ static std::array<unsigned long long,2> immutableCounts(GrhSIM_top& model) {
     Fixture events; auto& eventGraph = events.graph;
     const auto requested = events.input("immutable_request"), data = events.input("immutable_event_data", 8);
     const auto eventOne = events.constant(1, "1'b1"), numericConstant = events.constant(7, "7'h5d");
-    const auto eventText = events.compute(OperationKind::kConstant, stringType, {});
+    const auto eventText = events.compute(::wolvrix::lib::dialect::grh::op::constant, stringType, {});
     eventGraph.setAttr(eventGraph.valueDef(eventText), "constValue", std::string("ready"));
     const auto sampledCall = [&](const std::string& name, bool text) {
-        const auto target = eventGraph.createOperation(OperationKind::kDpicImport, eventGraph.internSymbol(name));
+        const auto target = eventGraph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, eventGraph.internSymbol(name));
         eventGraph.setAttr(target, "argsName", std::vector<std::string>{"requested", "constant"});
         eventGraph.setAttr(target, "argsDirection", std::vector<std::string>(2, "input"));
         eventGraph.setAttr(target, "argsType", std::vector<std::string>{"logic", text ? "string" : "logic"});
@@ -6642,7 +6644,7 @@ static std::array<unsigned long long,2> immutableCounts(GrhSIM_top& model) {
         eventGraph.setAttr(target, "hasReturn", true);
         eventGraph.setAttr(target, "returnType", std::string(text ? "string" : "logic"));
         eventGraph.setAttr(target, "returnWidth", int64_t{text ? 0 : 1});
-        const auto call = eventGraph.createOperation(OperationKind::kDpicCall);
+        const auto call = eventGraph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
         eventGraph.setAttr(call, "targetImportSymbol", name);
         for (const auto value : {eventOne, requested, text ? eventText : numericConstant}) eventGraph.addOperand(call, value);
         const auto result = eventGraph.createValue(text ? stringType : Fixture::type(1));
@@ -6650,17 +6652,17 @@ static std::array<unsigned long long,2> immutableCounts(GrhSIM_top& model) {
     };
     const auto numericSample = sampledCall("immutable_sample_numeric", false);
     const auto textSample = sampledCall("immutable_sample_text", true);
-    const auto textClock = events.compute(OperationKind::kEq, Fixture::type(1), {textSample, eventText});
+    const auto textClock = events.compute(::wolvrix::lib::dialect::grh::op::eq, Fixture::type(1), {textSample, eventText});
     const auto numericState = events.state("immutable_numeric_seen", 8), textState = events.state("immutable_text_seen", 8);
-    events.write(OperationKind::kRegisterWritePort, numericState, {eventOne, data, numericSample});
-    events.write(OperationKind::kRegisterWritePort, textState, {eventOne, data, textClock});
+    events.write(::wolvrix::lib::dialect::grh::op::registerWritePort, numericState, {eventOne, data, numericSample});
+    events.write(::wolvrix::lib::dialect::grh::op::registerWritePort, textState, {eventOne, data, textClock});
     eventGraph.bindOutputPort("immutable_numeric_seen", events.read(numericState));
     eventGraph.bindOutputPort("immutable_text_seen", events.read(textState));
-    run(events.design, "grh-to-grhsim", events.session); events.split(); events.partition();
+    run(events.design, "grhsim-dialect-translate", events.session); events.split(); events.partition();
     for (const auto value : {numericSample, textSample}) {
         const auto producer = eventGraph.valueDef(value);
-        require(eventGraph.opKind(producer) == sim::kDpiCall &&
-                    sim::attribute<bool>(eventGraph, producer, "grhsim.sampleBoundary").value_or(false),
+        require(eventGraph.opKind(producer) == ::wolvrix::lib::dialect::grhsim::op::dpiCall &&
+                    ::wolvrix::lib::core::readAttribute<bool>(eventGraph, producer, "grhsim.sampleBoundary").value_or(false),
                 "Immutable Event fixture lost its legal effectful sample boundary");
         require(std::any_of(eventGraph.valueUsers(value).begin(), eventGraph.valueUsers(value).end(), [&](const auto& use) {
                     return owner(eventGraph, use.operation) == Owner{"event"};
@@ -6714,36 +6716,36 @@ for(unsigned epoch=0;epoch<3;++epoch) {
     Fixture interrupted; auto& interruptedGraph = interrupted.graph;
     const auto interruptedOne = interrupted.constant(1, "1'b1");
     const auto beforeThrow = interrupted.constant(8, "8'd29");
-    const auto throwingTarget = interruptedGraph.createOperation(OperationKind::kDpicImport,
+    const auto throwingTarget = interruptedGraph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport,
         interruptedGraph.internSymbol("immutable_throw_once"));
     interruptedGraph.setAttr(throwingTarget, "argsName", std::vector<std::string>{"before"});
     interruptedGraph.setAttr(throwingTarget, "argsDirection", std::vector<std::string>{"input"});
     interruptedGraph.setAttr(throwingTarget, "argsWidth", std::vector<int64_t>{8});
     interruptedGraph.setAttr(throwingTarget, "argsSigned", std::vector<bool>{false});
     interruptedGraph.setAttr(throwingTarget, "hasReturn", false);
-    const auto throwingCall = interruptedGraph.createOperation(OperationKind::kDpicCall);
+    const auto throwingCall = interruptedGraph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
     interruptedGraph.setAttr(throwingCall, "targetImportSymbol", std::string("immutable_throw_once"));
     interruptedGraph.addOperand(throwingCall, interruptedOne); interruptedGraph.addOperand(throwingCall, beforeThrow);
     const auto afterThrow = interrupted.constant(8, "8'd101");
-    const auto afterTarget = interruptedGraph.createOperation(OperationKind::kDpicImport,
+    const auto afterTarget = interruptedGraph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport,
         interruptedGraph.internSymbol("immutable_after_throw"));
     interruptedGraph.setAttr(afterTarget, "argsName", std::vector<std::string>{"before", "after"});
     interruptedGraph.setAttr(afterTarget, "argsDirection", std::vector<std::string>(2, "input"));
     interruptedGraph.setAttr(afterTarget, "argsWidth", std::vector<int64_t>(2, 8));
     interruptedGraph.setAttr(afterTarget, "argsSigned", std::vector<bool>(2, false));
     interruptedGraph.setAttr(afterTarget, "hasReturn", true); interruptedGraph.setAttr(afterTarget, "returnWidth", int64_t{8});
-    const auto afterCall = interruptedGraph.createOperation(OperationKind::kDpicCall);
+    const auto afterCall = interruptedGraph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
     interruptedGraph.setAttr(afterCall, "targetImportSymbol", std::string("immutable_after_throw"));
     for (const auto value : {interruptedOne, beforeThrow, afterThrow}) interruptedGraph.addOperand(afterCall, value);
     const auto afterResult = interruptedGraph.createValue(Fixture::type(8)); interruptedGraph.addResult(afterCall, afterResult);
     interruptedGraph.bindOutputPort("immutable_after_throw", afterResult);
-    run(interrupted.design, "grh-to-grhsim", interrupted.session);
+    run(interrupted.design, "grhsim-dialect-translate", interrupted.session);
     // Keep the fire constant before the throwing call too. The converter's
     // appended equivalent constant must not accidentally reorder this fixture.
     interruptedGraph.replaceOperand(throwingCall, 0, interruptedOne);
     interruptedGraph.replaceOperand(afterCall, 0, interruptedOne);
     interrupted.split();
-    run(interrupted.design, "grhsim-partition-nonsink", interrupted.session, {"-clone-shared=0"});
+    run(interrupted.design, "partition-nonsink", interrupted.session, {"-clone-shared=0"});
     for (const auto op : {interruptedGraph.valueDef(interruptedOne), interruptedGraph.valueDef(beforeThrow),
                           throwingCall, interruptedGraph.valueDef(afterThrow)}) {
         require(owner(interruptedGraph, op).size() == 4 && owner(interruptedGraph, op)[1] == "nonsink",
@@ -6751,7 +6753,7 @@ for(unsigned epoch=0;epoch<3;++epoch) {
         interruptedGraph.setAttr(op, sim::kPartition, Owner{"general", "nonsink", "immutable_throw_source", "source"});
     }
     interruptedGraph.setAttr(afterCall, sim::kPartition, Owner{"general", "nonsink", "immutable_throw_consumer", "consumer"});
-    run(interrupted.design, "grhsim-partition-sink", interrupted.session);
+    run(interrupted.design, "partition-sink", interrupted.session);
     const std::string interruptedSupport = R"CPP(
 static bool immutableThrowNext;
 extern "C" void immutable_throw_once(std::uint8_t before) {
@@ -6799,7 +6801,7 @@ void testLargeCaptureMetadata() {
     const auto mask = fixture.constant(8, "8'hf0"), zeroMask = fixture.constant(8, "8'h00");
     const auto memory = [&](const std::string& name, unsigned cells, const std::string& initial) {
         const auto state = fixture.state(name, cells * 8, {cells});
-        grh::setStateInitSpec(graph, state, {{grh::InitKind::Fill, initial}});
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Fill, initial}});
         graph.bindOutputPort(name, fixture.read(state)); return state;
     };
     const auto priority = memory("capture_priority", 8, "8'h39");
@@ -6808,51 +6810,51 @@ void testLargeCaptureMetadata() {
     const auto stableMixed = memory("capture_stable_mixed", 2, "8'h27");
     const auto local = memory("capture_local", 2, "8'h4d");
     const auto bulk = memory("capture_bulk", 65, "8'h5a");
-    std::vector<grh::OperationId> writers;
-    const auto write = [&](OperationKind kind, grh::OperationId state,
-                           std::initializer_list<grh::ValueId> args,
+    std::vector<::wolvrix::lib::core::OperationId> writers;
+    const auto write = [&](OperationKind kind, ::wolvrix::lib::core::OperationId state,
+                           std::initializer_list<::wolvrix::lib::core::ValueId> args,
                            std::vector<std::string> edges = {"posedge"}) {
         const auto op = fixture.write(kind, state, args, std::move(edges)); writers.push_back(op); return op;
     };
-    const auto firstA = write(OperationKind::kRegisterWriteArrayPort, priority, {enableA, zero, high, clockA});
-    write(OperationKind::kRegisterWriteArrayPort, priority, {enableB, zero, data, clockA});
-    const auto lastA = write(OperationKind::kRegisterWriteArrayMaskPort, priority, {enableA, zero, last, mask, clockA});
-    write(OperationKind::kRegisterWriteArrayPort, priority, {enableA, one, high, clockA});
-    const auto invalidWrite = write(OperationKind::kRegisterWriteArrayPort, priority, {enableA, invalid, high, clockA});
-    write(OperationKind::kRegisterWriteArrayMaskPort, priority, {enableA, two, high, zeroMask, clockA});
-    write(OperationKind::kRegisterWriteArrayPort, dynamic, {enableA, index, data, clockA});
-    const auto mixedFirst = write(OperationKind::kRegisterWriteArrayPort, mixed,
+    const auto firstA = write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, priority, {enableA, zero, high, clockA});
+    write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, priority, {enableB, zero, data, clockA});
+    const auto lastA = write(::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort, priority, {enableA, zero, last, mask, clockA});
+    write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, priority, {enableA, one, high, clockA});
+    const auto invalidWrite = write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, priority, {enableA, invalid, high, clockA});
+    write(::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort, priority, {enableA, two, high, zeroMask, clockA});
+    write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, dynamic, {enableA, index, data, clockA});
+    const auto mixedFirst = write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, mixed,
         {enableA, zero, data, clockA, clockB}, {"posedge", "negedge"});
-    const auto mixedLast = write(OperationKind::kRegisterWriteArrayPort, mixed,
+    const auto mixedLast = write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, mixed,
         {enableA, one, high, clockA, clockB}, {"posedge", "negedge"});
-    const auto stableMixedFirst = write(OperationKind::kRegisterWriteArrayPort, stableMixed,
+    const auto stableMixedFirst = write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, stableMixed,
         {enableA, zero, data, clockA, clockB}, {"posedge", "posedge"});
-    const auto stableMixedLast = write(OperationKind::kRegisterWriteArrayPort, stableMixed,
+    const auto stableMixedLast = write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, stableMixed,
         {enableA, one, high, clockA, clockB}, {"posedge", "posedge"});
-    const auto localEnableA = fixture.compute(OperationKind::kAnd, Fixture::type(1), {raw, gate});
-    const auto localEnableB = fixture.compute(OperationKind::kAnd, Fixture::type(1), {raw, gate});
-    const auto localFirst = write(OperationKind::kRegisterWriteArrayPort, local, {localEnableA, zero, data, clockA});
-    const auto localLast = write(OperationKind::kRegisterWriteArrayPort, local, {localEnableB, one, high, clockA});
-    std::vector<grh::OperationId> bulkWriters;
+    const auto localEnableA = fixture.compute(::wolvrix::lib::dialect::grh::op::bitAnd, Fixture::type(1), {raw, gate});
+    const auto localEnableB = fixture.compute(::wolvrix::lib::dialect::grh::op::bitAnd, Fixture::type(1), {raw, gate});
+    const auto localFirst = write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, local, {localEnableA, zero, data, clockA});
+    const auto localLast = write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, local, {localEnableB, one, high, clockA});
+    std::vector<::wolvrix::lib::core::OperationId> bulkWriters;
     for (unsigned i = 0; i < 65; ++i)
-        bulkWriters.push_back(write(OperationKind::kRegisterWriteArrayPort, bulk,
+        bulkWriters.push_back(write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, bulk,
             {enableA, fixture.constant(7, "7'd" + std::to_string(i)),
              fixture.constant(8, "8'd" + std::to_string((i * 3 + 7) & 255)), clockA}));
     const auto wide = fixture.state("capture_wide", 260, {2});
     auto wideStateType = Fixture::type(260, {2}); wideStateType.isSigned = true;
-    grh::setStateLogicalType(graph, wide, wideStateType);
-    grh::setStateInitSpec(graph, wide, {{grh::InitKind::Fill, "130'h20000000000000000000000000000000b"}});
+    ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, wide, wideStateType);
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, wide, {{::wolvrix::lib::dialect::grh::InitKind::Fill, "130'h20000000000000000000000000000000b"}});
     graph.bindOutputPort("capture_wide", fixture.read(wide));
-    const auto negative = fixture.compute(OperationKind::kConstant, wideType, {});
+    const auto negative = fixture.compute(::wolvrix::lib::dialect::grh::op::constant, wideType, {});
     graph.setAttr(graph.valueDef(negative), "constValue", std::string("130'sh3fffffffffffffffffffffffffffffffd"));
     const auto wideMask = fixture.constant(130, "130'h1000000000000000100000000000000ff");
-    write(OperationKind::kRegisterWriteArrayPort, wide, {enableB, zero, wideData, clockA});
-    const auto wideWrite = write(OperationKind::kRegisterWriteArrayMaskPort, wide,
+    write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, wide, {enableB, zero, wideData, clockA});
+    const auto wideWrite = write(::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort, wide,
         {enableA, zero, negative, wideMask, clockA});
-    run(fixture.design, "grh-to-grhsim", fixture.session);
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
     // Positive alias cases use the same stable Event boundary identity.
     const auto sharedFire = graph.opOperands(firstA)[0];
-    require(graph.opKind(graph.valueDef(sharedFire)) == sim::kEdgeDetect,
+    require(graph.opKind(graph.valueDef(sharedFire)) == ::wolvrix::lib::dialect::grhsim::op::edgeDetect,
             "Capture metadata fixture lost its stable Event fire");
     for (const auto op : writers) if (op != mixedFirst && op != mixedLast &&
             op != stableMixedFirst && op != stableMixedLast)
@@ -6862,11 +6864,11 @@ void testLargeCaptureMetadata() {
     for (const auto op : {mixedFirst, mixedLast}) {
         const auto fire = graph.opOperands(op)[0];
         const auto join = graph.valueDef(fire);
-        require(graph.opKind(join) == OperationKind::kOr && graph.opOperands(join).size() == 2,
+        require(graph.opKind(join) == ::wolvrix::lib::dialect::grh::op::bitOr && graph.opOperands(join).size() == 2,
                 "Capture metadata fixture lost its multi-clock join");
         const auto first = graph.opOperands(join)[0];
         const auto second = graph.opOperands(join)[1];
-        const auto localFire = fixture.compute(OperationKind::kOr, Fixture::type(1), {first, second});
+        const auto localFire = fixture.compute(::wolvrix::lib::dialect::grh::op::bitOr, Fixture::type(1), {first, second});
         graph.replaceOperand(op, 0, localFire);
     }
     // Two users keep this OR in a nonsink owner. The writer-local ORs above
@@ -6874,10 +6876,10 @@ void testLargeCaptureMetadata() {
     // sink groups cannot pick a local OR as this shared run's fresh fire.
     const auto stableMixedFire = graph.opOperands(stableMixedFirst)[0];
     graph.replaceOperand(stableMixedLast, 0, stableMixedFire);
-    run(fixture.design, "grhsim-split-event-and-output", fixture.session);
-    run(fixture.design, "grhsim-split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=1"});
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session, {"-clone-shared=0"});
-    run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=2"});
+    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=1"});
+    run(fixture.design, "partition-nonsink", fixture.session, {"-clone-shared=0"});
+    run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=2"});
     const auto& captureSchedule = sim::requireSinkSchedule(&fixture.session, graph);
     require(std::any_of(captureSchedule.sinkGroups.begin(), captureSchedule.sinkGroups.end(),
                 [](const auto& group) { return !group.guards.empty(); }),
@@ -6892,7 +6894,7 @@ void testLargeCaptureMetadata() {
                 "Capture metadata fixture lost its unstable writer-local enable");
     for (const auto op : {mixedFirst, mixedLast}) {
         const auto fire = graph.opOperands(op)[0];
-        require(graph.opKind(graph.valueDef(fire)) == OperationKind::kOr &&
+        require(graph.opKind(graph.valueDef(fire)) == ::wolvrix::lib::dialect::grh::op::bitOr &&
                     owner(graph, graph.valueDef(fire)) == owner(graph, op),
                 "Capture metadata fixture lost its writer-local multi-clock fire");
     }
@@ -6955,17 +6957,17 @@ for (unsigned epoch=0; epoch<3; ++epoch) {
                 {{"mem-enable-bitmap", bitmap}, {"mem-write-activate", "on-write"}, {"large-capture-specialization", specialization}});
             const auto directory = artifact(label) / "model";
             const auto operations = mappedRecords(readFile(directory / "code-map.json"), "operations");
-            const auto record = [&](grh::OperationId op) -> const std::string& {
+            const auto record = [&](::wolvrix::lib::core::OperationId op) -> const std::string& {
                 const auto prefix = "{\"operation_id\":\"o" + std::to_string(op.index) + "\",";
                 for (const auto& item : operations) if (item.starts_with(prefix)) return item;
                 throw std::runtime_error("Large capture writer missing from code map");
             };
-            const auto bit = [&](grh::OperationId op, const std::string& name) {
+            const auto bit = [&](::wolvrix::lib::core::OperationId op, const std::string& name) {
                 std::smatch found;
                 require(std::regex_search(record(op), found, std::regex("\"" + name + "\":([0-9]+)")), "Missing capture bit metadata");
                 return std::stoul(found[1]);
             };
-            const auto captured = [&](grh::OperationId op, unsigned arg) {
+            const auto captured = [&](::wolvrix::lib::core::OperationId op, unsigned arg) {
                 for (const auto& item : mappedRecords(record(op), "captures")) {
                     if (item.find("\"role\":\"argument-" + std::to_string(arg) + "\"") == std::string::npos) continue;
                     std::smatch found; require(std::regex_search(item, found, std::regex(R"REGEX("reference":"([^"]+)")REGEX")), "Capture omitted actual source");
@@ -6995,7 +6997,7 @@ for (unsigned epoch=0; epoch<3; ++epoch) {
                 for (const auto op : {localFirst, localLast}) require(bit(op, "commit_enable_bit") == bit(op, "enable_bit"),
                     "Writer-local enable was aliased without a stable boundary");
             }
-            for (const auto& [op, arg] : std::vector<std::pair<grh::OperationId, unsigned>>{{firstA, 2}, {firstA, 3}, {invalidWrite, 2}, {wideWrite, 3}, {wideWrite, 4}}) {
+            for (const auto& [op, arg] : std::vector<std::pair<::wolvrix::lib::core::OperationId, unsigned>>{{firstA, 2}, {firstA, 3}, {invalidWrite, 2}, {wideWrite, 3}, {wideWrite, 4}}) {
                 const auto source = captured(op, arg);
                 require((source.find("largeSinkPayloadBoundaryStore.") == std::string::npos) == (specialization == "on"),
                     "True scalar/wide captured constant did not expose its actual specialized source");
@@ -7012,8 +7014,8 @@ void testLargeLatchCaptures() {
     const auto partial = fixture.constant(8, "8'hf0"), zero = fixture.constant(8, "8'h00");
     const auto constantData = fixture.constant(8, "8'ha5");
     const auto latch = [&](const std::string& name, const std::string& initial) {
-        const auto state = fixture.state(name, 8); graph.setOpKind(state, OperationKind::kLatch);
-        grh::setStateInitSpec(graph, state, {{grh::InitKind::Constant, initial}});
+        const auto state = fixture.state(name, 8); graph.setOpKind(state, ::wolvrix::lib::dialect::grh::op::latch);
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Constant, initial}});
         graph.bindOutputPort(name, fixture.read(state)); return state;
     };
     const auto firstState = latch("capture_latch_first", "8'h39");
@@ -7021,18 +7023,18 @@ void testLargeLatchCaptures() {
     // The zero-mask writer observes both states without changing either.
     // This keeps real General feedback, so state changes require a settling
     // round and an unchanged or disabled latch converges immediately.
-    const auto feedback = fixture.compute(OperationKind::kOr, Fixture::type(8),
+    const auto feedback = fixture.compute(::wolvrix::lib::dialect::grh::op::bitOr, Fixture::type(8),
         {fixture.read(firstState), fixture.read(lastState)});
-    const auto first = fixture.write(OperationKind::kLatchWritePort, firstState, {enable, data, partial});
-    const auto last = fixture.write(OperationKind::kLatchWritePort, lastState, {enable, constantData, dynamicMask});
-    const auto zeroWrite = fixture.write(OperationKind::kLatchWritePort, lastState, {enable, feedback, zero});
+    const auto first = fixture.write(::wolvrix::lib::dialect::grh::op::latchWritePort, firstState, {enable, data, partial});
+    const auto last = fixture.write(::wolvrix::lib::dialect::grh::op::latchWritePort, lastState, {enable, constantData, dynamicMask});
+    const auto zeroWrite = fixture.write(::wolvrix::lib::dialect::grh::op::latchWritePort, lastState, {enable, feedback, zero});
     fixture.convert();
-    run(fixture.design, "grhsim-split-event-and-output", fixture.session);
-    run(fixture.design, "grhsim-split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=1"});
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session, {"-clone-shared=0"});
-    run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=2"});
+    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=1"});
+    run(fixture.design, "partition-nonsink", fixture.session, {"-clone-shared=0"});
+    run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=2"});
     for (const auto op : {first, last, zeroWrite})
-        require(graph.opKind(op) == sim::kLatchWrite && graph.opOperands(op).size() == 3 &&
+        require(graph.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::latchWrite && graph.opOperands(op).size() == 3 &&
                     owner(graph, op).size() == 3 && owner(graph, op)[1] == "large-sink",
                 "Latch capture fixture did not exercise the large controls=1 path");
     for (const auto value : graph.opOperands(graph.valueDef(feedback)))
@@ -7041,7 +7043,7 @@ void testLargeLatchCaptures() {
                 "Latch capture fixture lost its General state observations");
     const auto& schedule = sim::requireSinkSchedule(&fixture.session, graph);
     for (const auto& group : schedule.sinkGroups)
-        require(!group.fire && group.guards == std::vector<grh::ValueId>{enable},
+        require(!group.fire && group.guards == std::vector<::wolvrix::lib::core::ValueId>{enable},
                 "Latch capture fixture lost its null fire or hoisted enable");
     const std::string body = R"CPP(
 for(unsigned epoch=0; epoch<3; ++epoch) {
@@ -7075,12 +7077,12 @@ for(unsigned epoch=0; epoch<3; ++epoch) {
             manualCase(fixture, label, budget, {}, body, false,
                 {{"mem-enable-bitmap", bitmap}, {"large-capture-specialization", specialization}, {"mem-write-activate", mode}});
             const auto operations = mappedRecords(readFile(artifact(label) / "model/code-map.json"), "operations");
-            const auto record = [&](grh::OperationId op) -> const std::string& {
+            const auto record = [&](::wolvrix::lib::core::OperationId op) -> const std::string& {
                 const auto prefix = "{\"operation_id\":\"o" + std::to_string(op.index) + "\",";
                 for (const auto& item : operations) if (item.starts_with(prefix)) return item;
                 throw std::runtime_error("Large latch writer missing from code map");
             };
-            const auto bit = [&](grh::OperationId op, const std::string& name) {
+            const auto bit = [&](::wolvrix::lib::core::OperationId op, const std::string& name) {
                 std::smatch found;
                 require(std::regex_search(record(op), found, std::regex("\"" + name + "\":([0-9]+)")),
                         "Missing latch capture bit metadata");
@@ -7112,45 +7114,45 @@ void testLargeCaptureInterruptedConstants() {
     const auto clock = fixture.input("capture_throw_clock"), enable = fixture.input("capture_throw_enable");
     const auto one = fixture.constant(1, "1'b1"), index = fixture.constant(1, "1'b0");
     auto type = Fixture::type(130); type.isSigned = true;
-    const auto before = fixture.compute(OperationKind::kConstant, type, {});
+    const auto before = fixture.compute(::wolvrix::lib::dialect::grh::op::constant, type, {});
     graph.setAttr(graph.valueDef(before), "constValue", std::string("130'sh3fffffffffffffffffffffffffffffffd"));
     const auto imported = [&](const std::string& name, unsigned arguments, bool result) {
-        const auto target = graph.createOperation(OperationKind::kDpicImport, graph.internSymbol(name));
+        const auto target = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, graph.internSymbol(name));
         std::vector<std::string> names; for (unsigned i=0; i<arguments; ++i) names.push_back("arg"+std::to_string(i));
         graph.setAttr(target, "argsName", names); graph.setAttr(target, "argsDirection", std::vector<std::string>(arguments, "input"));
         graph.setAttr(target, "argsWidth", std::vector<int64_t>(arguments, 130)); graph.setAttr(target, "argsSigned", std::vector<bool>(arguments, true));
         graph.setAttr(target, "hasReturn", result); if (result) graph.setAttr(target, "returnWidth", int64_t{8});
     };
     imported("capture_throw_once", 1, false);
-    const auto call = graph.createOperation(OperationKind::kDpicCall);
+    const auto call = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
     graph.setAttr(call, "targetImportSymbol", std::string("capture_throw_once"));
     graph.addOperand(call, one); graph.addOperand(call, before);
-    const auto after = fixture.compute(OperationKind::kConstant, type, {});
+    const auto after = fixture.compute(::wolvrix::lib::dialect::grh::op::constant, type, {});
     graph.setAttr(graph.valueDef(after), "constValue", std::string("130'sh3fffffffffffffffffffffffffffffff9"));
     imported("capture_after_throw", 2, true);
-    const auto audit = graph.createOperation(OperationKind::kDpicCall);
+    const auto audit = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
     graph.setAttr(audit, "targetImportSymbol", std::string("capture_after_throw"));
     for (const auto value : {one, before, after}) graph.addOperand(audit, value);
     const auto result = graph.createValue(Fixture::type(8)); graph.addResult(audit, result); graph.bindOutputPort("capture_throw_audit", result);
-    std::vector<grh::OperationId> writes;
-    for (const auto& [name, value] : std::vector<std::pair<std::string, grh::ValueId>>{{"capture_prefix", before}, {"capture_suffix", after}}) {
+    std::vector<::wolvrix::lib::core::OperationId> writes;
+    for (const auto& [name, value] : std::vector<std::pair<std::string, ::wolvrix::lib::core::ValueId>>{{"capture_prefix", before}, {"capture_suffix", after}}) {
         const auto state = fixture.state(name, 260, {2}); auto stateType = Fixture::type(260, {2}); stateType.isSigned = true;
-        grh::setStateLogicalType(graph, state, stateType);
-        grh::setStateInitSpec(graph, state, {{grh::InitKind::Fill, "130'h20000000000000000000000000000000b"}});
-        writes.push_back(fixture.write(OperationKind::kRegisterWriteArrayPort, state, {enable, index, value, clock}));
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, state, stateType);
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Fill, "130'h20000000000000000000000000000000b"}});
+        writes.push_back(fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, state, {enable, index, value, clock}));
         graph.bindOutputPort(name, fixture.read(state));
     }
-    run(fixture.design, "grh-to-grhsim", fixture.session);
+    run(fixture.design, "grhsim-dialect-translate", fixture.session);
     graph.replaceOperand(call, 0, one); graph.replaceOperand(audit, 0, one);
-    run(fixture.design, "grhsim-split-event-and-output", fixture.session);
-    run(fixture.design, "grhsim-split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=1"});
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session, {"-clone-shared=0"});
+    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=1"});
+    run(fixture.design, "partition-nonsink", fixture.session, {"-clone-shared=0"});
     for (const auto op : {graph.valueDef(one), graph.valueDef(before), call, graph.valueDef(after)}) {
         require(owner(graph, op).size() == 4 && owner(graph, op)[1] == "nonsink", "Interrupted capture fixture lost a nonsink constant source");
         graph.setAttr(op, sim::kPartition, Owner{"general", "nonsink", "capture_throw_source", "source"});
     }
     graph.setAttr(audit, sim::kPartition, Owner{"general", "nonsink", "capture_throw_audit", "audit"});
-    run(fixture.design, "grhsim-partition-sink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session);
     const std::string support = R"CPP(
 using CaptureWide = unsigned _BitInt(130);
 static bool captureThrowNext;
@@ -7215,30 +7217,30 @@ void testPrivateScalarMuxFusion() {
     auto signed7 = Fixture::type(7); signed7.isSigned = true;
     const auto narrow = graph.createValue(graph.internSymbol("fuse_signed3"),signed3);
     graph.bindInputPort("fuse_signed3",narrow);
-    std::array<grh::ValueId,4> chain;
-    chain[0] = fixture.compute(OperationKind::kMux,signed3,{c0,narrow,a});
-    chain[1] = fixture.compute(OperationKind::kMux,signed7,{c1,chain[0],b});
-    chain[2] = fixture.compute(OperationKind::kMux,Fixture::type(16),{c2,chain[1],wideA});
-    chain[3] = fixture.compute(OperationKind::kMux,Fixture::type(16),{c0,chain[2],wideB});
+    std::array<::wolvrix::lib::core::ValueId,4> chain;
+    chain[0] = fixture.compute(::wolvrix::lib::dialect::grh::op::mux,signed3,{c0,narrow,a});
+    chain[1] = fixture.compute(::wolvrix::lib::dialect::grh::op::mux,signed7,{c1,chain[0],b});
+    chain[2] = fixture.compute(::wolvrix::lib::dialect::grh::op::mux,Fixture::type(16),{c2,chain[1],wideA});
+    chain[3] = fixture.compute(::wolvrix::lib::dialect::grh::op::mux,Fixture::type(16),{c0,chain[2],wideB});
     const auto saved = fixture.state("fuse_saved",16);
-    const auto writer = fixture.write(OperationKind::kRegisterWritePort,saved,{enable,chain[3],clock});
+    const auto writer = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,saved,{enable,chain[3],clock});
     graph.bindOutputPort("fuse_saved",fixture.read(saved));
     // A real multi-use DAG stays materialized even when both consumers are
     // private muxes in this same demand region.
-    const auto shared = fixture.compute(OperationKind::kMux,Fixture::type(8),{c0,a,b});
-    const auto left = fixture.compute(OperationKind::kMux,Fixture::type(8),{c1,shared,b});
-    const auto right = fixture.compute(OperationKind::kMux,Fixture::type(8),{c2,shared,a});
-    const auto sum = fixture.compute(OperationKind::kAdd,Fixture::type(8),{left,right});
+    const auto shared = fixture.compute(::wolvrix::lib::dialect::grh::op::mux,Fixture::type(8),{c0,a,b});
+    const auto left = fixture.compute(::wolvrix::lib::dialect::grh::op::mux,Fixture::type(8),{c1,shared,b});
+    const auto right = fixture.compute(::wolvrix::lib::dialect::grh::op::mux,Fixture::type(8),{c2,shared,a});
+    const auto sum = fixture.compute(::wolvrix::lib::dialect::grh::op::add,Fixture::type(8),{left,right});
     const auto other = fixture.state("fuse_multi",8);
-    const auto otherWriter = fixture.write(OperationKind::kRegisterWritePort,other,{enable,sum,clock});
+    const auto otherWriter = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,other,{enable,sum,clock});
     graph.bindOutputPort("fuse_multi",fixture.read(other));
-    run(fixture.design,"grh-to-grhsim",fixture.session); fixture.split(); fixture.partition();
+    run(fixture.design,"grhsim-dialect-translate",fixture.session); fixture.split(); fixture.partition();
     const auto& schedule = sim::requireSinkSchedule(&fixture.session,graph);
     require(schedule.generalRuns.size()==1 && schedule.generalRuns[0].orderedWriters.size()==2,
             "Scalar mux fixture lost its exact shared-enable writer run");
-    std::vector<std::pair<grh::OperationId,std::string>> sites;
+    std::vector<std::pair<::wolvrix::lib::core::OperationId,std::string>> sites;
     for (const auto value : chain) {
-        require(graph.opKind(graph.valueDef(value))==OperationKind::kMux &&
+        require(graph.opKind(graph.valueDef(value))==::wolvrix::lib::dialect::grh::op::mux &&
                     owner(graph,graph.valueDef(value))==schedule.generalRuns[0].partitionKey,
                 "Scalar mux fixture lost its private mux chain");
         sites.emplace_back(graph.valueDef(value),"operation");
@@ -7306,7 +7308,7 @@ static unsigned fusionBits(unsigned value,unsigned sourceWidth,bool sign,unsigne
         require(batchActivityStatistic(directory,"eligible_runs")==1 && batchActivityStatistic(directory,"rejected_runs")==0,
                 "Scalar mux fixture no longer enters the optimization's eligible scope");
         const auto functions=mappedRecords(readFile(directory/"code-map.json"),"functions");
-        const auto hasLocal = [&](grh::ValueId value) {
+        const auto hasLocal = [&](::wolvrix::lib::core::ValueId value) {
             const auto marker="\"name\":\""+mappedValue(directory,value)+"\"";
             for (const auto& function : functions)
                 for (const auto& local : mappedRecords(function,"locals")) if (local.find(marker)!=std::string::npos) return true;
@@ -7343,24 +7345,24 @@ void testPrivateScalarMuxFusionDepthCutoff() {
     Fixture fixture; auto& graph = fixture.graph;
     const auto clock=fixture.input("cutoff_clock"), enable=fixture.input("cutoff_enable");
     const auto a=fixture.input("cutoff_a",16), b=fixture.input("cutoff_b",16);
-    std::array<grh::ValueId,20> chain;
+    std::array<::wolvrix::lib::core::ValueId,20> chain;
     std::string setSelectors;
     for (unsigned i=0;i<chain.size();++i) {
         const auto port="cutoff_c"+std::to_string(i);
         const auto selector=fixture.input(port);
-        chain[i]=fixture.compute(OperationKind::kMux,Fixture::type(16),
+        chain[i]=fixture.compute(::wolvrix::lib::dialect::grh::op::mux,Fixture::type(16),
             {selector,i==0 ? a : chain[i-1],i&1 ? a : b});
         setSelectors+="model."+port+"=(selectors>>"+std::to_string(i)+")&1u;\n";
     }
     const auto state=fixture.state("cutoff_saved",16);
-    const auto writer=fixture.write(OperationKind::kRegisterWritePort,state,{enable,chain.back(),clock});
+    const auto writer=fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,state,{enable,chain.back(),clock});
     graph.bindOutputPort("cutoff_saved",fixture.read(state));
-    run(fixture.design,"grh-to-grhsim",fixture.session); fixture.split(); fixture.partition();
+    run(fixture.design,"grhsim-dialect-translate",fixture.session); fixture.split(); fixture.partition();
     const auto& schedule=sim::requireSinkSchedule(&fixture.session,graph);
     require(schedule.generalRuns.size()==1 && schedule.generalRuns[0].orderedWriters==std::vector{writer},
             "Mux cutoff fixture lost its single exact writer run");
     for (unsigned i=0;i<chain.size();++i) {
-        require(graph.opKind(graph.valueDef(chain[i]))==OperationKind::kMux &&
+        require(graph.opKind(graph.valueDef(chain[i]))==::wolvrix::lib::dialect::grh::op::mux &&
                     owner(graph,graph.valueDef(chain[i]))==schedule.generalRuns[0].partitionKey &&
                     graph.valueUsers(chain[i]).size()==1,
                 "Mux cutoff fixture lost a private single-use mux");
@@ -7452,15 +7454,15 @@ for (unsigned epoch=0;epoch<2;++epoch) {
 void testNumericSelects() {
     Fixture fixture; auto& graph = fixture.graph;
     const auto choose0 = fixture.input("select_c0"), choose1 = fixture.input("select_c1"), choose2 = fixture.input("select_c2");
-    const auto input = [&](const std::string& name, const grh::LogicalType& type) {
+    const auto input = [&](const std::string& name, const ::wolvrix::lib::core::LogicalType& type) {
         const auto value = graph.createValue(graph.internSymbol(name), type);
         graph.bindInputPort(name, value); return value;
     };
     struct SelectCase {
         unsigned width; bool sign; std::string name;
-        grh::LogicalType type;
-        std::array<grh::ValueId,4> data;
-        grh::ValueId mux{}, priority{};
+        ::wolvrix::lib::core::LogicalType type;
+        std::array<::wolvrix::lib::core::ValueId,4> data;
+        ::wolvrix::lib::core::ValueId mux{}, priority{};
     };
     std::vector<SelectCase> cases;
     std::string prepare, verify;
@@ -7476,7 +7478,7 @@ void testNumericSelects() {
                 prepare += port + "=static_cast<decltype(" + port + ")>(patterns[(pattern+" +
                     std::to_string(arm) + ")%patterns.size()]);\n";
             }
-            item.mux = fixture.compute(OperationKind::kMux,type,{choose0,item.data[0],item.data[1]});
+            item.mux = fixture.compute(::wolvrix::lib::dialect::grh::op::mux,type,{choose0,item.data[0],item.data[1]});
             graph.bindOutputPort("select_mux_" + item.name,item.mux);
             const auto source = "model.select_" + item.name + "_";
             const auto normalized = [&](unsigned arm) {
@@ -7500,50 +7502,50 @@ void testNumericSelects() {
     prepare += "model.select_signed7=static_cast<std::int8_t>(patterns[pattern]); model.select_unsigned64=static_cast<std::uint64_t>(patterns[(pattern+1)%patterns.size()]);\n";
     for (const unsigned width : {3u,16u,32u,64u}) {
         auto type = Fixture::type(width); type.isSigned = width != 3;
-        const auto result = fixture.compute(OperationKind::kMux,type,{choose0,narrow,wide});
+        const auto result = fixture.compute(::wolvrix::lib::dialect::grh::op::mux,type,{choose0,narrow,wide});
         const auto name = "select_convert_" + std::to_string(width);
         graph.bindOutputPort(name,result);
         verify += "assert(selectBits(SelectWide(model." + name + ")," + std::to_string(width) + ",false," +
             std::to_string(width) + ")== (model.select_c0 ? selectBits(SelectWide(model.select_signed7),7,true," +
             std::to_string(width) + ") : selectBits(SelectWide(model.select_unsigned64),64,false," + std::to_string(width) + ")));\n";
     }
-    const grh::LogicalType realType{grh::ValueType::Real,64,false,grh::LogicDomain::TwoState,{}};
-    const grh::LogicalType stringType{grh::ValueType::String,0,false,grh::LogicDomain::TwoState,{}};
+    const ::wolvrix::lib::core::LogicalType realType{::wolvrix::lib::core::ValueType::Real,64,false,::wolvrix::lib::core::LogicDomain::TwoState,{}};
+    const ::wolvrix::lib::core::LogicalType stringType{::wolvrix::lib::core::ValueType::String,0,false,::wolvrix::lib::core::LogicDomain::TwoState,{}};
     const auto realA = input("select_real_a",realType), realB = input("select_real_b",realType);
     const auto textA = input("select_text_a",stringType), textB = input("select_text_b",stringType);
-    graph.bindOutputPort("select_real",fixture.compute(OperationKind::kMux,realType,{choose0,realA,realB}));
-    graph.bindOutputPort("select_text",fixture.compute(OperationKind::kMux,stringType,{choose0,textA,textB}));
+    graph.bindOutputPort("select_real",fixture.compute(::wolvrix::lib::dialect::grh::op::mux,realType,{choose0,realA,realB}));
+    graph.bindOutputPort("select_text",fixture.compute(::wolvrix::lib::dialect::grh::op::mux,stringType,{choose0,textA,textB}));
     const auto shapedType = Fixture::type(24,{3});
     const auto shapedA = input("select_shape_a",shapedType), shapedB = input("select_shape_b",shapedType);
-    graph.bindOutputPort("select_shape",fixture.compute(OperationKind::kMux,shapedType,{choose0,shapedA,shapedB}));
+    graph.bindOutputPort("select_shape",fixture.compute(::wolvrix::lib::dialect::grh::op::mux,shapedType,{choose0,shapedA,shapedB}));
 
     const auto clock = fixture.input("select_clock"), enableA = fixture.input("select_enable_a"), enableB = fixture.input("select_enable_b");
     const auto guardA = fixture.input("select_guard_a",16), guardB = fixture.input("select_guard_b",16);
-    const auto shared = fixture.compute(OperationKind::kAdd,Fixture::type(16),{guardA,guardB});
-    const auto flipped = fixture.compute(OperationKind::kXor,Fixture::type(16),{shared,fixture.constant(16,"16'ha55a")});
-    const std::array<grh::ValueId,3> payloads{
-        fixture.compute(OperationKind::kMux,Fixture::type(16),{choose0,shared,guardB}),
-        fixture.compute(OperationKind::kMux,Fixture::type(16),{choose1,guardA,shared}),
-        fixture.compute(OperationKind::kMux,Fixture::type(16),{choose2,flipped,guardA})
+    const auto shared = fixture.compute(::wolvrix::lib::dialect::grh::op::add,Fixture::type(16),{guardA,guardB});
+    const auto flipped = fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor,Fixture::type(16),{shared,fixture.constant(16,"16'ha55a")});
+    const std::array<::wolvrix::lib::core::ValueId,3> payloads{
+        fixture.compute(::wolvrix::lib::dialect::grh::op::mux,Fixture::type(16),{choose0,shared,guardB}),
+        fixture.compute(::wolvrix::lib::dialect::grh::op::mux,Fixture::type(16),{choose1,guardA,shared}),
+        fixture.compute(::wolvrix::lib::dialect::grh::op::mux,Fixture::type(16),{choose2,flipped,guardA})
     };
     for (unsigned i=0; i<3; ++i) {
         const auto state = fixture.state("select_saved_" + std::to_string(i),16);
-        fixture.write(OperationKind::kRegisterWritePort,state,{i == 1 ? enableB : enableA,payloads[i],clock});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort,state,{i == 1 ? enableB : enableA,payloads[i],clock});
         graph.bindOutputPort("select_saved_" + std::to_string(i),fixture.read(state));
     }
 
-    // Keep actual kMux nodes, including bool and shaped results, while testing
+    // Keep actual grh.mux nodes, including bool and shaped results, while testing
     // the normalized priority operation directly with all three conditions.
-    run(fixture.design,"grh-to-grhsim",fixture.session);
+    run(fixture.design,"grhsim-dialect-translate",fixture.session);
     for (auto& item : cases) {
         if (item.width > 64) continue;
-        item.priority = fixture.compute(sim::kPrioritySelect,item.type,
+        item.priority = fixture.compute(::wolvrix::lib::dialect::grhsim::op::prioritySelect,item.type,
             {choose0,choose1,choose2,item.data[0],item.data[1],item.data[2],item.data[3]});
         graph.bindOutputPort("select_priority_" + item.name,item.priority);
     }
     fixture.split();
-    run(fixture.design,"grhsim-partition-nonsink",fixture.session);
-    run(fixture.design,"grhsim-partition-sink",fixture.session,{"-enable-guard-min-size=0"});
+    run(fixture.design,"partition-nonsink",fixture.session);
+    run(fixture.design,"partition-sink",fixture.session,{"-enable-guard-min-size=0"});
     const auto& schedule = sim::requireSinkSchedule(&fixture.session,graph);
     require(schedule.generalRuns.size() == 1 && schedule.generalRuns.front().orderedWriters.size() == 3,
             "Numeric select fixture lost its A/B/A writer run");
@@ -7551,8 +7553,8 @@ void testNumericSelects() {
         require(owner(graph,graph.valueDef(payload)) == schedule.generalRuns.front().partitionKey,
                 "Numeric select payload is no longer sink-private");
     for (const auto& item : cases)
-        require(graph.opKind(graph.valueDef(item.mux)) == OperationKind::kMux &&
-                    (item.width > 64 || graph.opKind(graph.valueDef(item.priority)) == sim::kPrioritySelect),
+        require(graph.opKind(graph.valueDef(item.mux)) == ::wolvrix::lib::dialect::grh::op::mux &&
+                    (item.width > 64 || graph.opKind(graph.valueDef(item.priority)) == ::wolvrix::lib::dialect::grhsim::op::prioritySelect),
                 "Numeric select fixture lost a requested selection operation");
 
     const std::string support = R"CPP(
@@ -7609,12 +7611,12 @@ for (unsigned epoch=0; epoch<2; ++epoch) {
 void testNarrowConstantLogicalShifts() {
     Fixture fixture; auto& graph = fixture.graph;
     const auto data = fixture.input("shift_data", 128);
-    std::vector<grh::OperationId> placements;
-    const auto place = [&](grh::ValueId value) {
+    std::vector<::wolvrix::lib::core::OperationId> placements;
+    const auto place = [&](::wolvrix::lib::core::ValueId value) {
         placements.push_back(graph.valueDef(value)); return value;
     };
     const auto one = place(fixture.constant(1, "1'b1"));
-    struct AmountCase { std::string name; unsigned width; bool sign; grh::ValueId value{}; };
+    struct AmountCase { std::string name; unsigned width; bool sign; ::wolvrix::lib::core::ValueId value{}; };
     std::vector<AmountCase> amounts{
         {"u32",32,false}, {"u8",8,false}, {"s8",8,true},
         {"u16",16,false}, {"s16",16,true}, {"u31",31,false}, {"s31",31,true},
@@ -7628,7 +7630,7 @@ void testNarrowConstantLogicalShifts() {
     }
     struct ShiftCase {
         unsigned width; bool sign; uint64_t bits; std::size_t amount;
-        grh::ValueId source{}, shifted{}, selected{};
+        ::wolvrix::lib::core::ValueId source{}, shifted{}, selected{};
         std::string inputName;
     };
     std::vector<ShiftCase> cases;
@@ -7653,22 +7655,22 @@ void testNarrowConstantLogicalShifts() {
             for (const auto bits : {high,mask,UINT64_C(127),UINT64_C(128)})
                 cases.push_back({width,sign,bits,0});
     }
-    std::vector<grh::ValueId> selectedBits;
+    std::vector<::wolvrix::lib::core::ValueId> selectedBits;
     for (std::size_t index = 0; index < cases.size(); ++index) {
         auto& item = cases[index];
         auto sourceType = Fixture::type(item.width); sourceType.isSigned = item.sign;
         if (item.inputName.empty()) {
-            item.source = place(fixture.compute(OperationKind::kConstant, sourceType, {}));
+            item.source = place(fixture.compute(::wolvrix::lib::dialect::grh::op::constant, sourceType, {}));
             graph.setAttr(graph.valueDef(item.source), "constValue", std::to_string(item.width) +
                 (item.sign ? "'sd" : "'d") + std::to_string(item.bits));
             graph.setOpSymbol(graph.valueDef(item.source), graph.internSymbol("narrow_shift_constant_" + std::to_string(index)));
         } else item.source = fixture.input(item.inputName, item.width);
         // Explicit unsigned result types define the logical bit image even
         // for signed source constants; signed-result shift policy is separate.
-        item.shifted = place(fixture.compute(OperationKind::kLShr, Fixture::type(item.width),
+        item.shifted = place(fixture.compute(::wolvrix::lib::dialect::grh::op::lShr, Fixture::type(item.width),
             {item.source, amounts[item.amount].value}));
-        const auto shiftedData = place(fixture.compute(OperationKind::kLShr, Fixture::type(128), {data, item.shifted}));
-        item.selected = place(fixture.compute(OperationKind::kSliceStatic, Fixture::type(1), {shiftedData}));
+        const auto shiftedData = place(fixture.compute(::wolvrix::lib::dialect::grh::op::lShr, Fixture::type(128), {data, item.shifted}));
+        item.selected = place(fixture.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, Fixture::type(1), {shiftedData}));
         graph.setAttr(graph.valueDef(item.selected), "sliceStart", int64_t{0});
         graph.setAttr(graph.valueDef(item.selected), "sliceEnd", int64_t{0});
         graph.bindOutputPort("shift_bit_" + std::to_string(index), item.selected);
@@ -7676,7 +7678,7 @@ void testNarrowConstantLogicalShifts() {
     }
     struct SignedResultCase {
         unsigned width; int64_t value; std::string inputName;
-        grh::ValueId source{}, shifted{};
+        ::wolvrix::lib::core::ValueId source{}, shifted{};
     };
     std::vector<SignedResultCase> signedResults;
     for (const auto width : {8u,16u,32u}) {
@@ -7688,7 +7690,7 @@ void testNarrowConstantLogicalShifts() {
         auto& item=signedResults[index];
         auto type=Fixture::type(item.width); type.isSigned=true;
         if (item.inputName.empty()) {
-            item.source=place(fixture.compute(OperationKind::kConstant,type,{}));
+            item.source=place(fixture.compute(::wolvrix::lib::dialect::grh::op::constant,type,{}));
             const auto bits=static_cast<uint64_t>(item.value)&((uint64_t{1}<<item.width)-1);
             graph.setAttr(graph.valueDef(item.source),"constValue",std::to_string(item.width)+"'sd"+std::to_string(bits));
             graph.setOpSymbol(graph.valueDef(item.source),graph.internSymbol("signed_result_lshr_constant_"+std::to_string(index)));
@@ -7696,14 +7698,14 @@ void testNarrowConstantLogicalShifts() {
             item.source=graph.createValue(graph.internSymbol(item.inputName),type);
             graph.bindInputPort(item.inputName,item.source);
         }
-        item.shifted=place(fixture.compute(OperationKind::kLShr,type,{item.source,amounts[0].value}));
+        item.shifted=place(fixture.compute(::wolvrix::lib::dialect::grh::op::lShr,type,{item.source,amounts[0].value}));
         graph.bindOutputPort("shift_signed_result_"+std::to_string(index),item.shifted);
-        const auto low=place(fixture.compute(OperationKind::kSliceStatic,Fixture::type(1),{item.shifted}));
+        const auto low=place(fixture.compute(::wolvrix::lib::dialect::grh::op::sliceStatic,Fixture::type(1),{item.shifted}));
         graph.setAttr(graph.valueDef(low),"sliceStart",int64_t{0});
         graph.setAttr(graph.valueDef(low),"sliceEnd",int64_t{0});
         selectedBits.push_back(low);
     }
-    const auto imported = graph.createOperation(OperationKind::kDpicImport, graph.internSymbol("audit_narrow_constant_shifts"));
+    const auto imported = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, graph.internSymbol("audit_narrow_constant_shifts"));
     std::vector<std::string> argumentNames;
     std::string signature, audit;
     for (std::size_t index = 0; index < selectedBits.size(); ++index) {
@@ -7717,21 +7719,21 @@ void testNarrowConstantLogicalShifts() {
     graph.setAttr(imported, "argsWidth", std::vector<int64_t>(selectedBits.size(), 1));
     graph.setAttr(imported, "argsSigned", std::vector<bool>(selectedBits.size(), false));
     graph.setAttr(imported, "hasReturn", true); graph.setAttr(imported, "returnWidth", int64_t{8});
-    const auto call = graph.createOperation(OperationKind::kDpicCall);
+    const auto call = graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall);
     graph.setAttr(call, "targetImportSymbol", std::string("audit_narrow_constant_shifts"));
     graph.addOperand(call, one);
     for (const auto value : selectedBits) graph.addOperand(call, value);
     const auto checksum = graph.createValue(Fixture::type(8)); graph.addResult(call, checksum); place(checksum);
     graph.bindOutputPort("shift_checksum", checksum);
-    run(fixture.design, "grh-to-grhsim", fixture.session); fixture.split();
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session, {"-clone-shared=0"});
+    run(fixture.design, "grhsim-dialect-translate", fixture.session); fixture.split();
+    run(fixture.design, "partition-nonsink", fixture.session, {"-clone-shared=0"});
     for (const auto op : placements) {
         const auto path = owner(graph, op);
         require(path.size() == 4 && path[0] == "general" && path[1] == "nonsink",
                 "Narrow-shift fixture lost an original General nonsink operation");
         graph.setAttr(op, sim::kPartition, Owner{"general", "nonsink", "narrow_constant_shifts", "shared"});
     }
-    run(fixture.design, "grhsim-partition-sink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session);
     const std::string support = R"CPP(
 using ShiftWide = unsigned _BitInt(128);
 // Divide the normalized source pattern, then query the selected source-data
@@ -7835,12 +7837,12 @@ for (unsigned epoch=0; epoch<3; ++epoch) {
             require(root == sharedRoot, "Narrow-shift sources and dependent shifts no longer share one General owner");
         }
         for (const auto& item : cases) if (item.inputName.empty())
-            require(graph.opKind(graph.valueDef(item.source)) == OperationKind::kConstant,
+            require(graph.opKind(graph.valueDef(item.source)) == ::wolvrix::lib::dialect::grh::op::constant,
                     "Narrow-shift regression no longer uses a true constant producer");
         for (const auto& item : signedResults) {
             require(graph.valueLogicalType(item.shifted).isSigned,
                     "Signed-result LShr regression lost its signed result type");
-            if (item.inputName.empty()) require(graph.opKind(graph.valueDef(item.source))==OperationKind::kConstant,
+            if (item.inputName.empty()) require(graph.opKind(graph.valueDef(item.source))==::wolvrix::lib::dialect::grh::op::constant,
                     "Signed-result LShr regression no longer uses a true constant producer");
         }
     }

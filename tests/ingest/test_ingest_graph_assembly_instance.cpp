@@ -1,4 +1,5 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -63,7 +64,7 @@ std::unique_ptr<CompilationBundle> compileInput(const std::filesystem::path& sou
     return bundle;
 }
 
-std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation& op, std::string_view key) {
+std::optional<std::string> getAttrString(const wolvrix::lib::core::Operation& op, std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
         return std::nullopt;
@@ -74,7 +75,7 @@ std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation& op,
     return std::nullopt;
 }
 
-std::optional<std::vector<std::string>> getAttrStrings(const wolvrix::lib::grh::Operation& op,
+std::optional<std::vector<std::string>> getAttrStrings(const wolvrix::lib::core::Operation& op,
                                                        std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
@@ -101,7 +102,7 @@ int testGraphAssemblyInstance(const std::filesystem::path& sourcePath) {
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
     std::string diagSummary;
     if (!driver.diagnostics().empty()) {
         diagSummary = " diagnostics=";
@@ -118,7 +119,7 @@ int testGraphAssemblyInstance(const std::filesystem::path& sourcePath) {
         return fail("Unexpected top graph name");
     }
 
-    const wolvrix::lib::grh::Graph* graph = design.findGraph("graph_assembly_instance");
+    const wolvrix::lib::core::Graph* graph = design.findGraph("graph_assembly_instance");
     if (!graph) {
         return fail("Missing graph_assembly_instance graph");
     }
@@ -131,15 +132,15 @@ int testGraphAssemblyInstance(const std::filesystem::path& sourcePath) {
     int blackboxCount = 0;
     std::vector<std::string> seenOps;
 
-    for (wolvrix::lib::grh::OperationId opId : graph->operations()) {
-        wolvrix::lib::grh::Operation op = graph->getOperation(opId);
+    for (wolvrix::lib::core::OperationId opId : graph->operations()) {
+        wolvrix::lib::core::Operation op = graph->getOperation(opId);
         switch (op.kind()) {
-        case wolvrix::lib::grh::OperationKind::kInstance: {
+        case ::wolvrix::lib::dialect::grh::op::instance: {
             auto moduleName = getAttrString(op, "moduleName");
             if (!moduleName) {
                 return fail("Instance op missing moduleName attribute");
             }
-            seenOps.push_back("kInstance:" + *moduleName);
+            seenOps.push_back("grh.instance:" + *moduleName);
             if (*moduleName == "child") {
                 ++childCount;
                 if (!expectStrings(getAttrStrings(op, "inputPortName"), {"a"})) {
@@ -179,16 +180,16 @@ int testGraphAssemblyInstance(const std::filesystem::path& sourcePath) {
                 }
                 inoutOk = true;
             } else {
-                return fail("Unexpected kInstance moduleName: " + *moduleName);
+                return fail("Unexpected grh.instance moduleName: " + *moduleName);
             }
             break;
         }
-        case wolvrix::lib::grh::OperationKind::kBlackbox: {
+        case ::wolvrix::lib::dialect::grh::op::blackbox: {
             auto moduleName = getAttrString(op, "moduleName");
             if (!moduleName) {
                 return fail("Blackbox op missing moduleName attribute");
             }
-            seenOps.push_back("kBlackbox:" + *moduleName);
+            seenOps.push_back("grh.blackbox:" + *moduleName);
             ++blackboxCount;
             if (*moduleName != "bb") {
                 return fail("blackbox moduleName mismatch");

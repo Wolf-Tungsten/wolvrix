@@ -13,7 +13,7 @@ GRH（Graph RTL Hierarchy）是基于 SSA 的 RTL 中间表示，本文档介绍
 
 ## 1. 概述
 
-GRH（Graph RTL Hierarchy）是基于 SSA 的 RTL 中间表示。本文档介绍 C++ API 的使用方法。
+Wolvrix IR 的 C++ 核心接口位于 `wolvrix::lib::core`。GRH 方言的构造接口位于 `wolvrix::lib::dialect::grh`，其 op kind 位于 `wolvrix::lib::dialect::grh::op`。
 
 GRH IR 核心概念（Value、Operation、Graph、Design）的详细介绍请参考 [grh-ir.md](./grh-ir.md)。
 
@@ -157,7 +157,7 @@ SymbolId opSym = graph.makeInternalOpSym();    // 例如 "_op_0"
 ```cpp
 // 判断 symbol 是否可用于创建 Operation
 if (!graph.findValue(sym).valid() && !graph.findOperation(sym).valid()) {
-    OperationId op = graph.createOperation(OperationKind::kAdd, sym);
+    OperationId op = graph.createOperation(wolvrix::lib::dialect::grh::op::add, sym);
 }
 ```
 
@@ -167,7 +167,7 @@ if (!graph.findValue(sym).valid() && !graph.findOperation(sym).valid()) {
 // 遍历所有 Operation
 for (OperationId opId : graph.operations()) {
     Operation op = graph.getOperation(opId);
-    if (op.kind() == OperationKind::kAdd) {
+    if (op.kind() == wolvrix::lib::dialect::grh::op::add) {
         // 处理加法
     }
 }
@@ -233,11 +233,11 @@ ValueId value = graph.createValue(sym, 32, false);  // width=32, unsigned
 
 // 同型元素构造数组；自动推导总位宽、signedness 和 shape=[N]+element.shape。
 // createArray({})、元素类型不一致或总宽超过 int32 上限会抛异常。
-ValueId array = graph.createArray(std::array{lhs, rhs}); // array[0]=lhs, array[1]=rhs
+ValueId array = wolvrix::lib::dialect::grh::createArray(graph, std::array{lhs, rhs});
 
 // 创建 Operation（opSym 不能与已有 value/op 的 symbol 冲突）
 SymbolId opSym = graph.internSymbol("add");
-OperationId op = graph.createOperation(OperationKind::kAdd, opSym);
+OperationId op = graph.createOperation(wolvrix::lib::dialect::grh::op::add, opSym);
 graph.addOperand(op, lhs);
 graph.addOperand(op, rhs);
 graph.addResult(op, result);
@@ -246,7 +246,7 @@ graph.addResult(op, result);
 SymbolId valSym = graph.internSymbol("const_val");
 SymbolId constSym = graph.internSymbol("const_op");
 ValueId constVal = graph.createValue(valSym, 8, false);
-OperationId constOp = graph.createOperation(OperationKind::kConstant, constSym);
+OperationId constOp = graph.createOperation(wolvrix::lib::dialect::grh::op::constant, constSym);
 graph.addResult(constOp, constVal);
 graph.setAttr(constOp, "constValue", std::string("8'hFF"));
 
@@ -271,7 +271,7 @@ graph.bindInputPort("clk", clk);
 ValueId tmp = graph.createValue(32, false);
 
 // 生成内部 Operation（_op_N）
-OperationId tmpOp = graph.createOperation(OperationKind::kAdd);
+OperationId tmpOp = graph.createOperation(wolvrix::lib::dialect::grh::op::add);
 ```
 
 > 说明：上述重载会使用 `makeInternalValSym/makeInternalOpSym` 生成内部符号。  
@@ -349,7 +349,7 @@ bool removedIo = graph.removeInoutPort("io");
 ```cpp
 // 修改 Operation
 graph.replaceOperand(op, 0, newValue);              // 替换操作数
-graph.setOpKind(op, OperationKind::kMul);           // 修改类型
+graph.setOpKind(op, wolvrix::lib::dialect::grh::op::mul);           // 修改类型
 graph.setAttr(op, "key", value);                    // 设置属性
 graph.eraseAttr(op, "key");                         // 删除属性
 
@@ -528,16 +528,18 @@ SymbolId、来源记录、shape、端口标记与定义仍使用目标自己的�
 latchSymbol / targetImportSymbol；语义重命名须由调用者同步这些引用。符号转交时原
 成员关系可自然保留，不能把这个接口改成隐式搬迁所有来源的操作。
 
-跨 pass 的 resolved 分析用 `transform::DesignStamp::capture(graph)` 保存实例、revision
+跨 pass 的 resolved 分析用 `wolvrix::lib::core::DesignStamp::capture(graph)` 保存实例、revision
 及 top GraphId，消费前调用 `matches(graph)`，过期则重建。SessionStore typed slot 通过
 `requireSessionValue<T>()` 读取，缺失、空 slot 或类型错误均报错；克隆 session 中的
 resolved 分析不能跳过新实例检查。
 
-状态仍是原 `kRegister/kLatch` 声明。`core/state.hpp` 提供 stateLogicalType /
-setStateLogicalType 和有序 InitSpec 的读写接口。InitSpec 支持 Constant、Fill、Readmem、
-Random，保存范围、seed 及覆盖顺序；它不是另一份状态表。方言通过
-`core/op_descriptor.hpp` 注册静态 OpDescriptor，声明名称、版本、effects、CSE/clone
-许可和 verifier。未知 kind 不可被视为纯 op；PassManager 默认拒绝未声明支持的方言。
+GRH 使用 `grh.registerDecl` 和 `grh.latch` 声明状态。`dialect/grh/builders.hpp` 提供
+`stateLogicalType`、`setStateLogicalType` 和有序 `InitSpec` 的读写接口。
+`InitSpec` 支持 Constant、Fill、Readmem、Random，保存范围、seed 及覆盖顺序。
+`explicitStateInitSpec` 读取声明上的显式步骤。`stateInitSpec` 在必要时先补全量默认步骤，
+再应用显式步骤。
+方言通过 `core/op_definition.hpp` 注册 `OpDefination` 派生类，提供 op 名称、
+effect、CSE/clone 许可与校验规则。每个 pass 自行校验它能处理的 op。
 
 Graph 始终使用同一份列式 GraphStore，构图和 compact 后不会切换到另一套 frozen 图存储。
 部分固定类型列内部可在平坦 vector 与共享页目录之间切换。
@@ -546,7 +548,7 @@ Graph 始终使用同一份列式 GraphStore，构图和 compact 后不会切换
 直接修改相同的列，不再执行 thaw。
 
 生产 ingest prefix 提前 compact 的范围与旧 flatten source-freeze gate 对齐：来源不是任何 top，
-至少被一个可 inline 的 `kInstance` 引用，并且所有指向它的 instance/blackbox 引用都有完整的
+至少被一个可 inline 的 `grh.instance` 引用，并且所有指向它的 instance/blackbox 引用都有完整的
 input/output/inout named port maps。每组名字须无重复、数量和实际端口匹配、覆盖全部端口；
 没有该类端口时允许省略对应 map。其余图继续原路径，top 端口和 positional ABI 不因 prefix 被排序。
 

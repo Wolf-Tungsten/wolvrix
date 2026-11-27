@@ -1,5 +1,6 @@
-#include "core/grh.hpp"
-#include "core/semantic_exchange.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
+#include "transform/semantic_exchange.hpp"
 #include "transform/dead_code_elim.hpp"
 #include "core/transform.hpp"
 #include "transform/verify.hpp"
@@ -18,6 +19,7 @@
 #include <vector>
 
 using namespace wolvrix::lib::transform;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -44,29 +46,29 @@ namespace
         return &typed->value;
     }
 
-    wolvrix::lib::grh::ValueId makeConst(wolvrix::lib::grh::Graph &graph,
+    wolvrix::lib::core::ValueId makeConst(wolvrix::lib::core::Graph &graph,
                                const std::string &valueName,
                                const std::string &opName,
                                int64_t width,
                                bool isSigned,
                                const std::string &literal)
     {
-        const wolvrix::lib::grh::SymbolId valueSym = graph.internSymbol(valueName);
-        const wolvrix::lib::grh::SymbolId opSym = graph.internSymbol(opName);
-        const wolvrix::lib::grh::ValueId val = graph.createValue(valueSym, static_cast<int32_t>(width), isSigned);
-        const wolvrix::lib::grh::OperationId op = graph.createOperation(wolvrix::lib::grh::OperationKind::kConstant, opSym);
+        const wolvrix::lib::core::SymbolId valueSym = graph.internSymbol(valueName);
+        const wolvrix::lib::core::SymbolId opSym = graph.internSymbol(opName);
+        const wolvrix::lib::core::ValueId val = graph.createValue(valueSym, static_cast<int32_t>(width), isSigned);
+        const wolvrix::lib::core::OperationId op = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant, opSym);
         graph.addResult(op, val);
         graph.setAttr(op, "constValue", literal);
         return val;
     }
 
-    wolvrix::lib::grh::OperationId makeRegisterDecl(wolvrix::lib::grh::Graph &graph,
+    wolvrix::lib::core::OperationId makeRegisterDecl(wolvrix::lib::core::Graph &graph,
                                                     const std::string &sym)
     {
-        return graph.createOperation(wolvrix::lib::grh::OperationKind::kRegister, graph.internSymbol(sym));
+        return graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol(sym));
     }
 
-    wolvrix::lib::grh::ValueId makeRegisterRead(wolvrix::lib::grh::Graph &graph,
+    wolvrix::lib::core::ValueId makeRegisterRead(wolvrix::lib::core::Graph &graph,
                                                 const std::string &regSym,
                                                 const std::string &valueName,
                                                 const std::string &opName,
@@ -76,18 +78,18 @@ namespace
         const auto valueSym = graph.internSymbol(valueName);
         const auto opSym = graph.internSymbol(opName);
         const auto val = graph.createValue(valueSym, width, isSigned);
-        const auto op = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterReadPort, opSym);
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort, opSym);
         graph.addResult(op, val);
         graph.setAttr(op, "regSymbol", regSym);
         return val;
     }
 
-    wolvrix::lib::grh::OperationId makeRegisterWrite(wolvrix::lib::grh::Graph &graph,
+    wolvrix::lib::core::OperationId makeRegisterWrite(wolvrix::lib::core::Graph &graph,
                                                      const std::string &regSym,
                                                      const std::string &opName,
-                                                     const std::vector<wolvrix::lib::grh::ValueId> &operands)
+                                                     const std::vector<wolvrix::lib::core::ValueId> &operands)
     {
-        const auto op = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterWritePort,
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                                               graph.internSymbol(opName));
         for (const auto operand : operands)
         {
@@ -97,30 +99,28 @@ namespace
         return op;
     }
 
-    wolvrix::lib::grh::ValueId makeArray(wolvrix::lib::grh::Graph &graph,
+    wolvrix::lib::core::ValueId makeArray(wolvrix::lib::core::Graph &graph,
                                         const std::string &name,
-                                        const std::vector<wolvrix::lib::grh::ValueId> &elements)
+                                        const std::vector<wolvrix::lib::core::ValueId> &elements)
     {
-        namespace grh = wolvrix::lib::grh;
         const std::vector<int64_t> shape{static_cast<int64_t>(elements.size())};
         const auto value = graph.createValue(graph.internSymbol(name),
             static_cast<int32_t>(elements.size() * graph.valueWidth(elements.front())), false,
-            grh::ValueType::Logic, shape);
-        const auto op = graph.createOperation(grh::OperationKind::kArrayCreate,
+            ::wolvrix::lib::core::ValueType::Logic, shape);
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::arrayCreate,
                                               graph.internSymbol(name + "_op"));
         for (const auto element : elements) graph.addOperand(op, element);
         graph.addResult(op, value);
         return value;
     }
 
-    wolvrix::lib::grh::ValueId makeSlice(wolvrix::lib::grh::Graph &graph,
+    wolvrix::lib::core::ValueId makeSlice(wolvrix::lib::core::Graph &graph,
                                         const std::string &name,
-                                        wolvrix::lib::grh::ValueId source,
+                                        wolvrix::lib::core::ValueId source,
                                         int64_t start, int32_t width)
     {
-        namespace grh = wolvrix::lib::grh;
         const auto value = graph.createValue(graph.internSymbol(name), width, false);
-        const auto op = graph.createOperation(grh::OperationKind::kSliceStatic,
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceStatic,
                                               graph.internSymbol(name + "_op"));
         graph.addOperand(op, source);
         graph.addResult(op, value);
@@ -135,10 +135,9 @@ int main()
 {
     for (const bool sourceSigned : {false, true})
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("array_index_signedness_alias");
-        std::vector<grh::ValueId> elements;
+        std::vector<::wolvrix::lib::core::ValueId> elements;
         for (int64_t i = 0; i < 16; ++i)
             elements.push_back(makeConst(graph, "element" + std::to_string(i),
                 "element" + std::to_string(i) + "_op", 8, false, "8'd" + std::to_string(i + 1)));
@@ -146,12 +145,12 @@ int main()
         const auto source = makeConst(graph, "index_source", "index_source_op", 8,
             sourceSigned, sourceSigned ? "4'hf" : "4'shf");
         const auto index = graph.createValue(graph.internSymbol("index"), 8, !sourceSigned);
-        const auto assign = graph.createOperation(grh::OperationKind::kAssign,
+        const auto assign = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                   graph.internSymbol("index_op"));
         graph.addOperand(assign, source);
         graph.addResult(assign, index);
         const auto output = graph.createValue(graph.internSymbol("output"), 8, false);
-        const auto slice = graph.createOperation(grh::OperationKind::kSliceArray,
+        const auto slice = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray,
                                                  graph.internSymbol("output_op"));
         graph.addOperand(slice, array);
         graph.addOperand(slice, index);
@@ -190,10 +189,9 @@ int main()
              IndexCase{"4'shf", 4, true, -1},
              IndexCase{"4'd7", 4, false, -1}})
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("array_index_literal");
-        std::vector<grh::ValueId> elements;
+        std::vector<::wolvrix::lib::core::ValueId> elements;
         for (int64_t i = 0; i < 3; ++i)
             elements.push_back(makeConst(graph, "element" + std::to_string(i),
                 "element" + std::to_string(i) + "_op", 8, false, "8'd" + std::to_string(i + 1)));
@@ -201,7 +199,7 @@ int main()
         const auto index = makeConst(graph, "index", "index_op", indexCase.width,
                                       indexCase.isSigned, indexCase.literal);
         const auto output = graph.createValue(graph.internSymbol("output"), 8, false);
-        const auto slice = graph.createOperation(grh::OperationKind::kSliceArray,
+        const auto slice = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray,
                                                  graph.internSymbol("output_op"));
         graph.addOperand(slice, array);
         graph.addOperand(slice, index);
@@ -222,8 +220,7 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("fill_partial_storage");
         const auto data = makeConst(graph, "data", "data_op", 8, false, "8'd83");
         const auto enable = makeConst(graph, "enable", "enable_op", 1, false, "1'b1");
@@ -232,7 +229,7 @@ int main()
         graph.setAttr(state, "width", int64_t{24});
         graph.setAttr(state, "isSigned", false);
         graph.setAttr(state, "shape", std::vector<int64_t>{3});
-        const auto fill = graph.createOperation(grh::OperationKind::kRegisterFillPort,
+        const auto fill = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerFillPort,
                                                  graph.internSymbol("fill"));
         for (const auto operand : {enable, data, clock}) graph.addOperand(fill, operand);
         graph.setAttr(fill, "regSymbol", std::string("state"));
@@ -251,10 +248,9 @@ int main()
 
     for (const bool dynamicIndex : {false, true})
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("indexed_read_partial_result");
-        std::vector<grh::ValueId> elements;
+        std::vector<::wolvrix::lib::core::ValueId> elements;
         for (int64_t i = 0; i < 3; ++i)
             elements.push_back(makeConst(graph, "element" + std::to_string(i),
                 "element" + std::to_string(i) + "_op", 8, false, "8'd" + std::to_string(i + 1)));
@@ -270,7 +266,7 @@ int main()
             makeConst(graph, "index", "index_op", 2, false, "2'd2");
         if (dynamicIndex) graph.bindInputPort("index", index);
         const auto read = graph.createValue(graph.internSymbol("read"), 8, false);
-        const auto readOp = graph.createOperation(grh::OperationKind::kRegisterReadArrayPort,
+        const auto readOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadArrayPort,
                                                   graph.internSymbol("read_op"));
         graph.addOperand(readOp, index);
         graph.addResult(readOp, read);
@@ -292,8 +288,7 @@ int main()
     for (const bool dynamicIndex : {false, true})
     for (const bool masked : {false, true})
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("indexed_write_partial_storage");
         const auto data = makeConst(graph, "data", "data_op", 8, false, "8'd83");
         const auto enable = makeConst(graph, "enable", "enable_op", 1, false, "1'b1");
@@ -305,8 +300,8 @@ int main()
         const auto index = dynamicIndex ? graph.createValue(graph.internSymbol("index"), 2, false) :
             makeConst(graph, "index", "index_op", 2, false, "2'd2");
         if (dynamicIndex) graph.bindInputPort("index", index);
-        const auto write = graph.createOperation(masked ? grh::OperationKind::kRegisterWriteArrayMaskPort :
-            grh::OperationKind::kRegisterWriteArrayPort, graph.internSymbol("write"));
+        const auto write = graph.createOperation(masked ? ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort :
+            ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, graph.internSymbol("write"));
         for (const auto operand : {enable, index, data}) graph.addOperand(write, operand);
         if (masked) {
             const auto mask = makeConst(graph, "mask", "mask_op", 8, false, "8'hff");
@@ -329,14 +324,13 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("asymmetric_concat_demand");
         const auto high = makeConst(graph, "high", "high_op", 7, false, "7'd85");
         const auto middle = makeConst(graph, "middle", "middle_op", 5, false, "5'd19");
         const auto low = makeConst(graph, "low", "low_op", 3, false, "3'd5");
         const auto packed = graph.createValue(graph.internSymbol("packed"), 15, false);
-        const auto concat = graph.createOperation(grh::OperationKind::kConcat,
+        const auto concat = graph.createOperation(::wolvrix::lib::dialect::grh::op::concat,
                                                   graph.internSymbol("packed_op"));
         for (const auto element : {high, middle, low}) graph.addOperand(concat, element);
         graph.addResult(concat, packed);
@@ -356,10 +350,9 @@ int main()
     // exactly the producer of that element, including nonzero offsets.
     for (int64_t selected = 0; selected < 3; ++selected)
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("array_element_demand");
-        std::vector<grh::ValueId> elements;
+        std::vector<::wolvrix::lib::core::ValueId> elements;
         for (int64_t i = 0; i < 3; ++i)
             elements.push_back(makeConst(graph, "element" + std::to_string(i),
                 "element" + std::to_string(i) + "_op", 8, false, "8'd" + std::to_string(i + 1)));
@@ -383,10 +376,9 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("array_full_demand");
-        std::vector<grh::ValueId> elements;
+        std::vector<::wolvrix::lib::core::ValueId> elements;
         for (int64_t i = 0; i < 3; ++i)
             elements.push_back(makeConst(graph, "element" + std::to_string(i),
                 "element" + std::to_string(i) + "_op", 8, false, "8'd" + std::to_string(i + 1)));
@@ -405,10 +397,9 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("later_disjoint_array_demand");
-        std::vector<grh::ValueId> elements;
+        std::vector<::wolvrix::lib::core::ValueId> elements;
         for (int64_t i = 0; i < 3; ++i)
             elements.push_back(makeConst(graph, "element" + std::to_string(i),
                 "element" + std::to_string(i) + "_op", 8, false, "8'd" + std::to_string(i + 1)));
@@ -417,7 +408,7 @@ int main()
         graph.bindOutputPort("low", low);
         const auto high = makeSlice(graph, "high", array, 16, 8);
         const auto delayed = graph.createValue(graph.internSymbol("delayed"), 8, false);
-        const auto assign = graph.createOperation(grh::OperationKind::kAssign,
+        const auto assign = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                   graph.internSymbol("delayed_op"));
         graph.addOperand(assign, high);
         graph.addResult(assign, delayed);
@@ -439,16 +430,15 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("later_disjoint_storage_demand");
-        std::vector<grh::ValueId> elements;
+        std::vector<::wolvrix::lib::core::ValueId> elements;
         for (int64_t i = 0; i < 3; ++i)
             elements.push_back(makeConst(graph, "element" + std::to_string(i),
                 "element" + std::to_string(i) + "_op", 8, false, "8'd" + std::to_string(i + 1)));
         const auto array = makeArray(graph, "array", elements);
         const auto data = graph.createValue(graph.internSymbol("data"), 24, false);
-        const auto pack = graph.createOperation(grh::OperationKind::kAssign, graph.internSymbol("pack"));
+        const auto pack = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign, graph.internSymbol("pack"));
         graph.addOperand(pack, array);
         graph.addResult(pack, data);
         const auto enable = makeConst(graph, "enable", "enable_op", 1, false, "1'b1");
@@ -462,7 +452,7 @@ int main()
         graph.bindOutputPort("low", low);
         const auto high = makeSlice(graph, "high", read, 16, 8);
         const auto delayed = graph.createValue(graph.internSymbol("delayed"), 8, false);
-        const auto assign = graph.createOperation(grh::OperationKind::kAssign,
+        const auto assign = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                   graph.internSymbol("delayed_op"));
         graph.addOperand(assign, high);
         graph.addResult(assign, delayed);
@@ -481,8 +471,7 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto& graph = design.createGraph("frozen_inout_roots");
         const auto in = graph.createValue(graph.internSymbol("io_in"), 8, false);
         const auto out = makeConst(graph, "io_out", "io_out_op", 8, false, "8'h22");
@@ -505,15 +494,14 @@ int main()
         for (const auto name : {"io_out", "io_oe"}) {
             const auto value = graph.findValue(name);
             if (!value || !graph.valueIsInout(value) || !graph.valueDef(value) ||
-                graph.opKind(graph.valueDef(value)) != grh::OperationKind::kConstant || !graph.valueUsers(value).empty())
+                graph.opKind(graph.valueDef(value)) != ::wolvrix::lib::dialect::grh::op::constant || !graph.valueUsers(value).empty())
                 return fail("frozen DCE lost an inout output/enable root or damaged its users");
         }
     }
 
     for (const bool tracing : {false, true})
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("native_input_boundary_identity");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto native = tree.addNode(tree.root(), "source_identity_from_formal_map");
@@ -535,7 +523,7 @@ int main()
         const std::array aliases{native, deadAlias};
         graph.setValueSemanticIds(input, aliases);
         graph.setValueSemanticIds(unusedInput, {&unusedNative, 1});
-        grh::SemanticBinding binding;
+        ::wolvrix::lib::core::SemanticBinding binding;
         binding.semantic = bindingNative;
         binding.value = bindingInput;
         binding.sourceWidth = 8;
@@ -550,14 +538,14 @@ int main()
         graph.setValueSemanticIds(wrongAnchor, {&invalidMapped, 1});
         graph.setOpSemanticIds(graph.valueDef(wrongAnchor), {&invalidMapped, 1});
         const auto unused = graph.createValue(graph.internSymbol("unused_logic"), 8, false);
-        const auto unusedAssign = graph.createOperation(grh::OperationKind::kAssign,
+        const auto unusedAssign = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                         graph.internSymbol("unused_input_logic"));
         graph.addOperand(unusedAssign, unusedInput);
         graph.addResult(unusedAssign, unused);
         graph.setValueSemanticIds(unused, {&deadLogic, 1});
         graph.setOpSemanticIds(unusedAssign, {&deadLogic, 1});
         const auto output = graph.createValue(graph.internSymbol("output"), 8, false);
-        const auto assign = graph.createOperation(grh::OperationKind::kAssign,
+        const auto assign = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                   graph.internSymbol("consumer_assign"));
         graph.addOperand(assign, input);
         graph.addResult(assign, output);
@@ -571,24 +559,24 @@ int main()
         graph.setMetadata("firrtl.semanticPortNodes", std::vector<int64_t>{
             native, unusedNative, bindingNative, invalidMapped, inoutNative, target});
         graph.freeze();
-        const auto before = grh::semanticConnections(graph, {&target, 1});
-        const grh::SemanticConnection expected{native, target, "dependency", {}, {}};
+        const auto before = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
+        const ::wolvrix::lib::transform::SemanticConnection expected{native, target, "dependency", {}, {}};
         if (!before.complete || before.connections != std::vector{expected})
             return fail("native input fixture must begin with its exact named source boundary");
-        grh::SemanticExchangeOptions exchangeOptions;
-        std::unique_ptr<grh::SemanticNodeExchange> exchange;
+        ::wolvrix::lib::transform::SemanticExchangeOptions exchangeOptions;
+        std::unique_ptr<::wolvrix::lib::transform::SemanticNodeExchange> exchange;
         if (tracing)
         {
             exchangeOptions.directory = "artifacts/f31-native-input-boundary";
             exchangeOptions.pass = "dead-code-elim";
-            exchange = std::make_unique<grh::SemanticNodeExchange>(graph, exchangeOptions);
+            exchange = std::make_unique<::wolvrix::lib::transform::SemanticNodeExchange>(graph, exchangeOptions);
         }
         PassManager manager;
         manager.addPass(std::make_unique<DeadCodeElimPass>());
         manager.addPass(std::make_unique<GrhVerifyPass>());
         PassDiagnostics diagnostics;
         const auto result = manager.run(design, diagnostics);
-        const auto after = grh::semanticConnections(graph, {&target, 1});
+        const auto after = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
         if (!result.success || diagnostics.hasError() || !result.changed ||
             !tree.contains(native) || !tree.contains(unusedNative) || !tree.contains(bindingNative) ||
             !tree.contains(inoutNative) || !tree.contains(target) || tree.contains(deadAlias) ||
@@ -601,7 +589,7 @@ int main()
             exchange->finish("post-dead-code-elim");
             std::ifstream stream(exchangeOptions.directory / "evolution.tsv");
             std::string line;
-            std::vector<grh::SemanticId> proven;
+            std::vector<::wolvrix::lib::core::SemanticId> proven;
             while (std::getline(stream, line))
             {
                 if (!line.starts_with("provenance\t")) continue;
@@ -632,8 +620,7 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("unused_input_does_not_root_logic");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto deadInputAlias = tree.addNode(tree.root(), "dead_input_alias");
@@ -644,7 +631,7 @@ int main()
         graph.bindInputPort("input", input);
 
         const auto unused = graph.createValue(graph.internSymbol("unused"), 8, false);
-        const auto unusedAssign = graph.createOperation(grh::OperationKind::kAssign,
+        const auto unusedAssign = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                         graph.internSymbol("unused_assign"));
         graph.addOperand(unusedAssign, input);
         graph.addResult(unusedAssign, unused);
@@ -655,7 +642,7 @@ int main()
         graph.addSemanticBoundaryUse({deadInputAlias, unusedNode, input, unusedAssign, 0, "data"});
 
         const auto used = graph.createValue(graph.internSymbol("used"), 8, false);
-        const auto usedAssign = graph.createOperation(grh::OperationKind::kAssign,
+        const auto usedAssign = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                       graph.internSymbol("used_assign"));
         graph.addOperand(usedAssign, input);
         graph.addResult(usedAssign, used);
@@ -677,8 +664,7 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("semantic_input_alias_operand_slots");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto highAlias = tree.addNode(tree.root(), "high_input_alias");
@@ -690,7 +676,7 @@ int main()
         graph.setValueSemanticIds(input, aliases);
 
         const auto joined = graph.createValue(graph.internSymbol("joined"), 16, false);
-        const auto concat = graph.createOperation(grh::OperationKind::kConcat,
+        const auto concat = graph.createOperation(::wolvrix::lib::dialect::grh::op::concat,
                                                   graph.internSymbol("join_inputs"));
         graph.addOperand(concat, input);
         graph.addOperand(concat, input);
@@ -698,7 +684,7 @@ int main()
         graph.setOpSemanticIds(concat, {&consumer, 1});
 
         const auto output = graph.createValue(graph.internSymbol("output"), 8, false);
-        const auto slice = graph.createOperation(grh::OperationKind::kSliceStatic,
+        const auto slice = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceStatic,
                                                  graph.internSymbol("select_low_bits"));
         graph.addOperand(slice, joined);
         graph.addResult(slice, output);
@@ -719,25 +705,25 @@ int main()
     }
 
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("g");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("g");
 
-        wolvrix::lib::grh::ValueId liveConst = makeConst(graph, "c_live", "c_live_op", 1, false, "1'b1");
-        wolvrix::lib::grh::ValueId deadConst = makeConst(graph, "c_dead", "c_dead_op", 1, false, "1'b0");
-        wolvrix::lib::grh::ValueId keptConst = makeConst(graph, "c_keep", "c_keep_op", 1, false, "1'b0");
+        wolvrix::lib::core::ValueId liveConst = makeConst(graph, "c_live", "c_live_op", 1, false, "1'b1");
+        wolvrix::lib::core::ValueId deadConst = makeConst(graph, "c_dead", "c_dead_op", 1, false, "1'b0");
+        wolvrix::lib::core::ValueId keptConst = makeConst(graph, "c_keep", "c_keep_op", 1, false, "1'b0");
         graph.addDeclaredSymbol(graph.lookupSymbol("c_keep"));
         (void)keptConst;
 
-        wolvrix::lib::grh::ValueId deadTmp = graph.createValue(graph.internSymbol("dead_tmp"), 1, false);
-        wolvrix::lib::grh::OperationId deadNot = graph.createOperation(
-            wolvrix::lib::grh::OperationKind::kNot, graph.internSymbol("dead_not"));
+        wolvrix::lib::core::ValueId deadTmp = graph.createValue(graph.internSymbol("dead_tmp"), 1, false);
+        wolvrix::lib::core::OperationId deadNot = graph.createOperation(
+            ::wolvrix::lib::dialect::grh::op::bitNot, graph.internSymbol("dead_not"));
         graph.addOperand(deadNot, deadConst);
         graph.addResult(deadNot, deadTmp);
 
-        wolvrix::lib::grh::ValueId out = graph.createValue(graph.internSymbol("out"), 1, false);
+        wolvrix::lib::core::ValueId out = graph.createValue(graph.internSymbol("out"), 1, false);
         graph.bindOutputPort("out", out);
-        wolvrix::lib::grh::OperationId assign = graph.createOperation(
-            wolvrix::lib::grh::OperationKind::kAssign, graph.internSymbol("assign_out"));
+        wolvrix::lib::core::OperationId assign = graph.createOperation(
+            ::wolvrix::lib::dialect::grh::op::assign, graph.internSymbol("assign_out"));
         graph.addOperand(assign, liveConst);
         graph.addResult(assign, out);
 
@@ -799,8 +785,8 @@ int main()
     }
 
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("dead_reg_family");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("dead_reg_family");
 
         const auto liveConst = makeConst(graph, "c_live", "c_live_op", 1, false, "1'b1");
         const auto deadCond = makeConst(graph, "dead_cond", "dead_cond_op", 1, false, "1'b1");
@@ -811,14 +797,14 @@ int main()
         (void)makeRegisterWrite(graph, "reg_dead", "reg_dead_write", {deadCond, deadData, deadClk});
 
         const auto deadTmp = graph.createValue(graph.internSymbol("dead_tmp"), 8, false);
-        const auto deadNot = graph.createOperation(wolvrix::lib::grh::OperationKind::kNot,
+        const auto deadNot = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot,
                                                    graph.internSymbol("dead_not"));
         graph.addOperand(deadNot, regDeadRead);
         graph.addResult(deadNot, deadTmp);
 
         const auto out = graph.createValue(graph.internSymbol("out"), 1, false);
         graph.bindOutputPort("out", out);
-        const auto assignOut = graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign,
+        const auto assignOut = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                      graph.internSymbol("assign_out"));
         graph.addOperand(assignOut, liveConst);
         graph.addResult(assignOut, out);
@@ -869,8 +855,8 @@ int main()
     }
 
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("live_reg_family");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("live_reg_family");
 
         const auto liveCond = makeConst(graph, "live_cond", "live_cond_op", 1, false, "1'b1");
         const auto liveData = makeConst(graph, "live_data", "live_data_op", 8, false, "8'h34");
@@ -881,7 +867,7 @@ int main()
 
         const auto out = graph.createValue(graph.internSymbol("out"), 8, false);
         graph.bindOutputPort("out", out);
-        const auto assignOut = graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign,
+        const auto assignOut = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                      graph.internSymbol("assign_out"));
         graph.addOperand(assignOut, regLiveRead);
         graph.addResult(assignOut, out);
@@ -924,8 +910,8 @@ int main()
     }
 
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("declared_reg_family");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("declared_reg_family");
 
         const auto keepCond = makeConst(graph, "keep_cond", "keep_cond_op", 1, false, "1'b1");
         const auto keepData = makeConst(graph, "keep_data", "keep_data_op", 8, false, "8'h56");
@@ -937,7 +923,7 @@ int main()
         const auto liveConst = makeConst(graph, "c_live", "c_live_op", 1, false, "1'b1");
         const auto out = graph.createValue(graph.internSymbol("out"), 1, false);
         graph.bindOutputPort("out", out);
-        const auto assignOut = graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign,
+        const auto assignOut = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                      graph.internSymbol("assign_out"));
         graph.addOperand(assignOut, liveConst);
         graph.addResult(assignOut, out);
@@ -972,8 +958,8 @@ int main()
     }
 
     {
-        wolvrix::lib::grh::Design design;
-        wolvrix::lib::grh::Graph &graph = design.createGraph("report_reg_family");
+        wolvrix::lib::core::Design design;
+        wolvrix::lib::core::Graph &graph = design.createGraph("report_reg_family");
 
         const auto liveCond = makeConst(graph, "live_cond", "live_cond_op", 1, false, "1'b1");
         const auto liveData = makeConst(graph, "live_data", "live_data_op", 8, false, "8'h78");
@@ -991,7 +977,7 @@ int main()
 
         const auto out = graph.createValue(graph.internSymbol("out"), 8, false);
         graph.bindOutputPort("out", out);
-        const auto assignOut = graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign,
+        const auto assignOut = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                      graph.internSymbol("assign_out"));
         graph.addOperand(assignOut, regLiveRead);
         graph.addResult(assignOut, out);
@@ -1039,13 +1025,12 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("semantic");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", "semantic");
         const auto node = tree.addNode(tree.root(), "dead");
         const auto value = makeConst(graph, "dead", "dead_op", 1, false, "1'b0");
-        graph.setOpSemanticIds(graph.valueDef(value), std::span<const grh::SemanticId>(&node, 1));
+        graph.setOpSemanticIds(graph.valueDef(value), std::span<const ::wolvrix::lib::core::SemanticId>(&node, 1));
         PassManager manager;
         manager.addPass(std::make_unique<DeadCodeElimPass>());
         PassDiagnostics diagnostics;
@@ -1058,8 +1043,7 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("semantic_boundary_alias");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto producer = tree.addNode(tree.root(), "producer");
@@ -1069,14 +1053,14 @@ int main()
         graph.setValueSemanticIds(sourceValue, {&producer, 1});
         graph.setOpSemanticIds(graph.valueDef(sourceValue), {&producer, 1});
         const auto aliasValue = graph.createValue(graph.internSymbol("alias_value"), 1, false);
-        const auto aliasOp = graph.createOperation(grh::OperationKind::kAssign,
+        const auto aliasOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                    graph.internSymbol("alias_op"));
         graph.addOperand(aliasOp, sourceValue);
         graph.addResult(aliasOp, aliasValue);
         graph.setValueSemanticIds(aliasValue, {&alias, 1});
         graph.setOpSemanticIds(aliasOp, {&alias, 1});
         const auto output = graph.createValue(graph.internSymbol("output"), 1, false);
-        const auto consumer = graph.createOperation(grh::OperationKind::kAssign,
+        const auto consumer = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                     graph.internSymbol("consumer"));
         graph.addOperand(consumer, sourceValue);
         graph.addResult(consumer, output);
@@ -1086,9 +1070,9 @@ int main()
         graph.addSemanticBoundaryUse({alias, target, sourceValue, {},
             std::numeric_limits<uint32_t>::max(), "data"});
 
-        const auto before = grh::semanticConnections(graph, {&target, 1});
+        const auto before = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
         if (!before.complete || std::find(before.connections.begin(), before.connections.end(),
-            grh::SemanticConnection{alias, target, "dependency", {}, {}}) == before.connections.end())
+            ::wolvrix::lib::transform::SemanticConnection{alias, target, "dependency", {}, {}}) == before.connections.end())
             return fail("semantic boundary fixture must begin with the named alias dependency");
         PassManager manager;
         manager.addPass(std::make_unique<DeadCodeElimPass>());
@@ -1096,17 +1080,16 @@ int main()
         const auto result = manager.run(design, diagnostics);
         if (!result.success || diagnostics.hasError() || !result.changed || tree.contains(alias))
             return fail("DCE may retire a named alias Node whose physical value remains live elsewhere");
-        const auto after = grh::semanticConnections(graph, {&target, 1});
+        const auto after = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
         if (!after.complete || std::find(after.connections.begin(), after.connections.end(),
-            grh::SemanticConnection{producer, target, "dependency", {}, {}}) == after.connections.end() ||
+            ::wolvrix::lib::transform::SemanticConnection{producer, target, "dependency", {}, {}}) == after.connections.end() ||
             std::find(after.connections.begin(), after.connections.end(),
-                grh::SemanticConnection{alias, target, "dependency", {}, {}}) != after.connections.end())
+                ::wolvrix::lib::transform::SemanticConnection{alias, target, "dependency", {}, {}}) != after.connections.end())
             return fail("DCE must expose the surviving physical owner after deleting an alias Node");
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("semantic_live_operation_without_demand");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto stale = tree.addNode(tree.root(), "stale");
@@ -1115,17 +1098,17 @@ int main()
         graph.setOpSemanticIds(graph.valueDef(deadAnchor), {&stale, 1});
         const auto liveInput = makeConst(graph, "live_input", "live_input_op", 8, false, "8'hc7");
         const auto output = graph.createValue(graph.internSymbol("output"), 8, false);
-        const auto liveOperation = graph.createOperation(grh::OperationKind::kAssign,
+        const auto liveOperation = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                          graph.internSymbol("live_operation"));
         graph.addOperand(liveOperation, liveInput);
         graph.addResult(liveOperation, output);
         graph.bindOutputPort("out", output);
         graph.setOpSemanticIds(liveOperation, {&stale, 1});
 
-        grh::SemanticExchangeOptions exchangeOptions;
+        ::wolvrix::lib::transform::SemanticExchangeOptions exchangeOptions;
         exchangeOptions.directory = "artifacts/f31-dce-residual-anchor";
         exchangeOptions.pass = "dead-code-elim";
-        grh::SemanticNodeExchange exchange(graph, exchangeOptions);
+        ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, exchangeOptions);
         PassManager manager;
         manager.addPass(std::make_unique<DeadCodeElimPass>());
         PassDiagnostics diagnostics;
@@ -1150,19 +1133,18 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("semantic_unanchored_live_owner");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto stale = tree.addNode(tree.root(), "unanchored_stale");
         const auto input = makeConst(graph, "live_input", "live_input_op", 8, false, "8'hc7");
         const auto output = graph.createValue(graph.internSymbol("output"), 8, false);
-        const auto liveOperation = graph.createOperation(grh::OperationKind::kAssign,
+        const auto liveOperation = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                          graph.internSymbol("live_operation"));
         graph.addOperand(liveOperation, input);
         graph.addResult(liveOperation, output);
         graph.bindOutputPort("out", output);
-        graph.setOpSemanticIds(liveOperation, std::span<const grh::SemanticId>(&stale, 1));
+        graph.setOpSemanticIds(liveOperation, std::span<const ::wolvrix::lib::core::SemanticId>(&stale, 1));
 
         PassManager manager;
         manager.addPass(std::make_unique<DeadCodeElimPass>());
@@ -1176,8 +1158,7 @@ int main()
 
     for (const bool reverse : {false, true})
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph(reverse ? "semantic_residual_reverse" : "semantic_residual_shared");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto first = tree.addNode(tree.root(), "first");
@@ -1185,13 +1166,13 @@ int main()
         const auto last = tree.addNode(tree.root(), "last");
         const auto input = makeConst(graph, "live_input", "live_input_op", 8, false, "8'hc7");
         const auto inputOp = graph.valueDef(input);
-        std::array<grh::OperationId, 2> liveOperations;
+        std::array<::wolvrix::lib::core::OperationId, 2> liveOperations;
         const std::array firstOwners{first, shared}, lastOwners{shared, last};
         for (const auto index : reverse ? std::array{1, 0} : std::array{0, 1})
         {
             const auto suffix = std::to_string(index);
             const auto output = graph.createValue(graph.internSymbol("output_" + suffix), 8, false);
-            const auto operation = graph.createOperation(grh::OperationKind::kAssign,
+            const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                 graph.internSymbol("live_operation_" + suffix));
             graph.addOperand(operation, input);
             graph.addResult(operation, output);
@@ -1199,10 +1180,10 @@ int main()
             graph.setOpSemanticIds(operation, index == 0 ? firstOwners : lastOwners);
             liveOperations[index] = operation;
         }
-        grh::SemanticExchangeOptions exchangeOptions;
+        ::wolvrix::lib::transform::SemanticExchangeOptions exchangeOptions;
         exchangeOptions.directory = reverse ? "artifacts/f31-dce-residual-reverse" : "artifacts/f31-dce-residual-shared";
         exchangeOptions.pass = "dead-code-elim";
-        grh::SemanticNodeExchange exchange(graph, exchangeOptions);
+        ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, exchangeOptions);
         PassManager manager;
         manager.addPass(std::make_unique<DeadCodeElimPass>());
         manager.addPass(std::make_unique<GrhVerifyPass>());
@@ -1234,8 +1215,7 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("semantic_residual_boundary");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto inputAlias = tree.addNode(tree.root(), "input_alias");
@@ -1244,7 +1224,7 @@ int main()
         graph.bindInputPort("input", input);
         graph.setValueSemanticIds(input, {&inputAlias, 1});
         const auto output = graph.createValue(graph.internSymbol("output"), 8, false);
-        const auto consumer = graph.createOperation(grh::OperationKind::kAssign,
+        const auto consumer = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
             graph.internSymbol("consumer"));
         graph.addOperand(consumer, input);
         graph.addResult(consumer, output);
@@ -1261,8 +1241,7 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("semantic_active_state_without_next_anchor");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto current = tree.addNode(tree.root(), "state_q");
@@ -1277,9 +1256,9 @@ int main()
         const auto writer = makeRegisterWrite(graph, "state", "state_write", {enable, data, clock});
         graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge"});
         graph.setAttr(writer, "writerOrder", int64_t{0});
-        graph.setOpSemanticIds(declaration, std::span<const grh::SemanticId>(&current, 1));
-        graph.setOpSemanticIds(graph.valueDef(read), std::span<const grh::SemanticId>(&current, 1));
-        graph.setOpSemanticIds(writer, std::span<const grh::SemanticId>(&next, 1));
+        graph.setOpSemanticIds(declaration, std::span<const ::wolvrix::lib::core::SemanticId>(&current, 1));
+        graph.setOpSemanticIds(graph.valueDef(read), std::span<const ::wolvrix::lib::core::SemanticId>(&current, 1));
+        graph.setOpSemanticIds(writer, std::span<const ::wolvrix::lib::core::SemanticId>(&next, 1));
 
         PassManager manager;
         manager.addPass(std::make_unique<DeadCodeElimPass>());
@@ -1291,8 +1270,7 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("semantic_shared");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", "semantic_shared");
         const auto live = tree.addNode(tree.root(), "r_3");
@@ -1305,23 +1283,23 @@ int main()
         const auto input = graph.createValue(1, false);
         graph.bindInputPort("input", input);
         graph.bindOutputPort("output", output);
-        graph.setValueSemanticIds(output, std::span<const grh::SemanticId>(&live, 1));
-        graph.setValueSemanticIds(deadValue, std::span<const grh::SemanticId>(&dead, 1));
-        graph.setValueSemanticIds(input, std::span<const grh::SemanticId>(&inputNode, 1));
+        graph.setValueSemanticIds(output, std::span<const ::wolvrix::lib::core::SemanticId>(&live, 1));
+        graph.setValueSemanticIds(deadValue, std::span<const ::wolvrix::lib::core::SemanticId>(&dead, 1));
+        graph.setValueSemanticIds(input, std::span<const ::wolvrix::lib::core::SemanticId>(&inputNode, 1));
         const std::array owners{live, dead};
         graph.setOpSemanticIds(graph.valueDef(output), owners);
-        graph.setOpSemanticIds(graph.valueDef(deadValue), std::span<const grh::SemanticId>(&dead, 1));
-        grh::SemanticBinding zero;
+        graph.setOpSemanticIds(graph.valueDef(deadValue), std::span<const ::wolvrix::lib::core::SemanticId>(&dead, 1));
+        ::wolvrix::lib::core::SemanticBinding zero;
         zero.semantic = zeroNode;
         zero.sourceWidth = 0;
         graph.addSemanticBinding(zero);
         const auto sharedOp = graph.valueDef(output);
         graph.freeze();
-        grh::SemanticExchangeOptions exchangeOptions;
+        ::wolvrix::lib::transform::SemanticExchangeOptions exchangeOptions;
         exchangeOptions.directory = "artifacts/f31-dce-shared";
         exchangeOptions.pass = "dead-code-elim";
         exchangeOptions.initialStage = "post-split-static-array";
-        grh::SemanticNodeExchange exchange(graph, exchangeOptions);
+        ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, exchangeOptions);
         PassManager manager;
         manager.addPass(std::make_unique<DeadCodeElimPass>());
         manager.addPass(std::make_unique<GrhVerifyPass>());
@@ -1331,7 +1309,7 @@ int main()
             tree.contains(dead) || tree.contains(emptyNode) || tree.contains(inputNode) ||
             !graph.valueIsInput(input) ||
             !tree.contains(zeroNode) || !tree.contains(live) || tree.name(live) != "r_3" ||
-            graph.semanticNodeOperations(live) != std::vector<grh::OperationId>{sharedOp} ||
+            graph.semanticNodeOperations(live) != std::vector<::wolvrix::lib::core::OperationId>{sharedOp} ||
             graph.opSemanticIds(sharedOp).size() != 1 || graph.opSemanticIds(sharedOp)[0] != live ||
             !graph.validateSemanticTree().empty())
             return fail("DCE must clean a dead shared owner, preserving live identities, input and zero-width boundaries");
@@ -1368,8 +1346,7 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("semantic_shared_state");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto current = tree.addNode(tree.root(), "r_3");
@@ -1391,12 +1368,12 @@ int main()
         const std::array declarationOwners{current, dead}, writerOwners{next, dead};
         graph.setOpSemanticIds(declaration, declarationOwners);
         graph.setOpSemanticIds(writer, writerOwners);
-        graph.setOpSemanticIds(graph.valueDef(read), std::span<const grh::SemanticId>(&current, 1));
-        graph.setOpSemanticIds(graph.valueDef(data), std::span<const grh::SemanticId>(&next, 1));
-        graph.setOpSemanticIds(graph.valueDef(old), std::span<const grh::SemanticId>(&dead, 1));
-        graph.setValueSemanticIds(read, std::span<const grh::SemanticId>(&current, 1));
-        graph.setValueSemanticIds(data, std::span<const grh::SemanticId>(&next, 1));
-        graph.setValueSemanticIds(old, std::span<const grh::SemanticId>(&dead, 1));
+        graph.setOpSemanticIds(graph.valueDef(read), std::span<const ::wolvrix::lib::core::SemanticId>(&current, 1));
+        graph.setOpSemanticIds(graph.valueDef(data), std::span<const ::wolvrix::lib::core::SemanticId>(&next, 1));
+        graph.setOpSemanticIds(graph.valueDef(old), std::span<const ::wolvrix::lib::core::SemanticId>(&dead, 1));
+        graph.setValueSemanticIds(read, std::span<const ::wolvrix::lib::core::SemanticId>(&current, 1));
+        graph.setValueSemanticIds(data, std::span<const ::wolvrix::lib::core::SemanticId>(&next, 1));
+        graph.setValueSemanticIds(old, std::span<const ::wolvrix::lib::core::SemanticId>(&dead, 1));
         graph.freeze();
         PassManager manager;
         manager.addPass(std::make_unique<DeadCodeElimPass>());
@@ -1419,8 +1396,7 @@ int main()
 
     for (const std::string clockMode : {"direct", "alias", "gated"})
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("f31_dce_" + clockMode + "_clock");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto current = tree.addNode(tree.root(), "state_q");
@@ -1433,66 +1409,66 @@ int main()
 
         const auto clockInput = graph.createValue(graph.internSymbol("clock_input"), 1, false);
         graph.bindInputPort("clock", clockInput);
-        graph.setValueSemanticIds(clockInput, std::span<const grh::SemanticId>(&sourceClock, 1));
-        grh::ValueId eventClock = clockInput;
-        grh::SemanticId gateNode = 0;
-        grh::ValueId gateEnable = grh::ValueId::invalid();
+        graph.setValueSemanticIds(clockInput, std::span<const ::wolvrix::lib::core::SemanticId>(&sourceClock, 1));
+        ::wolvrix::lib::core::ValueId eventClock = clockInput;
+        ::wolvrix::lib::core::SemanticId gateNode = 0;
+        ::wolvrix::lib::core::ValueId gateEnable = ::wolvrix::lib::core::ValueId::invalid();
         if (clockMode == "alias")
         {
             eventClock = graph.createValue(graph.internSymbol("clock_alias_value"), 1, false);
-            const auto alias = graph.createOperation(grh::OperationKind::kAssign,
+            const auto alias = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                      graph.internSymbol("clock_alias_op"));
             graph.addOperand(alias, clockInput);
             graph.addResult(alias, eventClock);
-            graph.setValueSemanticIds(eventClock, std::span<const grh::SemanticId>(&clockNode, 1));
-            graph.setOpSemanticIds(alias, std::span<const grh::SemanticId>(&clockNode, 1));
+            graph.setValueSemanticIds(eventClock, std::span<const ::wolvrix::lib::core::SemanticId>(&clockNode, 1));
+            graph.setOpSemanticIds(alias, std::span<const ::wolvrix::lib::core::SemanticId>(&clockNode, 1));
         }
         else if (clockMode == "gated")
         {
             gateNode = tree.addNode(tree.root(), "clock_gate_enable");
             gateEnable = graph.createValue(graph.internSymbol("clock_gate_enable"), 1, false);
             graph.bindInputPort("clock_gate_enable", gateEnable);
-            graph.setValueSemanticIds(gateEnable, std::span<const grh::SemanticId>(&gateNode, 1));
+            graph.setValueSemanticIds(gateEnable, std::span<const ::wolvrix::lib::core::SemanticId>(&gateNode, 1));
             eventClock = graph.createValue(graph.internSymbol("clock_gated_value"), 1, false);
-            const auto gate = graph.createOperation(grh::OperationKind::kAnd,
+            const auto gate = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitAnd,
                                                     graph.internSymbol("clock_gated_op"));
             graph.addOperand(gate, clockInput);
             graph.addOperand(gate, gateEnable);
             graph.addResult(gate, eventClock);
-            graph.setValueSemanticIds(eventClock, std::span<const grh::SemanticId>(&clockNode, 1));
-            graph.setOpSemanticIds(gate, std::span<const grh::SemanticId>(&clockNode, 1));
+            graph.setValueSemanticIds(eventClock, std::span<const ::wolvrix::lib::core::SemanticId>(&clockNode, 1));
+            graph.setOpSemanticIds(gate, std::span<const ::wolvrix::lib::core::SemanticId>(&clockNode, 1));
         }
 
         const auto resetInput = graph.createValue(graph.internSymbol("reset_input"), 1, false);
         graph.bindInputPort("reset", resetInput);
-        graph.setValueSemanticIds(resetInput, std::span<const grh::SemanticId>(&resetSource, 1));
+        graph.setValueSemanticIds(resetInput, std::span<const ::wolvrix::lib::core::SemanticId>(&resetSource, 1));
         const auto resetValue = graph.createValue(graph.internSymbol("reset_event_value"), 1, false);
-        const auto resetAlias = graph.createOperation(grh::OperationKind::kAssign,
+        const auto resetAlias = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                       graph.internSymbol("reset_event_op"));
         graph.addOperand(resetAlias, resetInput);
         graph.addResult(resetAlias, resetValue);
-        graph.setValueSemanticIds(resetValue, std::span<const grh::SemanticId>(&resetEvent, 1));
-        graph.setOpSemanticIds(resetAlias, std::span<const grh::SemanticId>(&resetEvent, 1));
+        graph.setValueSemanticIds(resetValue, std::span<const ::wolvrix::lib::core::SemanticId>(&resetEvent, 1));
+        graph.setOpSemanticIds(resetAlias, std::span<const ::wolvrix::lib::core::SemanticId>(&resetEvent, 1));
 
         const auto declaration = makeRegisterDecl(graph, "state");
         graph.setAttr(declaration, "width", int64_t{8});
         graph.setAttr(declaration, "isSigned", false);
-        graph.setOpSemanticIds(declaration, std::span<const grh::SemanticId>(&current, 1));
+        graph.setOpSemanticIds(declaration, std::span<const ::wolvrix::lib::core::SemanticId>(&current, 1));
         const auto read = makeRegisterRead(graph, "state", "state_read", "state_read_op", 8, false);
-        graph.setValueSemanticIds(read, std::span<const grh::SemanticId>(&current, 1));
-        graph.setOpSemanticIds(graph.valueDef(read), std::span<const grh::SemanticId>(&current, 1));
+        graph.setValueSemanticIds(read, std::span<const ::wolvrix::lib::core::SemanticId>(&current, 1));
+        graph.setOpSemanticIds(graph.valueDef(read), std::span<const ::wolvrix::lib::core::SemanticId>(&current, 1));
         graph.bindOutputPort("state_out", read);
 
         const auto enable = makeConst(graph, "write_enable", "write_enable_op", 1, false, "1'b1");
         const auto data = makeConst(graph, "write_data", "write_data_op", 8, false, "8'h5a");
-        graph.setValueSemanticIds(data, std::span<const grh::SemanticId>(&next, 1));
-        graph.setOpSemanticIds(graph.valueDef(data), std::span<const grh::SemanticId>(&next, 1));
+        graph.setValueSemanticIds(data, std::span<const ::wolvrix::lib::core::SemanticId>(&next, 1));
+        graph.setOpSemanticIds(graph.valueDef(data), std::span<const ::wolvrix::lib::core::SemanticId>(&next, 1));
         const auto writer = makeRegisterWrite(graph, "state", "state_write",
                                               {enable, data, eventClock, resetValue});
         graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge", "negedge"});
         graph.setAttr(writer, "writerOrder", int64_t{0});
         if (clockMode == "direct") graph.setAttr(writer, "firrtl.clockOperand", int64_t{2});
-        graph.setOpSemanticIds(writer, std::span<const grh::SemanticId>(&next, 1));
+        graph.setOpSemanticIds(writer, std::span<const ::wolvrix::lib::core::SemanticId>(&next, 1));
         if (clockMode == "direct")
             graph.addSemanticBoundaryUse({sourceClock, next, clockInput, writer, 2, "clock"});
         else if (clockMode == "alias")
@@ -1508,12 +1484,12 @@ int main()
         graph.addSemanticBoundaryUse({resetSource, resetEvent, resetInput, resetAlias, 0, "reset"});
         graph.freeze();
 
-        std::unique_ptr<grh::SemanticNodeExchange> exchange;
-        grh::SemanticExchangeOptions exchangeOptions;
+        std::unique_ptr<::wolvrix::lib::transform::SemanticNodeExchange> exchange;
+        ::wolvrix::lib::transform::SemanticExchangeOptions exchangeOptions;
         if (clockMode == "direct") {
             exchangeOptions.directory = "artifacts/f31-live-state-clock-witness";
             exchangeOptions.pass = "dead-code-elim";
-            exchange = std::make_unique<grh::SemanticNodeExchange>(graph, exchangeOptions);
+            exchange = std::make_unique<::wolvrix::lib::transform::SemanticNodeExchange>(graph, exchangeOptions);
         }
         const auto nextNodeId = tree.nextNodeId();
         PassManager manager;
@@ -1526,7 +1502,7 @@ int main()
             (clockMode == "gated" && !graph.findOperation("clock_gated_op")))
             return fail("DCE dropped a live " + clockMode + " clock or reset event dependency");
 
-        const std::vector<std::pair<grh::SemanticId, std::string>> expectedNodes{
+        const std::vector<std::pair<::wolvrix::lib::core::SemanticId, std::string>> expectedNodes{
             {current, "state_q"}, {next, "state_q$NEXT"},
             {sourceClock, "clock_source"}, {clockNode, clockMode == "direct" ? "clock_source" :
                 (clockMode == "alias" ? "clock_alias" : "clock_gated")},
@@ -1537,7 +1513,7 @@ int main()
                 return fail("DCE changed a SemanticNode ID/name for the " + clockMode + " clock case");
         }
         gateNode = clockMode == "gated" ? tree.findNode(tree.root(), "clock_gate_enable") :
-            grh::SemanticId{};
+            ::wolvrix::lib::core::SemanticId{};
         if ((clockMode == "gated" && (!tree.contains(gateNode) ||
                                        tree.name(gateNode) != "clock_gate_enable")) ||
             tree.nextNodeId() != nextNodeId || !graph.validateSemanticTree().empty())
@@ -1572,8 +1548,7 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("retention_witness");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto source = tree.addNode(tree.root(), "source");
@@ -1583,20 +1558,20 @@ int main()
         const auto unused = makeConst(graph, "unused", "unused_constant", 8, false, "8'h5c");
         const auto unusedOperation = graph.valueDef(unused);
         const auto output = graph.createValue(8, false);
-        const auto assign = graph.createOperation(grh::OperationKind::kAssign);
+        const auto assign = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign);
         graph.addOperand(assign, data);
         graph.addResult(assign, output);
         graph.bindOutputPort("out", output);
-        graph.setValueSemanticIds(data, std::span<const grh::SemanticId>(&source, 1));
-        graph.setOpSemanticIds(unusedOperation, std::span<const grh::SemanticId>(&source, 1));
-        const std::array<grh::SemanticId, 2> constantOwners{source, consumer};
+        graph.setValueSemanticIds(data, std::span<const ::wolvrix::lib::core::SemanticId>(&source, 1));
+        graph.setOpSemanticIds(unusedOperation, std::span<const ::wolvrix::lib::core::SemanticId>(&source, 1));
+        const std::array<::wolvrix::lib::core::SemanticId, 2> constantOwners{source, consumer};
         graph.setOpSemanticIds(constant, constantOwners);
-        graph.setValueSemanticIds(output, std::span<const grh::SemanticId>(&consumer, 1));
-        graph.setOpSemanticIds(assign, std::span<const grh::SemanticId>(&consumer, 1));
-        grh::SemanticExchangeOptions options;
+        graph.setValueSemanticIds(output, std::span<const ::wolvrix::lib::core::SemanticId>(&consumer, 1));
+        graph.setOpSemanticIds(assign, std::span<const ::wolvrix::lib::core::SemanticId>(&consumer, 1));
+        ::wolvrix::lib::transform::SemanticExchangeOptions options;
         options.directory = "artifacts/f31-retention-witness";
         options.pass = "dead-code-elim";
-        grh::SemanticNodeExchange exchange(graph, options);
+        ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
         PassManager manager;
         manager.addPass(std::make_unique<DeadCodeElimPass>());
         PassDiagnostics diagnostics;
@@ -1652,8 +1627,7 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("declared_storage_root_identity");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto storageNode = tree.addNode(tree.root(), "declared_storage");
@@ -1666,10 +1640,10 @@ int main()
         const auto write = makeRegisterWrite(graph, "declared_state", "declared_state_write",
                                              {enable, data, clock});
         graph.setOpSemanticIds(write, {&storageNode, 1});
-        grh::SemanticExchangeOptions options;
+        ::wolvrix::lib::transform::SemanticExchangeOptions options;
         options.directory = "artifacts/f31-declared-storage-root";
         options.pass = "dead-code-elim";
-        grh::SemanticNodeExchange exchange(graph, options);
+        ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
         PassManager manager;
         manager.options().keepDeclaredSymbols = true;
         manager.addPass(std::make_unique<DeadCodeElimPass>());
@@ -1696,8 +1670,7 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("system_task_clock_retention_witness");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto clockNode = tree.addNode(tree.root(), "clock_alias");
@@ -1705,16 +1678,16 @@ int main()
         const auto clock = graph.createValue(graph.internSymbol("clock"), 1, false);
         graph.bindInputPort("clock", clock);
         graph.setValueSemanticIds(clock, {&clockNode, 1});
-        const auto task = graph.createOperation(grh::OperationKind::kSystemTask,
+        const auto task = graph.createOperation(::wolvrix::lib::dialect::grh::op::systemTask,
                                                 graph.internSymbol("system_task"));
         graph.addOperand(task, clock);
         graph.setAttr(task, "name", std::string("write"));
         graph.setOpSemanticIds(task, {&effectNode, 1});
         graph.addSemanticBoundaryUse({clockNode, effectNode, clock, task, 0, "clock"});
-        grh::SemanticExchangeOptions options;
+        ::wolvrix::lib::transform::SemanticExchangeOptions options;
         options.directory = "artifacts/f31-system-task-clock-retention";
         options.pass = "dead-code-elim";
-        grh::SemanticNodeExchange exchange(graph, options);
+        ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
         PassManager manager;
         manager.addPass(std::make_unique<DeadCodeElimPass>());
         PassDiagnostics diagnostics;
@@ -1743,16 +1716,15 @@ int main()
     }
 
     {
-        namespace grh = wolvrix::lib::grh;
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("hierarchical_trace_boundary");
         auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
         const auto path = tree.addPath(tree.root(), "child");
         const auto node = tree.addNode(path, "dead");
         const auto value = makeConst(graph, "dead", "dead_op", 8, false, "8'h49");
         const auto operation = graph.valueDef(value);
-        graph.setValueSemanticIds(value, std::span<const grh::SemanticId>(&node, 1));
-        graph.setOpSemanticIds(operation, std::span<const grh::SemanticId>(&node, 1));
+        graph.setValueSemanticIds(value, std::span<const ::wolvrix::lib::core::SemanticId>(&node, 1));
+        graph.setOpSemanticIds(operation, std::span<const ::wolvrix::lib::core::SemanticId>(&node, 1));
         const auto before = graph.semanticNodeState(node);
         const auto valueCount = graph.values().size(), operationCount = graph.operations().size();
         DeadCodeElimOptions privateOptions;
@@ -1767,10 +1739,10 @@ int main()
             graph.semanticNodeState(node) != before || tree.pathCount() != 2 ||
             std::filesystem::exists(privateOptions.traceSemanticNodes))
             return fail("private JSONL must reject hierarchical Path context before any IR or trace mutation");
-        grh::SemanticExchangeOptions publicOptions;
+        ::wolvrix::lib::transform::SemanticExchangeOptions publicOptions;
         publicOptions.directory = "artifacts/f31-hierarchical-public";
         publicOptions.pass = "dead-code-elim";
-        grh::SemanticNodeExchange exchange(graph, publicOptions);
+        ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, publicOptions);
         PassManager supported;
         supported.addPass(std::make_unique<DeadCodeElimPass>());
         supported.addPass(std::make_unique<GrhVerifyPass>());

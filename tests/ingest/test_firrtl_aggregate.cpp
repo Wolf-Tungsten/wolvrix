@@ -1,4 +1,5 @@
 #include "firrtl_test_fixture.hpp"
+#include "dialect/grh/ops.hpp"
 #include "transform/comb_loop_elim.hpp"
 #include "transform/const_fold.hpp"
 #include "transform/hier_flatten.hpp"
@@ -8,32 +9,32 @@
 
 namespace {
 using namespace firrtl_test;
-void shape(const grh::Graph& graph, std::string_view name, int width, std::vector<int64_t> expected) {
+void shape(const ::wolvrix::lib::core::Graph& graph, std::string_view name, int width, std::vector<int64_t> expected) {
     const auto value = graph.findValue(name); require(bool(value), "missing flattened leaf: "+std::string(name));
     require(graph.valueWidth(value)==width && std::vector<int64_t>(graph.valueShape(value).begin(),graph.valueShape(value).end())==expected, "wrong aggregate geometry: "+std::string(name));
 }
 void requireCycleRejectedAfterFlatten(ingest::IngestResult& result, std::string_view message) {
     require(result.success(), diagnostics(result));
-    tx::PassManager manager;
+    ::wolvrix::lib::core::PassManager manager;
     manager.addPass(std::make_unique<tx::HierFlattenPass>());
     tx::CombLoopElimOptions options;
     options.failOnTrueLoop = true;
     manager.addPass(std::make_unique<tx::CombLoopElimPass>(options));
-    tx::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     const auto outcome = manager.run(*result.design, diagnostics);
     require(!outcome.success, std::string(message));
 }
-grh::Design oracleCopy(const grh::Design& source) {
+::wolvrix::lib::core::Design oracleCopy(const ::wolvrix::lib::core::Design& source) {
     // Deferred array false loops require the same post-flatten repair as the
     // simulation pipeline. Keep the ingested graph available for raw checks.
     auto design = source.clone();
-    tx::PassManager manager;
+    ::wolvrix::lib::core::PassManager manager;
     manager.addPass(std::make_unique<tx::HierFlattenPass>());
     tx::CombLoopElimOptions options;
     options.failOnTrueLoop = true;
     options.numThreads = 1;
     manager.addPass(std::make_unique<tx::CombLoopElimPass>(options));
-    tx::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     const auto outcome = manager.run(design, diagnostics);
     std::string messages;
     for (const auto& diagnostic : diagnostics.messages()) messages += diagnostic.message + '\n';
@@ -109,7 +110,7 @@ void geometry() {
     shape(graph,"packet__DOT__meta__DOT__flag",2,{2}); shape(graph,"result__DOT__data",20,{2,2});
     shape(graph,"one",1,{1,1}); shape(graph,"single",1,{1,1}); shape(graph,"sub",8,{2});
     const auto* tree = graph.semanticTree(); require(tree, "aggregate nodes lost SemanticTree");
-    std::unordered_set<grh::SemanticId> nodeFields;
+    std::unordered_set<::wolvrix::lib::core::SemanticId> nodeFields;
     for (const std::string_view name : {"selected", "aliasPacket"}) {
         for (const auto& fields : {std::vector<std::string>{"valid"}, std::vector<std::string>{"data"},
                                   std::vector<std::string>{"meta", "flag"}}) {
@@ -144,13 +145,13 @@ void geometry() {
         if (path.size() < 2 || (path[1] != "selected" && path[1] != "aliasPacket")) continue;
         require(nodeFields.contains(id), "Vector node identity was expanded per element");
     }
-    require(count(graph,OperationKind::kArrayCreate)>0,"per-element width adaptation lost array construction");
+    require(count(graph,::wolvrix::lib::dialect::grh::op::arrayCreate)>0,"per-element width adaptation lost array construction");
     bool multiIndex = false;
-    for (const auto op : graph.operations()) if (graph.opKind(op)==OperationKind::kSliceArray && graph.opOperands(op).size()==3) multiIndex=true;
+    for (const auto op : graph.operations()) if (graph.opKind(op)==::wolvrix::lib::dialect::grh::op::sliceArray && graph.opOperands(op).size()==3) multiIndex=true;
     require(multiIndex,"nested Vector access was not emitted with multiple indices");
     run(source,std::make_unique<tx::GrhVerifyPass>());
     auto stored=roundTrip(source); valid(stored);
-    const auto check = [&](const grh::Graph& candidate) {
+    const auto check = [&](const ::wolvrix::lib::core::Graph& candidate) {
         Oracle oracle(candidate);
         for (unsigned n=0;n<64;++n) for (unsigned i=0;i<4;++i) for (unsigned j=0;j<4;++j) {
             const uint64_t data=(n*149+0x3579)&65535, small=(n*17+0x53)&255;
@@ -175,7 +176,7 @@ void geometry() {
     auto executable = design(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR)/"comb/aggregate.fir", false);
     // F30 deliberately ends at split-static-array. The legacy simplify
     // workflow must reject the new operation before changing the graph.
-    require(count(*executable.findGraph("top"), OperationKind::kCombArrayUpdate) > 0,
+    require(count(*executable.findGraph("top"), ::wolvrix::lib::dialect::grh::op::combArrayUpdate) > 0,
             "aggregate fixture no longer covers the unsupported downstream boundary");
     run(executable,std::make_unique<tx::SimplifyPass>(),false);
     valid(executable); check(*executable.findGraph("top"));
@@ -239,7 +240,7 @@ void accessSize() {
     for(const auto extent : {32,4096}) {
         auto result=unannotatedText("access-"+std::to_string(extent),"    input a : UInt<1>["+std::to_string(extent)+"]\n    input i : UInt<13>\n    output y : UInt<1>\n    node n = a[i]\n    connect y,n\n");
         require(result.success(),diagnostics(result)); auto& graph=*result.design->findGraph("top");
-        require(count(graph,OperationKind::kSliceArray)==1 && count(graph,OperationKind::kEq)==0,"dynamic read expanded into per-slot decoding");
+        require(count(graph,::wolvrix::lib::dialect::grh::op::sliceArray)==1 && count(graph,::wolvrix::lib::dialect::grh::op::eq)==0,"dynamic read expanded into per-slot decoding");
         if(previous) require(graph.operations().size()==previous,"dynamic read operation count scales with array extent");
         previous=graph.operations().size(); run(*result.design,std::make_unique<tx::GrhVerifyPass>());
     }
@@ -273,20 +274,20 @@ void constantIndexBounds() {
         auto& graph = *result.design->findGraph("top");
         // The selected dynamic read needs one explicit bounds check. F30 keeps
         // write bounds semantics inside CombArrayUpdate, with no extra comparison.
-        require(count(graph, OperationKind::kLt) == 1, "constant indices or array writes created runtime bounds checks");
+        require(count(graph, ::wolvrix::lib::dialect::grh::op::lt) == 1, "constant indices or array writes created runtime bounds checks");
         const auto comparison = std::find_if(graph.operations().begin(), graph.operations().end(),
-            [&](const auto operation) { return graph.opKind(operation) == OperationKind::kLt; });
+            [&](const auto operation) { return graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::lt; });
         require(graph.opOperands(*comparison)[0] == graph.inputPortValue("i"),
                 "constant index, rather than the remaining dynamic read, emitted a bounds check");
-        require(count(graph, OperationKind::kCombArrayUpdate) == 1 && count(graph, OperationKind::kShl) == 0 &&
-                count(graph, OperationKind::kMul) == 0, "mixed-index write regressed to packed bounds/offset arithmetic");
+        require(count(graph, ::wolvrix::lib::dialect::grh::op::combArrayUpdate) == 1 && count(graph, ::wolvrix::lib::dialect::grh::op::shl) == 0 &&
+                count(graph, ::wolvrix::lib::dialect::grh::op::mul) == 0, "mixed-index write regressed to packed bounds/offset arithmetic");
         const auto update = std::find_if(graph.operations().begin(), graph.operations().end(),
-            [&](const auto operation) { return graph.opKind(operation) == OperationKind::kCombArrayUpdate; });
+            [&](const auto operation) { return graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate; });
         require(std::get<std::vector<int64_t>>(*graph.getOperation(*update).attr("indexCounts")) ==
                 std::vector<int64_t>{2}, "constant OOB group was retained or mixed-rank write lost its coordinates");
         const auto missingRoot = graph.valueDef(graph.findValue("missing"));
         const auto missingValue = graph.opOperands(missingRoot)[0];
-        require(graph.opKind(graph.valueDef(missingValue)) == OperationKind::kConstant &&
+        require(graph.opKind(graph.valueDef(missingValue)) == ::wolvrix::lib::dialect::grh::op::constant &&
             std::get<std::string>(*graph.getOperation(graph.valueDef(missingValue)).attr("constValue")) ==
                 (policy == ingest::FirrtlInvalidPolicy::Unknown ? "4'bx" : "4'b0"),
             "constant out-of-bounds read did not use the selected invalid policy");
@@ -308,7 +309,7 @@ void constantIndexBounds() {
     auto assignment = unannotatedText("unmasked-wire", "    input a : UInt<4>\n    output y : UInt<4>\n    connect y, a\n");
     require(assignment.success(), diagnostics(assignment));
     const auto& graph = *assignment.design->findGraph("top");
-    for (const auto op : graph.operations()) if (graph.opKind(op) == OperationKind::kConstant)
+    for (const auto op : graph.operations()) if (graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::constant)
         require(std::get<std::string>(*graph.getOperation(op).attr("constValue")) != "4'b1111",
             "ordinary wire assignment created an unused memory write mask");
 }
@@ -392,7 +393,7 @@ void conditionalElementDependencies() {
     require(restored.findGraph("top")->metadata("firrtl.pendingCombLoopCheck") ==
             result.design->findGraph("top")->metadata("firrtl.pendingCombLoopCheck"),
             "JSON roundtrip changed conditional-array cycle-analysis deferral");
-    const auto check = [&](const grh::Design& design) {
+    const auto check = [&](const ::wolvrix::lib::core::Design& design) {
         const auto& graph = *design.findGraph("top");
         shape(graph, "y", 24, {24});
         Oracle oracle(graph);
@@ -439,7 +440,7 @@ void conditionalElementDependencies() {
         const auto& graph = *unknown.design->findGraph("top");
         const auto output = graph.outputPortValue("y");
         const auto operation = graph.valueDef(output);
-        require(graph.opKind(operation) == OperationKind::kConstant, "four-state conditional fixture did not fold");
+        require(graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::constant, "four-state conditional fixture did not fold");
         const auto merged = slang::SVInt::fromString(std::get<std::string>(*graph.getOperation(operation).attr("constValue")));
         require(merged.slice(3, 0).as<uint64_t>() == 5 &&
             (high == 5 ? merged.as<uint64_t>() == 0x55 : merged.slice(7, 4).hasUnknown()),
@@ -499,14 +500,14 @@ void conditionalInvalidate() {
         const auto vaddr = graph.inputPortValue("req__DOT__vaddr");
         for (const auto name : {"payload__DOT__vaddr", "payload__DOT__lateVaddr"}) {
             const auto assignment = graph.valueDef(graph.outputPortValue(name));
-            require(graph.opKind(assignment) == OperationKind::kAssign && graph.opOperands(assignment)[0] == vaddr,
+            require(graph.opKind(assignment) == ::wolvrix::lib::dialect::grh::op::assign && graph.opOperands(assignment)[0] == vaddr,
                     std::string(name) + " did not directly connect across an explicit invalid branch");
             const auto references = graph.semanticBoundaryUsesForOperation(assignment);
             require(references.size() == 1 && references.front().value == vaddr &&
                     references.front().operandIndex == 0, "direct connection lost its named source");
         }
         const auto fallback = graph.valueDef(graph.opOperands(graph.valueDef(graph.outputPortValue("allInvalid")))[0]);
-        require(graph.opKind(fallback) == OperationKind::kConstant &&
+        require(graph.opKind(fallback) == ::wolvrix::lib::dialect::grh::op::constant &&
                 std::get<std::string>(*graph.getOperation(fallback).attr("constValue")) ==
                     (policy == ingest::FirrtlInvalidPolicy::Unknown ? "8'bx" : "8'b0"),
                 "fully invalid output lost its selected fallback");
@@ -567,11 +568,11 @@ void conditionalArrayInvalidate() {
         valid(*result.design);
         const auto& graph = *result.design->findGraph("top");
         const auto fallback = graph.valueDef(graph.opOperands(graph.valueDef(graph.outputPortValue("invalidOnly")))[0]);
-        require(graph.opKind(fallback) == OperationKind::kAssign, "invalid array lost its packed type view");
+        require(graph.opKind(fallback) == ::wolvrix::lib::dialect::grh::op::assign, "invalid array lost its packed type view");
         const auto packed = graph.valueDef(graph.opOperands(fallback)[0]);
-        require(graph.opKind(packed) == OperationKind::kConcat, "array invalidate lost its separate fallback pieces");
+        require(graph.opKind(packed) == ::wolvrix::lib::dialect::grh::op::concat, "array invalidate lost its separate fallback pieces");
         const auto high = graph.valueDef(graph.opOperands(packed)[0]);
-        require(graph.opKind(high) == OperationKind::kConstant &&
+        require(graph.opKind(high) == ::wolvrix::lib::dialect::grh::op::constant &&
                 std::get<std::string>(*graph.getOperation(high).attr("constValue")) ==
                     (policy == ingest::FirrtlInvalidPolicy::Unknown ? "2'bx" : "2'b0"),
                 "fully invalid array element lost its selected fallback");
@@ -621,21 +622,21 @@ void guardedPieceRanges() {
         shape(*graph, "y", 24, {3, 2});
         bool multiPiecePrior = false;
         for (const auto op : graph->operations()) {
-            if (graph->opKind(op) != OperationKind::kMux || graph->opResults(op).size() != 1) continue;
+            if (graph->opKind(op) != ::wolvrix::lib::dialect::grh::op::mux || graph->opResults(op).size() != 1) continue;
             const auto width = graph->valueWidth(graph->opResults(op)[0]);
             if (width != 4 && width != 8) continue;
             const auto prior = graph->opOperands(op)[2];
             const auto producer = graph->valueDef(prior);
-            if (width == 8 && producer && graph->opKind(producer) == OperationKind::kConcat &&
+            if (width == 8 && producer && graph->opKind(producer) == ::wolvrix::lib::dialect::grh::op::concat &&
                 graph->opOperands(producer).size() > 1) multiPiecePrior = true;
-            std::vector<grh::ValueId> pending{prior};
-            std::unordered_set<grh::ValueId, grh::ValueIdHash> visited;
+            std::vector<::wolvrix::lib::core::ValueId> pending{prior};
+            std::unordered_set<::wolvrix::lib::core::ValueId, ::wolvrix::lib::core::ValueIdHash> visited;
             while (!pending.empty()) {
                 const auto value = pending.back(); pending.pop_back();
                 if (!visited.insert(value).second) continue;
                 const auto definition = graph->valueDef(value);
                 if (!definition) continue;
-                require(graph->opKind(definition) != OperationKind::kConcat || graph->valueWidth(value) < 24,
+                require(graph->opKind(definition) != ::wolvrix::lib::dialect::grh::op::concat || graph->valueWidth(value) < 24,
                         "guarded partial write kept a historical whole-array concat in its prior value");
                 for (const auto operand : graph->opOperands(definition)) pending.push_back(operand);
             }

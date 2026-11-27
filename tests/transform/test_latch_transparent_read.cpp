@@ -1,11 +1,13 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "transform/latch_transparent_read.hpp"
 
 #include <iostream>
 #include <cassert>
 
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 using namespace wolvrix::lib::transform;
 
 namespace
@@ -24,6 +26,7 @@ int testBasicLatchTransparentRead()
     
     Design design;
     Graph &graph = design.createGraph("test_basic_latch");
+    ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
     
     // Create input ports
     ValueId en = graph.createValue(1, false);
@@ -34,21 +37,21 @@ int testBasicLatchTransparentRead()
     
     // Create latch declaration
     SymbolId latchSym = graph.internSymbol("data_latch");
-    OperationId latchDecl = graph.createOperation(OperationKind::kLatch, latchSym);
+    OperationId latchDecl = graph.createOperation(::wolvrix::lib::dialect::grh::op::latch, latchSym);
     graph.setAttr(latchDecl, "width", static_cast<int64_t>(8));
     graph.setAttr(latchDecl, "isSigned", false);
     
     // Create latch write port (no mask)
     SymbolId writeSym = graph.internSymbol("data_latch_write");
-    OperationId writePort = graph.createOperation(OperationKind::kLatchWritePort, writeSym);
+    OperationId writePort = graph.createOperation(::wolvrix::lib::dialect::grh::op::latchWritePort, writeSym);
     graph.addOperand(writePort, en);      // updateCond
     graph.addOperand(writePort, d);       // nextValue
     graph.setAttr(writePort, "latchSymbol", std::string("data_latch"));
-    graph.assignWriterOrder(writePort, "data_latch");
+    writerOrder.assign(graph, writePort, "data_latch");
     
     // Create latch read port
     SymbolId readSym = graph.internSymbol("data_latch_read");
-    OperationId readPort = graph.createOperation(OperationKind::kLatchReadPort, readSym);
+    OperationId readPort = graph.createOperation(::wolvrix::lib::dialect::grh::op::latchReadPort, readSym);
     graph.setAttr(readPort, "latchSymbol", std::string("data_latch"));
     ValueId readValue = graph.createValue(8, false);
     graph.addResult(readPort, readValue);
@@ -82,14 +85,14 @@ int testBasicLatchTransparentRead()
     bool foundMux = false;
     for (const auto opId : graph.operations()) {
         Operation op = graph.getOperation(opId);
-        if (op.kind() == OperationKind::kMux) {
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::mux) {
             foundMux = true;
             break;
         }
     }
     
     if (!foundMux) {
-        return fail("Expected kMux operation to be added");
+        return fail("Expected grh.mux operation to be added");
     }
     
     std::cout << "  Pass: Basic transparent read works" << std::endl;
@@ -103,6 +106,7 @@ int testLatchWithMask()
     
     Design design;
     Graph &graph = design.createGraph("test_latch_mask");
+    ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
     
     // Create input ports
     ValueId en = graph.createValue(1, false);
@@ -116,22 +120,22 @@ int testLatchWithMask()
     
     // Create latch declaration
     SymbolId latchSym = graph.internSymbol("data_latch");
-    OperationId latchDecl = graph.createOperation(OperationKind::kLatch, latchSym);
+    OperationId latchDecl = graph.createOperation(::wolvrix::lib::dialect::grh::op::latch, latchSym);
     graph.setAttr(latchDecl, "width", static_cast<int64_t>(8));
     graph.setAttr(latchDecl, "isSigned", false);
     
     // Create latch write port with mask
     SymbolId writeSym = graph.internSymbol("data_latch_write");
-    OperationId writePort = graph.createOperation(OperationKind::kLatchWritePort, writeSym);
+    OperationId writePort = graph.createOperation(::wolvrix::lib::dialect::grh::op::latchWritePort, writeSym);
     graph.addOperand(writePort, en);      // updateCond
     graph.addOperand(writePort, d);       // nextValue
     graph.addOperand(writePort, mask);    // mask
     graph.setAttr(writePort, "latchSymbol", std::string("data_latch"));
-    graph.assignWriterOrder(writePort, "data_latch");
+    writerOrder.assign(graph, writePort, "data_latch");
     
     // Create latch read port
     SymbolId readSym = graph.internSymbol("data_latch_read");
-    OperationId readPort = graph.createOperation(OperationKind::kLatchReadPort, readSym);
+    OperationId readPort = graph.createOperation(::wolvrix::lib::dialect::grh::op::latchReadPort, readSym);
     graph.setAttr(readPort, "latchSymbol", std::string("data_latch"));
     ValueId readValue = graph.createValue(8, false);
     graph.addResult(readPort, readValue);
@@ -165,6 +169,7 @@ int testMultipleWritePorts()
     
     Design design;
     Graph &graph = design.createGraph("test_multi_write");
+    ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
     
     // Create input ports
     ValueId en1 = graph.createValue(1, false);
@@ -181,29 +186,29 @@ int testMultipleWritePorts()
     
     // Create latch declaration
     SymbolId latchSym = graph.internSymbol("data_latch");
-    OperationId latchDecl = graph.createOperation(OperationKind::kLatch, latchSym);
+    OperationId latchDecl = graph.createOperation(::wolvrix::lib::dialect::grh::op::latch, latchSym);
     graph.setAttr(latchDecl, "width", static_cast<int64_t>(8));
     graph.setAttr(latchDecl, "isSigned", false);
     
     // Create first write port
     SymbolId writeSym1 = graph.internSymbol("data_latch_write1");
-    OperationId writePort1 = graph.createOperation(OperationKind::kLatchWritePort, writeSym1);
+    OperationId writePort1 = graph.createOperation(::wolvrix::lib::dialect::grh::op::latchWritePort, writeSym1);
     graph.addOperand(writePort1, en1);
     graph.addOperand(writePort1, d1);
     graph.setAttr(writePort1, "latchSymbol", std::string("data_latch"));
-    graph.assignWriterOrder(writePort1, "data_latch");
+    writerOrder.assign(graph, writePort1, "data_latch");
     
     // Create second write port (should cause error)
     SymbolId writeSym2 = graph.internSymbol("data_latch_write2");
-    OperationId writePort2 = graph.createOperation(OperationKind::kLatchWritePort, writeSym2);
+    OperationId writePort2 = graph.createOperation(::wolvrix::lib::dialect::grh::op::latchWritePort, writeSym2);
     graph.addOperand(writePort2, en2);
     graph.addOperand(writePort2, d2);
     graph.setAttr(writePort2, "latchSymbol", std::string("data_latch"));
-    graph.assignWriterOrder(writePort2, "data_latch");
+    writerOrder.assign(graph, writePort2, "data_latch");
     
     // Create read port
     SymbolId readSym = graph.internSymbol("data_latch_read");
-    OperationId readPort = graph.createOperation(OperationKind::kLatchReadPort, readSym);
+    OperationId readPort = graph.createOperation(::wolvrix::lib::dialect::grh::op::latchReadPort, readSym);
     graph.setAttr(readPort, "latchSymbol", std::string("data_latch"));
     ValueId readValue = graph.createValue(8, false);
     graph.addResult(readPort, readValue);
@@ -236,13 +241,13 @@ int testNoWritePort()
     
     // Create latch declaration only
     SymbolId latchSym = graph.internSymbol("data_latch");
-    OperationId latchDecl = graph.createOperation(OperationKind::kLatch, latchSym);
+    OperationId latchDecl = graph.createOperation(::wolvrix::lib::dialect::grh::op::latch, latchSym);
     graph.setAttr(latchDecl, "width", static_cast<int64_t>(8));
     graph.setAttr(latchDecl, "isSigned", false);
     
     // Create read port without write port
     SymbolId readSym = graph.internSymbol("data_latch_read");
-    OperationId readPort = graph.createOperation(OperationKind::kLatchReadPort, readSym);
+    OperationId readPort = graph.createOperation(::wolvrix::lib::dialect::grh::op::latchReadPort, readSym);
     graph.setAttr(readPort, "latchSymbol", std::string("data_latch"));
     
     // Create result value for read port
@@ -275,6 +280,7 @@ int testMultipleReadPorts()
     
     Design design;
     Graph &graph = design.createGraph("test_multi_read");
+    ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
     
     // Create input ports
     ValueId en = graph.createValue(1, false);
@@ -285,27 +291,27 @@ int testMultipleReadPorts()
     
     // Create latch declaration
     SymbolId latchSym = graph.internSymbol("data_latch");
-    OperationId latchDecl = graph.createOperation(OperationKind::kLatch, latchSym);
+    OperationId latchDecl = graph.createOperation(::wolvrix::lib::dialect::grh::op::latch, latchSym);
     graph.setAttr(latchDecl, "width", static_cast<int64_t>(8));
     graph.setAttr(latchDecl, "isSigned", false);
     
     // Create write port
     SymbolId writeSym = graph.internSymbol("data_latch_write");
-    OperationId writePort = graph.createOperation(OperationKind::kLatchWritePort, writeSym);
+    OperationId writePort = graph.createOperation(::wolvrix::lib::dialect::grh::op::latchWritePort, writeSym);
     graph.addOperand(writePort, en);
     graph.addOperand(writePort, d);
     graph.setAttr(writePort, "latchSymbol", std::string("data_latch"));
-    graph.assignWriterOrder(writePort, "data_latch");
+    writerOrder.assign(graph, writePort, "data_latch");
     
     // Create multiple read ports
     SymbolId readSym1 = graph.internSymbol("data_latch_read1");
-    OperationId readPort1 = graph.createOperation(OperationKind::kLatchReadPort, readSym1);
+    OperationId readPort1 = graph.createOperation(::wolvrix::lib::dialect::grh::op::latchReadPort, readSym1);
     graph.setAttr(readPort1, "latchSymbol", std::string("data_latch"));
     ValueId readValue1 = graph.createValue(8, false);
     graph.addResult(readPort1, readValue1);
     
     SymbolId readSym2 = graph.internSymbol("data_latch_read2");
-    OperationId readPort2 = graph.createOperation(OperationKind::kLatchReadPort, readSym2);
+    OperationId readPort2 = graph.createOperation(::wolvrix::lib::dialect::grh::op::latchReadPort, readSym2);
     graph.setAttr(readPort2, "latchSymbol", std::string("data_latch"));
     ValueId readValue2 = graph.createValue(8, false);
     graph.addResult(readPort2, readValue2);

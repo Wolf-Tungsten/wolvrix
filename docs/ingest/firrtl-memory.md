@@ -32,7 +32,7 @@ port and leaves other storage fields untouched.
 
 ## GRH representation
 
-Each storage `kRegister` keeps its source geometry in `firrtl.memoryDepth`,
+Each storage `grh.registerDecl` keeps its source geometry in `firrtl.memoryDepth`,
 `firrtl.memoryReadLatency` and `firrtl.memoryWriteLatency` integer attributes,
 alongside `firrtl.memory` and `firrtl.readUnderWrite`. These describe the FIRRTL
 memory before latency pipelines are expanded. For a `smem UInt<8>[4]`, the
@@ -52,16 +52,16 @@ connect out, r
 This becomes:
 
 ```text
-kRegister words_state: Logic<128>, shape=[16], leafWidth=8
-kRegisterReadArrayPort [addr] -> readValue: Logic<8>
-kRegisterWriteArrayMaskPort [writeEnable, addr, data, bitMask, clock]
+grh.registerDecl words_state: Logic<128>, shape=[16], leafWidth=8
+grh.registerReadArrayPort [addr] -> readValue: Logic<8>
+grh.registerWriteArrayMaskPort [writeEnable, addr, data, bitMask, clock]
 ```
 
 `regSymbol` identifies the state. Write operands are the effective enable, the
 row index, any indices into that row, the addressed data, a bit mask of the
 same width, and the event clock. `eventEdge=["posedge"]` describes that clock.
 For `cmem words : UInt<8>[2][16]`, `connect w[i], data` emits
-`kRegisterWriteArrayMaskPort [writeEnable, addr, i, data, bitMask, clock]`
+`grh.registerWriteArrayMaskPort [writeEnable, addr, i, data, bitMask, clock]`
 with an eight-bit payload and mask. A complete row write to the same memory
 uses only `addr` and carries two eight-bit elements. A dynamic index into the
 row also contributes a bounds check to write mode. The state write path
@@ -93,7 +93,7 @@ an additional frontend comparison. Undefined memories leave these reads ungated,
 backend's safe array-read result is the selected don't-care value. Unknown remains
 FourState GRH X where invalid policy applies; Zero is an explicit deterministic
 policy. `FirrtlInitPolicy` independently controls memory and pipeline startup.
-Both policies persist in graph metadata. The existing `grh-to-grhsim` pass
+Both policies persist in graph metadata. The existing `grhsim-dialect-translate` pass
 performs later explicit TwoState projection. No random initialization is invented.
 
 ## Validation

@@ -5,12 +5,12 @@
 namespace wolvrix::lib::transform
 {
 
-    class MultiDrivenGuardPass : public Pass
+    class MultiDrivenGuardPass : public core::Pass
     {
     public:
         MultiDrivenGuardPass();
 
-        PassResult run() override;
+        core::PassResult run() override;
     };
 
 } // namespace wolvrix::lib::transform

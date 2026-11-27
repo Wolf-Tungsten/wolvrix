@@ -1,9 +1,7 @@
 # FIRRTL node attributes
 
 `ingest/node_attributes.hpp` defines optional source associations on ordinary
-GRH ops. Schema 2 and `firrtl.nodeScopePolicy=soft-node-v2` replace F02/F08
-source-node isolation. Associations are partition hints, never optimization
-scopes, execution owners, mandatory roots or DontTouch constraints.
+GRH ops. Associations provide partition hints and provenance for diagnostics.
 
 | Attribute | Type | Meaning |
 | --- | --- | --- |
@@ -12,7 +10,7 @@ scopes, execution owners, mandatory roots or DontTouch constraints.
 | `firrtl.node.rootResults` | int[] | Corresponding zero-based result indices |
 | `firrtl.node.origins` | string[] | Diagnostic history, excluded from partition affinity |
 
-Graphs carry integer `firrtl.nodeSchema=2`. A key is canonical JSON
+A key is canonical JSON
 `[sourceUnit,circuit,module,instancePath,nodeName,fieldPath]`; paths are arrays.
 Flattening qualifies keys and inventories with actual instance path components.
 Bundle leaves have distinct fields; Vectors retain LogicalType shape. No raw
@@ -42,7 +40,7 @@ declaration/port view can still require one under unannotated rules.
 `write` sorts/deduplicates sets and caps each op at 64 members, 64 roots and
 64 origins. Exceeding any cap clears optional attrs and increments
 `firrtl.nodeHintDegraded`, without rejecting the functional rewrite. No upstream
-provenance closure is built. `inspect` checks schema, known names/types,
+provenance closure is built. `inspect` checks attribute names and types,
 canonical/sorted/unique keys, paired root arrays and result bounds. Missing
 roots, duplicate source roots, partial/nonconvex regions and phase copies are
 valid. `grhsim.nodeClone=true` is diagnostic only. Representation corruption is
@@ -55,17 +53,18 @@ associations, builds final instance-qualified keys with a shared
 `QualificationContext`, and moves the normalized vectors into the clone.
 Result positions must match the source; no borrowed data survives target mutation.
 
-## Policy and checkpoints
+## Inventory and retention
 
-The lowerer establishes policy and `firrtl.nodeInventory` at source creation.
-Flattening imports qualified inventories. `firrtl.nodeEliminated` records
-source roots deleted by DCE. `firrtl.nodeRetention` v2 reports roots,
+Graphs opt in to retention tracking by carrying `firrtl.nodeInventory`, a
+possibly empty list of canonical keys. FIRRTL ingest and hierarchy flattening
+carry semantic partitions through `SemanticTree`.
+`firrtl.nodeEliminated` records source roots deleted by DCE.
+`firrtl.nodeRetention` reports roots,
 dead/constant/alias/shared/fragment identities, missing roots and key bytes.
 Missing identities are diagnostic and never keep computation alive or fail a
 legal optimization. Categories overlap.
 
-Schema 1 / `source-node-v1` checkpoints require re-ingest; clearing attrs cannot
-separate v2 identity. [Nonsink partitioning](../transform/grhsim-transforms.md#firrtl-soft-hints)
+[Nonsink partitioning](../transform/grhsim-transforms.md#firrtl-soft-hints)
 uses current members after simplify.
 
 Playground validation targets: `test_firrtl_node_attributes`,

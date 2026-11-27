@@ -1,6 +1,6 @@
 #include "native/module/methods.hpp"
 
-#include "core/semantic_exchange.hpp"
+#include "transform/semantic_exchange.hpp"
 #include "native/session/storage.hpp"
 
 #include <exception>
@@ -12,7 +12,7 @@
 
 namespace wolvrix::app::pybind {
 namespace {
-wolvrix::lib::grh::Graph* exchangeGraph(SessionHandle& session, const char* designKey, const char* top) {
+wolvrix::lib::core::Graph* exchangeGraph(SessionHandle& session, const char* designKey, const char* top) {
     auto* design = sessionDesign(session, designKey);
     if (!design) { PyErr_Format(PyExc_KeyError, "design key not found: %s", designKey); return nullptr; }
     if (!top && design->topGraphs().size() != 1) {
@@ -48,17 +48,17 @@ PyObject* py_session_semantic_snapshot(PyObject*, PyObject* args, PyObject* kwar
         if (originsOnly) {
             if (rhsOnly || rhsNames || detailIds != Py_None || emitSerializationIdMap || exportStateActions)
                 throw std::invalid_argument("Node origin export cannot include a snapshot or RHS signatures");
-            wolvrix::lib::grh::writeSemanticNodeOrigins(*graph, output);
+            wolvrix::lib::transform::writeSemanticNodeOrigins(*graph, output);
             return Py_BuildValue("{s:O,s:s,s:s}", "success", Py_True, "output", output, "graph", graph->symbol().c_str());
         }
         if (rhsOnly) {
             if (detailIds != Py_None || emitSerializationIdMap || exportStateActions)
                 throw std::invalid_argument("RHS-only export cannot include details or a serialization map");
-            wolvrix::lib::grh::writeSemanticRhsSignatures(*graph, output, stage, rhsNames ? rhsNames : "");
+            wolvrix::lib::transform::writeSemanticRhsSignatures(*graph, output, stage, rhsNames ? rhsNames : "");
             return Py_BuildValue("{s:O,s:s,s:s}", "success", Py_True, "output", output, "graph", graph->symbol().c_str());
         }
         if (rhsNames) throw std::invalid_argument("rhs_names requires rhs_only");
-        std::vector<wolvrix::lib::grh::SemanticId> selected;
+        std::vector<wolvrix::lib::core::SemanticId> selected;
         if (detailIds != Py_None) {
             const std::unique_ptr<PyObject, decltype(&Py_DecRef)> sequence(
                 PySequence_Fast(detailIds, "detail_node_ids must be a sequence of positive Node IDs"), Py_DecRef);
@@ -73,14 +73,14 @@ PyObject* py_session_semantic_snapshot(PyObject*, PyObject* args, PyObject* kwar
                 }
                 const auto id = PyLong_AsUnsignedLongLong(item);
                 if (PyErr_Occurred()) return nullptr;
-                if (!id || id > std::numeric_limits<wolvrix::lib::grh::SemanticId>::max()) {
+                if (!id || id > std::numeric_limits<wolvrix::lib::core::SemanticId>::max()) {
                     PyErr_SetString(PyExc_ValueError, "detail_node_ids entry is outside the Node ID range");
                     return nullptr;
                 }
-                selected.push_back(static_cast<wolvrix::lib::grh::SemanticId>(id));
+                selected.push_back(static_cast<wolvrix::lib::core::SemanticId>(id));
             }
         }
-        wolvrix::lib::grh::writeSemanticSnapshot(*graph, output, {}, stage, selected,
+        wolvrix::lib::transform::writeSemanticSnapshot(*graph, output, {}, stage, selected,
                                                   emitSerializationIdMap != 0, exportStateActions != 0);
         return Py_BuildValue("{s:O,s:s,s:s}", "success", Py_True, "output", output, "graph", graph->symbol().c_str());
     } catch (const std::exception& error) { return exchangeError(error); }
@@ -96,7 +96,7 @@ PyObject* py_session_semantic_state_actions(PyObject*, PyObject* args, PyObject*
     auto* graph = exchangeGraph(*session, designKey, top);
     if (!graph) return nullptr;
     try {
-        wolvrix::lib::grh::writeSemanticStateActions(*graph, path, stage);
+        wolvrix::lib::transform::writeSemanticStateActions(*graph, path, stage);
         return Py_BuildValue("{s:O,s:s,s:s}", "success", Py_True, "output", path,
                              "graph", graph->symbol().c_str());
     } catch (const std::exception& error) { return exchangeError(error); }
@@ -116,13 +116,13 @@ PyObject* py_session_semantic_exchange_start(PyObject*, PyObject* args, PyObject
     try {
         auto& exchanges = session->semanticExchanges[designKey];
         if (exchanges.contains(graph->symbol())) throw std::logic_error("graph already has an exchange recorder");
-        wolvrix::lib::grh::SemanticExchangeOptions options;
+        wolvrix::lib::transform::SemanticExchangeOptions options;
         options.directory = output; options.initialStage = stage; options.pass = pass; options.inputSha256 = sha;
         options.validateAtFinish = validateAtFinish != 0;
         options.connectionEvidenceAtFinish = connectionEvidenceAtFinish != 0;
         options.diagnosticOperationRemovalOnly = diagnosticOperationRemovalOnly != 0;
         options.passInstance = passInstance;
-        exchanges.emplace(graph->symbol(), std::make_unique<wolvrix::lib::grh::SemanticNodeExchange>(*graph, std::move(options)));
+        exchanges.emplace(graph->symbol(), std::make_unique<wolvrix::lib::transform::SemanticNodeExchange>(*graph, std::move(options)));
         return Py_BuildValue("{s:O,s:s,s:s}", "success", Py_True, "output", output, "graph", graph->symbol().c_str());
     } catch (const std::exception& error) { return exchangeError(error); }
 }

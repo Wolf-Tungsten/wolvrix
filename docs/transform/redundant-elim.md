@@ -12,19 +12,19 @@
 
 #### 1. 赋值内联（Assign Inlining）
 
-将简单的 `kAssign` 操作内联到其使用者中：
+将简单的 `grh.assign` 操作内联到其使用者中：
 
 ```
-%tmp = kAssign %src
-%result = kAdd %tmp, %b
+%tmp = grh.assign %src
+%result = grh.add %tmp, %b
 ```
 优化为：
 ```
-%result = kAdd %src, %b
+%result = grh.add %src, %b
 ```
 
 仅当源与目标的宽度、符号性以及 shape 完全一致时才内联。shape 不一致的
-`kAssign` 是聚合 pack/unpack 转换点（而非纯改名）；内联它会通过
+`grh.assign` 是聚合 pack/unpack 转换点（而非纯改名）；内联它会通过
 `replaceResult` 把聚合 shape 回填到按扁平声明的值（例如输出端口）上，
 破坏其声明类型（CASE_009 回归）。
 
@@ -33,20 +33,20 @@
 将驱动输出端口的常量直接绑定到输出：
 
 ```
-%const = kConstant { value = 8'hFF }
-%out = kAssign %const
+%const = grh.constant { value = 8'hFF }
+%out = grh.assign %const
 ```
 优化为：
 ```
-%out = kConstant { value = 8'hFF }
+%out = grh.constant { value = 8'hFF }
 ```
 
 #### 3. 单操作数连接消除
 
-消除单操作数的 `kConcat`：
+消除单操作数的 `grh.concat`：
 
 ```
-%result = kConcat %a
+%result = grh.concat %a
 ```
 优化为直接使用 `%a`。
 
@@ -55,12 +55,12 @@
 检测 `A || !A` 模式并替换为常量 1：
 
 ```
-%not_a = kLogicNot %a
-%result = kLogicOr %a, %not_a
+%not_a = grh.logicNot %a
+%result = grh.logicOr %a, %not_a
 ```
 优化为：
 ```
-%result = kConstant { value = 1'b1 }
+%result = grh.constant { value = 1'b1 }
 ```
 
 #### 5. NOT/XOR 折叠
@@ -68,12 +68,12 @@
 将 `NOT(XOR(...))` 转换为 `XNOR`：
 
 ```
-%xor = kXor %a, %b
-%result = kNot %xor
+%xor = grh.bitXor %a, %b
+%result = grh.bitNot %xor
 ```
 优化为：
 ```
-%result = kXnor %a, %b
+%result = grh.bitXnor %a, %b
 ```
 
 #### 6. 公共子表达式消除（CSE）
@@ -81,12 +81,12 @@
 识别并消除重复的计算：
 
 ```
-%t1 = kAdd %a, %b
-%t2 = kAdd %a, %b  // 重复
+%t1 = grh.add %a, %b
+%t2 = grh.add %a, %b  // 重复
 ```
 优化为：
 ```
-%t1 = kAdd %a, %b
+%t1 = grh.add %a, %b
 // %t2 被替换为 %t1
 ```
 
@@ -102,7 +102,7 @@ pass 调用内合并。同一操作最多在队列中出现一次，已擦除操
 不同源 node 的内部公共计算保持独立；无标注 SV 不与受保护区域合并。
 完整执行 leaf 确定后，CSE 可在同一 leaf 内共享，不能跨执行归属。
 常量仍可去重，纯别名可以简化；结果根转到输入或另一个 node 时用透明
-`kAssign` 保存映射。数组归一化与局部融合也遵守该边界，细节见
+`grh.assign` 保存映射。数组归一化与局部融合也遵守该边界，细节见
 [node 属性合约](../ingest/node-attributes.md)。完整 node 判等与共享门槛属于
 后续独立 pass，不由本 pass 的 primitive CSE 实现。
 

@@ -1,4 +1,5 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -111,7 +112,7 @@ bool buildWriteBackPlan(const std::filesystem::path& sourcePath, std::string_vie
         return false;
     }
 
-    wolvrix::lib::Logger logger;
+    wolvrix::lib::core::Logger logger;
     wolvrix::lib::ingest::PlanCache planCache;
     wolvrix::lib::ingest::PlanTaskQueue planQueue;
     planQueue.reset();
@@ -190,12 +191,12 @@ int testWriteBackSeq(const std::filesystem::path& sourcePath) {
     }
     const auto& updateNode = lowering.values[entry.updateCond];
     if (updateNode.kind != wolvrix::lib::ingest::ExprNodeKind::Operation ||
-        updateNode.op != wolvrix::lib::grh::OperationKind::kLogicOr) {
+        updateNode.op != ::wolvrix::lib::dialect::grh::op::logicOr) {
         return fail("Unexpected write-back update condition in " + sourcePath.string());
     }
     const auto& nextNode = lowering.values[entry.nextValue];
     if (nextNode.kind != wolvrix::lib::ingest::ExprNodeKind::Operation ||
-        nextNode.op != wolvrix::lib::grh::OperationKind::kMux) {
+        nextNode.op != ::wolvrix::lib::dialect::grh::op::mux) {
         return fail("Unexpected write-back next value in " + sourcePath.string());
     }
     if (diagnostics.hasError()) {
@@ -275,7 +276,7 @@ int testWriteBackComb(const std::filesystem::path& sourcePath) {
     }
     const auto& nextNode = lowering.values[entry.nextValue];
     if (nextNode.kind == wolvrix::lib::ingest::ExprNodeKind::Operation &&
-        nextNode.op == wolvrix::lib::grh::OperationKind::kMux) {
+        nextNode.op == ::wolvrix::lib::dialect::grh::op::mux) {
         return fail("Unexpected comb write-back mux next value in " + sourcePath.string());
     }
     if (diagnostics.hasError()) {

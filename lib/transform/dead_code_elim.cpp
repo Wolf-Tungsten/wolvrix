@@ -1,9 +1,13 @@
 #include "transform/dead_code_elim.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
+#include "input_validation.hpp"
+#include "dirty_worklist.hpp"
 #include "transform/node_evolution.hpp"
 
-#include "core/comb_array_update.hpp"
-#include "core/grh.hpp"
-#include "core/op_descriptor.hpp"
+#include "dialect/grh/comb_array_update.hpp"
+#include "core/wolvrix.hpp"
+#include "core/op_definition.hpp"
 #include "ingest/node_attributes.hpp"
 #include "constant_index.hpp"
 #include "state_payload_ownership.hpp"
@@ -34,11 +38,11 @@ namespace wolvrix::lib::transform
 
     namespace
     {
-        using wolvrix::lib::grh::OperationId;
-        using wolvrix::lib::grh::OperationIdHash;
-        using wolvrix::lib::grh::OperationKind;
-        using wolvrix::lib::grh::ValueId;
-        using wolvrix::lib::grh::ValueIdHash;
+        using wolvrix::lib::core::OperationId;
+        using wolvrix::lib::core::OperationIdHash;
+        using wolvrix::lib::core::OperationKind;
+        using wolvrix::lib::core::ValueId;
+        using wolvrix::lib::core::ValueIdHash;
 
         struct IncomingPortUseKey
         {
@@ -151,13 +155,13 @@ namespace wolvrix::lib::transform
         {
             switch (kind)
             {
-            case OperationKind::kInstance:
-            case OperationKind::kBlackbox:
-            case OperationKind::kSystemFunction:
-            case OperationKind::kSystemTask:
-            case OperationKind::kDpicImport:
-            case OperationKind::kDpicCall:
-            case OperationKind::kXMRWrite:
+            case ::wolvrix::lib::dialect::grh::op::instance:
+            case ::wolvrix::lib::dialect::grh::op::blackbox:
+            case ::wolvrix::lib::dialect::grh::op::systemFunction:
+            case ::wolvrix::lib::dialect::grh::op::systemTask:
+            case ::wolvrix::lib::dialect::grh::op::dpicImport:
+            case ::wolvrix::lib::dialect::grh::op::dpicCall:
+            case ::wolvrix::lib::dialect::grh::op::xmrWrite:
                 return true;
             default:
                 return false;
@@ -168,30 +172,30 @@ namespace wolvrix::lib::transform
         {
             switch (kind)
             {
-            case OperationKind::kInstance:
+            case ::wolvrix::lib::dialect::grh::op::instance:
                 return kRootInstance;
-            case OperationKind::kBlackbox:
+            case ::wolvrix::lib::dialect::grh::op::blackbox:
                 return kRootBlackbox;
-            case OperationKind::kSystemFunction:
+            case ::wolvrix::lib::dialect::grh::op::systemFunction:
                 return kRootSystemFunction;
-            case OperationKind::kSystemTask:
+            case ::wolvrix::lib::dialect::grh::op::systemTask:
                 return kRootSystemTask;
-            case OperationKind::kDpicImport:
+            case ::wolvrix::lib::dialect::grh::op::dpicImport:
                 return kRootDpicImport;
-            case OperationKind::kDpicCall:
+            case ::wolvrix::lib::dialect::grh::op::dpicCall:
                 return kRootDpicCall;
-            case OperationKind::kXMRWrite:
+            case ::wolvrix::lib::dialect::grh::op::xmrWrite:
                 return kRootXmrWrite;
             default:
                 return 0;
             }
         }
 
-        bool isDisabledFirrtlAssertion(const grh::Graph &graph, OperationId operation,
+        bool isDisabledFirrtlAssertion(const core::Graph &graph, OperationId operation,
                                        OperationKind kind, std::span<const ValueId> operands,
                                        std::span<const ValueId> results, bool enabled)
         {
-            if (!enabled || kind != OperationKind::kSystemTask || operands.empty() || !results.empty())
+            if (!enabled || kind != ::wolvrix::lib::dialect::grh::op::systemTask || operands.empty() || !results.empty())
                 return false;
             const auto effectKind = graph.opAttrRange(operation).find("firrtl.effectKind");
             const auto effectName = effectKind ? effectKind->value().get<std::string>() : std::nullopt;
@@ -200,7 +204,7 @@ namespace wolvrix::lib::transform
             const auto statementName = statementKind ? statementKind->value().get<std::string>() : std::nullopt;
             if (!statementName || *statementName != "assert") return false;
             const auto enable = operands.front();
-            if (!enable.valid() || graph.valueType(enable) != grh::ValueType::Logic ||
+            if (!enable.valid() || graph.valueType(enable) != core::ValueType::Logic ||
                 graph.valueWidth(enable) != 1 || graph.valueSigned(enable) ||
                 !graph.valueShape(enable).empty())
                 return false;
@@ -211,8 +215,8 @@ namespace wolvrix::lib::transform
         {
             switch (kind)
             {
-            case OperationKind::kRegister:
-            case OperationKind::kLatch:
+            case ::wolvrix::lib::dialect::grh::op::registerDecl:
+            case ::wolvrix::lib::dialect::grh::op::latch:
                 return true;
             default:
                 return false;
@@ -223,9 +227,9 @@ namespace wolvrix::lib::transform
         {
             switch (kind)
             {
-            case OperationKind::kRegisterReadPort:
-            case OperationKind::kRegisterReadArrayPort:
-            case OperationKind::kLatchReadPort:
+            case ::wolvrix::lib::dialect::grh::op::registerReadPort:
+            case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::latchReadPort:
                 return true;
             default:
                 return false;
@@ -236,12 +240,12 @@ namespace wolvrix::lib::transform
         {
             switch (kind)
             {
-            case OperationKind::kRegisterWritePort:
-            case OperationKind::kRegisterWriteMaskPort:
-            case OperationKind::kRegisterWriteArrayPort:
-            case OperationKind::kRegisterWriteArrayMaskPort:
-            case OperationKind::kRegisterFillPort:
-            case OperationKind::kLatchWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerFillPort:
+            case ::wolvrix::lib::dialect::grh::op::latchWritePort:
                 return true;
             default:
                 return false;
@@ -262,18 +266,18 @@ namespace wolvrix::lib::transform
         {
             switch (kind)
             {
-            case OperationKind::kRegister:
-            case OperationKind::kRegisterReadPort:
-            case OperationKind::kRegisterReadArrayPort:
-            case OperationKind::kRegisterWritePort:
-            case OperationKind::kRegisterWriteMaskPort:
-            case OperationKind::kRegisterWriteArrayPort:
-            case OperationKind::kRegisterWriteArrayMaskPort:
-            case OperationKind::kRegisterFillPort:
+            case ::wolvrix::lib::dialect::grh::op::registerDecl:
+            case ::wolvrix::lib::dialect::grh::op::registerReadPort:
+            case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerFillPort:
                 return &regInfos;
-            case OperationKind::kLatch:
-            case OperationKind::kLatchReadPort:
-            case OperationKind::kLatchWritePort:
+            case ::wolvrix::lib::dialect::grh::op::latch:
+            case ::wolvrix::lib::dialect::grh::op::latchReadPort:
+            case ::wolvrix::lib::dialect::grh::op::latchWritePort:
                 return &latchInfos;
             default:
                 return nullptr;
@@ -283,14 +287,14 @@ namespace wolvrix::lib::transform
         // Screening/storage propagation only needs the operation kind and one
         // symbol attribute.  Borrow those fields directly from the graph so
         // the hot liveness walk does not allocate an Operation snapshot.
-        std::optional<std::string> getStorageSymbol(const wolvrix::lib::grh::Graph &graph,
+        std::optional<std::string> getStorageSymbol(const wolvrix::lib::core::Graph &graph,
                                                      OperationId opId)
         {
             const OperationKind kind = graph.opKind(opId);
             switch (kind)
             {
-            case OperationKind::kRegister:
-            case OperationKind::kLatch: {
+            case ::wolvrix::lib::dialect::grh::op::registerDecl:
+            case ::wolvrix::lib::dialect::grh::op::latch: {
                 const auto symbol = graph.operationSymbol(opId);
                 const auto text = graph.symbolText(symbol);
                 if (!text.empty())
@@ -299,17 +303,17 @@ namespace wolvrix::lib::transform
                 }
                 return std::nullopt;
             }
-            case OperationKind::kRegisterReadPort:
-            case OperationKind::kRegisterReadArrayPort:
-            case OperationKind::kRegisterWritePort:
-            case OperationKind::kRegisterWriteMaskPort:
-            case OperationKind::kRegisterWriteArrayPort:
-            case OperationKind::kRegisterWriteArrayMaskPort:
-            case OperationKind::kRegisterFillPort:
-            case OperationKind::kLatchReadPort:
-            case OperationKind::kLatchWritePort: {
+            case ::wolvrix::lib::dialect::grh::op::registerReadPort:
+            case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerFillPort:
+            case ::wolvrix::lib::dialect::grh::op::latchReadPort:
+            case ::wolvrix::lib::dialect::grh::op::latchWritePort: {
                 const std::string_view key =
-                    (kind == OperationKind::kLatchReadPort || kind == OperationKind::kLatchWritePort)
+                    (kind == ::wolvrix::lib::dialect::grh::op::latchReadPort || kind == ::wolvrix::lib::dialect::grh::op::latchWritePort)
                         ? "latchSymbol" : "regSymbol";
                 for (const auto &attribute : graph.opAttrRange(opId))
                 {
@@ -373,7 +377,7 @@ namespace wolvrix::lib::transform
 
         LiveRegion mapArraySliceRegion(const LiveRegion &resultRegion,
                                        std::span<const ValueId> operands,
-                                       const wolvrix::lib::grh::Graph &graph,
+                                       const wolvrix::lib::core::Graph &graph,
                                        int64_t resultWidth)
         {
             if (operands.size() < 2) return {};
@@ -424,10 +428,10 @@ namespace wolvrix::lib::transform
             std::vector<CombArrayUpdateGroupDemand> groups;
         };
 
-        CombArrayUpdateDemand arrayUpdateDemand(const wolvrix::lib::grh::Graph &graph,
+        CombArrayUpdateDemand arrayUpdateDemand(const wolvrix::lib::core::Graph &graph,
                                              OperationId operation)
         {
-            const wolvrix::lib::grh::CombArrayUpdateView updates(graph, operation);
+            const ::wolvrix::lib::dialect::grh::CombArrayUpdateView updates(graph, operation);
             CombArrayUpdateDemand demand;
             demand.base = updates.base();
             demand.width = graph.valueWidth(demand.base);
@@ -489,7 +493,7 @@ namespace wolvrix::lib::transform
         // Graph::replaceOperands removes positional native references. Restore
         // only the original slots that still represent real dependencies;
         // synthetic zeros deliberately have no old source boundary.
-        void replaceDceOperands(wolvrix::lib::grh::Graph &graph, OperationId operation,
+        void replaceDceOperands(wolvrix::lib::core::Graph &graph, OperationId operation,
                                   std::span<const ValueId> operands,
                                   std::span<const std::size_t> oldIndices,
                                   std::string_view reason)
@@ -685,25 +689,25 @@ namespace wolvrix::lib::transform
     } // namespace
 
     DeadCodeElimPass::DeadCodeElimPass()
-        : Pass("dead-code-elim", "dead-code-elim", "Remove unused operations and values"),
+        : core::Pass("dead-code-elim", "dead-code-elim", "Remove unused operations and values", detail::validateRtlInput, false),
           options_({})
     {
     }
 
     DeadCodeElimPass::DeadCodeElimPass(DeadCodeElimOptions options)
-        : Pass("dead-code-elim", "dead-code-elim", "Remove unused operations and values"),
+        : core::Pass("dead-code-elim", "dead-code-elim", "Remove unused operations and values", detail::validateRtlInput, false),
           options_(std::move(options))
     {
     }
 
-    PassResult DeadCodeElimPass::run()
+    core::PassResult DeadCodeElimPass::run()
     {
         const auto timingStart = std::chrono::steady_clock::now();
         stats_ = {};
-        PassResult result;
+        core::PassResult result;
         bool anyChanged = false;
         const std::size_t graphCount = design().graphs().size();
-        auto *dirty = getSessionValue<DirtyWorklist>("simplify.dirty");
+        auto *dirty = getSessionValue<detail::DirtyWorklist>("simplify.dirty");
         const auto activeGraphs = dirty ? dirty->take(id()) : std::nullopt;
         if (dirty && dirty->active && !activeGraphs) return {};
         std::unordered_set<std::string> changedGraphNames;
@@ -722,7 +726,7 @@ namespace wolvrix::lib::transform
         for (const auto &entry : design().graphs())
         {
             if (activeGraphs && !activeGraphs->contains(entry.first)) continue;
-            wolvrix::lib::grh::Graph &graph = *entry.second;
+            wolvrix::lib::core::Graph &graph = *entry.second;
             const auto *exchangeObserver = graph.semanticExchangeObserver();
             const bool diagnosticOperationRemovalOnly = exchangeObserver &&
                 exchangeObserver->diagnosticOperationRemovalOnly();
@@ -822,7 +826,7 @@ namespace wolvrix::lib::transform
             struct OpInfo
             {
                 OperationId id;
-                OperationKind kind = OperationKind::kConstant;
+                OperationKind kind = ::wolvrix::lib::dialect::grh::op::constant;
                 uint64_t singletonIndexOperands = 0;
                 std::span<const ValueId> operands;
                 std::span<const ValueId> results;
@@ -850,7 +854,7 @@ namespace wolvrix::lib::transform
                 info.results = graph.opResults(opId);
                 const std::size_t infoIndex = ops.size();
                 ops.push_back(std::move(info));
-                if (ops.back().kind == OperationKind::kCombArrayUpdate)
+                if (ops.back().kind == ::wolvrix::lib::dialect::grh::op::combArrayUpdate)
                     arrayUpdateDemands.emplace(opId.index, arrayUpdateDemand(graph, opId));
                 ++stats_.operationsVisited;
                 if (opId.index < opIndexById.size())
@@ -875,8 +879,8 @@ namespace wolvrix::lib::transform
             {
                 switch (info.kind)
                 {
-                case OperationKind::kRegister:
-                case OperationKind::kLatch: {
+                case ::wolvrix::lib::dialect::grh::op::registerDecl:
+                case ::wolvrix::lib::dialect::grh::op::latch: {
                     auto sym = getStorageSymbol(graph, info.id);
                     if (sym)
                     {
@@ -884,16 +888,16 @@ namespace wolvrix::lib::transform
                     }
                     break;
                 }
-                case OperationKind::kRegisterReadPort:
-                case OperationKind::kRegisterReadArrayPort:
-                case OperationKind::kLatchReadPort:
+                case ::wolvrix::lib::dialect::grh::op::registerReadPort:
+                case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
+                case ::wolvrix::lib::dialect::grh::op::latchReadPort:
                     break;
-                case OperationKind::kRegisterWritePort:
-                case OperationKind::kRegisterWriteMaskPort:
-                case OperationKind::kRegisterWriteArrayPort:
-                case OperationKind::kRegisterWriteArrayMaskPort:
-                case OperationKind::kRegisterFillPort:
-                case OperationKind::kLatchWritePort: {
+                case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+                case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+                case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+                case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+                case ::wolvrix::lib::dialect::grh::op::registerFillPort:
+                case ::wolvrix::lib::dialect::grh::op::latchWritePort: {
                     auto sym = getStorageSymbol(graph, info.id);
                     auto *map = storageMapForKind(info.kind, regInfos, latchInfos);
                     if (sym && map)
@@ -922,17 +926,17 @@ namespace wolvrix::lib::transform
                 std::span<const int64_t> shape;
                 std::size_t firstIndex = 1;
                 std::size_t indexCount = 0;
-                if (info.kind == OperationKind::kSliceArray && info.operands.size() >= 2)
+                if (info.kind == ::wolvrix::lib::dialect::grh::op::sliceArray && info.operands.size() >= 2)
                 {
                     shape = graph.valueShape(info.operands.front());
                     indexCount = info.operands.size() - 1;
                 }
-                else if (info.kind == OperationKind::kRegisterReadArrayPort ||
-                         info.kind == OperationKind::kRegisterWriteArrayPort ||
-                         info.kind == OperationKind::kRegisterWriteArrayMaskPort)
+                else if (info.kind == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort ||
+                         info.kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort ||
+                         info.kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort)
                 {
                     const auto symbol = getStorageSymbol(graph, info.id);
-                    const auto indices = grh::arrayPortIndexCount(graph, info.id);
+                    const auto indices = ::wolvrix::lib::dialect::grh::arrayPortIndexCount(graph, info.id);
                     if (!symbol || !indices) continue;
                     const auto storage = regInfos.find(*symbol);
                     if (storage == regInfos.end() || !storage->second.declOp.valid()) continue;
@@ -942,11 +946,11 @@ namespace wolvrix::lib::transform
                     {
                         try {
                             found = indexedStateShapes.emplace(declaration.index,
-                                grh::stateLogicalType(graph, declaration).shape).first;
+                                ::wolvrix::lib::dialect::grh::stateLogicalType(graph, declaration).shape).first;
                         } catch (const std::exception &) { continue; }
                     }
                     shape = found->second;
-                    firstIndex = info.kind == OperationKind::kRegisterReadArrayPort ? 0 : 1;
+                    firstIndex = info.kind == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort ? 0 : 1;
                     indexCount = *indices;
                 }
                 if (indexCount > shape.size() || firstIndex + indexCount > info.operands.size()) continue;
@@ -982,11 +986,11 @@ namespace wolvrix::lib::transform
                         "dead-anchor no-liveness diagnostic requires its diagnostic path and value 1");
                 provenanceObserver = nullptr;
             }
-            using RootKind = grh::SemanticLivenessRootKind;
-            using EdgeKind = grh::SemanticLivenessEdgeKind;
-            using StartKind = grh::SemanticLivenessStartKind;
+            using RootKind = core::SemanticLivenessRootKind;
+            using EdgeKind = core::SemanticLivenessEdgeKind;
+            using StartKind = core::SemanticLivenessStartKind;
             const auto emitRoot = [&](RootKind rootKind, uint32_t entity, uint32_t generation,
-                                      OperationKind operationKind = OperationKind::kConstant,
+                                      OperationKind operationKind = ::wolvrix::lib::dialect::grh::op::constant,
                                       uint32_t rootIdentity = 0, uint32_t rootGeneration = 0,
                                       std::string_view storageSymbol = {},
                                       std::optional<uint32_t> clockOperand = {}) {
@@ -1179,7 +1183,7 @@ namespace wolvrix::lib::transform
                         if (provenanceObserver)
                             emitRoot(RootKind::ObservableOperation, info.id.index, info.id.generation,
                                 info.kind, info.id.index, info.id.generation, {},
-                                info.kind == OperationKind::kSystemTask && !info.operands.empty() ?
+                                info.kind == ::wolvrix::lib::dialect::grh::op::systemTask && !info.operands.empty() ?
                                     std::optional<uint32_t>(static_cast<uint32_t>(info.operands.size() - 1)) :
                                     std::optional<uint32_t>{});
                         markOpLive(info.id, rootMask, LiveRegion::allBits(), liveOpWorklist);
@@ -1243,7 +1247,7 @@ namespace wolvrix::lib::transform
                             // Indexed-read demand is local to the selected
                             // result, not the whole storage. Until indices are
                             // mapped explicitly, retain the entire family.
-                            if (info.kind == OperationKind::kRegisterReadArrayPort)
+                            if (info.kind == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort)
                                 markStorageLive(*map, *sym, item.deltaMask, LiveRegion::allBits(), liveOpWorklist, opId);
                             else
                                 markStorageLive(*map, *sym, item.deltaMask, item.region, liveOpWorklist, opId);
@@ -1265,9 +1269,9 @@ namespace wolvrix::lib::transform
                     // write/fill data uses coordinates local to one row.
                     // Keep data and controls full-live until the indexed or
                     // broadcast inverse map is explicit.
-                    if (info.kind == OperationKind::kRegisterWriteArrayPort ||
-                        info.kind == OperationKind::kRegisterWriteArrayMaskPort ||
-                        info.kind == OperationKind::kRegisterFillPort) {
+                    if (info.kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort ||
+                        info.kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort ||
+                        info.kind == ::wolvrix::lib::dialect::grh::op::registerFillPort) {
                         markAllOperands();
                         continue;
                     }
@@ -1284,10 +1288,10 @@ namespace wolvrix::lib::transform
                     }
 
                     switch (info.kind) {
-                    case OperationKind::kAssign:
+                    case ::wolvrix::lib::dialect::grh::op::assign:
                         markOperand(0, item.region);
                         break;
-                    case OperationKind::kConcat: {
+                    case ::wolvrix::lib::dialect::grh::op::concat: {
                         if (item.region.all) {
                             markAllOperands();
                             break;
@@ -1300,7 +1304,7 @@ namespace wolvrix::lib::transform
                         }
                         break;
                     }
-                    case OperationKind::kArrayCreate: {
+                    case ::wolvrix::lib::dialect::grh::op::arrayCreate: {
                         int64_t offset = 0;
                         for (std::size_t i = 0; i < info.operands.size(); ++i) {
                             const auto width = graph.valueWidth(info.operands[i]);
@@ -1311,7 +1315,7 @@ namespace wolvrix::lib::transform
                         }
                         break;
                     }
-                    case OperationKind::kSliceStatic: {
+                    case ::wolvrix::lib::dialect::grh::op::sliceStatic: {
                         int64_t start = 0;
                         if (const auto attr = graph.opAttrRange(opId).find("sliceStart"))
                             start = attr->value().get<int64_t>().value_or(0);
@@ -1320,7 +1324,7 @@ namespace wolvrix::lib::transform
                         markOperand(0, mapSliceRegion(item.region, start, resultWidth));
                         break;
                     }
-                    case OperationKind::kSliceArray: {
+                    case ::wolvrix::lib::dialect::grh::op::sliceArray: {
                         const auto resultWidth = info.results.empty() ? graph.valueWidth(info.operands[0]) :
                                                   graph.valueWidth(info.results[0]);
                         markOperand(0, mapArraySliceRegion(item.region, info.operands, graph, resultWidth));
@@ -1328,7 +1332,7 @@ namespace wolvrix::lib::transform
                             markOperand(i, fullRegion(info.operands[i]));
                         break;
                     }
-                    case OperationKind::kCombArrayUpdate: {
+                    case ::wolvrix::lib::dialect::grh::op::combArrayUpdate: {
                         const auto &demand = arrayUpdateDemands.at(opId.index);
                         if (demand.width <= 0) markAllOperands();
                         else propagateCombArrayUpdateDemand(demand, item.region,
@@ -1337,7 +1341,7 @@ namespace wolvrix::lib::transform
                             });
                         break;
                     }
-                    case OperationKind::kMux:
+                    case ::wolvrix::lib::dialect::grh::op::mux:
                         markOperand(0, fullRegion(info.operands[0]));
                         markOperand(1, item.region);
                         markOperand(2, item.region);
@@ -1543,15 +1547,15 @@ namespace wolvrix::lib::transform
             const std::vector<ValueId> valueOrder(valueSpan.begin(), valueSpan.end());
             // Demand, rather than physical Value survival or a shared op's
             // survival, determines which named boundaries are still useful.
-            std::vector<grh::SemanticId> retiredNodes;
+            std::vector<core::SemanticId> retiredNodes;
             std::vector<uint8_t> retirementKinds;
-            std::vector<grh::SemanticNodeDceDeletionEvidence> deletionEvidence;
+            std::vector<core::SemanticNodeDceDeletionEvidence> deletionEvidence;
             struct RetentionEvidence {
-                grh::SemanticId node;
+                core::SemanticId node;
                 uint32_t mask;
                 uint8_t kind;
                 uint32_t anchor, operation, demandingOperation;
-                grh::SemanticId consumer;
+                core::SemanticId consumer;
                     std::size_t boundaryUseIndex;
                     uint32_t activeStateOperation, activeStateClockOperand, activeStateClockValue;
                     uint32_t effectRootOperation, effectRootOperandCount;
@@ -1561,7 +1565,7 @@ namespace wolvrix::lib::transform
             std::size_t retiredNameBytes = 0;
             std::size_t aliasSharedValues = 0, aliasIncompleteValues = 0, aliasNextFallbackUses = 0;
             std::size_t aliasNextPayloadWork = 0, aliasNextPayloadOps = 0, aliasNextPayloadOwners = 0;
-            std::span<const grh::SemanticBoundaryUse> boundaryUses;
+            std::span<const core::SemanticBoundaryUse> boundaryUses;
             if (const auto *tree = graph.semanticTree())
             {
                 constexpr uint8_t demanded = 1, anchored = 2, residual = 4,
@@ -1599,7 +1603,7 @@ namespace wolvrix::lib::transform
                     effectRootClockOperand.assign(tree->nodeCapacity(), noOperand);
                     effectRootClockValue.resize(tree->nodeCapacity());
                 }
-                const auto emitNodeStart = [&](grh::SemanticId node, StartKind startKind,
+                const auto emitNodeStart = [&](core::SemanticId node, StartKind startKind,
                                                uint32_t entity, uint32_t generation, uint32_t ownerCount = 0) {
                     if (!provenanceObserver) return;
                     provenanceObserver->livenessStart({startKind, node, entity, generation, ownerCount});
@@ -1615,22 +1619,22 @@ namespace wolvrix::lib::transform
                     const auto *nodes = formalNodes ? std::get_if<std::vector<int64_t>>(&*formalNodes) : nullptr;
                     if (!names || !nodes || names->size() != nodes->size())
                         throw std::invalid_argument("DCE semantic port map sizes differ");
-                    std::unordered_map<std::string_view, grh::SemanticId> portNodes;
+                    std::unordered_map<std::string_view, core::SemanticId> portNodes;
                     for (std::size_t index = 0; index < names->size(); ++index)
                     {
                         const auto node = (*nodes)[index];
                         if (node <= 0 || static_cast<uint64_t>(node) >
-                            std::numeric_limits<grh::SemanticId>::max())
+                            std::numeric_limits<core::SemanticId>::max())
                             continue;
-                        if (!portNodes.emplace((*names)[index], static_cast<grh::SemanticId>(node)).second)
+                        if (!portNodes.emplace((*names)[index], static_cast<core::SemanticId>(node)).second)
                             throw std::invalid_argument("DCE semantic port map has duplicate names");
                     }
                     struct InputBoundary {
-                        grh::SemanticLivenessInputPort port;
+                        core::SemanticLivenessInputPort port;
                         bool ownsValue;
                     };
                     std::vector<InputBoundary> inputBoundaries;
-                    std::unordered_multimap<grh::SemanticId, std::size_t> unanchoredInputs;
+                    std::unordered_multimap<core::SemanticId, std::size_t> unanchoredInputs;
                     const auto collectInputBoundary = [&](std::string_view name, ValueId value, bool inout) {
                         const auto found = portNodes.find(name);
                         if (found == portNodes.end() || !tree->contains(found->second) || !value) return;
@@ -1659,7 +1663,7 @@ namespace wolvrix::lib::transform
                         if (provenanceObserver) provenanceObserver->livenessInputPort(input.port);
                     }
                 }
-                for (grh::SemanticId node = 1; node < tree->nodeCapacity(); ++node)
+                for (core::SemanticId node = 1; node < tree->nodeCapacity(); ++node)
                 {
                     if (!tree->contains(node)) continue;
                     for (const auto anchor : tree->anchors(node))
@@ -1701,13 +1705,13 @@ namespace wolvrix::lib::transform
                 }
                 for (const auto &info : ops)
                 {
-                    const bool memoryDecl = !memoryNodes.empty() && info.kind == OperationKind::kRegister &&
+                    const bool memoryDecl = !memoryNodes.empty() && info.kind == ::wolvrix::lib::dialect::grh::op::registerDecl &&
                         graph.opAttrRange(info.id).find("firrtl.memory");
-                    const bool stateOperation = info.kind == OperationKind::kRegister || info.kind == OperationKind::kLatch ||
-                        grh::isRegisterWritePortKind(info.kind) || info.kind == OperationKind::kLatchWritePort;
+                    const bool stateOperation = info.kind == ::wolvrix::lib::dialect::grh::op::registerDecl || info.kind == ::wolvrix::lib::dialect::grh::op::latch ||
+                        ::wolvrix::lib::dialect::grh::isRegisterWritePortKind(info.kind) || info.kind == ::wolvrix::lib::dialect::grh::op::latchWritePort;
                     const bool operationLive = info.id.index < liveOpMask.size() && liveOpMask[info.id.index] != 0;
                     const auto owners = (!ownedOperationCounts.empty() || memoryDecl || stateOperation || operationLive) ?
-                        graph.opSemanticIds(info.id) : std::span<const grh::SemanticId>{};
+                        graph.opSemanticIds(info.id) : std::span<const core::SemanticId>{};
                     if (memoryDecl)
                         for (const auto node : owners) memoryNodes[node] = 1;
                     if (stateOperation)
@@ -1718,7 +1722,7 @@ namespace wolvrix::lib::transform
                             {
                                 flags[node] |= activeState;
                                 if (!activeStateOperation.empty() && activeStateOperation[node] == 0 &&
-                                    (isStateWriteOp(info.kind) || info.kind == OperationKind::kLatchWritePort))
+                                    (isStateWriteOp(info.kind) || info.kind == ::wolvrix::lib::dialect::grh::op::latchWritePort))
                                 {
                                     activeStateOperation[node] = info.id.index;
                                     const auto clockSlot = graph.getOperation(info.id).attr("firrtl.clockOperand");
@@ -1739,7 +1743,7 @@ namespace wolvrix::lib::transform
                         if (isObservableBoundaryOp(info.kind))
                         {
                             flags[node] |= protectedBoundary;
-                            if (!effectRootOperation.empty() && info.kind == OperationKind::kSystemTask &&
+                            if (!effectRootOperation.empty() && info.kind == ::wolvrix::lib::dialect::grh::op::systemTask &&
                                 effectRootOperation[node] == 0)
                             {
                                 effectRootOperation[node] = info.id.index;
@@ -1757,10 +1761,10 @@ namespace wolvrix::lib::transform
                     OperationId declaration;
                     std::vector<OperationId> writers;
                 };
-                std::unordered_map<grh::SemanticId, DeadStateFamily> deadStateFamilies;
+                std::unordered_map<core::SemanticId, DeadStateFamily> deadStateFamilies;
                 std::size_t deadStateProofWork = 0;
                 constexpr std::size_t deadStateProofLimit = 1000000, deadStateOwnerLimit = 16384;
-                const auto deadStateFamily = [&](grh::SemanticId node) -> const DeadStateFamily * {
+                const auto deadStateFamily = [&](core::SemanticId node) -> const DeadStateFamily * {
                     if (const auto found = deadStateFamilies.find(node); found != deadStateFamilies.end())
                         return found->second.declaration ? &found->second : nullptr;
                     if (deadStateFamilies.size() >= deadStateOwnerLimit || deadStateProofWork >= deadStateProofLimit)
@@ -1777,12 +1781,12 @@ namespace wolvrix::lib::transform
                         if (index < 0 || ops[static_cast<std::size_t>(index)].id != operation ||
                             operation.index >= liveOpMask.size() || liveOpMask[operation.index]) return nullptr;
                         const auto kind = graph.opKind(operation);
-                        if (!grh::isRegisterWritePortKind(kind))
+                        if (!::wolvrix::lib::dialect::grh::isRegisterWritePortKind(kind))
                         {
-                            if (grh::operationEffect(graph, operation) != grh::OpEffect::Pure) return nullptr;
+                            if (core::operationEffect(graph, operation) != core::OpEffect::Pure) return nullptr;
                             continue;
                         }
-                        if (kind != OperationKind::kRegisterWritePort) return nullptr;
+                        if (kind != ::wolvrix::lib::dialect::grh::op::registerWritePort) return nullptr;
                         const auto symbolAttribute = graph.opAttrRange(operation).find("regSymbol");
                         const auto symbol = symbolAttribute ? symbolAttribute->value().get<std::string>() : std::nullopt;
                         if (!symbol) return nullptr;
@@ -1793,8 +1797,8 @@ namespace wolvrix::lib::transform
                             opIndexById[declaration.index] : -1;
                         if (declarationIndex < 0 || ops[static_cast<std::size_t>(declarationIndex)].id != declaration ||
                             declaration.index >= liveOpMask.size() || liveOpMask[declaration.index] ||
-                            graph.opKind(declaration) != OperationKind::kRegister ||
-                            !grh::stateLogicalType(graph, declaration).shape.empty() ||
+                            graph.opKind(declaration) != ::wolvrix::lib::dialect::grh::op::registerDecl ||
+                            !::wolvrix::lib::dialect::grh::stateLogicalType(graph, declaration).shape.empty() ||
                             (proof.declaration && proof.declaration != declaration)) return nullptr;
                         // CSR coverage may have removed dead writers from
                         // writePorts. Every writer owned here is also checked
@@ -1846,10 +1850,10 @@ namespace wolvrix::lib::transform
                         if (use.target < aliasFlags.size()) aliasFlags[use.target] |= requiredAliasBoundary;
                     }
                 for (const auto &binding : graph.semanticBindings())
-                    if (binding.role != grh::SemanticBindingRole::Value &&
-                        binding.role != grh::SemanticBindingRole::Predicate && binding.semantic < aliasFlags.size())
+                    if (binding.role != core::SemanticBindingRole::Value &&
+                        binding.role != core::SemanticBindingRole::Predicate && binding.semantic < aliasFlags.size())
                         aliasFlags[binding.semantic] |= requiredAliasBoundary;
-                const auto aliasEligible = [&](grh::SemanticId node) {
+                const auto aliasEligible = [&](core::SemanticId node) {
                     return tree->contains(node) && (flags[node] & demanded) &&
                         !(flags[node] & (protectedBoundary | activeState | zero)) &&
                         (!(flags[node] & state) || (aliasFlags[node] & provenDeadStateOwner)) &&
@@ -1857,19 +1861,19 @@ namespace wolvrix::lib::transform
                 };
                 struct SharedAliasUses {
                     struct Target {
-                        grh::SemanticId node;
+                        core::SemanticId node;
                         bool precise;
                     };
                     ValueId value;
                     bool inspected = false;
                     bool complete = true;
                     bool hasProducerPeer = false;
-                    std::vector<grh::SemanticId> sources;
+                    std::vector<core::SemanticId> sources;
                     std::vector<Target> targets;
                 };
                 std::unordered_map<uint32_t, SharedAliasUses> sharedAliasUses;
                 if (!keepDeclaredSymbols())
-                    for (grh::SemanticId node = 1; node < tree->nodeCapacity(); ++node)
+                    for (core::SemanticId node = 1; node < tree->nodeCapacity(); ++node)
                     {
                         if (!aliasEligible(node)) continue;
                         for (const auto anchor : tree->anchors(node))
@@ -1886,7 +1890,7 @@ namespace wolvrix::lib::transform
                     const auto definition = graph.valueDef(uses.value);
                     if (!definition || definition.index >= liveOpMask.size() || !liveOpMask[definition.index]) continue;
                     const auto owners = graph.opSemanticIds(definition);
-                    std::unordered_set<grh::SemanticId> ownerIndex;
+                    std::unordered_set<core::SemanticId> ownerIndex;
                     if (owners.size() > 8) ownerIndex.insert(owners.begin(), owners.end());
                     for (const auto member : graph.valueSemanticIds(uses.value))
                         if (tree->contains(member) && (owners.size() > 8 ? ownerIndex.contains(member) :
@@ -1909,7 +1913,7 @@ namespace wolvrix::lib::transform
                 };
                 struct AliasReference {
                     AliasReferenceKey key;
-                    grh::SemanticId source;
+                    core::SemanticId source;
                 };
                 std::vector<AliasReference> aliasReferences;
                 // Index only Values with a reclaimable shared identity. A
@@ -1951,7 +1955,7 @@ namespace wolvrix::lib::transform
                     bool empty() const { return primary.empty() && wildcard.empty(); }
                 };
                 const auto operandAliasSource = [&](ValueId value, OperationId user, uint32_t operand,
-                                                     grh::SemanticId target) {
+                                                     core::SemanticId target) {
                     AliasSources selected{
                         aliasReference({value.index, value.generation, target,
                             user.index, user.generation, operand}),
@@ -1971,11 +1975,11 @@ namespace wolvrix::lib::transform
                 // Prove that specific ownership through real state relations,
                 // never through a generated Node's spelling.
                 using NextPayload = std::unordered_set<OperationId, OperationIdHash>;
-                std::unordered_map<grh::SemanticId, NextPayload> nextPayloads;
+                std::unordered_map<core::SemanticId, NextPayload> nextPayloads;
                 std::size_t nextPayloadCached = 0, nextPayloadWork = 0;
                 constexpr std::size_t nextPayloadNodeLimit = 4096, nextPayloadCacheLimit = 100000;
                 constexpr std::size_t nextPayloadOwnerLimit = 16384, nextPayloadWorkLimit = 1000000;
-                const auto nextPayloadContains = [&](grh::SemanticId target, OperationId wanted) {
+                const auto nextPayloadContains = [&](core::SemanticId target, OperationId wanted) {
                     if (const auto found = nextPayloads.find(target); found != nextPayloads.end())
                         return found->second.contains(wanted);
                     if (nextPayloads.size() >= nextPayloadOwnerLimit || nextPayloadWork >= nextPayloadWorkLimit)
@@ -1994,16 +1998,16 @@ namespace wolvrix::lib::transform
                             writer.index >= liveOpMask.size() ||
                             !liveOpMask[writer.index]) continue;
                         const auto kind = graph.opKind(writer);
-                        if (!grh::isRegisterWritePortKind(kind)) continue;
-                        if (kind != OperationKind::kRegisterWritePort) return false;
+                        if (!::wolvrix::lib::dialect::grh::isRegisterWritePortKind(kind)) continue;
+                        if (kind != ::wolvrix::lib::dialect::grh::op::registerWritePort) return false;
                         const auto symbolAttribute = graph.opAttrRange(writer).find("regSymbol");
                         const auto symbol = symbolAttribute ? symbolAttribute->value().get<std::string>() : std::nullopt;
                         if (!symbol) return false;
                         const auto storage = regInfos.find(std::string(*symbol));
                         if (storage == regInfos.end() || !storage->second.declOp) return false;
                         const auto declaration = storage->second.declOp;
-                        if (graph.opKind(declaration) != OperationKind::kRegister ||
-                            !grh::stateLogicalType(graph, declaration).shape.empty() ||
+                        if (graph.opKind(declaration) != ::wolvrix::lib::dialect::grh::op::registerDecl ||
+                            !::wolvrix::lib::dialect::grh::stateLogicalType(graph, declaration).shape.empty() ||
                             (stateDeclaration && stateDeclaration != declaration)) return false;
                         stateDeclaration = declaration;
                         bool stateRelation = false;
@@ -2032,7 +2036,7 @@ namespace wolvrix::lib::transform
                         const auto operation = graph.valueDef(value);
                         if (!operation || operation.index >= liveOpMask.size() || !liveOpMask[operation.index] ||
                             covered.contains(operation) ||
-                            grh::operationEffect(graph, operation) != grh::OpEffect::Pure) continue;
+                            core::operationEffect(graph, operation) != core::OpEffect::Pure) continue;
                         const auto owners = graph.opSemanticIds(operation);
                         if (owners.size() > nextPayloadWorkLimit - nextPayloadWork)
                         { covered.clear(); return false; }
@@ -2063,7 +2067,7 @@ namespace wolvrix::lib::transform
                         if (owners.empty()) { result.complete = false; break; }
                         bool missing = false;
                         bool conflictingSources = false;
-                        std::optional<grh::SemanticId> commonSource;
+                        std::optional<core::SemanticId> commonSource;
                         for (const auto target : owners)
                         {
                             // Match the frontend's actual source evidence at
@@ -2108,7 +2112,7 @@ namespace wolvrix::lib::transform
                     return result;
                 };
                 if (!keepDeclaredSymbols())
-                    for (grh::SemanticId node = 1; node < tree->nodeCapacity(); ++node)
+                    for (core::SemanticId node = 1; node < tree->nodeCapacity(); ++node)
                     {
                         if (!aliasEligible(node)) continue;
                         bool covered = true;
@@ -2140,16 +2144,16 @@ namespace wolvrix::lib::transform
                 aliasNextPayloadWork = nextPayloadWork;
                 aliasNextPayloadOps = nextPayloadCached;
                 aliasNextPayloadOwners = nextPayloads.size();
-                const auto ordinaryLive = [&](grh::SemanticId node) {
+                const auto ordinaryLive = [&](core::SemanticId node) {
                     return (flags[node] & (demanded | protectedBoundary | activeState)) != 0;
                 };
-                const auto live = [&](grh::SemanticId node) {
+                const auto live = [&](core::SemanticId node) {
                     return ordinaryLive(node) || (flags[node] & residual) != 0;
                 };
-                std::vector<grh::SemanticId> boundaryQueue;
+                std::vector<core::SemanticId> boundaryQueue;
                 std::vector<uint8_t> boundaryQueued;
                 if (!boundaryUses.empty()) boundaryQueued.resize(tree->nodeCapacity());
-                const auto applyBoundaryUse = [&](std::size_t useIndex, grh::SemanticId target) {
+                const auto applyBoundaryUse = [&](std::size_t useIndex, core::SemanticId target) {
                     if (useIndex >= boundaryUses.size()) return;
                     const auto &use = boundaryUses[useIndex];
                     if (use.target != target || !use.source || !use.value.valid() ||
@@ -2172,7 +2176,7 @@ namespace wolvrix::lib::transform
                         {
                             const auto &uses = found->second;
                             const auto covered = std::lower_bound(uses.targets.begin(), uses.targets.end(), target,
-                                [](const auto &entry, grh::SemanticId wanted) { return entry.node < wanted; });
+                                [](const auto &entry, core::SemanticId wanted) { return entry.node < wanted; });
                             // A named fallback cannot override complete exact
                             // input evidence. A target selected as a source in
                             // its own right still needs its forwarding chain.
@@ -2236,7 +2240,7 @@ namespace wolvrix::lib::transform
                 if (!keepDeclaredSymbols())
                 {
                     std::vector<uint8_t> helperEligible(flags.size());
-                    for (grh::SemanticId node = 1; node < helperEligible.size(); ++node)
+                    for (core::SemanticId node = 1; node < helperEligible.size(); ++node)
                         helperEligible[node] = tree->contains(node) && !ordinaryLive(node) &&
                             !(flags[node] & (state | zero | port)) && !(aliasFlags[node] & requiredAliasBoundary);
                     if (formalNodes)
@@ -2249,8 +2253,8 @@ namespace wolvrix::lib::transform
                         if (use.source < helperEligible.size()) helperEligible[use.source] = 0;
                     for (const auto &binding : graph.semanticBindings())
                         if (binding.semantic < helperEligible.size() &&
-                            ((binding.role != grh::SemanticBindingRole::Value &&
-                              binding.role != grh::SemanticBindingRole::Predicate) ||
+                            ((binding.role != core::SemanticBindingRole::Value &&
+                              binding.role != core::SemanticBindingRole::Predicate) ||
                              (binding.value.index < liveValueMask.size() && liveValueMask[binding.value.index])))
                             helperEligible[binding.semantic] = 0;
                     const auto operationLive = [&](OperationId operation) {
@@ -2262,7 +2266,7 @@ namespace wolvrix::lib::transform
                         return value.valid() && value.graph == graph.id() && !value.generation &&
                             value.index < liveValueMask.size() && liveValueMask[value.index] != 0;
                     };
-                    const auto ownerEligible = [&](grh::SemanticId node) {
+                    const auto ownerEligible = [&](core::SemanticId node) {
                         return node < helperEligible.size() && helperEligible[node] != 0;
                     };
                     detail::StatePayloadOwnership ownership(graph, operationLive, valueLive, ownerEligible);
@@ -2286,7 +2290,7 @@ namespace wolvrix::lib::transform
                     // A shared identity group moves together. A proof for just
                     // one suffix must not strand another live implementation
                     // or choose one of several consumers for the same group.
-                    std::unordered_map<grh::SemanticId, std::size_t> ownerGroups;
+                    std::unordered_map<core::SemanticId, std::size_t> ownerGroups;
                     std::vector<std::size_t> parents;
                     const auto group = [&](auto &&self, std::size_t index) -> std::size_t {
                         return parents[index] == index ? index : parents[index] = self(self, parents[index]);
@@ -2306,7 +2310,7 @@ namespace wolvrix::lib::transform
                         }
                     }
                     std::vector<uint8_t> rejectedGroups(parents.size());
-                    std::unordered_map<std::size_t, std::pair<grh::SemanticId, OperationId>> consumers;
+                    std::unordered_map<std::size_t, std::pair<core::SemanticId, OperationId>> consumers;
                     for (const auto &plan : plans)
                     {
                         const auto root = group(group, ownerGroups.at(plan.originalOwners.front()));
@@ -2438,7 +2442,7 @@ namespace wolvrix::lib::transform
                         continue;
                     provenanceObserver->livenessBinding(binding);
                 }
-                for (grh::SemanticId node = 1; node < tree->nodeCapacity(); ++node)
+                for (core::SemanticId node = 1; node < tree->nodeCapacity(); ++node)
                 {
                     if (!tree->contains(node)) continue;
                     if (live(node))
@@ -2461,7 +2465,7 @@ namespace wolvrix::lib::transform
                         {
                             const auto anchor = anchorWitness[node];
                             const auto requesting = anchor ? valueDemandedBy[anchor] : 0;
-                            grh::SemanticId consumer = 0;
+                            core::SemanticId consumer = 0;
                             if (requesting)
                             {
                                 const auto owners = graph.opSemanticIds(OperationId{requesting, 0, graph.id()});
@@ -2511,8 +2515,8 @@ namespace wolvrix::lib::transform
                                 evidence.kind == 6 ? "shared_anchor_demand:" :
                                 evidence.kind == 7 ? "residual:" : "implementation:") +
                                 maskToKey(evidence.mask);
-                    const auto witnesses = evidence.consumer ? std::span<const grh::SemanticId>(&evidence.consumer, 1) :
-                        std::span<const grh::SemanticId>{};
+                    const auto witnesses = evidence.consumer ? std::span<const core::SemanticId>(&evidence.consumer, 1) :
+                        std::span<const core::SemanticId>{};
                     std::string reason = found->second;
                     if (evidence.boundaryUseIndex != std::numeric_limits<std::size_t>::max())
                     {
@@ -2540,7 +2544,7 @@ namespace wolvrix::lib::transform
             }
             // Decide physical group removal only after the liveness fixed
             // point. Earlier work items can cover only part of the final demand.
-            const auto keepsSemanticOwner = [&](std::span<const grh::SemanticId> owners) {
+            const auto keepsSemanticOwner = [&](std::span<const core::SemanticId> owners) {
                 return owners.empty() || std::any_of(owners.begin(), owners.end(), [&](auto owner) {
                     return !std::binary_search(retiredNodes.begin(), retiredNodes.end(), owner);
                 });
@@ -2575,11 +2579,11 @@ namespace wolvrix::lib::transform
                 const bool needsDefinedBase = baseRegion.empty() && !counts.empty();
                 const auto oldBaseDef = graph.valueDef(demand.base);
                 const auto owners = graph.opSemanticIds(operation);
-                const std::vector<wolvrix::lib::grh::SemanticId> ownerIds(owners.begin(), owners.end());
+                const std::vector<wolvrix::lib::core::SemanticId> ownerIds(owners.begin(), owners.end());
                 const auto zeroOwners = oldBaseDef.valid() ? graph.opSemanticIds(oldBaseDef) :
-                    std::span<const wolvrix::lib::grh::SemanticId>{};
+                    std::span<const wolvrix::lib::core::SemanticId>{};
                 const bool hasZeroBase = needsDefinedBase && oldBaseDef.valid() &&
-                    graph.opKind(oldBaseDef) == OperationKind::kConstant &&
+                    graph.opKind(oldBaseDef) == ::wolvrix::lib::dialect::grh::op::constant &&
                     detail::constantIndex(graph, demand.base) == 0 &&
                     keepsSemanticOwner(zeroOwners) &&
                     std::all_of(ownerIds.begin(), ownerIds.end(), [&](auto owner) {
@@ -2594,7 +2598,7 @@ namespace wolvrix::lib::transform
                 if (needsDefinedBase && !hasZeroBase)
                 {
                     const auto zero = graph.createValue(graph.valueLogicalType(demand.base));
-                    const auto constant = graph.createTemporaryOperation(OperationKind::kConstant);
+                    const auto constant = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
                     graph.setAttr(constant, "constValue", std::string("0"));
                     graph.addResult(constant, zero);
                     if (!ownerIds.empty()) graph.setOpSemanticIds(constant, ownerIds);
@@ -2645,7 +2649,7 @@ namespace wolvrix::lib::transform
                 replaceDceOperands(graph, operation, operands, oldIndices, "array_update_group_pruning");
                 if (counts.empty())
                 {
-                    graph.setOpKind(operation, OperationKind::kAssign);
+                    graph.setOpKind(operation, ::wolvrix::lib::dialect::grh::op::assign);
                     graph.eraseAttr(operation, "indexCounts");
                 }
                 else graph.setAttr(operation, "indexCounts", std::move(counts));
@@ -2668,7 +2672,7 @@ namespace wolvrix::lib::transform
             struct DeadOperandPlaceholder
             {
                 ValueId original;
-                std::vector<wolvrix::lib::grh::ValueUser> users;
+                std::vector<wolvrix::lib::core::ValueUser> users;
             };
             std::vector<DeadOperandPlaceholder> placeholders;
             for (const auto &info : ops)
@@ -2677,7 +2681,7 @@ namespace wolvrix::lib::transform
                 if (info.results.empty()) continue;
                 for (const auto value : info.results)
                 {
-                    if (graph.valueWidth(value) <= 0 || graph.valueType(value) != wolvrix::lib::grh::ValueType::Logic ||
+                    if (graph.valueWidth(value) <= 0 || graph.valueType(value) != wolvrix::lib::core::ValueType::Logic ||
                         graph.valueIsInput(value) || graph.valueIsOutput(value) || graph.valueIsInout(value) ||
                         (value.index < liveValueMask.size() && liveValueMask[value.index] != 0)) continue;
                     DeadOperandPlaceholder placeholder{value, {}};
@@ -2685,19 +2689,19 @@ namespace wolvrix::lib::transform
                         if (user.operation.index < liveOpMask.size() && liveOpMask[user.operation.index] != 0)
                             placeholder.users.push_back(user);
                     if (placeholder.users.empty()) continue;
-                    const auto effect = wolvrix::lib::grh::operationEffect(graph, info.id);
-                    if (effect != wolvrix::lib::grh::OpEffect::Pure &&
-                        effect != wolvrix::lib::grh::OpEffect::ReadState) continue;
+                    const auto effect = wolvrix::lib::core::operationEffect(graph, info.id);
+                    if (effect != wolvrix::lib::core::OpEffect::Pure &&
+                        effect != wolvrix::lib::core::OpEffect::ReadState) continue;
                     // Reuse already materialized internal zeros on a second
                     // DCE. They carry no named anchor and no demanded bits.
-                    if (info.kind == OperationKind::kConstant &&
+                    if (info.kind == ::wolvrix::lib::dialect::grh::op::constant &&
                         graph.valueSemanticIds(value).empty() && detail::constantIndex(graph, value) == 0)
                     {
                         const auto owners = graph.opSemanticIds(info.id);
                         // Split can share a zero across many Node owners.
                         // Build one membership index rather than scan that
                         // owner vector once for every user's owner.
-                        std::unordered_set<wolvrix::lib::grh::SemanticId> ownerIndex;
+                        std::unordered_set<wolvrix::lib::core::SemanticId> ownerIndex;
                         if (owners.size() > 8)
                         {
                             ownerIndex.reserve(owners.size());
@@ -2730,18 +2734,18 @@ namespace wolvrix::lib::transform
             };
             std::vector<DeadOperandRewrite> operandRewrites;
             std::unordered_map<uint32_t, std::size_t> rewriteByOperation;
-            using ZeroTypeKey = std::tuple<grh::ValueType, int32_t, bool, grh::LogicDomain,
+            using ZeroTypeKey = std::tuple<core::ValueType, int32_t, bool, core::LogicDomain,
                                            std::vector<int64_t>>;
             struct DefinedZero
             {
                 ValueId value;
                 OperationId operation;
-                std::vector<grh::SemanticId> owners;
+                std::vector<core::SemanticId> owners;
             };
             std::map<ZeroTypeKey, DefinedZero> definedZeros;
             for (const auto &placeholder : placeholders)
             {
-                std::vector<wolvrix::lib::grh::SemanticId> owners;
+                std::vector<wolvrix::lib::core::SemanticId> owners;
                 for (const auto user : placeholder.users)
                     for (const auto owner : graph.opSemanticIds(user.operation)) owners.push_back(owner);
                 std::sort(owners.begin(), owners.end());
@@ -2753,7 +2757,7 @@ namespace wolvrix::lib::transform
                 if (zeroInserted)
                 {
                     definedZero.value = graph.createValue(type);
-                    definedZero.operation = graph.createTemporaryOperation(OperationKind::kConstant);
+                    definedZero.operation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
                     graph.setAttr(definedZero.operation, "constValue", std::string("0"));
                     graph.addResult(definedZero.operation, definedZero.value);
                 }

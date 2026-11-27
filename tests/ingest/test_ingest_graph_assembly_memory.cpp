@@ -1,4 +1,6 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -63,7 +65,7 @@ std::unique_ptr<CompilationBundle> compileInput(const std::filesystem::path& sou
     return bundle;
 }
 
-std::optional<int64_t> getAttrInt(const wolvrix::lib::grh::Operation& op, std::string_view key) {
+std::optional<int64_t> getAttrInt(const wolvrix::lib::core::Operation& op, std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
         return std::nullopt;
@@ -74,7 +76,7 @@ std::optional<int64_t> getAttrInt(const wolvrix::lib::grh::Operation& op, std::s
     return std::nullopt;
 }
 
-std::optional<bool> getAttrBool(const wolvrix::lib::grh::Operation& op, std::string_view key) {
+std::optional<bool> getAttrBool(const wolvrix::lib::core::Operation& op, std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
         return std::nullopt;
@@ -85,7 +87,7 @@ std::optional<bool> getAttrBool(const wolvrix::lib::grh::Operation& op, std::str
     return std::nullopt;
 }
 
-std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation& op, std::string_view key) {
+std::optional<std::string> getAttrString(const wolvrix::lib::core::Operation& op, std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
         return std::nullopt;
@@ -96,7 +98,7 @@ std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation& op,
     return std::nullopt;
 }
 
-std::optional<std::vector<std::string>> getAttrStrings(const wolvrix::lib::grh::Operation& op,
+std::optional<std::vector<std::string>> getAttrStrings(const wolvrix::lib::core::Operation& op,
                                                        std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
@@ -108,7 +110,7 @@ std::optional<std::vector<std::string>> getAttrStrings(const wolvrix::lib::grh::
     return std::nullopt;
 }
 
-std::optional<std::vector<int64_t>> getAttrInts(const wolvrix::lib::grh::Operation& op,
+std::optional<std::vector<int64_t>> getAttrInts(const wolvrix::lib::core::Operation& op,
                                                 std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
@@ -120,7 +122,7 @@ std::optional<std::vector<int64_t>> getAttrInts(const wolvrix::lib::grh::Operati
     return std::nullopt;
 }
 
-std::optional<std::vector<bool>> getAttrBools(const wolvrix::lib::grh::Operation& op,
+std::optional<std::vector<bool>> getAttrBools(const wolvrix::lib::core::Operation& op,
                                               std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
@@ -139,7 +141,7 @@ int testGraphAssemblyMemory(const std::filesystem::path& sourcePath) {
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
 
     if (design.topGraphs().size() != 1) {
         return fail("Expected exactly one top graph");
@@ -148,7 +150,7 @@ int testGraphAssemblyMemory(const std::filesystem::path& sourcePath) {
         return fail("Unexpected top graph name");
     }
 
-    const wolvrix::lib::grh::Graph* graph = design.findGraph("graph_assembly_memory");
+    const wolvrix::lib::core::Graph* graph = design.findGraph("graph_assembly_memory");
     if (!graph) {
         return fail("Missing graph_assembly_memory graph");
     }
@@ -158,10 +160,10 @@ int testGraphAssemblyMemory(const std::filesystem::path& sourcePath) {
     int writeOps = 0;
     bool memoryAttrsOk = false;
 
-    for (wolvrix::lib::grh::OperationId opId : graph->operations()) {
-        wolvrix::lib::grh::Operation op = graph->getOperation(opId);
+    for (wolvrix::lib::core::OperationId opId : graph->operations()) {
+        wolvrix::lib::core::Operation op = graph->getOperation(opId);
         switch (op.kind()) {
-        case wolvrix::lib::grh::OperationKind::kRegister: {
+        case ::wolvrix::lib::dialect::grh::op::registerDecl: {
             if (op.symbolText() != std::string_view("mem")) {
                 break;
             }
@@ -175,49 +177,34 @@ int testGraphAssemblyMemory(const std::filesystem::path& sourcePath) {
             if (*width != 128 || shape->size() != 1 || (*shape)[0] != 16 || *isSigned) {
                 return fail("array register attributes do not match expected width/shape/isSigned");
             }
-            auto initKinds = getAttrStrings(op, "initKind");
-            auto initFiles = getAttrStrings(op, "initFile");
-            auto starts = getAttrInts(op, "initStart");
-            auto lens = getAttrInts(op, "initLen");
-            if (!initKinds || !initFiles || !starts || !lens) {
-                return fail("array register missing init attributes");
-            }
-            if (initKinds->size() != 2 || initFiles->size() != 2 || starts->size() != 2 ||
-                lens->size() != 2) {
-                return fail("array register init attribute sizes do not match expected count");
-            }
-            if ((*initKinds)[0] != "readmemh" || (*initKinds)[1] != "readmemb") {
-                return fail("array register initKind order mismatch");
-            }
-            if ((*initFiles)[0] != "mem_init.hex" || (*initFiles)[1] != "mem_init.bin") {
-                return fail("array register initFile order mismatch");
-            }
-            if ((*starts)[0] != -1 || (*lens)[0] != 0) {
-                return fail("array register initStart/initLen mismatch for readmemh");
-            }
-            if ((*starts)[1] != 2 || (*lens)[1] != 6) {
-                return fail("array register initStart/initLen mismatch for readmemb");
+            using ::wolvrix::lib::dialect::grh::InitKind;
+            const ::wolvrix::lib::dialect::grh::InitSpec expected{
+                {::wolvrix::lib::dialect::grh::InitKind::Readmem, {}, "mem_init.hex", "hex"},
+                {::wolvrix::lib::dialect::grh::InitKind::Readmem, {}, "mem_init.bin", "bin", 2, 6},
+            };
+            if (::wolvrix::lib::dialect::grh::explicitStateInitSpec(*graph, opId) != expected) {
+                return fail("array register readmem initializer order, files or ranges differ");
             }
             memoryAttrsOk = true;
             break;
         }
-        case wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort: {
+        case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort: {
             ++readOps;
             auto regSymbol = getAttrString(op, "regSymbol");
             if (!regSymbol || *regSymbol != "mem") {
-                return fail("kRegisterReadArrayPort missing or unexpected regSymbol");
+                return fail("grh.registerReadArrayPort missing or unexpected regSymbol");
             }
             break;
         }
-        case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayMaskPort: {
+        case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort: {
             ++writeOps;
             auto regSymbol = getAttrString(op, "regSymbol");
             if (!regSymbol || *regSymbol != "mem") {
-                return fail("kRegisterWriteArrayMaskPort missing or unexpected regSymbol");
+                return fail("grh.registerWriteArrayMaskPort missing or unexpected regSymbol");
             }
             auto edges = getAttrStrings(op, "eventEdge");
             if (!edges || edges->empty() || (*edges)[0] != "posedge") {
-                return fail("kRegisterWriteArrayMaskPort missing eventEdge attribute");
+                return fail("grh.registerWriteArrayMaskPort missing eventEdge attribute");
             }
             break;
         }
@@ -230,10 +217,10 @@ int testGraphAssemblyMemory(const std::filesystem::path& sourcePath) {
         return fail("Expected exactly one array register op with valid attributes");
     }
     if (readOps < 2) {
-        return fail("Expected at least two kRegisterReadArrayPort ops");
+        return fail("Expected at least two grh.registerReadArrayPort ops");
     }
     if (writeOps != 1) {
-        return fail("Expected exactly one kRegisterWriteArrayMaskPort op");
+        return fail("Expected exactly one grh.registerWriteArrayMaskPort op");
     }
 
     return 0;
@@ -246,8 +233,8 @@ int testGraphAssemblyPackedAggregateReg(const std::filesystem::path& sourcePath)
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
-    const wolvrix::lib::grh::Graph* graph =
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
+    const wolvrix::lib::core::Graph* graph =
         design.findGraph("graph_assembly_packed_aggregate_reg");
     if (!graph) {
         return fail("Missing graph_assembly_packed_aggregate_reg graph");
@@ -258,9 +245,9 @@ int testGraphAssemblyPackedAggregateReg(const std::filesystem::path& sourcePath)
     int r1Regs = 0;
     bool sawWideR0Read = false;
     bool sawWideR1Read = false;
-    for (wolvrix::lib::grh::OperationId opId : graph->operations()) {
-        wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kRegister) {
+    for (wolvrix::lib::core::OperationId opId : graph->operations()) {
+        wolvrix::lib::core::Operation op = graph->getOperation(opId);
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::registerDecl) {
             auto width = getAttrInt(op, "width");
             if (!width) {
                 return fail("Packed aggregate register missing width attribute");
@@ -283,12 +270,12 @@ int testGraphAssemblyPackedAggregateReg(const std::filesystem::path& sourcePath)
             }
             continue;
         }
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kRegisterReadPort) {
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::registerReadPort) {
             auto regSymbol = getAttrString(op, "regSymbol");
             if (!regSymbol || op.results().empty()) {
                 continue;
             }
-            wolvrix::lib::grh::Value value = graph->getValue(op.results().front());
+            wolvrix::lib::core::Value value = graph->getValue(op.results().front());
             if (*regSymbol == "r0" && value.width() == 32) {
                 sawWideR0Read = true;
             }
@@ -314,8 +301,8 @@ int testGraphAssemblyMemoryReadCoalesce(const std::filesystem::path& sourcePath)
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
-    const wolvrix::lib::grh::Graph* graph =
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
+    const wolvrix::lib::core::Graph* graph =
         design.findGraph("graph_assembly_memory_read_coalesce");
     if (!graph) {
         return fail("Missing graph_assembly_memory_read_coalesce graph");
@@ -323,17 +310,17 @@ int testGraphAssemblyMemoryReadCoalesce(const std::filesystem::path& sourcePath)
 
     int readOps = 0;
     int sliceOps = 0;
-    for (wolvrix::lib::grh::OperationId opId : graph->operations()) {
-        wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort) {
+    for (wolvrix::lib::core::OperationId opId : graph->operations()) {
+        wolvrix::lib::core::Operation op = graph->getOperation(opId);
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort) {
             ++readOps;
             auto regSymbol = getAttrString(op, "regSymbol");
             if (!regSymbol || *regSymbol != "mem") {
-                return fail("Coalesced kRegisterReadArrayPort missing regSymbol");
+                return fail("Coalesced grh.registerReadArrayPort missing regSymbol");
             }
         }
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kSliceStatic ||
-            op.kind() == wolvrix::lib::grh::OperationKind::kSliceDynamic) {
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::sliceStatic ||
+            op.kind() == ::wolvrix::lib::dialect::grh::op::sliceDynamic) {
             ++sliceOps;
         }
     }
@@ -354,8 +341,8 @@ int testGraphAssemblyPackedAggregateInstanceSink(const std::filesystem::path& so
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
-    const wolvrix::lib::grh::Graph* graph =
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
+    const wolvrix::lib::core::Graph* graph =
         design.findGraph("graph_assembly_packed_aggregate_instance_sink");
     if (!graph) {
         return fail("Missing graph_assembly_packed_aggregate_instance_sink graph");
@@ -368,9 +355,9 @@ int testGraphAssemblyPackedAggregateInstanceSink(const std::filesystem::path& so
     bool sawT2Write = false;
     bool sawInstanceSink = false;
     int laneSliceOps = 0;
-    for (wolvrix::lib::grh::OperationId opId : graph->operations()) {
-        wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kRegister) {
+    for (wolvrix::lib::core::OperationId opId : graph->operations()) {
+        wolvrix::lib::core::Operation op = graph->getOperation(opId);
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::registerDecl) {
             auto width = getAttrInt(op, "width");
             if (!width) {
                 return fail("Packed aggregate instance-sink register missing width");
@@ -393,8 +380,8 @@ int testGraphAssemblyPackedAggregateInstanceSink(const std::filesystem::path& so
             }
             continue;
         }
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kRegisterWritePort ||
-            op.kind() == wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort) {
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::registerWritePort ||
+            op.kind() == ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort) {
             auto regSymbol = getAttrString(op, "regSymbol");
             if (regSymbol && *regSymbol == "t1") {
                 sawT1Write = true;
@@ -404,15 +391,15 @@ int testGraphAssemblyPackedAggregateInstanceSink(const std::filesystem::path& so
             }
             continue;
         }
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kSliceStatic ||
-            op.kind() == wolvrix::lib::grh::OperationKind::kSliceArray) {
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::sliceStatic ||
+            op.kind() == ::wolvrix::lib::dialect::grh::op::sliceArray) {
             const auto& results = op.results();
             if (!results.empty() && graph->getValue(results.front()).width() == 9) {
                 ++laneSliceOps;
             }
             continue;
         }
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kInstance) {
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::instance) {
             auto moduleName = getAttrString(op, "moduleName");
             if (moduleName && *moduleName == "graph_assembly_packed_aggregate_sink") {
                 sawInstanceSink = true;

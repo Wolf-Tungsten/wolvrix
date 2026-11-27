@@ -1,6 +1,8 @@
 #include "transform/multidriven_guard.hpp"
+#include "dialect/grh/ops.hpp"
+#include "input_validation.hpp"
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 
 #include <optional>
 #include <span>
@@ -16,21 +18,21 @@ namespace wolvrix::lib::transform
     {
         struct DriveSource
         {
-            const wolvrix::lib::grh::Graph *graph = nullptr;
-            wolvrix::lib::grh::OperationId op;
+            const wolvrix::lib::core::Graph *graph = nullptr;
+            wolvrix::lib::core::OperationId op;
             std::string path;
         };
 
         struct DriveInfo
         {
-            std::unordered_map<wolvrix::lib::grh::ValueId, DriveSource,
-                               wolvrix::lib::grh::ValueIdHash>
+            std::unordered_map<wolvrix::lib::core::ValueId, DriveSource,
+                               wolvrix::lib::core::ValueIdHash>
                 driven;
             bool inProgress = false;
             bool valid = false;
         };
 
-        std::optional<std::string_view> getAttrString(wolvrix::lib::grh::AttrRange attrs,
+        std::optional<std::string_view> getAttrString(wolvrix::lib::core::AttrRange attrs,
                                                       std::string_view key)
         {
             for (const auto &entry : attrs)
@@ -47,7 +49,7 @@ namespace wolvrix::lib::transform
             return std::nullopt;
         }
 
-        std::optional<wolvrix::lib::grh::StringListView> getAttrStrings(wolvrix::lib::grh::AttrRange attrs,
+        std::optional<wolvrix::lib::core::StringListView> getAttrStrings(wolvrix::lib::core::AttrRange attrs,
                                                        std::string_view key)
         {
             for (const auto &entry : attrs)
@@ -60,21 +62,21 @@ namespace wolvrix::lib::transform
             return std::nullopt;
         }
 
-        std::string describeOp(const wolvrix::lib::grh::Graph &graph,
-                               wolvrix::lib::grh::OperationId opId)
+        std::string describeOp(const wolvrix::lib::core::Graph &graph,
+                               wolvrix::lib::core::OperationId opId)
         {
             if (!opId.valid())
             {
                 return "<none>";
             }
-            const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
+            const wolvrix::lib::core::Operation op = graph.getOperation(opId);
             std::string out = std::string(op.symbolText());
             if (out.empty())
             {
                 out = std::string("op_") + std::to_string(opId.index);
             }
             out.append(" (");
-            out.append(wolvrix::lib::grh::toString(op.kind()));
+            out.append(wolvrix::lib::core::toString(op.kind()));
             out.push_back(')');
             return out;
         }
@@ -98,21 +100,21 @@ namespace wolvrix::lib::transform
     } // namespace
 
     MultiDrivenGuardPass::MultiDrivenGuardPass()
-        : Pass("multidriven-guard", "multidriven-guard",
-               "Detect values that are already driven before hierarchy flattening")
+        : core::Pass("multidriven-guard", "multidriven-guard",
+               "Detect values that are already driven before hierarchy flattening", detail::validateRtlInput)
     {
     }
 
-    PassResult MultiDrivenGuardPass::run()
+    core::PassResult MultiDrivenGuardPass::run()
     {
-        PassResult result;
+        core::PassResult result;
         const std::size_t graphCount = design().graphs().size();
         logDebug("begin graphs=" + std::to_string(graphCount));
 
         std::size_t conflictCount = 0;
-        std::unordered_map<const wolvrix::lib::grh::Graph *, DriveInfo> driveCache;
+        std::unordered_map<const wolvrix::lib::core::Graph *, DriveInfo> driveCache;
 
-        auto computeDriveInfo = [&](auto &&self, wolvrix::lib::grh::Graph *graph) -> DriveInfo & {
+        auto computeDriveInfo = [&](auto &&self, wolvrix::lib::core::Graph *graph) -> DriveInfo & {
             DriveInfo &info = driveCache[graph];
             if (info.valid)
             {
@@ -124,9 +126,9 @@ namespace wolvrix::lib::transform
             }
             info.inProgress = true;
 
-            auto markDriven = [&](wolvrix::lib::grh::ValueId value,
-                                   const wolvrix::lib::grh::Graph *graph,
-                                   wolvrix::lib::grh::OperationId op,
+            auto markDriven = [&](wolvrix::lib::core::ValueId value,
+                                   const wolvrix::lib::core::Graph *graph,
+                                   wolvrix::lib::core::OperationId op,
                                    std::string path) {
                 if (!value.valid())
                 {
@@ -162,13 +164,13 @@ namespace wolvrix::lib::transform
                 {
                     continue;
                 }
-                if (graphView.opKind(opId) != wolvrix::lib::grh::OperationKind::kInstance)
+                if (graphView.opKind(opId) != ::wolvrix::lib::dialect::grh::op::instance)
                 {
                     continue;
                 }
                 const auto attrs = graphView.opAttrRange(opId);
                 const std::string_view moduleName = getAttrString(attrs, "moduleName").value_or(std::string_view());
-                wolvrix::lib::grh::Graph *child = moduleName.empty()
+                wolvrix::lib::core::Graph *child = moduleName.empty()
                                                      ? nullptr
                                                      : design().findGraph(moduleName);
                 if (!child)
@@ -270,7 +272,7 @@ namespace wolvrix::lib::transform
             {
                 continue;
             }
-            wolvrix::lib::grh::Graph &graph = *entry.second;
+            wolvrix::lib::core::Graph &graph = *entry.second;
             const auto &graphView = graph;
 
             for (const auto opId : graphView.operations())
@@ -279,7 +281,7 @@ namespace wolvrix::lib::transform
                 {
                     continue;
                 }
-                if (graphView.opKind(opId) != wolvrix::lib::grh::OperationKind::kInstance)
+                if (graphView.opKind(opId) != ::wolvrix::lib::dialect::grh::op::instance)
                 {
                     continue;
                 }
@@ -287,7 +289,7 @@ namespace wolvrix::lib::transform
                 const auto attrs = graphView.opAttrRange(opId);
                 const std::string_view moduleName = getAttrString(attrs, "moduleName").value_or(std::string_view());
                 const std::optional<std::string_view> instanceName = getAttrString(attrs, "instanceName");
-                wolvrix::lib::grh::Graph *child = moduleName.empty()
+                wolvrix::lib::core::Graph *child = moduleName.empty()
                                                      ? nullptr
                                                      : design().findGraph(moduleName);
                 const auto inputNames = getAttrStrings(attrs, "inputPortName");
@@ -387,7 +389,7 @@ namespace wolvrix::lib::transform
                     const bool childOutDriven = outIt != childInfo.driven.end();
                     const bool childOeDriven = oeIt != childInfo.driven.end();
 
-                    auto checkDriven = [&](wolvrix::lib::grh::ValueId parentValue,
+                    auto checkDriven = [&](wolvrix::lib::core::ValueId parentValue,
                                             std::string_view role,
                                             bool childDriven,
                                             const DriveSource *childSource) {
@@ -395,7 +397,7 @@ namespace wolvrix::lib::transform
                         {
                             return;
                         }
-                        const wolvrix::lib::grh::OperationId defOpId = graphView.valueDef(parentValue);
+                        const wolvrix::lib::core::OperationId defOpId = graphView.valueDef(parentValue);
                         if (!defOpId.valid() || defOpId == opId)
                         {
                             return;

@@ -3,8 +3,8 @@
 
 #include <Python.h>
 
-#include "core/grh.hpp"
-#include "core/semantic_exchange.hpp"
+#include "core/wolvrix.hpp"
+#include "transform/semantic_exchange.hpp"
 #include "core/transform.hpp"
 #include "ingest/ingest.hpp"
 
@@ -21,9 +21,9 @@ namespace wolvrix::app::pybind
     struct DesignHandle
     {
         wolvrix::lib::ingest::SourceOwners sourceOwners;
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
 
-        DesignHandle(wolvrix::lib::grh::Design value,
+        DesignHandle(wolvrix::lib::core::Design value,
                      wolvrix::lib::ingest::SourceOwners owners)
             : sourceOwners(std::move(owners)), design(std::move(value))
         {
@@ -73,10 +73,10 @@ namespace wolvrix::app::pybind
     struct SessionHandle
     {
         std::unordered_map<std::string, DesignHandle> designs;
-        wolvrix::lib::transform::SessionStore nativeValues;
+        wolvrix::lib::core::SessionStore nativeValues;
         std::unordered_map<std::string, PythonSessionValue> pythonValues;
         std::unordered_map<std::string, std::unordered_map<std::string,
-            std::unique_ptr<wolvrix::lib::grh::SemanticNodeExchange>>> semanticExchanges;
+            std::unique_ptr<wolvrix::lib::transform::SemanticNodeExchange>>> semanticExchanges;
 
         void clear()
         {

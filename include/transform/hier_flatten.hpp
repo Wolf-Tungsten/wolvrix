@@ -34,13 +34,13 @@ namespace wolvrix::lib::transform
         bool useGlobalPlan = true;
     };
 
-    class HierFlattenPass : public Pass
+    class HierFlattenPass : public core::Pass
     {
     public:
         HierFlattenPass();
         explicit HierFlattenPass(HierFlattenOptions options);
 
-        PassResult run() override;
+        core::PassResult run() override;
 
     private:
         HierFlattenOptions options_;

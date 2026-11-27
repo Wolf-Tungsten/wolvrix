@@ -1,4 +1,5 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -111,7 +112,7 @@ bool buildMemoryPlan(const std::filesystem::path& sourcePath, std::string_view t
         return false;
     }
 
-    wolvrix::lib::Logger logger;
+    wolvrix::lib::core::Logger logger;
     wolvrix::lib::ingest::PlanCache planCache;
     wolvrix::lib::ingest::PlanTaskQueue planQueue;
     planQueue.reset();
@@ -148,7 +149,7 @@ bool hasWarningMessage(const wolvrix::lib::ingest::ConvertDiagnostics& diagnosti
 
 std::size_t countOpInExpr(const wolvrix::lib::ingest::LoweringPlan& plan,
                           wolvrix::lib::ingest::ExprNodeId root,
-                          wolvrix::lib::grh::OperationKind op) {
+                          wolvrix::lib::core::OperationKind op) {
     if (root == wolvrix::lib::ingest::kInvalidPlanIndex || root >= plan.values.size()) {
         return 0;
     }
@@ -319,7 +320,7 @@ int testReadElementBit(const std::filesystem::path& sourcePath) {
         }
         const auto& replacement = lowering.values[entry.replacement];
         if (replacement.kind != wolvrix::lib::ingest::ExprNodeKind::Operation ||
-            replacement.op != wolvrix::lib::grh::OperationKind::kSliceDynamic) {
+            replacement.op != ::wolvrix::lib::dialect::grh::op::sliceDynamic) {
             return fail("Unexpected element read replacement node");
         }
         if (entry.addressIndices.size() != 1) {
@@ -460,7 +461,7 @@ int testPackedAggregatePriorityRowWrite(const std::filesystem::path& sourcePath)
         return fail("Unexpected first priority row-write update condition");
     }
     if (countOpInExpr(lowering, secondWrite.updateCond,
-                      wolvrix::lib::grh::OperationKind::kLogicNot) == 0) {
+                      ::wolvrix::lib::dialect::grh::op::logicNot) == 0) {
         return fail("Expected else-if guard negation in second priority row-write");
     }
     if (diagnostics.hasError()) {
@@ -486,7 +487,7 @@ int testWriteDynamicUp(const std::filesystem::path& sourcePath) {
     }
     const auto& maskNode = lowering.values[entry.mask];
     if (maskNode.kind != wolvrix::lib::ingest::ExprNodeKind::Operation ||
-        maskNode.op != wolvrix::lib::grh::OperationKind::kShl) {
+        maskNode.op != ::wolvrix::lib::dialect::grh::op::shl) {
         return fail("Unexpected dynamic up mask op");
     }
     if (diagnostics.hasError()) {
@@ -512,7 +513,7 @@ int testWriteDynamicDown(const std::filesystem::path& sourcePath) {
     }
     const auto& maskNode = lowering.values[entry.mask];
     if (maskNode.kind != wolvrix::lib::ingest::ExprNodeKind::Operation ||
-        maskNode.op != wolvrix::lib::grh::OperationKind::kShl) {
+        maskNode.op != ::wolvrix::lib::dialect::grh::op::shl) {
         return fail("Unexpected dynamic down mask op");
     }
     if (diagnostics.hasError()) {
@@ -539,7 +540,7 @@ int testWriteDynamicParamWidth(const std::filesystem::path& sourcePath) {
     }
     const auto& maskNode = lowering.values[entry.mask];
     if (maskNode.kind != wolvrix::lib::ingest::ExprNodeKind::Operation ||
-        maskNode.op != wolvrix::lib::grh::OperationKind::kShl) {
+        maskNode.op != ::wolvrix::lib::dialect::grh::op::shl) {
         return fail("Unexpected param width mask op");
     }
     if (diagnostics.hasError()) {
@@ -566,7 +567,7 @@ int testWriteDynamicExprWidth(const std::filesystem::path& sourcePath) {
     }
     const auto& maskNode = lowering.values[entry.mask];
     if (maskNode.kind != wolvrix::lib::ingest::ExprNodeKind::Operation ||
-        maskNode.op != wolvrix::lib::grh::OperationKind::kShl) {
+        maskNode.op != ::wolvrix::lib::dialect::grh::op::shl) {
         return fail("Unexpected expr width mask op");
     }
     if (diagnostics.hasError()) {
@@ -593,7 +594,7 @@ int testWriteDynamicPkgWidth(const std::filesystem::path& sourcePath) {
     }
     const auto& maskNode = lowering.values[entry.mask];
     if (maskNode.kind != wolvrix::lib::ingest::ExprNodeKind::Operation ||
-        maskNode.op != wolvrix::lib::grh::OperationKind::kShl) {
+        maskNode.op != ::wolvrix::lib::dialect::grh::op::shl) {
         return fail("Unexpected package width mask op");
     }
     if (diagnostics.hasError()) {
@@ -620,7 +621,7 @@ int testWriteDynamicPkgQualified(const std::filesystem::path& sourcePath) {
     }
     const auto& maskNode = lowering.values[entry.mask];
     if (maskNode.kind != wolvrix::lib::ingest::ExprNodeKind::Operation ||
-        maskNode.op != wolvrix::lib::grh::OperationKind::kShl) {
+        maskNode.op != ::wolvrix::lib::dialect::grh::op::shl) {
         return fail("Unexpected package qualified mask op");
     }
     if (diagnostics.hasError()) {
@@ -647,7 +648,7 @@ int testWriteDynamicExprComplex(const std::filesystem::path& sourcePath) {
     }
     const auto& maskNode = lowering.values[entry.mask];
     if (maskNode.kind != wolvrix::lib::ingest::ExprNodeKind::Operation ||
-        maskNode.op != wolvrix::lib::grh::OperationKind::kShl) {
+        maskNode.op != ::wolvrix::lib::dialect::grh::op::shl) {
         return fail("Unexpected complex expr mask op");
     }
     if (diagnostics.hasError()) {
@@ -809,9 +810,9 @@ int testWriteMultiDimOffset(const std::filesystem::path& sourcePath) {
         return fail("Expected two per-dim address indices in offset multi-dim write");
     }
     if (countOpInExpr(lowering, entry.addressIndices[0],
-                      wolvrix::lib::grh::OperationKind::kSub) < 1 ||
+                      ::wolvrix::lib::dialect::grh::op::sub) < 1 ||
         countOpInExpr(lowering, entry.addressIndices[1],
-                      wolvrix::lib::grh::OperationKind::kSub) < 1) {
+                      ::wolvrix::lib::dialect::grh::op::sub) < 1) {
         return fail("Expected address normalization for offset multi-dim write");
     }
     if (diagnostics.hasError()) {

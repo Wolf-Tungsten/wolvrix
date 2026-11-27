@@ -18,7 +18,7 @@ dead-code-elim (keep_declared_symbols=false)
   → dead-code-elim (keep_declared_symbols=false)
   → constant-analysis
   → dead-code-elim (keep_declared_symbols=false)
-  → alias-analysis → pattern-detect → comm-expr
+  → alias-analysis → pattern-detect → common-expr
   → dead-code-elim (keep_declared_symbols=false)
   → grhsim-dialect-translate
   → split-event-and-output        (first virtual partitions)
@@ -37,7 +37,7 @@ dead-code-elim (keep_declared_symbols=false)
 | `constant-analysis` | `-top`, `-semantics=2state|4state` | the unique top; 4state; declaration anchors off |
 | `alias-analysis` | `-top` | the unique top; declaration anchors off |
 | `pattern-detect` | `-top`, `-semantics=2state|4state` | the unique top, 4state, declaration anchors off |
-| `comm-expr` | `-top` | the unique top; declaration anchors off |
+| `common-expr` | `-top` | the unique top; declaration anchors off |
 | `split-event-and-output` | `-top` | the unique top |
 | `split-nonsink-and-sink` | `-top`, `-mem-min-bytes` | the unique top, 64 |
 | `partition-nonsink` | `-top`, `-max-supernode-nodes`, `-segment-penalty`, `-semantic-nodes` | the unique top, 128, 1, 0 |
@@ -49,26 +49,30 @@ Factory arguments use `-key=value`, as with other ordinary passes. An explicitly
 exist; without `-top` there must be exactly one top. Reports are diagnostics,
 not executable plans.
 
-## grh-to-grhsim
+## grhsim-dialect-translate
 
 Conversion replaces the six writers and task/function/DPI calls in place,
 preserving result identities, declarations, common computation and arrays.
 It creates detectors for raw events and joins multiple pulses with one-bit OR.
+The original operations retain their SemanticTree membership. Explicit event
+boundaries follow their raw values to the detectors, and data boundaries follow
+the writer operand slots. An extracted literal format keeps its named source
+boundary without an operand slot.
 Writer priority, process/timing data, call effects and sample identities become
 explicit. Logic-domain selection updates real types/constants/InitSpec rather
 than leaving a hidden emitter projection.
 
-The result is `grhsim.stage=converted`, with no virtual ownership or session
-artifact. Event/Output extraction, monitor history and small/large selection
-do not happen here. Repeating conversion on a valid converted graph with the
-same domain is a no-op. Unsupported source contracts are checked before
-mutation. An unexpected failure after mutation marks `conversion-failed`,
-which is not a valid checkpoint and must not continue into optimization/emit.
+The result records `grhsim.logicDomain` and has no virtual ownership or session
+artifact. Event/Output extraction creates monitor history in the following pass,
+and small/large selection runs after extraction. Repeating conversion on a valid
+converted graph with the same domain is a no-op. Unsupported source contracts
+are checked before mutation. An unexpected failure after mutation records a
+workflow failure, which prevents resumption into optimization or emission.
 
 ## expr-opt
 
 This standalone pass is the GRH counterpart of GSIM's first `ExprOpt`. It
-operates on an unpartitioned ordinary GRH graph before `grh-to-grhsim` and
+operates on an unpartitioned ordinary GRH graph before `grhsim-dialect-translate` and
 performs the same-arm MUX expression rewrite. The caller runs
 `dead-code-elim` before this pass, matching GSIM's explicit
 `RemoveDeadNodes → ExprOpt` boundary. ExprOpt itself does not run DCE or
@@ -79,7 +83,7 @@ F32 preserves the mux result's original Node and each arm's independent Node;
 it does not union their identities to implement an expression rewrite. Removing
 the discarded arm and condition transports the surviving source boundary to the
 assignment operand slot. Structural equality checks ordered operands, complete
-types and functional attributes (including `kCombArrayUpdate` update groups).
+types and functional attributes (including `grh.combArrayUpdate` update groups).
 Different inputs, state samples and external calls are not equal merely because
 they have identical types or no local definition. An explicit work stack handles
 deep shared expression DAGs without recursive expansion.
@@ -118,7 +122,7 @@ F32 capture explicitly selects `2state` and records `window_semantics`;
 historical captures without that field retain their original interpretation.
 
 F32 propagates sparse array regions through array construction, static/dynamic
-selection and `kCombArrayUpdate`. Ordered updates are analyzed backwards: only a
+selection and `grh.combArrayUpdate`. Ordered updates are analyzed backwards: only a
 known, enabled, in-range write removes prior-value demand. Constant controls and
 indices use the selected mode, including X/Z-to-zero interpretation in `2state`;
 unresolved controls and dynamic indices preserve all potentially selected
@@ -151,7 +155,7 @@ static slice demand exposed by `used-bits` and projects unsigned scalar
 expressions (`assign`, bitwise operations, `not`, `mux`, `concat`, slices,
 arithmetic, shifts, replication and constants) at the demanded ranges. The resulting narrow producers are
 rewired into the existing slice users. Unsigned scalar pure expressions are
-eligible. F32 adds static projections of `kCombArrayUpdate`, including dynamic
+eligible. F32 adds static projections of `grh.combArrayUpdate`, including dynamic
 update controls/indices through exact equality and mux selection under the
 selected interpretation.
 Unsigned scalar register families with constant initialization can be split with
@@ -220,12 +224,12 @@ roots and register-read partitions retain their normal inference.
 
 `constant-analysis` is the standalone ordinary-GRH pass after the second
 explicit DCE. It supports the current SemanticTree/SemanticNode and
-`kCombArrayUpdate` contracts.
+`grh.combArrayUpdate` contracts.
 
 The pass walks the acyclic graph in producer order and evaluates pure logic
 expressions whose operands are already represented by constants. Supported
 arithmetic, comparisons, logic, mux, concatenation, replication and slice
-operations are rewritten in place as `kConstant` while
+operations are rewritten in place as `grh.constant` while
 retaining the result identity and source metadata. Division and modulo by a
 proven-zero divisor are left unchanged so the existing runtime contract is
 preserved. Pure system functions supported by the shared evaluator (such as
@@ -250,7 +254,7 @@ may be changed by unresolved enable/index inputs. For example,
 the same result op/value identity and the exact remaining Node owners/source
 bindings. It does not copy operand owners onto the output merely because they
 share a constant value. A binary unsigned dynamic index with a bound supplied
-by its width can also fold a uniform lookup. For `kSliceArray(table, index)`,
+by its width can also fold a uniform lookup. For `grh.sliceArray(table, index)`,
 a 4-bit `index` selects only the first 16 entries of `table`; if all reachable
 entries are 1, the result is 1.
 
@@ -357,7 +361,7 @@ one operation count as one consumer, matching GSIM's distinct downstream nodes.
 Array updates act as value-identity leaves in expression keys. Sharing requires
 a common execution owner and retains the first eligible representative.
 
-These three passes accept unpartitioned SemanticTree and `kCombArrayUpdate`
+These three passes accept unpartitioned SemanticTree and `grh.combArrayUpdate`
 graphs through the fourth explicit DCE. The support gate rejects annotated
 graphs at dialect translation. The F34 Make entry points cover native
 regressions, GSIM stops, reference collection, and R0–R4 capture.
@@ -369,7 +373,7 @@ bit-register packing pass is part of this pipeline.
 
 ## Region extraction and state sinks
 
-`grhsim-split-event-and-output` requires `converted`. It computes backward
+`split-event-and-output` requires `converted`. It computes backward
 demands from detectors, output/inout bindings, monitor/strobe and ordinary
 effects. Exclusive pure computations/reads move; computations needed by more
 than one region get one copy per destination. State declarations remain shared,
@@ -387,10 +391,10 @@ call again in Output; it is not evidence of legacy C++ call-count equivalence.
 Event monitor/strobe tasks receive `grhsim.timeslot=event`, requiring sticky
 trigger accumulation throughout an eval. Free tasks receive `timeslot=change`:
 typed zero-initialized history registers, comparisons over callCond/arguments,
-and `grhsim.history-write` operations in Output. All history writes commit
+and `grhsim.historyWrite` operations in Output. All history writes commit
 together after Output and outside the General convergence loop.
 
-`grhsim-split-nonsink-and-sink` requires `event-output-split`. Logic states with
+`split-nonsink-and-sink` requires `event-output-split`. Logic states with
 `ceil(totalWidth/8) >= mem-min-bytes` use large storage; remaining states and
 Output histories use small storage. Shape does not decide the policy. General
 writers acquire `[general,small-sink]` or `[general,large-sink]`. A pure parameter
@@ -401,7 +405,7 @@ layout or persistent membership tree is published by either split.
 
 ## Activity partitioning
 
-`grhsim-partition-nonsink` requires `nonsink-sink-split`. It first builds
+`partition-nonsink` requires `nonsink-sink-split`. It first builds
 execution nodes, then partitions their Node DAG into supernodes. Each nonempty
 node contributes exactly one to `max-supernode-nodes`, regardless of its op
 count, result width or diagnostic work. Node identities survive supernode
@@ -410,15 +414,10 @@ merging. No op/work capacity splits a node.
 ### Execution node construction
 
 With `firrtl-nodes=prefer|auto`, SemanticTree associations determine hinted
-regions. Field and Element IDs normalize to their nearest Declaration or
-Expression ancestor; independent flattened instances retain different IDs.
-An operation's direct associations take precedence, with result associations
-as a fallback. The complete source expression forms one node, rather than one
-node per primitive operation. Legacy schema-v2 member associations remain a
-fallback for checkpoints without SemanticTree coverage. Their identity includes
-source unit, circuit, module, instance path and node name. Bundle field paths
-normalize to their source family; arrays
-retain shape. Roots are not required and origins never manufacture members.
+regions. An operation's direct associations take precedence, with result
+associations as a fallback. Each association uses its SemanticTree node ID.
+Operations implementing the same source expression can share a node ID.
+Independent flattened instances retain different IDs, and arrays retain shape.
 Identical membership sets within one clock-dependency class form one execution
 node. A shared CSE operation with
 multiple families receives one shared owner, distinct from the private
@@ -498,7 +497,7 @@ content hashes only look up predecessor groups and never choose merge order.
 time for each coarsening attempt.
 
 A 180-op FIRRTL node, a 180-op MFFC node and a one-op pure node each cost one
-unit of capacity. A node containing `grhsim.system-task` instead costs
+unit of capacity. A node containing `grhsim.systemTask` instead costs
 `max(1, ceil(totalTaskArgs / 16))`, capped at `max-supernode-nodes` so an
 indivisible large node can occupy a group by itself. `totalTaskArgs` sums each
 task's operand count minus two: operand 0 is the normalized fire, operand 1 is
@@ -539,11 +538,8 @@ not node count; it neither reconstructs FIRRTL expressions nor exceeds the
 separate clone-count/fanout limits. Actual dependency/schedule verification
 still applies. Cross-owner simplify cannot undo execution ownership.
 
-`grhsim.nonsinkConfig` is
-`v6/maxSupernodeNodes/segmentPenalty/semanticNodes/cloneShared/cloneMaxFanout/maxClones/cloneLossyCompare/firrtlNodes/costModel/semantic-tree-mffc-clock-task-v1`.
-Old work limits, leaf fusion and completed checkpoints without clock separation or the task budget require
-an explicit restart at nonsink-sink-split. Thresholds are never converted from
-op/work units to node counts. Schema 1 source checkpoints require re-ingest.
+The fields in `grhsim.nonsinkConfig` record the options used for partitioning in order.
+`maxSupernodeNodes/segmentPenalty/semanticNodes/cloneShared/cloneMaxFanout/maxClones/cloneLossyCompare/firrtlNodes/costModel`.
 Python uses `max_supernode_nodes`; Make exposes
 `XS_GRHSIM_MAX_SUPERNODE_NODES` and
 `GRHSIM_REEMIT_MAX_SUPERNODE_NODES`. Defaults are auto/legacy/128 nodes: use
@@ -571,7 +567,7 @@ They must not be substituted for final runtime change-detection edge counts.
 
 ## Sink groups and SinkSchedule
 
-`grhsim-partition-sink` requires `nonsink-partitioned`. It refines small/large
+`partition-sink` requires `nonsink-partitioned`. It refines small/large
 sinks by canonical clock/fire signature, per-state priority rank and eligible
 shared enables. Private parameter cones follow their writer. Owners become
 `[general,small-sink,group_<key>]` or the large-sink equivalent.

@@ -1,4 +1,5 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -66,7 +67,7 @@ int testPortArrayElemRead(const std::filesystem::path& sourcePath) {
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
     if (!driver.diagnostics().empty()) {
         std::string out;
         for (const auto& message : driver.diagnostics().messages()) {
@@ -76,20 +77,20 @@ int testPortArrayElemRead(const std::filesystem::path& sourcePath) {
         return fail("Unexpected ingest diagnostics: " + out);
     }
 
-    const wolvrix::lib::grh::Graph* graph = design.findGraph("ingest_port_array_elem_read");
+    const wolvrix::lib::core::Graph* graph = design.findGraph("ingest_port_array_elem_read");
     if (!graph) {
         return fail("Missing graph after ingest");
     }
 
     bool sawArrayRead = false;
     bool sawConstantArrayRead = false;
-    for (const wolvrix::lib::grh::OperationId opId : graph->operations()) {
-        const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kRegister) {
+    for (const wolvrix::lib::core::OperationId opId : graph->operations()) {
+        const wolvrix::lib::core::Operation op = graph->getOperation(opId);
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::registerDecl) {
             return fail("Phantom register created for an input port leaf: " +
                         std::string(op.symbolText()));
         }
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kSliceArray) {
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::sliceArray) {
             sawArrayRead = true;
             if (op.operands().size() == 2 && op.results().size() == 1 &&
                 graph->getValue(op.operands()[0]).width() == 32 &&
@@ -99,10 +100,10 @@ int testPortArrayElemRead(const std::filesystem::path& sourcePath) {
         }
     }
     if (!sawArrayRead) {
-        return fail("Expected the port element read to lower to kSliceArray");
+        return fail("Expected the port element read to lower to grh.sliceArray");
     }
     if (!sawConstantArrayRead) {
-        return fail("Expected the constant packed-array read to remain kSliceArray");
+        return fail("Expected the constant packed-array read to remain grh.sliceArray");
     }
     return 0;
 }

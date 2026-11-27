@@ -131,8 +131,8 @@ void flattenPort(const firrtl::Source& source, firrtl::TypeId id, PortLeafSignat
         leaf.elementWidth = 1; leaf.requiresTypeResolution |= type.kind == Kind::Reset;
     } else {
         leaf.requiresTypeResolution = true;
-        if (type.kind == Kind::String) leaf.valueType = grh::ValueType::String;
-        else if (type.kind == Kind::Double) leaf.valueType = grh::ValueType::Real;
+        if (type.kind == Kind::String) leaf.valueType = core::ValueType::String;
+        else if (type.kind == Kind::Double) leaf.valueType = core::ValueType::Real;
     }
     leaves.push_back(std::move(leaf));
 }

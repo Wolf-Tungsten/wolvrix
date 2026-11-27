@@ -1,4 +1,6 @@
 #include "ingest/node_attributes.hpp"
+#include "core/transform.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include "slang/util/FlatMap.h"
 
@@ -142,8 +144,8 @@ void validateKey(std::string_view encoded) {
 }
 
 template <typename T>
-std::optional<grh::AttrValueView::Borrowed<T>> borrowedAttr(
-    const grh::Graph& graph, grh::OperationId op, std::string_view name) {
+std::optional<core::AttrValueView::Borrowed<T>> borrowedAttr(
+    const core::Graph& graph, core::OperationId op, std::string_view name) {
     for (const auto entry : graph.opAttrRange(op)) if (entry.key() == name) {
         if (const auto value = entry.value().get<T>()) return value;
         throw std::invalid_argument("wrong node attribute type: " + std::string(name));
@@ -152,7 +154,7 @@ std::optional<grh::AttrValueView::Borrowed<T>> borrowedAttr(
 }
 
 template <typename T>
-T attr(const grh::Graph& graph, grh::OperationId op, std::string_view name) {
+T attr(const core::Graph& graph, core::OperationId op, std::string_view name) {
     const auto value = borrowedAttr<T>(graph, op, name);
     return value ? T(value->begin(), value->end()) : T{};
 }
@@ -162,27 +164,8 @@ template <typename T> void unique(std::vector<T>& values) {
     values.erase(std::unique(values.begin(), values.end()), values.end());
 }
 
-bool literal(const grh::Graph& graph, grh::OperationId op) {
-    return op && graph.opKind(op) == grh::OperationKind::kConstant;
-}
-
-grh::StringListView owner(const grh::Graph& graph, grh::OperationId op) {
-    if (!op) return {};
-    for (const auto entry : graph.opAttrRange(op)) if (entry.key() == "grhsim.partition") {
-        if (const auto value = entry.value().get<std::vector<std::string>>()) return *value;
-        throw std::invalid_argument("wrong grhsim.partition type");
-    }
-    return {};
-}
-
-bool sameOwner(const grh::Graph& graph, grh::OperationId left, grh::OperationId right) {
-    const auto a = owner(graph, left), b = owner(graph, right);
-    return std::equal(a.begin(), a.end(), b.begin(), b.end());
-}
-
-bool finalLeaf(grh::StringListView path) {
-    return (path.size() == 4 && path[0] == "general" && path[1] == "nonsink") ||
-           (path.size() == 3 && path[0] == "general" && (path[1] == "small-sink" || path[1] == "large-sink"));
+bool literal(const core::Graph& graph, core::OperationId op) {
+    return op && graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::constant;
 }
 
 } // namespace
@@ -279,14 +262,14 @@ Identity parseKey(std::string_view encoded) {
 
 bool isAttribute(std::string_view name) noexcept { return name.starts_with("firrtl.node."); }
 
-bool annotated(const grh::Graph& graph, grh::OperationId op) {
+bool annotated(const core::Graph& graph, core::OperationId op) {
     if (!op) return false;
     const auto attributes = graph.opAttrRange(op);
     return std::any_of(attributes.begin(), attributes.end(),
                        [](const auto entry) { return isAttribute(entry.key()); });
 }
 
-Attributes read(const grh::Graph& graph, grh::OperationId op) {
+Attributes read(const core::Graph& graph, core::OperationId op) {
     Attributes result;
     result.members = attr<std::vector<std::string>>(graph, op, kMembers);
     result.origins = attr<std::vector<std::string>>(graph, op, kOrigins);
@@ -305,10 +288,7 @@ Attributes normalize(Attributes attributes) {
     return attributes;
 }
 
-void write(grh::Graph& graph, grh::OperationId op, Attributes attributes) {
-    if (const auto schema = graph.metadata(kSchema);
-        schema && (!std::holds_alternative<int64_t>(*schema) || std::get<int64_t>(*schema) != kSchemaRevision))
-        throw std::invalid_argument("unsupported firrtl.nodeSchema; re-ingest for soft-node-v2");
+void write(core::Graph& graph, core::OperationId op, Attributes attributes) {
     attributes = normalize(std::move(attributes));
     if (attributes.members.size() > kMaxAssociations || attributes.roots.size() > kMaxAssociations ||
         attributes.origins.size() > kMaxAssociations) {
@@ -327,55 +307,35 @@ void write(grh::Graph& graph, grh::OperationId op, Attributes attributes) {
             throw std::invalid_argument("node root result index out of range");
         roots.push_back(std::move(root.key)); indices.push_back(root.result);
     }
-    const bool hasAttributes = !attributes.members.empty() || !attributes.roots.empty() || !attributes.origins.empty();
     const auto put = [&](std::string_view name, auto& value) {
         if (value.empty()) graph.eraseAttr(op, name);
         else graph.setAttr(op, name, std::move(value));
     };
     put(kMembers, attributes.members); put(kOrigins, attributes.origins);
     put(kRoots, roots); put(kRootResults, indices);
-    if (hasAttributes) graph.setMetadata(kSchema, kSchemaRevision);
 }
 
-namespace {
-void writeSingleCanonicalImpl(grh::Graph& graph, grh::OperationId op,
-                              std::string_view canonicalKey, bool root,
-                              int64_t rootResult) {
-    if (canonicalKey.empty()) throw std::invalid_argument("FIRRTL node identity requires a canonical key");
-
-    if (const auto schema = graph.metadata(kSchema);
-        schema && (!std::holds_alternative<int64_t>(*schema) || std::get<int64_t>(*schema) != kSchemaRevision))
-        throw std::invalid_argument("unsupported firrtl.nodeSchema; re-ingest for soft-node-v2");
-    if (root && (rootResult < 0 || static_cast<uint64_t>(rootResult) >= graph.opResults(op).size()))
-        throw std::invalid_argument("node root result index out of range");
-    graph.setCanonicalNodeAttrs(op, canonicalKey, root, rootResult);
-
-    graph.setMetadata(kSchema, kSchemaRevision);
-}
-} // namespace
-
-void writeSingleCanonical(grh::Graph& graph, grh::OperationId op,
-                          std::string_view canonicalKey, bool root,
-                          int64_t rootResult) {
-    writeSingleCanonicalImpl(graph, op, canonicalKey, root, rootResult);
-}
-
-void writeSingleCanonicalReady(grh::Graph& graph, grh::OperationId op,
-                               std::string_view canonicalKey, bool root,
-                               int64_t rootResult) {
+void writeSingleCanonical(core::Graph& graph, core::OperationId op,
+                          std::string_view canonicalKey, bool root, int64_t rootResult) {
     if (canonicalKey.empty()) throw std::invalid_argument("FIRRTL node identity requires a canonical key");
     if (root && (rootResult < 0 || static_cast<uint64_t>(rootResult) >= graph.opResults(op).size()))
         throw std::invalid_argument("node root result index out of range");
-    graph.setCanonicalNodeAttrs(op, canonicalKey, root, rootResult);
+    graph.setSingletonStringListAttr(op, kMembers, canonicalKey);
+    graph.setSingletonStringListAttr(op, kOrigins, canonicalKey);
+    if (root) {
+        graph.setSingletonIntListAttr(op, kRootResults, rootResult);
+        graph.setSingletonStringListAttr(op, kRoots, canonicalKey);
+    } else {
+        graph.eraseAttr(op, kRoots);
+        graph.eraseAttr(op, kRootResults);
+    }
 }
 
-void copyMembers(grh::Graph& graph, grh::OperationId from, grh::OperationId to) {
+void copyMembers(core::Graph& graph, core::OperationId from, core::OperationId to) {
     if (from == to || !annotated(graph, from)) return;
     auto attributes = read(graph, from);
     attributes.roots.clear();
     write(graph, to, std::move(attributes));
-    if (const auto clone = graph.opAttrRange(from).find("grhsim.nodeClone"))
-        graph.setAttrView(to, "grhsim.nodeClone", clone->value());
 }
 
 Attributes remapResults(Attributes attributes, std::span<const int64_t> oldToNew) {
@@ -391,21 +351,21 @@ Attributes remapResults(Attributes attributes, std::span<const int64_t> oldToNew
 QualificationContext::QualificationContext(std::span<const std::string> instancePath)
     : instancePath_(instancePath.begin(), instancePath.end()) {}
 
-void qualify(grh::Graph& graph, grh::OperationId op, std::span<const std::string> instancePath) {
+void qualify(core::Graph& graph, core::OperationId op, std::span<const std::string> instancePath) {
     if (!annotated(graph, op)) return;
     QualificationContext context(instancePath);
     copyQualified(graph, op, graph, op, context);
 }
 
-void qualify(grh::Graph& graph, grh::OperationId op, QualificationContext& context) {
+void qualify(core::Graph& graph, core::OperationId op, QualificationContext& context) {
     copyQualified(graph, op, graph, op, context);
 }
 
-void copyQualified(const grh::Graph& source, grh::OperationId from,
-                   grh::Graph& target, grh::OperationId to, QualificationContext& context) {
+void copyQualified(const core::Graph& source, core::OperationId from,
+                   core::Graph& target, core::OperationId to, QualificationContext& context) {
     if (!annotated(source, from)) return;
-    const auto strings = [&](std::string_view name) -> grh::StringListView {
-        return borrowedAttr<std::vector<std::string>>(source, from, name).value_or(grh::StringListView{});
+    const auto strings = [&](std::string_view name) -> core::StringListView {
+        return borrowedAttr<std::vector<std::string>>(source, from, name).value_or(core::StringListView{});
     };
     // Match read()'s type-check and length-error order before parsing keys.
     const auto members = strings(kMembers), origins = strings(kOrigins), roots = strings(kRoots);
@@ -449,8 +409,8 @@ Attributes unite(Attributes target, const Attributes& source, MergeReason) {
     return normalize(std::move(target));
 }
 
-void mergeEquivalentOperations(grh::Graph& graph, grh::OperationId target,
-                              grh::OperationId source, std::span<const int64_t> resultMap) {
+void mergeEquivalentOperations(core::Graph& graph, core::OperationId target,
+                              core::OperationId source, std::span<const int64_t> resultMap) {
     if (target == source) return;
     graph.mergeOpSemanticIds(target, source);
     const auto sourceResults = graph.opResults(source);
@@ -465,11 +425,9 @@ void mergeEquivalentOperations(grh::Graph& graph, grh::OperationId target,
     write(graph, source, std::move(remaining));
 }
 
-void mergeCseOperations(grh::Graph& graph, grh::OperationId target, grh::OperationId source) {
+void mergeCseOperations(core::Graph& graph, core::OperationId target, core::OperationId source) {
     if (target == source) return;
     if (!annotated(graph, source) && !annotated(graph, target)) return;
-    if (!sameScope(graph, target, source))
-        throw std::invalid_argument("primitive CSE would cross an execution owner");
     if (graph.opResults(target).size() != graph.opResults(source).size())
         throw std::invalid_argument("CSE result count mismatch");
     // FIRRTL node metadata and SemanticTree IDs describe the same surviving
@@ -480,27 +438,17 @@ void mergeCseOperations(grh::Graph& graph, grh::OperationId target, grh::Operati
     const auto sourceResults = graph.opResults(source);
     for (std::size_t i = 0; i < targetResults.size(); ++i)
         graph.mergeValueSemanticIds(targetResults[i], sourceResults[i]);
-    const auto reason = finalLeaf(owner(graph, target)) || (literal(graph, target) && literal(graph, source))
-        ? MergeReason::ExecutionLeaf : MergeReason::SameComputation;
-    write(graph, target, unite(read(graph, target), read(graph, source), reason));
+    write(graph, target, unite(read(graph, target), read(graph, source), MergeReason::SameComputation));
     auto remaining = read(graph, source);
     remaining.roots.clear();
     write(graph, source, std::move(remaining));
 }
 
-std::string cseScope(const grh::Graph&, grh::OperationId) { return {}; }
-
-bool sameScope(const grh::Graph& graph, grh::OperationId left, grh::OperationId right) {
-    return left && right && sameOwner(graph, left, right);
+bool mayInline(const core::Graph& graph, core::OperationId consumer, core::OperationId producer) {
+    return producer && (consumer || literal(graph, producer));
 }
 
-bool mayInline(const grh::Graph& graph, grh::OperationId consumer, grh::OperationId producer) {
-    return producer && (literal(graph, producer) || sameScope(graph, consumer, producer));
-}
-
-bool rootCarrier(const grh::Graph&, grh::OperationId) { return false; }
-
-grh::ValueId redirectRoots(grh::Graph& graph, grh::ValueId from, grh::ValueId to) {
+core::ValueId redirectRoots(core::Graph& graph, core::ValueId from, core::ValueId to) {
     const auto source = graph.valueDef(from);
     if (!source || from == to || !annotated(graph, source)) return to;
     auto original = read(graph, source);
@@ -531,19 +479,19 @@ grh::ValueId redirectRoots(grh::Graph& graph, grh::ValueId from, grh::ValueId to
 
 namespace {
 struct AttributeView {
-    grh::StringListView members, origins, roots;
+    core::StringListView members, origins, roots;
     std::span<const int64_t> indices;
 };
 
 template <typename T>
-grh::AttrValueView::Borrowed<std::vector<T>> arrayView(const std::optional<grh::AttrValueView>& attribute, std::string_view name) {
+core::AttrValueView::Borrowed<std::vector<T>> arrayView(const std::optional<core::AttrValueView>& attribute, std::string_view name) {
     if (!attribute) return {};
     if (const auto values = attribute->get<std::vector<T>>()) return *values;
     throw std::invalid_argument("wrong node attribute type: " + std::string(name));
 }
 
-std::optional<AttributeView> attributeView(const grh::Graph& graph, grh::OperationId op, bool schema) {
-    std::optional<grh::AttrValueView> members, origins, roots, indices;
+std::optional<AttributeView> attributeView(const core::Graph& graph, core::OperationId op) {
+    std::optional<core::AttrValueView> members, origins, roots, indices;
     std::string_view unknown;
     bool annotated = false;
     for (const auto entry : graph.opAttrRange(op)) if (isAttribute(entry.key())) {
@@ -555,7 +503,6 @@ std::optional<AttributeView> attributeView(const grh::Graph& graph, grh::Operati
         else if (unknown.empty()) unknown = entry.key();
     }
     if (!annotated) return std::nullopt;
-    if (!schema) throw std::invalid_argument("node attributes require firrtl.nodeSchema=2");
     if (!unknown.empty()) throw std::invalid_argument("unknown node attribute: " + std::string(unknown));
     if (bool(roots) != bool(indices)) throw std::invalid_argument("node roots/rootResults must be paired");
     AttributeView result;
@@ -598,7 +545,7 @@ private:
             throw;
         }
     }
-    bool keys(grh::StringListView keys) {
+    bool keys(core::StringListView keys) {
         const bool normalized = std::adjacent_find(keys.begin(), keys.end(),
             [](const auto& left, const auto& right) { return left >= right; }) == keys.end();
         if (normalized) {
@@ -616,15 +563,12 @@ private:
 };
 
 template <typename Attributes, typename Root>
-std::vector<std::string> scanAttributes(const grh::Graph& graph, Attributes attributes, Root root) {
+std::vector<std::string> scanAttributes(const core::Graph& graph, Attributes attributes, Root root) {
     std::vector<std::string> errors;
-    const auto schema = graph.metadata(kSchema);
-    if (schema && (!std::holds_alternative<int64_t>(*schema) || std::get<int64_t>(*schema) != kSchemaRevision))
-        errors.push_back("unsupported firrtl.nodeSchema; re-ingest for soft-node-v2");
     AttributeValidation validation;
     for (const auto op : graph.operations()) {
         try {
-            const auto view = attributeView(graph, op, schema.has_value());
+            const auto view = attributeView(graph, op);
             if (!view) continue;
             validation.validate(*view);
             attributes(op, *view);
@@ -643,15 +587,15 @@ std::vector<std::string> scanAttributes(const grh::Graph& graph, Attributes attr
 }
 }
 
-Inspection inspect(const grh::Graph& graph) {
+Inspection inspect(const core::Graph& graph) {
     Inspection result;
     std::map<std::string, NodeRecord> records;
-    result.errors = scanAttributes(graph, [&](grh::OperationId op, const AttributeView& attributes) {
+    result.errors = scanAttributes(graph, [&](core::OperationId op, const AttributeView& attributes) {
         if (attributes.members.empty() && !literal(graph, op)) result.isolatedFragments.push_back(op);
         for (const auto& member : attributes.members) {
             auto& record = records[std::string(member)]; record.key = member; record.members.push_back(op);
         }
-    }, [&](grh::OperationId op, std::string_view key, int64_t index, grh::ValueId value) {
+    }, [&](core::OperationId op, std::string_view key, int64_t index, core::ValueId value) {
         auto& record = records[std::string(key)]; record.key = key;
         record.roots.push_back({op, index, value});
     });
@@ -663,15 +607,15 @@ Inspection inspect(const grh::Graph& graph) {
     return result;
 }
 
-std::vector<std::string> scanAttributeErrors(const grh::Graph& graph) {
+std::vector<std::string> scanAttributeErrors(const core::Graph& graph) {
     // Keep this path deliberately free of the inspection census.  The two
     // callbacks are no-ops, so scanAttributes only validates each annotated
     // operation and records diagnostics in source order.
-    return scanAttributes(graph, [](grh::OperationId, const AttributeView&) {},
-        [](grh::OperationId, std::string_view, int64_t, grh::ValueId) {});
+    return scanAttributes(graph, [](core::OperationId, const AttributeView&) {},
+        [](core::OperationId, std::string_view, int64_t, core::ValueId) {});
 }
 
-std::vector<std::string> scanAttributeErrors(const grh::Graph& graph, ValidationCache& cache) {
+std::vector<std::string> scanAttributeErrors(const core::Graph& graph, ValidationCache& cache) {
     const auto instance = graph.owner().instanceId();
     const auto revision = graph.owner().revision();
     const auto id = graph.id();
@@ -692,54 +636,45 @@ std::vector<std::string> scanAttributeErrors(const grh::Graph& graph, Validation
     return entry.errors;
 }
 
-void requireValid(const grh::Graph& graph) {
-    const auto errors = scanAttributes(graph, [](grh::OperationId, const AttributeView&) {},
-        [](grh::OperationId, std::string_view, int64_t, grh::ValueId) {});
+void requireValid(const core::Graph& graph) {
+    const auto errors = scanAttributes(graph, [](core::OperationId, const AttributeView&) {},
+        [](core::OperationId, std::string_view, int64_t, core::ValueId) {});
     if (!errors.empty()) throw std::invalid_argument("FIRRTL node attributes: " + errors.front());
 }
 
-void requireValid(const grh::Graph& graph, ValidationCache& cache) {
+void requireValid(const core::Graph& graph, ValidationCache& cache) {
     const auto errors = scanAttributeErrors(graph, cache);
     if (!errors.empty()) throw std::invalid_argument("FIRRTL node attributes: " + errors.front());
 }
 
 namespace {
-const grh::AttributeValue* metadataValue(const grh::Graph& graph, std::string_view name) {
+const core::AttributeValue* metadataValue(const core::Graph& graph, std::string_view name) {
     for (const auto& entry : graph.metadata()) if (entry.key == name) return &entry.value;
     return nullptr;
 }
-std::span<const std::string> metadataKeyView(const grh::Graph& graph, std::string_view name) {
+std::span<const std::string> metadataKeyView(const core::Graph& graph, std::string_view name) {
     const auto* value = metadataValue(graph, name);
     if (!value) return {};
     const auto* keys = std::get_if<std::vector<std::string>>(value);
     if (!keys) throw std::invalid_argument("wrong FIRRTL inventory metadata type");
     return *keys;
 }
-std::vector<std::string> metadataKeys(const grh::Graph& graph, std::string_view name) {
+std::vector<std::string> metadataKeys(const core::Graph& graph, std::string_view name) {
     const auto keys = metadataKeyView(graph, name);
     return {keys.begin(), keys.end()};
 }
 }
 
-void establishPolicy(grh::Graph& graph) {
+void establishInventory(core::Graph& graph) {
     std::vector<std::string> keys;
     for (const auto& record : inspect(graph).nodes) keys.push_back(record.key);
-    graph.setMetadata(kScopePolicy, std::string(kScopeRevision));
     graph.setMetadata(kInventory, std::move(keys));
 }
 
-void requirePolicy(const grh::Graph& graph) {
-    const auto* policy = metadataValue(graph, kScopePolicy);
-    if (!metadataValue(graph, kSchema) && !policy) return;
-    const auto* revision = policy ? std::get_if<std::string>(policy) : nullptr;
-    if (!revision || *revision != kScopeRevision || !metadataValue(graph, kInventory))
-        throw std::invalid_argument("FIRRTL soft-node-v2 policy is missing/incompatible; re-ingest the source");
-}
+DeadRootBatch::DeadRootBatch(core::Graph& graph)
+    : graph_(graph), enabled_(metadataValue(graph, kInventory) != nullptr) {}
 
-DeadRootBatch::DeadRootBatch(grh::Graph& graph)
-    : graph_(graph), enabled_(graph.metadata(kScopePolicy).has_value()) {}
-
-void DeadRootBatch::record(grh::OperationId op) {
+void DeadRootBatch::record(core::OperationId op) {
     if (!enabled_) return;
     // Dead-root recording is a hot path during broad cone sweeps. Borrow the
     // roots attribute directly instead of materializing members/origins and
@@ -763,17 +698,15 @@ void DeadRootBatch::flush() {
     pending_.clear();
 }
 
-void recordDead(grh::Graph& graph, grh::OperationId op) {
+void recordDead(core::Graph& graph, core::OperationId op) {
     DeadRootBatch batch(graph); batch.record(op); batch.flush();
 }
 
-InventoryImportBatch::InventoryImportBatch(grh::Graph& target) : target_(target) {}
+InventoryImportBatch::InventoryImportBatch(core::Graph& target) : target_(target) {}
 
-void InventoryImportBatch::record(const grh::Graph& source,
+void InventoryImportBatch::record(const core::Graph& source,
                                   std::span<const std::string> instancePath) {
-    if (!metadataValue(source, kScopePolicy)) return;
-    requirePolicy(source);
-    if (metadataValue(target_, kScopePolicy)) requirePolicy(target_);
+    if (!metadataValue(source, kInventory)) return;
     const auto append = [&](std::string_view name, std::vector<std::string>& pending) {
         (void)metadataKeyView(target_, name);
         for (const auto& encoded : metadataKeyView(source, name)) {
@@ -783,12 +716,10 @@ void InventoryImportBatch::record(const grh::Graph& source,
         }
     };
     append(kInventory, inventory_); append(kEliminated, eliminated_);
-    // Keep the policy structurally valid while imports remain private. No
-    // metadata is added when every source lacks the FIRRTL policy.
+    // Enable retention before publishing the imported keys in flush().
     if (!metadataValue(target_, kInventory)) target_.setMetadata(kInventory, std::vector<std::string>{});
     if (!eliminated_.empty() && !metadataValue(target_, kEliminated))
         target_.setMetadata(kEliminated, std::vector<std::string>{});
-    if (!metadataValue(target_, kScopePolicy)) target_.setMetadata(kScopePolicy, std::string(kScopeRevision));
     pendingImport_ = true;
 }
 
@@ -806,21 +737,22 @@ void InventoryImportBatch::flush() {
     pendingImport_ = false;
 }
 
-void importInventory(const grh::Graph& source, grh::Graph& target,
+void importInventory(const core::Graph& source, core::Graph& target,
                      std::span<const std::string> instancePath) {
     InventoryImportBatch batch(target); batch.record(source, instancePath); batch.flush();
 }
 
-std::optional<grh::AttributeValue> retentionCensus(const grh::Graph& graph) {
-    if (!graph.metadata(kScopePolicy)) return {};
-    requirePolicy(graph);
+std::optional<core::AttributeValue> retentionCensus(const core::Graph& graph) {
+    if (!metadataValue(graph, kInventory)) return {};
+    const auto inventory = metadataKeyView(graph, kInventory);
+    const auto eliminated = metadataKeyView(graph, kEliminated);
     enum Flags : unsigned { Member = 1, Root = 2, Constant = 4, Alias = 8, Shared = 16 };
     struct RetainedKey { std::string_view text; unsigned flags = 0; };
     // Attribute strings share the graph pool, so aggregate each occurrence by
     // its existing identity. These views never survive this retention scan.
     slang::flat_hash_map<const char*, RetainedKey, std::hash<const char*>> keys;
     std::size_t references = 0, bytes = 0, roots = 0, isolated = 0;
-    const auto errors = scanAttributes(graph, [&](grh::OperationId op, const AttributeView& attributes) {
+    const auto errors = scanAttributes(graph, [&](core::OperationId op, const AttributeView& attributes) {
         if (attributes.members.empty() && !literal(graph, op)) ++isolated;
         const auto add = [&](std::string_view key) -> unsigned& {
             ++references; bytes += key.size();
@@ -829,18 +761,16 @@ std::optional<grh::AttributeValue> retentionCensus(const grh::Graph& graph) {
         for (const auto& key : attributes.members) add(key) |= Member;
         for (const auto& key : attributes.origins) add(key);
         const auto args = graph.opOperands(op);
-        const bool alias = graph.opKind(op) == grh::OperationKind::kAssign && args.size() == 1;
+        const bool alias = graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::assign && args.size() == 1;
         const bool constant = literal(graph, alias ? graph.valueDef(args[0]) : op);
         for (const auto& key : attributes.roots)
             add(key) |= Root | (alias ? Alias : 0) | (constant ? Constant : 0) |
                 (attributes.roots.size() > 1 ? Shared : 0);
         roots += attributes.roots.size();
-    }, [](grh::OperationId, std::string_view, int64_t, grh::ValueId) {});
+    }, [](core::OperationId, std::string_view, int64_t, core::ValueId) {});
     if (!errors.empty()) throw std::invalid_argument(errors.front());
-    const auto eliminated = metadataKeyView(graph, kEliminated);
     const slang::flat_hash_set<std::string_view, std::hash<std::string_view>> dead(
         eliminated.begin(), eliminated.end());
-    const auto inventory = metadataKeyView(graph, kInventory);
     std::size_t missing = 0, removed = 0, uniqueBytes = 0, available = 0, constants = 0, aliases = 0, shared = 0, fragments = 0;
     for (const auto& [identity, key] : keys) {
         uniqueBytes += key.text.size();
@@ -858,7 +788,7 @@ std::optional<grh::AttributeValue> retentionCensus(const grh::Graph& graph) {
         if (dead.contains(key)) ++removed;
         else ++missing;
     }
-    grh::AttributeValue census = std::vector<std::string>{"v2",
+    core::AttributeValue census = std::vector<std::string>{
         "source-nodes=" + std::to_string(inventory.size()), "available=" + std::to_string(available),
         "roots=" + std::to_string(roots), "dead=" + std::to_string(removed),
         "constant=" + std::to_string(constants), "alias=" + std::to_string(aliases),
@@ -869,7 +799,7 @@ std::optional<grh::AttributeValue> retentionCensus(const grh::Graph& graph) {
     return census;
 }
 
-void recordRetention(grh::Graph& graph) {
+void recordRetention(core::Graph& graph) {
     auto census = retentionCensus(graph);
     if (!census) return;
     const auto* previous = metadataValue(graph, "firrtl.nodeRetention");
@@ -877,7 +807,12 @@ void recordRetention(grh::Graph& graph) {
         graph.setMetadata("firrtl.nodeRetention", std::move(*census));
 }
 
-std::string Inspection::report(const grh::Graph& graph) const {
+void configureRetention(core::PassManagerOptions& options) {
+    options.stageMetadataKey = "firrtl.nodeRetention";
+    options.collectStageMetadata = retentionCensus;
+}
+
+std::string Inspection::report(const core::Graph& graph) const {
     std::ostringstream out;
     out << "nodes=" << nodes.size() << " isolated_fragments=" << isolatedFragments.size()
         << " errors=" << errors.size() << '\n';

@@ -315,12 +315,12 @@ private:
 };
 
 ModuleSignature lowerModule(const Source& source, const ModuleBody& body,
-                            grh::Design& design, const FirrtlOptions& options,
+                            core::Design& design, const FirrtlOptions& options,
                             const std::map<std::string, ModuleSignature>* interfaces = nullptr);
 ModuleSignature lowerModule(const Source& source, const ModuleBody& body,
-                            grh::Graph& graph, const FirrtlOptions& options,
+                            core::Graph& graph, const FirrtlOptions& options,
                             const std::map<std::string, ModuleSignature>* interfaces = nullptr);
-ModuleSignature lowerModule(Semantics& semantics, grh::Graph& graph,
+ModuleSignature lowerModule(Semantics& semantics, core::Graph& graph,
                             const FirrtlOptions& options);
 
 } // namespace wolvrix::lib::ingest::firrtl::detail

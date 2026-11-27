@@ -261,7 +261,7 @@ namespace wolvrix::app::pybind
         }
 
         bool ok = false;
-        const wolvrix::lib::LogLevel logLevel = parseLogLevel(logLevelText, ok);
+        const wolvrix::lib::core::LogLevel logLevel = parseLogLevel(logLevelText, ok);
         if (!ok)
         {
             PyErr_SetString(PyExc_ValueError, "unknown log_level");
@@ -275,7 +275,7 @@ namespace wolvrix::app::pybind
         }
         request.slangArgs = std::move(slangArgs);
         request.logLevel = logLevel;
-        request.logSink = [](const wolvrix::lib::LogEvent &event) {
+        request.logSink = [](const wolvrix::lib::core::LogEvent &event) {
             std::string message;
             if (!event.tag.empty())
             {

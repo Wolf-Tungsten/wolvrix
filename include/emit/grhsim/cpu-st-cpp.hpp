@@ -6,14 +6,14 @@
 namespace wolvrix::lib::emit {
 
 // Consumes the ordinary GRH design and the current session's SinkSchedule.
-class GrhSimCpuStCpp final : public Emit {
+class GrhSimCpuStCpp final : public core::Emit {
 public:
-    using Emit::Emit;
+    using core::Emit::Emit;
     static constexpr std::string_view id = "grhsim-cpu-st-cpp";
 private:
-    EmitResult emitImpl(const grh::Design& design,
-                        std::span<const grh::Graph* const> tops,
-                        const EmitOptions& options) override;
+    core::EmitResult emitImpl(const core::Design& design,
+                        std::span<const core::Graph* const> tops,
+                        const core::EmitOptions& options) override;
 };
 
 }

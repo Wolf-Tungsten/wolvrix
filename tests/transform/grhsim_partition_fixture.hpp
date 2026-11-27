@@ -2,6 +2,9 @@
 #define WOLVRIX_TEST_GRHSIM_PARTITION_FIXTURE_HPP
 
 #include "core/store.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
+#include "transform/pass_factory.hpp"
 #include "transform/grhsim/grh-to-grhsim.hpp"
 #include "transform/grhsim/partition-nonsink.hpp"
 #include "transform/grhsim/partition-sink.hpp"
@@ -18,10 +21,9 @@
 #include <set>
 
 namespace partition_test {
-namespace grh = wolvrix::lib::grh;
 namespace tx = wolvrix::lib::transform;
 namespace sim = tx::grhsim;
-using grh::OperationKind;
+using ::wolvrix::lib::core::OperationKind;
 using Owner = std::vector<std::string>;
 
 inline void require(bool condition, std::string_view message) {
@@ -32,8 +34,8 @@ inline void rejects(const std::function<void()>& action, std::string_view messag
     try { action(); } catch (const std::exception&) { rejected = true; }
     require(rejected, message);
 }
-inline std::string json(const grh::Design& design) {
-    wolvrix::lib::store::StoreJson store;
+inline std::string json(const ::wolvrix::lib::core::Design& design) {
+    wolvrix::lib::core::StoreJson store;
     const auto result = store.storeToString(design);
     require(result.has_value(), "Could not store checkpoint"); return *result;
 }
@@ -42,22 +44,22 @@ inline std::filesystem::path artifact(std::string_view name) {
     std::filesystem::create_directories(root);
     return root / name;
 }
-inline void checkpoint(const grh::Design& design, std::string_view name) {
+inline void checkpoint(const ::wolvrix::lib::core::Design& design, std::string_view name) {
     std::ofstream output(artifact(std::string(name) + ".json"));
     output.exceptions(std::ios::badbit | std::ios::failbit);
     output << json(design);
 }
-inline Owner owner(const grh::Graph& graph, grh::OperationId op) {
-    return sim::attribute<Owner>(graph, op, sim::kPartition).value_or(Owner{});
+inline Owner owner(const ::wolvrix::lib::core::Graph& graph, ::wolvrix::lib::core::OperationId op) {
+    return ::wolvrix::lib::core::readAttribute<Owner>(graph, op, sim::kPartition).value_or(Owner{});
 }
-inline bool run(grh::Design& design, std::string_view name, tx::SessionStore& session,
+inline bool run(::wolvrix::lib::core::Design& design, std::string_view name, ::wolvrix::lib::core::SessionStore& session,
                  std::initializer_list<std::string_view> args = {}, bool expected = true) {
-    tx::PassManagerOptions options; options.session = &session;
-    tx::PassManager manager(options); std::string error;
+    ::wolvrix::lib::core::PassManagerOptions options; options.session = &session;
+    ::wolvrix::lib::core::PassManager manager(options); std::string error;
     auto pass = tx::makePass(name, std::span(args.begin(), args.size()), error);
     require(bool(pass), "Factory rejected " + std::string(name) + ": " + error);
     manager.addPass(std::move(pass)); manager.addPass(std::make_unique<tx::GrhVerifyPass>());
-    tx::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     const auto status = manager.run(design, diagnostics);
     if (expected && !status.success) {
         std::string text;
@@ -68,38 +70,39 @@ inline bool run(grh::Design& design, std::string_view name, tx::SessionStore& se
 }
 
 struct Fixture {
-    grh::Design design;
-    grh::Graph& graph;
-    tx::SessionStore session;
+    ::wolvrix::lib::core::Design design;
+    ::wolvrix::lib::core::Graph& graph;
+    ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
+    ::wolvrix::lib::core::SessionStore session;
     Fixture() : graph(design.createGraph("top")) { design.markAsTop("top"); }
-    static grh::LogicalType type(int32_t width, std::vector<int64_t> shape = {}) {
-        return {grh::ValueType::Logic, width, false, grh::LogicDomain::TwoState, std::move(shape)};
+    static ::wolvrix::lib::core::LogicalType type(int32_t width, std::vector<int64_t> shape = {}) {
+        return {::wolvrix::lib::core::ValueType::Logic, width, false, ::wolvrix::lib::core::LogicDomain::TwoState, std::move(shape)};
     }
-    grh::ValueId input(std::string_view name, int32_t width = 1) {
+    ::wolvrix::lib::core::ValueId input(std::string_view name, int32_t width = 1) {
         const auto value = graph.createValue(graph.internSymbol(name), type(width)); graph.bindInputPort(name, value); return value;
     }
-    grh::ValueId constant(int32_t width, std::string text, std::vector<int64_t> shape = {}) {
-        const auto value = compute(OperationKind::kConstant, type(width, std::move(shape)), {});
+    ::wolvrix::lib::core::ValueId constant(int32_t width, std::string text, std::vector<int64_t> shape = {}) {
+        const auto value = compute(::wolvrix::lib::dialect::grh::op::constant, type(width, std::move(shape)), {});
         graph.setAttr(graph.valueDef(value), "constValue", std::move(text)); return value;
     }
-    grh::ValueId compute(OperationKind kind, const grh::LogicalType& type, std::initializer_list<grh::ValueId> args) {
+    ::wolvrix::lib::core::ValueId compute(OperationKind kind, const ::wolvrix::lib::core::LogicalType& type, std::initializer_list<::wolvrix::lib::core::ValueId> args) {
         const auto op = graph.createOperation(kind);
         const auto value = graph.createValue(type);
         for (const auto input : args) graph.addOperand(op, input);
         graph.addResult(op, value); return value;
     }
-    grh::OperationId state(std::string_view name, int32_t width, std::vector<int64_t> shape = {}) {
-        const auto op = graph.createOperation(OperationKind::kRegister, graph.internSymbol(name));
-        grh::setStateLogicalType(graph, op, type(width, std::move(shape)));
-        grh::setStateInitSpec(graph, op, {{grh::InitKind::Constant, "0"}});
+    ::wolvrix::lib::core::OperationId state(std::string_view name, int32_t width, std::vector<int64_t> shape = {}) {
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol(name));
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, op, type(width, std::move(shape)));
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, op, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "0"}});
         graph.addDeclaredSymbol(graph.operationSymbol(op));
         graph.setAttr(op, "originModules", std::vector<std::string>{"top$state"}); return op;
     }
-    grh::ValueId read(grh::OperationId state, std::initializer_list<grh::ValueId> indices = {}) {
-        auto logical = grh::stateLogicalType(graph, state);
-        const bool latch = graph.opKind(state) == OperationKind::kLatch;
-        const auto op = graph.createOperation(latch ? OperationKind::kLatchReadPort :
-            indices.size() ? OperationKind::kRegisterReadArrayPort : OperationKind::kRegisterReadPort);
+    ::wolvrix::lib::core::ValueId read(::wolvrix::lib::core::OperationId state, std::initializer_list<::wolvrix::lib::core::ValueId> indices = {}) {
+        auto logical = ::wolvrix::lib::dialect::grh::stateLogicalType(graph, state);
+        const bool latch = graph.opKind(state) == ::wolvrix::lib::dialect::grh::op::latch;
+        const auto op = graph.createOperation(latch ? ::wolvrix::lib::dialect::grh::op::latchReadPort :
+            indices.size() ? ::wolvrix::lib::dialect::grh::op::registerReadArrayPort : ::wolvrix::lib::dialect::grh::op::registerReadPort);
         for (const auto value : indices) graph.addOperand(op, value);
         for (std::size_t i = 0; i < indices.size(); ++i) logical.width /= logical.shape[i];
         logical.shape.erase(logical.shape.begin(), logical.shape.begin() + indices.size());
@@ -107,32 +110,32 @@ struct Fixture {
         graph.setAttr(op, latch ? "latchSymbol" : "regSymbol", std::string(graph.symbolText(graph.operationSymbol(state))));
         graph.setAttr(op, "originModules", std::vector<std::string>{"top$read"}); return value;
     }
-    grh::OperationId write(OperationKind kind, grh::OperationId state, std::initializer_list<grh::ValueId> args,
+    ::wolvrix::lib::core::OperationId write(OperationKind kind, ::wolvrix::lib::core::OperationId state, std::initializer_list<::wolvrix::lib::core::ValueId> args,
                             std::vector<std::string> edges = {"posedge"}) {
         const auto op = graph.createOperation(kind);
         for (const auto value : args) graph.addOperand(op, value);
-        const bool latch = kind == OperationKind::kLatchWritePort;
+        const bool latch = kind == ::wolvrix::lib::dialect::grh::op::latchWritePort;
         const std::string symbol(graph.symbolText(graph.operationSymbol(state)));
         graph.setAttr(op, latch ? "latchSymbol" : "regSymbol", symbol);
-        graph.assignWriterOrder(op, symbol);
+        writerOrder.assign(graph, op, symbol);
         if (!latch) graph.setAttr(op, "eventEdge", std::move(edges));
         return op;
     }
-    grh::OperationId task(std::string name, std::initializer_list<grh::ValueId> args,
+    ::wolvrix::lib::core::OperationId task(std::string name, std::initializer_list<::wolvrix::lib::core::ValueId> args,
                            std::vector<std::string> edges = {}) {
-        const auto op = graph.createOperation(OperationKind::kSystemTask);
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::systemTask);
         for (const auto value : args) graph.addOperand(op, value);
         graph.setAttr(op, "name", std::move(name)); graph.setAttr(op, "eventEdge", std::move(edges)); return op;
     }
     void convert() {
         run(design, "common-expr", session);
-        run(design, "grh-to-grhsim", session);
+        run(design, "grhsim-dialect-translate", session);
     }
-    void split() { run(design, "grhsim-split-event-and-output", session); run(design, "grhsim-split-nonsink-and-sink", session); }
-    void partition() { run(design, "grhsim-partition-nonsink", session); run(design, "grhsim-partition-sink", session); }
+    void split() { run(design, "split-event-and-output", session); run(design, "split-nonsink-and-sink", session); }
+    void partition() { run(design, "partition-nonsink", session); run(design, "partition-sink", session); }
 };
 
-inline void compare(const grh::Design& reference, const grh::Design& candidate,
+inline void compare(const ::wolvrix::lib::core::Design& reference, const ::wolvrix::lib::core::Design& candidate,
                     const std::vector<std::string>& probes, const std::vector<std::map<std::string, uint64_t>>& inputs,
                     std::string_view label, const sim::SinkSchedule* schedule = nullptr) {
     grhsim_test::Oracle before(*reference.findGraph("top"), probes);
@@ -173,7 +176,7 @@ inline void compare(const grh::Design& reference, const grh::Design& candidate,
     }
 }
 
-inline std::size_t count(const grh::Graph& graph, OperationKind kind, const Owner& path = {}) {
+inline std::size_t count(const ::wolvrix::lib::core::Graph& graph, OperationKind kind, const Owner& path = {}) {
     std::size_t count = 0;
     for (const auto op : graph.operations()) if (graph.opKind(op) == kind && (path.empty() || owner(graph, op) == path)) ++count;
     return count;

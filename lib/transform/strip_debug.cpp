@@ -1,6 +1,9 @@
 #include "transform/strip_debug.hpp"
+#include "core/detail/rewrite_provenance.hpp"
+#include "dialect/grh/ops.hpp"
+#include "input_validation.hpp"
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -17,19 +20,19 @@ namespace wolvrix::lib::transform
 
     namespace
     {
-        using wolvrix::lib::grh::Graph;
-        using wolvrix::lib::grh::Operation;
-        using wolvrix::lib::grh::OperationId;
-        using wolvrix::lib::grh::OperationIdHash;
-        using wolvrix::lib::grh::OperationKind;
-        using wolvrix::lib::grh::Port;
-        using wolvrix::lib::grh::InoutPort;
-        using wolvrix::lib::grh::SymbolId;
-        using wolvrix::lib::grh::Value;
-        using wolvrix::lib::grh::ValueId;
-        using wolvrix::lib::grh::ValueIdHash;
-        using wolvrix::lib::grh::ValueType;
-        using wolvrix::lib::grh::SrcLoc;
+        using wolvrix::lib::core::Graph;
+        using wolvrix::lib::core::Operation;
+        using wolvrix::lib::core::OperationId;
+        using wolvrix::lib::core::OperationIdHash;
+        using wolvrix::lib::core::OperationKind;
+        using wolvrix::lib::core::Port;
+        using wolvrix::lib::core::InoutPort;
+        using wolvrix::lib::core::SymbolId;
+        using wolvrix::lib::core::Value;
+        using wolvrix::lib::core::ValueId;
+        using wolvrix::lib::core::ValueIdHash;
+        using wolvrix::lib::core::ValueType;
+        using wolvrix::lib::core::SrcLoc;
 
         struct ValueInfo
         {
@@ -131,10 +134,10 @@ namespace wolvrix::lib::transform
         {
             switch (kind)
             {
-            case OperationKind::kDpicCall:
-            case OperationKind::kSystemTask:
-            case OperationKind::kInstance:
-            case OperationKind::kBlackbox:
+            case ::wolvrix::lib::dialect::grh::op::dpicCall:
+            case ::wolvrix::lib::dialect::grh::op::systemTask:
+            case ::wolvrix::lib::dialect::grh::op::instance:
+            case ::wolvrix::lib::dialect::grh::op::blackbox:
                 return true;
             default:
                 return false;
@@ -190,7 +193,7 @@ namespace wolvrix::lib::transform
             }
         }
 
-        std::string uniqueGraphName(wolvrix::lib::grh::Design &design, std::string base)
+        std::string uniqueGraphName(wolvrix::lib::core::Design &design, std::string base)
         {
             std::string candidate = base;
             int suffix = 0;
@@ -291,10 +294,10 @@ namespace wolvrix::lib::transform
         OperationId addAssign(Graph &graph, ValueId src, ValueId dst)
         {
             SymbolId opSym = graph.makeInternalOpSym();
-            OperationId op = graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign, opSym);
+            OperationId op = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign, opSym);
             graph.addOperand(op, src);
             graph.addResult(op, dst);
-            graph.setOpSrcLoc(op, makeTransformSrcLoc("strip-debug", "bridge_assign"));
+            graph.setOpSrcLoc(op, core::detail::makeTransformSrcLoc("strip-debug", "bridge_assign"));
             return op;
         }
 
@@ -359,7 +362,7 @@ namespace wolvrix::lib::transform
                     continue;
                 }
                 const Operation op = graph.getOperation(opId);
-                if (op.kind() != OperationKind::kInstance)
+                if (op.kind() != ::wolvrix::lib::dialect::grh::op::instance)
                 {
                     continue;
                 }
@@ -377,7 +380,7 @@ namespace wolvrix::lib::transform
             return found;
         }
 
-        std::optional<std::string> resolveTargetGraphName(wolvrix::lib::grh::Design &design,
+        std::optional<std::string> resolveTargetGraphName(wolvrix::lib::core::Design &design,
                                                           std::string_view path,
                                                           std::string &error)
         {
@@ -437,14 +440,14 @@ namespace wolvrix::lib::transform
     }
 
     StripDebugPass::StripDebugPass(StripDebugOptions options)
-        : Pass("strip-debug", "strip-debug", "Split selected modules into *_debug_part and *_logic_part"),
+        : core::Pass("strip-debug", "strip-debug", "Split selected modules into *_debug_part and *_logic_part", detail::validateRtlInputWithoutSemanticPartitions),
           options_(std::move(options))
     {
     }
 
-    PassResult StripDebugPass::run()
+    core::PassResult StripDebugPass::run()
     {
-        PassResult result;
+        core::PassResult result;
         std::vector<std::string> targetNames;
         if (options_.path.empty())
         {
@@ -493,7 +496,7 @@ namespace wolvrix::lib::transform
                 {
                     plan.stripOps.push_back(opId);
                 }
-                if (op.kind() == OperationKind::kDpicCall)
+                if (op.kind() == ::wolvrix::lib::dialect::grh::op::dpicCall)
                 {
                     auto importSym = getAttrString(op, "targetImportSymbol");
                     if (importSym && !importSym->empty())
@@ -502,7 +505,7 @@ namespace wolvrix::lib::transform
                         if (importOpId.valid())
                         {
                             const Operation importOp = top->getOperation(importOpId);
-                            if (importOp.kind() == OperationKind::kDpicImport)
+                            if (importOp.kind() == ::wolvrix::lib::dialect::grh::op::dpicImport)
                             {
                                 if (plan.stripSet.insert(importOpId).second)
                                 {
@@ -512,7 +515,7 @@ namespace wolvrix::lib::transform
                         }
                         else
                         {
-                            warning(*top, "strip-debug: kDpicCall missing kDpicImport for symbol " + *importSym);
+                            warning(*top, "strip-debug: grh.dpicCall missing grh.dpicImport for symbol " + *importSym);
                         }
                     }
                 }
@@ -548,7 +551,7 @@ namespace wolvrix::lib::transform
                     if (defOp.valid())
                     {
                         const Operation def = top->getOperation(defOp);
-                        if (def.kind() == OperationKind::kConstant)
+                        if (def.kind() == ::wolvrix::lib::dialect::grh::op::constant)
                         {
                             if (plan.constSet.insert(defOp).second)
                             {
@@ -818,7 +821,7 @@ namespace wolvrix::lib::transform
                 std::string symText(op.symbolText());
                 SymbolId opSym = internSymbolOrUnique(topExt, symText);
                 std::string newSymText = std::string(topExt.symbolText(opSym));
-                if (op.kind() == OperationKind::kDpicImport && newSymText != symText)
+                if (op.kind() == ::wolvrix::lib::dialect::grh::op::dpicImport && newSymText != symText)
                 {
                     importSymbolRemap.emplace(symText, newSymText);
                 }
@@ -850,7 +853,7 @@ namespace wolvrix::lib::transform
                 for (const auto opId : topExt.operations())
                 {
                     const Operation op = topExt.getOperation(opId);
-                    if (op.kind() != OperationKind::kDpicCall)
+                    if (op.kind() != ::wolvrix::lib::dialect::grh::op::dpicCall)
                     {
                         continue;
                     }
@@ -1013,7 +1016,7 @@ namespace wolvrix::lib::transform
                 -> OperationId {
                 std::string opBase = std::string("inst_") + std::string(instanceBase);
                 SymbolId opSym = internUniqueSymbol(parent, opBase);
-                OperationId inst = parent.createOperation(OperationKind::kInstance, opSym);
+                OperationId inst = parent.createOperation(::wolvrix::lib::dialect::grh::op::instance, opSym);
                 parent.setAttr(inst, "moduleName", std::string(moduleName));
 
                 std::vector<std::string> inputNames;

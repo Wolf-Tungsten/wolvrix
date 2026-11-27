@@ -1,4 +1,6 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "transform/repcut.hpp"
 
@@ -11,6 +13,7 @@
 #include <vector>
 
 using namespace wolvrix::lib::transform;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -31,7 +34,7 @@ namespace
         return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
     }
 
-    wolvrix::lib::grh::ValueId makeValue(wolvrix::lib::grh::Graph &graph,
+    wolvrix::lib::core::ValueId makeValue(wolvrix::lib::core::Graph &graph,
                                          const std::string &name,
                                          int32_t width = 8,
                                          bool isSigned = false)
@@ -39,12 +42,12 @@ namespace
         return graph.createValue(graph.internSymbol(name), width, isSigned);
     }
 
-    wolvrix::lib::grh::OperationId makeBinaryOp(wolvrix::lib::grh::Graph &graph,
-                                                 wolvrix::lib::grh::OperationKind kind,
+    wolvrix::lib::core::OperationId makeBinaryOp(wolvrix::lib::core::Graph &graph,
+                                                 wolvrix::lib::core::OperationKind kind,
                                                  const std::string &name,
-                                                 wolvrix::lib::grh::ValueId lhs,
-                                                 wolvrix::lib::grh::ValueId rhs,
-                                                 wolvrix::lib::grh::ValueId out)
+                                                 wolvrix::lib::core::ValueId lhs,
+                                                 wolvrix::lib::core::ValueId rhs,
+                                                 wolvrix::lib::core::ValueId out)
     {
         const auto op = graph.createOperation(kind, graph.internSymbol(name));
         graph.addOperand(op, lhs);
@@ -53,9 +56,9 @@ namespace
         return op;
     }
 
-    void populateBasicRepcutDesign(wolvrix::lib::grh::Design &design, const std::string &topName)
+    void populateBasicRepcutDesign(wolvrix::lib::core::Design &design, const std::string &topName)
     {
-        wolvrix::lib::grh::Graph &graph = design.createGraph(topName);
+        wolvrix::lib::core::Graph &graph = design.createGraph(topName);
 
         const auto inA = makeValue(graph, "a");
         const auto inB = makeValue(graph, "b");
@@ -65,25 +68,25 @@ namespace
         graph.bindInputPort("en", en);
 
         const auto shared = makeValue(graph, "shared");
-        makeBinaryOp(graph, wolvrix::lib::grh::OperationKind::kAdd, "shared_add", inA, inB, shared);
+        makeBinaryOp(graph, ::wolvrix::lib::dialect::grh::op::add, "shared_add", inA, inB, shared);
 
         constexpr int kSinkCount = 6;
         for (int i = 0; i < kSinkCount; ++i)
         {
             const std::string suffix = std::to_string(i);
             const auto datav = makeValue(graph, "wr_data_" + suffix);
-            const auto kind = (i % 2 == 0) ? wolvrix::lib::grh::OperationKind::kAdd
-                                           : wolvrix::lib::grh::OperationKind::kSub;
+            const auto kind = (i % 2 == 0) ? ::wolvrix::lib::dialect::grh::op::add
+                                           : ::wolvrix::lib::dialect::grh::op::sub;
             const std::string dataOpName = (i % 2 == 0 ? "sink_add_" : "sink_sub_") + suffix;
             makeBinaryOp(graph, kind, dataOpName, shared, (i % 2 == 0) ? inA : inB, datav);
 
             const std::string latchName = "lat_" + suffix;
-            const auto latchDecl = graph.createOperation(wolvrix::lib::grh::OperationKind::kLatch,
+            const auto latchDecl = graph.createOperation(::wolvrix::lib::dialect::grh::op::latch,
                                                          graph.internSymbol(latchName));
             graph.setAttr(latchDecl, "width", static_cast<int64_t>(8));
             graph.setAttr(latchDecl, "isSigned", false);
 
-            const auto writeOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kLatchWritePort,
+            const auto writeOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::latchWritePort,
                                                        graph.internSymbol(latchName + "_wr"));
             graph.addOperand(writeOp, en);
             graph.addOperand(writeOp, datav);
@@ -137,7 +140,7 @@ namespace
         return false;
     }
 
-    std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation &op,
+    std::optional<std::string> getAttrString(const wolvrix::lib::core::Operation &op,
                                              std::string_view key)
     {
         auto attr = op.attr(key);
@@ -152,7 +155,7 @@ namespace
         return std::nullopt;
     }
 
-    wolvrix::lib::grh::OperationId findInstanceByName(const wolvrix::lib::grh::Graph &graph,
+    wolvrix::lib::core::OperationId findInstanceByName(const wolvrix::lib::core::Graph &graph,
                                                       std::string_view instanceName)
     {
         for (const auto opId : graph.operations())
@@ -162,7 +165,7 @@ namespace
                 continue;
             }
             const auto op = graph.getOperation(opId);
-            if (op.kind() != wolvrix::lib::grh::OperationKind::kInstance)
+            if (op.kind() != ::wolvrix::lib::dialect::grh::op::instance)
             {
                 continue;
             }
@@ -172,10 +175,10 @@ namespace
                 return opId;
             }
         }
-        return wolvrix::lib::grh::OperationId::invalid();
+        return wolvrix::lib::core::OperationId::invalid();
     }
 
-    bool hasGraphWithPrefix(wolvrix::lib::grh::Design &design, std::string_view prefix)
+    bool hasGraphWithPrefix(wolvrix::lib::core::Design &design, std::string_view prefix)
     {
         if (design.findGraph(std::string(prefix)) != nullptr)
         {
@@ -191,7 +194,7 @@ namespace
         return false;
     }
 
-    bool graphHasOpKind(const wolvrix::lib::grh::Graph &graph, wolvrix::lib::grh::OperationKind kind)
+    bool graphHasOpKind(const wolvrix::lib::core::Graph &graph, wolvrix::lib::core::OperationKind kind)
     {
         for (const auto opId : graph.operations())
         {
@@ -203,7 +206,7 @@ namespace
         return false;
     }
 
-    bool graphHasOpSymbol(const wolvrix::lib::grh::Graph &graph, std::string_view symbol)
+    bool graphHasOpSymbol(const wolvrix::lib::core::Graph &graph, std::string_view symbol)
     {
         for (const auto opId : graph.operations())
         {
@@ -220,9 +223,9 @@ namespace
         return false;
     }
 
-    wolvrix::lib::grh::Graph *findGraphWithPrefixAndOpKind(wolvrix::lib::grh::Design &design,
+    wolvrix::lib::core::Graph *findGraphWithPrefixAndOpKind(wolvrix::lib::core::Design &design,
                                                            std::string_view prefix,
-                                                           wolvrix::lib::grh::OperationKind kind)
+                                                           wolvrix::lib::core::OperationKind kind)
     {
         for (const auto &graphName : design.graphOrder())
         {
@@ -239,7 +242,7 @@ namespace
         return nullptr;
     }
 
-    wolvrix::lib::grh::Graph *findGraphWithPrefixAndOpSymbol(wolvrix::lib::grh::Design &design,
+    wolvrix::lib::core::Graph *findGraphWithPrefixAndOpSymbol(wolvrix::lib::core::Design &design,
                                                              std::string_view prefix,
                                                              std::string_view symbol)
     {
@@ -266,7 +269,7 @@ int main()
     std::cout << "[repcut-tests] mt-kahypar backend unavailable, skip test.\n";
     return 0;
 #else
-    wolvrix::lib::grh::Design design;
+    wolvrix::lib::core::Design design;
     populateBasicRepcutDesign(design, "top");
 
     const std::filesystem::path outDir = std::filesystem::path(WOLF_SV_TEST_ARTIFACT_DIR) / "repcut_test";
@@ -290,8 +293,8 @@ int main()
     options.keepIntermediateFiles = true;
     manager.addPass(std::make_unique<RepcutPass>(options));
 
-    wolvrix::lib::grh::Design deterministicDesign1;
-    wolvrix::lib::grh::Design deterministicDesign2;
+    wolvrix::lib::core::Design deterministicDesign1;
+    wolvrix::lib::core::Design deterministicDesign2;
     populateBasicRepcutDesign(deterministicDesign1, "top_repeat");
     populateBasicRepcutDesign(deterministicDesign2, "top_repeat");
 
@@ -313,13 +316,13 @@ int main()
     deterministicOptions.mtKaHyParThreads = 0;
     deterministicOptions.keepIntermediateFiles = true;
 
-    auto runDeterministicCapture = [&](wolvrix::lib::grh::Design &currentDesign,
+    auto runDeterministicCapture = [&](wolvrix::lib::core::Design &currentDesign,
                                        const std::filesystem::path &currentOutDir,
                                        std::vector<std::string> &logs) -> int {
         PassManager currentManager;
         currentManager.options().verbosity = PassVerbosity::Info;
-        currentManager.options().logLevel = wolvrix::lib::LogLevel::Info;
-        currentManager.options().logSink = [&](wolvrix::lib::LogLevel, std::string_view, std::string_view message) {
+        currentManager.options().logLevel = wolvrix::lib::core::LogLevel::Info;
+        currentManager.options().logSink = [&](wolvrix::lib::core::LogLevel, std::string_view, std::string_view message) {
             logs.emplace_back(message);
         };
 
@@ -433,7 +436,7 @@ int main()
         return fail("expected repcut pass to report graph changes");
     }
 
-    wolvrix::lib::grh::Graph *newTop = design.findGraph("top");
+    wolvrix::lib::core::Graph *newTop = design.findGraph("top");
     if (!newTop)
     {
         return fail("top graph missing after repcut");
@@ -442,7 +445,7 @@ int main()
     std::size_t instanceCount = 0;
     for (const auto opId : newTop->operations())
     {
-        if (newTop->getOperation(opId).kind() == wolvrix::lib::grh::OperationKind::kInstance)
+        if (newTop->getOperation(opId).kind() == ::wolvrix::lib::dialect::grh::op::instance)
         {
             ++instanceCount;
         }
@@ -457,10 +460,10 @@ int main()
         return fail("expected partition graph with top_repcut_part0 prefix");
     }
 
-    // Regression: read-only register (initValue-only, no write port) must still
+    // Regression: a read-only register with an initializer must still
     // get a stable partition owner so reconstructed inputs can be fully mapped.
-    wolvrix::lib::grh::Design readOnlyDesign;
-    wolvrix::lib::grh::Graph &readOnlyGraph = readOnlyDesign.createGraph("top_read_only_reg");
+    wolvrix::lib::core::Design readOnlyDesign;
+    wolvrix::lib::core::Graph &readOnlyGraph = readOnlyDesign.createGraph("top_read_only_reg");
     readOnlyDesign.markAsTop("top_read_only_reg");
 
     const auto roIn = makeValue(readOnlyGraph, "in_data", 32, false);
@@ -469,31 +472,31 @@ int main()
     readOnlyGraph.bindInputPort("en", roEn);
 
     const auto roRegDecl =
-        readOnlyGraph.createOperation(wolvrix::lib::grh::OperationKind::kRegister,
+        readOnlyGraph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl,
                                       readOnlyGraph.internSymbol("random_bits"));
     readOnlyGraph.setAttr(roRegDecl, "width", static_cast<int64_t>(32));
     readOnlyGraph.setAttr(roRegDecl, "isSigned", false);
-    readOnlyGraph.setAttr(roRegDecl, "initValue", std::string("$random"));
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(readOnlyGraph, roRegDecl, {{::wolvrix::lib::dialect::grh::InitKind::Random}});
 
     const auto roRead =
-        readOnlyGraph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterReadPort,
+        readOnlyGraph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort,
                                       readOnlyGraph.internSymbol("random_bits_rd"));
     const auto roReadValue = makeValue(readOnlyGraph, "random_bits_rd_v", 32, false);
     readOnlyGraph.addResult(roRead, roReadValue);
     readOnlyGraph.setAttr(roRead, "regSymbol", std::string("random_bits"));
 
     const auto roData = makeValue(readOnlyGraph, "lat_data", 32, false);
-    makeBinaryOp(readOnlyGraph, wolvrix::lib::grh::OperationKind::kAdd,
+    makeBinaryOp(readOnlyGraph, ::wolvrix::lib::dialect::grh::op::add,
                  "lat_data_add", roReadValue, roIn, roData);
 
     const auto roLatchDecl =
-        readOnlyGraph.createOperation(wolvrix::lib::grh::OperationKind::kLatch,
+        readOnlyGraph.createOperation(::wolvrix::lib::dialect::grh::op::latch,
                                       readOnlyGraph.internSymbol("ro_lat"));
     readOnlyGraph.setAttr(roLatchDecl, "width", static_cast<int64_t>(32));
     readOnlyGraph.setAttr(roLatchDecl, "isSigned", false);
 
     const auto roLatchWrite =
-        readOnlyGraph.createOperation(wolvrix::lib::grh::OperationKind::kLatchWritePort,
+        readOnlyGraph.createOperation(::wolvrix::lib::dialect::grh::op::latchWritePort,
                                       readOnlyGraph.internSymbol("ro_lat_wr"));
     readOnlyGraph.addOperand(roLatchWrite, roEn);
     readOnlyGraph.addOperand(roLatchWrite, roData);
@@ -593,8 +596,8 @@ int main()
     // Regression: effect sinks should be handled directly by repcut without
     // strip-debug pre-processing, and hierarchical ops should still be
     // rejected by repcut guard.
-    wolvrix::lib::grh::Design effectDesign;
-    wolvrix::lib::grh::Graph &effectGraph = effectDesign.createGraph("top_effect_sink");
+    wolvrix::lib::core::Design effectDesign;
+    wolvrix::lib::core::Graph &effectGraph = effectDesign.createGraph("top_effect_sink");
     effectDesign.markAsTop("top_effect_sink");
 
     const auto effA = makeValue(effectGraph, "a", 32, false);
@@ -605,7 +608,7 @@ int main()
     effectGraph.bindInputPort("en", effEn);
 
     const auto dpiImport =
-        effectGraph.createOperation(wolvrix::lib::grh::OperationKind::kDpicImport,
+        effectGraph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport,
                                     effectGraph.internSymbol("dpi_func"));
     effectGraph.setAttr(dpiImport, "argsDirection", std::vector<std::string>{"input"});
     effectGraph.setAttr(dpiImport, "argsWidth", std::vector<int64_t>{32});
@@ -618,7 +621,7 @@ int main()
     effectGraph.setAttr(dpiImport, "returnType", std::string("logic"));
 
     const auto dpiImportVoid =
-        effectGraph.createOperation(wolvrix::lib::grh::OperationKind::kDpicImport,
+        effectGraph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport,
                                     effectGraph.internSymbol("dpi_func_void"));
     effectGraph.setAttr(dpiImportVoid, "argsDirection", std::vector<std::string>{"input"});
     effectGraph.setAttr(dpiImportVoid, "argsWidth", std::vector<int64_t>{32});
@@ -628,7 +631,7 @@ int main()
     effectGraph.setAttr(dpiImportVoid, "hasReturn", false);
 
     const auto dpiCall =
-        effectGraph.createOperation(wolvrix::lib::grh::OperationKind::kDpicCall,
+        effectGraph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall,
                                     effectGraph.internSymbol("dpi_call"));
     effectGraph.addOperand(dpiCall, effEn);
     effectGraph.addOperand(dpiCall, effA);
@@ -642,7 +645,7 @@ int main()
     effectGraph.addResult(dpiCall, dpiRes);
 
     const auto dpiCallVoid =
-        effectGraph.createOperation(wolvrix::lib::grh::OperationKind::kDpicCall,
+        effectGraph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall,
                                     effectGraph.internSymbol("dpi_call_void"));
     effectGraph.addOperand(dpiCallVoid, effEn);
     effectGraph.addOperand(dpiCallVoid, effB);
@@ -654,14 +657,14 @@ int main()
     effectGraph.setAttr(dpiCallVoid, "hasReturn", false);
 
     const auto sysTask =
-        effectGraph.createOperation(wolvrix::lib::grh::OperationKind::kSystemTask,
+        effectGraph.createOperation(::wolvrix::lib::dialect::grh::op::systemTask,
                                     effectGraph.internSymbol("sys_task"));
     effectGraph.addOperand(sysTask, dpiRes);
     effectGraph.setAttr(sysTask, "name", std::string("$display"));
     effectGraph.setAttr(sysTask, "hasReturn", false);
 
     const auto sysTaskRet =
-        effectGraph.createOperation(wolvrix::lib::grh::OperationKind::kSystemTask,
+        effectGraph.createOperation(::wolvrix::lib::dialect::grh::op::systemTask,
                                     effectGraph.internSymbol("sys_task_ret"));
     effectGraph.addOperand(sysTaskRet, effEn);
     effectGraph.addOperand(sysTaskRet, effB);
@@ -671,68 +674,68 @@ int main()
     effectGraph.addResult(sysTaskRet, sysTaskRetRes);
 
     const auto effData0 = makeValue(effectGraph, "lat_data0", 32, false);
-    makeBinaryOp(effectGraph, wolvrix::lib::grh::OperationKind::kAdd,
+    makeBinaryOp(effectGraph, ::wolvrix::lib::dialect::grh::op::add,
                  "lat_add0", dpiRes, effA, effData0);
 
     const auto effLatch0 =
-        effectGraph.createOperation(wolvrix::lib::grh::OperationKind::kLatch,
+        effectGraph.createOperation(::wolvrix::lib::dialect::grh::op::latch,
                                     effectGraph.internSymbol("lat0"));
     effectGraph.setAttr(effLatch0, "width", static_cast<int64_t>(32));
     effectGraph.setAttr(effLatch0, "isSigned", false);
 
     const auto effLatchWr0 =
-        effectGraph.createOperation(wolvrix::lib::grh::OperationKind::kLatchWritePort,
+        effectGraph.createOperation(::wolvrix::lib::dialect::grh::op::latchWritePort,
                                     effectGraph.internSymbol("lat0_wr"));
     effectGraph.addOperand(effLatchWr0, effEn);
     effectGraph.addOperand(effLatchWr0, effData0);
     effectGraph.setAttr(effLatchWr0, "latchSymbol", std::string("lat0"));
 
     const auto effData1 = makeValue(effectGraph, "lat_data1", 32, false);
-    makeBinaryOp(effectGraph, wolvrix::lib::grh::OperationKind::kSub,
+    makeBinaryOp(effectGraph, ::wolvrix::lib::dialect::grh::op::sub,
                  "lat_sub1", effB, effA, effData1);
 
     const auto effLatch1 =
-        effectGraph.createOperation(wolvrix::lib::grh::OperationKind::kLatch,
+        effectGraph.createOperation(::wolvrix::lib::dialect::grh::op::latch,
                                     effectGraph.internSymbol("lat1"));
     effectGraph.setAttr(effLatch1, "width", static_cast<int64_t>(32));
     effectGraph.setAttr(effLatch1, "isSigned", false);
 
     const auto effLatchWr1 =
-        effectGraph.createOperation(wolvrix::lib::grh::OperationKind::kLatchWritePort,
+        effectGraph.createOperation(::wolvrix::lib::dialect::grh::op::latchWritePort,
                                     effectGraph.internSymbol("lat1_wr"));
     effectGraph.addOperand(effLatchWr1, effEn);
     effectGraph.addOperand(effLatchWr1, effData1);
     effectGraph.setAttr(effLatchWr1, "latchSymbol", std::string("lat1"));
 
     const auto effData2 = makeValue(effectGraph, "lat_data2", 32, false);
-    makeBinaryOp(effectGraph, wolvrix::lib::grh::OperationKind::kAdd,
+    makeBinaryOp(effectGraph, ::wolvrix::lib::dialect::grh::op::add,
                  "lat_add2", sysTaskRetRes, effA, effData2);
 
     const auto effLatch2 =
-        effectGraph.createOperation(wolvrix::lib::grh::OperationKind::kLatch,
+        effectGraph.createOperation(::wolvrix::lib::dialect::grh::op::latch,
                                     effectGraph.internSymbol("lat2"));
     effectGraph.setAttr(effLatch2, "width", static_cast<int64_t>(32));
     effectGraph.setAttr(effLatch2, "isSigned", false);
 
     const auto effLatchWr2 =
-        effectGraph.createOperation(wolvrix::lib::grh::OperationKind::kLatchWritePort,
+        effectGraph.createOperation(::wolvrix::lib::dialect::grh::op::latchWritePort,
                                     effectGraph.internSymbol("lat2_wr"));
     effectGraph.addOperand(effLatchWr2, effEn);
     effectGraph.addOperand(effLatchWr2, effData2);
     effectGraph.setAttr(effLatchWr2, "latchSymbol", std::string("lat2"));
 
     const auto effData3 = makeValue(effectGraph, "lat_data3", 32, false);
-    makeBinaryOp(effectGraph, wolvrix::lib::grh::OperationKind::kSub,
+    makeBinaryOp(effectGraph, ::wolvrix::lib::dialect::grh::op::sub,
                  "lat_sub3", sysTaskRetRes, effB, effData3);
 
     const auto effLatch3 =
-        effectGraph.createOperation(wolvrix::lib::grh::OperationKind::kLatch,
+        effectGraph.createOperation(::wolvrix::lib::dialect::grh::op::latch,
                                     effectGraph.internSymbol("lat3"));
     effectGraph.setAttr(effLatch3, "width", static_cast<int64_t>(32));
     effectGraph.setAttr(effLatch3, "isSigned", false);
 
     const auto effLatchWr3 =
-        effectGraph.createOperation(wolvrix::lib::grh::OperationKind::kLatchWritePort,
+        effectGraph.createOperation(::wolvrix::lib::dialect::grh::op::latchWritePort,
                                     effectGraph.internSymbol("lat3_wr"));
     effectGraph.addOperand(effLatchWr3, effEn);
     effectGraph.addOperand(effLatchWr3, effData3);
@@ -790,7 +793,7 @@ int main()
     auto *returnedCallPart = findGraphWithPrefixAndOpSymbol(effectDesign, "top_effect_sink_repcut_part", "dpi_call");
     if (returnedCallPart == nullptr)
     {
-        return fail("expected partition graph containing returned kDpicCall after effect-sink repcut");
+        return fail("expected partition graph containing returned grh.dpicCall after effect-sink repcut");
     }
     auto *sysTaskPart = findGraphWithPrefixAndOpSymbol(effectDesign, "top_effect_sink_repcut_part", "sys_task");
     if (sysTaskPart == nullptr)
@@ -804,52 +807,52 @@ int main()
     }
     if (returnedCallPart != sysTaskPart || returnedCallPart != lat0Part)
     {
-        return fail("returned kDpicCall and its dependent sinks should be merged into one ASC/partition");
+        return fail("returned grh.dpicCall and its dependent sinks should be merged into one ASC/partition");
     }
     if (!graphHasOpSymbol(*returnedCallPart, "dpi_func"))
     {
-        return fail("returned kDpicCall partition missing matching kDpicImport after repcut");
+        return fail("returned grh.dpicCall partition missing matching grh.dpicImport after repcut");
     }
     auto *voidCallPart =
         findGraphWithPrefixAndOpSymbol(effectDesign, "top_effect_sink_repcut_part", "dpi_call_void");
     if (voidCallPart == nullptr)
     {
-        return fail("expected partition graph containing no-return kDpicCall sink after effect-sink repcut");
+        return fail("expected partition graph containing no-return grh.dpicCall sink after effect-sink repcut");
     }
     if (!graphHasOpSymbol(*voidCallPart, "dpi_func_void"))
     {
-        return fail("no-return kDpicCall partition missing matching kDpicImport after repcut");
+        return fail("no-return grh.dpicCall partition missing matching grh.dpicImport after repcut");
     }
     auto *returnedSysTaskPart =
         findGraphWithPrefixAndOpSymbol(effectDesign, "top_effect_sink_repcut_part", "sys_task_ret");
     if (returnedSysTaskPart == nullptr)
     {
-        return fail("expected partition graph containing returned kSystemTask after effect-sink repcut");
+        return fail("expected partition graph containing returned grh.systemTask after effect-sink repcut");
     }
     auto *lat2Part = findGraphWithPrefixAndOpSymbol(effectDesign, "top_effect_sink_repcut_part", "lat2_wr");
     if (lat2Part == nullptr)
     {
-        return fail("expected partition graph containing first sink depending on returned kSystemTask");
+        return fail("expected partition graph containing first sink depending on returned grh.systemTask");
     }
     auto *lat3Part = findGraphWithPrefixAndOpSymbol(effectDesign, "top_effect_sink_repcut_part", "lat3_wr");
     if (lat3Part == nullptr)
     {
-        return fail("expected partition graph containing second sink depending on returned kSystemTask");
+        return fail("expected partition graph containing second sink depending on returned grh.systemTask");
     }
     if (returnedSysTaskPart != lat2Part || returnedSysTaskPart != lat3Part)
     {
-        return fail("returned kSystemTask and its dependent sinks should be merged into one ASC/partition");
+        return fail("returned grh.systemTask and its dependent sinks should be merged into one ASC/partition");
     }
 
-    wolvrix::lib::grh::Design hierGuardDesign;
-    wolvrix::lib::grh::Graph &hierGraph = hierGuardDesign.createGraph("top_hier_guard");
+    wolvrix::lib::core::Design hierGuardDesign;
+    wolvrix::lib::core::Graph &hierGraph = hierGuardDesign.createGraph("top_hier_guard");
     hierGuardDesign.markAsTop("top_hier_guard");
 
     const auto hierIn = makeValue(hierGraph, "a", 8, false);
     hierGraph.bindInputPort("a", hierIn);
 
     const auto badInst =
-        hierGraph.createOperation(wolvrix::lib::grh::OperationKind::kInstance,
+        hierGraph.createOperation(::wolvrix::lib::dialect::grh::op::instance,
                                   hierGraph.internSymbol("u_child"));
     hierGraph.addOperand(badInst, hierIn);
     hierGraph.setAttr(badInst, "moduleName", std::string("child"));
@@ -858,7 +861,7 @@ int main()
     hierGraph.setAttr(badInst, "outputPortName", std::vector<std::string>{});
 
     const auto badBlackbox =
-        hierGraph.createOperation(wolvrix::lib::grh::OperationKind::kBlackbox,
+        hierGraph.createOperation(::wolvrix::lib::dialect::grh::op::blackbox,
                                   hierGraph.internSymbol("u_bb"));
     hierGraph.addOperand(badBlackbox, hierIn);
 
@@ -896,22 +899,22 @@ int main()
 
     if (hierGuardResult.success || !hierGuardDiags.hasError())
     {
-        return fail("hier-guard repcut should fail on kInstance/kBlackbox");
+        return fail("hier-guard repcut should fail on grh.instance/grh.blackbox");
     }
-    if (!diagnosticsContain(hierGuardDiags, "kind=kInstance"))
+    if (!diagnosticsContain(hierGuardDiags, "kind=grh.instance"))
     {
-        return fail("hier-guard repcut missing kInstance diagnostic");
+        return fail("hier-guard repcut missing grh.instance diagnostic");
     }
-    if (!diagnosticsContain(hierGuardDiags, "kind=kBlackbox"))
+    if (!diagnosticsContain(hierGuardDiags, "kind=grh.blackbox"))
     {
-        return fail("hier-guard repcut missing kBlackbox diagnostic");
+        return fail("hier-guard repcut missing grh.blackbox diagnostic");
     }
 
     // Path-mode regression: resolving "top.u_child" should partition the child module graph
     // rather than the top wrapper graph.
-    wolvrix::lib::grh::Design pathDesign;
-    wolvrix::lib::grh::Graph &pathChild = pathDesign.createGraph("child");
-    wolvrix::lib::grh::Graph &pathTop = pathDesign.createGraph("top");
+    wolvrix::lib::core::Design pathDesign;
+    wolvrix::lib::core::Graph &pathChild = pathDesign.createGraph("child");
+    wolvrix::lib::core::Graph &pathTop = pathDesign.createGraph("top");
     pathDesign.markAsTop("top");
 
     const auto childIn = makeValue(pathChild, "in_data", 32, false);
@@ -920,31 +923,31 @@ int main()
     pathChild.bindInputPort("en", childEn);
 
     const auto childRegDecl =
-        pathChild.createOperation(wolvrix::lib::grh::OperationKind::kRegister,
+        pathChild.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl,
                                   pathChild.internSymbol("random_bits"));
     pathChild.setAttr(childRegDecl, "width", static_cast<int64_t>(32));
     pathChild.setAttr(childRegDecl, "isSigned", false);
-    pathChild.setAttr(childRegDecl, "initValue", std::string("$random"));
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(pathChild, childRegDecl, {{::wolvrix::lib::dialect::grh::InitKind::Random}});
 
     const auto childRead =
-        pathChild.createOperation(wolvrix::lib::grh::OperationKind::kRegisterReadPort,
+        pathChild.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort,
                                   pathChild.internSymbol("random_bits_rd"));
     const auto childReadValue = makeValue(pathChild, "random_bits_rd_v", 32, false);
     pathChild.addResult(childRead, childReadValue);
     pathChild.setAttr(childRead, "regSymbol", std::string("random_bits"));
 
     const auto childData = makeValue(pathChild, "lat_data", 32, false);
-    makeBinaryOp(pathChild, wolvrix::lib::grh::OperationKind::kAdd,
+    makeBinaryOp(pathChild, ::wolvrix::lib::dialect::grh::op::add,
                  "lat_data_add", childReadValue, childIn, childData);
 
     const auto childLatchDecl =
-        pathChild.createOperation(wolvrix::lib::grh::OperationKind::kLatch,
+        pathChild.createOperation(::wolvrix::lib::dialect::grh::op::latch,
                                   pathChild.internSymbol("ro_lat"));
     pathChild.setAttr(childLatchDecl, "width", static_cast<int64_t>(32));
     pathChild.setAttr(childLatchDecl, "isSigned", false);
 
     const auto childLatchWrite =
-        pathChild.createOperation(wolvrix::lib::grh::OperationKind::kLatchWritePort,
+        pathChild.createOperation(::wolvrix::lib::dialect::grh::op::latchWritePort,
                                   pathChild.internSymbol("ro_lat_wr"));
     pathChild.addOperand(childLatchWrite, childEn);
     pathChild.addOperand(childLatchWrite, childData);
@@ -956,7 +959,7 @@ int main()
     pathTop.bindInputPort("en", topEn);
 
     const auto childInst =
-        pathTop.createOperation(wolvrix::lib::grh::OperationKind::kInstance, pathTop.makeInternalOpSym());
+        pathTop.createOperation(::wolvrix::lib::dialect::grh::op::instance, pathTop.makeInternalOpSym());
     pathTop.addOperand(childInst, topIn);
     pathTop.addOperand(childInst, topEn);
     pathTop.setAttr(childInst, "moduleName", std::string("child"));
@@ -1008,7 +1011,7 @@ int main()
     {
         return fail("path-mode top graph missing after repcut");
     }
-    wolvrix::lib::grh::Graph *rebuiltChild = pathDesign.findGraph("child");
+    wolvrix::lib::core::Graph *rebuiltChild = pathDesign.findGraph("child");
     if (rebuiltChild == nullptr)
     {
         return fail("path-mode child graph missing after repcut");
@@ -1020,7 +1023,7 @@ int main()
     std::size_t childInstanceCount = 0;
     for (const auto opId : rebuiltChild->operations())
     {
-        if (rebuiltChild->getOperation(opId).kind() == wolvrix::lib::grh::OperationKind::kInstance)
+        if (rebuiltChild->getOperation(opId).kind() == ::wolvrix::lib::dialect::grh::op::instance)
         {
             ++childInstanceCount;
         }

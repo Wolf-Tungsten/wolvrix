@@ -2,7 +2,7 @@
 #define WOLVRIX_EMIT_HPP
 
 #include "core/diagnostics.hpp"
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 #include "core/transform.hpp"
 
 #include <cstdint>
@@ -16,20 +16,20 @@
 #include <string_view>
 #include <vector>
 
-namespace wolvrix::lib::emit
+namespace wolvrix::lib::core
 {
 
-    using EmitDiagnosticKind = wolvrix::lib::diag::DiagnosticKind;
-    using EmitDiagnostic = wolvrix::lib::diag::Diagnostic;
+    using EmitDiagnosticKind = DiagnosticKind;
+    using EmitDiagnostic = Diagnostic;
 
-    class EmitDiagnostics : public wolvrix::lib::diag::Diagnostics
+    class EmitDiagnostics : public Diagnostics
     {
     public:
-        using wolvrix::lib::diag::Diagnostics::Diagnostics;
-        using wolvrix::lib::diag::Diagnostics::error;
-        using wolvrix::lib::diag::Diagnostics::warning;
-        using wolvrix::lib::diag::Diagnostics::info;
-        using wolvrix::lib::diag::Diagnostics::debug;
+        using Diagnostics::Diagnostics;
+        using Diagnostics::error;
+        using Diagnostics::warning;
+        using Diagnostics::info;
+        using Diagnostics::debug;
     };
 
     struct EmitOptions
@@ -41,7 +41,7 @@ namespace wolvrix::lib::emit
         bool traceUnderscoreValues = false;
         bool splitModules = false;
         std::uint64_t maxOutputFileBytes = UINT64_C(4) * UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024);
-        wolvrix::lib::transform::SessionStore *session = nullptr;
+        SessionStore *session = nullptr;
         std::optional<std::string> sessionPathPrefix;
     };
 
@@ -57,17 +57,17 @@ namespace wolvrix::lib::emit
         explicit Emit(EmitDiagnostics *diagnostics = nullptr);
         virtual ~Emit() = default;
 
-        EmitResult emit(const wolvrix::lib::grh::Design &design, const EmitOptions &options = EmitOptions());
+        EmitResult emit(const Design &design, const EmitOptions &options = EmitOptions());
 
     protected:
         EmitDiagnostics *diagnostics() const noexcept { return diagnostics_; }
 
-        std::vector<const wolvrix::lib::grh::Graph *> resolveTopGraphs(const wolvrix::lib::grh::Design &design,
+        std::vector<const Graph *> resolveTopGraphs(const Design &design,
                                                          const EmitOptions &options) const;
         std::filesystem::path resolveOutputDir(const EmitOptions &options) const;
         bool ensureParentDirectory(const std::filesystem::path &path) const;
         std::unique_ptr<std::ofstream> openOutputFile(const std::filesystem::path &path) const;
-        std::string resolveSessionPathPrefix(const wolvrix::lib::grh::Graph &graph,
+        std::string resolveSessionPathPrefix(const Graph &graph,
                                              const EmitOptions &options) const;
         template <typename T>
         const T *getSessionValue(const EmitOptions &options, std::string_view key) const noexcept
@@ -82,7 +82,7 @@ namespace wolvrix::lib::emit
                 return nullptr;
             }
             auto *typed =
-                dynamic_cast<const wolvrix::lib::transform::SessionSlotValue<T> *>(it->second.get());
+                dynamic_cast<const SessionSlotValue<T> *>(it->second.get());
             return typed ? &typed->value : nullptr;
         }
 
@@ -90,16 +90,16 @@ namespace wolvrix::lib::emit
         void reportWarning(std::string message, std::string context = {}) const;
 
     protected:
-        virtual EmitResult emitImpl(const wolvrix::lib::grh::Design &design,
-                                    std::span<const wolvrix::lib::grh::Graph *const> topGraphs,
+        virtual EmitResult emitImpl(const Design &design,
+                                    std::span<const Graph *const> topGraphs,
                                     const EmitOptions &options) = 0;
 
-        bool validateTopGraphs(const std::vector<const wolvrix::lib::grh::Graph *> &topGraphs) const;
+        bool validateTopGraphs(const std::vector<const Graph *> &topGraphs) const;
 
     private:
         EmitDiagnostics *diagnostics_ = nullptr;
     };
 
-} // namespace wolvrix::lib::emit
+} // namespace wolvrix::lib::core
 
 #endif // WOLVRIX_EMIT_HPP

@@ -1,5 +1,7 @@
 #include "emit/system_verilog.hpp"
-#include "core/grh.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
+#include "core/wolvrix.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -8,7 +10,7 @@
 #include <vector>
 
 using namespace wolvrix::lib::emit;
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -34,7 +36,7 @@ ValueId addConstant(Graph &graph, std::string_view name, int32_t width, std::str
     const auto value =
         graph.createValue(graph.internSymbol(std::string(name)), width, false);
     const auto op =
-        graph.createOperation(OperationKind::kConstant,
+        graph.createOperation(::wolvrix::lib::dialect::grh::op::constant,
                               graph.internSymbol(std::string("_op_emit_const_") + std::string(name)));
     graph.addResult(op, value);
     graph.setAttr(op, "constValue", std::move(literal));
@@ -45,6 +47,7 @@ Design buildDesign()
 {
     Design design;
     Graph &graph = design.createGraph("storage_ports");
+    ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
     design.markAsTop(graph.symbol());
 
     const auto clk = graph.createValue(graph.internSymbol("clk"), 1, false);
@@ -76,42 +79,42 @@ Design buildDesign()
     const auto condAlways = addConstant(graph, "cond_always", 1, "1'b1");
     const auto latchMask = addConstant(graph, "latch_mask", 4, "4'hF");
 
-    const auto regFull = graph.createOperation(OperationKind::kRegister,
+    const auto regFull = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl,
                                                graph.internSymbol("reg_full"));
     graph.setAttr(regFull, "width", static_cast<int64_t>(8));
     graph.setAttr(regFull, "isSigned", false);
 
-    const auto regMask = graph.createOperation(OperationKind::kRegister,
+    const auto regMask = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl,
                                                graph.internSymbol("reg_mask"));
     graph.setAttr(regMask, "width", static_cast<int64_t>(8));
     graph.setAttr(regMask, "isSigned", false);
 
-    const auto latch = graph.createOperation(OperationKind::kLatch,
+    const auto latch = graph.createOperation(::wolvrix::lib::dialect::grh::op::latch,
                                              graph.internSymbol("lat_a"));
     graph.setAttr(latch, "width", static_cast<int64_t>(4));
     graph.setAttr(latch, "isSigned", false);
 
-    const auto orderedMemory = graph.createOperation(OperationKind::kRegister,
+    const auto orderedMemory = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl,
                                                      graph.internSymbol("ordered_mem"));
     graph.setAttr(orderedMemory, "width", static_cast<int64_t>(32));
     graph.setAttr(orderedMemory, "isSigned", false);
     graph.setAttr(orderedMemory, "shape", std::vector<int64_t>{4});
 
-    const auto regRead = graph.createOperation(OperationKind::kRegisterReadPort,
+    const auto regRead = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort,
                                                graph.internSymbol("_op_emit_reg_read"));
     const auto regReadValue =
         graph.createValue(graph.internSymbol("reg_full_q"), 8, false);
     graph.addResult(regRead, regReadValue);
     graph.setAttr(regRead, "regSymbol", std::string("reg_full"));
 
-    const auto latchRead = graph.createOperation(OperationKind::kLatchReadPort,
+    const auto latchRead = graph.createOperation(::wolvrix::lib::dialect::grh::op::latchReadPort,
                                                  graph.internSymbol("_op_emit_latch_read"));
     const auto latchReadValue =
         graph.createValue(graph.internSymbol("lat_q"), 4, false);
     graph.addResult(latchRead, latchReadValue);
     graph.setAttr(latchRead, "latchSymbol", std::string("lat_a"));
 
-    const auto maskedNarrowOp = graph.createOperation(OperationKind::kAnd,
+    const auto maskedNarrowOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitAnd,
                                                       graph.internSymbol("_op_emit_masked_narrow"));
     const auto maskedNarrow =
         graph.createValue(graph.internSymbol("masked_narrow"), 3, false);
@@ -120,27 +123,27 @@ Design buildDesign()
     graph.addResult(maskedNarrowOp, maskedNarrow);
     graph.bindOutputPort("masked_narrow", maskedNarrow);
 
-    const auto regWrite = graph.createOperation(OperationKind::kRegisterWritePort,
+    const auto regWrite = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                                                 graph.internSymbol("_op_emit_reg_write"));
     graph.addOperand(regWrite, en);
     graph.addOperand(regWrite, data);
     graph.addOperand(regWrite, clk);
     graph.setAttr(regWrite, "regSymbol", std::string("reg_full"));
-    graph.assignWriterOrder(regWrite, "reg_full");
+    writerOrder.assign(graph, regWrite, "reg_full");
     graph.setAttr(regWrite, "eventEdge", std::vector<std::string>{"posedge"});
 
-    const auto regMaskWrite = graph.createOperation(OperationKind::kRegisterWriteMaskPort,
+    const auto regMaskWrite = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWriteMaskPort,
                                                     graph.internSymbol("_op_emit_reg_mask_write"));
     graph.addOperand(regMaskWrite, condAlways);
     graph.addOperand(regMaskWrite, dataMask);
     graph.addOperand(regMaskWrite, halfMask);
     graph.addOperand(regMaskWrite, clk);
     graph.setAttr(regMaskWrite, "regSymbol", std::string("reg_mask"));
-    graph.assignWriterOrder(regMaskWrite, "reg_mask");
+    writerOrder.assign(graph, regMaskWrite, "reg_mask");
     graph.setAttr(regMaskWrite, "eventEdge", std::vector<std::string>{"posedge"});
 
     // The larger writerOrder applies last even when its op is declared first.
-    const auto orderedHighWrite = graph.createOperation(OperationKind::kRegisterWriteArrayMaskPort,
+    const auto orderedHighWrite = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort,
                                                         graph.internSymbol("_op_ordered_high_write"));
     graph.addOperand(orderedHighWrite, en);
     graph.addOperand(orderedHighWrite, orderedAddr);
@@ -151,7 +154,7 @@ Design buildDesign()
     graph.setAttr(orderedHighWrite, "writerOrder", int64_t{1});
     graph.setAttr(orderedHighWrite, "eventEdge", std::vector<std::string>{"posedge"});
 
-    const auto orderedLowWrite = graph.createOperation(OperationKind::kRegisterWriteArrayMaskPort,
+    const auto orderedLowWrite = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort,
                                                        graph.internSymbol("_op_ordered_low_write"));
     graph.addOperand(orderedLowWrite, en);
     graph.addOperand(orderedLowWrite, orderedAddr);
@@ -162,13 +165,13 @@ Design buildDesign()
     graph.setAttr(orderedLowWrite, "writerOrder", int64_t{0});
     graph.setAttr(orderedLowWrite, "eventEdge", std::vector<std::string>{"posedge"});
 
-    const auto latchWrite = graph.createOperation(OperationKind::kLatchWritePort,
+    const auto latchWrite = graph.createOperation(::wolvrix::lib::dialect::grh::op::latchWritePort,
                                                   graph.internSymbol("_op_emit_latch_write"));
     graph.addOperand(latchWrite, latchEn);
     graph.addOperand(latchWrite, latchData);
     graph.addOperand(latchWrite, latchMask);
     graph.setAttr(latchWrite, "latchSymbol", std::string("lat_a"));
-    graph.assignWriterOrder(latchWrite, "lat_a");
+    writerOrder.assign(graph, latchWrite, "lat_a");
 
     return design;
 }

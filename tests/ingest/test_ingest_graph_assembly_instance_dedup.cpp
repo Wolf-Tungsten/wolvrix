@@ -1,4 +1,5 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -63,7 +64,7 @@ std::unique_ptr<CompilationBundle> compileInput(const std::filesystem::path& sou
     return bundle;
 }
 
-std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation& op, std::string_view key) {
+std::optional<std::string> getAttrString(const wolvrix::lib::core::Operation& op, std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
         return std::nullopt;
@@ -81,7 +82,7 @@ int testGraphAssemblyInstanceDedup(const std::filesystem::path& sourcePath) {
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
     if (!driver.diagnostics().empty()) {
         return fail("Unexpected diagnostics while converting " + sourcePath.string());
     }
@@ -93,15 +94,15 @@ int testGraphAssemblyInstanceDedup(const std::filesystem::path& sourcePath) {
         return fail("Unexpected top graph name");
     }
 
-    const wolvrix::lib::grh::Graph* graph = design.findGraph("graph_assembly_instance_dedup");
+    const wolvrix::lib::core::Graph* graph = design.findGraph("graph_assembly_instance_dedup");
     if (!graph) {
         return fail("Missing graph_assembly_instance_dedup graph");
     }
 
     std::unordered_map<std::string, std::string> instanceModules;
-    for (wolvrix::lib::grh::OperationId opId : graph->operations()) {
-        wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-        if (op.kind() != wolvrix::lib::grh::OperationKind::kInstance) {
+    for (wolvrix::lib::core::OperationId opId : graph->operations()) {
+        wolvrix::lib::core::Operation op = graph->getOperation(opId);
+        if (op.kind() != ::wolvrix::lib::dialect::grh::op::instance) {
             continue;
         }
 

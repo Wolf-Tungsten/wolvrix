@@ -2,7 +2,7 @@
 
 #include <utility>
 
-namespace wolvrix::lib::diag
+namespace wolvrix::lib::core
 {
 
     thread_local Diagnostics::ThreadLocalBuffer Diagnostics::threadLocal_{};
@@ -123,4 +123,4 @@ namespace wolvrix::lib::diag
         }
     }
 
-} // namespace wolvrix::lib::diag
+} // namespace wolvrix::lib::core

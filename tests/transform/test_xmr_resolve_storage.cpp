@@ -1,4 +1,5 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
 #include "ingest/node_attributes.hpp"
 #include "transform/xmr_resolve.hpp"
 #include "core/transform.hpp"
@@ -11,6 +12,7 @@
 #include <vector>
 
 using namespace wolvrix::lib::transform;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -21,7 +23,7 @@ int fail(const std::string &message)
     return 1;
 }
 
-std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation &op,
+std::optional<std::string> getAttrString(const wolvrix::lib::core::Operation &op,
                                          std::string_view key)
 {
     auto attr = op.attr(key);
@@ -36,7 +38,7 @@ std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation &op,
     return std::nullopt;
 }
 
-std::optional<std::vector<std::string>> getAttrStrings(const wolvrix::lib::grh::Operation &op,
+std::optional<std::vector<std::string>> getAttrStrings(const wolvrix::lib::core::Operation &op,
                                                        std::string_view key)
 {
     auto attr = op.attr(key);
@@ -57,14 +59,14 @@ bool startsWith(const std::string &value, const std::string &prefix)
            value.compare(0, prefix.size(), prefix) == 0;
 }
 
-bool hasPortOp(const wolvrix::lib::grh::Graph &graph,
-               wolvrix::lib::grh::OperationKind kind,
+bool hasPortOp(const wolvrix::lib::core::Graph &graph,
+               wolvrix::lib::core::OperationKind kind,
                std::string_view attrKey,
                std::string_view attrValue)
 {
     for (const auto opId : graph.operations())
     {
-        const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
+        const wolvrix::lib::core::Operation op = graph.getOperation(opId);
         if (op.kind() != kind)
         {
             continue;
@@ -78,7 +80,7 @@ bool hasPortOp(const wolvrix::lib::grh::Graph &graph,
     return false;
 }
 
-bool hasRegisterReadOutput(const wolvrix::lib::grh::Graph &graph)
+bool hasRegisterReadOutput(const wolvrix::lib::core::Graph &graph)
 {
     for (const auto &port : graph.outputPorts())
     {
@@ -91,18 +93,18 @@ bool hasRegisterReadOutput(const wolvrix::lib::grh::Graph &graph)
         {
             continue;
         }
-        const wolvrix::lib::grh::ValueId value = port.value;
+        const wolvrix::lib::core::ValueId value = port.value;
         if (!value.valid())
         {
             continue;
         }
-        const wolvrix::lib::grh::OperationId defOpId = graph.getValue(value).definingOp();
+        const wolvrix::lib::core::OperationId defOpId = graph.getValue(value).definingOp();
         if (!defOpId.valid())
         {
             continue;
         }
-        const wolvrix::lib::grh::Operation defOp = graph.getOperation(defOpId);
-        if (defOp.kind() != wolvrix::lib::grh::OperationKind::kRegisterReadPort)
+        const wolvrix::lib::core::Operation defOp = graph.getOperation(defOpId);
+        if (defOp.kind() != ::wolvrix::lib::dialect::grh::op::registerReadPort)
         {
             continue;
         }
@@ -115,13 +117,13 @@ bool hasRegisterReadOutput(const wolvrix::lib::grh::Graph &graph)
     return false;
 }
 
-bool hasNoXmrOps(const wolvrix::lib::grh::Graph &graph)
+bool hasNoXmrOps(const wolvrix::lib::core::Graph &graph)
 {
     for (const auto opId : graph.operations())
     {
-        const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kXMRRead ||
-            op.kind() == wolvrix::lib::grh::OperationKind::kXMRWrite)
+        const wolvrix::lib::core::Operation op = graph.getOperation(opId);
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::xmrRead ||
+            op.kind() == ::wolvrix::lib::dialect::grh::op::xmrWrite)
         {
             return false;
         }
@@ -133,17 +135,17 @@ bool hasNoXmrOps(const wolvrix::lib::grh::Graph &graph)
 
 int main()
 {
-    wolvrix::lib::grh::Design design;
-    wolvrix::lib::grh::Graph &leaf = design.createGraph("leaf");
-    wolvrix::lib::grh::Graph &top = design.createGraph("top");
+    wolvrix::lib::core::Design design;
+    wolvrix::lib::core::Graph &leaf = design.createGraph("leaf");
+    wolvrix::lib::core::Graph &top = design.createGraph("top");
     design.markAsTop("top");
 
-    const auto regOp = leaf.createOperation(wolvrix::lib::grh::OperationKind::kRegister,
+    const auto regOp = leaf.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl,
                                             leaf.internSymbol("reg_a"));
     leaf.setAttr(regOp, "width", static_cast<int64_t>(8));
     leaf.setAttr(regOp, "isSigned", false);
 
-    const auto latchOp = leaf.createOperation(wolvrix::lib::grh::OperationKind::kLatch,
+    const auto latchOp = leaf.createOperation(::wolvrix::lib::dialect::grh::op::latch,
                                               leaf.internSymbol("lat_b"));
     leaf.setAttr(latchOp, "width", static_cast<int64_t>(4));
     leaf.setAttr(latchOp, "isSigned", false);
@@ -156,8 +158,8 @@ int main()
     const auto latchData = top.createValue(top.internSymbol("latch_data"), 4, false);
     const auto latchMask = top.createValue(top.internSymbol("latch_mask"), 4, false);
 
-    wolvrix::lib::grh::OperationId instOp =
-        top.createOperation(wolvrix::lib::grh::OperationKind::kInstance,
+    wolvrix::lib::core::OperationId instOp =
+        top.createOperation(::wolvrix::lib::dialect::grh::op::instance,
                             top.internSymbol("_op_test_xmr_inst"));
     top.setAttr(instOp, "moduleName", std::string("leaf"));
     top.setAttr(instOp, "instanceName", std::string("u_leaf"));
@@ -165,7 +167,7 @@ int main()
     top.setAttr(instOp, "outputPortName", std::vector<std::string>{});
     top.setAttr(instOp, "inoutPortName", std::vector<std::string>{});
 
-    const auto unusedInstance = top.createOperation(wolvrix::lib::grh::OperationKind::kInstance,
+    const auto unusedInstance = top.createOperation(::wolvrix::lib::dialect::grh::op::instance,
                                                      top.internSymbol("_op_test_xmr_unused_inst"));
     top.setAttr(unusedInstance, "moduleName", std::string("leaf"));
     top.setAttr(unusedInstance, "instanceName", std::string("u_unused"));
@@ -175,18 +177,18 @@ int main()
 
     const auto readValue = top.createValue(top.internSymbol("xmr_read"), 8, false);
     const auto xmrRead =
-        top.createOperation(wolvrix::lib::grh::OperationKind::kXMRRead,
+        top.createOperation(::wolvrix::lib::dialect::grh::op::xmrRead,
                             top.internSymbol("_op_test_xmr_read"));
     top.addResult(xmrRead, readValue);
     top.setAttr(xmrRead, "xmrPath", std::string("u_leaf.reg_a"));
     namespace node = wolvrix::lib::ingest::node;
     const auto nodeKey = node::key({"fixture", "Circuit", "top", {}, "xmr", {}});
     node::write(top, xmrRead, {{nodeKey}, {{nodeKey, 0}}, {nodeKey}});
-    node::establishPolicy(top);
+    node::establishInventory(top);
     top.bindOutputPort("observed", readValue);
 
     const auto xmrWriteReg =
-        top.createOperation(wolvrix::lib::grh::OperationKind::kXMRWrite,
+        top.createOperation(::wolvrix::lib::dialect::grh::op::xmrWrite,
                             top.internSymbol("_op_test_xmr_write_reg"));
     top.addOperand(xmrWriteReg, cond);
     top.addOperand(xmrWriteReg, data);
@@ -196,7 +198,7 @@ int main()
     top.setAttr(xmrWriteReg, "eventEdge", std::vector<std::string>{"posedge"});
 
     const auto xmrWriteLatch =
-        top.createOperation(wolvrix::lib::grh::OperationKind::kXMRWrite,
+        top.createOperation(::wolvrix::lib::dialect::grh::op::xmrWrite,
                             top.internSymbol("_op_test_xmr_write_latch"));
     top.addOperand(xmrWriteLatch, latchCond);
     top.addOperand(xmrWriteLatch, latchData);
@@ -206,16 +208,16 @@ int main()
     auto& leafTree = leaf.getOrCreateSemanticTree("fixture", "Circuit", "leaf");
     const auto regNode = leafTree.addNode(leafTree.root(), "reg_a");
     const auto latchNode = leafTree.addNode(leafTree.root(), "lat_b");
-    leaf.setOpSemanticIds(regOp, std::span<const wolvrix::lib::grh::SemanticId>(&regNode, 1));
-    leaf.setOpSemanticIds(latchOp, std::span<const wolvrix::lib::grh::SemanticId>(&latchNode, 1));
+    leaf.setOpSemanticIds(regOp, std::span<const wolvrix::lib::core::SemanticId>(&regNode, 1));
+    leaf.setOpSemanticIds(latchOp, std::span<const wolvrix::lib::core::SemanticId>(&latchNode, 1));
     auto& topTree = top.getOrCreateSemanticTree("fixture", "Circuit", "top");
     const auto readNode = topTree.addNode(topTree.root(), "read");
     const auto writeRegNode = topTree.addNode(topTree.root(), "write_reg");
     const auto writeLatchNode = topTree.addNode(topTree.root(), "write_latch");
-    top.setOpSemanticIds(xmrRead, std::span<const wolvrix::lib::grh::SemanticId>(&readNode, 1));
-    top.setValueSemanticIds(readValue, std::span<const wolvrix::lib::grh::SemanticId>(&readNode, 1));
-    top.setOpSemanticIds(xmrWriteReg, std::span<const wolvrix::lib::grh::SemanticId>(&writeRegNode, 1));
-    top.setOpSemanticIds(xmrWriteLatch, std::span<const wolvrix::lib::grh::SemanticId>(&writeLatchNode, 1));
+    top.setOpSemanticIds(xmrRead, std::span<const wolvrix::lib::core::SemanticId>(&readNode, 1));
+    top.setValueSemanticIds(readValue, std::span<const wolvrix::lib::core::SemanticId>(&readNode, 1));
+    top.setOpSemanticIds(xmrWriteReg, std::span<const wolvrix::lib::core::SemanticId>(&writeRegNode, 1));
+    top.setOpSemanticIds(xmrWriteLatch, std::span<const wolvrix::lib::core::SemanticId>(&writeLatchNode, 1));
 
     PassManager manager;
     manager.addPass(std::make_unique<XmrResolvePass>());
@@ -244,7 +246,7 @@ int main()
         return fail("XMR read Node did not retain its actual relocated boundary anchor");
     bool sharedPadding = false;
     for (const auto operation : top.operations())
-        if (top.opKind(operation) == wolvrix::lib::grh::OperationKind::kConstant &&
+        if (top.opKind(operation) == ::wolvrix::lib::dialect::grh::op::constant &&
             top.opSemanticIds(operation).size() > 1) sharedPadding = true;
     if (!sharedPadding) return fail("cached input padding is not shared by all actual consuming port Nodes");
     for (const std::string_view state : {"reg_a", "lat_b"}) {
@@ -260,16 +262,16 @@ int main()
     {
         return fail("Register XMR read port not created");
     }
-    if (!hasPortOp(leaf, wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort, "regSymbol", "reg_a"))
+    if (!hasPortOp(leaf, ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort, "regSymbol", "reg_a"))
     {
         return fail("Register XMR write port not created");
     }
-    if (!hasPortOp(leaf, wolvrix::lib::grh::OperationKind::kLatchWritePort, "latchSymbol", "lat_b"))
+    if (!hasPortOp(leaf, ::wolvrix::lib::dialect::grh::op::latchWritePort, "latchSymbol", "lat_b"))
     {
         return fail("Latch XMR write port not created");
     }
 
-    const wolvrix::lib::grh::Operation inst = top.getOperation(instOp);
+    const wolvrix::lib::core::Operation inst = top.getOperation(instOp);
     const auto inputNames = getAttrStrings(inst, "inputPortName");
     const auto outputNames = getAttrStrings(inst, "outputPortName");
     if (!inputNames || !outputNames)

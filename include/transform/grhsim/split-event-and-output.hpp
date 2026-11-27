@@ -9,11 +9,10 @@ struct SplitEventAndOutputOptions {
     std::string top;
 };
 
-class SplitEventAndOutputPass final : public Pass {
+class SplitEventAndOutputPass final : public core::Pass {
 public:
     explicit SplitEventAndOutputPass(SplitEventAndOutputOptions options = {});
-    bool supportsDialect(std::string_view dialect) const noexcept override;
-    PassResult run() override;
+    core::PassResult run() override;
 private:
     SplitEventAndOutputOptions options_;
 };

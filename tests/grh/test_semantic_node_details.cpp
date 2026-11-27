@@ -1,5 +1,6 @@
-#include "core/grh.hpp"
-#include "core/semantic_exchange.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
+#include "transform/semantic_exchange.hpp"
 #include "core/store.hpp"
 
 #include <algorithm>
@@ -14,7 +15,7 @@
 #include <string>
 #include <vector>
 
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 
 namespace {
 void require(bool condition, const char* message) {
@@ -52,7 +53,7 @@ std::string stringField(const std::string& row, const std::string& key) {
 }
 ValueId constant(Graph& graph, const std::string& name, SemanticId owner) {
     const auto value = graph.createValue(graph.internSymbol(name), 8, false);
-    const auto op = graph.createOperation(OperationKind::kConstant, graph.internSymbol(name + "_op"));
+    const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant, graph.internSymbol(name + "_op"));
     graph.addResult(op, value);
     graph.setAttr(op, "constValue", std::string("8'h53"));
     graph.setValueSemanticIds(value, {&owner, 1});
@@ -65,7 +66,7 @@ void testSerializationIdentityMap(const std::filesystem::path& directory) {
     auto& graph = design.createGraph("Map");
     design.markAsTop("Map");
     const auto discarded = graph.createValue(graph.internSymbol("discarded"), 8, false);
-    const auto dead = graph.createOperation(OperationKind::kNot);
+    const auto dead = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     graph.eraseOp(dead);
     graph.eraseValue(discarded);
     auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", "Map");
@@ -73,15 +74,15 @@ void testSerializationIdentityMap(const std::filesystem::path& directory) {
     const auto input = graph.createValue(graph.internSymbol("input"), 8, false);
     graph.bindInputPort("input", input);
     const auto output = graph.createValue(graph.internSymbol("output"), 8, false);
-    const auto operation = graph.createOperation(OperationKind::kNot, graph.internSymbol("invert"));
+    const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot, graph.internSymbol("invert"));
     graph.addOperand(operation, input);
     graph.addResult(operation, output);
     graph.bindOutputPort("output", output);
     graph.setValueSemanticIds(output, {&owner, 1});
     graph.setOpSemanticIds(operation, {&owner, 1});
     const auto plain = directory / "map-plain", mapped = directory / "map-enabled";
-    writeSemanticSnapshot(graph, plain, {}, "map-stage");
-    writeSemanticSnapshot(graph, mapped, {}, "map-stage", {}, true);
+    ::wolvrix::lib::transform::writeSemanticSnapshot(graph, plain, {}, "map-stage");
+    ::wolvrix::lib::transform::writeSemanticSnapshot(graph, mapped, {}, "map-stage", {}, true);
     require(!std::filesystem::exists(plain / "serialization-id-map.tsv"), "default snapshot emitted costly identity map");
     const auto text = read(mapped / "serialization-id-map.tsv");
     require(text.find("grh.native-serialization-map.v1") != std::string::npos &&
@@ -93,13 +94,13 @@ void testSerializationIdentityMap(const std::filesystem::path& directory) {
         << "operation\t1\t" << operation.index << '\t' << operation.generation << '\n';
     require(text.find(expected.str()) != std::string::npos && text.find("\"rowCount\":3") != std::string::npos,
             "identity map did not preserve live-range numbering and generations");
-    wolvrix::lib::store::StoreJson store;
-    wolvrix::lib::store::StoreOptions options;
-    options.jsonMode = wolvrix::lib::store::JsonPrintMode::PrettyCompact;
+    wolvrix::lib::core::StoreJson store;
+    wolvrix::lib::core::StoreOptions options;
+    options.jsonMode = wolvrix::lib::core::JsonPrintMode::PrettyCompact;
     const auto serialized = store.storeToString(design, options);
     require(serialized && serialized->find("{\"id\": 1, \"sym\": \"input\"") != std::string::npos &&
             serialized->find("{\"id\": 2, \"sym\": \"output\"") != std::string::npos &&
-            serialized->find("{\"id\": 1, \"sym\": \"invert\", \"kind\": \"kNot\", \"in\": [1], \"out\": [2]") != std::string::npos,
+            serialized->find("{\"id\": 1, \"sym\": \"invert\", \"kind\": \"grh.bitNot\", \"in\": [1], \"out\": [2]") != std::string::npos,
             "identity map numbering differs from actual StoreJson values and operation slots");
     require(graph.values().size() == 2 && graph.operations().size() == 1 && graph.valueDef(output) == operation,
             "native identity map or StoreJson mutated graph");
@@ -122,7 +123,7 @@ void testCurrentRawDetails(const std::filesystem::path& directory) {
     const std::array sourceMembers{producer, alias, other};
     graph.setValueSemanticIds(source, sourceMembers);
     const auto result = graph.createValue(graph.internSymbol("sum"), 8, false);
-    const auto add = graph.createOperation(OperationKind::kAdd, graph.internSymbol("add"));
+    const auto add = graph.createOperation(::wolvrix::lib::dialect::grh::op::add, graph.internSymbol("add"));
     graph.addOperand(add, source);
     graph.addOperand(add, source);
     graph.addResult(add, result);
@@ -137,7 +138,7 @@ void testCurrentRawDetails(const std::filesystem::path& directory) {
     graph.setAttr(add, "ratios", std::vector<double>{0.5, 1.25});
     graph.setAttr(add, "strings", std::vector<std::string>{"a", "b\n"});
     const auto farValue = graph.createValue(graph.internSymbol("far"), 8, false);
-    const auto far = graph.createOperation(OperationKind::kNot, graph.internSymbol("far_op"));
+    const auto far = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot, graph.internSymbol("far_op"));
     graph.addOperand(far, result);
     graph.addResult(far, farValue);
     graph.setOpSemanticIds(far, {&unrelated, 1});
@@ -161,7 +162,7 @@ void testCurrentRawDetails(const std::filesystem::path& directory) {
     binding.sourceWidth = 8;
     binding.sourceSigned = true;
     graph.addSemanticBinding(binding);
-    const auto effect = graph.createOperation(OperationKind::kSystemTask, graph.internSymbol("display"));
+    const auto effect = graph.createOperation(::wolvrix::lib::dialect::grh::op::systemTask, graph.internSymbol("display"));
     graph.addOperand(effect, source);
     graph.setAttr(effect, "taskName", std::string("$display"));
     graph.setOpSemanticIds(effect, {&alias, 1});
@@ -190,9 +191,9 @@ void testCurrentRawDetails(const std::filesystem::path& directory) {
     const auto nextNode = tree.nextNodeId();
     const auto plain = directory / "plain";
     const auto detailed = directory / "detailed";
-    writeSemanticSnapshot(graph, plain);
+    ::wolvrix::lib::transform::writeSemanticSnapshot(graph, plain);
     const std::array requested{alias, empty, erased, alias};
-    writeSemanticSnapshot(graph, detailed, {}, "current", requested);
+    ::wolvrix::lib::transform::writeSemanticSnapshot(graph, detailed, {}, "current", requested);
     require(!std::filesystem::exists(plain / "node-details.jsonl"), "empty default request wrote native details");
     const auto details = read(detailed / "node-details.jsonl");
     const auto metadata = records(details, "metadata");
@@ -251,7 +252,7 @@ void testCurrentRawDetails(const std::filesystem::path& directory) {
 
     graph.setMetadata("firrtl.semanticPortNames", std::vector<std::string>{"broken"});
     graph.setMetadata("firrtl.semanticPortNodes", std::vector<int64_t>{});
-    writeSemanticSnapshot(graph, directory / "invalid-formal", {}, "invalid", std::array{alias});
+    ::wolvrix::lib::transform::writeSemanticSnapshot(graph, directory / "invalid-formal", {}, "invalid", std::array{alias});
     const auto invalid = records(read(directory / "invalid-formal/node-details.jsonl"), "footer");
     require(invalid.size() == 1 && invalid[0].find("\"complete\":false") != std::string::npos &&
             invalid[0].find("\"formal_map\":false") != std::string::npos,
@@ -268,11 +269,11 @@ void testInactiveBoundaryRows(const std::filesystem::path& directory) {
     const auto retired = tree.addNode(tree.root(), "retired_consumer");
     const auto source = constant(graph, "source", producer);
     graph.setValueSemanticIds(source, std::array{producer, alias});
-    const auto live = graph.createOperation(OperationKind::kSystemTask, graph.internSymbol("live_user"));
+    const auto live = graph.createOperation(::wolvrix::lib::dialect::grh::op::systemTask, graph.internSymbol("live_user"));
     graph.addOperand(live, source);
     graph.setOpSemanticIds(live, {&consumer, 1});
     graph.addSemanticBoundaryUse({alias, consumer, source, live, 0, "data"});
-    const auto erased = graph.createOperation(OperationKind::kSystemTask, graph.internSymbol("erased_user"));
+    const auto erased = graph.createOperation(::wolvrix::lib::dialect::grh::op::systemTask, graph.internSymbol("erased_user"));
     graph.addOperand(erased, source);
     graph.setOpSemanticIds(erased, {&retired, 1});
     graph.addSemanticBoundaryUse({producer, retired, source, erased, 0, "data"});
@@ -285,7 +286,7 @@ void testInactiveBoundaryRows(const std::filesystem::path& directory) {
     const auto verify = [&](std::string_view stage) {
         const std::vector<SemanticBoundaryUse> original(graph.semanticBoundaryUses().begin(), graph.semanticBoundaryUses().end());
         const auto output = directory / std::string(stage);
-        writeSemanticSnapshot(graph, output, {}, stage, std::array{alias});
+        ::wolvrix::lib::transform::writeSemanticSnapshot(graph, output, {}, stage, std::array{alias});
         const auto details = read(output / "node-details.jsonl");
         const auto boundaries = records(details, "boundary");
         require(boundaries.size() == 1 && boundaries[0].find("\"ordinal\":1,") != std::string::npos,

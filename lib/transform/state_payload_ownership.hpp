@@ -1,8 +1,9 @@
 #ifndef WOLVRIX_TRANSFORM_STATE_PAYLOAD_OWNERSHIP_HPP
 #define WOLVRIX_TRANSFORM_STATE_PAYLOAD_OWNERSHIP_HPP
 
-#include "core/grh.hpp"
-#include "core/op_descriptor.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/builders.hpp"
+#include "core/op_definition.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -20,10 +21,10 @@ namespace wolvrix::lib::transform::detail {
 // analysis, so no borrowed graph span survives a mutableStore()/observer call.
 template<typename LiveOperation, typename LiveValue, typename EligibleOwner>
 class StatePayloadOwnership {
-    using OperationId = grh::OperationId;
-    using ValueId = grh::ValueId;
-    using SemanticId = grh::SemanticId;
-    using Kind = grh::OperationKind;
+    using OperationId = core::OperationId;
+    using ValueId = core::ValueId;
+    using SemanticId = core::SemanticId;
+    using Kind = core::OperationKind;
     struct Proof {
         SemanticId consumer = 0;
         OperationId writer;
@@ -32,12 +33,12 @@ class StatePayloadOwnership {
     struct Cached { uint8_t status = 0; Proof proof; };
     struct SourceCurrent { SemanticId current = 0; bool conflict = false; };
     struct SourceBinding { OperationId writer; ValueId value; bool conflict = false; };
-    const grh::Graph &graph_;
+    const core::Graph &graph_;
     LiveOperation liveOperation_;
     LiveValue liveValue_;
     EligibleOwner eligibleOwner_;
-    std::unordered_map<OperationId, Cached, grh::OperationIdHash> cache_;
-    std::unordered_map<OperationId, std::vector<std::pair<SemanticId, ValueId>>, grh::OperationIdHash> nextBindings_;
+    std::unordered_map<OperationId, Cached, core::OperationIdHash> cache_;
+    std::unordered_map<OperationId, std::vector<std::pair<SemanticId, ValueId>>, core::OperationIdHash> nextBindings_;
     std::unordered_map<SemanticId, SourceCurrent> sourceCurrents_;
     std::unordered_map<SemanticId, SourceBinding> sourceBindings_;
     std::size_t work_ = 0;
@@ -52,8 +53,8 @@ class StatePayloadOwnership {
         return true;
     }
     static bool reconstruction(Kind kind) {
-        return kind == Kind::kAssign || kind == Kind::kConcat ||
-               kind == Kind::kArrayCreate || kind == Kind::kSliceStatic || kind == Kind::kMux;
+        return kind == wolvrix::lib::dialect::grh::op::assign || kind == wolvrix::lib::dialect::grh::op::concat ||
+               kind == wolvrix::lib::dialect::grh::op::arrayCreate || kind == wolvrix::lib::dialect::grh::op::sliceStatic || kind == wolvrix::lib::dialect::grh::op::mux;
     }
     std::optional<std::string> storageSymbol(OperationId writer) const {
         const auto attr = graph_.opAttrRange(writer).find("regSymbol");
@@ -62,8 +63,8 @@ class StatePayloadOwnership {
     }
     Proof writerProof(OperationId writer, std::size_t slot, ValueId value) {
         const auto kind = graph_.opKind(writer);
-        if (kind != Kind::kRegisterWritePort && kind != Kind::kRegisterWriteArrayPort) return {};
-        const auto indices = kind == Kind::kRegisterWriteArrayPort ? grh::arrayPortIndexCount(graph_, writer) :
+        if (kind != wolvrix::lib::dialect::grh::op::registerWritePort && kind != wolvrix::lib::dialect::grh::op::registerWriteArrayPort) return {};
+        const auto indices = kind == wolvrix::lib::dialect::grh::op::registerWriteArrayPort ? ::wolvrix::lib::dialect::grh::arrayPortIndexCount(graph_, writer) :
             std::optional<std::size_t>{0};
         const auto operands = graph_.opOperands(writer);
         if (!indices || slot != 1 + *indices || slot >= operands.size() || operands[slot] != value) return {};
@@ -75,7 +76,7 @@ class StatePayloadOwnership {
         const auto symbol = storageSymbol(writer);
         if (!symbol) return {};
         const auto declaration = graph_.findOperation(*symbol);
-        if (!declaration || !liveOperation_(declaration) || graph_.opKind(declaration) != Kind::kRegister) return {};
+        if (!declaration || !liveOperation_(declaration) || graph_.opKind(declaration) != wolvrix::lib::dialect::grh::op::registerDecl) return {};
         const auto current = graph_.opSemanticIds(declaration);
         if (current.empty() || !step(current.size())) return {};
         bool relation = false;
@@ -104,8 +105,8 @@ class StatePayloadOwnership {
         for (const auto ref : owned) {
             const OperationId operation{ref.index, ref.generation, graph_.id()};
             if (!liveOperation_(operation)) continue;
-            if (grh::isRegisterWritePortKind(graph_.opKind(operation)) && storageSymbol(operation) != symbol) return {};
-            if (sourceScope && operation != writer && grh::operationEffect(graph_, operation) != grh::OpEffect::Pure)
+            if (::wolvrix::lib::dialect::grh::isRegisterWritePortKind(graph_.opKind(operation)) && storageSymbol(operation) != symbol) return {};
+            if (sourceScope && operation != writer && core::operationEffect(graph_, operation) != core::OpEffect::Pure)
                 return {};
             ownsWriter |= operation == writer;
         }
@@ -124,7 +125,7 @@ class StatePayloadOwnership {
             return found->second.status == 2 ? found->second.proof : Proof{};
         if (cache_.size() >= 4096) { exhausted_ = true; return {}; }
         if (!reconstruction(graph_.opKind(operation)) ||
-            grh::operationEffect(graph_, operation) != grh::OpEffect::Pure) return {};
+            core::operationEffect(graph_, operation) != core::OpEffect::Pure) return {};
         cache_.emplace(operation, Cached{1, {}});
         const auto finish = [&](Proof proof) {
             auto &cached = cache_.at(operation);
@@ -168,14 +169,14 @@ public:
         SemanticId consumer;
         OperationId writer;
     };
-    StatePayloadOwnership(const grh::Graph &graph, LiveOperation liveOperation, LiveValue liveValue,
+    StatePayloadOwnership(const core::Graph &graph, LiveOperation liveOperation, LiveValue liveValue,
                           EligibleOwner eligibleOwner)
         : graph_(graph), liveOperation_(std::move(liveOperation)), liveValue_(std::move(liveValue)),
           eligibleOwner_(std::move(eligibleOwner)) {
         for (const auto &binding : graph_.semanticBindings()) {
-            if (binding.role == grh::SemanticBindingRole::Value || binding.role == grh::SemanticBindingRole::Predicate)
+            if (binding.role == core::SemanticBindingRole::Value || binding.role == core::SemanticBindingRole::Predicate)
                 continue;
-            const bool next = binding.role == grh::SemanticBindingRole::RegisterNext;
+            const bool next = binding.role == core::SemanticBindingRole::RegisterNext;
             if (next)
                 nextBindings_[binding.operation].push_back({binding.semantic, binding.value});
             const auto [source, inserted] = sourceBindings_.try_emplace(binding.semantic,

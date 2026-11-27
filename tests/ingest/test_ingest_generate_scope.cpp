@@ -1,4 +1,6 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -60,9 +62,9 @@ std::unique_ptr<CompilationBundle> compileInput(const std::filesystem::path& sou
     return bundle;
 }
 
-std::set<std::string> declaredSymbolTexts(const wolvrix::lib::grh::Graph& graph) {
+std::set<std::string> declaredSymbolTexts(const wolvrix::lib::core::Graph& graph) {
     std::set<std::string> out;
-    for (const wolvrix::lib::grh::SymbolId sym : graph.declaredSymbols()) {
+    for (const wolvrix::lib::core::SymbolId sym : graph.declaredSymbols()) {
         if (sym.valid()) {
             out.emplace(graph.symbolText(sym));
         }
@@ -70,7 +72,7 @@ std::set<std::string> declaredSymbolTexts(const wolvrix::lib::grh::Graph& graph)
     return out;
 }
 
-const wolvrix::lib::grh::Graph::GenerateGroup* findGroup(const wolvrix::lib::grh::Graph& graph,
+const wolvrix::lib::core::Graph::GenerateGroup* findGroup(const wolvrix::lib::core::Graph& graph,
                                                          std::string_view scope,
                                                          std::string_view name) {
     for (const auto& group : graph.generateGroups()) {
@@ -81,8 +83,8 @@ const wolvrix::lib::grh::Graph::GenerateGroup* findGroup(const wolvrix::lib::grh
     return nullptr;
 }
 
-bool groupMembersMatch(const wolvrix::lib::grh::Graph& graph,
-                       const wolvrix::lib::grh::Graph::GenerateGroup& group,
+bool groupMembersMatch(const wolvrix::lib::core::Graph& graph,
+                       const wolvrix::lib::core::Graph::GenerateGroup& group,
                        const std::vector<std::string>& expected) {
     if (group.symbols.size() != expected.size()) {
         return false;
@@ -95,25 +97,13 @@ bool groupMembersMatch(const wolvrix::lib::grh::Graph& graph,
     return true;
 }
 
-std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation& op,
-                                         std::string_view key) {
-    auto attr = op.attr(key);
-    if (!attr) {
-        return std::nullopt;
-    }
-    if (const auto* value = std::get_if<std::string>(&*attr)) {
-        return *value;
-    }
-    return std::nullopt;
-}
-
-bool hasAssignResult(const wolvrix::lib::grh::Graph& graph, std::string_view resultName) {
-    for (const wolvrix::lib::grh::OperationId opId : graph.operations()) {
-        const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
-        if (op.kind() != wolvrix::lib::grh::OperationKind::kAssign) {
+bool hasAssignResult(const wolvrix::lib::core::Graph& graph, std::string_view resultName) {
+    for (const wolvrix::lib::core::OperationId opId : graph.operations()) {
+        const wolvrix::lib::core::Operation op = graph.getOperation(opId);
+        if (op.kind() != ::wolvrix::lib::dialect::grh::op::assign) {
             continue;
         }
-        for (const wolvrix::lib::grh::ValueId result : op.results()) {
+        for (const wolvrix::lib::core::ValueId result : op.results()) {
             if (graph.getValue(result).symbolText() == resultName) {
                 return true;
             }
@@ -122,8 +112,8 @@ bool hasAssignResult(const wolvrix::lib::grh::Graph& graph, std::string_view res
     return false;
 }
 
-int testBasic(const wolvrix::lib::grh::Design& design) {
-    const wolvrix::lib::grh::Graph* graph = design.findGraph("generate_scope_basic");
+int testBasic(const wolvrix::lib::core::Design& design) {
+    const wolvrix::lib::core::Graph* graph = design.findGraph("generate_scope_basic");
     if (!graph) {
         return fail("Missing generate_scope_basic graph");
     }
@@ -161,8 +151,8 @@ int testBasic(const wolvrix::lib::grh::Design& design) {
     return 0;
 }
 
-int testCollision(const wolvrix::lib::grh::Design& design) {
-    const wolvrix::lib::grh::Graph* graph = design.findGraph("generate_scope_collision");
+int testCollision(const wolvrix::lib::core::Design& design) {
+    const wolvrix::lib::core::Graph* graph = design.findGraph("generate_scope_collision");
     if (!graph) {
         return fail("Missing generate_scope_collision graph");
     }
@@ -171,7 +161,7 @@ int testCollision(const wolvrix::lib::grh::Design& design) {
     if (!declared.count("sig")) {
         return fail("Missing top-level declared symbol: sig");
     }
-    const wolvrix::lib::grh::ValueId topSig = graph->findValue("sig");
+    const wolvrix::lib::core::ValueId topSig = graph->findValue("sig");
     if (!topSig.valid()) {
         return fail("Top-level sig not resolvable");
     }
@@ -180,7 +170,7 @@ int testCollision(const wolvrix::lib::grh::Design& design) {
         if (!declared.count(name)) {
             return fail("Missing declared symbol: " + name);
         }
-        const wolvrix::lib::grh::ValueId copy = graph->findValue(name);
+        const wolvrix::lib::core::ValueId copy = graph->findValue(name);
         if (!copy.valid() || copy == topSig) {
             return fail("Generate-scope copy does not resolve distinctly: " + name);
         }
@@ -194,30 +184,30 @@ int testCollision(const wolvrix::lib::grh::Design& design) {
     return 0;
 }
 
-int testInit(const wolvrix::lib::grh::Design& design) {
-    const wolvrix::lib::grh::Graph* graph = design.findGraph("generate_scope_init");
+int testInit(const wolvrix::lib::core::Design& design) {
+    const wolvrix::lib::core::Graph* graph = design.findGraph("generate_scope_init");
     if (!graph) {
         return fail("Missing generate_scope_init graph");
     }
 
     int found = 0;
-    for (const wolvrix::lib::grh::OperationId opId : graph->operations()) {
-        const wolvrix::lib::grh::Operation op = graph->getOperation(opId);
-        if (op.kind() != wolvrix::lib::grh::OperationKind::kRegister) {
+    for (const wolvrix::lib::core::OperationId opId : graph->operations()) {
+        const wolvrix::lib::core::Operation op = graph->getOperation(opId);
+        if (op.kind() != ::wolvrix::lib::dialect::grh::op::registerDecl) {
             continue;
         }
         const std::string_view sym = op.symbolText();
         if (sym != "gen_init$0$acc" && sym != "gen_init$1$acc") {
             continue;
         }
-        const std::optional<std::string> initValue = getAttrString(op, "initValue");
-        if (!initValue || *initValue != "8'h3c") {
-            return fail("kRegister " + std::string(sym) + " missing initValue=8'h3c");
+        const ::wolvrix::lib::dialect::grh::InitSpec expected{{::wolvrix::lib::dialect::grh::InitKind::Constant, "8'h3c"}};
+        if (::wolvrix::lib::dialect::grh::explicitStateInitSpec(*graph, opId) != expected) {
+            return fail("grh.registerDecl " + std::string(sym) + " missing 8'h3c initializer");
         }
         ++found;
     }
     if (found != 2) {
-        return fail("Expected 2 generate-scope kRegister ops with initializer");
+        return fail("Expected 2 generate-scope grh.registerDecl ops with initializer");
     }
     return 0;
 }
@@ -229,7 +219,7 @@ int testGenerateScope(const std::filesystem::path& sourcePath) {
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
 
     if (int rc = testBasic(design)) {
         return rc;

@@ -1,4 +1,5 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "transform/activity_schedule.hpp"
 
@@ -14,6 +15,7 @@
 #include <vector>
 
 using namespace wolvrix::lib::transform;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -36,7 +38,7 @@ namespace
         return typed == nullptr ? nullptr : &typed->value;
     }
 
-    wolvrix::lib::grh::ValueId makeValue(wolvrix::lib::grh::Graph &graph,
+    wolvrix::lib::core::ValueId makeValue(wolvrix::lib::core::Graph &graph,
                                          const std::string &name,
                                          int32_t width,
                                          bool isSigned = false)
@@ -44,31 +46,31 @@ namespace
         return graph.createValue(graph.internSymbol(name), width, isSigned);
     }
 
-    wolvrix::lib::grh::ValueId makeConstant(wolvrix::lib::grh::Graph &graph,
+    wolvrix::lib::core::ValueId makeConstant(wolvrix::lib::core::Graph &graph,
                                             const std::string &opName,
                                             const std::string &valueName,
                                             int32_t width,
                                             std::string literal)
     {
         const auto value = makeValue(graph, valueName, width);
-        const auto op = graph.createOperation(wolvrix::lib::grh::OperationKind::kConstant,
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant,
                                               graph.internSymbol(opName));
         graph.addResult(op, value);
         graph.setAttr(op, "constValue", std::move(literal));
         return value;
     }
 
-    bool isCommitPhaseOp(const wolvrix::lib::grh::Operation &op)
+    bool isCommitPhaseOp(const wolvrix::lib::core::Operation &op)
     {
-        using wolvrix::lib::grh::OperationKind;
+        using wolvrix::lib::core::OperationKind;
         switch (op.kind())
         {
-        case OperationKind::kRegisterWritePort:
-        case OperationKind::kRegisterWriteMaskPort:
-        case OperationKind::kRegisterWriteArrayPort:
-        case OperationKind::kRegisterWriteArrayMaskPort:
-        case OperationKind::kRegisterFillPort:
-        case OperationKind::kLatchWritePort:
+        case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+        case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+        case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+        case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+        case ::wolvrix::lib::dialect::grh::op::registerFillPort:
+        case ::wolvrix::lib::dialect::grh::op::latchWritePort:
             return true;
         default:
             return false;
@@ -105,7 +107,7 @@ namespace
     }
 
     bool hasFanoutTo(const ActivityScheduleValueFanout &fanout,
-                     wolvrix::lib::grh::ValueId value,
+                     wolvrix::lib::core::ValueId value,
                      uint32_t supernode)
     {
         if (value.index == 0 || value.index > fanout.size())
@@ -118,7 +120,7 @@ namespace
 
     bool supernodeContains(const ActivityScheduleSupernodeToOps &supernodeToOps,
                            uint32_t supernode,
-                           wolvrix::lib::grh::OperationId opId)
+                           wolvrix::lib::core::OperationId opId)
     {
         if (supernode == kInvalidActivitySupernodeId || supernode >= supernodeToOps.size())
         {
@@ -176,7 +178,7 @@ namespace
         return std::stod(json.substr(pos + needle.size(), end - pos - needle.size()));
     }
 
-    int validateCommonScheduleShape(const wolvrix::lib::grh::Graph &graph,
+    int validateCommonScheduleShape(const wolvrix::lib::core::Graph &graph,
                                     const ScheduleView &schedule)
     {
         if (schedule.supernodeToOps == nullptr || schedule.opToSupernode == nullptr ||
@@ -378,7 +380,7 @@ int main()
     {
     {
         currentCase = "top";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("top");
         design.markAsTop("top");
 
@@ -389,32 +391,32 @@ int main()
         graph.bindInputPort("en", en);
         graph.bindInputPort("a", a);
 
-        const auto regDecl = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegister,
+        const auto regDecl = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl,
                                                    graph.internSymbol("q"));
         graph.setAttr(regDecl, "width", static_cast<int64_t>(8));
         graph.setAttr(regDecl, "isSigned", false);
 
         const auto qReadValue = makeValue(graph, "q_read", 8);
-        const auto qReadOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterReadPort,
+        const auto qReadOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort,
                                                    graph.internSymbol("q_read_op"));
         graph.addResult(qReadOp, qReadValue);
         graph.setAttr(qReadOp, "regSymbol", std::string("q"));
 
         const auto maskValue = makeValue(graph, "mask_all", 8);
-        const auto maskOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kConstant,
+        const auto maskOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant,
                                                   graph.internSymbol("mask_const"));
         graph.addResult(maskOp, maskValue);
         graph.setAttr(maskOp, "constValue", std::string("8'hFF"));
 
         const auto sumValue = makeValue(graph, "sum", 8);
-        const auto addOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kAdd,
+        const auto addOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::add,
                                                  graph.internSymbol("sum_add"));
         graph.addOperand(addOp, qReadValue);
         graph.addOperand(addOp, a);
         graph.addResult(addOp, sumValue);
         graph.bindOutputPort("y", sumValue);
 
-        const auto writeOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterWritePort,
+        const auto writeOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                                                    graph.internSymbol("q_write"));
         graph.addOperand(writeOp, en);
         graph.addOperand(writeOp, sumValue);
@@ -509,19 +511,19 @@ int main()
 
     {
         currentCase = "source_compute";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("source_compute");
         design.markAsTop("source_compute");
 
         const auto a = makeValue(graph, "a", 8);
         graph.bindInputPort("a", a);
         const auto c = makeValue(graph, "c", 8);
-        const auto cOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kConstant,
+        const auto cOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant,
                                                graph.internSymbol("const_source"));
         graph.addResult(cOp, c);
         graph.setAttr(cOp, "constValue", std::string("8'h01"));
         const auto y = makeValue(graph, "y", 8);
-        const auto addOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kAdd,
+        const auto addOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::add,
                                                  graph.internSymbol("add"));
         graph.addOperand(addOp, a);
         graph.addOperand(addOp, c);
@@ -553,10 +555,10 @@ int main()
             return fail("Expected compute op to map to a supernode");
         }
         bool foundLocalConstClone = false;
-        wolvrix::lib::grh::OperationId clonedConstOp = wolvrix::lib::grh::OperationId::invalid();
+        wolvrix::lib::core::OperationId clonedConstOp = wolvrix::lib::core::OperationId::invalid();
         for (const auto opId : (*schedule.supernodeToOps)[addSupernode])
         {
-            if (opId != cOp && graph.opKind(opId) == wolvrix::lib::grh::OperationKind::kConstant)
+            if (opId != cOp && graph.opKind(opId) == ::wolvrix::lib::dialect::grh::op::constant)
             {
                 foundLocalConstClone = true;
                 clonedConstOp = opId;
@@ -566,7 +568,7 @@ int main()
         {
             for (const auto opId : graph.operations())
             {
-                if (opId != cOp && graph.opKind(opId) == wolvrix::lib::grh::OperationKind::kConstant)
+                if (opId != cOp && graph.opKind(opId) == ::wolvrix::lib::dialect::grh::op::constant)
                 {
                     const auto supernode = (*schedule.opToSupernode)[opId.index - 1];
                     if (supernode != kInvalidActivitySupernodeId)
@@ -591,7 +593,7 @@ int main()
 
     {
         currentCase = "plain trigger equal chain";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("plain_trigger_equal_chain");
         design.markAsTop("plain_trigger_equal_chain");
 
@@ -599,13 +601,13 @@ int main()
         graph.bindInputPort("a", a);
 
         const auto mid = makeValue(graph, "mid", 1);
-        const auto first = graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign,
+        const auto first = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                  graph.internSymbol("first_assign"));
         graph.addOperand(first, a);
         graph.addResult(first, mid);
 
         const auto out = makeValue(graph, "out", 1);
-        const auto second = graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign,
+        const auto second = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                   graph.internSymbol("second_assign"));
         graph.addOperand(second, mid);
         graph.addResult(second, out);
@@ -648,7 +650,7 @@ int main()
 
     {
         currentCase = "plain coarsen chain";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("plain_coarsen_chain");
         design.markAsTop("plain_coarsen_chain");
 
@@ -656,13 +658,13 @@ int main()
         graph.bindInputPort("a", a);
 
         const auto mid = makeValue(graph, "mid", 1);
-        const auto first = graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign,
+        const auto first = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                  graph.internSymbol("first_assign"));
         graph.addOperand(first, a);
         graph.addResult(first, mid);
 
         const auto out = makeValue(graph, "out", 1);
-        const auto second = graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign,
+        const auto second = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                   graph.internSymbol("second_assign"));
         graph.addOperand(second, mid);
         graph.addResult(second, out);
@@ -700,7 +702,7 @@ int main()
 
     {
         currentCase = "plain sibling coarsen";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("plain_sibling_coarsen");
         design.markAsTop("plain_sibling_coarsen");
 
@@ -710,21 +712,21 @@ int main()
         graph.bindInputPort("b", b);
 
         const auto rootValue = makeValue(graph, "root_value", 1);
-        const auto root = graph.createOperation(wolvrix::lib::grh::OperationKind::kAnd,
+        const auto root = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitAnd,
                                                 graph.internSymbol("root_assign"));
         graph.addOperand(root, a);
         graph.addOperand(root, b);
         graph.addResult(root, rootValue);
 
         const auto leftValue = makeValue(graph, "left_value", 1);
-        const auto left = graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign,
+        const auto left = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                 graph.internSymbol("left_assign"));
         graph.addOperand(left, rootValue);
         graph.addResult(left, leftValue);
         graph.bindOutputPort("left_out", leftValue);
 
         const auto rightValue = makeValue(graph, "right_value", 1);
-        const auto right = graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign,
+        const auto right = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                                  graph.internSymbol("right_assign"));
         graph.addOperand(right, rootValue);
         graph.addResult(right, rightValue);
@@ -767,7 +769,7 @@ int main()
 
     {
         currentCase = "mem_read";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("mem_read");
         design.markAsTop("mem_read");
 
@@ -775,19 +777,19 @@ int main()
         const auto a = makeValue(graph, "a", 8);
         graph.bindInputPort("addr", addr);
         graph.bindInputPort("a", a);
-        const auto memDecl = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegister,
+        const auto memDecl = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl,
                                                    graph.internSymbol("m"));
         graph.setAttr(memDecl, "width", static_cast<int64_t>(32));
         graph.setAttr(memDecl, "isSigned", false);
         graph.setAttr(memDecl, "shape", std::vector<int64_t>{4});
         const auto readValue = makeValue(graph, "r", 8);
-        const auto readOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort,
+        const auto readOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadArrayPort,
                                                   graph.internSymbol("read"));
         graph.setAttr(readOp, "regSymbol", std::string("m"));
         graph.addOperand(readOp, addr);
         graph.addResult(readOp, readValue);
         const auto y = makeValue(graph, "y", 8);
-        const auto xorOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kXor,
+        const auto xorOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitXor,
                                                  graph.internSymbol("xor"));
         graph.addOperand(xorOp, readValue);
         graph.addOperand(xorOp, a);
@@ -816,7 +818,7 @@ int main()
         std::size_t scheduledMemoryReadCount = 0;
         for (const auto opId : graph.operations())
         {
-            if (graph.opKind(opId) == wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort)
+            if (graph.opKind(opId) == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort)
             {
                 ++memoryReadCount;
                 if (opId.index > 0 &&
@@ -843,7 +845,7 @@ int main()
 
     {
         currentCase = "common_expr";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("common_expr");
         design.markAsTop("common_expr");
 
@@ -856,20 +858,20 @@ int main()
         graph.bindInputPort("c", c);
         graph.bindInputPort("d", d);
         const auto shared = makeValue(graph, "shared", 8);
-        const auto sharedOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kAdd,
+        const auto sharedOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::add,
                                                     graph.internSymbol("shared_op"));
         graph.addOperand(sharedOp, a);
         graph.addOperand(sharedOp, b);
         graph.addResult(sharedOp, shared);
         const auto y0 = makeValue(graph, "y0", 8);
-        const auto andOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kAnd,
+        const auto andOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitAnd,
                                                  graph.internSymbol("and"));
         graph.addOperand(andOp, shared);
         graph.addOperand(andOp, c);
         graph.addResult(andOp, y0);
         graph.bindOutputPort("y0", y0);
         const auto y1 = makeValue(graph, "y1", 8);
-        const auto xorOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kXor,
+        const auto xorOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitXor,
                                                  graph.internSymbol("xor"));
         graph.addOperand(xorOp, shared);
         graph.addOperand(xorOp, d);
@@ -918,7 +920,7 @@ int main()
 
     {
         currentCase = "shared_condition_feedback_cycle";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("shared_condition_feedback_cycle");
         design.markAsTop("shared_condition_feedback_cycle");
 
@@ -943,39 +945,39 @@ int main()
         graph.bindInputPort("idx", idx);
         graph.bindInputPort("dummy", dummy);
 
-        const auto regDecl = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegister,
+        const auto regDecl = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl,
                                                    graph.internSymbol("q"));
         graph.setAttr(regDecl, "width", static_cast<int64_t>(27));
         graph.setAttr(regDecl, "isSigned", false);
 
         const auto two = makeValue(graph, "two", 2);
-        const auto twoOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kConstant,
+        const auto twoOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant,
                                                  graph.internSymbol("two_const"));
         graph.addResult(twoOp, two);
         graph.setAttr(twoOp, "constValue", std::string("2'h2"));
 
         const auto mask = makeValue(graph, "mask", 27);
-        const auto maskOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kConstant,
+        const auto maskOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant,
                                                   graph.internSymbol("mask_const"));
         graph.addResult(maskOp, mask);
         graph.setAttr(maskOp, "constValue", std::string("27'h7ffffff"));
 
         const auto onlyS2 = makeValue(graph, "only_s2", 1);
-        const auto onlyS2Op = graph.createOperation(wolvrix::lib::grh::OperationKind::kEq,
+        const auto onlyS2Op = graph.createOperation(::wolvrix::lib::dialect::grh::op::eq,
                                                     graph.internSymbol("only_s2_eq"));
         graph.addOperand(onlyS2Op, req);
         graph.addOperand(onlyS2Op, two);
         graph.addResult(onlyS2Op, onlyS2);
 
         const auto cond = makeValue(graph, "write_cond", 1);
-        const auto condOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kOr,
+        const auto condOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitOr,
                                                   graph.internSymbol("write_cond_or"));
         graph.addOperand(condOp, onlyS2);
         graph.addOperand(condOp, flag);
         graph.addResult(condOp, cond);
 
         const auto gvpn = makeValue(graph, "gvpn", 27);
-        const auto gvpnOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kMux,
+        const auto gvpnOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::mux,
                                                   graph.internSymbol("gvpn_mux"));
         graph.addOperand(gvpnOp, onlyS2);
         graph.addOperand(gvpnOp, a);
@@ -983,7 +985,7 @@ int main()
         graph.addResult(gvpnOp, gvpn);
 
         const auto earlyUse = makeValue(graph, "early_use", 27);
-        const auto earlyUseOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kXor,
+        const auto earlyUseOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitXor,
                                                       graph.internSymbol("early_gvpn_use"));
         graph.addOperand(earlyUseOp, gvpn);
         graph.addOperand(earlyUseOp, dummy);
@@ -991,14 +993,14 @@ int main()
         graph.bindOutputPort("early_use", earlyUse);
 
         const auto packed = makeValue(graph, "packed", 54);
-        const auto packedOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kConcat,
+        const auto packedOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::concat,
                                                     graph.internSymbol("packed_concat"));
         graph.addOperand(packedOp, c);
         graph.addOperand(packedOp, gvpn);
         graph.addResult(packedOp, packed);
 
         const auto selected = makeValue(graph, "selected", 27);
-        const auto selectedOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kSliceDynamic,
+        const auto selectedOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceDynamic,
                                                       graph.internSymbol("selected_dynamic_slice"));
         graph.addOperand(selectedOp, packed);
         graph.addOperand(selectedOp, idx);
@@ -1006,14 +1008,14 @@ int main()
         graph.setAttr(selectedOp, "sliceWidth", static_cast<int64_t>(27));
 
         const auto rhs = makeValue(graph, "rhs", 27);
-        const auto rhsOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kMux,
+        const auto rhsOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::mux,
                                                  graph.internSymbol("rhs_mux"));
         graph.addOperand(rhsOp, cond);
         graph.addOperand(rhsOp, selected);
         graph.addOperand(rhsOp, fallback);
         graph.addResult(rhsOp, rhs);
 
-        const auto writeOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterWritePort,
+        const auto writeOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                                                    graph.internSymbol("q_write"));
         graph.addOperand(writeOp, en);
         graph.addOperand(writeOp, rhs);
@@ -1053,7 +1055,7 @@ int main()
 
     {
         currentCase = "declared_value_local_compute";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("declared_value_local_compute");
         design.markAsTop("declared_value_local_compute");
 
@@ -1067,14 +1069,14 @@ int main()
         const auto wireSym = graph.internSymbol("declared_wire");
         graph.addDeclaredSymbol(wireSym);
         const auto declaredWire = graph.createValue(wireSym, 8, false);
-        const auto declaredProducer = graph.createOperation(wolvrix::lib::grh::OperationKind::kAdd,
+        const auto declaredProducer = graph.createOperation(::wolvrix::lib::dialect::grh::op::add,
                                                             graph.internSymbol("declared_producer"));
         graph.addOperand(declaredProducer, a);
         graph.addOperand(declaredProducer, b);
         graph.addResult(declaredProducer, declaredWire);
 
         const auto y = makeValue(graph, "y", 8);
-        const auto consumer = graph.createOperation(wolvrix::lib::grh::OperationKind::kXor,
+        const auto consumer = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitXor,
                                                     graph.internSymbol("declared_consumer"));
         graph.addOperand(consumer, declaredWire);
         graph.addOperand(consumer, c);
@@ -1121,7 +1123,7 @@ int main()
 
     {
         currentCase = "declared_value_compute_node_boundary";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("declared_value_compute_node_boundary");
         design.markAsTop("declared_value_compute_node_boundary");
 
@@ -1135,14 +1137,14 @@ int main()
         const auto wireSym = graph.internSymbol("declared_wire");
         graph.addDeclaredSymbol(wireSym);
         const auto declaredWire = graph.createValue(wireSym, 8, false);
-        const auto producer = graph.createOperation(wolvrix::lib::grh::OperationKind::kAdd,
+        const auto producer = graph.createOperation(::wolvrix::lib::dialect::grh::op::add,
                                                     graph.internSymbol("declared_producer"));
         graph.addOperand(producer, a);
         graph.addOperand(producer, b);
         graph.addResult(producer, declaredWire);
 
         const auto y = makeValue(graph, "y", 8);
-        const auto consumer = graph.createOperation(wolvrix::lib::grh::OperationKind::kXor,
+        const auto consumer = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitXor,
                                                     graph.internSymbol("declared_consumer"));
         graph.addOperand(consumer, declaredWire);
         graph.addOperand(consumer, c);
@@ -1194,19 +1196,18 @@ int main()
 
     {
         currentCase = "declared_source_clone_boundary";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("declared_source_clone_boundary");
         design.markAsTop("declared_source_clone_boundary");
-        using K = wolvrix::lib::grh::OperationKind;
 
-        const auto reg = graph.createOperation(K::kRegister, graph.internSymbol("q"));
+        const auto reg = graph.createOperation(wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol("q"));
         graph.setAttr(reg, "width", int64_t{8});
         graph.setAttr(reg, "isSigned", false);
 
         const auto readSym = graph.internSymbol("q_read");
         graph.addDeclaredSymbol(readSym);
         const auto qRead = graph.createValue(readSym, 8, false);
-        const auto readOp = graph.createOperation(K::kRegisterReadPort, graph.internSymbol("q_read_op"));
+        const auto readOp = graph.createOperation(wolvrix::lib::dialect::grh::op::registerReadPort, graph.internSymbol("q_read_op"));
         graph.addResult(readOp, qRead);
         graph.setAttr(readOp, "regSymbol", std::string("q"));
 
@@ -1214,7 +1215,7 @@ int main()
         graph.bindInputPort("a", a);
 
         const auto y = makeValue(graph, "y", 8);
-        const auto consumer = graph.createOperation(K::kXor, graph.internSymbol("consumer"));
+        const auto consumer = graph.createOperation(wolvrix::lib::dialect::grh::op::bitXor, graph.internSymbol("consumer"));
         graph.addOperand(consumer, qRead);
         graph.addOperand(consumer, a);
         graph.addResult(consumer, y);
@@ -1252,7 +1253,7 @@ int main()
         const auto clonedReadValue = consumerOperands.front();
         const auto clonedReadOp = graph.valueDef(clonedReadValue);
         if (!clonedReadOp.valid() ||
-            graph.opKind(clonedReadOp) != K::kRegisterReadPort)
+            graph.opKind(clonedReadOp) != wolvrix::lib::dialect::grh::op::registerReadPort)
         {
             return fail("Expected cloned source value to be defined by a register read");
         }
@@ -1276,7 +1277,7 @@ int main()
 
     {
         currentCase = "coarsen_respects_compute_supernode_op_limit";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("coarsen_respects_compute_supernode_op_limit");
         design.markAsTop("coarsen_respects_compute_supernode_op_limit");
 
@@ -1285,12 +1286,12 @@ int main()
         graph.bindInputPort("a", a);
         graph.bindInputPort("b", b);
 
-        std::vector<wolvrix::lib::grh::ValueId> leaves;
+        std::vector<wolvrix::lib::core::ValueId> leaves;
         leaves.reserve(10);
         for (int i = 0; i < 10; ++i)
         {
             const auto result = makeValue(graph, "leaf_" + std::to_string(i), 8);
-            const auto op = graph.createOperation(wolvrix::lib::grh::OperationKind::kXor,
+            const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitXor,
                                                   graph.internSymbol("leaf_op_" + std::to_string(i)));
             graph.addOperand(op, a);
             graph.addOperand(op, b);
@@ -1298,11 +1299,11 @@ int main()
             leaves.push_back(result);
         }
 
-        wolvrix::lib::grh::ValueId cursor = leaves.front();
+        wolvrix::lib::core::ValueId cursor = leaves.front();
         for (std::size_t i = 1; i < leaves.size(); ++i)
         {
             const auto result = makeValue(graph, "reduce_" + std::to_string(i), 8);
-            const auto op = graph.createOperation(wolvrix::lib::grh::OperationKind::kOr,
+            const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitOr,
                                                   graph.internSymbol("reduce_op_" + std::to_string(i)));
             graph.addOperand(op, cursor);
             graph.addOperand(op, leaves[i]);
@@ -1344,7 +1345,7 @@ int main()
 
     {
         currentCase = "split_oversize_compute_node";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("split_oversize_compute_node");
         design.markAsTop("split_oversize_compute_node");
 
@@ -1353,12 +1354,12 @@ int main()
         graph.bindInputPort("a", a);
         graph.bindInputPort("b", b);
 
-        std::vector<wolvrix::lib::grh::OperationId> ops;
-        wolvrix::lib::grh::ValueId cursor = a;
+        std::vector<wolvrix::lib::core::OperationId> ops;
+        wolvrix::lib::core::ValueId cursor = a;
         for (int i = 0; i < 5; ++i)
         {
             const auto result = makeValue(graph, "chain_" + std::to_string(i), 8);
-            const auto op = graph.createOperation(wolvrix::lib::grh::OperationKind::kXor,
+            const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitXor,
                                                   graph.internSymbol("chain_op_" + std::to_string(i)));
             graph.addOperand(op, cursor);
             graph.addOperand(op, b);
@@ -1437,7 +1438,7 @@ int main()
 
     {
         currentCase = "commit_chunk";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("commit_chunk");
         design.markAsTop("commit_chunk");
 
@@ -1453,12 +1454,12 @@ int main()
         graph.bindInputPort("d1", d1);
         for (const char *name : {"q0", "q1"})
         {
-            const auto reg = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegister,
+            const auto reg = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl,
                                                    graph.internSymbol(name));
             graph.setAttr(reg, "width", static_cast<int64_t>(8));
             graph.setAttr(reg, "isSigned", false);
         }
-        const auto write0 = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterWritePort,
+        const auto write0 = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                                                   graph.internSymbol("w0"));
         graph.addOperand(write0, en);
         graph.addOperand(write0, d0);
@@ -1466,7 +1467,7 @@ int main()
         graph.addOperand(write0, clk);
         graph.setAttr(write0, "regSymbol", std::string("q0"));
         graph.setAttr(write0, "eventEdge", std::vector<std::string>{"posedge"});
-        const auto write1 = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterWritePort,
+        const auto write1 = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                                                   graph.internSymbol("w1"));
         graph.addOperand(write1, en);
         graph.addOperand(write1, d1);
@@ -1504,7 +1505,7 @@ int main()
 
     {
         currentCase = "commit_guard_event_bucket";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("commit_guard_event_bucket");
         design.markAsTop("commit_guard_event_bucket");
 
@@ -1528,13 +1529,13 @@ int main()
         graph.bindInputPort("d3", d3);
         for (const char *name : {"q0", "q1", "q2", "q3"})
         {
-            const auto reg = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegister,
+            const auto reg = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl,
                                                    graph.internSymbol(name));
             graph.setAttr(reg, "width", static_cast<int64_t>(8));
             graph.setAttr(reg, "isSigned", false);
         }
 
-        const auto write0 = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterWritePort,
+        const auto write0 = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                                                   graph.internSymbol("w0"));
         graph.addOperand(write0, en);
         graph.addOperand(write0, d0);
@@ -1542,7 +1543,7 @@ int main()
         graph.addOperand(write0, clk);
         graph.setAttr(write0, "regSymbol", std::string("q0"));
         graph.setAttr(write0, "eventEdge", std::vector<std::string>{"posedge"});
-        const auto write1 = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterWritePort,
+        const auto write1 = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                                                   graph.internSymbol("w1"));
         graph.addOperand(write1, otherEn);
         graph.addOperand(write1, d1);
@@ -1550,7 +1551,7 @@ int main()
         graph.addOperand(write1, clk);
         graph.setAttr(write1, "regSymbol", std::string("q1"));
         graph.setAttr(write1, "eventEdge", std::vector<std::string>{"posedge"});
-        const auto write2 = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterWritePort,
+        const auto write2 = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                                                   graph.internSymbol("w2"));
         graph.addOperand(write2, en);
         graph.addOperand(write2, d2);
@@ -1558,7 +1559,7 @@ int main()
         graph.addOperand(write2, clk);
         graph.setAttr(write2, "regSymbol", std::string("q2"));
         graph.setAttr(write2, "eventEdge", std::vector<std::string>{"posedge"});
-        const auto write3 = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterWritePort,
+        const auto write3 = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                                                   graph.internSymbol("w3"));
         graph.addOperand(write3, thirdEn);
         graph.addOperand(write3, d3);
@@ -1618,7 +1619,7 @@ int main()
 
     {
         currentCase = "ordered_memory_write_atomic_chunk";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("ordered_memory_write_atomic_chunk");
         design.markAsTop("ordered_memory_write_atomic_chunk");
 
@@ -1635,7 +1636,7 @@ int main()
         graph.bindInputPort("high_data", highData);
         graph.bindInputPort("low_data", lowData);
 
-        const auto memory = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegister,
+        const auto memory = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl,
                                                   graph.internSymbol("mem"));
         graph.setAttr(memory, "width", int64_t{32});
         graph.setAttr(memory, "isSigned", false);
@@ -1645,9 +1646,9 @@ int main()
         // application order is the op declaration order (later write wins), so
         // the lower-priority data is declared first.
         const auto addWrite = [&](std::string_view name,
-                                  wolvrix::lib::grh::ValueId data)
+                                  wolvrix::lib::core::ValueId data)
         {
-            const auto write = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterWriteArrayMaskPort,
+            const auto write = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort,
                                                      graph.internSymbol(name));
             graph.addOperand(write, en);
             graph.addOperand(write, addr);
@@ -1704,7 +1705,7 @@ int main()
 
     {
         currentCase = "commit_guard_event_oversize_bucket";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("commit_guard_event_oversize_bucket");
         design.markAsTop("commit_guard_event_oversize_bucket");
 
@@ -1724,13 +1725,13 @@ int main()
         graph.bindInputPort("d2", d2);
         for (const char *name : {"q0", "q1", "q2"})
         {
-            const auto reg = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegister,
+            const auto reg = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl,
                                                    graph.internSymbol(name));
             graph.setAttr(reg, "width", static_cast<int64_t>(8));
             graph.setAttr(reg, "isSigned", false);
         }
 
-        const auto write0 = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterWritePort,
+        const auto write0 = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                                                   graph.internSymbol("w0"));
         graph.addOperand(write0, en);
         graph.addOperand(write0, d0);
@@ -1738,7 +1739,7 @@ int main()
         graph.addOperand(write0, clk);
         graph.setAttr(write0, "regSymbol", std::string("q0"));
         graph.setAttr(write0, "eventEdge", std::vector<std::string>{"posedge"});
-        const auto write1 = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterWritePort,
+        const auto write1 = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                                                   graph.internSymbol("w1"));
         graph.addOperand(write1, otherEn);
         graph.addOperand(write1, d1);
@@ -1746,7 +1747,7 @@ int main()
         graph.addOperand(write1, clk);
         graph.setAttr(write1, "regSymbol", std::string("q1"));
         graph.setAttr(write1, "eventEdge", std::vector<std::string>{"posedge"});
-        const auto write2 = graph.createOperation(wolvrix::lib::grh::OperationKind::kRegisterWritePort,
+        const auto write2 = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                                                   graph.internSymbol("w2"));
         graph.addOperand(write2, en);
         graph.addOperand(write2, d2);
@@ -1797,7 +1798,7 @@ int main()
 
     {
         currentCase = "final_topo_level_op";
-        wolvrix::lib::grh::Design design;
+        wolvrix::lib::core::Design design;
         auto &graph = design.createGraph("final_topo_level_op");
         design.markAsTop("final_topo_level_op");
 
@@ -1806,21 +1807,21 @@ int main()
         graph.bindInputPort("a", a);
         graph.bindInputPort("b", b);
         const auto notAValue = makeValue(graph, "not_a_value", 8);
-        const auto notA = graph.createOperation(wolvrix::lib::grh::OperationKind::kNot,
+        const auto notA = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot,
                                                 graph.internSymbol("not_a"));
         graph.addOperand(notA, a);
         graph.addResult(notA, notAValue);
         graph.bindOutputPort("not_a", notAValue);
 
         const auto notBValue = makeValue(graph, "not_b_value", 8);
-        const auto notB = graph.createOperation(wolvrix::lib::grh::OperationKind::kNot,
+        const auto notB = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot,
                                                 graph.internSymbol("not_b"));
         graph.addOperand(notB, b);
         graph.addResult(notB, notBValue);
         graph.bindOutputPort("not_b", notBValue);
 
         const auto notCValue = makeValue(graph, "not_c_value", 8);
-        const auto notC = graph.createOperation(wolvrix::lib::grh::OperationKind::kNot,
+        const auto notC = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot,
                                                 graph.internSymbol("not_c"));
         graph.addOperand(notC, notBValue);
         graph.addResult(notC, notCValue);

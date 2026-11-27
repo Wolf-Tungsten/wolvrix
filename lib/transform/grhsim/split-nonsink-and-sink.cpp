@@ -1,4 +1,6 @@
 #include "transform/grhsim/split-nonsink-and-sink.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include "partition-internal.hpp"
 
@@ -6,30 +8,27 @@
 
 namespace wolvrix::lib::transform::grhsim {
 namespace {
-using namespace grh;
+using namespace core;
 using namespace detail;
 }
 
 SplitNonsinkAndSinkPass::SplitNonsinkAndSinkPass(SplitNonsinkAndSinkOptions options)
-    : Pass("grhsim-split-nonsink-and-sink", "grhsim-split-nonsink-and-sink", "Split General into nonsink and state sinks"),
+    : core::Pass("split-nonsink-and-sink", "split-nonsink-and-sink", "Split General into nonsink and state sinks"),
       options_(std::move(options)) {}
 
-bool SplitNonsinkAndSinkPass::supportsDialect(std::string_view dialect) const noexcept {
-    return supports(dialect);
-}
-
-PassResult SplitNonsinkAndSinkPass::run() {
-    PassResult result;
+core::PassResult SplitNonsinkAndSinkPass::run() {
+    core::PassResult result;
     Graph* graph = nullptr;
     try {
         if (options_.memMinBytes > uint64_t(INT64_MAX)) throw std::invalid_argument("mem-min-bytes exceeds checkpoint range");
         graph = &partitionGraph(design(), options_.top);
-        if (stage(*graph) == "nonsink-sink-split") {
+        const auto phase = simulationStage(*graph);
+        if (phase == "nonsink-sink-split") {
             if (graph->metadata("grhsim.memMinBytes") != std::optional<AttributeValue>(int64_t(options_.memMinBytes)))
                 throw std::invalid_argument("Changed mem-min-bytes requires the event-output-split checkpoint");
             return result;
         }
-        if (stage(*graph) != "event-output-split") throw std::invalid_argument("General split requires event-output-split stage");
+        if (phase != "event-output-split") throw std::invalid_argument("General split requires event-output-split stage");
         const Owner generalOwner{"general"};
         const auto topo = topological(*graph, [&](OperationId op) { return sameOwner(ownerView(*graph, op), generalOwner); });
         const auto hasHistory = [&](OperationId op) {
@@ -37,8 +36,8 @@ PassResult SplitNonsinkAndSinkPass::run() {
         };
         std::unordered_map<OperationId, std::string, OperationIdHash> policy;
         for (const auto op : graph->operations()) {
-            if (graph->opKind(op) != OperationKind::kRegister && graph->opKind(op) != OperationKind::kLatch) continue;
-            const auto type = stateLogicalType(*graph, op);
+            if (graph->opKind(op) != ::wolvrix::lib::dialect::grh::op::registerDecl && graph->opKind(op) != ::wolvrix::lib::dialect::grh::op::latch) continue;
+            const auto type = ::wolvrix::lib::dialect::grh::stateLogicalType(*graph, op);
             policy[op] = type.kind == ValueType::Logic && !hasHistory(op) &&
                          (uint64_t(type.width) + 7) / 8 >= options_.memMinBytes ? "large-sink" : "small-sink";
         }
@@ -49,8 +48,8 @@ PassResult SplitNonsinkAndSinkPass::run() {
         for (auto it = topo.rbegin(); it != topo.rend(); ++it) {
             const auto op = *it;
             Owner destination{"general", "nonsink"};
-            if (isWriter(graph->opKind(op))) {
-                destination = {"general", policy.at(writerTarget(*graph, op))};
+            if (dialect::grhsim::isWriter(graph->opKind(op))) {
+                destination = {"general", policy.at(dialect::grhsim::writerTarget(*graph, op))};
                 privateWriter[op] = op;
             }
             else if (canCloneOperation(*graph, op)) {
@@ -79,10 +78,9 @@ PassResult SplitNonsinkAndSinkPass::run() {
         for (const auto& [op, value] : policy) graph->setAttr(op, kStatePolicy, value);
         for (const auto& [op, value] : destinations) graph->setAttr(op, kPartition, value);
         graph->setMetadata("grhsim.memMinBytes", int64_t(options_.memMinBytes));
-        graph->setMetadata(kStage, std::string("nonsink-sink-split"));
         verifyPartitionResult(*graph);
     } catch (const std::exception& exception) {
-        if (graph && result.changed) graph->setMetadata(kStage, std::string("nonsink-sink-split-failed"));
+        if (graph && result.changed) markExecutionFailed(*graph, id());
         error(exception.what(), graph ? graph->symbol() : std::string{});
         result.failed = true;
     }

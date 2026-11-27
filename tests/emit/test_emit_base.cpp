@@ -1,13 +1,12 @@
 #include "core/emit.hpp"
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
 
-using namespace wolvrix::lib::emit;
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 
 namespace
 {

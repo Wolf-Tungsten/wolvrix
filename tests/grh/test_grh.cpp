@@ -1,6 +1,8 @@
 #include "core/store.hpp"
-#include "core/grh.hpp"
+#include "dialect/grh/ops.hpp"
+#include "core/wolvrix.hpp"
 #include "core/detail/block_executor.hpp"
+#include "core/detail/graph_profile.hpp"
 #include "core/detail/shared_column.hpp"
 
 #include <array>
@@ -15,8 +17,7 @@
 #include <utility>
 #include <vector>
 
-using namespace wolvrix::lib::grh;
-using namespace wolvrix::lib::store;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -59,8 +60,8 @@ namespace
         const auto input = graph.createValue(graph.internSymbol("input"), 8, false);
         const auto holeValue = graph.createValue(graph.internSymbol("hole"), 8, false);
         const auto output = graph.createValue(graph.internSymbol("output"), 8, false);
-        const auto holeOp = graph.createOperation(OperationKind::kConstant, graph.internSymbol("hole_op"));
-        const auto operation = graph.createOperation(OperationKind::kNot, graph.internSymbol("not"));
+        const auto holeOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant, graph.internSymbol("hole_op"));
+        const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot, graph.internSymbol("not"));
         graph.addOperand(operation, input);
         graph.addResult(operation, output);
         if (!graph.eraseValue(holeValue) || !graph.eraseOp(holeOp))
@@ -70,7 +71,6 @@ namespace
         graph.setMetadata("checkpoint", std::string("before"));
         graph.setAttr(operation, "strings", std::vector<std::string>{"original", "shared"});
         graph.setAttr(operation, "numbers", std::vector<int64_t>{1, 2, 3});
-        graph.assignWriterOrder(operation, "state");
         const SrcLoc location{"checkpoint.fir", 17, 2, 17, 9, "firrtl", "ingest", "original"};
         graph.setOpAndValueSrcLocView(operation, output, SrcLocView(location));
         auto& tree = graph.getOrCreateSemanticTree("checkpoint.fir", "Checkpoint", "checkpoint");
@@ -110,8 +110,6 @@ namespace
             graph.clearDeclaredSymbols();
             graph.makeInternalOpSym();
             graph.makeInternalValSym();
-            const auto writer = graph.createOperation(OperationKind::kNot, graph.internSymbol("partial_writer"));
-            graph.assignWriterOrder(writer, "state");
             if (!graph.removeOutputPort("out") || !graph.eraseOpUnchecked(operation) ||
                 !graph.eraseValueUnchecked(output))
                 return fail("checkpoint work copy could not exercise erased semantic members");
@@ -133,10 +131,6 @@ namespace
         if (graph.symbolText(graph.makeInternalOpSym()) != "_op_1" ||
             graph.symbolText(graph.makeInternalValSym()) != "_val_1")
             return fail("checkpoint rollback did not restore internal name counters");
-        const auto writer = graph.createOperation(OperationKind::kNot, graph.internSymbol("writer"));
-        graph.assignWriterOrder(writer, "state");
-        if (graph.getOperation(writer).attr("writerOrder") != std::optional<AttributeValue>{int64_t{1}})
-            return fail("checkpoint rollback did not restore writer order counters");
         const auto* beforeException = &graph.payloadStore();
         try {
             auto checkpoint = graph.checkpointMutation();
@@ -179,7 +173,7 @@ namespace
             return graph.createValue(graph.internSymbol(name), 8, false);
         };
         const auto makeOp = [](Graph& graph, std::string_view name) {
-            return graph.createOperation(OperationKind::kConstant, graph.internSymbol(name));
+            return graph.createOperation(::wolvrix::lib::dialect::grh::op::constant, graph.internSymbol(name));
         };
         Design design;
         Graph& source = design.createGraph("import_source");
@@ -380,7 +374,7 @@ namespace
             const auto populate = [](Graph& graph) {
                 for (int index = 0; index < 128; ++index) {
                     const auto value = graph.createValue(graph.internSymbol("value" + std::to_string(index)), 8, false);
-                    const auto op = graph.createOperation(OperationKind::kConstant);
+                    const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant);
                     graph.addResult(op, value);
                     graph.setAttr(op, "constValue", std::string("8'b00000000"));
                 }
@@ -513,7 +507,7 @@ namespace
         const auto sharedSymbol = graph.internSymbol("shared");
         const auto reservedSymbol = graph.internSymbol("reserved");
         graph.createValue(sharedSymbol, 8, false);
-        const auto op = graph.createOperation(OperationKind::kConstant, graph.internSymbol("constant"));
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant, graph.internSymbol("constant"));
         graph.setAttr(op, "text", std::string("shared"));
         const auto text = graph.opAttrRange(op).find("text")->value().asString();
         if (text.data() != graph.symbolText(sharedSymbol).data())
@@ -540,7 +534,7 @@ namespace
     {
         Design design;
         Graph& graph = design.createGraph("payload_state");
-        const auto op = graph.createOperation(OperationKind::kConstant);
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant);
         const std::string promotedText = "payload-first-promoted";
         graph.setAttr(op, "payload", promotedText);
         const auto beforePromotion = graph.opAttrRange(op).find("payload");
@@ -558,10 +552,10 @@ namespace
         // A payload-only entry must not reserve the next generated operation
         // name.  This exercises tryInternFresh through the internal-name path.
         Graph& internal = design.createGraph("payload_internal");
-        const auto firstOp = internal.createOperation(OperationKind::kConstant);
+        const auto firstOp = internal.createOperation(::wolvrix::lib::dialect::grh::op::constant);
         internal.setAttr(firstOp, "payload", std::string("_op_1"));
         internal.internSymbol("_op_1");
-        const auto secondOp = internal.createOperation(OperationKind::kConstant);
+        const auto secondOp = internal.createOperation(::wolvrix::lib::dialect::grh::op::constant);
         if (internal.symbolText(internal.operationSymbol(secondOp)) != "_op_2")
             return fail("payload-only internal name was not skipped by fresh symbol generation");
 
@@ -592,7 +586,7 @@ namespace
         {
             Design sourceDesign;
             Graph& source = sourceDesign.createGraph("source");
-            const auto sourceOp = source.createOperation(OperationKind::kConstant);
+            const auto sourceOp = source.createOperation(::wolvrix::lib::dialect::grh::op::constant);
             source.setAttr(sourceOp, "payload", std::string("import-payload"));
             imported = &importedDesign.importGraph(source, "imported");
             importedOp = imported->findOperation("_op_0");
@@ -635,7 +629,7 @@ namespace
         const auto populate = [](Graph& graph, std::string_view prefix) {
             for (int index = 0; index < 64; ++index)
             {
-                const auto op = graph.createOperation(OperationKind::kConstant,
+                const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant,
                     graph.internSymbol("op" + std::to_string(index)));
                 graph.setAttr(op, "strings", std::vector<std::string>{std::string(prefix), std::to_string(index)});
                 graph.setOpSrcLoc(op, SrcLoc{std::string(prefix), 3});
@@ -658,7 +652,7 @@ namespace
             return fail("compact mixed payload arenas");
 
         const auto leftSource = left.findOperation("op63");
-        const auto copiedOp = left.createOperation(OperationKind::kConstant, left.internSymbol("copied"));
+        const auto copiedOp = left.createOperation(::wolvrix::lib::dialect::grh::op::constant, left.internSymbol("copied"));
         left.setAttrView(copiedOp, "strings", left.opAttrRange(leftSource).find("strings")->value());
         left.setAttr(leftSource, "strings", std::vector<std::string>{"overwritten-source"});
         const auto sameGraphCopy = left.opAttrRange(copiedOp).find("strings")->value().asStringList();
@@ -666,12 +660,12 @@ namespace
             return fail("same-graph attribute copy shared a mutable attribute record");
         Design importedDesign;
         Graph& imported = importedDesign.createGraph("imported");
-        const auto importedOp = imported.createOperation(OperationKind::kConstant, imported.internSymbol("constant"));
+        const auto importedOp = imported.createOperation(::wolvrix::lib::dialect::grh::op::constant, imported.internSymbol("constant"));
         const std::string longPayload(8192, 'x');
         {
             Design temporaryDesign;
             Graph& temporary = temporaryDesign.createGraph("temporary");
-            const auto source = temporary.createOperation(OperationKind::kConstant);
+            const auto source = temporary.createOperation(::wolvrix::lib::dialect::grh::op::constant);
             temporary.setAttr(source, "strings", std::vector<std::string>{longPayload, "tail"});
             std::vector<bool> bits(65);
             for (std::size_t index = 0; index < bits.size(); ++index) bits[index] = index % 2 == 0;
@@ -689,7 +683,7 @@ namespace
 
         Design reclamationDesign;
         Graph& graph = reclamationDesign.createGraph("reclamation");
-        const auto op = graph.createOperation(OperationKind::kConstant, graph.internSymbol("constant"));
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant, graph.internSymbol("constant"));
         std::vector<std::string> discarded;
         for (int index = 0; index < 64; ++index) discarded.push_back("discarded" + std::to_string(index));
         graph.setAttr(op, "payload", discarded);
@@ -738,7 +732,7 @@ namespace
         std::array<OperationId, 3> operations;
         for (std::size_t index = 0; index < operations.size(); ++index)
         {
-            operations[index] = graph.createOperation(OperationKind::kConcat,
+            operations[index] = graph.createOperation(::wolvrix::lib::dialect::grh::op::concat,
                 graph.internSymbol("concat" + std::to_string(index)));
             const auto output = graph.createValue(graph.internSymbol("output" + std::to_string(index)), 24, false);
             graph.addResult(operations[index], output);
@@ -779,7 +773,7 @@ namespace
                                                  8, false, ValueType::Logic, shape);
             const auto output = graph.createValue(graph.internSymbol("output" + std::to_string(index)),
                                                   8, false, ValueType::Logic, shape);
-            const auto op = graph.createOperation(OperationKind::kNot, graph.internSymbol("not" + std::to_string(index)));
+            const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot, graph.internSymbol("not" + std::to_string(index)));
             graph.addOperand(op, input);
             graph.addResult(op, output);
             graph.setOpSrcLoc(op, location);
@@ -812,13 +806,13 @@ namespace
         Design design;
         auto& graph = design.createGraph("freeze_ownership");
         const auto deadValue = graph.createValue(graph.internSymbol("dead"), 1, false);
-        const auto deadOp = graph.createOperation(OperationKind::kConstant, graph.internSymbol("dead_op"));
+        const auto deadOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant, graph.internSymbol("dead_op"));
         graph.addResult(deadOp, deadValue);
         const auto liveInput = graph.createValue(graph.internSymbol("input"), 8, false,
                                                   ValueType::Logic, std::vector<int64_t>{2}, LogicDomain::TwoState);
         const auto liveOutput = graph.createValue(graph.internSymbol("output"), 8, false,
                                                    ValueType::Logic, std::vector<int64_t>{2}, LogicDomain::TwoState);
-        const auto liveOp = graph.createOperation(OperationKind::kNot, graph.internSymbol("compute"));
+        const auto liveOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot, graph.internSymbol("compute"));
         graph.addOperand(liveOp, liveInput); graph.addResult(liveOp, liveOutput);
         graph.setAttr(liveOp, "payload", payload); graph.setOpSrcLoc(liveOp, original);
         graph.setValueSrcLoc(liveOutput, original);
@@ -861,8 +855,8 @@ namespace
         // Keep this check isolated from the rest of the suite: the counters
         // are process-wide so worker-thread graph construction can contribute
         // without taking a lock on an individual Design.
-        setGraphProfileEnabled(true);
-        resetGraphProfileStats();
+        ::wolvrix::lib::core::detail::setGraphProfileEnabled(true);
+        ::wolvrix::lib::core::detail::resetGraphProfileStats();
 
         Design design;
         Graph& builder = design.createGraph("profile");
@@ -871,7 +865,7 @@ namespace
         const auto opSymbol = builder.internSymbol("profile_op");
         const auto input = builder.createValue(inputSymbol, 8, false);
         const auto output = builder.createValue(outputSymbol, 8, false);
-        const auto op = builder.createOperation(OperationKind::kNot, opSymbol);
+        const auto op = builder.createOperation(::wolvrix::lib::dialect::grh::op::bitNot, opSymbol);
         builder.addOperand(op, input);
         builder.addResult(op, output);
         builder.setAttr(op, "profile.payload", std::string("payload"));
@@ -881,8 +875,8 @@ namespace
 
         builder.compact();
         builder.setAttr(op, "after_compact", true);
-        const GraphProfileStats stats = graphProfileStats();
-        setGraphProfileEnabled(false);
+        const ::wolvrix::lib::core::detail::GraphProfileStats stats = ::wolvrix::lib::core::detail::graphProfileStats();
+        ::wolvrix::lib::core::detail::setGraphProfileEnabled(false);
 
         if (stats.symbolInserts < 3 || stats.valueAllocations < 2 || stats.operationAllocations < 1 ||
             stats.attributeWrites < 1 || stats.attributeBytes < std::string_view("profile.payload").size() + 7 ||
@@ -905,11 +899,11 @@ namespace
         const auto right = builder.createValue(sym("right"), 8, false);
         const auto sum = builder.createValue(sym("sum"), 8, false);
         const auto output = builder.createValue(sym("output"), 8, false);
-        const auto deadOp = builder.createOperation(OperationKind::kConstant, sym("dead_op"));
+        const auto deadOp = builder.createOperation(::wolvrix::lib::dialect::grh::op::constant, sym("dead_op"));
         builder.addResult(deadOp, dead);
-        const auto add = builder.createOperation(OperationKind::kAdd, sym("add"));
+        const auto add = builder.createOperation(::wolvrix::lib::dialect::grh::op::add, sym("add"));
         builder.addOperand(add, left);
-        const auto assign = builder.createOperation(OperationKind::kAssign, sym("assign"));
+        const auto assign = builder.createOperation(::wolvrix::lib::dialect::grh::op::assign, sym("assign"));
         builder.addOperand(assign, sum);
         // Append to a non-tail operand range, then edit its positions.  The
         // unified store must preserve the legacy freeze use-list order.
@@ -953,8 +947,8 @@ namespace
         auto attrIterator = attrs.begin();
         const auto firstAttr = *attrIterator++;
         const auto secondAttr = *attrIterator;
-        if (builder.opKind(compactAdd) != OperationKind::kAdd ||
-            builder.opKind(compactAssign) != OperationKind::kAssign ||
+        if (builder.opKind(compactAdd) != ::wolvrix::lib::dialect::grh::op::add ||
+            builder.opKind(compactAssign) != ::wolvrix::lib::dialect::grh::op::assign ||
             operands.size() != 2 || operands[0] != compactLeft || operands[1] != compactRight ||
             results.size() != 1 || results[0] != compactSum ||
             assignOperands.size() != 1 || assignOperands[0] != compactSum ||
@@ -987,7 +981,7 @@ namespace
             Graph& graph = design.createGraph("compact_oracle");
             design.markAsTop("compact_oracle");
             const auto deadValue = graph.createValue(graph.internSymbol("dead"), 1, false);
-            const auto deadOp = graph.createOperation(OperationKind::kConstant, graph.internSymbol("dead_op"));
+            const auto deadOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant, graph.internSymbol("dead_op"));
             graph.addResult(deadOp, deadValue);
             graph.setAttr(deadOp, "constValue", std::string("1'b0"));
             const auto left = graph.createValue(graph.internSymbol("left"), 8, false,
@@ -998,9 +992,9 @@ namespace
                 ValueType::Logic, std::array<int64_t, 1>{2}, LogicDomain::TwoState);
             const auto output = graph.createValue(graph.internSymbol("output"), 8, false,
                 ValueType::Logic, std::array<int64_t, 1>{2}, LogicDomain::TwoState);
-            const auto add = graph.createOperation(OperationKind::kAdd, graph.internSymbol("add"));
+            const auto add = graph.createOperation(::wolvrix::lib::dialect::grh::op::add, graph.internSymbol("add"));
             graph.addOperand(add, left); graph.addOperand(add, right); graph.addResult(add, sum);
-            const auto assign = graph.createOperation(OperationKind::kAssign, graph.internSymbol("assign"));
+            const auto assign = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign, graph.internSymbol("assign"));
             graph.addOperand(assign, sum); graph.addResult(assign, output);
             graph.bindInputPort("z_right", right); graph.bindInputPort("a_left", left);
             graph.bindOutputPort("output", output);
@@ -1034,7 +1028,7 @@ namespace
             graph.setAttr(add, "b_int", int64_t(19));
             const auto extra = graph.createValue(graph.internSymbol("extra"), 8, false,
                 ValueType::Logic, std::array<int64_t, 1>{2}, LogicDomain::TwoState);
-            const auto extraOp = graph.createOperation(OperationKind::kNot, graph.internSymbol("extra_op"));
+            const auto extraOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot, graph.internSymbol("extra_op"));
             graph.addOperand(extraOp, leftValue); graph.addResult(extraOp, extra);
             graph.replaceAllUses(extra, rightValue);
             if (!graph.eraseOp(extraOp) || !graph.eraseValue(extra))
@@ -1063,7 +1057,7 @@ namespace
             Design sources, targets;
             auto& source = sources.createGraph("source");
             const auto deadValue = source.createValue(8, false);
-            const auto dead = source.createOperation(OperationKind::kConstant);
+            const auto dead = source.createOperation(::wolvrix::lib::dialect::grh::op::constant);
             source.addResult(dead, deadValue);
             source.setAttr(dead, "discarded-ints", std::vector<int64_t>(256, 31));
             source.setAttr(dead, "discarded-doubles", std::vector<double>(256, 3.5));
@@ -1076,8 +1070,8 @@ namespace
             const auto a = source.createValue(source.internSymbol("a"), 8, false);
             const auto b = source.createValue(source.internSymbol("b"), 8, false);
             const auto c = source.createValue(source.internSymbol("c"), 8, false);
-            const auto first = source.createOperation(OperationKind::kNot, source.internSymbol("first"));
-            const auto second = source.createOperation(OperationKind::kNot, source.internSymbol("second"));
+            const auto first = source.createOperation(::wolvrix::lib::dialect::grh::op::bitNot, source.internSymbol("first"));
+            const auto second = source.createOperation(::wolvrix::lib::dialect::grh::op::bitNot, source.internSymbol("second"));
             source.addOperand(first, a); source.addResult(first, b);
             source.addOperand(second, b); source.addResult(second, c);
             for (int i = 0; i < 32; ++i) {
@@ -1198,7 +1192,7 @@ namespace
                                           std::array<int64_t, 2>{2, 2});
         const auto b = source.createValue(source.internSymbol("b"), 32, false, ValueType::Logic,
                                           std::array<int64_t, 2>{2, 2});
-        const auto op = source.createOperation(OperationKind::kAdd, source.internSymbol("add"));
+        const auto op = source.createOperation(::wolvrix::lib::dialect::grh::op::add, source.internSymbol("add"));
         source.addOperand(op, a); source.addOperand(op, a); source.addResult(op, b);
         source.setAttr(op, "a_bool", true);
         source.setAttr(op, "b_int", int64_t(-3));
@@ -1262,7 +1256,7 @@ namespace
             }
             return fail("block import differs from ordinary graph import");
         }
-        const auto extra = actual.createOperation(OperationKind::kConstant);
+        const auto extra = actual.createOperation(::wolvrix::lib::dialect::grh::op::constant);
         const std::array<OperationId, 2> attrsOps{ops[0], extra};
         const AttributeValue sharedOrigins = std::vector<std::string>{"instance"};
         actual.setOperationBlockAttr(attrsOps, "originModules", AttrValueView(&sharedOrigins));
@@ -1301,7 +1295,7 @@ namespace
         constexpr std::size_t count = 32768;
         for (std::size_t i = 0; i < count; ++i) {
             const auto value = largeSource.createValue(1 + i % 31, false);
-            const auto operation = largeSource.createOperation(OperationKind::kConstant);
+            const auto operation = largeSource.createOperation(::wolvrix::lib::dialect::grh::op::constant);
             largeSource.addResult(operation, value);
         }
         const std::vector<ValueId> largeValues(largeSource.values().begin(), largeSource.values().end());
@@ -1318,7 +1312,7 @@ namespace
             graph.appendOperationBlock(largeSource, largeOps, os, outOps, context, threads, true);
             for (std::size_t i = 0; i < count; ++i)
                 if (graph.valueWidth(outValues[i]) != largeSource.valueWidth(largeValues[i]) ||
-                    graph.opKind(outOps[i]) != OperationKind::kConstant ||
+                    graph.opKind(outOps[i]) != ::wolvrix::lib::dialect::grh::op::constant ||
                     outValues[i].index != i + 1 || outOps[i].index != i + 1)
                     throw std::runtime_error("parallel block columns mismatch");
             return graph.payloadStats();
@@ -1339,18 +1333,18 @@ namespace
         const LogicalType sourceChange{ValueType::Logic, 19, true, LogicDomain::TwoState, {}};
         const LogicalType targetChange{ValueType::Logic, 23, true, LogicDomain::TwoState, {}};
         largeSource.setValueLogicalType(largeValues[5], sourceChange);
-        largeSource.setOpKind(largeOps[6], OperationKind::kNot);
+        largeSource.setOpKind(largeOps[6], ::wolvrix::lib::dialect::grh::op::bitNot);
         if (serialGraph.valueLogicalType(copiedValue(serialGraph, 5)) != sourceType ||
             parallelGraph.valueLogicalType(copiedValue(parallelGraph, 5)) != sourceType ||
-            serialGraph.opKind(copiedOp(serialGraph, 6)) != OperationKind::kConstant ||
-            parallelGraph.opKind(copiedOp(parallelGraph, 6)) != OperationKind::kConstant)
+            serialGraph.opKind(copiedOp(serialGraph, 6)) != ::wolvrix::lib::dialect::grh::op::constant ||
+            parallelGraph.opKind(copiedOp(parallelGraph, 6)) != ::wolvrix::lib::dialect::grh::op::constant)
             return fail("source Graph API mutation leaked into retained value/op column pages");
         serialGraph.setValueLogicalType(copiedValue(serialGraph, 517), targetChange);
-        serialGraph.setOpKind(copiedOp(serialGraph, 518), OperationKind::kAdd);
+        serialGraph.setOpKind(copiedOp(serialGraph, 518), ::wolvrix::lib::dialect::grh::op::add);
         if (largeSource.valueLogicalType(largeValues[517]) != targetType ||
             parallelGraph.valueLogicalType(copiedValue(parallelGraph, 517)) != targetType ||
-            largeSource.opKind(largeOps[518]) != OperationKind::kConstant ||
-            parallelGraph.opKind(copiedOp(parallelGraph, 518)) != OperationKind::kConstant ||
+            largeSource.opKind(largeOps[518]) != ::wolvrix::lib::dialect::grh::op::constant ||
+            parallelGraph.opKind(copiedOp(parallelGraph, 518)) != ::wolvrix::lib::dialect::grh::op::constant ||
             largeSource.valueLogicalType(largeValues[5]) != sourceChange ||
             serialGraph.valueLogicalType(copiedValue(serialGraph, 517)) != targetChange)
             return fail("target Graph API mutation leaked into another retained value/op column owner");
@@ -1358,8 +1352,8 @@ namespace
         auto& aliases = aliasDesign.createGraph("aliases");
         const auto x = aliases.createValue(8, false), y = aliases.createValue(8, false);
         const auto z = aliases.createValue(8, false), w = aliases.createValue(8, false);
-        const auto first = aliases.createOperation(OperationKind::kAdd);
-        const auto second = aliases.createOperation(OperationKind::kAdd);
+        const auto first = aliases.createOperation(::wolvrix::lib::dialect::grh::op::add);
+        const auto second = aliases.createOperation(::wolvrix::lib::dialect::grh::op::add);
         aliases.addOperand(first, x); aliases.addOperand(first, y); aliases.addResult(first, z);
         const std::array<OperationId, 1> aliasOps{second};
         const std::array<ValueId, 1> aliasResults{w};
@@ -1578,7 +1572,7 @@ namespace
         design.registerGraphAlias("consumed_alias", source);
         const auto deadInput = source.createValue(8, false);
         const auto deadOutput = source.createValue(8, false);
-        const auto deadOp = source.createOperation(OperationKind::kAssign);
+        const auto deadOp = source.createOperation(::wolvrix::lib::dialect::grh::op::assign);
         source.addOperand(deadOp, deadInput);
         source.addResult(deadOp, deadOutput);
         if (!source.eraseOp(deadOp) || !source.eraseValue(deadInput) || !source.eraseValue(deadOutput))
@@ -1587,9 +1581,9 @@ namespace
         const auto b = source.createValue(source.internSymbol("b"), 8, false);
         const auto c = source.createValue(source.internSymbol("c"), 8, false);
         const auto d = source.createValue(source.internSymbol("d"), 8, false);
-        const auto first = source.createOperation(OperationKind::kAdd, source.internSymbol("first"));
-        const auto second = source.createOperation(OperationKind::kAssign, source.internSymbol("second"));
-        const auto third = source.createOperation(OperationKind::kAssign, source.internSymbol("third"));
+        const auto first = source.createOperation(::wolvrix::lib::dialect::grh::op::add, source.internSymbol("first"));
+        const auto second = source.createOperation(::wolvrix::lib::dialect::grh::op::assign, source.internSymbol("second"));
+        const auto third = source.createOperation(::wolvrix::lib::dialect::grh::op::assign, source.internSymbol("third"));
         source.addOperand(first, a);
         source.addOperand(first, a);
         source.addResult(first, b);
@@ -1608,7 +1602,7 @@ namespace
         const auto *thirdResults = source.opResults(third).data();
 
         const auto seedValue = target.createValue(target.internSymbol("seed"), 8, false);
-        const auto seedOp = target.createOperation(OperationKind::kConstant, target.internSymbol("seed_op"));
+        const auto seedOp = target.createOperation(::wolvrix::lib::dialect::grh::op::constant, target.internSymbol("seed_op"));
         target.addResult(seedOp, seedValue);
         std::vector<ValueId> mapped(static_cast<std::size_t>(d.index) + 1);
         for (const auto value : source.values()) {
@@ -1617,9 +1611,9 @@ namespace
         }
         const auto targetA = mapped[a.index], targetB = mapped[b.index];
         const auto targetC = mapped[c.index], targetD = mapped[d.index];
-        const auto targetFirst = target.createOperation(OperationKind::kAdd, target.internSymbol("dst_first"));
-        const auto targetSecond = target.createOperation(OperationKind::kAssign, target.internSymbol("dst_second"));
-        const auto targetThird = target.createOperation(OperationKind::kAssign, target.internSymbol("dst_third"));
+        const auto targetFirst = target.createOperation(::wolvrix::lib::dialect::grh::op::add, target.internSymbol("dst_first"));
+        const auto targetSecond = target.createOperation(::wolvrix::lib::dialect::grh::op::assign, target.internSymbol("dst_second"));
+        const auto targetThird = target.createOperation(::wolvrix::lib::dialect::grh::op::assign, target.internSymbol("dst_third"));
         const std::array<OperationId, 1> firstSource{first}, firstTarget{targetFirst};
         const std::array<OperationId, 2> tailSource{second, third}, tailTarget{targetSecond, targetThird};
         const std::array<uint32_t, 2> oneResult{0, 1};
@@ -1744,8 +1738,8 @@ int main()
             Graph &generated = design.createGraph("internal_symbols");
             const auto occupied = generated.internSymbol("_op_0");
             const auto reserved = generated.internSymbol("_op_1");
-            generated.createOperation(OperationKind::kConstant, occupied);
-            const auto op = generated.createOperation(OperationKind::kConstant);
+            generated.createOperation(::wolvrix::lib::dialect::grh::op::constant, occupied);
+            const auto op = generated.createOperation(::wolvrix::lib::dialect::grh::op::constant);
             const auto valReserved = generated.internSymbol("_val_0");
             const auto value = generated.createValue(1, false);
             if (generated.symbolText(generated.getOperation(op).symbol()) != "_op_2" ||
@@ -1789,7 +1783,7 @@ int main()
         graph.addDeclaredSymbol(symSum);
         design.addDeclaredSymbol(design.internSymbol("demo"));
 
-        OperationId op = graph.createOperation(OperationKind::kAdd, graph.internSymbol("add0"));
+        OperationId op = graph.createOperation(::wolvrix::lib::dialect::grh::op::add, graph.internSymbol("add0"));
         graph.addOperand(op, a);
         graph.addOperand(op, b);
         graph.addResult(op, sum);
@@ -1810,7 +1804,7 @@ int main()
             return fail("Expected double array with infinity to throw");
         }
 
-        OperationId assignOp = graph.createOperation(OperationKind::kAssign, graph.internSymbol("assign0"));
+        OperationId assignOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign, graph.internSymbol("assign0"));
         graph.addOperand(assignOp, sum);
         graph.addResult(assignOp, sumCopy);
         if (graph.getValue(sumCopy).definingOp() != assignOp)
@@ -1818,12 +1812,12 @@ int main()
             return fail("Assign result defining operation not set");
         }
 
-        OperationId packedConcat = graph.createOperation(OperationKind::kConcat, graph.internSymbol("packed_concat"));
+        OperationId packedConcat = graph.createOperation(::wolvrix::lib::dialect::grh::op::concat, graph.internSymbol("packed_concat"));
         graph.addOperand(packedConcat, lane1);
         graph.addOperand(packedConcat, lane0);
         graph.addResult(packedConcat, packed);
 
-        OperationId packedSlice = graph.createOperation(OperationKind::kSliceArray, graph.internSymbol("packed_slice"));
+        OperationId packedSlice = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray, graph.internSymbol("packed_slice"));
         graph.addOperand(packedSlice, packed);
         graph.addOperand(packedSlice, packedIndex);
         graph.addResult(packedSlice, packedOut);
@@ -1867,7 +1861,7 @@ int main()
             return fail("Expected replacing operand with foreign value to throw");
         }
 
-        OperationId passThrough = graph.createOperation(OperationKind::kAssign, graph.internSymbol("assign1"));
+        OperationId passThrough = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign, graph.internSymbol("assign1"));
         graph.addOperand(passThrough, c);
         ValueId passResult = graph.createValue(graph.internSymbol("passthrough"), 8, false);
         graph.addResult(passThrough, passResult);
@@ -1895,7 +1889,7 @@ int main()
         }
 
         ValueId existingResult = graph.createValue(graph.internSymbol("existing_result"), 8, false);
-        OperationId existingProducer = graph.createOperation(OperationKind::kAssign, graph.internSymbol("assign_existing"));
+        OperationId existingProducer = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign, graph.internSymbol("assign_existing"));
         graph.addOperand(existingProducer, c);
         graph.addResult(existingProducer, existingResult);
 
@@ -1964,7 +1958,7 @@ int main()
         const ValueId eraseVal = eraseGraph.createValue(eraseSymVal, 8, false);
         eraseGraph.createValue(eraseSymKeep, 8, false);
         const OperationId eraseOp =
-            eraseGraph.createOperation(OperationKind::kConstant, eraseSymOp);
+            eraseGraph.createOperation(::wolvrix::lib::dialect::grh::op::constant, eraseSymOp);
         eraseGraph.setAttr(eraseOp, "constValue", AttributeValue(std::string("8'h0")));
         eraseGraph.addDeclaredSymbol(eraseSymVal);
         eraseGraph.addDeclaredSymbol(eraseSymOp);
@@ -2146,13 +2140,11 @@ int main()
             return fail("Generate group not preserved in compact round-trip");
         }
 
-        // generateGroups is optional in v5.
-        const std::string legacyJson = R"({
-  "formatVersion": 5,
+        // generateGroups is optional.
+        const std::string ungroupedJson = R"({
   "graphs": [
     {
-      "symbol": "legacy",
-      "dialects": {"grh": 2},
+      "symbol": "ungrouped",
       "metadata": {},
       "declaredSymbols": [],
       "vals": [],
@@ -2165,17 +2157,17 @@ int main()
     }
   ],
   "declaredSymbols": [],
-  "tops": ["legacy"]
+  "tops": ["ungrouped"]
 })";
-        Design legacy = Design::fromJsonString(legacyJson);
-        const Graph *legacyGraph = legacy.findGraph("legacy");
-        if (!legacyGraph)
+        Design ungrouped = Design::fromJsonString(ungroupedJson);
+        const Graph *ungroupedGraph = ungrouped.findGraph("ungrouped");
+        if (!ungroupedGraph)
         {
-            return fail("Legacy JSON without generateGroups failed to load");
+            return fail("JSON without generateGroups failed to load");
         }
-        if (!legacyGraph->generateGroups().empty())
+        if (!ungroupedGraph->generateGroups().empty())
         {
-            return fail("Legacy JSON produced unexpected generate groups");
+            return fail("JSON produced unexpected generate groups");
         }
 
         const OperationId parsedOpId = parsedGraph->findOperation("add0");
@@ -2195,7 +2187,7 @@ int main()
             return fail("Parsed assign operation missing");
         }
         const Operation parsedAssign = parsedGraph->getOperation(parsedAssignId);
-        if (parsedAssign.kind() != OperationKind::kAssign)
+        if (parsedAssign.kind() != ::wolvrix::lib::dialect::grh::op::assign)
         {
             return fail("Assign operation kind mismatch");
         }
@@ -2216,20 +2208,20 @@ int main()
             return fail("Parsed packed slice operation missing");
         }
         const Operation parsedPackedSlice = parsedGraph->getOperation(parsedPackedSliceId);
-        const wolvrix::lib::grh::ValueId parsedPackedBase = parsedPackedSlice.operands().front();
+        const wolvrix::lib::core::ValueId parsedPackedBase = parsedPackedSlice.operands().front();
         const auto parsedBaseShape = parsedGraph->valueShape(parsedPackedBase);
-        if (parsedPackedSlice.kind() != OperationKind::kSliceArray ||
+        if (parsedPackedSlice.kind() != ::wolvrix::lib::dialect::grh::op::sliceArray ||
             parsedPackedSlice.operands().size() != 2 ||
             parsedPackedSlice.results().size() != 1 ||
             parsedBaseShape.size() != 1 || parsedBaseShape.front() != 2)
         {
-            return fail("Packed kSliceArray did not round-trip");
+            return fail("Packed grh.sliceArray did not round-trip");
         }
 
-        auto parsedAssignKind = parseOperationKind("kAssign");
-        if (!parsedAssignKind || *parsedAssignKind != OperationKind::kAssign)
+        auto parsedAssignKind = parseOperationKind("grh.assign");
+        if (!parsedAssignKind || *parsedAssignKind != ::wolvrix::lib::dialect::grh::op::assign)
         {
-            return fail("Failed to parse kAssign operation kind");
+            return fail("Failed to parse grh.assign operation kind");
         }
 
         emitDiagnostics.clear();
@@ -2245,11 +2237,9 @@ int main()
         }
 
         const std::string nestedArrayJson = R"({
-  "formatVersion": 5,
   "graphs": [
     {
       "symbol": "illegal_nested_array",
-      "dialects": {"grh": 2},
       "metadata": {},
       "declaredSymbols": [],
       "vals": [],
@@ -2262,7 +2252,7 @@ int main()
         {
           "id": 1,
           "sym": "bad",
-          "kind": "kAdd",
+          "kind": "grh.add",
           "in": [],
           "out": [],
           "attrs": {
@@ -2289,11 +2279,9 @@ int main()
         }
 
         const std::string objectAttributeJson = R"({
-  "formatVersion": 5,
   "graphs": [
     {
       "symbol": "illegal_object_attr",
-      "dialects": {"grh": 2},
       "metadata": {},
       "declaredSymbols": [],
       "vals": [],
@@ -2306,7 +2294,7 @@ int main()
         {
           "id": 1,
           "sym": "bad_obj",
-          "kind": "kAdd",
+          "kind": "grh.add",
           "in": [],
           "out": [],
           "attrs": {
@@ -2332,9 +2320,8 @@ int main()
         }
 
         {
-            namespace grh_ir = wolvrix::lib::grh;
 
-            grh_ir::GraphSymbolTable arenaSymbols;
+            ::wolvrix::lib::core::GraphSymbolTable arenaSymbols;
             const auto shortSym = arenaSymbols.intern("short");
             const std::string longName(10000, 's');
             const auto longSym = arenaSymbols.intern(longName);
@@ -2359,7 +2346,7 @@ int main()
             if (assignedSymbols.text(longSym) != longName || movedSymbols.lookup(longName) != longSym)
                 return fail("SymbolTable copy/move changed symbol IDs or text");
 
-            grh_ir::DesignSymbolTable designSymbols;
+            ::wolvrix::lib::core::DesignSymbolTable designSymbols;
             auto demoSym = designSymbols.intern("demo");
             if (!designSymbols.valid(demoSym))
             {
@@ -2387,32 +2374,32 @@ int main()
             {
                 return fail("Expected duplicate intern to return existing SymbolId");
             }
-            if (designSymbols.valid(grh_ir::SymbolId::invalid()))
+            if (designSymbols.valid(::wolvrix::lib::core::SymbolId::invalid()))
             {
                 return fail("Invalid SymbolId reported as valid");
             }
             bool threwOnInvalidText = expectThrows([&]
-                                                   { designSymbols.text(grh_ir::SymbolId::invalid()); });
+                                                   { designSymbols.text(::wolvrix::lib::core::SymbolId::invalid()); });
             if (!threwOnInvalidText)
             {
                 return fail("Expected invalid SymbolId text() to throw");
             }
 
-            grh_ir::GraphSymbolTable graphSymbols;
+            ::wolvrix::lib::core::GraphSymbolTable graphSymbols;
             auto valueSym = graphSymbols.intern("value0");
             if (!graphSymbols.contains("value0") || graphSymbols.text(valueSym) != "value0")
             {
                 return fail("GraphSymbolTable did not roundtrip symbol");
             }
 
-            grh_ir::GraphId graphA{1, 0};
-            grh_ir::GraphId graphB{2, 0};
-            if (!graphA.valid() || grh_ir::GraphId::invalid().valid())
+            ::wolvrix::lib::core::GraphId graphA{1, 0};
+            ::wolvrix::lib::core::GraphId graphB{2, 0};
+            if (!graphA.valid() || ::wolvrix::lib::core::GraphId::invalid().valid())
             {
                 return fail("GraphId valid/invalid check failed");
             }
 
-            grh_ir::ValueId valueId{1, 0, graphA};
+            ::wolvrix::lib::core::ValueId valueId{1, 0, graphA};
             if (!valueId.valid())
             {
                 return fail("ValueId valid check failed");
@@ -2424,13 +2411,13 @@ int main()
                 return fail("Expected ValueId cross-graph assertion to throw");
             }
             bool threwOnInvalidValue = expectThrows([&]
-                                                    { grh_ir::ValueId::invalid().assertGraph(graphA); });
+                                                    { ::wolvrix::lib::core::ValueId::invalid().assertGraph(graphA); });
             if (!threwOnInvalidValue)
             {
                 return fail("Expected invalid ValueId to throw on assertGraph");
             }
 
-            grh_ir::OperationId opId{1, 0, graphA};
+            ::wolvrix::lib::core::OperationId opId{1, 0, graphA};
             bool threwOnCrossGraphOp = expectThrows([&]
                                                     { opId.assertGraph(graphB); });
             if (!threwOnCrossGraphOp)
@@ -2440,10 +2427,9 @@ int main()
         }
 
         {
-            namespace grh_ir = wolvrix::lib::grh;
 
-            grh_ir::Design fixtureDesign;
-            grh_ir::Graph& builder = fixtureDesign.createGraph("fixture");
+            ::wolvrix::lib::core::Design fixtureDesign;
+            ::wolvrix::lib::core::Graph& builder = fixtureDesign.createGraph("fixture");
 
             auto symA = builder.internSymbol("a");
             auto symB = builder.internSymbol("b");
@@ -2457,17 +2443,17 @@ int main()
             auto vSum = builder.createValue(symSum, 1, false);
             auto vOut = builder.createValue(symOut, 1, false);
 
-            auto opAdd = builder.createOperation(OperationKind::kAdd, symAdd);
+            auto opAdd = builder.createOperation(::wolvrix::lib::dialect::grh::op::add, symAdd);
             builder.addOperand(opAdd, vA);
             builder.addOperand(opAdd, vB);
             builder.addResult(opAdd, vSum);
 
-            auto opAssign = builder.createOperation(OperationKind::kAssign, symAssign);
+            auto opAssign = builder.createOperation(::wolvrix::lib::dialect::grh::op::assign, symAssign);
             builder.addOperand(opAssign, vSum);
             builder.addResult(opAssign, vOut);
 
             builder.compact();
-            const grh_ir::Graph& view = builder;
+            const ::wolvrix::lib::core::Graph& view = builder;
 
             auto values = view.values();
             if (values.size() != 4 || values[0] != vA || values[1] != vB || values[2] != vSum || values[3] != vOut)
@@ -2542,10 +2528,9 @@ int main()
         }
 
         {
-            namespace grh_ir = wolvrix::lib::grh;
 
-            grh_ir::Design fixtureDesign;
-            grh_ir::Graph& builder = fixtureDesign.createGraph("fixture");
+            ::wolvrix::lib::core::Design fixtureDesign;
+            ::wolvrix::lib::core::Graph& builder = fixtureDesign.createGraph("fixture");
 
             auto symPortA = std::string("a");
             auto symPortOut = std::string("out");
@@ -2562,12 +2547,12 @@ int main()
             auto vSum = builder.createValue(symSum, 1, false);
             auto vOut = builder.createValue(symOutTmp, 1, false);
 
-            auto opAdd = builder.createOperation(OperationKind::kAdd, symAdd);
+            auto opAdd = builder.createOperation(::wolvrix::lib::dialect::grh::op::add, symAdd);
             builder.addOperand(opAdd, vA);
             builder.addOperand(opAdd, vB);
             builder.addResult(opAdd, vSum);
 
-            auto opAssign = builder.createOperation(OperationKind::kAssign, symAssignTmp);
+            auto opAssign = builder.createOperation(::wolvrix::lib::dialect::grh::op::assign, symAssignTmp);
             builder.setOpSymbol(opAssign, symAssign);
             builder.addOperand(opAssign, vSum);
             builder.addResult(opAssign, vOut);
@@ -2598,7 +2583,7 @@ int main()
             builder.setValueSrcLoc(vA, valueLoc);
 
             builder.compact();
-            const grh_ir::Graph& view = builder;
+            const ::wolvrix::lib::core::Graph& view = builder;
 
             auto inPorts = view.inputPorts();
             if (inPorts.size() != 2 || inPorts[0].name != "a" || inPorts[1].name != "b")
@@ -2680,10 +2665,9 @@ int main()
         }
 
         {
-            namespace grh_ir = wolvrix::lib::grh;
 
-            grh_ir::Design fixtureDesign;
-            grh_ir::Graph& builder = fixtureDesign.createGraph("fixture");
+            ::wolvrix::lib::core::Design fixtureDesign;
+            ::wolvrix::lib::core::Graph& builder = fixtureDesign.createGraph("fixture");
 
             auto symX = builder.internSymbol("x");
             auto symY = builder.internSymbol("y");
@@ -2699,12 +2683,12 @@ int main()
             auto vOut = builder.createValue(symOut, 1, false);
             auto vAlt = builder.createValue(symAlt, 1, false);
 
-            auto opAdd = builder.createOperation(OperationKind::kAdd, symAdd);
+            auto opAdd = builder.createOperation(::wolvrix::lib::dialect::grh::op::add, symAdd);
             builder.addOperand(opAdd, vX);
             builder.addOperand(opAdd, vY);
             builder.addResult(opAdd, vTmp);
 
-            auto opAssign = builder.createOperation(OperationKind::kAssign, symAssign);
+            auto opAssign = builder.createOperation(::wolvrix::lib::dialect::grh::op::assign, symAssign);
             builder.addOperand(opAssign, vTmp);
             builder.addResult(opAssign, vOut);
 
@@ -2713,7 +2697,7 @@ int main()
             builder.replaceResult(opAssign, 0, vAlt);
 
             builder.compact();
-            const grh_ir::Graph& view = builder;
+            const ::wolvrix::lib::core::Graph& view = builder;
             auto addOperands = view.opOperands(opAdd);
             if (addOperands.size() != 2 || addOperands[0] != vX || addOperands[1] != vX)
             {
@@ -2736,10 +2720,9 @@ int main()
         }
 
         {
-            namespace grh_ir = wolvrix::lib::grh;
 
-            grh_ir::Design fixtureDesign;
-            grh_ir::Graph& builder = fixtureDesign.createGraph("fixture");
+            ::wolvrix::lib::core::Design fixtureDesign;
+            ::wolvrix::lib::core::Graph& builder = fixtureDesign.createGraph("fixture");
 
             auto symA = builder.internSymbol("a");
             auto symB = builder.internSymbol("b");
@@ -2756,16 +2739,16 @@ int main()
             auto vOut = builder.createValue(symOut, 1, false);
             auto vDead = builder.createValue(symDead, 1, false);
 
-            auto opAdd = builder.createOperation(OperationKind::kAdd, symAdd);
+            auto opAdd = builder.createOperation(::wolvrix::lib::dialect::grh::op::add, symAdd);
             builder.addOperand(opAdd, vA);
             builder.addOperand(opAdd, vB);
             builder.addResult(opAdd, vSum);
 
-            auto opAssign = builder.createOperation(OperationKind::kAssign, symAssign);
+            auto opAssign = builder.createOperation(::wolvrix::lib::dialect::grh::op::assign, symAssign);
             builder.addOperand(opAssign, vSum);
             builder.addResult(opAssign, vOut);
 
-            auto opDead = builder.createOperation(OperationKind::kAssign, symDeadOp);
+            auto opDead = builder.createOperation(::wolvrix::lib::dialect::grh::op::assign, symDeadOp);
             builder.addOperand(opDead, vA);
             builder.addResult(opDead, vDead);
 
@@ -2783,14 +2766,14 @@ int main()
                 return fail("Graph eraseValue failed");
             }
 
-            std::array<grh_ir::ValueId, 1> replacements = {vA};
+            std::array<::wolvrix::lib::core::ValueId, 1> replacements = {vA};
             if (!builder.eraseOp(opAdd, replacements))
             {
                 return fail("Graph eraseOp with replacement failed");
             }
 
             builder.compact();
-            const grh_ir::Graph& view = builder;
+            const ::wolvrix::lib::core::Graph& view = builder;
             auto assignOperands = view.opOperands(view.findOperation("assign0"));
             if (assignOperands.size() != 1 || assignOperands[0] != view.findValue("a"))
             {
@@ -2821,7 +2804,7 @@ int main()
             }
 
             bool threwConflict = expectThrows([&]
-                                              { symbolGraph.createOperation(OperationKind::kAdd, sym); });
+                                              { symbolGraph.createOperation(::wolvrix::lib::dialect::grh::op::add, sym); });
             if (!threwConflict)
             {
                 return fail("Expected createOperation to throw on bound SymbolId");
@@ -2850,12 +2833,13 @@ int main()
                 temporaryGraph.internSymbol("semantic"), 1, false);
             const auto temporaryValue = temporaryGraph.createTemporaryValue(8, false);
             const auto temporaryResult = temporaryGraph.createTemporaryValue(8, false);
-            const auto firstTemporaryOp = temporaryGraph.createTemporaryOperation(OperationKind::kAdd);
-            const auto secondTemporaryOp = temporaryGraph.createTemporaryOperation(OperationKind::kAssign);
+            const auto firstTemporaryOp = temporaryGraph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::add);
+            const auto secondTemporaryOp = temporaryGraph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
             temporaryGraph.addOperand(secondTemporaryOp, temporaryValue);
             temporaryGraph.addResult(secondTemporaryOp, temporaryResult);
             temporaryGraph.addOperand(firstTemporaryOp, temporaryValue);
             temporaryGraph.addOperand(firstTemporaryOp, semanticValue);
+            temporaryGraph.addResult(firstTemporaryOp, temporaryGraph.createTemporaryValue(8, false));
 
             const auto temporaryValueName = temporaryGraph.valueDisplayName(temporaryValue);
             const auto temporaryOpName = temporaryGraph.operationDisplayName(firstTemporaryOp);
@@ -2880,7 +2864,7 @@ int main()
             temporaryOptions.jsonMode = JsonPrintMode::PrettyCompact;
             temporaryOptions.emitDefUsers = true;
             const auto temporaryJson = temporaryStore.storeToString(temporaryDesign, temporaryOptions);
-            if (!temporaryJson || temporaryJson->find("\"formatVersion\": 5") == std::string::npos ||
+            if (!temporaryJson ||
                 temporaryJson->find("\"tmp\"") != std::string::npos ||
                 temporaryJson->find("tmp_val_") != std::string::npos ||
                 temporaryJson->find("tmp_op_") != std::string::npos)
@@ -2972,28 +2956,28 @@ int main()
         {
             // Profiling is opt-in and must report the logical graph events
             // without changing construction semantics when disabled.
-            setGraphProfileEnabled(false);
-            resetGraphProfileStats();
+            ::wolvrix::lib::core::detail::setGraphProfileEnabled(false);
+            ::wolvrix::lib::core::detail::resetGraphProfileStats();
             Design unprofiledDesign;
             Graph& unprofiled = unprofiledDesign.createGraph("unprofiled");
             const auto unprofiledSym = unprofiled.internSymbol("unprofiled");
             const auto unprofiledValue = unprofiled.createValue(unprofiledSym, 1, false);
-            const auto unprofiledOp = unprofiled.createOperation(OperationKind::kConstant, unprofiled.internSymbol("unprofiled-op"));
+            const auto unprofiledOp = unprofiled.createOperation(::wolvrix::lib::dialect::grh::op::constant, unprofiled.internSymbol("unprofiled-op"));
             unprofiled.addResult(unprofiledOp, unprofiledValue);
             unprofiled.setAttr(unprofiledOp, "disabled", true);
-            if (graphProfileStats().symbolInserts != 0 || graphProfileStats().attributeWrites != 0 ||
-                graphProfileStats().valueAllocations != 0 || graphProfileStats().operationAllocations != 0)
+            if (::wolvrix::lib::core::detail::graphProfileStats().symbolInserts != 0 || ::wolvrix::lib::core::detail::graphProfileStats().attributeWrites != 0 ||
+                ::wolvrix::lib::core::detail::graphProfileStats().valueAllocations != 0 || ::wolvrix::lib::core::detail::graphProfileStats().operationAllocations != 0)
             {
                 return fail("disabled graph profiling recorded events");
             }
 
-            setGraphProfileEnabled(true);
-            resetGraphProfileStats();
+            ::wolvrix::lib::core::detail::setGraphProfileEnabled(true);
+            ::wolvrix::lib::core::detail::resetGraphProfileStats();
             Design profiledDesign;
             Graph& profiled = profiledDesign.createGraph("profiled");
             const auto valueSym = profiled.internSymbol("profiled");
             const auto value = profiled.createValue(valueSym, 8, false);
-            const auto op = profiled.createOperation(OperationKind::kAdd, profiled.internSymbol("profiled-op"));
+            const auto op = profiled.createOperation(::wolvrix::lib::dialect::grh::op::add, profiled.internSymbol("profiled-op"));
             profiled.addOperand(op, value);
             profiled.addResult(op, value);
             profiled.setAttr(op, "bool", true);
@@ -3005,7 +2989,7 @@ int main()
             profiled.setAttr(op, "double-list", std::vector<double>{1.0, 2.0});
             profiled.setAttr(op, "string-list", std::vector<std::string>{"a", "b"});
             profiled.setOpSrcLoc(op, SrcLoc{"profile.fir", 3, 2, 3, 4, "", "", "note"});
-            const auto stats = graphProfileStats();
+            const auto stats = ::wolvrix::lib::core::detail::graphProfileStats();
             if (stats.symbolInserts == 0 || stats.valueAllocations != 1 || stats.operationAllocations != 1 ||
                 stats.attributeWrites != 8 || stats.attributeBytes == 0 || stats.srcLocWrites != 1 ||
                 stats.srcLocBytes == 0)
@@ -3017,7 +3001,7 @@ int main()
             Design profileDesign;
             auto &profileGraph = profileDesign.createGraph("profile_graph");
             const auto profileValue = profileGraph.createValue(1, false);
-            const auto profileOp = profileGraph.createOperation(OperationKind::kConstant);
+            const auto profileOp = profileGraph.createOperation(::wolvrix::lib::dialect::grh::op::constant);
             profileGraph.addResult(profileOp, profileValue);
             profileGraph.setAttr(profileOp, "payload", std::string("graph-store"));
             profileGraph.setOpSrcLoc(profileOp, SrcLoc{"profile-graph.fir", 1});
@@ -3027,12 +3011,12 @@ int main()
                 !payloadStats.attributes || !payloadStats.srcLocs)
                 return fail("Graph did not retain payload arena records across compact");
             profileGraph.createValue(1, false);
-            const auto compactStats = graphProfileStats();
+            const auto compactStats = ::wolvrix::lib::core::detail::graphProfileStats();
             if (compactStats.freezeCount != 1 || compactStats.thawCount != 0)
             {
                 return fail("compact/mutation profiling counters were incomplete");
             }
-            setGraphProfileEnabled(false);
+            ::wolvrix::lib::core::detail::setGraphProfileEnabled(false);
         }
 
     }

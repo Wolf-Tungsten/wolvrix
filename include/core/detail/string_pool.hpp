@@ -11,7 +11,7 @@
 #include <string_view>
 #include <vector>
 
-namespace wolvrix::lib::grh::detail {
+namespace wolvrix::lib::core::detail {
 
 // Text identity is independent of SymbolId reservations. Symbols and payload
 // records borrow the same bytes while maintaining their own semantic indexes.
@@ -105,6 +105,6 @@ private:
 
 using StringPool = BasicStringPool<>;
 
-} // namespace wolvrix::lib::grh::detail
+} // namespace wolvrix::lib::core::detail
 
 #endif

@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-namespace wolvrix::lib::grh::detail {
+namespace wolvrix::lib::core::detail {
 
 // A vector-shaped mutable slice of a graph-owned arena. The arena must outlive
 // every slice and must not be cleared while slices remain in use. Any mutation
@@ -271,6 +271,6 @@ private:
     size_type capacity_ = 0;
 };
 
-} // namespace wolvrix::lib::grh::detail
+} // namespace wolvrix::lib::core::detail
 
 #endif

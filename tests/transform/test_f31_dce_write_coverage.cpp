@@ -1,4 +1,5 @@
-#include "core/state.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "transform/dead_code_elim.hpp"
 #include "transform/verify.hpp"
@@ -16,7 +17,7 @@
 #include <vector>
 
 namespace {
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 using namespace wolvrix::lib::transform;
 const char *activeCase = "initialization";
 
@@ -44,11 +45,11 @@ struct Fixture {
           nodes(annotations) {
         activeCase = name;
         design.markAsTop(name);
-        const auto declaration = graph.createOperation(OperationKind::kRegister, graph.internSymbol("q"));
-        setStateLogicalType(graph, declaration, type);
+        const auto declaration = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol("q"));
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, declaration, type);
         own("state", declaration);
         q = graph.createValue(graph.internSymbol("qold"), type);
-        const auto read = graph.createOperation(OperationKind::kRegisterReadPort, graph.internSymbol("read"));
+        const auto read = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort, graph.internSymbol("read"));
         graph.addResult(read, q);
         graph.setAttr(read, "regSymbol", std::string("q"));
         graph.bindOutputPort("out", q);
@@ -74,7 +75,7 @@ struct Fixture {
     ValueId constant(const char *name, const char *literal, int32_t width = 8) {
         const auto value = graph.createValue(graph.internSymbol(name),
             {ValueType::Logic, width, false, LogicDomain::FourState, {}});
-        const auto op = graph.createOperation(OperationKind::kConstant,
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant,
             graph.internSymbol(std::string(name) + "_op"));
         graph.setAttr(op, "constValue", std::string(literal));
         graph.addResult(op, value);
@@ -92,7 +93,7 @@ struct Fixture {
         return value;
     }
     ValueId guard(const char *name, ValueId condition, bool positive = true) {
-        return bit(name, OperationKind::kMux, {condition, positive ? yes : no, positive ? no : yes});
+        return bit(name, ::wolvrix::lib::dialect::grh::op::mux, {condition, positive ? yes : no, positive ? no : yes});
     }
     OperationId rawWrite(const char *name, int64_t order, OperationKind kind,
                          std::vector<ValueId> args,
@@ -111,7 +112,7 @@ struct Fixture {
     }
     OperationId write(const char *name, int64_t order, ValueId enable, ValueId data,
                       ValueId event = ValueId::invalid(), const char *edge = "posedge") {
-        return rawWrite(name, order, OperationKind::kRegisterWritePort,
+        return rawWrite(name, order, ::wolvrix::lib::dialect::grh::op::registerWritePort,
                         {enable, data, event.valid() ? event : clock}, {edge});
     }
 
@@ -120,8 +121,8 @@ struct Fixture {
         std::vector<OperationId> writers;
         for (const auto op : graph.operations()) {
             const auto kind = graph.opKind(op);
-            if (kind == OperationKind::kRegisterWritePort || kind == OperationKind::kRegisterWriteMaskPort ||
-                kind == OperationKind::kRegisterWriteArrayPort) writers.push_back(op);
+            if (kind == ::wolvrix::lib::dialect::grh::op::registerWritePort || kind == ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort ||
+                kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort) writers.push_back(op);
         }
         const auto order = [&](OperationId op) {
             return *graph.opAttrRange(op).find("writerOrder")->value().get<int64_t>();
@@ -153,29 +154,29 @@ struct Fixture {
                     require(op.valid(), "interpreter saw undefined input");
                     const auto args = graph.opOperands(op);
                     switch (graph.opKind(op)) {
-                    case OperationKind::kConstant: {
+                    case ::wolvrix::lib::dialect::grh::op::constant: {
                         const auto text = *graph.opAttrRange(op).find("constValue")->value().get<std::string>();
                         auto bits = slang::SVInt::fromString(text);
                         bits.flattenUnknowns();
                         return static_cast<int64_t>(*bits.as<uint64_t>());
                     }
-                    case OperationKind::kRegisterReadPort: return static_cast<int64_t>(initial);
-                    case OperationKind::kAssign: return eval(args[0]);
-                    case OperationKind::kSliceStatic: {
+                    case ::wolvrix::lib::dialect::grh::op::registerReadPort: return static_cast<int64_t>(initial);
+                    case ::wolvrix::lib::dialect::grh::op::assign: return eval(args[0]);
+                    case ::wolvrix::lib::dialect::grh::op::sliceStatic: {
                         const auto a = eval(args[0]);
                         const auto shift = *graph.opAttrRange(op).find("sliceStart")->value().get<int64_t>();
                         return a < 0 ? -1 : (a >> shift) & 1;
                     }
-                    case OperationKind::kNot: { const auto a = eval(args[0]); return a < 0 ? -1 : !a; }
-                    case OperationKind::kAnd: {
+                    case ::wolvrix::lib::dialect::grh::op::bitNot: { const auto a = eval(args[0]); return a < 0 ? -1 : !a; }
+                    case ::wolvrix::lib::dialect::grh::op::bitAnd: {
                         const auto a = eval(args[0]), b = eval(args[1]);
                         return a == 0 || b == 0 ? 0 : a == 1 && b == 1 ? 1 : -1;
                     }
-                    case OperationKind::kOr: {
+                    case ::wolvrix::lib::dialect::grh::op::bitOr: {
                         const auto a = eval(args[0]), b = eval(args[1]);
                         return a == 1 || b == 1 ? 1 : a == 0 && b == 0 ? 0 : -1;
                     }
-                    case OperationKind::kMux: {
+                    case ::wolvrix::lib::dialect::grh::op::mux: {
                         const auto c = eval(args[0]), a = eval(args[1]), b = eval(args[2]);
                         return c == 1 ? a : c == 0 ? b : a == b ? a : -1;
                     }
@@ -195,13 +196,13 @@ struct Fixture {
                         }
                         if (!active || eval(args[0]) != 1) continue;
                         switch (graph.opKind(writer)) {
-                        case OperationKind::kRegisterWritePort: next = eval(args[1]); break;
-                        case OperationKind::kRegisterWriteMaskPort: {
+                        case ::wolvrix::lib::dialect::grh::op::registerWritePort: next = eval(args[1]); break;
+                        case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort: {
                             const auto bits = static_cast<uint64_t>(eval(args[2]));
                             next = (next & ~bits) | (static_cast<uint64_t>(eval(args[1])) & bits);
                             break;
                         }
-                        case OperationKind::kRegisterWriteArrayPort: {
+                        case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort: {
                             const auto index = eval(args[1]);
                             if (index >= 0 && index < 2) {
                                 const auto shift = static_cast<unsigned>(index) * 8;
@@ -251,20 +252,20 @@ void completeTwoState(bool nodes) {
 void actualCsrWithReset(bool nodes) {
     Fixture f("ActualCsrWithReset", nodes);
     const auto p = f.input("p"), extra = f.input("extra"), reset = f.input("reset");
-    const auto notReset = f.bit("not_reset", OperationKind::kNot, {reset});
+    const auto notReset = f.bit("not_reset", ::wolvrix::lib::dialect::grh::op::bitNot, {reset});
     const auto enabled = [&](const char *name, ValueId condition, bool polarity) {
-        return f.bit(name, OperationKind::kAnd,
+        return f.bit(name, ::wolvrix::lib::dialect::grh::op::bitAnd,
                      {f.guard((std::string(name) + "_guard").c_str(), condition, polarity), notReset});
     };
     const auto write = [&](const char *name, int64_t order, ValueId enable, ValueId data) {
-        return f.rawWrite(name, order, OperationKind::kRegisterWritePort,
+        return f.rawWrite(name, order, ::wolvrix::lib::dialect::grh::op::registerWritePort,
                           {enable, data, f.clock, reset}, {"posedge", "posedge"});
     };
     const auto firstGuard = enabled("first_enable", p, true);
     const auto oldThen = write("old_then", 0, firstGuard, f.constant("old_data", "8'h11"));
     const auto oldElse = write("old_else", 1, enabled("first_else", p, false), f.q);
-    const auto alias = f.bit("p_alias", OperationKind::kAssign, {p});
-    const auto expanded = f.bit("expanded", OperationKind::kOr, {alias, extra});
+    const auto alias = f.bit("p_alias", ::wolvrix::lib::dialect::grh::op::assign, {p});
+    const auto expanded = f.bit("expanded", ::wolvrix::lib::dialect::grh::op::bitOr, {alias, extra});
     const auto laterThen = write("later_then", 2, enabled("later_enable", expanded, true), f.constant("new_data", "8'h22"));
     const auto laterElse = write("later_else", 3, enabled("later_else_enable", expanded, false), f.q);
     const auto resetWrite = write("reset_write", 4, reset, f.constant("reset_data", "8'h00"));
@@ -280,8 +281,8 @@ void orderAndDisabled(bool nodes) {
     Fixture f("OrderAndDisabled", nodes);
     const auto last = f.write("created_first", 20, f.yes, f.constant("last_data", "8'h33"));
     const auto old = f.write("created_second", 10, f.input("p"), f.constant("old_data", "8'h11"));
-    const auto falseEnable = f.bit("recursive_false", OperationKind::kAnd,
-                                 {f.input("a"), f.bit("not_true", OperationKind::kNot, {f.yes})});
+    const auto falseEnable = f.bit("recursive_false", ::wolvrix::lib::dialect::grh::op::bitAnd,
+                                 {f.input("a"), f.bit("not_true", ::wolvrix::lib::dialect::grh::op::bitNot, {f.yes})});
     const auto disabled = f.write("disabled", 30, falseEnable, f.constant("disabled_data", "8'h44"));
     f.optimize();
     require(!alive(f.graph, old) && !alive(f.graph, disabled) && alive(f.graph, last),
@@ -319,7 +320,7 @@ void eventCounterexamples(bool nodes, bool oppositeEdge) {
 void partialMask(bool nodes) {
     Fixture f("PartialMask", nodes);
     const auto old = f.write("old", 0, f.yes, f.constant("old_data", "8'h11"));
-    f.rawWrite("masked", 1, OperationKind::kRegisterWriteMaskPort,
+    f.rawWrite("masked", 1, ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort,
                {f.yes, f.constant("new_data", "8'h22"), f.constant("mask", "8'h0f"), f.clock});
     f.optimize();
     require(alive(f.graph, old), "partial mask covered whole old writer");
@@ -328,7 +329,7 @@ void partialMask(bool nodes) {
 void dynamicIndex(bool nodes) {
     Fixture f("DynamicIndex", nodes, 16, {2});
     const auto old = f.write("old", 0, f.yes, f.constant("old_data", "16'h1234", 16));
-    f.rawWrite("indexed", 1, OperationKind::kRegisterWriteArrayPort,
+    f.rawWrite("indexed", 1, ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort,
                {f.yes, f.input("index"), f.constant("new_data", "8'h22"), f.clock});
     f.optimize();
     require(alive(f.graph, old), "dynamic indexed write covered whole old writer");
@@ -337,11 +338,12 @@ void dynamicIndex(bool nodes) {
 void preserveSuppressingReadback(bool nodes) {
     Fixture f("SuppressingReadback", nodes);
     const auto first = f.write("first", 0, f.yes, f.constant("first_data", "8'h11"));
-    const auto p = f.input("p");
-    f.write("then", 1, f.guard("then_enable", p), f.constant("new_data", "8'h22"));
-    const auto readback = f.write("else", 2, f.guard("else_enable", p, false), f.q);
+    const auto update = f.input("update");
+    const auto suppress = f.input("suppress");
+    f.write("then", 1, f.guard("then_enable", update), f.constant("new_data", "8'h22"));
+    const auto readback = f.write("hold", 2, f.guard("hold_enable", suppress), f.q);
     f.optimize();
-    require(alive(f.graph, first) && alive(f.graph, readback), "else-Qold exposed an earlier write");
+    require(alive(f.graph, first) && alive(f.graph, readback), "Qold must suppress the earlier writes when enabled");
 }
 
 ValueId expensiveGuard(Fixture &f) {
@@ -355,16 +357,16 @@ ValueId expensiveGuard(Fixture &f) {
         std::vector<ValueId> selected;
         for (int64_t side = 0; side < 2; ++side) {
             const auto name = "guard_bit_" + std::to_string(2 * clause + side);
-            const auto value = f.bit(name.c_str(), OperationKind::kSliceStatic, {bits});
+            const auto value = f.bit(name.c_str(), ::wolvrix::lib::dialect::grh::op::sliceStatic, {bits});
             const auto operation = f.graph.valueDef(value);
             f.graph.setAttr(operation, "sliceStart", 2 * clause + side);
             f.graph.setAttr(operation, "sliceEnd", 2 * clause + side);
             selected.push_back(value);
         }
         const auto clauseName = "guard_clause_" + std::to_string(clause);
-        const auto term = f.bit(clauseName.c_str(), OperationKind::kOr, selected);
+        const auto term = f.bit(clauseName.c_str(), ::wolvrix::lib::dialect::grh::op::bitOr, selected);
         const auto andName = "guard_and_" + std::to_string(clause);
-        guard = f.bit(andName.c_str(), OperationKind::kAnd, {guard, term});
+        guard = f.bit(andName.c_str(), ::wolvrix::lib::dialect::grh::op::bitAnd, {guard, term});
     }
     return guard;
 }

@@ -1,5 +1,6 @@
-#include "core/comb_array_update.hpp"
-#include "core/semantic_exchange.hpp"
+#include "dialect/grh/comb_array_update.hpp"
+#include "dialect/grh/ops.hpp"
+#include "transform/semantic_exchange.hpp"
 #include "core/transform.hpp"
 #include "transform/dead_code_elim.hpp"
 #include "transform/verify.hpp"
@@ -15,7 +16,7 @@
 #include <vector>
 
 namespace {
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 using namespace wolvrix::lib::transform;
 using Inputs = std::map<std::string, uint64_t>;
 using Outputs = std::map<std::string, std::string>;
@@ -50,7 +51,7 @@ struct Fixture {
         const auto value = graph.createValue(graph.internSymbol(name),
             {ValueType::Logic, static_cast<int32_t>(bits.getBitWidth()), false,
              LogicDomain::FourState, std::move(shape)});
-        const auto operation = graph.createOperation(OperationKind::kConstant,
+        const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant,
             graph.internSymbol(name + "_op"));
         graph.setAttr(operation, "constValue", std::string(literal));
         graph.addResult(operation, value);
@@ -60,7 +61,7 @@ struct Fixture {
 
     ValueId assign(const std::string &name, ValueId source) {
         const auto value = graph.createValue(graph.internSymbol(name), graph.valueLogicalType(source));
-        const auto operation = graph.createOperation(OperationKind::kAssign,
+        const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
             graph.internSymbol(name + "_op"));
         graph.addOperand(operation, source);
         graph.addResult(operation, value);
@@ -83,8 +84,8 @@ struct Fixture {
     }
 
     ValueId update(ValueId base, ValueId enable, ValueId index, ValueId data, const char *name) {
-        const auto value = graph.createCombArrayUpdate(base,
-            std::array{CombArrayUpdateEntry{enable, std::array{index}, data}});
+        const auto value = ::wolvrix::lib::dialect::grh::createCombArrayUpdate(graph, base,
+            std::array{::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{enable, std::array{index}, data}});
         own(name, value);
         graph.bindOutputPort(name, value);
         return value;
@@ -131,8 +132,8 @@ bool dce(Fixture &fixture) {
     require(fixture.graph.validateUseLists().empty(), "operand/user lists are inconsistent");
     require(fixture.graph.validateSemanticTree().empty(), "SemanticTree is inconsistent");
     for (const auto operation : fixture.graph.operations()) {
-        if (fixture.graph.opKind(operation) != OperationKind::kCombArrayUpdate) continue;
-        require(verifyCombArrayUpdate(fixture.graph, operation).empty(), "CombArrayUpdate became malformed");
+        if (fixture.graph.opKind(operation) != ::wolvrix::lib::dialect::grh::op::combArrayUpdate) continue;
+        require(::wolvrix::lib::dialect::grh::verifyCombArrayUpdate(fixture.graph, operation).empty(), "CombArrayUpdate became malformed");
         for (const auto operand : fixture.graph.opOperands(operation))
             require(fixture.graph.valueDef(operand).valid() || fixture.graph.valueIsInput(operand),
                     "a live CombArrayUpdate operand lost its definition");
@@ -148,7 +149,7 @@ std::vector<Outputs> observations(const Graph &graph, const std::vector<Inputs> 
 }
 
 void requireCompleteConnections(const Graph &graph) {
-    const auto snapshot = semanticConnections(graph);
+    const auto snapshot = ::wolvrix::lib::transform::semanticConnections(graph);
     for (const auto &connection : snapshot.connections)
         if (!connection.resolved())
             std::cerr << "unresolved public dependency: target=" << connection.target
@@ -198,7 +199,7 @@ void provenZeroAndSharedPlaceholders() {
         require(graph.valueLogicalType(replacement) == typeBefore &&
                 graph.valueLogicalType(graph.opOperands(graph.valueDef(outWide))[2]) == wideTypeBefore,
                 "zero replacement changed the actual index LogicalType");
-        const CombArrayUpdateView update(graph, operation);
+        const ::wolvrix::lib::dialect::grh::CombArrayUpdateView update(graph, operation);
         require(update.size() == 1 && (*update.begin()).indices.size() == 1 &&
                 graph.valueLogicalType(update.base()) == baseTypeBefore &&
                 graph.valueLogicalType(outA) == resultTypeBefore,
@@ -246,7 +247,7 @@ void unknownAndNonSingletonIndices(const char *name, const char *literal, int64_
     const std::vector<Inputs> samples{{}};
     const auto expected = observations(graph, samples);
     dce(fixture);
-    require(graph.opKind(operation) == OperationKind::kCombArrayUpdate &&
+    require(graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate &&
             graph.opOperands(operation)[2] == index && alive(graph, index) &&
             graph.semanticTree()->contains(indexOwner),
             "an unknown or non-singleton address was replaced by zero");

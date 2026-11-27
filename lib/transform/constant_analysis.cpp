@@ -1,15 +1,15 @@
 #include "transform/constant_analysis.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include "constant_state.hpp"
-#include "core/comb_array_update.hpp"
-#include "core/op_descriptor.hpp"
-#include "core/semantic_exchange.hpp"
-#include "core/state.hpp"
+#include "dialect/grh/comb_array_update.hpp"
+#include "core/op_definition.hpp"
+#include "transform/semantic_exchange.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/system_function.hpp"
 #include "logic_eval.hpp"
-#include "transform/grhsim/ops.hpp"
-#include "grhsim/rewrite.hpp"
+#include "rewrite.hpp"
 #include "transform/node_evolution.hpp"
-#include "transform/verify.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -26,29 +26,15 @@
 namespace wolvrix::lib::transform {
 namespace {
 
-using namespace grh;
+using namespace core;
 
 constexpr auto kFoldedMemoryRead = "firrtl.foldedMemoryRead";
-
-void requireWholeGrh(Graph& graph)
-{
-    if (graph.metadata(grhsim::kStage))
-        throw std::invalid_argument("constant-analysis requires an unpartitioned GRH graph before grh-to-grhsim");
-    for (const auto op : graph.operations()) {
-        if (grhsim::attribute<std::vector<std::string>>(graph, op, grhsim::kPartition))
-            throw std::invalid_argument("constant-analysis requires an unpartitioned GRH graph");
-    }
-}
 
 void verifyWhole(Graph& graph)
 {
     if (const auto problem = graph.validateUseLists(); !problem.empty())
         throw std::invalid_argument(problem);
-    if (const auto problem = grhsim::verifyGraph(graph); !problem.empty())
-        throw std::invalid_argument(problem);
-    for (const auto op : graph.operations())
-        if (const auto problem = verifyOpDescriptor(graph, op); !problem.empty())
-            throw std::invalid_argument(problem);
+    detail::verifyBaseOperations(graph, "constant-analysis");
     if (const auto problems = graph.validateSemanticTree(); !problems.empty())
         throw std::invalid_argument(problems.front());
     if (const auto problems = graph.validateSemanticBindings(); !problems.empty())
@@ -58,21 +44,21 @@ void verifyWhole(Graph& graph)
 bool isFoldable(OperationKind kind)
 {
     switch (kind) {
-    case OperationKind::kConstant:
-    case OperationKind::kAdd: case OperationKind::kSub: case OperationKind::kMul:
-    case OperationKind::kDiv: case OperationKind::kMod:
-    case OperationKind::kEq: case OperationKind::kNe: case OperationKind::kCaseEq:
-    case OperationKind::kCaseNe: case OperationKind::kWildcardEq: case OperationKind::kWildcardNe:
-    case OperationKind::kLt: case OperationKind::kLe: case OperationKind::kGt: case OperationKind::kGe:
-    case OperationKind::kAnd: case OperationKind::kOr: case OperationKind::kXor:
-    case OperationKind::kXnor: case OperationKind::kNot:
-    case OperationKind::kLogicAnd: case OperationKind::kLogicOr: case OperationKind::kLogicNot:
-    case OperationKind::kReduceAnd: case OperationKind::kReduceOr: case OperationKind::kReduceXor:
-    case OperationKind::kReduceNor: case OperationKind::kReduceNand: case OperationKind::kReduceXnor:
-    case OperationKind::kShl: case OperationKind::kLShr: case OperationKind::kAShr:
-    case OperationKind::kMux: case OperationKind::kAssign: case OperationKind::kConcat:
-    case OperationKind::kArrayCreate: case OperationKind::kCombArrayUpdate: case OperationKind::kReplicate:
-    case OperationKind::kSliceStatic: case OperationKind::kSliceDynamic: case OperationKind::kSliceArray:
+    case ::wolvrix::lib::dialect::grh::op::constant:
+    case ::wolvrix::lib::dialect::grh::op::add: case ::wolvrix::lib::dialect::grh::op::sub: case ::wolvrix::lib::dialect::grh::op::mul:
+    case ::wolvrix::lib::dialect::grh::op::div: case ::wolvrix::lib::dialect::grh::op::mod:
+    case ::wolvrix::lib::dialect::grh::op::eq: case ::wolvrix::lib::dialect::grh::op::ne: case ::wolvrix::lib::dialect::grh::op::caseEq:
+    case ::wolvrix::lib::dialect::grh::op::caseNe: case ::wolvrix::lib::dialect::grh::op::wildcardEq: case ::wolvrix::lib::dialect::grh::op::wildcardNe:
+    case ::wolvrix::lib::dialect::grh::op::lt: case ::wolvrix::lib::dialect::grh::op::le: case ::wolvrix::lib::dialect::grh::op::gt: case ::wolvrix::lib::dialect::grh::op::ge:
+    case ::wolvrix::lib::dialect::grh::op::bitAnd: case ::wolvrix::lib::dialect::grh::op::bitOr: case ::wolvrix::lib::dialect::grh::op::bitXor:
+    case ::wolvrix::lib::dialect::grh::op::bitXnor: case ::wolvrix::lib::dialect::grh::op::bitNot:
+    case ::wolvrix::lib::dialect::grh::op::logicAnd: case ::wolvrix::lib::dialect::grh::op::logicOr: case ::wolvrix::lib::dialect::grh::op::logicNot:
+    case ::wolvrix::lib::dialect::grh::op::reduceAnd: case ::wolvrix::lib::dialect::grh::op::reduceOr: case ::wolvrix::lib::dialect::grh::op::reduceXor:
+    case ::wolvrix::lib::dialect::grh::op::reduceNor: case ::wolvrix::lib::dialect::grh::op::reduceNand: case ::wolvrix::lib::dialect::grh::op::reduceXnor:
+    case ::wolvrix::lib::dialect::grh::op::shl: case ::wolvrix::lib::dialect::grh::op::lShr: case ::wolvrix::lib::dialect::grh::op::aShr:
+    case ::wolvrix::lib::dialect::grh::op::mux: case ::wolvrix::lib::dialect::grh::op::assign: case ::wolvrix::lib::dialect::grh::op::concat:
+    case ::wolvrix::lib::dialect::grh::op::arrayCreate: case ::wolvrix::lib::dialect::grh::op::combArrayUpdate: case ::wolvrix::lib::dialect::grh::op::replicate:
+    case ::wolvrix::lib::dialect::grh::op::sliceStatic: case ::wolvrix::lib::dialect::grh::op::sliceDynamic: case ::wolvrix::lib::dialect::grh::op::sliceArray:
         return true;
     default:
         return false;
@@ -81,13 +67,13 @@ bool isFoldable(OperationKind kind)
 
 bool isPureSystemFunction(const Graph& graph, OperationId op)
 {
-    return graph.opKind(op) == OperationKind::kSystemFunction &&
-        grhsim::systemFunctionEffect(graph, op) == "pure";
+    return graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::systemFunction &&
+        ::wolvrix::lib::dialect::grh::systemFunctionEffect(graph, op) == "pure";
 }
 
 bool isNamedAssignment(const Graph& graph, OperationId op, ValueId result, bool twoState)
 {
-    if (!graph.semanticTree() || graph.opKind(op) != OperationKind::kAssign ||
+    if (!graph.semanticTree() || graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::assign ||
         graph.valueIsOutput(result) || graph.valueIsInout(result)) return false;
     const auto operands = graph.opOperands(op);
     if (operands.size() != 1 || !graph.sameValueType(operands.front(), result)) return false;
@@ -96,7 +82,7 @@ bool isNamedAssignment(const Graph& graph, OperationId op, ValueId result, bool 
     const auto targets = graph.valueSemanticIds(result);
     if (sources.empty() || targets.empty()) return false;
     if (twoState) {
-        const auto bits = grhsim::detail::constantBits(graph, input);
+        const auto bits = detail::constantBits(graph, input);
         if (bits && bits->hasUnknown()) return false;
     }
     const auto references = graph.semanticBoundaryUsesForOperation(op);
@@ -110,11 +96,11 @@ bool isNamedAssignment(const Graph& graph, OperationId op, ValueId result, bool 
 bool forwardsNarrowedSlice(const Graph& graph, OperationId op, ValueId value)
 {
     if (!graph.semanticTree()) return false;
-    while (op && graph.opKind(op) == OperationKind::kAssign) {
+    while (op && graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::assign) {
         const auto operands = graph.opOperands(op);
         if (operands.size() != 1) return false;
         const auto input = operands.front();
-        if (grhsim::attribute<bool>(graph, op, kNarrowedSliceReference).value_or(false))
+        if (readAttribute<bool>(graph, op, kNarrowedSliceReference).value_or(false))
             return !graph.valueSemanticIds(input).empty();
         if (!graph.sameValueType(input, value) || !graph.valueSemanticIds(input).empty() ||
             graph.valueIsInput(input) || graph.valueIsOutput(input) || graph.valueIsInout(input) ||
@@ -137,9 +123,9 @@ bool makeConstant(Graph& graph, OperationId op, slang::SVInt bits, bool twoState
     bits.setSigned(graph.valueSigned(result));
     bits = bits.resize(graph.valueWidth(result));
     if (twoState || graph.valueDomain(result) == LogicDomain::TwoState) bits.flattenUnknowns();
-    grhsim::detail::recordOperationRewrite(graph, op, reason, result);
-    grhsim::detail::recordOperandReplacement(graph, op, {}, reason);
-    grhsim::detail::rewrite(graph, op, OperationKind::kConstant, {});
+    detail::recordOperationRewrite(graph, op, reason, result);
+    detail::recordOperandReplacement(graph, op, {}, reason);
+    detail::rewrite(graph, op, ::wolvrix::lib::dialect::grh::op::constant, {});
     graph.setAttr(op, "constValue", bits.toString(bits.hasUnknown() ? slang::LiteralBase::Binary :
         slang::LiteralBase::Hex, true, bits.getBitWidth()));
     return true;
@@ -149,7 +135,7 @@ bool setConstantAssignment(Graph& graph, OperationId op, ValueId result, bool co
 {
     constexpr auto attribute = "firrtl.constantAssignment";
     if (static_cast<bool>(graph.opAttrRange(op).find(attribute)) == constant) return false;
-    grhsim::detail::recordOperationRewrite(graph, op,
+    detail::recordOperationRewrite(graph, op,
         constant ? "mark_constant_assignment" : "clear_constant_assignment", result);
     if (constant) graph.setAttr(op, attribute, true);
     else graph.eraseAttr(op, attribute);
@@ -367,7 +353,7 @@ std::optional<slang::SVInt> uniformArrayRead(const Graph& graph, std::span<const
 
 Fact arrayUpdate(const Graph& graph, OperationId op, const Facts& facts)
 {
-    const CombArrayUpdateView updates(graph, op);
+    const ::wolvrix::lib::dialect::grh::CombArrayUpdateView updates(graph, op);
     const auto width = graph.valueWidth(updates.base());
     Fact result = projected(fact(facts, updates.base()), 0, width);
     const auto shape = graph.valueShape(updates.base());
@@ -412,18 +398,18 @@ bool selectOperand(Graph& graph, OperationId op, std::size_t slot, std::string_v
     if (graph.valueWidth(chosen) != graph.valueWidth(graph.opResults(op)[0]) ||
         graph.valueType(chosen) != ValueType::Logic ||
         graph.valueDomain(chosen) != graph.valueDomain(graph.opResults(op)[0])) return false;
-    grhsim::detail::recordOperationRewrite(graph, op, reason, graph.opResults(op).front());
-    grhsim::detail::recordOperandSelection(graph, op, slot, reason);
+    detail::recordOperationRewrite(graph, op, reason, graph.opResults(op).front());
+    detail::recordOperandSelection(graph, op, slot, reason);
     for (std::size_t index = count; index-- > 0;)
         if (index != slot) graph.eraseOperand(op, index);
-    grhsim::detail::rewrite(graph, op, OperationKind::kAssign, std::array{chosen});
+    detail::rewrite(graph, op, ::wolvrix::lib::dialect::grh::op::assign, std::array{chosen});
     return true;
 }
 
 ValueId assignmentSource(const Graph& graph, ValueId value)
 {
     while (const auto op = graph.valueDef(value)) {
-        if (graph.opKind(op) != OperationKind::kAssign) break;
+        if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::assign) break;
         const auto operands = graph.opOperands(op);
         if (operands.size() != 1 || !graph.sameValueType(operands[0], value)) break;
         value = operands[0];
@@ -435,34 +421,34 @@ std::optional<std::size_t> binaryIdentityOperand(const Graph& graph, OperationKi
                                                  ValueId result, std::span<const ValueId> args,
                                                  const Facts& facts, bool twoState)
 {
-    if (kind != OperationKind::kAnd && kind != OperationKind::kOr && kind != OperationKind::kMux)
+    if (kind != ::wolvrix::lib::dialect::grh::op::bitAnd && kind != ::wolvrix::lib::dialect::grh::op::bitOr && kind != ::wolvrix::lib::dialect::grh::op::mux)
         return {};
     if (!twoState)
         for (const auto arg : args)
             if (graph.valueDomain(arg) != LogicDomain::TwoState) return {};
 
-    if (kind == OperationKind::kMux) {
+    if (kind == ::wolvrix::lib::dialect::grh::op::mux) {
         if (args.size() != 3 || whole(facts, args[0]) || graph.valueWidth(args[0]) != 1 ||
             !graph.valueShape(result).empty() ||
             !graph.sameValueType(result, args[1]) || !graph.sameValueType(result, args[2])) return {};
         const auto* yes = whole(facts, args[1]);
         const auto* no = whole(facts, args[2]);
         // The same condition can also generate a replicated sign bit.
-        if (yes && no && grhsim::detail::isOnes(*yes) && grhsim::detail::isZero(*no)) return 0;
+        if (yes && no && detail::isOnes(*yes) && detail::isZero(*no)) return 0;
         if (graph.valueWidth(result) != 1 || graph.valueSigned(result) ||
             !graph.sameValueType(result, args[0])) return {};
-        if (!yes || no || !grhsim::detail::isZero(*yes)) return {};
+        if (!yes || no || !detail::isZero(*yes)) return {};
 
         // FIRRTL when/else lowering can produce mux(mux(c, 0, 1), 0, c).
         // Keep the outer arm's original operand and its RHS source slots.
         const auto selector = graph.valueDef(assignmentSource(graph, args[0]));
-        if (!selector || graph.opKind(selector) != OperationKind::kMux) return {};
+        if (!selector || graph.opKind(selector) != ::wolvrix::lib::dialect::grh::op::mux) return {};
         const auto inner = graph.opOperands(selector);
         if (inner.size() != 3 || !graph.sameValueType(result, inner[0]) ||
             !graph.sameValueType(result, inner[1]) || !graph.sameValueType(result, inner[2])) return {};
         const auto* innerYes = whole(facts, inner[1]);
         const auto* innerNo = whole(facts, inner[2]);
-        if (innerYes && innerNo && grhsim::detail::isZero(*innerYes) && grhsim::detail::isOnes(*innerNo) &&
+        if (innerYes && innerNo && detail::isZero(*innerYes) && detail::isOnes(*innerNo) &&
             assignmentSource(graph, inner[0]) == assignmentSource(graph, args[2])) return 2;
         return {};
     }
@@ -473,7 +459,7 @@ std::optional<std::size_t> binaryIdentityOperand(const Graph& graph, OperationKi
     if ((!left && !right) || (left && right) || !graph.sameValueType(result, args[0]) ||
         !graph.sameValueType(result, args[1])) return {};
     const auto& bits = left ? *left : *right;
-    if (kind == OperationKind::kAnd ? grhsim::detail::isOnes(bits) : grhsim::detail::isZero(bits))
+    if (kind == ::wolvrix::lib::dialect::grh::op::bitAnd ? detail::isOnes(bits) : detail::isZero(bits))
         return left ? 1 : 0;
     return {};
 }
@@ -490,24 +476,24 @@ std::optional<slang::SVInt> partialScalar(const Graph& graph, OperationId op,
     for (std::size_t index = 0; index < 2; ++index) {
         const auto* bits = whole(facts, args[index]);
         if (!bits) continue;
-        const bool zero = grhsim::detail::isZero(*bits);
+        const bool zero = detail::isZero(*bits);
         auto extended = *bits;
         const auto commonWidth = std::max(graph.valueWidth(args[0]), graph.valueWidth(args[1]));
         if (extended.getBitWidth() < static_cast<uint32_t>(commonWidth))
             extended = extended.extend(commonWidth, graph.valueSigned(args[0]) && graph.valueSigned(args[1]));
         if (width < commonWidth) extended = extended.trunc(width);
         const bool ones = !extended.hasUnknown() && exactlyEqual(extended.reductionAnd(), slang::logic_t(1));
-        if ((kind == OperationKind::kAnd && zero) || (kind == OperationKind::kMul && zero && binary))
+        if ((kind == ::wolvrix::lib::dialect::grh::op::bitAnd && zero) || (kind == ::wolvrix::lib::dialect::grh::op::mul && zero && binary))
             return slang::SVInt(width, 0, false);
-        if (kind == OperationKind::kOr && ones) return extended;
-        if (kind == OperationKind::kLogicAnd && zero) return slang::SVInt(1, 0, false);
-        if (kind == OperationKind::kLogicOr && exactlyEqual(bits->reductionOr(), slang::logic_t(1)))
+        if (kind == ::wolvrix::lib::dialect::grh::op::bitOr && ones) return extended;
+        if (kind == ::wolvrix::lib::dialect::grh::op::logicAnd && zero) return slang::SVInt(1, 0, false);
+        if (kind == ::wolvrix::lib::dialect::grh::op::logicOr && exactlyEqual(bits->reductionOr(), slang::logic_t(1)))
             return slang::SVInt(1, 1, false);
     }
     const auto* right = whole(facts, args[1]);
     if (binary && !graph.valueSigned(args[0]) && !graph.valueSigned(args[1]) &&
         right && !right->hasUnknown()) {
-        if (kind == OperationKind::kLt || kind == OperationKind::kGe) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::lt || kind == ::wolvrix::lib::dialect::grh::op::ge) {
             const auto leftWidth = graph.valueWidth(args[0]);
             bool alwaysBelow = right->getBitWidth() > static_cast<uint32_t>(leftWidth) &&
                 static_cast<bool>(right->slice(right->getBitWidth() - 1, leftWidth).reductionOr());
@@ -521,11 +507,11 @@ std::optional<slang::SVInt> partialScalar(const Graph& graph, OperationId op,
                     alwaysBelow = static_cast<bool>((~inverted) < *right);
                 }
             }
-            if (alwaysBelow || grhsim::detail::isZero(*right))
-                return slang::SVInt(1, alwaysBelow == (kind == OperationKind::kLt), false);
+            if (alwaysBelow || detail::isZero(*right))
+                return slang::SVInt(1, alwaysBelow == (kind == ::wolvrix::lib::dialect::grh::op::lt), false);
         }
     }
-    if (binary && kind == OperationKind::kEq && !graph.valueSigned(args[0]) && !graph.valueSigned(args[1])) {
+    if (binary && kind == ::wolvrix::lib::dialect::grh::op::eq && !graph.valueSigned(args[0]) && !graph.valueSigned(args[1])) {
         for (std::size_t index = 0; index < 2; ++index)
             if (const auto* bits = whole(facts, args[index]); bits &&
                 bits->getBitWidth() > static_cast<uint32_t>(graph.valueWidth(args[1 - index]))) {
@@ -545,8 +531,8 @@ class ValidQualifiedWrites {
 public:
     explicit ValidQualifiedWrites(const Graph& graph) : graph_(graph) {
         for (const auto op : graph.operations()) {
-            if (!isRegisterWritePortKind(graph.opKind(op))) continue;
-            const auto symbol = grhsim::attribute<std::string>(graph, op, "regSymbol");
+            if (!::wolvrix::lib::dialect::grh::isRegisterWritePortKind(graph.opKind(op))) continue;
+            const auto symbol = readAttribute<std::string>(graph, op, "regSymbol");
             if (!symbol) continue;
             const auto state = graph.findOperation(*symbol);
             const auto [at, inserted] = writers_.try_emplace(state, op);
@@ -560,7 +546,7 @@ public:
         const auto q = graph_.opOperands(qualifier), p = graph_.opOperands(payload);
         const auto* enabled = whole(facts, q[0]);
         const auto* one = whole(facts, p[1]);
-        return enabled && grhsim::detail::isOnes(*enabled) && one && grhsim::detail::isOnes(*one) &&
+        return enabled && detail::isOnes(*enabled) && one && detail::isOnes(*one) &&
             graph_.valueWidth(q[1]) == 1 && graph_.valueWidth(p[0]) == 1 &&
             assignmentSource(graph_, q[1]) == assignmentSource(graph_, p[0]) &&
             assignmentSource(graph_, q[2]) == assignmentSource(graph_, p[2]);
@@ -569,8 +555,8 @@ public:
 private:
     OperationId state(ValueId read) const {
         const auto op = graph_.valueDef(assignmentSource(graph_, read));
-        if (!op || graph_.opKind(op) != OperationKind::kRegisterReadPort) return {};
-        const auto symbol = grhsim::attribute<std::string>(graph_, op, "regSymbol");
+        if (!op || graph_.opKind(op) != ::wolvrix::lib::dialect::grh::op::registerReadPort) return {};
+        const auto symbol = readAttribute<std::string>(graph_, op, "regSymbol");
         return symbol ? graph_.findOperation(*symbol) : OperationId{};
     }
 
@@ -579,19 +565,19 @@ private:
         const auto found = writers_.find(state(read));
         if (found == writers_.end() || !found->second) return {};
         const auto op = found->second;
-        if (graph_.opKind(op) != OperationKind::kRegisterWritePort || graph_.opOperands(op).size() != 3 ||
-            firstEventOperandIndex(graph_, op) != 2 ||
-            grhsim::attribute<std::vector<std::string>>(graph_, op, "eventEdge") !=
+        if (graph_.opKind(op) != ::wolvrix::lib::dialect::grh::op::registerWritePort || graph_.opOperands(op).size() != 3 ||
+            ::wolvrix::lib::dialect::grh::firstEventOperandIndex(graph_, op) != 2 ||
+            readAttribute<std::vector<std::string>>(graph_, op, "eventEdge") !=
                 std::vector<std::string>{"posedge"}) return {};
         return op;
     }
 
     bool startsAtZero(ValueId valid) const {
-        const auto init = stateInitSpec(graph_, state(valid));
-        if (init.size() != 1 || init.front().kind != InitKind::Constant || init.front().random) return false;
+        const auto init = ::wolvrix::lib::dialect::grh::stateInitSpec(graph_, state(valid));
+        if (init.size() != 1 || init.front().kind != ::wolvrix::lib::dialect::grh::InitKind::Constant || init.front().random) return false;
         auto bits = slang::SVInt::fromString(init.front().value).resize(1);
         bits.flattenUnknowns();
-        return grhsim::detail::isZero(bits);
+        return detail::isZero(bits);
     }
 
     const Graph& graph_;
@@ -600,14 +586,14 @@ private:
 
 bool simplifyValidMux(Graph& graph, OperationId op, const Facts& facts, const ValidQualifiedWrites& writes)
 {
-    if (graph.opKind(op) != OperationKind::kMux) return false;
+    if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::mux) return false;
     const auto args = graph.opOperands(op), results = graph.opResults(op);
     if (args.size() != 3 || results.size() != 1) return false;
     const auto result = results.front();
     if (graph.valueWidth(result) != 1 || !graph.sameValueType(result, args[0]) ||
         !graph.sameValueType(result, args[1]) || !graph.sameValueType(result, args[2])) return false;
     const auto* fallback = whole(facts, args[2]);
-    return fallback && grhsim::detail::isZero(*fallback) &&
+    return fallback && detail::isZero(*fallback) &&
         writes.writesOneWhenValid(args[0], args[1], facts) &&
         selectOperand(graph, op, 0, "valid_qualified_mux");
 }
@@ -623,11 +609,11 @@ bool propagate(Graph& graph, OperationId op, bool twoState, Facts& facts, Counts
     if (width <= 0) return false;
     auto& previous = facts[result.index];
     Fact known;
-    if (kind == OperationKind::kConstant) {
+    if (kind == ::wolvrix::lib::dialect::grh::op::constant) {
         if (previous) return false;
-        known.whole = grhsim::detail::constantBits(graph, result);
+        known.whole = detail::constantBits(graph, result);
         if (known.whole && twoState) known.whole->flattenUnknowns();
-        known.fromMemoryRead = grhsim::attribute<bool>(graph, op, kFoldedMemoryRead).value_or(false);
+        known.fromMemoryRead = readAttribute<bool>(graph, op, kFoldedMemoryRead).value_or(false);
         if (known.whole) previous = std::make_unique<Fact>(std::move(known));
         return previous != nullptr;
     }
@@ -636,24 +622,24 @@ bool propagate(Graph& graph, OperationId op, bool twoState, Facts& facts, Counts
         (operationEffect(graph, op) != OpEffect::Pure && !pureFunction)) return false;
     auto args = graph.opOperands(op);
     if (const auto slot = binaryIdentityOperand(graph, kind, result, args, facts, twoState)) {
-        if (kind == OperationKind::kMux && *slot == 0 && width > 1) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::mux && *slot == 0 && width > 1) {
             const auto selector = args[0];
             constexpr std::string_view reason = "mux_selector_replication";
-            grhsim::detail::recordOperationRewrite(graph, op, reason, result);
-            grhsim::detail::recordOperandSelection(graph, op, 0, reason);
+            detail::recordOperationRewrite(graph, op, reason, result);
+            detail::recordOperandSelection(graph, op, 0, reason);
             graph.eraseOperand(op, 2);
             graph.eraseOperand(op, 1);
-            grhsim::detail::rewrite(graph, op, OperationKind::kReplicate, std::array{selector});
+            detail::rewrite(graph, op, ::wolvrix::lib::dialect::grh::op::replicate, std::array{selector});
             graph.setAttr(op, "rep", static_cast<int64_t>(width));
             ++counts.selected;
-            kind = OperationKind::kReplicate;
+            kind = ::wolvrix::lib::dialect::grh::op::replicate;
         } else if (selectOperand(graph, op, *slot, "identity_operand")) {
             ++counts.selected;
-            kind = OperationKind::kAssign;
+            kind = ::wolvrix::lib::dialect::grh::op::assign;
         }
         args = graph.opOperands(op);
     }
-    if (kind == OperationKind::kMux && args.size() == 3) {
+    if (kind == ::wolvrix::lib::dialect::grh::op::mux && args.size() == 3) {
         const auto* selector = whole(facts, args[0]);
         std::optional<std::size_t> chosen;
         if (selector) {
@@ -684,7 +670,7 @@ bool propagate(Graph& graph, OperationId op, bool twoState, Facts& facts, Counts
             } else if (selectOperand(graph, op, *chosen,
                                      selector ? "constant_mux_selector" : "equal_mux_arms")) {
                 ++counts.selected;
-                kind = OperationKind::kAssign;
+                kind = ::wolvrix::lib::dialect::grh::op::assign;
                 args = graph.opOperands(op);
             }
         } else if (twoState && !selector) {
@@ -713,32 +699,32 @@ bool propagate(Graph& graph, OperationId op, bool twoState, Facts& facts, Counts
         if (const auto* bits = whole(facts, arg)) operands.push_back(*bits);
         else { allConstant = false; break; }
     }
-    const bool validArrayRead = kind != OperationKind::kSliceArray ||
+    const bool validArrayRead = kind != ::wolvrix::lib::dialect::grh::op::sliceArray ||
         (args.size() > 1 && arrayOffset(graph, args[0], args.subspan(1), facts).has_value());
-    if (!known.whole && allConstant && validArrayRead && !((kind == OperationKind::kDiv || kind == OperationKind::kMod) &&
-            operands.size() == 2 && grhsim::detail::isZero(operands[1]))) {
-        if (kind == OperationKind::kCombArrayUpdate)
-            known.whole = evaluateCombArrayUpdate(graph, op, operands);
+    if (!known.whole && allConstant && validArrayRead && !((kind == ::wolvrix::lib::dialect::grh::op::div || kind == ::wolvrix::lib::dialect::grh::op::mod) &&
+            operands.size() == 2 && detail::isZero(operands[1]))) {
+        if (kind == ::wolvrix::lib::dialect::grh::op::combArrayUpdate)
+            known.whole = ::wolvrix::lib::dialect::grh::evaluateCombArrayUpdate(graph, op, operands);
         else known.whole = detail::evaluateLogicOperation(graph, op, operands, kind);
     }
-    if (!known.whole && kind == OperationKind::kSliceArray && args.size() == 2 && !validArrayRead)
+    if (!known.whole && kind == ::wolvrix::lib::dialect::grh::op::sliceArray && args.size() == 2 && !validArrayRead)
         known.whole = uniformArrayRead(graph, args, facts, width, twoState);
     if (!known.whole && known.regions.empty()) known.whole = partialScalar(graph, op, facts, twoState);
     if (!known.whole && known.regions.empty()) {
-        if (kind == OperationKind::kCombArrayUpdate) known = arrayUpdate(graph, op, facts);
-        else if (kind == OperationKind::kAssign && args.size() == 1 && graph.valueWidth(args[0]) == width)
+        if (kind == ::wolvrix::lib::dialect::grh::op::combArrayUpdate) known = arrayUpdate(graph, op, facts);
+        else if (kind == ::wolvrix::lib::dialect::grh::op::assign && args.size() == 1 && graph.valueWidth(args[0]) == width)
             known = projected(fact(facts, args[0]), 0, width);
-        else if (kind == OperationKind::kSliceArray && args.size() > 1) {
+        else if (kind == ::wolvrix::lib::dialect::grh::op::sliceArray && args.size() > 1) {
             if (const auto offset = arrayOffset(graph, args[0], args.subspan(1), facts))
                 known = projected(fact(facts, args[0]), *offset, width);
-        } else if (kind == OperationKind::kSliceStatic && args.size() == 1) {
-            const auto begin = grhsim::attribute<int64_t>(graph, op, "sliceStart");
+        } else if (kind == ::wolvrix::lib::dialect::grh::op::sliceStatic && args.size() == 1) {
+            const auto begin = readAttribute<int64_t>(graph, op, "sliceStart");
             if (begin && *begin >= 0 && *begin + width <= graph.valueWidth(args[0]))
                 known = projected(fact(facts, args[0]), static_cast<int32_t>(*begin), width);
-        } else if (kind == OperationKind::kArrayCreate || kind == OperationKind::kConcat) {
+        } else if (kind == ::wolvrix::lib::dialect::grh::op::arrayCreate || kind == ::wolvrix::lib::dialect::grh::op::concat) {
             int32_t offset = 0;
             for (std::size_t index = 0; index < args.size(); ++index) {
-                const auto arg = args[kind == OperationKind::kArrayCreate ? index : args.size() - index - 1];
+                const auto arg = args[kind == ::wolvrix::lib::dialect::grh::op::arrayCreate ? index : args.size() - index - 1];
                 appendProjection(known.regions, fact(facts, arg), 0, graph.valueWidth(arg), offset);
                 offset += graph.valueWidth(arg);
             }
@@ -751,7 +737,7 @@ bool propagate(Graph& graph, OperationId op, bool twoState, Facts& facts, Counts
         known.whole->setSigned(graph.valueSigned(result));
         *known.whole = known.whole->resize(width);
         if (twoState || graph.valueDomain(result) == LogicDomain::TwoState) known.whole->flattenUnknowns();
-        const bool assignment = kind == OperationKind::kAssign && args.size() == 1;
+        const bool assignment = kind == ::wolvrix::lib::dialect::grh::op::assign && args.size() == 1;
         const bool identity = assignment && graph.sameValueType(args.front(), result);
         const auto* source = identity ? fact(facts, args.front()) : nullptr;
         if (identity)
@@ -771,7 +757,7 @@ bool propagate(Graph& graph, OperationId op, bool twoState, Facts& facts, Counts
             if (known.fromMemoryRead) graph.setAttr(op, kFoldedMemoryRead, true);
             ++counts.folded;
         }
-    } else if (kind == OperationKind::kAssign && setConstantAssignment(graph, op, result, false)) {
+    } else if (kind == ::wolvrix::lib::dialect::grh::op::assign && setConstantAssignment(graph, op, result, false)) {
         ++counts.constantAssignments;
     }
     const bool hadFact = previous != nullptr;
@@ -808,7 +794,7 @@ Counts analyze(Graph& graph, bool twoState)
         const auto states = detail::findConstantStateReads(graph, twoState, true);
         std::size_t changed = 0;
         for (const auto& state : states) {
-            if (graph.opKind(state.operation) == OperationKind::kConstant) continue;
+            if (graph.opKind(state.operation) == ::wolvrix::lib::dialect::grh::op::constant) continue;
             const auto result = graph.opResults(state.operation).front();
             if (state.bits.hasUnknown()) {
                 auto known = partialBinaryFact(state.bits);
@@ -860,18 +846,14 @@ Counts analyze(Graph& graph, bool twoState)
 } // namespace
 
 ConstantAnalysisPass::ConstantAnalysisPass(ConstantAnalysisOptions options)
-    : Pass("constant-analysis", "constant-analysis", "GSIM-compatible constant propagation on ordinary GRH"),
+    : core::Pass("constant-analysis", "constant-analysis", "GSIM-compatible constant propagation on ordinary GRH", nullptr, false),
       options_(std::move(options))
 {}
 
-bool ConstantAnalysisPass::supportsDialect(std::string_view dialect) const noexcept
-{
-    return dialect == "grh";
-}
 
-PassResult ConstantAnalysisPass::run()
+core::PassResult ConstantAnalysisPass::run()
 {
-    PassResult result;
+    core::PassResult result;
     try {
         Graph& graph = [&]() -> Graph& {
             if (options_.top.empty()) {
@@ -883,7 +865,6 @@ PassResult ConstantAnalysisPass::run()
             if (!selected) throw std::invalid_argument("Top graph does not exist: " + options_.top);
             return *selected;
         }();
-        requireWholeGrh(graph);
         verifyWhole(graph);
         SemanticNodeEvolution evolution(graph, {}, id(), {}, true);
         evolution.begin("constant-propagation");

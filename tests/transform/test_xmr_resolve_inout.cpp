@@ -1,5 +1,6 @@
-#include "core/grh.hpp"
-#include "core/semantic_exchange.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
+#include "transform/semantic_exchange.hpp"
 #include "core/transform.hpp"
 #include "transform/xmr_resolve.hpp"
 
@@ -13,6 +14,7 @@
 #include <vector>
 
 using namespace wolvrix::lib::transform;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -23,7 +25,7 @@ int fail(const std::string &message)
     return 1;
 }
 
-std::optional<std::vector<std::string>> getAttrStrings(const wolvrix::lib::grh::Operation &op,
+std::optional<std::vector<std::string>> getAttrStrings(const wolvrix::lib::core::Operation &op,
                                                        std::string_view key)
 {
     auto attr = op.attr(key);
@@ -48,9 +50,9 @@ bool startsWith(const std::string &value, const std::string &prefix)
 
 int main()
 {
-    wolvrix::lib::grh::Design design;
-    wolvrix::lib::grh::Graph &child = design.createGraph("child");
-    wolvrix::lib::grh::Graph &top = design.createGraph("top");
+    wolvrix::lib::core::Design design;
+    wolvrix::lib::core::Graph &child = design.createGraph("child");
+    wolvrix::lib::core::Graph &top = design.createGraph("top");
     design.markAsTop("top");
 
     const auto childA = child.createValue(child.internSymbol("a"), 1, false);
@@ -70,8 +72,8 @@ int main()
     const auto topIoOe = top.createValue(top.internSymbol("io__oe"), 1, false);
     const auto topIoIn = top.createValue(top.internSymbol("io__in"), 1, false);
 
-    wolvrix::lib::grh::OperationId instOp =
-        top.createOperation(wolvrix::lib::grh::OperationKind::kInstance,
+    wolvrix::lib::core::OperationId instOp =
+        top.createOperation(::wolvrix::lib::dialect::grh::op::instance,
                             top.internSymbol("_op_test_xmr_inst"));
     top.addOperand(instOp, topA);
     top.addOperand(instOp, topIoIn);
@@ -85,15 +87,15 @@ int main()
     top.setAttr(instOp, "inoutPortName", std::vector<std::string>{"io"});
 
     const auto readValue = top.createValue(top.internSymbol("xmr_read"), 1, false);
-    wolvrix::lib::grh::OperationId xmrRead =
-        top.createOperation(wolvrix::lib::grh::OperationKind::kXMRRead,
+    wolvrix::lib::core::OperationId xmrRead =
+        top.createOperation(::wolvrix::lib::dialect::grh::op::xmrRead,
                             top.internSymbol("_op_test_xmr_read"));
     top.addResult(xmrRead, readValue);
     top.setAttr(xmrRead, "xmrPath", std::string("u_child.leaf_r"));
 
     const auto writeValue = top.createValue(top.internSymbol("xmr_write"), 1, false);
-    wolvrix::lib::grh::OperationId xmrWrite =
-        top.createOperation(wolvrix::lib::grh::OperationKind::kXMRWrite,
+    wolvrix::lib::core::OperationId xmrWrite =
+        top.createOperation(::wolvrix::lib::dialect::grh::op::xmrWrite,
                             top.internSymbol("_op_test_xmr_write"));
     top.addOperand(xmrWrite, writeValue);
     top.setAttr(xmrWrite, "xmrPath", std::string("u_child.leaf_w"));
@@ -101,20 +103,19 @@ int main()
     auto& childTree = child.getOrCreateSemanticTree("fixture", "Circuit", "child");
     const auto childReadNode = childTree.addNode(childTree.root(), "leaf_r");
     const auto childWriteNode = childTree.addNode(childTree.root(), "leaf_w");
-    child.setValueSemanticIds(childRead, std::span<const wolvrix::lib::grh::SemanticId>(&childReadNode, 1));
-    child.setValueSemanticIds(childWrite, std::span<const wolvrix::lib::grh::SemanticId>(&childWriteNode, 1));
+    child.setValueSemanticIds(childRead, std::span<const wolvrix::lib::core::SemanticId>(&childReadNode, 1));
+    child.setValueSemanticIds(childWrite, std::span<const wolvrix::lib::core::SemanticId>(&childWriteNode, 1));
     auto& topTree = top.getOrCreateSemanticTree("fixture", "Circuit", "top");
     const auto readNode = topTree.addNode(topTree.root(), "read");
     const auto writeNode = topTree.addNode(topTree.root(), "write");
-    top.setValueSemanticIds(readValue, std::span<const wolvrix::lib::grh::SemanticId>(&readNode, 1));
-    top.setOpSemanticIds(xmrRead, std::span<const wolvrix::lib::grh::SemanticId>(&readNode, 1));
-    top.setOpSemanticIds(xmrWrite, std::span<const wolvrix::lib::grh::SemanticId>(&writeNode, 1));
+    top.setValueSemanticIds(readValue, std::span<const wolvrix::lib::core::SemanticId>(&readNode, 1));
+    top.setOpSemanticIds(xmrRead, std::span<const wolvrix::lib::core::SemanticId>(&readNode, 1));
+    top.setOpSemanticIds(xmrWrite, std::span<const wolvrix::lib::core::SemanticId>(&writeNode, 1));
 
-    namespace grh = wolvrix::lib::grh;
     const auto traceRoot = std::filesystem::path(WOLF_SV_TEST_ARTIFACT_DIR) / "xmr-resolve-trace";
-    grh::SemanticNodeExchange topTrace(top, {.directory = traceRoot / "top",
+    ::wolvrix::lib::transform::SemanticNodeExchange topTrace(top, {.directory = traceRoot / "top",
                                             .pass = "xmr-resolve", .initialStage = "ingest"});
-    grh::SemanticNodeExchange childTrace(child, {.directory = traceRoot / "child",
+    ::wolvrix::lib::transform::SemanticNodeExchange childTrace(child, {.directory = traceRoot / "child",
                                                 .pass = "xmr-resolve", .initialStage = "ingest"});
     PassManager manager;
     manager.addPass(std::make_unique<XmrResolvePass>());
@@ -137,7 +138,7 @@ int main()
         evolution("child").find("__xmr_w_") == std::string::npos)
         return fail("XMR trace missed resolved Nodes or a new module boundary");
 
-    const wolvrix::lib::grh::Operation op = top.getOperation(instOp);
+    const wolvrix::lib::core::Operation op = top.getOperation(instOp);
     const auto inputNames = getAttrStrings(op, "inputPortName");
     const auto outputNames = getAttrStrings(op, "outputPortName");
     const auto inoutNames = getAttrStrings(op, "inoutPortName");
@@ -185,7 +186,7 @@ int main()
     const auto anchors = child.semanticNodeAnchors(childWriteNode);
     const auto members = child.semanticNodeOperations(childWriteNode);
     if (anchors.size() != 1 || anchors.front() != child.findValue("leaf_w") ||
-        members.size() != 1 || child.opKind(members.front()) != wolvrix::lib::grh::OperationKind::kAssign)
+        members.size() != 1 || child.opKind(members.front()) != ::wolvrix::lib::dialect::grh::op::assign)
         return fail("plain XMR write did not move the target Node anchor and assign membership");
     if (top.semanticNodeAnchors(readNode).size() != 1 || !top.valueSemanticIds(readValue).empty())
         return fail("XMR read retained its obsolete anchor");

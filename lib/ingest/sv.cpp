@@ -1,4 +1,6 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "mixed.hpp"
 
 #include "slang/analysis/AnalysisManager.h"
@@ -248,7 +250,7 @@ IngestResult readSystemVerilog(const IngestRequest& request,
 
     ConvertOptions options;
     options.abortOnError = true;
-    options.enableLogging = request.logLevel != LogLevel::Off;
+    options.enableLogging = request.logLevel != core::LogLevel::Off;
     options.logLevel = request.logLevel;
     options.linkDeclarations = declarations;
     ConvertDriver converter(options);
@@ -469,10 +471,10 @@ std::string formatDuration(ConvertClock::duration duration)
     return std::to_string(ns) + "ns";
 }
 
-void logPassStart(Logger* logger, bool timingEnabled, std::string_view passName,
+void logPassStart(core::Logger* logger, bool timingEnabled, std::string_view passName,
                   std::string_view moduleName)
 {
-    if (!timingEnabled || !logger || !logger->enabled(LogLevel::Trace, "timing"))
+    if (!timingEnabled || !logger || !logger->enabled(core::LogLevel::Trace, "timing"))
     {
         return;
     }
@@ -486,13 +488,13 @@ void logPassStart(Logger* logger, bool timingEnabled, std::string_view passName,
         message.append(")");
     }
     message.append(" start");
-    logger->log(LogLevel::Trace, "timing", message);
+    logger->log(core::LogLevel::Trace, "timing", message);
 }
 
-void logPassTiming(Logger* logger, bool timingEnabled, std::string_view passName,
+void logPassTiming(core::Logger* logger, bool timingEnabled, std::string_view passName,
                    std::string_view moduleName, ConvertClock::duration duration)
 {
-    if (!timingEnabled || !logger || !logger->enabled(LogLevel::Trace, "timing"))
+    if (!timingEnabled || !logger || !logger->enabled(core::LogLevel::Trace, "timing"))
     {
         return;
     }
@@ -507,7 +509,7 @@ void logPassTiming(Logger* logger, bool timingEnabled, std::string_view passName
     }
     message.append(" took ");
     message.append(formatDuration(duration));
-    logger->log(LogLevel::Trace, "timing", message);
+    logger->log(core::LogLevel::Trace, "timing", message);
 }
 
 std::string parameterValueToString(const slang::ConstantValue& value)
@@ -729,7 +731,7 @@ ParameterSnapshot snapshotParameters(const slang::ast::InstanceBodySymbol& body,
 struct TypeResolution {
     int32_t width = 1;
     bool isSigned = false;
-    wolvrix::lib::grh::ValueType valueType = wolvrix::lib::grh::ValueType::Logic;
+    wolvrix::lib::core::ValueType valueType = wolvrix::lib::core::ValueType::Logic;
     int64_t memoryRows = 0;
     // stage-04: GRH array shape = unpacked extents (leading) + packed dims
     // (trailing; innermost scalar-element dim excluded). Empty means scalar.
@@ -1027,17 +1029,17 @@ bool containsUnpackedDims(const slang::ast::Type& type, const slang::ast::Symbol
     return false;
 }
 
-wolvrix::lib::grh::ValueType classifyValueType(const slang::ast::Type& type)
+wolvrix::lib::core::ValueType classifyValueType(const slang::ast::Type& type)
 {
     if (type.isString())
     {
-        return wolvrix::lib::grh::ValueType::String;
+        return wolvrix::lib::core::ValueType::String;
     }
     if (type.isFloating())
     {
-        return wolvrix::lib::grh::ValueType::Real;
+        return wolvrix::lib::core::ValueType::Real;
     }
-    return wolvrix::lib::grh::ValueType::Logic;
+    return wolvrix::lib::core::ValueType::Logic;
 }
 
 // stage-04: analyze the non-unpacked remainder of a type: collect packed dims
@@ -1169,7 +1171,7 @@ TypeResolution analyzeSignalType(const slang::ast::Type& type, const slang::ast:
 {
     TypeResolution info{};
     info.valueType = classifyValueType(type);
-    if (info.valueType != wolvrix::lib::grh::ValueType::Logic)
+    if (info.valueType != wolvrix::lib::core::ValueType::Logic)
     {
         if (containsUnpackedDims(type, origin, diagnostics))
         {
@@ -1267,7 +1269,7 @@ TypeResolution analyzeSignalType(const slang::ast::Type& type, const slang::ast:
 
     analyzePackedPart(*current, origin, diagnostics, info);
     info.isSigned = current->isSigned();
-    info.valueType = wolvrix::lib::grh::ValueType::Logic;
+    info.valueType = wolvrix::lib::core::ValueType::Logic;
     if (info.hasUnpacked)
     {
         info.memoryRows = rows > 0 ? rows : 1;
@@ -1280,7 +1282,7 @@ TypeResolution analyzePortType(const slang::ast::Type& type, const slang::ast::S
 {
     TypeResolution info{};
     info.valueType = classifyValueType(type);
-    if (info.valueType != wolvrix::lib::grh::ValueType::Logic)
+    if (info.valueType != wolvrix::lib::core::ValueType::Logic)
     {
         if (containsUnpackedDims(type, origin, diagnostics) && diagnostics)
         {
@@ -1735,7 +1737,7 @@ TypeResolution analyzeStructLeafType(const StructSplitLeaf& leaf,
 {
     TypeResolution info{};
     info.valueType = classifyValueType(*leaf.type);
-    if (info.valueType != wolvrix::lib::grh::ValueType::Logic)
+    if (info.valueType != wolvrix::lib::core::ValueType::Logic)
     {
         if (diagnostics)
         {
@@ -2031,85 +2033,85 @@ ProcKind mapProcKind(slang::ast::ProceduralBlockKind kind)
     return ProcKind::Unknown;
 }
 
-std::optional<wolvrix::lib::grh::OperationKind> mapUnaryOp(slang::ast::UnaryOperator op)
+std::optional<wolvrix::lib::core::OperationKind> mapUnaryOp(slang::ast::UnaryOperator op)
 {
     switch (op)
     {
     case slang::ast::UnaryOperator::BitwiseNot:
-        return wolvrix::lib::grh::OperationKind::kNot;
+        return ::wolvrix::lib::dialect::grh::op::bitNot;
     case slang::ast::UnaryOperator::LogicalNot:
-        return wolvrix::lib::grh::OperationKind::kLogicNot;
+        return ::wolvrix::lib::dialect::grh::op::logicNot;
     case slang::ast::UnaryOperator::BitwiseAnd:
-        return wolvrix::lib::grh::OperationKind::kReduceAnd;
+        return ::wolvrix::lib::dialect::grh::op::reduceAnd;
     case slang::ast::UnaryOperator::BitwiseOr:
-        return wolvrix::lib::grh::OperationKind::kReduceOr;
+        return ::wolvrix::lib::dialect::grh::op::reduceOr;
     case slang::ast::UnaryOperator::BitwiseXor:
-        return wolvrix::lib::grh::OperationKind::kReduceXor;
+        return ::wolvrix::lib::dialect::grh::op::reduceXor;
     case slang::ast::UnaryOperator::BitwiseNand:
-        return wolvrix::lib::grh::OperationKind::kReduceNand;
+        return ::wolvrix::lib::dialect::grh::op::reduceNand;
     case slang::ast::UnaryOperator::BitwiseNor:
-        return wolvrix::lib::grh::OperationKind::kReduceNor;
+        return ::wolvrix::lib::dialect::grh::op::reduceNor;
     case slang::ast::UnaryOperator::BitwiseXnor:
-        return wolvrix::lib::grh::OperationKind::kReduceXnor;
+        return ::wolvrix::lib::dialect::grh::op::reduceXnor;
     default:
         break;
     }
     return std::nullopt;
 }
 
-std::optional<wolvrix::lib::grh::OperationKind> mapBinaryOp(slang::ast::BinaryOperator op)
+std::optional<wolvrix::lib::core::OperationKind> mapBinaryOp(slang::ast::BinaryOperator op)
 {
     switch (op)
     {
     case slang::ast::BinaryOperator::Add:
-        return wolvrix::lib::grh::OperationKind::kAdd;
+        return ::wolvrix::lib::dialect::grh::op::add;
     case slang::ast::BinaryOperator::Subtract:
-        return wolvrix::lib::grh::OperationKind::kSub;
+        return ::wolvrix::lib::dialect::grh::op::sub;
     case slang::ast::BinaryOperator::Multiply:
-        return wolvrix::lib::grh::OperationKind::kMul;
+        return ::wolvrix::lib::dialect::grh::op::mul;
     case slang::ast::BinaryOperator::Divide:
-        return wolvrix::lib::grh::OperationKind::kDiv;
+        return ::wolvrix::lib::dialect::grh::op::div;
     case slang::ast::BinaryOperator::Mod:
-        return wolvrix::lib::grh::OperationKind::kMod;
+        return ::wolvrix::lib::dialect::grh::op::mod;
     case slang::ast::BinaryOperator::BinaryAnd:
-        return wolvrix::lib::grh::OperationKind::kAnd;
+        return ::wolvrix::lib::dialect::grh::op::bitAnd;
     case slang::ast::BinaryOperator::BinaryOr:
-        return wolvrix::lib::grh::OperationKind::kOr;
+        return ::wolvrix::lib::dialect::grh::op::bitOr;
     case slang::ast::BinaryOperator::BinaryXor:
-        return wolvrix::lib::grh::OperationKind::kXor;
+        return ::wolvrix::lib::dialect::grh::op::bitXor;
     case slang::ast::BinaryOperator::BinaryXnor:
-        return wolvrix::lib::grh::OperationKind::kXnor;
+        return ::wolvrix::lib::dialect::grh::op::bitXnor;
     case slang::ast::BinaryOperator::Equality:
-        return wolvrix::lib::grh::OperationKind::kEq;
+        return ::wolvrix::lib::dialect::grh::op::eq;
     case slang::ast::BinaryOperator::CaseEquality:
-        return wolvrix::lib::grh::OperationKind::kCaseEq;
+        return ::wolvrix::lib::dialect::grh::op::caseEq;
     case slang::ast::BinaryOperator::WildcardEquality:
-        return wolvrix::lib::grh::OperationKind::kWildcardEq;
+        return ::wolvrix::lib::dialect::grh::op::wildcardEq;
     case slang::ast::BinaryOperator::Inequality:
-        return wolvrix::lib::grh::OperationKind::kNe;
+        return ::wolvrix::lib::dialect::grh::op::ne;
     case slang::ast::BinaryOperator::CaseInequality:
-        return wolvrix::lib::grh::OperationKind::kCaseNe;
+        return ::wolvrix::lib::dialect::grh::op::caseNe;
     case slang::ast::BinaryOperator::WildcardInequality:
-        return wolvrix::lib::grh::OperationKind::kWildcardNe;
+        return ::wolvrix::lib::dialect::grh::op::wildcardNe;
     case slang::ast::BinaryOperator::GreaterThanEqual:
-        return wolvrix::lib::grh::OperationKind::kGe;
+        return ::wolvrix::lib::dialect::grh::op::ge;
     case slang::ast::BinaryOperator::GreaterThan:
-        return wolvrix::lib::grh::OperationKind::kGt;
+        return ::wolvrix::lib::dialect::grh::op::gt;
     case slang::ast::BinaryOperator::LessThanEqual:
-        return wolvrix::lib::grh::OperationKind::kLe;
+        return ::wolvrix::lib::dialect::grh::op::le;
     case slang::ast::BinaryOperator::LessThan:
-        return wolvrix::lib::grh::OperationKind::kLt;
+        return ::wolvrix::lib::dialect::grh::op::lt;
     case slang::ast::BinaryOperator::LogicalAnd:
-        return wolvrix::lib::grh::OperationKind::kLogicAnd;
+        return ::wolvrix::lib::dialect::grh::op::logicAnd;
     case slang::ast::BinaryOperator::LogicalOr:
-        return wolvrix::lib::grh::OperationKind::kLogicOr;
+        return ::wolvrix::lib::dialect::grh::op::logicOr;
     case slang::ast::BinaryOperator::LogicalShiftLeft:
     case slang::ast::BinaryOperator::ArithmeticShiftLeft:
-        return wolvrix::lib::grh::OperationKind::kShl;
+        return ::wolvrix::lib::dialect::grh::op::shl;
     case slang::ast::BinaryOperator::LogicalShiftRight:
-        return wolvrix::lib::grh::OperationKind::kLShr;
+        return ::wolvrix::lib::dialect::grh::op::lShr;
     case slang::ast::BinaryOperator::ArithmeticShiftRight:
-        return wolvrix::lib::grh::OperationKind::kAShr;
+        return ::wolvrix::lib::dialect::grh::op::aShr;
     default:
         break;
     }
@@ -2639,7 +2641,7 @@ struct StmtLowererState {
             ExprNodeId countId = addNode(nullptr, std::move(countNode));
             ExprNode repNode;
             repNode.kind = ExprNodeKind::Operation;
-            repNode.op = wolvrix::lib::grh::OperationKind::kReplicate;
+            repNode.op = ::wolvrix::lib::dialect::grh::op::replicate;
             repNode.operands = {countId, oeExpr};
             repNode.location = expr.sourceRange.start();
             repNode.tempSymbol = makeTempSymbol();
@@ -3490,7 +3492,7 @@ struct StmtLowererState {
             parts.push_back(makeSliceDynamic(flat, offset,
                                              static_cast<int32_t>(it->width), location));
         }
-        return makeOperation(wolvrix::lib::grh::OperationKind::kConcat, parts, location);
+        return makeOperation(::wolvrix::lib::dialect::grh::op::concat, parts, location);
     }
 
     // stage-07.1: guard against materializing oversized aggregate values in
@@ -3671,7 +3673,7 @@ struct StmtLowererState {
                     const ExprNodeId leafValue = aggregate->values[leafIndex];
                     ExprNode node;
                     node.kind = ExprNodeKind::Operation;
-                    node.op = wolvrix::lib::grh::OperationKind::kReplicate;
+                    node.op = ::wolvrix::lib::dialect::grh::op::replicate;
                     node.operands = {countId, leafValue};
                     node.location = e->sourceRange.start();
                     node.tempSymbol = makeTempSymbol();
@@ -3724,7 +3726,7 @@ struct StmtLowererState {
             }
             return true;
         };
-        // One kConcat per leaf across the operand parts (single-operand
+        // One grh.concat per leaf across the operand parts (single-operand
         // concats pass the leaf value through unchanged).
         auto concatPerLeaf = [&](const std::vector<AggregateExpr>& parts,
                                  std::vector<ExprNodeId>& leafValues) {
@@ -3770,13 +3772,13 @@ struct StmtLowererState {
                         : 0;
                 if (array) std::reverse(operands.begin(), operands.end());
                 const auto constructed = makeOperationWithWidth(
-                    array ? wolvrix::lib::grh::OperationKind::kArrayCreate : wolvrix::lib::grh::OperationKind::kConcat,
+                    array ? ::wolvrix::lib::dialect::grh::op::arrayCreate : ::wolvrix::lib::dialect::grh::op::concat,
                     std::move(operands), widthHint,
                     expr->sourceRange.start());
-                if (array) lowering.values[constructed].arrayElementType = wolvrix::lib::grh::LogicalType{
+                if (array) lowering.values[constructed].arrayElementType = wolvrix::lib::core::LogicalType{
                     elementType.valueType,
                     static_cast<int32_t>(aggregateLeafFlatWidth(parts.front().leafTypes[i])),
-                    elementType.isSigned, wolvrix::lib::grh::LogicDomain::FourState, elementType.shape};
+                    elementType.isSigned, wolvrix::lib::core::LogicDomain::FourState, elementType.shape};
                 leafValues.push_back(constructed);
             }
         };
@@ -4443,7 +4445,7 @@ private:
 
         LoweredStmt stmt;
         stmt.kind = LoweredStmtKind::SystemTask;
-        stmt.op = wolvrix::lib::grh::OperationKind::kSystemTask;
+        stmt.op = ::wolvrix::lib::dialect::grh::op::systemTask;
         stmt.updateCond = ensureGuardExpr(currentGuard(call.sourceRange.start()),
                                           call.sourceRange.start());
         stmt.eventEdges = eventContext.edges;
@@ -4489,7 +4491,7 @@ private:
 
         LoweredStmt stmt;
         stmt.kind = LoweredStmtKind::SystemTask;
-        stmt.op = wolvrix::lib::grh::OperationKind::kSystemTask;
+        stmt.op = ::wolvrix::lib::dialect::grh::op::systemTask;
         stmt.updateCond = ensureGuardExpr(currentGuard(call.sourceRange.start()),
                                           call.sourceRange.start());
         stmt.eventEdges = eventContext.edges;
@@ -4530,7 +4532,7 @@ private:
 
         LoweredStmt stmt;
         stmt.kind = LoweredStmtKind::SystemTask;
-        stmt.op = wolvrix::lib::grh::OperationKind::kSystemTask;
+        stmt.op = ::wolvrix::lib::dialect::grh::op::systemTask;
         stmt.updateCond = ensureGuardExpr(currentGuard(call.sourceRange.start()),
                                           call.sourceRange.start());
         stmt.eventEdges = eventContext.edges;
@@ -4570,7 +4572,7 @@ private:
 
         LoweredStmt stmt;
         stmt.kind = LoweredStmtKind::SystemTask;
-        stmt.op = wolvrix::lib::grh::OperationKind::kSystemTask;
+        stmt.op = ::wolvrix::lib::dialect::grh::op::systemTask;
         stmt.updateCond = ensureGuardExpr(currentGuard(call.sourceRange.start()),
                                           call.sourceRange.start());
         stmt.eventEdges = eventContext.edges;
@@ -4612,7 +4614,7 @@ private:
 
         LoweredStmt stmt;
         stmt.kind = LoweredStmtKind::SystemTask;
-        stmt.op = wolvrix::lib::grh::OperationKind::kSystemTask;
+        stmt.op = ::wolvrix::lib::dialect::grh::op::systemTask;
         stmt.updateCond = ensureGuardExpr(currentGuard(call.sourceRange.start()),
                                           call.sourceRange.start());
         stmt.eventEdges = eventContext.edges;
@@ -4671,7 +4673,7 @@ private:
 
         LoweredStmt stmt;
         stmt.kind = LoweredStmtKind::SystemTask;
-        stmt.op = wolvrix::lib::grh::OperationKind::kSystemTask;
+        stmt.op = ::wolvrix::lib::dialect::grh::op::systemTask;
         stmt.updateCond = ensureGuardExpr(currentGuard(call.sourceRange.start()),
                                           call.sourceRange.start());
         stmt.eventEdges = eventContext.edges;
@@ -4711,7 +4713,7 @@ private:
 
         LoweredStmt stmt;
         stmt.kind = LoweredStmtKind::SystemTask;
-        stmt.op = wolvrix::lib::grh::OperationKind::kSystemTask;
+        stmt.op = ::wolvrix::lib::dialect::grh::op::systemTask;
         stmt.updateCond = ensureGuardExpr(currentGuard(call.sourceRange.start()),
                                           call.sourceRange.start());
         stmt.eventEdges = eventContext.edges;
@@ -4754,7 +4756,7 @@ private:
 
         LoweredStmt stmt;
         stmt.kind = LoweredStmtKind::SystemTask;
-        stmt.op = wolvrix::lib::grh::OperationKind::kSystemTask;
+        stmt.op = ::wolvrix::lib::dialect::grh::op::systemTask;
         stmt.updateCond = ensureGuardExpr(currentGuard(call.sourceRange.start()),
                                           call.sourceRange.start());
         stmt.eventEdges = eventContext.edges;
@@ -4983,7 +4985,7 @@ private:
 
         LoweredStmt stmt;
         stmt.kind = LoweredStmtKind::DpiCall;
-        stmt.op = wolvrix::lib::grh::OperationKind::kDpicCall;
+        stmt.op = ::wolvrix::lib::dialect::grh::op::dpicCall;
         stmt.updateCond = ensureGuardExpr(currentGuard(call.sourceRange.start()),
                                           call.sourceRange.start());
         stmt.eventEdges = eventContext.edges;
@@ -5088,7 +5090,7 @@ private:
 
         LoweredStmt stmt;
         stmt.kind = LoweredStmtKind::DpiCall;
-        stmt.op = wolvrix::lib::grh::OperationKind::kDpicCall;
+        stmt.op = ::wolvrix::lib::dialect::grh::op::dpicCall;
         stmt.updateCond = ensureGuardExpr(currentGuard(call.sourceRange.start()),
                                           call.sourceRange.start());
         stmt.eventEdges = eventContext.edges;
@@ -5300,7 +5302,7 @@ private:
         }
         LoweredStmt stmt;
         stmt.kind = LoweredStmtKind::Write;
-        stmt.op = wolvrix::lib::grh::OperationKind::kAssign;
+        stmt.op = ::wolvrix::lib::dialect::grh::op::assign;
         stmt.location = intent.location;
         stmt.procKind = eventContext.procKind;
         stmt.hasTiming = eventContext.hasTiming;
@@ -6056,7 +6058,7 @@ private:
         {
             return base;
         }
-        return makeOperation(wolvrix::lib::grh::OperationKind::kLogicAnd, {base, extra}, location);
+        return makeOperation(::wolvrix::lib::dialect::grh::op::logicAnd, {base, extra}, location);
     }
 
     ExprNodeId ensureGuardExpr(ExprNodeId guard, slang::SourceLocation location)
@@ -6074,7 +6076,7 @@ private:
         {
             return kInvalidPlanIndex;
         }
-        return makeOperation(wolvrix::lib::grh::OperationKind::kLogicAnd, {lhs, rhs}, location);
+        return makeOperation(::wolvrix::lib::dialect::grh::op::logicAnd, {lhs, rhs}, location);
     }
 
     ExprNodeId makeLogicOr(ExprNodeId lhs, ExprNodeId rhs, slang::SourceLocation location)
@@ -6083,7 +6085,7 @@ private:
         {
             return kInvalidPlanIndex;
         }
-        return makeOperation(wolvrix::lib::grh::OperationKind::kLogicOr, {lhs, rhs}, location);
+        return makeOperation(::wolvrix::lib::dialect::grh::op::logicOr, {lhs, rhs}, location);
     }
 
     ExprNodeId makeLogicNot(ExprNodeId operand, slang::SourceLocation location)
@@ -6092,7 +6094,7 @@ private:
         {
             return kInvalidPlanIndex;
         }
-        return makeOperation(wolvrix::lib::grh::OperationKind::kLogicNot, {operand}, location);
+        return makeOperation(::wolvrix::lib::dialect::grh::op::logicNot, {operand}, location);
     }
 
     ExprNodeId makeMux(ExprNodeId cond, ExprNodeId lhs, ExprNodeId rhs,
@@ -6102,7 +6104,7 @@ private:
         {
             return kInvalidPlanIndex;
         }
-        return makeOperation(wolvrix::lib::grh::OperationKind::kMux, {cond, lhs, rhs}, location);
+        return makeOperation(::wolvrix::lib::dialect::grh::op::mux, {cond, lhs, rhs}, location);
     }
 
     ExprNodeId makeEq(ExprNodeId lhs, ExprNodeId rhs, slang::SourceLocation location)
@@ -6111,7 +6113,7 @@ private:
         {
             return kInvalidPlanIndex;
         }
-        return makeOperation(wolvrix::lib::grh::OperationKind::kEq, {lhs, rhs}, location);
+        return makeOperation(::wolvrix::lib::dialect::grh::op::eq, {lhs, rhs}, location);
     }
 
     ExprNodeId makeCaseEq(ExprNodeId lhs, ExprNodeId rhs, slang::SourceLocation location)
@@ -6120,7 +6122,7 @@ private:
         {
             return kInvalidPlanIndex;
         }
-        return makeOperation(wolvrix::lib::grh::OperationKind::kCaseEq, {lhs, rhs}, location);
+        return makeOperation(::wolvrix::lib::dialect::grh::op::caseEq, {lhs, rhs}, location);
     }
 
     void warnIgnoredStatement(const slang::ast::Statement& stmt, std::string_view label)
@@ -7452,7 +7454,7 @@ private:
                 {
                     ExprNodeId offset =
                         addConstantLiteral(std::to_string(dim.left), location);
-                    indexExpr = makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+                    indexExpr = makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                               {indexExpr, offset}, location);
                 }
             }
@@ -7460,7 +7462,7 @@ private:
             {
                 ExprNodeId offset =
                     addConstantLiteral(std::to_string(dim.left), location);
-                indexExpr = makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+                indexExpr = makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                           {offset, indexExpr}, location);
             }
             const int64_t strideVal = strides[i];
@@ -7486,7 +7488,7 @@ private:
                 ExprNodeId strideExpr =
                     addConstantLiteral(std::to_string(strideVal), location);
                 strideExpr = resizeValueToWidth(strideExpr, mulWidth, false, location);
-                indexExpr = makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kMul,
+                indexExpr = makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::mul,
                                                    {indexExpr, strideExpr}, mulWidth,
                                                    location);
             }
@@ -7496,7 +7498,7 @@ private:
             }
             else
             {
-                address = makeOperation(wolvrix::lib::grh::OperationKind::kAdd,
+                address = makeOperation(::wolvrix::lib::dialect::grh::op::add,
                                         {address, indexExpr}, location);
             }
         }
@@ -7537,7 +7539,7 @@ private:
             ExprNodeId widthExpr =
                 addConstantLiteral(std::to_string(elementWidth), location);
             widthExpr = resizeValueToWidth(widthExpr, mulWidth, false, location);
-            bitIndex = makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kMul,
+            bitIndex = makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::mul,
                                               {bitIndex, widthExpr}, mulWidth,
                                               location);
         }
@@ -7546,7 +7548,7 @@ private:
 
     // stage-04: read path for unpacked net arrays — collect per-dim
     // normalized index expressions (no bit-offset linearization); the
-    // multi-index kSliceArray consumes them directly.
+    // multi-index grh.sliceArray consumes them directly.
     bool buildNetArrayIndices(const NetArraySelectChain& chain,
                               std::vector<ExprNodeId>& indices,
                               int64_t& sliceWidth,
@@ -7612,7 +7614,7 @@ private:
                 {
                     ExprNodeId offset =
                         addConstantLiteral(std::to_string(dim.left), location);
-                    indexExpr = makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+                    indexExpr = makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                               {indexExpr, offset}, location);
                 }
             }
@@ -7620,7 +7622,7 @@ private:
             {
                 ExprNodeId offset =
                     addConstantLiteral(std::to_string(dim.left), location);
-                indexExpr = makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+                indexExpr = makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                           {offset, indexExpr}, location);
             }
             indices.push_back(indexExpr);
@@ -7847,7 +7849,7 @@ private:
         return text;
     }
 
-    ExprNodeId makeOperation(wolvrix::lib::grh::OperationKind op, std::vector<ExprNodeId> operands,
+    ExprNodeId makeOperation(wolvrix::lib::core::OperationKind op, std::vector<ExprNodeId> operands,
                              slang::SourceLocation location)
     {
         ExprNode node;
@@ -7859,7 +7861,7 @@ private:
         return addNode(nullptr, std::move(node));
     }
 
-    ExprNodeId makeOperationWithWidth(wolvrix::lib::grh::OperationKind op,
+    ExprNodeId makeOperationWithWidth(wolvrix::lib::core::OperationKind op,
                                       std::vector<ExprNodeId> operands,
                                       int32_t widthHint,
                                       slang::SourceLocation location)
@@ -7882,7 +7884,7 @@ private:
     {
         ExprNode node;
         node.kind = ExprNodeKind::Operation;
-        node.op = wolvrix::lib::grh::OperationKind::kSliceDynamic;
+        node.op = ::wolvrix::lib::dialect::grh::op::sliceDynamic;
         node.operands = {value, index};
         node.location = location;
         node.tempSymbol = makeTempSymbol();
@@ -7895,7 +7897,7 @@ private:
     {
         ExprNode node;
         node.kind = ExprNodeKind::Operation;
-        node.op = wolvrix::lib::grh::OperationKind::kSliceArray;
+        node.op = ::wolvrix::lib::dialect::grh::op::sliceArray;
         node.operands = {value, index};
         node.location = location;
         node.tempSymbol = makeTempSymbol();
@@ -7927,7 +7929,7 @@ private:
 
     ExprNodeId addNode(const slang::ast::Expression* expr, ExprNode node)
     {
-        if (expr && expr->type && node.valueType == wolvrix::lib::grh::ValueType::Logic)
+        if (expr && expr->type && node.valueType == wolvrix::lib::core::ValueType::Logic)
         {
             node.valueType = classifyValueType(*expr->type);
         }
@@ -7985,7 +7987,7 @@ private:
             ExprNodeId countId = addNode(nullptr, std::move(countNode));
             ExprNode repNode;
             repNode.kind = ExprNodeKind::Operation;
-            repNode.op = wolvrix::lib::grh::OperationKind::kReplicate;
+            repNode.op = ::wolvrix::lib::dialect::grh::op::replicate;
             repNode.operands = {countId, signBit};
             repNode.location = location;
             repNode.tempSymbol = makeTempSymbol();
@@ -8007,7 +8009,7 @@ private:
         }
         ExprNode concatNode;
         concatNode.kind = ExprNodeKind::Operation;
-        concatNode.op = wolvrix::lib::grh::OperationKind::kConcat;
+        concatNode.op = ::wolvrix::lib::dialect::grh::op::concat;
         concatNode.operands = {pad, value};
         concatNode.location = location;
         concatNode.tempSymbol = makeTempSymbol();
@@ -8096,7 +8098,7 @@ private:
             {
                 lowering.values[highId].widthHint = indexWidthHint;
             }
-            return makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kSub,
+            return makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::sub,
                                           {highId, adjusted}, indexWidthHint,
                                           location);
         }
@@ -8107,7 +8109,7 @@ private:
             {
                 lowering.values[lowId].widthHint = indexWidthHint;
             }
-            adjusted = makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kSub,
+            adjusted = makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::sub,
                                               {adjusted, lowId}, indexWidthHint,
                                               location);
         }
@@ -8151,7 +8153,7 @@ private:
         {
             lowering.values[widthId].widthHint = constWidthHint;
         }
-        return makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kMul,
+        return makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::mul,
                                       {laneIndex, widthId},
                                       static_cast<int32_t>(mulWidthHint),
                                       location);
@@ -8382,7 +8384,7 @@ private:
         }
         ExprNode concatNode;
         concatNode.kind = ExprNodeKind::Operation;
-        concatNode.op = wolvrix::lib::grh::OperationKind::kConcat;
+        concatNode.op = ::wolvrix::lib::dialect::grh::op::concat;
         concatNode.operands = std::move(operands);
         concatNode.location = location;
         concatNode.tempSymbol = makeTempSymbol();
@@ -8795,12 +8797,12 @@ private:
             if (!leftUnbounded)
             {
                 lowerBound =
-                    makeOperation(wolvrix::lib::grh::OperationKind::kGe, {control, left}, location);
+                    makeOperation(::wolvrix::lib::dialect::grh::op::ge, {control, left}, location);
             }
             if (!rightUnbounded)
             {
                 upperBound =
-                    makeOperation(wolvrix::lib::grh::OperationKind::kLe, {control, right}, location);
+                    makeOperation(::wolvrix::lib::dialect::grh::op::le, {control, right}, location);
             }
             if (lowerBound == kInvalidPlanIndex && upperBound == kInvalidPlanIndex)
             {
@@ -8832,8 +8834,8 @@ private:
             ExprNodeId scale =
                 addConstantLiteral(useFloating ? "100.0" : "100", location);
             ExprNodeId mul =
-                makeOperation(wolvrix::lib::grh::OperationKind::kMul, {left, right}, location);
-            tolerance = makeOperation(wolvrix::lib::grh::OperationKind::kDiv, {mul, scale}, location);
+                makeOperation(::wolvrix::lib::dialect::grh::op::mul, {left, right}, location);
+            tolerance = makeOperation(::wolvrix::lib::dialect::grh::op::div, {mul, scale}, location);
         }
         else if (range.rangeKind != slang::ast::ValueRangeKind::AbsoluteTolerance)
         {
@@ -8842,13 +8844,13 @@ private:
         }
 
         ExprNodeId lowerExpr =
-            makeOperation(wolvrix::lib::grh::OperationKind::kSub, {left, tolerance}, location);
+            makeOperation(::wolvrix::lib::dialect::grh::op::sub, {left, tolerance}, location);
         ExprNodeId upperExpr =
-            makeOperation(wolvrix::lib::grh::OperationKind::kAdd, {left, tolerance}, location);
+            makeOperation(::wolvrix::lib::dialect::grh::op::add, {left, tolerance}, location);
         ExprNodeId lowerBound =
-            makeOperation(wolvrix::lib::grh::OperationKind::kGe, {control, lowerExpr}, location);
+            makeOperation(::wolvrix::lib::dialect::grh::op::ge, {control, lowerExpr}, location);
         ExprNodeId upperBound =
-            makeOperation(wolvrix::lib::grh::OperationKind::kLe, {control, upperExpr}, location);
+            makeOperation(::wolvrix::lib::dialect::grh::op::le, {control, upperExpr}, location);
         return makeLogicAnd(lowerBound, upperBound, location);
     }
 
@@ -8875,9 +8877,9 @@ private:
 
         const bool integral = controlExpr.type && controlExpr.type->isIntegral() &&
                               item.type && item.type->isIntegral();
-        const wolvrix::lib::grh::OperationKind op =
-            integral ? wolvrix::lib::grh::OperationKind::kWildcardEq
-                     : wolvrix::lib::grh::OperationKind::kEq;
+        const wolvrix::lib::core::OperationKind op =
+            integral ? ::wolvrix::lib::dialect::grh::op::wildcardEq
+                     : ::wolvrix::lib::dialect::grh::op::eq;
         return makeOperation(op, {control, itemId}, location);
     }
 
@@ -8961,12 +8963,12 @@ private:
                 else
                 {
                     ExprNodeId maskedControl =
-                        makeOperation(wolvrix::lib::grh::OperationKind::kAnd, {control, maskInfo.mask},
+                        makeOperation(::wolvrix::lib::dialect::grh::op::bitAnd, {control, maskInfo.mask},
                                       location);
-                    const wolvrix::lib::grh::OperationKind eqOp =
+                    const wolvrix::lib::core::OperationKind eqOp =
                         mode == CaseLoweringMode::FourState
-                            ? wolvrix::lib::grh::OperationKind::kCaseEq
-                            : wolvrix::lib::grh::OperationKind::kEq;
+                            ? ::wolvrix::lib::dialect::grh::op::caseEq
+                            : ::wolvrix::lib::dialect::grh::op::eq;
                     term = makeOperation(eqOp, {maskedControl, maskInfo.maskedValue}, location);
                 }
             }
@@ -9052,14 +9054,14 @@ private:
             if (low != 0)
             {
                 ExprNodeId offset = addConstantLiteral(std::to_string(low), location);
-                index = makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+                index = makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                       {index, offset}, location);
             }
         }
         else
         {
             ExprNodeId offset = addConstantLiteral(std::to_string(high), location);
-            index = makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+            index = makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                   {offset, index}, location);
         }
         return index;
@@ -9083,9 +9085,9 @@ private:
             {
                 return nullptr;
             }
-            if (node.op != wolvrix::lib::grh::OperationKind::kSliceDynamic &&
-                node.op != wolvrix::lib::grh::OperationKind::kSliceArray &&
-                node.op != wolvrix::lib::grh::OperationKind::kAssign)
+            if (node.op != ::wolvrix::lib::dialect::grh::op::sliceDynamic &&
+                node.op != ::wolvrix::lib::dialect::grh::op::sliceArray &&
+                node.op != ::wolvrix::lib::dialect::grh::op::assign)
             {
                 return nullptr;
             }
@@ -9107,7 +9109,7 @@ private:
     {
         // stage-04: a folded-scalar leaf (array view folded back to a flat
         // vector, e.g. an array of 1-bit elements) takes a plain bit slice
-        // instead of a shape-based kSliceArray.
+        // instead of a shape-based grh.sliceArray.
         if (const SignalInfo* baseInfo = chainBaseSignalInfo(value);
             baseInfo && baseInfo->memoryRows == 0 && baseInfo->shape.empty() &&
             !leaf.packedDimInfos.empty())
@@ -9149,7 +9151,7 @@ private:
                 {
                     ExprNodeId offset =
                         addConstantLiteral(std::to_string(dim.left), location);
-                    normalized = makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+                    normalized = makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                                {normalized, offset}, location);
                 }
             }
@@ -9157,7 +9159,7 @@ private:
             {
                 ExprNodeId offset =
                     addConstantLiteral(std::to_string(dim.left), location);
-                normalized = makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+                normalized = makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                            {offset, normalized}, location);
             }
             return makeSliceArray(value, normalized, subWidth, location);
@@ -9267,7 +9269,7 @@ private:
         }
         ExprNode node;
         node.kind = ExprNodeKind::Operation;
-        node.op = wolvrix::lib::grh::OperationKind::kConcat;
+        node.op = ::wolvrix::lib::dialect::grh::op::concat;
         node.operands = std::move(operands);
         node.location = location;
         node.widthHint = static_cast<int32_t>(std::min<int64_t>(
@@ -9434,7 +9436,7 @@ private:
         }
         ExprNode node;
         node.kind = ExprNodeKind::Operation;
-        node.op = wolvrix::lib::grh::OperationKind::kArrayCreate;
+        node.op = ::wolvrix::lib::dialect::grh::op::arrayCreate;
         node.operands = std::move(elements);
         node.location = location;
         node.widthHint = static_cast<int32_t>(std::min<int64_t>(
@@ -9553,7 +9555,7 @@ private:
         }
         ExprNode node;
         node.kind = ExprNodeKind::Operation;
-        node.op = wolvrix::lib::grh::OperationKind::kArrayCreate;
+        node.op = ::wolvrix::lib::dialect::grh::op::arrayCreate;
         node.operands = std::move(elements);
         node.location = location;
         node.widthHint = static_cast<int32_t>(std::min<int64_t>(
@@ -10213,7 +10215,7 @@ private:
                                 ExprNodeId offset =
                                     addConstantLiteral(std::to_string(dim.left), location);
                                 normalized =
-                                    makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+                                    makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                                   {normalized, offset}, location);
                             }
                         }
@@ -10222,7 +10224,7 @@ private:
                             ExprNodeId offset =
                                 addConstantLiteral(std::to_string(dim.left), location);
                             normalized =
-                                makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+                                makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                               {offset, normalized}, location);
                         }
                         value = makeSliceArray(value, normalized, rowWidth, location);
@@ -10479,7 +10481,7 @@ private:
                 ExprNodeId offsetId = addNode(nullptr, std::move(offsetNode));
                 ExprNode subNode;
                 subNode.kind = ExprNodeKind::Operation;
-                subNode.op = wolvrix::lib::grh::OperationKind::kSub;
+                subNode.op = ::wolvrix::lib::dialect::grh::op::sub;
                 subNode.operands = {adjustedId, offsetId};
                 subNode.location = location;
                 subNode.tempSymbol = makeTempSymbol();
@@ -10518,7 +10520,7 @@ private:
                                              location);
                 ExprNode mulNode;
                 mulNode.kind = ExprNodeKind::Operation;
-                mulNode.op = wolvrix::lib::grh::OperationKind::kMul;
+                mulNode.op = ::wolvrix::lib::dialect::grh::op::mul;
                 mulNode.operands = {adjustedId, widthId};
                 mulNode.location = location;
                 mulNode.tempSymbol = makeTempSymbol();
@@ -10599,7 +10601,7 @@ private:
                 ExprNodeId countId = addNode(nullptr, std::move(countNode));
                 ExprNode repNode;
                 repNode.kind = ExprNodeKind::Operation;
-                repNode.op = wolvrix::lib::grh::OperationKind::kReplicate;
+                repNode.op = ::wolvrix::lib::dialect::grh::op::replicate;
                 repNode.operands = {countId, signBit};
                 repNode.location = location;
                 repNode.tempSymbol = makeTempSymbol();
@@ -10621,7 +10623,7 @@ private:
             }
             ExprNode concatNode;
             concatNode.kind = ExprNodeKind::Operation;
-            concatNode.op = wolvrix::lib::grh::OperationKind::kConcat;
+            concatNode.op = ::wolvrix::lib::dialect::grh::op::concat;
             concatNode.operands = {pad, value};
             concatNode.location = location;
             concatNode.tempSymbol = makeTempSymbol();
@@ -10823,7 +10825,7 @@ private:
         {
             node.kind = ExprNodeKind::Constant;
             node.literal.assign(literal->getValue());
-            node.valueType = wolvrix::lib::grh::ValueType::String;
+            node.valueType = wolvrix::lib::core::ValueType::String;
             applyExprWidthHint(node);
             return addNodeForExpr(std::move(node));
         }
@@ -10905,7 +10907,7 @@ private:
                     }
                     ExprNode castNode;
                     castNode.kind = ExprNodeKind::Operation;
-                    castNode.op = wolvrix::lib::grh::OperationKind::kAssign;
+                    castNode.op = ::wolvrix::lib::dialect::grh::op::assign;
                     castNode.operands = {converted};
                     castNode.location = expr.sourceRange.start();
                     castNode.tempSymbol = makeTempSymbol();
@@ -11022,7 +11024,7 @@ private:
 
                     ExprNode sysNode;
                     sysNode.kind = ExprNodeKind::Operation;
-                    sysNode.op = wolvrix::lib::grh::OperationKind::kSystemFunction;
+                    sysNode.op = ::wolvrix::lib::dialect::grh::op::systemFunction;
                     sysNode.systemName = name;
                     sysNode.location = expr.sourceRange.start();
                     sysNode.tempSymbol = makeTempSymbol();
@@ -11083,7 +11085,7 @@ private:
 
                     ExprNode sysNode;
                     sysNode.kind = ExprNodeKind::Operation;
-                    sysNode.op = wolvrix::lib::grh::OperationKind::kSystemFunction;
+                    sysNode.op = ::wolvrix::lib::dialect::grh::op::systemFunction;
                     sysNode.systemName = name;
                     sysNode.location = expr.sourceRange.start();
                     sysNode.tempSymbol = makeTempSymbol();
@@ -11146,7 +11148,7 @@ private:
             {
                 ExprNode castNode;
                 castNode.kind = ExprNodeKind::Operation;
-                castNode.op = wolvrix::lib::grh::OperationKind::kAssign;
+                castNode.op = ::wolvrix::lib::dialect::grh::op::assign;
                 castNode.operands = {converted};
                 castNode.location = expr.sourceRange.start();
                 castNode.tempSymbol = makeTempSymbol();
@@ -11243,7 +11245,7 @@ private:
                 ExprNodeId zeroId = addNode(nullptr, std::move(zeroNode));
                 ExprNode negNode;
                 negNode.kind = ExprNodeKind::Operation;
-                negNode.op = wolvrix::lib::grh::OperationKind::kSub;
+                negNode.op = ::wolvrix::lib::dialect::grh::op::sub;
                 negNode.operands = {zeroId, operand};
                 negNode.location = expr.sourceRange.start();
                 negNode.tempSymbol = makeTempSymbol();
@@ -11264,7 +11266,7 @@ private:
                 reportUnsupported(expr, "Unsupported unary operator");
                 return kInvalidPlanIndex;
             }
-            const bool isBoolean = *opKind != wolvrix::lib::grh::OperationKind::kNot;
+            const bool isBoolean = *opKind != ::wolvrix::lib::dialect::grh::op::bitNot;
             // Logical and reduction operands are self-determined.
             ExprNodeId operand = isBoolean ? lowerWithExprWidth(unary->operand())
                                            : lowerExpression(unary->operand());
@@ -11295,9 +11297,9 @@ private:
                 return kInvalidPlanIndex;
             }
             const bool isShift =
-                (*opKind == wolvrix::lib::grh::OperationKind::kShl ||
-                 *opKind == wolvrix::lib::grh::OperationKind::kLShr ||
-                 *opKind == wolvrix::lib::grh::OperationKind::kAShr);
+                (*opKind == ::wolvrix::lib::dialect::grh::op::shl ||
+                 *opKind == ::wolvrix::lib::dialect::grh::op::lShr ||
+                 *opKind == ::wolvrix::lib::dialect::grh::op::aShr);
             if (isShift)
             {
                 ExprNodeId lhs = kInvalidPlanIndex;
@@ -11327,8 +11329,8 @@ private:
             }
             const bool isBoolean =
                 slang::ast::OpInfo::isComparison(binary->op) ||
-                *opKind == wolvrix::lib::grh::OperationKind::kLogicAnd ||
-                *opKind == wolvrix::lib::grh::OperationKind::kLogicOr;
+                *opKind == ::wolvrix::lib::dialect::grh::op::logicAnd ||
+                *opKind == ::wolvrix::lib::dialect::grh::op::logicOr;
             // Start boolean operands from their elaborated types, including
             // comparison sizing, instead of inheriting the result width.
             ExprNodeId lhs = isBoolean ? lowerWithExprWidth(binary->left())
@@ -11340,16 +11342,16 @@ private:
                 return kInvalidPlanIndex;
             }
             const bool isArithmetic =
-                (*opKind == wolvrix::lib::grh::OperationKind::kAdd ||
-                 *opKind == wolvrix::lib::grh::OperationKind::kSub ||
-                 *opKind == wolvrix::lib::grh::OperationKind::kMul ||
-                 *opKind == wolvrix::lib::grh::OperationKind::kDiv ||
-                 *opKind == wolvrix::lib::grh::OperationKind::kMod);
+                (*opKind == ::wolvrix::lib::dialect::grh::op::add ||
+                 *opKind == ::wolvrix::lib::dialect::grh::op::sub ||
+                 *opKind == ::wolvrix::lib::dialect::grh::op::mul ||
+                 *opKind == ::wolvrix::lib::dialect::grh::op::div ||
+                 *opKind == ::wolvrix::lib::dialect::grh::op::mod);
             const bool isBitwise =
-                (*opKind == wolvrix::lib::grh::OperationKind::kAnd ||
-                 *opKind == wolvrix::lib::grh::OperationKind::kOr ||
-                 *opKind == wolvrix::lib::grh::OperationKind::kXor ||
-                 *opKind == wolvrix::lib::grh::OperationKind::kXnor);
+                (*opKind == ::wolvrix::lib::dialect::grh::op::bitAnd ||
+                 *opKind == ::wolvrix::lib::dialect::grh::op::bitOr ||
+                 *opKind == ::wolvrix::lib::dialect::grh::op::bitXor ||
+                 *opKind == ::wolvrix::lib::dialect::grh::op::bitXnor);
             auto operandWidth = [&](ExprNodeId id) -> int32_t {
                 if (id == kInvalidPlanIndex || id >= lowering.values.size())
                 {
@@ -11368,7 +11370,7 @@ private:
                 }
                 if (targetWidth == 0 && lhsWidth > 0 && rhsWidth > 0)
                 {
-                    if (*opKind == wolvrix::lib::grh::OperationKind::kMul)
+                    if (*opKind == ::wolvrix::lib::dialect::grh::op::mul)
                     {
                         const int64_t combined =
                             static_cast<int64_t>(lhsWidth) + static_cast<int64_t>(rhsWidth);
@@ -11454,7 +11456,7 @@ private:
                 {
                     ExprNode logicNode;
                     logicNode.kind = ExprNodeKind::Operation;
-                    logicNode.op = wolvrix::lib::grh::OperationKind::kReduceOr;
+                    logicNode.op = ::wolvrix::lib::dialect::grh::op::reduceOr;
                     logicNode.operands = {condId};
                     logicNode.location = condExpr.sourceRange.start();
                     logicNode.tempSymbol = makeTempSymbol();
@@ -11496,7 +11498,7 @@ private:
                 }
             }
             node.kind = ExprNodeKind::Operation;
-            node.op = wolvrix::lib::grh::OperationKind::kMux;
+            node.op = ::wolvrix::lib::dialect::grh::op::mux;
             node.operands = {condId, lhs, rhs};
             node.tempSymbol = makeTempSymbol();
             applyExprWidthHint(node);
@@ -11530,7 +11532,7 @@ private:
                 }
             }
             node.kind = ExprNodeKind::Operation;
-            node.op = wolvrix::lib::grh::OperationKind::kConcat;
+            node.op = ::wolvrix::lib::dialect::grh::op::concat;
             node.operands = std::move(operands);
             node.tempSymbol = makeTempSymbol();
             applyExprWidthHint(node);
@@ -11557,7 +11559,7 @@ private:
                 }
             }
             node.kind = ExprNodeKind::Operation;
-            node.op = wolvrix::lib::grh::OperationKind::kConcat;
+            node.op = ::wolvrix::lib::dialect::grh::op::concat;
             node.operands = std::move(operands);
             node.tempSymbol = makeTempSymbol();
             applyExprWidthHint(node);
@@ -11577,7 +11579,7 @@ private:
                 return kInvalidPlanIndex;
             }
             node.kind = ExprNodeKind::Operation;
-            node.op = wolvrix::lib::grh::OperationKind::kReplicate;
+            node.op = ::wolvrix::lib::dialect::grh::op::replicate;
             node.operands = {count, concat};
             node.tempSymbol = makeTempSymbol();
             applyExprWidthHint(node);
@@ -11588,7 +11590,7 @@ private:
             if (auto chain = collectNetArraySelectChain(expr))
             {
                 // stage-04: unpacked net array reads become one multi-index
-                // kSliceArray on the shaped value (no bit-offset arithmetic).
+                // grh.sliceArray on the shaped value (no bit-offset arithmetic).
                 std::vector<ExprNodeId> indices;
                 int64_t sliceWidth = 0;
                 if (buildNetArrayIndices(*chain, indices, sliceWidth,
@@ -11598,7 +11600,7 @@ private:
                     if (base != kInvalidPlanIndex)
                     {
                         node.kind = ExprNodeKind::Operation;
-                        node.op = wolvrix::lib::grh::OperationKind::kSliceArray;
+                        node.op = ::wolvrix::lib::dialect::grh::op::sliceArray;
                         node.operands = {base};
                         node.operands.insert(node.operands.end(), indices.begin(), indices.end());
                         node.location = select->sourceRange.start();
@@ -11645,7 +11647,7 @@ private:
             index = adjustPackedIndex(select->value().type, index,
                                       select->sourceRange.start());
             node.kind = ExprNodeKind::Operation;
-            node.op = wolvrix::lib::grh::OperationKind::kSliceDynamic;
+            node.op = ::wolvrix::lib::dialect::grh::op::sliceDynamic;
             node.operands = {value, index};
             node.tempSymbol = makeTempSymbol();
             applyExprWidthHint(node);
@@ -11701,7 +11703,7 @@ private:
             auto addSub = [&](ExprNodeId lhs, ExprNodeId rhs) -> ExprNodeId {
                 ExprNode subNode;
                 subNode.kind = ExprNodeKind::Operation;
-                subNode.op = wolvrix::lib::grh::OperationKind::kSub;
+                subNode.op = ::wolvrix::lib::dialect::grh::op::sub;
                 subNode.operands = {lhs, rhs};
                 subNode.location = range->sourceRange.start();
                 subNode.tempSymbol = makeTempSymbol();
@@ -11711,7 +11713,7 @@ private:
             auto addAdd = [&](ExprNodeId lhs, ExprNodeId rhs) -> ExprNodeId {
                 ExprNode addNodeValue;
                 addNodeValue.kind = ExprNodeKind::Operation;
-                addNodeValue.op = wolvrix::lib::grh::OperationKind::kAdd;
+                addNodeValue.op = ::wolvrix::lib::dialect::grh::op::add;
                 addNodeValue.operands = {lhs, rhs};
                 addNodeValue.location = range->sourceRange.start();
                 addNodeValue.tempSymbol = makeTempSymbol();
@@ -11836,7 +11838,7 @@ private:
                 return kInvalidPlanIndex;
             }
             node.kind = ExprNodeKind::Operation;
-            node.op = wolvrix::lib::grh::OperationKind::kSliceDynamic;
+            node.op = ::wolvrix::lib::dialect::grh::op::sliceDynamic;
             node.operands = {value, indexExpr};
             node.tempSymbol = makeTempSymbol();
             node.widthHint = sliceWidth;
@@ -13042,7 +13044,7 @@ PlanSymbolId makeInternalPlanValueSymbol(ModulePlan& plan)
 {
     for (;;)
     {
-        std::string base = wolvrix::lib::grh::Graph::makeInternalBase("val");
+        std::string base = wolvrix::lib::core::Graph::makeInternalBase("val");
         std::string name = base + "_" + std::to_string(plan.nextInternalSymbol++);
         if (!plan.symbolTable.lookup(name).valid())
         {
@@ -14304,7 +14306,7 @@ public:
         {
             return lhs;
         }
-        return makeOperation(wolvrix::lib::grh::OperationKind::kLogicOr, {lhs, rhs}, location);
+        return makeOperation(::wolvrix::lib::dialect::grh::op::logicOr, {lhs, rhs}, location);
     }
 
     ExprNodeId makeMux(ExprNodeId cond, ExprNodeId lhs, ExprNodeId rhs,
@@ -14323,7 +14325,7 @@ public:
         {
             widthHint = lowering_.values[rhs].widthHint;
         }
-        return makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kMux,
+        return makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::mux,
                                       {cond, lhs, rhs}, widthHint, location);
     }
 
@@ -14363,13 +14365,13 @@ public:
         return addNode(std::move(node));
     }
 
-    ExprNodeId makeOperation(wolvrix::lib::grh::OperationKind op, std::vector<ExprNodeId> operands,
+    ExprNodeId makeOperation(wolvrix::lib::core::OperationKind op, std::vector<ExprNodeId> operands,
                              slang::SourceLocation location)
     {
         return makeOperationWithWidth(op, std::move(operands), 0, location);
     }
 
-    ExprNodeId makeOperationWithWidth(wolvrix::lib::grh::OperationKind op,
+    ExprNodeId makeOperationWithWidth(wolvrix::lib::core::OperationKind op,
                                       std::vector<ExprNodeId> operands,
                                       int32_t widthHint,
                                       slang::SourceLocation location)
@@ -14397,14 +14399,14 @@ public:
     ExprNodeId makeSliceDynamic(ExprNodeId value, ExprNodeId index, int32_t width,
                                 slang::SourceLocation location)
     {
-        return makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kSliceDynamic, {value, index},
+        return makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::sliceDynamic, {value, index},
                                       width, location);
     }
 
     ExprNodeId makeConcat(std::vector<ExprNodeId> operands, int32_t width,
                           slang::SourceLocation location)
     {
-        return makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kConcat, std::move(operands),
+        return makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::concat, std::move(operands),
                                       width, location);
     }
 
@@ -14428,7 +14430,7 @@ public:
         {
             ExprNode castNode;
             castNode.kind = ExprNodeKind::Operation;
-            castNode.op = wolvrix::lib::grh::OperationKind::kAssign;
+            castNode.op = ::wolvrix::lib::dialect::grh::op::assign;
             castNode.operands = {value};
             castNode.location = location;
             castNode.tempSymbol = makeTempSymbol();
@@ -14460,7 +14462,7 @@ public:
             ExprNodeId countId = addNode(std::move(countNode));
             ExprNode repNode;
             repNode.kind = ExprNodeKind::Operation;
-            repNode.op = wolvrix::lib::grh::OperationKind::kReplicate;
+            repNode.op = ::wolvrix::lib::dialect::grh::op::replicate;
             repNode.operands = {countId, signBit};
             repNode.location = location;
             repNode.tempSymbol = makeTempSymbol();
@@ -14482,7 +14484,7 @@ public:
         }
         ExprNode concatNode;
         concatNode.kind = ExprNodeKind::Operation;
-        concatNode.op = wolvrix::lib::grh::OperationKind::kConcat;
+        concatNode.op = ::wolvrix::lib::dialect::grh::op::concat;
         concatNode.operands = {pad, value};
         concatNode.location = location;
         concatNode.tempSymbol = makeTempSymbol();
@@ -14686,7 +14688,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
         {
             const ExprNode& node = lowering.values[current];
             if (node.kind == ExprNodeKind::Operation &&
-                node.op == wolvrix::lib::grh::OperationKind::kAssign &&
+                node.op == ::wolvrix::lib::dialect::grh::op::assign &&
                 node.operands.size() == 1)
             {
                 current = node.operands.front();
@@ -14694,8 +14696,8 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
             }
             const bool isSliceAddress =
                 node.kind == ExprNodeKind::Operation &&
-                (node.op == wolvrix::lib::grh::OperationKind::kSliceDynamic ||
-                 node.op == wolvrix::lib::grh::OperationKind::kSliceArray);
+                (node.op == ::wolvrix::lib::dialect::grh::op::sliceDynamic ||
+                 node.op == ::wolvrix::lib::dialect::grh::op::sliceArray);
             if (!isSliceAddress || node.operands.size() < 2)
             {
                 break;
@@ -14993,7 +14995,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
         ExprNodeId offsetId =
             builder.addConstantLiteralWithWidth(std::to_string(offset), widthHint,
                                                 location);
-        return builder.makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kSub,
+        return builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::sub,
                                               {indexExpr, offsetId}, widthHint,
                                               location);
     };
@@ -15033,7 +15035,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
         }
         ExprNodeId widthId = builder.addConstantLiteralWithWidth(
             std::to_string(elementWidth), constWidthHint, location);
-        return builder.makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kMul,
+        return builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::mul,
                                               {adjusted, widthId},
                                               static_cast<int32_t>(mulWidthHint),
                                               location);
@@ -15078,7 +15080,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                     if (array.range.left <= array.range.right) lane = applyPackedIndexOffset(lane, array.range.left, slice.location);
                     else {
                         const auto left = builder.addConstantLiteral(std::to_string(array.range.left), slice.location);
-                        lane = builder.makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kSub, {left, lane}, 32, slice.location);
+                        lane = builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::sub, {left, lane}, 32, slice.location);
                     }
                     out.indexExpr = applyPackedElementIndex(lane, 0, out.width, slice.location);
                 }
@@ -15194,7 +15196,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                         builder.addConstantLiteral(std::to_string(out.width - 1),
                                                    slice.location);
                     indexExpr =
-                        builder.makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+                        builder.makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                               {slice.left, offset}, slice.location);
                 }
                 out.indexExpr = indexExpr;
@@ -15333,18 +15335,18 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
         ExprNodeId widthLiteral =
             builder.addConstantLiteral(std::to_string(slice.width), location);
         ExprNodeId shifted =
-            builder.makeOperation(wolvrix::lib::grh::OperationKind::kShl,
+            builder.makeOperation(::wolvrix::lib::dialect::grh::op::shl,
                                   {one, widthLiteral}, location);
         ExprNodeId ones =
-            builder.makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+            builder.makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                   {shifted, one}, location);
         ExprNodeId mask =
-            builder.makeOperation(wolvrix::lib::grh::OperationKind::kShl,
+            builder.makeOperation(::wolvrix::lib::dialect::grh::op::shl,
                                   {ones, slice.indexExpr}, location);
         ExprNodeId inverted =
-            builder.makeOperation(wolvrix::lib::grh::OperationKind::kNot, {mask}, location);
+            builder.makeOperation(::wolvrix::lib::dialect::grh::op::bitNot, {mask}, location);
         ExprNodeId masked =
-            builder.makeOperation(wolvrix::lib::grh::OperationKind::kAnd, {base, inverted}, location);
+            builder.makeOperation(::wolvrix::lib::dialect::grh::op::bitAnd, {base, inverted}, location);
         ExprNodeId extendedValue = value;
         if (baseWidth > slice.width)
         {
@@ -15360,11 +15362,11 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                                                static_cast<int32_t>(baseWidth), location);
         }
         ExprNodeId shiftedValue =
-            builder.makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kShl,
+            builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::shl,
                                            {extendedValue, slice.indexExpr},
                                            static_cast<int32_t>(baseWidth),
                                            location);
-        return builder.makeOperation(wolvrix::lib::grh::OperationKind::kOr,
+        return builder.makeOperation(::wolvrix::lib::dialect::grh::op::bitOr,
                                      {masked, shiftedValue}, location);
     };
 
@@ -15761,7 +15763,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
 
         auto staticSliceIndex = [&](const ExprNode& node) -> std::optional<int64_t> {
             if (node.kind != ExprNodeKind::Operation ||
-                node.op != wolvrix::lib::grh::OperationKind::kSliceDynamic ||
+                node.op != ::wolvrix::lib::dialect::grh::op::sliceDynamic ||
                 node.operands.size() < 2)
             {
                 return std::nullopt;
@@ -15839,7 +15841,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 return finish(kInvalidPlanIndex);
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kSliceDynamic &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::sliceDynamic &&
                 node.operands.size() >= 2)
             {
                 auto index = staticSliceIndex(node);
@@ -15866,7 +15868,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 return finish(projectRange(base, projectedLow, width, baseWidth));
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kSliceArray &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::sliceArray &&
                 node.operands.size() >= 2)
             {
                 auto index = evalConstInt(plan, lowering, node.operands[1]);
@@ -15892,7 +15894,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 return finish(projectRange(base, projectedLow, width, baseWidth));
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kAssign &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::assign &&
                 node.operands.size() == 1)
             {
                 ExprNodeId operand = node.operands.front();
@@ -15904,7 +15906,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 return finish(projectRange(operand, low, width, operandWidth));
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kConcat)
+            if (node.op == ::wolvrix::lib::dialect::grh::op::concat)
             {
                 std::vector<int64_t> operandWidths;
                 operandWidths.reserve(node.operands.size());
@@ -15963,7 +15965,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                                                  node.location));
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kReplicate &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::replicate &&
                 node.operands.size() >= 2)
             {
                 auto count = evalConstInt(plan, lowering, node.operands.front());
@@ -16026,7 +16028,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                                                  node.location));
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kMux &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::mux &&
                 node.operands.size() == 3)
             {
                 if (usesTarget(node.operands[0]))
@@ -16042,12 +16044,12 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                     return finish(kInvalidPlanIndex);
                 }
                 return finish(builder.makeOperationWithWidth(
-                    wolvrix::lib::grh::OperationKind::kMux,
+                    ::wolvrix::lib::dialect::grh::op::mux,
                     {node.operands[0], lhs, rhs},
                     static_cast<int32_t>(width), node.location));
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kNot &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::bitNot &&
                 node.operands.size() == 1)
             {
                 ExprNodeId operand = projectRange(node.operands.front(), low, width,
@@ -16060,10 +16062,10 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                     node.op, {operand}, static_cast<int32_t>(width), node.location));
             }
 
-            if ((node.op == wolvrix::lib::grh::OperationKind::kAnd ||
-                 node.op == wolvrix::lib::grh::OperationKind::kOr ||
-                 node.op == wolvrix::lib::grh::OperationKind::kXor ||
-                 node.op == wolvrix::lib::grh::OperationKind::kXnor) &&
+            if ((node.op == ::wolvrix::lib::dialect::grh::op::bitAnd ||
+                 node.op == ::wolvrix::lib::dialect::grh::op::bitOr ||
+                 node.op == ::wolvrix::lib::dialect::grh::op::bitXor ||
+                 node.op == ::wolvrix::lib::dialect::grh::op::bitXnor) &&
                 node.operands.size() == 2)
             {
                 ExprNodeId lhs = projectRange(node.operands[0], low, width,
@@ -16141,7 +16143,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 return id;
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kSliceDynamic &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::sliceDynamic &&
                 node.operands.size() >= 2 && isTargetSymbol(node.operands.front()))
             {
                 auto index = staticSliceIndex(node);
@@ -16166,7 +16168,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 return projected;
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kSliceDynamic &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::sliceDynamic &&
                 node.operands.size() >= 2 &&
                 !isTargetSymbol(node.operands.front()) &&
                 usesTarget(node.operands.front()))
@@ -16193,7 +16195,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 return projected;
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kSliceArray &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::sliceArray &&
                 node.operands.size() >= 2 && isTargetSymbol(node.operands.front()))
             {
                 auto index = evalConstInt(plan, lowering, node.operands[1]);
@@ -16226,7 +16228,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 return projected;
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kSliceArray &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::sliceArray &&
                 node.operands.size() >= 2 &&
                 !isTargetSymbol(node.operands.front()) &&
                 usesTarget(node.operands.front()))
@@ -16344,7 +16346,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
 
         auto staticSliceIndex = [&](const ExprNode& node) -> std::optional<int64_t> {
             if (node.kind != ExprNodeKind::Operation ||
-                node.op != wolvrix::lib::grh::OperationKind::kSliceDynamic ||
+                node.op != ::wolvrix::lib::dialect::grh::op::sliceDynamic ||
                 node.operands.size() < 2)
             {
                 return std::nullopt;
@@ -16494,7 +16496,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 return finish(kInvalidPlanIndex);
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kSliceDynamic &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::sliceDynamic &&
                 node.operands.size() >= 2)
             {
                 auto index = staticSliceIndex(node);
@@ -16516,7 +16518,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 return finish(projectRange(base, projectedLow, width, nodeWidth(base)));
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kSliceArray &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::sliceArray &&
                 node.operands.size() >= 2)
             {
                 auto index = evalConstInt(plan, lowering, node.operands[1]);
@@ -16537,7 +16539,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                                            nodeWidth(base)));
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kAssign &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::assign &&
                 node.operands.size() == 1)
             {
                 ExprNodeId operand = node.operands.front();
@@ -16549,7 +16551,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 return finish(projectRange(operand, low, width, operandWidth));
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kConcat)
+            if (node.op == ::wolvrix::lib::dialect::grh::op::concat)
             {
                 std::vector<int64_t> operandWidths;
                 operandWidths.reserve(node.operands.size());
@@ -16607,7 +16609,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                                                  node.location));
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kReplicate &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::replicate &&
                 node.operands.size() >= 2)
             {
                 auto count = evalConstInt(plan, lowering, node.operands.front());
@@ -16670,7 +16672,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                                                  node.location));
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kMux &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::mux &&
                 node.operands.size() == 3)
             {
                 if (usesTargets(node.operands[0]))
@@ -16686,12 +16688,12 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                     return finish(kInvalidPlanIndex);
                 }
                 return finish(builder.makeOperationWithWidth(
-                    wolvrix::lib::grh::OperationKind::kMux,
+                    ::wolvrix::lib::dialect::grh::op::mux,
                     {node.operands[0], lhs, rhs},
                     static_cast<int32_t>(width), node.location));
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kNot &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::bitNot &&
                 node.operands.size() == 1)
             {
                 ExprNodeId operand = projectRange(node.operands.front(), low, width,
@@ -16704,10 +16706,10 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                     node.op, {operand}, static_cast<int32_t>(width), node.location));
             }
 
-            if ((node.op == wolvrix::lib::grh::OperationKind::kAnd ||
-                 node.op == wolvrix::lib::grh::OperationKind::kOr ||
-                 node.op == wolvrix::lib::grh::OperationKind::kXor ||
-                 node.op == wolvrix::lib::grh::OperationKind::kXnor) &&
+            if ((node.op == ::wolvrix::lib::dialect::grh::op::bitAnd ||
+                 node.op == ::wolvrix::lib::dialect::grh::op::bitOr ||
+                 node.op == ::wolvrix::lib::dialect::grh::op::bitXor ||
+                 node.op == ::wolvrix::lib::dialect::grh::op::bitXnor) &&
                 node.operands.size() == 2)
             {
                 ExprNodeId lhs = projectRange(node.operands[0], low, width,
@@ -16775,7 +16777,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 return projected;
             };
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kSliceDynamic &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::sliceDynamic &&
                 node.operands.size() >= 2 && usesTargets(node.operands.front()))
             {
                 auto index = staticSliceIndex(node);
@@ -16792,7 +16794,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                                  nodeWidth(node.operands.front())));
             }
 
-            if (node.op == wolvrix::lib::grh::OperationKind::kSliceArray &&
+            if (node.op == ::wolvrix::lib::dialect::grh::op::sliceArray &&
                 node.operands.size() >= 2 && usesTargets(node.operands.front()))
             {
                 auto index = evalConstInt(plan, lowering, node.operands[1]);
@@ -16929,8 +16931,8 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
         {
             return false;
         }
-        if (node.op != wolvrix::lib::grh::OperationKind::kLogicNot &&
-            node.op != wolvrix::lib::grh::OperationKind::kNot)
+        if (node.op != ::wolvrix::lib::dialect::grh::op::logicNot &&
+            node.op != ::wolvrix::lib::dialect::grh::op::bitNot)
         {
             return false;
         }
@@ -16967,10 +16969,10 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
             const ExprNode& node = lowering.values[nodeId];
             if (node.kind == ExprNodeKind::Operation)
             {
-                if (node.op == wolvrix::lib::grh::OperationKind::kLogicAnd ||
-                    node.op == wolvrix::lib::grh::OperationKind::kLogicOr ||
-                    node.op == wolvrix::lib::grh::OperationKind::kLogicNot ||
-                    node.op == wolvrix::lib::grh::OperationKind::kNot)
+                if (node.op == ::wolvrix::lib::dialect::grh::op::logicAnd ||
+                    node.op == ::wolvrix::lib::dialect::grh::op::logicOr ||
+                    node.op == ::wolvrix::lib::dialect::grh::op::logicNot ||
+                    node.op == ::wolvrix::lib::dialect::grh::op::bitNot)
                 {
                     for (ExprNodeId operand : node.operands)
                     {
@@ -17010,7 +17012,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
             const ExprNode& node = lowering.values[nodeId];
             if (node.kind == ExprNodeKind::Operation)
             {
-                if (node.op == wolvrix::lib::grh::OperationKind::kLogicAnd)
+                if (node.op == ::wolvrix::lib::dialect::grh::op::logicAnd)
                 {
                     for (ExprNodeId operand : node.operands)
                     {
@@ -17021,7 +17023,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                     }
                     return true;
                 }
-                if (node.op == wolvrix::lib::grh::OperationKind::kLogicOr)
+                if (node.op == ::wolvrix::lib::dialect::grh::op::logicOr)
                 {
                     for (ExprNodeId operand : node.operands)
                     {
@@ -17032,8 +17034,8 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                     }
                     return false;
                 }
-                if (node.op == wolvrix::lib::grh::OperationKind::kLogicNot ||
-                    node.op == wolvrix::lib::grh::OperationKind::kNot)
+                if (node.op == ::wolvrix::lib::dialect::grh::op::logicNot ||
+                    node.op == ::wolvrix::lib::dialect::grh::op::bitNot)
                 {
                     if (node.operands.empty())
                     {
@@ -17079,7 +17081,7 @@ WriteBackPlan WriteBackPass::lower(ModulePlan& plan, LoweringPlan& lowering)
         }
         const ExprNode& node = lowering.values[id];
         if (node.kind != ExprNodeKind::Operation ||
-            node.op != wolvrix::lib::grh::OperationKind::kLogicOr)
+            node.op != ::wolvrix::lib::dialect::grh::op::logicOr)
         {
             return false;
         }
@@ -17927,13 +17929,13 @@ public:
         return addNode(std::move(node));
     }
 
-    ExprNodeId makeOperation(wolvrix::lib::grh::OperationKind op, std::vector<ExprNodeId> operands,
+    ExprNodeId makeOperation(wolvrix::lib::core::OperationKind op, std::vector<ExprNodeId> operands,
                              slang::SourceLocation location)
     {
         return makeOperationWithWidth(op, std::move(operands), 0, location);
     }
 
-    ExprNodeId makeOperationWithWidth(wolvrix::lib::grh::OperationKind op,
+    ExprNodeId makeOperationWithWidth(wolvrix::lib::core::OperationKind op,
                                       std::vector<ExprNodeId> operands,
                                       int32_t widthHint,
                                       slang::SourceLocation location)
@@ -17961,7 +17963,7 @@ public:
     ExprNodeId makeSliceDynamic(ExprNodeId value, ExprNodeId index, int32_t width,
                                 slang::SourceLocation location)
     {
-        return makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kSliceDynamic,
+        return makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::sliceDynamic,
                                       {value, index}, width, location);
     }
 
@@ -17983,7 +17985,7 @@ public:
         }
         if (sourceWidth <= 0)
         {
-            return makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kAssign,
+            return makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::assign,
                                           {value}, targetWidth, location);
         }
         if (targetWidth < sourceWidth)
@@ -17999,7 +18001,7 @@ public:
                                                       location);
             ExprNodeId signBit = makeSliceDynamic(value, signIndex, 1, location);
             ExprNodeId count = addConstantLiteral(std::to_string(padWidth), location);
-            pad = makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kReplicate,
+            pad = makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::replicate,
                                          {count, signBit}, padWidth, location);
         }
         else
@@ -18014,7 +18016,7 @@ public:
         {
             return value;
         }
-        return makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kConcat,
+        return makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::concat,
                                       {pad, value}, targetWidth, location);
     }
 
@@ -18178,7 +18180,7 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
         {
             return std::nullopt;
         }
-        if (node.op == wolvrix::lib::grh::OperationKind::kMux && node.operands.size() == 3)
+        if (node.op == ::wolvrix::lib::dialect::grh::op::mux && node.operands.size() == 3)
         {
             auto cond = self(self, node.operands[0]);
             if (!cond)
@@ -18193,7 +18195,7 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
             ExprNodeId branch = static_cast<bool>(condBit) ? node.operands[1] : node.operands[2];
             return self(self, branch);
         }
-        if (node.op == wolvrix::lib::grh::OperationKind::kConcat)
+        if (node.op == ::wolvrix::lib::dialect::grh::op::concat)
         {
             std::vector<slang::SVInt> operands;
             operands.reserve(node.operands.size());
@@ -18218,7 +18220,7 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
             }
             return result;
         }
-        if (node.op == wolvrix::lib::grh::OperationKind::kReplicate &&
+        if (node.op == ::wolvrix::lib::dialect::grh::op::replicate &&
             node.operands.size() >= 2)
         {
             auto countValue = self(self, node.operands[0]);
@@ -18240,7 +18242,7 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
             }
             return result;
         }
-        if (node.op == wolvrix::lib::grh::OperationKind::kSliceDynamic &&
+        if (node.op == ::wolvrix::lib::dialect::grh::op::sliceDynamic &&
             node.operands.size() >= 2)
         {
             auto dataValue = self(self, node.operands[0]);
@@ -18264,7 +18266,7 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
                     .trunc(static_cast<slang::bitwidth_t>(width));
             return result;
         }
-        if (node.op == wolvrix::lib::grh::OperationKind::kSliceArray &&
+        if (node.op == ::wolvrix::lib::dialect::grh::op::sliceArray &&
             node.operands.size() >= 2)
         {
             auto dataValue = self(self, node.operands[0]);
@@ -18303,9 +18305,9 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
             }
             switch (node.op)
             {
-            case wolvrix::lib::grh::OperationKind::kNot:
+            case ::wolvrix::lib::dialect::grh::op::bitNot:
                 return ~(*operand);
-            case wolvrix::lib::grh::OperationKind::kLogicNot:
+            case ::wolvrix::lib::dialect::grh::op::logicNot:
             {
                 slang::logic_t bit = operand->reductionOr();
                 if (bit.isUnknown())
@@ -18356,40 +18358,40 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
         };
         switch (node.op)
         {
-        case wolvrix::lib::grh::OperationKind::kAdd:
+        case ::wolvrix::lib::dialect::grh::op::add:
             widenBinaryOperands();
             return applyWidthHint(*lhs + *rhs);
-        case wolvrix::lib::grh::OperationKind::kSub:
+        case ::wolvrix::lib::dialect::grh::op::sub:
             widenBinaryOperands();
             return applyWidthHint(*lhs - *rhs);
-        case wolvrix::lib::grh::OperationKind::kMul:
+        case ::wolvrix::lib::dialect::grh::op::mul:
             widenBinaryOperands();
             return applyWidthHint(*lhs * *rhs);
-        case wolvrix::lib::grh::OperationKind::kDiv:
+        case ::wolvrix::lib::dialect::grh::op::div:
             widenBinaryOperands();
             return applyWidthHint(*lhs / *rhs);
-        case wolvrix::lib::grh::OperationKind::kMod:
+        case ::wolvrix::lib::dialect::grh::op::mod:
             widenBinaryOperands();
             return applyWidthHint(*lhs % *rhs);
-        case wolvrix::lib::grh::OperationKind::kAnd:
+        case ::wolvrix::lib::dialect::grh::op::bitAnd:
             widenBinaryOperands();
             return applyWidthHint(*lhs & *rhs);
-        case wolvrix::lib::grh::OperationKind::kOr:
+        case ::wolvrix::lib::dialect::grh::op::bitOr:
             widenBinaryOperands();
             return applyWidthHint(*lhs | *rhs);
-        case wolvrix::lib::grh::OperationKind::kXor:
+        case ::wolvrix::lib::dialect::grh::op::bitXor:
             widenBinaryOperands();
             return applyWidthHint(*lhs ^ *rhs);
-        case wolvrix::lib::grh::OperationKind::kXnor:
+        case ::wolvrix::lib::dialect::grh::op::bitXnor:
             widenBinaryOperands();
             return applyWidthHint(lhs->xnor(*rhs));
-        case wolvrix::lib::grh::OperationKind::kShl:
+        case ::wolvrix::lib::dialect::grh::op::shl:
             return applyWidthHint(lhs->shl(*rhs));
-        case wolvrix::lib::grh::OperationKind::kLShr:
+        case ::wolvrix::lib::dialect::grh::op::lShr:
             return applyWidthHint(lhs->lshr(*rhs));
-        case wolvrix::lib::grh::OperationKind::kAShr:
+        case ::wolvrix::lib::dialect::grh::op::aShr:
             return applyWidthHint(lhs->ashr(*rhs));
-        case wolvrix::lib::grh::OperationKind::kLogicAnd:
+        case ::wolvrix::lib::dialect::grh::op::logicAnd:
         {
             slang::logic_t bit = lhs->reductionOr() && rhs->reductionOr();
             if (bit.isUnknown())
@@ -18399,7 +18401,7 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
             return applyWidthHint(
                 slang::SVInt(1, static_cast<uint64_t>(static_cast<bool>(bit)), false));
         }
-        case wolvrix::lib::grh::OperationKind::kLogicOr:
+        case ::wolvrix::lib::dialect::grh::op::logicOr:
         {
             slang::logic_t bit = lhs->reductionOr() || rhs->reductionOr();
             if (bit.isUnknown())
@@ -18409,8 +18411,8 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
             return applyWidthHint(
                 slang::SVInt(1, static_cast<uint64_t>(static_cast<bool>(bit)), false));
         }
-        case wolvrix::lib::grh::OperationKind::kEq:
-        case wolvrix::lib::grh::OperationKind::kCaseEq:
+        case ::wolvrix::lib::dialect::grh::op::eq:
+        case ::wolvrix::lib::dialect::grh::op::caseEq:
         {
             slang::logic_t bit = *lhs == *rhs;
             if (bit.isUnknown())
@@ -18420,8 +18422,8 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
             return applyWidthHint(
                 slang::SVInt(1, static_cast<uint64_t>(static_cast<bool>(bit)), false));
         }
-        case wolvrix::lib::grh::OperationKind::kNe:
-        case wolvrix::lib::grh::OperationKind::kCaseNe:
+        case ::wolvrix::lib::dialect::grh::op::ne:
+        case ::wolvrix::lib::dialect::grh::op::caseNe:
         {
             slang::logic_t bit = *lhs != *rhs;
             if (bit.isUnknown())
@@ -18431,7 +18433,7 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
             return applyWidthHint(
                 slang::SVInt(1, static_cast<uint64_t>(static_cast<bool>(bit)), false));
         }
-        case wolvrix::lib::grh::OperationKind::kLt:
+        case ::wolvrix::lib::dialect::grh::op::lt:
         {
             slang::logic_t bit = *lhs < *rhs;
             if (bit.isUnknown())
@@ -18441,7 +18443,7 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
             return applyWidthHint(
                 slang::SVInt(1, static_cast<uint64_t>(static_cast<bool>(bit)), false));
         }
-        case wolvrix::lib::grh::OperationKind::kLe:
+        case ::wolvrix::lib::dialect::grh::op::le:
         {
             slang::logic_t bit = *lhs <= *rhs;
             if (bit.isUnknown())
@@ -18451,7 +18453,7 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
             return applyWidthHint(
                 slang::SVInt(1, static_cast<uint64_t>(static_cast<bool>(bit)), false));
         }
-        case wolvrix::lib::grh::OperationKind::kGt:
+        case ::wolvrix::lib::dialect::grh::op::gt:
         {
             slang::logic_t bit = *lhs > *rhs;
             if (bit.isUnknown())
@@ -18461,7 +18463,7 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
             return applyWidthHint(
                 slang::SVInt(1, static_cast<uint64_t>(static_cast<bool>(bit)), false));
         }
-        case wolvrix::lib::grh::OperationKind::kGe:
+        case ::wolvrix::lib::dialect::grh::op::ge:
         {
             slang::logic_t bit = *lhs >= *rhs;
             if (bit.isUnknown())
@@ -18513,7 +18515,7 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
         {
             return std::nullopt;
         }
-        if (node.op == wolvrix::lib::grh::OperationKind::kMux && node.operands.size() == 3)
+        if (node.op == ::wolvrix::lib::dialect::grh::op::mux && node.operands.size() == 3)
         {
             auto cond = self(self, node.operands[0]);
             if (!cond)
@@ -18523,10 +18525,10 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
             ExprNodeId branch = *cond != 0 ? node.operands[1] : node.operands[2];
             return self(self, branch);
         }
-        if (node.op == wolvrix::lib::grh::OperationKind::kConcat ||
-            node.op == wolvrix::lib::grh::OperationKind::kReplicate ||
-            node.op == wolvrix::lib::grh::OperationKind::kSliceDynamic ||
-            node.op == wolvrix::lib::grh::OperationKind::kSliceArray)
+        if (node.op == ::wolvrix::lib::dialect::grh::op::concat ||
+            node.op == ::wolvrix::lib::dialect::grh::op::replicate ||
+            node.op == ::wolvrix::lib::dialect::grh::op::sliceDynamic ||
+            node.op == ::wolvrix::lib::dialect::grh::op::sliceArray)
         {
             auto value = evalConstSVInt(evalConstSVInt, nodeId);
             if (!value || value->hasUnknown())
@@ -18548,9 +18550,9 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
             }
             switch (node.op)
             {
-            case wolvrix::lib::grh::OperationKind::kNot:
+            case ::wolvrix::lib::dialect::grh::op::bitNot:
                 return ~(*operand);
-            case wolvrix::lib::grh::OperationKind::kLogicNot:
+            case ::wolvrix::lib::dialect::grh::op::logicNot:
                 return *operand == 0 ? 1 : 0;
             default:
                 return std::nullopt;
@@ -18572,43 +18574,43 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
         }
         switch (node.op)
         {
-        case wolvrix::lib::grh::OperationKind::kAdd:
+        case ::wolvrix::lib::dialect::grh::op::add:
             return *lhs + *rhs;
-        case wolvrix::lib::grh::OperationKind::kSub:
+        case ::wolvrix::lib::dialect::grh::op::sub:
             return *lhs - *rhs;
-        case wolvrix::lib::grh::OperationKind::kMul:
+        case ::wolvrix::lib::dialect::grh::op::mul:
             return *lhs * *rhs;
-        case wolvrix::lib::grh::OperationKind::kDiv:
+        case ::wolvrix::lib::dialect::grh::op::div:
             return *rhs == 0 ? std::nullopt : std::optional<int64_t>(*lhs / *rhs);
-        case wolvrix::lib::grh::OperationKind::kMod:
+        case ::wolvrix::lib::dialect::grh::op::mod:
             return *rhs == 0 ? std::nullopt : std::optional<int64_t>(*lhs % *rhs);
-        case wolvrix::lib::grh::OperationKind::kAnd:
+        case ::wolvrix::lib::dialect::grh::op::bitAnd:
             return *lhs & *rhs;
-        case wolvrix::lib::grh::OperationKind::kOr:
+        case ::wolvrix::lib::dialect::grh::op::bitOr:
             return *lhs | *rhs;
-        case wolvrix::lib::grh::OperationKind::kXor:
+        case ::wolvrix::lib::dialect::grh::op::bitXor:
             return *lhs ^ *rhs;
-        case wolvrix::lib::grh::OperationKind::kXnor:
+        case ::wolvrix::lib::dialect::grh::op::bitXnor:
             return ~(*lhs ^ *rhs);
-        case wolvrix::lib::grh::OperationKind::kLogicAnd:
+        case ::wolvrix::lib::dialect::grh::op::logicAnd:
             return (*lhs != 0 && *rhs != 0) ? 1 : 0;
-        case wolvrix::lib::grh::OperationKind::kLogicOr:
+        case ::wolvrix::lib::dialect::grh::op::logicOr:
             return (*lhs != 0 || *rhs != 0) ? 1 : 0;
-        case wolvrix::lib::grh::OperationKind::kEq:
-        case wolvrix::lib::grh::OperationKind::kCaseEq:
+        case ::wolvrix::lib::dialect::grh::op::eq:
+        case ::wolvrix::lib::dialect::grh::op::caseEq:
             return *lhs == *rhs ? 1 : 0;
-        case wolvrix::lib::grh::OperationKind::kNe:
-        case wolvrix::lib::grh::OperationKind::kCaseNe:
+        case ::wolvrix::lib::dialect::grh::op::ne:
+        case ::wolvrix::lib::dialect::grh::op::caseNe:
             return *lhs != *rhs ? 1 : 0;
-        case wolvrix::lib::grh::OperationKind::kLt:
+        case ::wolvrix::lib::dialect::grh::op::lt:
             return *lhs < *rhs ? 1 : 0;
-        case wolvrix::lib::grh::OperationKind::kLe:
+        case ::wolvrix::lib::dialect::grh::op::le:
             return *lhs <= *rhs ? 1 : 0;
-        case wolvrix::lib::grh::OperationKind::kGt:
+        case ::wolvrix::lib::dialect::grh::op::gt:
             return *lhs > *rhs ? 1 : 0;
-        case wolvrix::lib::grh::OperationKind::kGe:
+        case ::wolvrix::lib::dialect::grh::op::ge:
             return *lhs >= *rhs ? 1 : 0;
-        case wolvrix::lib::grh::OperationKind::kShl:
+        case ::wolvrix::lib::dialect::grh::op::shl:
         {
             if (*rhs < 0 || *rhs >= 63)
             {
@@ -18616,7 +18618,7 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
             }
             return *lhs << *rhs;
         }
-        case wolvrix::lib::grh::OperationKind::kLShr:
+        case ::wolvrix::lib::dialect::grh::op::lShr:
         {
             if (*rhs < 0 || *rhs >= 63)
             {
@@ -18624,7 +18626,7 @@ std::optional<int64_t> evalConstInt(const ModulePlan& plan, const LoweringPlan& 
             }
             return static_cast<int64_t>(static_cast<uint64_t>(*lhs) >> *rhs);
         }
-        case wolvrix::lib::grh::OperationKind::kAShr:
+        case ::wolvrix::lib::dialect::grh::op::aShr:
         {
             if (*rhs < 0 || *rhs >= 63)
             {
@@ -18728,7 +18730,7 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
             {
                 ExprNodeId offset =
                     builder.addConstantLiteral(std::to_string(dim.left), location);
-                term = builder.makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+                term = builder.makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                              {term, offset}, location);
             }
         }
@@ -18736,7 +18738,7 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
         {
             ExprNodeId offset =
                 builder.addConstantLiteral(std::to_string(dim.left), location);
-            term = builder.makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+            term = builder.makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                          {offset, term}, location);
         }
         return term;
@@ -18749,7 +18751,7 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
         }
         ExprNodeId current = id;
         struct IndexLevel {
-            wolvrix::lib::grh::OperationKind op;
+            wolvrix::lib::core::OperationKind op;
             ExprNodeId index;
             ExprNodeId node = kInvalidPlanIndex;
         };
@@ -18758,7 +18760,7 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
         {
             const ExprNode& node = lowering.values[current];
             if (node.kind == ExprNodeKind::Operation &&
-                node.op == wolvrix::lib::grh::OperationKind::kAssign &&
+                node.op == ::wolvrix::lib::dialect::grh::op::assign &&
                 node.operands.size() == 1)
             {
                 current = node.operands.front();
@@ -18770,8 +18772,8 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 break;
             }
             const bool isSliceAddress =
-                node.op == wolvrix::lib::grh::OperationKind::kSliceDynamic ||
-                node.op == wolvrix::lib::grh::OperationKind::kSliceArray;
+                node.op == ::wolvrix::lib::dialect::grh::op::sliceDynamic ||
+                node.op == ::wolvrix::lib::dialect::grh::op::sliceArray;
             if (!isSliceAddress)
             {
                 break;
@@ -18829,9 +18831,9 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 continue;
             }
             // Packed dim: the statement lowerer already lane-normalized the
-            // index. A kSliceDynamic level here is a flattened bit select, not
+            // index. A grh.sliceDynamic level here is a flattened bit select, not
             // an element select (kept from the old packed-aggregate guard).
-            if (levels[i].op == wolvrix::lib::grh::OperationKind::kSliceDynamic)
+            if (levels[i].op == ::wolvrix::lib::dialect::grh::op::sliceDynamic)
             {
                 return false;
             }
@@ -18973,8 +18975,8 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
         if (node.kind == ExprNodeKind::Operation)
         {
             const bool isSliceAddress =
-                node.op == wolvrix::lib::grh::OperationKind::kSliceDynamic ||
-                node.op == wolvrix::lib::grh::OperationKind::kSliceArray;
+                node.op == ::wolvrix::lib::dialect::grh::op::sliceDynamic ||
+                node.op == ::wolvrix::lib::dialect::grh::op::sliceArray;
             if (isSliceAddress && isMemorySlice && !node.operands.empty())
             {
                 for (std::size_t i = 1; i < node.operands.size(); ++i)
@@ -19240,7 +19242,7 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
         };
 
         // stage-04: whole write (no slices). Indexed-access arrays become a
-        // full-array kRegisterWritePort; packed aggregates never touched by
+        // full-array grh.registerWritePort; packed aggregates never touched by
         // index fall through to the scalar write-back path (as before).
         if (write.slices.empty())
         {
@@ -19261,7 +19263,7 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
             MemoryWritePort entry;
             entry.memory = write.target;
             entry.signal = signal;
-            // Empty addressIndices + no mask = whole-array kRegisterWritePort.
+            // Empty addressIndices + no mask = whole-array grh.registerWritePort.
             entry.data = builder.resizeValueToWidth(
                 write.value,
                 static_cast<int32_t>(std::min<int64_t>(
@@ -19348,7 +19350,7 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                         {
                             ExprNodeId offset =
                                 builder.addConstantLiteral(std::to_string(low), write.location);
-                            term = builder.makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+                            term = builder.makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                                          {term, offset}, write.location);
                         }
                     }
@@ -19356,7 +19358,7 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                     {
                         ExprNodeId offset =
                             builder.addConstantLiteral(std::to_string(high), write.location);
-                        term = builder.makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+                        term = builder.makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                                      {offset, term}, write.location);
                     }
                 }
@@ -19384,10 +19386,10 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 }
                 const std::string oneLiteral = std::to_string(memWidth) + "'b1";
                 ExprNodeId one = builder.addConstantLiteral(oneLiteral, write.location);
-                mask = builder.makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kShl,
+                mask = builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::shl,
                                                       {one, bitIndex}, widthHint,
                                                       write.location);
-                data = builder.makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kShl,
+                data = builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::shl,
                                                       {write.value, bitIndex},
                                                       widthHint, write.location);
             }
@@ -19433,7 +19435,7 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                     {
                         ExprNodeId shift =
                             builder.addConstantLiteral(std::to_string(lo), write.location);
-                        data = builder.makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kShl,
+                        data = builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::shl,
                                                               {write.value, shift},
                                                               widthHint, write.location);
                     }
@@ -19521,24 +19523,24 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                         builder.addConstantLiteral(std::to_string(*widthConst), write.location);
                     const std::string oneLiteral = std::to_string(memWidth) + "'b1";
                     ExprNodeId one = builder.addConstantLiteral(oneLiteral, write.location);
-                    ExprNodeId shifted = builder.makeOperation(wolvrix::lib::grh::OperationKind::kShl,
+                    ExprNodeId shifted = builder.makeOperation(::wolvrix::lib::dialect::grh::op::shl,
                                                                {one, widthLiteral}, write.location);
                     ExprNodeId ones =
-                        builder.makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+                        builder.makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                               {shifted, one}, write.location);
                     ExprNodeId shift = base;
                     if (dataSlice.rangeKind == WriteRangeKind::IndexedDown)
                     {
                         ExprNodeId baseMinus =
-                            builder.makeOperation(wolvrix::lib::grh::OperationKind::kSub,
+                            builder.makeOperation(::wolvrix::lib::dialect::grh::op::sub,
                                                   {base, widthLiteral}, write.location);
-                        shift = builder.makeOperation(wolvrix::lib::grh::OperationKind::kAdd,
+                        shift = builder.makeOperation(::wolvrix::lib::dialect::grh::op::add,
                                                       {baseMinus, one}, write.location);
                     }
-                    mask = builder.makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kShl,
+                    mask = builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::shl,
                                                           {ones, shift}, widthHint,
                                                           write.location);
-                    data = builder.makeOperationWithWidth(wolvrix::lib::grh::OperationKind::kShl,
+                    data = builder.makeOperationWithWidth(::wolvrix::lib::dialect::grh::op::shl,
                                                           {write.value, shift},
                                                           widthHint, write.location);
                 }
@@ -19665,7 +19667,7 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
 
 class GraphAssemblyState {
 public:
-    GraphAssemblyState(ConvertContext& context, GraphAssembler& assembler, wolvrix::lib::grh::Graph& graph,
+    GraphAssemblyState(ConvertContext& context, GraphAssembler& assembler, wolvrix::lib::core::Graph& graph,
                        const ModulePlan& plan, LoweringPlan& lowering,
                        const WriteBackPlan& writeBack)
         : context_(context), assembler_(assembler), graph_(graph), plan_(plan),
@@ -19673,13 +19675,13 @@ public:
           sourceManager_(context.compilation ? context.compilation->getSourceManager() : nullptr),
           connectionLowerer_(*this)
     {
-        symbolIds_.assign(plan_.symbolTable.size(), wolvrix::lib::grh::SymbolId::invalid());
-        valueBySymbol_.assign(plan_.symbolTable.size(), wolvrix::lib::grh::ValueId::invalid());
-        valueByExpr_.assign(lowering_.values.size(), wolvrix::lib::grh::ValueId::invalid());
-        memoryOpBySymbol_.assign(plan_.symbolTable.size(), wolvrix::lib::grh::OperationId::invalid());
+        symbolIds_.assign(plan_.symbolTable.size(), wolvrix::lib::core::SymbolId::invalid());
+        valueBySymbol_.assign(plan_.symbolTable.size(), wolvrix::lib::core::ValueId::invalid());
+        valueByExpr_.assign(lowering_.values.size(), wolvrix::lib::core::ValueId::invalid());
+        memoryOpBySymbol_.assign(plan_.symbolTable.size(), wolvrix::lib::core::OperationId::invalid());
         memorySymbolName_.assign(plan_.symbolTable.size(), std::string());
         storageBySymbol_.assign(plan_.symbolTable.size(), StorageKind::None);
-        storageOpBySymbol_.assign(plan_.symbolTable.size(), wolvrix::lib::grh::OperationId::invalid());
+        storageOpBySymbol_.assign(plan_.symbolTable.size(), wolvrix::lib::core::OperationId::invalid());
         storageLocation_.assign(plan_.symbolTable.size(), slang::SourceLocation{});
         memoryReadIndexByExpr_.assign(lowering_.values.size(), kInvalidMemoryReadIndex);
         for (std::size_t i = 0; i < lowering_.memoryReads.size(); ++i)
@@ -19728,7 +19730,7 @@ private:
         Latch
     };
 
-    std::optional<wolvrix::lib::grh::SrcLoc> resolveSrcLoc(slang::SourceLocation location) const
+    std::optional<wolvrix::lib::core::SrcLoc> resolveSrcLoc(slang::SourceLocation location) const
     {
         if (!location.valid() || !sourceManager_)
         {
@@ -19739,7 +19741,7 @@ private:
         {
             return std::nullopt;
         }
-        wolvrix::lib::grh::SrcLoc out{};
+        wolvrix::lib::core::SrcLoc out{};
         out.file = std::string(sourceManager_->getFileName(loc));
         out.line = static_cast<uint32_t>(sourceManager_->getLineNumber(loc));
         out.column = static_cast<uint32_t>(sourceManager_->getColumnNumber(loc));
@@ -19757,7 +19759,7 @@ private:
             {
                 continue;
             }
-            wolvrix::lib::grh::SymbolId sym = graph_.internSymbol(text);
+            wolvrix::lib::core::SymbolId sym = graph_.internSymbol(text);
             if (!sym.valid())
             {
                 throw std::runtime_error("Plan symbol already bound to value/operation: " +
@@ -19767,7 +19769,7 @@ private:
         }
     }
 
-    void maybeSetOpSrcLoc(wolvrix::lib::grh::OperationId op, slang::SourceLocation location)
+    void maybeSetOpSrcLoc(wolvrix::lib::core::OperationId op, slang::SourceLocation location)
     {
         if (auto loc = resolveSrcLoc(location))
         {
@@ -19775,48 +19777,48 @@ private:
         }
     }
 
-    wolvrix::lib::grh::OperationId createOp(wolvrix::lib::grh::OperationKind kind, wolvrix::lib::grh::SymbolId symbol,
+    wolvrix::lib::core::OperationId createOp(wolvrix::lib::core::OperationKind kind, wolvrix::lib::core::SymbolId symbol,
                                   slang::SourceLocation location)
     {
         if (!symbol.valid())
         {
             symbol = makeInternalOpSymbol();
         }
-        wolvrix::lib::grh::OperationId op = graph_.createOperation(kind, symbol);
+        wolvrix::lib::core::OperationId op = graph_.createOperation(kind, symbol);
         maybeSetOpSrcLoc(op, location);
         return op;
     }
 
-    wolvrix::lib::grh::ValueId createStaticSliceValue(wolvrix::lib::grh::ValueId base,
+    wolvrix::lib::core::ValueId createStaticSliceValue(wolvrix::lib::core::ValueId base,
                                                       int64_t low,
                                                       int64_t high,
                                                       bool isSigned,
-                                                      wolvrix::lib::grh::ValueType valueType,
+                                                      wolvrix::lib::core::ValueType valueType,
                                                       slang::SourceLocation location)
     {
         if (!base.valid() || low < 0 || high < low)
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
 
         const int64_t width = high - low + 1;
         if (width <= 0 || width > std::numeric_limits<int32_t>::max())
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
 
-        const wolvrix::lib::grh::Value baseValue = graph_.getValue(base);
+        const wolvrix::lib::core::Value baseValue = graph_.getValue(base);
         const int64_t baseWidth = baseValue.width();
         if (baseWidth > 0 && high >= baseWidth)
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
 
-        const wolvrix::lib::grh::OperationId baseDefId = baseValue.definingOp();
+        const wolvrix::lib::core::OperationId baseDefId = baseValue.definingOp();
         if (baseDefId.valid())
         {
-            const wolvrix::lib::grh::Operation baseDef = graph_.getOperation(baseDefId);
-            if (baseDef.kind() == wolvrix::lib::grh::OperationKind::kConcat)
+            const wolvrix::lib::core::Operation baseDef = graph_.getOperation(baseDefId);
+            if (baseDef.kind() == ::wolvrix::lib::dialect::grh::op::concat)
             {
                 const auto& concatOperands = baseDef.operands();
                 int64_t totalWidth = 0;
@@ -19853,8 +19855,8 @@ private:
                             continue;
                         }
 
-                        const wolvrix::lib::grh::ValueId selected = concatOperands[i];
-                        const wolvrix::lib::grh::Value selectedValue =
+                        const wolvrix::lib::core::ValueId selected = concatOperands[i];
+                        const wolvrix::lib::core::Value selectedValue =
                             graph_.getValue(selected);
                         const int64_t newLow = low - operandLow;
                         const int64_t newHigh = high - operandLow;
@@ -19873,26 +19875,26 @@ private:
             }
         }
 
-        wolvrix::lib::grh::OperationId op =
-            createOp(wolvrix::lib::grh::OperationKind::kSliceStatic,
-                     wolvrix::lib::grh::SymbolId::invalid(),
+        wolvrix::lib::core::OperationId op =
+            createOp(::wolvrix::lib::dialect::grh::op::sliceStatic,
+                     wolvrix::lib::core::SymbolId::invalid(),
                      location);
         graph_.addOperand(op, base);
         graph_.setAttr(op, "sliceStart", low);
         graph_.setAttr(op, "sliceEnd", high);
-        wolvrix::lib::grh::SymbolId sym = makeInternalValueSymbol();
-        wolvrix::lib::grh::ValueId result =
+        wolvrix::lib::core::SymbolId sym = makeInternalValueSymbol();
+        wolvrix::lib::core::ValueId result =
             graph_.createValue(sym, static_cast<int32_t>(width),
                                isSigned, valueType);
         graph_.addResult(op, result);
         return result;
     }
 
-    wolvrix::lib::grh::SymbolId symbolForPlan(PlanSymbolId id)
+    wolvrix::lib::core::SymbolId symbolForPlan(PlanSymbolId id)
     {
         if (!id.valid() || id.index >= symbolIds_.size())
         {
-            return wolvrix::lib::grh::SymbolId::invalid();
+            return wolvrix::lib::core::SymbolId::invalid();
         }
         if (symbolIds_[id.index].valid())
         {
@@ -19901,9 +19903,9 @@ private:
         const std::string text(plan_.symbolTable.text(id));
         if (text.empty())
         {
-            return wolvrix::lib::grh::SymbolId::invalid();
+            return wolvrix::lib::core::SymbolId::invalid();
         }
-        wolvrix::lib::grh::SymbolId sym = graph_.internSymbol(text);
+        wolvrix::lib::core::SymbolId sym = graph_.internSymbol(text);
         if (!sym.valid())
         {
             throw std::runtime_error("Plan symbol already bound to value/operation: " + text);
@@ -19914,18 +19916,18 @@ private:
 
     void markDeclaredSymbol(PlanSymbolId id)
     {
-        wolvrix::lib::grh::SymbolId sym = symbolForPlan(id);
+        wolvrix::lib::core::SymbolId sym = symbolForPlan(id);
         if (sym.valid())
         {
             graph_.addDeclaredSymbol(sym);
         }
     }
 
-    wolvrix::lib::grh::ValueId valueForSymbol(PlanSymbolId id)
+    wolvrix::lib::core::ValueId valueForSymbol(PlanSymbolId id)
     {
         if (!id.valid() || id.index >= valueBySymbol_.size())
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         if (!valueBySymbol_[id.index].valid() && isStorageSymbol(id))
         {
@@ -19939,7 +19941,7 @@ private:
         return valueBySymbol_[id.index];
     }
 
-    // stage-04: is this symbol an array-state signal (backed by a kRegister
+    // stage-04: is this symbol an array-state signal (backed by a grh.registerDecl
     // with a shape attr rather than a plain signal value)?
     bool isArrayStateSymbol(PlanSymbolId id) const
     {
@@ -19947,14 +19949,14 @@ private:
         return signal && signal->kind != SignalKind::Net && signal->memoryRows > 0;
     }
 
-    // Lazily create the whole-array read port (kRegisterReadPort) for an
+    // Lazily create the whole-array read port (grh.registerReadPort) for an
     // array-state signal; the result carries the declaration shape.
-    wolvrix::lib::grh::ValueId ensureMemoryReadValue(PlanSymbolId id,
+    wolvrix::lib::core::ValueId ensureMemoryReadValue(PlanSymbolId id,
                                                      slang::SourceLocation location)
     {
         if (!id.valid() || id.index >= valueBySymbol_.size())
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         if (valueBySymbol_[id.index].valid())
         {
@@ -19963,12 +19965,12 @@ private:
         const SignalId signalId = findSignalId(id);
         if (signalId == kInvalidPlanIndex)
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         const SignalInfo& signal = plan_.signals[signalId];
         if (!ensureMemoryOp(id, signalId, location))
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         if (valueBySymbol_[id.index].valid())
         {
@@ -19977,15 +19979,15 @@ private:
         std::string_view name = memorySymbolText(id);
         if (name.empty())
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         const int32_t width =
             normalizeWidth(static_cast<int32_t>(signalTotalWidth(signal)));
-        wolvrix::lib::grh::SymbolId opSym = makeInternalOpSymbol();
-        wolvrix::lib::grh::OperationId op =
-            createOp(wolvrix::lib::grh::OperationKind::kRegisterReadPort, opSym, location);
-        wolvrix::lib::grh::SymbolId valSym = makeInternalValueSymbol();
-        wolvrix::lib::grh::ValueId value =
+        wolvrix::lib::core::SymbolId opSym = makeInternalOpSymbol();
+        wolvrix::lib::core::OperationId op =
+            createOp(::wolvrix::lib::dialect::grh::op::registerReadPort, opSym, location);
+        wolvrix::lib::core::SymbolId valSym = makeInternalValueSymbol();
+        wolvrix::lib::core::ValueId value =
             graph_.createValue(valSym, width, signal.isSigned, signal.valueType);
         if (!signal.shape.empty())
         {
@@ -19997,24 +19999,24 @@ private:
         return value;
     }
 
-    wolvrix::lib::grh::ValueId createValue(PlanSymbolId id, int32_t width, bool isSigned,
-                                 wolvrix::lib::grh::ValueType type)
+    wolvrix::lib::core::ValueId createValue(PlanSymbolId id, int32_t width, bool isSigned,
+                                 wolvrix::lib::core::ValueType type)
     {
         if (!id.valid() || id.index >= valueBySymbol_.size())
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         if (valueBySymbol_[id.index].valid())
         {
             return valueBySymbol_[id.index];
         }
-        wolvrix::lib::grh::SymbolId symbol = symbolForPlan(id);
+        wolvrix::lib::core::SymbolId symbol = symbolForPlan(id);
         if (!symbol.valid())
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         const int32_t normalized = normalizeWidth(width);
-        wolvrix::lib::grh::ValueId value = graph_.createValue(symbol, normalized, isSigned, type);
+        wolvrix::lib::core::ValueId value = graph_.createValue(symbol, normalized, isSigned, type);
         valueBySymbol_[id.index] = value;
         return value;
     }
@@ -20022,7 +20024,7 @@ private:
     struct StorageInfo {
         int32_t width = 0;
         bool isSigned = false;
-        wolvrix::lib::grh::ValueType valueType = wolvrix::lib::grh::ValueType::Logic;
+        wolvrix::lib::core::ValueType valueType = wolvrix::lib::core::ValueType::Logic;
     };
 
     bool isStorageSymbol(PlanSymbolId id) const
@@ -20071,13 +20073,13 @@ private:
         return std::nullopt;
     }
 
-    wolvrix::lib::grh::ValueId ensureStorageReadValue(PlanSymbolId id,
+    wolvrix::lib::core::ValueId ensureStorageReadValue(PlanSymbolId id,
                                             StorageKind kind,
                                             slang::SourceLocation location)
     {
         if (!id.valid() || id.index >= valueBySymbol_.size())
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         if (valueBySymbol_[id.index].valid())
         {
@@ -20091,21 +20093,21 @@ private:
                 context_.diagnostics->warn(location,
                                            "Skipping storage read port without width info");
             }
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         std::string_view name = plan_.symbolTable.text(id);
         if (name.empty())
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         const bool isRegister = kind == StorageKind::Register;
-        wolvrix::lib::grh::SymbolId opSym = makeInternalOpSymbol();
-        wolvrix::lib::grh::OperationId op =
-            createOp(isRegister ? wolvrix::lib::grh::OperationKind::kRegisterReadPort
-                                : wolvrix::lib::grh::OperationKind::kLatchReadPort,
+        wolvrix::lib::core::SymbolId opSym = makeInternalOpSymbol();
+        wolvrix::lib::core::OperationId op =
+            createOp(isRegister ? ::wolvrix::lib::dialect::grh::op::registerReadPort
+                                : ::wolvrix::lib::dialect::grh::op::latchReadPort,
                      opSym, location);
-        wolvrix::lib::grh::SymbolId valSym = makeInternalValueSymbol();
-        wolvrix::lib::grh::ValueId value =
+        wolvrix::lib::core::SymbolId valSym = makeInternalValueSymbol();
+        wolvrix::lib::core::ValueId value =
             graph_.createValue(valSym, info->width, info->isSigned, info->valueType);
         graph_.addResult(op, value);
         if (isRegister)
@@ -20248,10 +20250,10 @@ private:
                 continue;
             }
             const bool isRegister = storageBySymbol_[index] == StorageKind::Register;
-            const wolvrix::lib::grh::OperationKind kind =
-                isRegister ? wolvrix::lib::grh::OperationKind::kRegister
-                           : wolvrix::lib::grh::OperationKind::kLatch;
-            wolvrix::lib::grh::SymbolId sym = graph_.lookupSymbol(name);
+            const wolvrix::lib::core::OperationKind kind =
+                isRegister ? ::wolvrix::lib::dialect::grh::op::registerDecl
+                           : ::wolvrix::lib::dialect::grh::op::latch;
+            wolvrix::lib::core::SymbolId sym = graph_.lookupSymbol(name);
             if (!sym.valid())
             {
                 sym = graph_.internSymbol(name);
@@ -20262,7 +20264,7 @@ private:
                                          std::string(name));
             }
             slang::SourceLocation location = storageLocation_[index];
-            wolvrix::lib::grh::OperationId op = createOp(kind, sym, location);
+            wolvrix::lib::core::OperationId op = createOp(kind, sym, location);
             graph_.setAttr(op, "width", static_cast<int64_t>(info->width));
             graph_.setAttr(op, "isSigned", info->isSigned);
             if (isRegister)
@@ -20302,7 +20304,7 @@ private:
                     }
                     continue;
                 }
-                wolvrix::lib::grh::ValueId value =
+                wolvrix::lib::core::ValueId value =
                     createValue(port.symbol, width, port.isSigned, port.valueType);
                 if (value.valid() && !port.shape.empty() &&
                     graph_.getValue(value).shape().empty())
@@ -20318,7 +20320,7 @@ private:
             }
             if (port.direction == PortDirection::Output)
             {
-                wolvrix::lib::grh::ValueId value = wolvrix::lib::grh::ValueId::invalid();
+                wolvrix::lib::core::ValueId value = wolvrix::lib::core::ValueId::invalid();
                 if (isStorageSymbol(port.symbol))
                 {
                     value = valueForSymbol(port.symbol);
@@ -20359,19 +20361,19 @@ private:
             if (port.direction == PortDirection::Inout && port.inoutSymbol)
             {
                 const auto& binding = *port.inoutSymbol;
-                if (port.valueType != wolvrix::lib::grh::ValueType::Logic && context_.diagnostics)
+                if (port.valueType != wolvrix::lib::core::ValueType::Logic && context_.diagnostics)
                 {
                     context_.diagnostics->warn(
                         slang::SourceLocation{},
                         "Inout ports for real/string are unsupported; treating as logic");
                 }
-                const wolvrix::lib::grh::ValueType inoutType = wolvrix::lib::grh::ValueType::Logic;
-                wolvrix::lib::grh::ValueId inValue =
+                const wolvrix::lib::core::ValueType inoutType = wolvrix::lib::core::ValueType::Logic;
+                wolvrix::lib::core::ValueId inValue =
                     createValue(binding.inSymbol, width, port.isSigned, inoutType);
-                wolvrix::lib::grh::ValueId outValue =
+                wolvrix::lib::core::ValueId outValue =
                     createValue(binding.outSymbol, width, port.isSigned, inoutType);
-                wolvrix::lib::grh::ValueId oeValue =
-                    createValue(binding.oeSymbol, width, false, wolvrix::lib::grh::ValueType::Logic);
+                wolvrix::lib::core::ValueId oeValue =
+                    createValue(binding.oeSymbol, width, false, wolvrix::lib::core::ValueType::Logic);
                 if (inValue.valid() && outValue.valid() && oeValue.valid())
                 {
                     graph_.bindInoutPort(portName, inValue, outValue,
@@ -20410,7 +20412,7 @@ private:
             {
                 continue;
             }
-            if (signal.valueType != wolvrix::lib::grh::ValueType::Logic &&
+            if (signal.valueType != wolvrix::lib::core::ValueType::Logic &&
                 (signal.memoryRows > 0 || signal.kind == SignalKind::Memory))
             {
                 if (context_.diagnostics)
@@ -20425,7 +20427,7 @@ private:
                 normalizeWidth(static_cast<int32_t>(
                     isPackedAggregateVariable(signal) ? flattenedAggregateWidth(signal)
                                                       : flattenedNetWidth(signal)));
-            wolvrix::lib::grh::ValueId value =
+            wolvrix::lib::core::ValueId value =
                 createValue(signal.symbol, width, signal.isSigned, signal.valueType);
             // stage-04: array values carry the declaration shape (the shape
             // is a pure structural view; flat semantics stay valid).
@@ -20442,9 +20444,9 @@ private:
     // list is pure annotation on top of the declared set.
     void emitGenerateGroups()
     {
-        auto lookupOrIntern = [&](std::string_view text) -> wolvrix::lib::grh::SymbolId
+        auto lookupOrIntern = [&](std::string_view text) -> wolvrix::lib::core::SymbolId
         {
-            wolvrix::lib::grh::SymbolId sym = graph_.lookupSymbol(text);
+            wolvrix::lib::core::SymbolId sym = graph_.lookupSymbol(text);
             if (!sym.valid())
             {
                 sym = graph_.internSymbol(text);
@@ -20459,12 +20461,12 @@ private:
         };
         for (const auto& groupPlan : plan_.generateGroups)
         {
-            const wolvrix::lib::grh::SymbolId scope = lookupOrIntern(groupPlan.scope);
-            const wolvrix::lib::grh::SymbolId name = lookupOrIntern(groupPlan.name);
+            const wolvrix::lib::core::SymbolId scope = lookupOrIntern(groupPlan.scope);
+            const wolvrix::lib::core::SymbolId name = lookupOrIntern(groupPlan.name);
             const std::size_t groupIndex = graph_.addGenerateGroup(scope, name);
             for (const PlanSymbolId member : groupPlan.symbols)
             {
-                const wolvrix::lib::grh::SymbolId sym = symbolForPlan(member);
+                const wolvrix::lib::core::SymbolId sym = symbolForPlan(member);
                 if (sym.valid())
                 {
                     graph_.addGenerateGroupSymbol(groupIndex, sym);
@@ -20559,18 +20561,18 @@ private:
             }
             const int32_t width =
                 normalizeWidth(static_cast<int32_t>(flattenedNetWidth(*signal)));
-            if (signal->valueType != wolvrix::lib::grh::ValueType::Logic && context_.diagnostics)
+            if (signal->valueType != wolvrix::lib::core::ValueType::Logic && context_.diagnostics)
             {
                 context_.diagnostics->warn(
                     slang::SourceLocation{},
                     "Inout signals for real/string are unsupported; treating as logic");
             }
-            wolvrix::lib::grh::ValueId outValue =
+            wolvrix::lib::core::ValueId outValue =
                 createValue(info.binding.outSymbol, width, signal->isSigned,
-                            wolvrix::lib::grh::ValueType::Logic);
-            wolvrix::lib::grh::ValueId oeValue =
+                            wolvrix::lib::core::ValueType::Logic);
+            wolvrix::lib::core::ValueId oeValue =
                 createValue(info.binding.oeSymbol, width, false,
-                            wolvrix::lib::grh::ValueType::Logic);
+                            wolvrix::lib::core::ValueType::Logic);
             if (!signal->shape.empty())
             {
                 if (outValue.valid() && graph_.getValue(outValue).shape().empty())
@@ -20595,41 +20597,46 @@ private:
         return &plan_.signals[signal];
     }
 
-    void applyMemoryInit(wolvrix::lib::grh::OperationId op, PlanSymbolId memory)
+    static dialect::grh::InitStep literalInit(std::string_view value, dialect::grh::InitKind kind)
+    {
+        if (value == "$random")
+            return {dialect::grh::InitKind::Random};
+        if (value.starts_with("$random(") && value.ends_with(")"))
+        {
+            dialect::grh::InitStep step{dialect::grh::InitKind::Random};
+            step.seed = static_cast<int64_t>(std::stoull(std::string(value.substr(8, value.size() - 9))));
+            return step;
+        }
+        return {kind, std::string(value)};
+    }
+
+    void applyMemoryInit(wolvrix::lib::core::OperationId op, PlanSymbolId memory)
     {
         if (!memory.valid())
         {
             return;
         }
-        std::vector<std::string> kinds;
-        std::vector<std::string> files;
-        std::vector<std::string> initValues;
-        std::vector<int64_t> starts;
-        std::vector<int64_t> lens;
+        dialect::grh::InitSpec steps;
         for (const auto& init : lowering_.memoryInits)
         {
             if (init.memory.index != memory.index)
             {
                 continue;
             }
-            kinds.push_back(init.kind);
-            files.push_back(init.file);
-            initValues.push_back(init.initValue);
-            starts.push_back(init.start);
-            lens.push_back(init.len);
+            auto step = init.kind == "literal"
+                ? literalInit(init.initValue, dialect::grh::InitKind::Fill)
+                : dialect::grh::InitStep{dialect::grh::InitKind::Readmem, {}, init.file, init.kind == "readmemh" ? "hex" : "bin"};
+            if (init.start >= 0)
+                step.start = init.start;
+            if (init.len > 0)
+                step.count = init.len;
+            steps.push_back(std::move(step));
         }
-        if (kinds.empty())
-        {
-            return;
-        }
-        graph_.setAttr(op, "initKind", std::move(kinds));
-        graph_.setAttr(op, "initFile", std::move(files));
-        graph_.setAttr(op, "initValue", std::move(initValues));
-        graph_.setAttr(op, "initStart", std::move(starts));
-        graph_.setAttr(op, "initLen", std::move(lens));
+        if (!steps.empty())
+            dialect::grh::setStateInitSpec(graph_, op, steps);
     }
 
-    void applyRegisterInit(wolvrix::lib::grh::OperationId op, PlanSymbolId reg)
+    void applyRegisterInit(wolvrix::lib::core::OperationId op, PlanSymbolId reg)
     {
         if (!reg.valid())
         {
@@ -20648,7 +20655,7 @@ private:
         {
             return;
         }
-        graph_.setAttr(op, "initValue", finalInit->initValue);
+        dialect::grh::setStateInitSpec(graph_, op, {literalInit(finalInit->initValue, dialect::grh::InitKind::Constant)});
     }
 
     bool ensureMemoryOp(PlanSymbolId memory, SignalId signal, slang::SourceLocation location)
@@ -20697,16 +20704,16 @@ private:
         const std::vector<int64_t> shape(info->shape.begin(), info->shape.end());
 
         std::string finalName = name;
-        wolvrix::lib::grh::SymbolId sym = graph_.lookupSymbol(finalName);
+        wolvrix::lib::core::SymbolId sym = graph_.lookupSymbol(finalName);
         if (sym.valid())
         {
-            // stage-03: array state is a kRegister with a shape attr. A signal
-            // that also receives whole writes already has a scalar kRegister
+            // stage-03: array state is a grh.registerDecl with a shape attr. A signal
+            // that also receives whole writes already has a scalar grh.registerDecl
             // from createStorageDeclarations; reuse it when the total width
             // matches so both write families target one declaration.
-            if (wolvrix::lib::grh::OperationId existing = graph_.findOperation(sym);
+            if (wolvrix::lib::core::OperationId existing = graph_.findOperation(sym);
                 existing.valid() &&
-                graph_.getOperation(existing).kind() == wolvrix::lib::grh::OperationKind::kRegister)
+                graph_.getOperation(existing).kind() == ::wolvrix::lib::dialect::grh::op::registerDecl)
             {
                 const auto existingWidth =
                     graph_.getOperation(existing).attr("width");
@@ -20749,8 +20756,8 @@ private:
             }
         }
 
-        wolvrix::lib::grh::OperationId op =
-            createOp(wolvrix::lib::grh::OperationKind::kRegister, sym, location);
+        wolvrix::lib::core::OperationId op =
+            createOp(::wolvrix::lib::dialect::grh::op::registerDecl, sym, location);
         graph_.setAttr(op, "width", totalWidth);
         graph_.setAttr(op, "isSigned", info->isSigned);
         graph_.setAttr(op, "shape", shape);
@@ -20837,11 +20844,11 @@ private:
         emitMemoryWrites();
     }
 
-    wolvrix::lib::grh::ValueId emitMemoryRead(ExprNodeId id)
+    wolvrix::lib::core::ValueId emitMemoryRead(ExprNodeId id)
     {
         if (id == kInvalidPlanIndex || id >= memoryReadIndexByExpr_.size())
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         if (valueByExpr_[id].valid())
         {
@@ -20850,12 +20857,12 @@ private:
         const int32_t readIndex = memoryReadIndexByExpr_[id];
         if (readIndex == kInvalidMemoryReadIndex)
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         if (readIndex < 0 ||
             static_cast<std::size_t>(readIndex) >= lowering_.memoryReads.size())
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         const MemoryReadPort& entry = lowering_.memoryReads[readIndex];
         if (entry.isSync && entry.eventEdges.empty())
@@ -20866,24 +20873,24 @@ private:
                     entry.location,
                     "Skipping synchronous memory read without edge-sensitive timing control");
             }
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         if (!ensureMemoryOp(entry.memory, entry.signal, entry.location))
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         const SignalInfo* info = memorySignal(entry.signal);
         if (!info)
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         std::string_view memSymbol = memorySymbolText(entry.memory);
         if (memSymbol.empty())
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
 
-        wolvrix::lib::grh::ValueId dataValue = findReusableMemoryRead(entry);
+        wolvrix::lib::core::ValueId dataValue = findReusableMemoryRead(entry);
         if (!dataValue.valid())
         {
             // stage-04: k indices (1..rank) read the addressed element, or the
@@ -20900,7 +20907,7 @@ private:
                 resultWidth = resultWidth > maxWidth / dim ? maxWidth : resultWidth * dim;
             }
             const int32_t width = normalizeWidth(static_cast<int32_t>(resultWidth));
-            wolvrix::lib::grh::SymbolId dataSym = makeInternalValueSymbol();
+            wolvrix::lib::core::SymbolId dataSym = makeInternalValueSymbol();
             dataValue =
                 graph_.createValue(dataSym, width, info->isSigned, info->valueType);
             if (!resultShape.empty())
@@ -20908,15 +20915,15 @@ private:
                 graph_.setValueShape(dataValue, resultShape);
             }
 
-            wolvrix::lib::grh::SymbolId readSym = makeInternalOpSymbol();
-            wolvrix::lib::grh::OperationId readOp =
-                createOp(wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort, readSym, entry.location);
+            wolvrix::lib::core::SymbolId readSym = makeInternalOpSymbol();
+            wolvrix::lib::core::OperationId readOp =
+                createOp(::wolvrix::lib::dialect::grh::op::registerReadArrayPort, readSym, entry.location);
             for (const ExprNodeId indexId : entry.addressIndices)
             {
-                wolvrix::lib::grh::ValueId indexValue = emitExpr(indexId);
+                wolvrix::lib::core::ValueId indexValue = emitExpr(indexId);
                 if (!indexValue.valid())
                 {
-                    return wolvrix::lib::grh::ValueId::invalid();
+                    return wolvrix::lib::core::ValueId::invalid();
                 }
                 graph_.addOperand(readOp, indexValue);
             }
@@ -21017,7 +21024,7 @@ private:
         return h;
     }
 
-    wolvrix::lib::grh::ValueId findReusableMemoryRead(const MemoryReadPort& entry)
+    wolvrix::lib::core::ValueId findReusableMemoryRead(const MemoryReadPort& entry)
     {
         const uint64_t key = memoryReadKeyOf(entry);
         auto [it, inserted] = emittedReadBuckets_.try_emplace(key);
@@ -21039,7 +21046,7 @@ private:
             }
             return emitted.value;
         }
-        return wolvrix::lib::grh::ValueId::invalid();
+        return wolvrix::lib::core::ValueId::invalid();
     }
 
     void recordEmittedMemoryRead(uint64_t key, std::size_t index)
@@ -21152,8 +21159,8 @@ private:
             {
                 continue;
             }
-            wolvrix::lib::grh::ValueId updateCond = emitExpr(entry.updateCond);
-            wolvrix::lib::grh::ValueId data = emitExpr(entry.data);
+            wolvrix::lib::core::ValueId updateCond = emitExpr(entry.updateCond);
+            wolvrix::lib::core::ValueId data = emitExpr(entry.data);
             if (!updateCond.valid() || !data.valid())
             {
                 continue;
@@ -21165,10 +21172,10 @@ private:
             // zero-extended or otherwise mismatched data values).
             if (entry.memory.index < memoryOpBySymbol_.size())
             {
-                const wolvrix::lib::grh::OperationId memOpId = memoryOpBySymbol_[entry.memory.index];
+                const wolvrix::lib::core::OperationId memOpId = memoryOpBySymbol_[entry.memory.index];
                 if (memOpId.valid())
                 {
-                    const wolvrix::lib::grh::Operation memOp = graph_.getOperation(memOpId);
+                    const wolvrix::lib::core::Operation memOp = graph_.getOperation(memOpId);
                     int64_t declWidth = 0;
                     if (auto widthAttr = memOp.attr("width"))
                     {
@@ -21214,7 +21221,7 @@ private:
                     }
                 }
             }
-            wolvrix::lib::grh::ValueId mask = wolvrix::lib::grh::ValueId::invalid();
+            wolvrix::lib::core::ValueId mask = wolvrix::lib::core::ValueId::invalid();
             if (entry.mask != kInvalidPlanIndex)
             {
                 mask = emitExpr(entry.mask);
@@ -21224,25 +21231,25 @@ private:
                 }
             }
 
-            // stage-04: empty indices = whole-array kRegisterWritePort;
-            // indices without mask = kRegisterWriteArrayPort; with mask =
-            // kRegisterWriteArrayMaskPort.
-            wolvrix::lib::grh::OperationKind kind =
-                wolvrix::lib::grh::OperationKind::kRegisterWriteArrayMaskPort;
+            // stage-04: empty indices = whole-array grh.registerWritePort;
+            // indices without mask = grh.registerWriteArrayPort; with mask =
+            // grh.registerWriteArrayMaskPort.
+            wolvrix::lib::core::OperationKind kind =
+                ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort;
             if (entry.addressIndices.empty())
             {
-                kind = wolvrix::lib::grh::OperationKind::kRegisterWritePort;
+                kind = ::wolvrix::lib::dialect::grh::op::registerWritePort;
             }
             else if (!mask.valid())
             {
-                kind = wolvrix::lib::grh::OperationKind::kRegisterWriteArrayPort;
+                kind = ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort;
             }
-            wolvrix::lib::grh::SymbolId opSym = makeInternalOpSymbol();
-            wolvrix::lib::grh::OperationId op = createOp(kind, opSym, entry.location);
+            wolvrix::lib::core::SymbolId opSym = makeInternalOpSymbol();
+            wolvrix::lib::core::OperationId op = createOp(kind, opSym, entry.location);
             graph_.addOperand(op, updateCond);
             for (const ExprNodeId indexId : entry.addressIndices)
             {
-                wolvrix::lib::grh::ValueId indexValue = emitExpr(indexId);
+                wolvrix::lib::core::ValueId indexValue = emitExpr(indexId);
                 if (!indexValue.valid())
                 {
                     continue;
@@ -21256,7 +21263,7 @@ private:
             }
             for (ExprNodeId evtId : entry.eventOperands)
             {
-                wolvrix::lib::grh::ValueId evt = emitExpr(evtId);
+                wolvrix::lib::core::ValueId evt = emitExpr(evtId);
                 if (!evt.valid())
                 {
                     continue;
@@ -21271,7 +21278,7 @@ private:
             }
             graph_.setAttr(op, "eventEdge", std::move(edges));
             graph_.setAttr(op, "regSymbol", std::string(memSymbol));
-            graph_.assignWriterOrder(op, memSymbol);
+            writerOrder_.assign(graph_, op, memSymbol);
         }
     }
 
@@ -21314,13 +21321,13 @@ private:
             {
                 continue;
             }
-            wolvrix::lib::grh::SymbolId sym = graph_.lookupSymbol(info.symbol);
+            wolvrix::lib::core::SymbolId sym = graph_.lookupSymbol(info.symbol);
             if (sym.valid())
             {
-                wolvrix::lib::grh::OperationId existing = graph_.findOperation(sym);
+                wolvrix::lib::core::OperationId existing = graph_.findOperation(sym);
                 if (existing.valid())
                 {
-                    if (graph_.getOperation(existing).kind() != wolvrix::lib::grh::OperationKind::kDpicImport &&
+                    if (graph_.getOperation(existing).kind() != ::wolvrix::lib::dialect::grh::op::dpicImport &&
                         context_.diagnostics)
                     {
                         context_.diagnostics->warn(
@@ -21358,8 +21365,8 @@ private:
                 }
             }
 
-            wolvrix::lib::grh::OperationId op =
-                createOp(wolvrix::lib::grh::OperationKind::kDpicImport, sym, slang::SourceLocation{});
+            wolvrix::lib::core::OperationId op =
+                createOp(::wolvrix::lib::dialect::grh::op::dpicImport, sym, slang::SourceLocation{});
             graph_.setAttr(op, "argsDirection", info.argsDirection);
             graph_.setAttr(op, "argsWidth", info.argsWidth);
             graph_.setAttr(op, "argsName", info.argsName);
@@ -21411,21 +21418,21 @@ private:
             return;
         }
 
-        wolvrix::lib::grh::ValueId updateCond = emitExpr(stmt.updateCond);
+        wolvrix::lib::core::ValueId updateCond = emitExpr(stmt.updateCond);
         if (!updateCond.valid())
         {
             return;
         }
 
-        wolvrix::lib::grh::OperationId op =
-            createOp(wolvrix::lib::grh::OperationKind::kSystemTask,
-                     wolvrix::lib::grh::SymbolId::invalid(),
+        wolvrix::lib::core::OperationId op =
+            createOp(::wolvrix::lib::dialect::grh::op::systemTask,
+                     wolvrix::lib::core::SymbolId::invalid(),
                      stmt.location);
         graph_.addOperand(op, updateCond);
 
         for (ExprNodeId argId : stmt.systemTask.args)
         {
-            wolvrix::lib::grh::ValueId arg = emitExpr(argId);
+            wolvrix::lib::core::ValueId arg = emitExpr(argId);
             if (!arg.valid())
             {
                 return;
@@ -21434,7 +21441,7 @@ private:
         }
         for (ExprNodeId evtId : stmt.eventOperands)
         {
-            wolvrix::lib::grh::ValueId evt = emitExpr(evtId);
+            wolvrix::lib::core::ValueId evt = emitExpr(evtId);
             if (!evt.valid())
             {
                 return;
@@ -21494,11 +21501,11 @@ private:
         return std::nullopt;
     }
 
-    static wolvrix::lib::grh::ValueType dpiValueType(std::string_view typeName)
+    static wolvrix::lib::core::ValueType dpiValueType(std::string_view typeName)
     {
         if (typeName.empty())
         {
-            return wolvrix::lib::grh::ValueType::Logic;
+            return wolvrix::lib::core::ValueType::Logic;
         }
         std::string lowered;
         lowered.reserve(typeName.size());
@@ -21508,16 +21515,16 @@ private:
         }
         if (lowered == "real" || lowered == "shortreal")
         {
-            return wolvrix::lib::grh::ValueType::Real;
+            return wolvrix::lib::core::ValueType::Real;
         }
         if (lowered == "string")
         {
-            return wolvrix::lib::grh::ValueType::String;
+            return wolvrix::lib::core::ValueType::String;
         }
-        return wolvrix::lib::grh::ValueType::Logic;
+        return wolvrix::lib::core::ValueType::Logic;
     }
 
-    wolvrix::lib::grh::ValueType findDpiArgValueType(const DpiImportInfo& importInfo,
+    wolvrix::lib::core::ValueType findDpiArgValueType(const DpiImportInfo& importInfo,
                                            std::string_view name,
                                            std::string_view direction) const
     {
@@ -21538,7 +21545,7 @@ private:
             }
             break;
         }
-        return wolvrix::lib::grh::ValueType::Logic;
+        return wolvrix::lib::core::ValueType::Logic;
     }
 
     void emitDpiCall(const LoweredStmt& stmt)
@@ -21576,20 +21583,20 @@ private:
             return;
         }
 
-        wolvrix::lib::grh::ValueId updateCond = emitExpr(stmt.updateCond);
+        wolvrix::lib::core::ValueId updateCond = emitExpr(stmt.updateCond);
         if (!updateCond.valid())
         {
             return;
         }
 
-        wolvrix::lib::grh::OperationId op =
-            createOp(wolvrix::lib::grh::OperationKind::kDpicCall,
-                     wolvrix::lib::grh::SymbolId::invalid(),
+        wolvrix::lib::core::OperationId op =
+            createOp(::wolvrix::lib::dialect::grh::op::dpicCall,
+                     wolvrix::lib::core::SymbolId::invalid(),
                      stmt.location);
         graph_.addOperand(op, updateCond);
         for (ExprNodeId argId : dpi.inArgs)
         {
-            wolvrix::lib::grh::ValueId arg = emitExpr(argId);
+            wolvrix::lib::core::ValueId arg = emitExpr(argId);
             if (!arg.valid())
             {
                 return;
@@ -21598,7 +21605,7 @@ private:
         }
         for (ExprNodeId evtId : stmt.eventOperands)
         {
-            wolvrix::lib::grh::ValueId evt = emitExpr(evtId);
+            wolvrix::lib::core::ValueId evt = emitExpr(evtId);
             if (!evt.valid())
             {
                 return;
@@ -21637,10 +21644,10 @@ private:
             PlanSymbolId retSymbol = dpi.results.front();
             const int64_t width = importInfo->returnWidth > 0 ? importInfo->returnWidth : 1;
             const bool isSigned = importInfo->returnSigned;
-            wolvrix::lib::grh::ValueId retValue = valueForSymbol(retSymbol);
+            wolvrix::lib::core::ValueId retValue = valueForSymbol(retSymbol);
             if (!retValue.valid())
             {
-                const wolvrix::lib::grh::ValueType retType =
+                const wolvrix::lib::core::ValueType retType =
                     dpiValueType(importInfo->returnType);
                 retValue = createValue(retSymbol, static_cast<int32_t>(width), isSigned,
                                        retType);
@@ -21666,13 +21673,13 @@ private:
         for (std::size_t i = 0; i < dpi.outArgNames.size(); ++i)
         {
             PlanSymbolId resultSymbol = dpi.results[resultOffset + i];
-            wolvrix::lib::grh::ValueId resultValue = valueForSymbol(resultSymbol);
+            wolvrix::lib::core::ValueId resultValue = valueForSymbol(resultSymbol);
             if (!resultValue.valid())
             {
                 auto meta = findDpiArgType(*importInfo, dpi.outArgNames[i], "output");
                 int64_t width = meta ? meta->first : 1;
                 bool isSigned = meta ? meta->second : false;
-                const wolvrix::lib::grh::ValueType valueType =
+                const wolvrix::lib::core::ValueType valueType =
                     findDpiArgValueType(*importInfo, dpi.outArgNames[i], "output");
                 resultValue =
                     createValue(resultSymbol, static_cast<int32_t>(width), isSigned, valueType);
@@ -22222,35 +22229,35 @@ private:
             std::vector<std::string> inputNames;
             std::vector<std::string> outputNames;
             std::vector<std::string> inoutNames;
-            std::vector<wolvrix::lib::grh::ValueId> inputOperands;
-            std::vector<wolvrix::lib::grh::ValueId> outputResults;
-            std::vector<wolvrix::lib::grh::ValueId> inoutInOperands;
-            std::vector<wolvrix::lib::grh::ValueId> inoutOutResults;
-            std::vector<wolvrix::lib::grh::ValueId> inoutOeResults;
+            std::vector<wolvrix::lib::core::ValueId> inputOperands;
+            std::vector<wolvrix::lib::core::ValueId> outputResults;
+            std::vector<wolvrix::lib::core::ValueId> inoutInOperands;
+            std::vector<wolvrix::lib::core::ValueId> inoutOutResults;
+            std::vector<wolvrix::lib::core::ValueId> inoutOeResults;
             bool ok = true;
             auto makeUnconnectedInput = [&](int64_t width,
                                             bool isSigned,
-                                            wolvrix::lib::grh::ValueType valueType,
-                                            slang::SourceLocation location) -> wolvrix::lib::grh::ValueId {
+                                            wolvrix::lib::core::ValueType valueType,
+                                            slang::SourceLocation location) -> wolvrix::lib::core::ValueId {
                 const int64_t maxWidth = std::numeric_limits<int32_t>::max();
                 const int32_t boundedWidth =
                     width > maxWidth ? std::numeric_limits<int32_t>::max()
                                      : static_cast<int32_t>(width);
                 const int32_t normalizedWidth = normalizeWidth(boundedWidth);
-                wolvrix::lib::grh::SymbolId sym =
+                wolvrix::lib::core::SymbolId sym =
                     makeInternalValueSymbol();
-                wolvrix::lib::grh::ValueId result =
+                wolvrix::lib::core::ValueId result =
                     graph_.createValue(sym, normalizedWidth, isSigned, valueType);
-                wolvrix::lib::grh::OperationId op =
-                    createOp(wolvrix::lib::grh::OperationKind::kConstant,
-                             wolvrix::lib::grh::SymbolId::invalid(),
+                wolvrix::lib::core::OperationId op =
+                    createOp(::wolvrix::lib::dialect::grh::op::constant,
+                             wolvrix::lib::core::SymbolId::invalid(),
                              location);
                 graph_.addResult(op, result);
-                if (valueType == wolvrix::lib::grh::ValueType::Real)
+                if (valueType == wolvrix::lib::core::ValueType::Real)
                 {
                     graph_.setAttr(op, "constValue", std::string("0.0"));
                 }
-                else if (valueType == wolvrix::lib::grh::ValueType::String)
+                else if (valueType == wolvrix::lib::core::ValueType::String)
                 {
                     graph_.setAttr(op, "constValue", std::string());
                 }
@@ -22285,7 +22292,7 @@ private:
                     instance.getPortConnection(*port);
                 const slang::ast::Expression* expr =
                     connection ? connection->getExpression() : nullptr;
-                const wolvrix::lib::grh::ValueType portValueType =
+                const wolvrix::lib::core::ValueType portValueType =
                     classifyValueType(port->getType());
 
                 switch (port->direction)
@@ -22366,7 +22373,7 @@ private:
                             break;
                         }
                         ensureConnectionMemoryRead(flatId, expr->sourceRange.start());
-                        wolvrix::lib::grh::ValueId flat = emitExpr(flatId);
+                        wolvrix::lib::core::ValueId flat = emitExpr(flatId);
                         if (!flat.valid())
                         {
                             if (context_.diagnostics)
@@ -22419,7 +22426,7 @@ private:
                             const int64_t width = structLeafFlatWidth(leaves[i], *port);
                             const int64_t low = offsets[i];
                             const int64_t high = low + width - 1;
-                            wolvrix::lib::grh::ValueId slice = wolvrix::lib::grh::ValueId::invalid();
+                            wolvrix::lib::core::ValueId slice = wolvrix::lib::core::ValueId::invalid();
                             if (!haveSegments)
                             {
                                 slice =
@@ -22430,12 +22437,12 @@ private:
                             else
                             {
                                 // MSB-first over the leaf's segments.
-                                std::vector<wolvrix::lib::grh::ValueId> parts;
+                                std::vector<wolvrix::lib::core::ValueId> parts;
                                 parts.reserve(leafSegments[i].size());
                                 for (auto sit = leafSegments[i].rbegin();
                                      sit != leafSegments[i].rend(); ++sit)
                                 {
-                                    wolvrix::lib::grh::ValueId part = makeSliceStatic(
+                                    wolvrix::lib::core::ValueId part = makeSliceStatic(
                                         flat, sit->flatOffset,
                                         sit->flatOffset + sit->width - 1,
                                         expr->sourceRange.start());
@@ -22506,7 +22513,7 @@ private:
                         break;
                     }
                     inputNames.emplace_back(port->name);
-                    wolvrix::lib::grh::ValueId value = emitConnectionExpr(*expr);
+                    wolvrix::lib::core::ValueId value = emitConnectionExpr(*expr);
                     if (!value.valid())
                     {
                         ok = false;
@@ -22516,7 +22523,7 @@ private:
                     // to the port's declared width; do the same explicitly
                     // (packed-array ports connected to narrower drivers, e.g.
                     // IntRegFile's [3:0][5:0] io_readPorts_*_addr, otherwise
-                    // trip the kInstance width check).
+                    // trip the grh.instance width check).
                     if (portWidth > 0 && graph_.getValue(value).width() != portWidth)
                     {
                         value = resizeValueToWidth(value, static_cast<int32_t>(portWidth),
@@ -22561,7 +22568,7 @@ private:
                                 outputNames.emplace_back(leaf.fullName);
                                 const int64_t width =
                                     std::max<int64_t>(1, structLeafFlatWidth(leaf, *port));
-                                wolvrix::lib::grh::SymbolId tempSym =
+                                wolvrix::lib::core::SymbolId tempSym =
                                     makeInternalValueSymbol();
                                 outputResults.push_back(graph_.createValue(
                                     tempSym, width, portSigned, portValueType));
@@ -22585,9 +22592,9 @@ private:
                             const int64_t width =
                                 std::max<int64_t>(1, structLeafFlatWidth(leaf, *port));
                             outputNames.emplace_back(leaf.fullName);
-                            wolvrix::lib::grh::SymbolId tempSym =
+                            wolvrix::lib::core::SymbolId tempSym =
                                 makeInternalValueSymbol();
-                            wolvrix::lib::grh::ValueId tempValue =
+                            wolvrix::lib::core::ValueId tempValue =
                                 graph_.createValue(tempSym, width, portSigned, portValueType);
                             outputResults.push_back(tempValue);
                             instanceSliceWrites_[binding.target.index].push_back(
@@ -22607,9 +22614,9 @@ private:
                         }
                         outputNames.emplace_back(port->name);
                         const int64_t width = portWidth > 0 ? portWidth : 1;
-                        wolvrix::lib::grh::SymbolId tempSym =
+                        wolvrix::lib::core::SymbolId tempSym =
                             makeInternalValueSymbol();
-                        wolvrix::lib::grh::ValueId tempValue =
+                        wolvrix::lib::core::ValueId tempValue =
                             graph_.createValue(tempSym, width, portSigned, portValueType);
                         outputResults.push_back(tempValue);
                         break;
@@ -22640,9 +22647,9 @@ private:
                             ok = false;
                             break;
                         }
-                        wolvrix::lib::grh::SymbolId tempSym =
+                        wolvrix::lib::core::SymbolId tempSym =
                             makeInternalValueSymbol();
-                        wolvrix::lib::grh::ValueId tempValue =
+                        wolvrix::lib::core::ValueId tempValue =
                             graph_.createValue(tempSym, binding.width, portSigned, portValueType);
                         outputResults.push_back(tempValue);
                         instanceXmrWrites_.push_back(
@@ -22661,7 +22668,7 @@ private:
                         ok = false;
                         break;
                     }
-                    wolvrix::lib::grh::ValueId targetValue = valueForSymbol(binding.target);
+                    wolvrix::lib::core::ValueId targetValue = valueForSymbol(binding.target);
                     if (!targetValue.valid())
                     {
                         if (context_.diagnostics)
@@ -22687,9 +22694,9 @@ private:
                         ok = false;
                         break;
                     }
-                    wolvrix::lib::grh::SymbolId tempSym =
+                    wolvrix::lib::core::SymbolId tempSym =
                         makeInternalValueSymbol();
-                    wolvrix::lib::grh::ValueId tempValue =
+                    wolvrix::lib::core::ValueId tempValue =
                         graph_.createValue(tempSym, binding.width, portSigned, portValueType);
                     outputResults.push_back(tempValue);
                     instanceSliceWrites_[binding.target.index].push_back(
@@ -22724,9 +22731,9 @@ private:
                         break;
                     }
                     const auto& binding = *inoutBinding;
-                    wolvrix::lib::grh::ValueId inValue = valueForSymbol(binding.inSymbol);
-                    wolvrix::lib::grh::ValueId outValue = valueForSymbol(binding.outSymbol);
-                    wolvrix::lib::grh::ValueId oeValue = valueForSymbol(binding.oeSymbol);
+                    wolvrix::lib::core::ValueId inValue = valueForSymbol(binding.inSymbol);
+                    wolvrix::lib::core::ValueId outValue = valueForSymbol(binding.outSymbol);
+                    wolvrix::lib::core::ValueId oeValue = valueForSymbol(binding.oeSymbol);
                     if (!inValue.valid() || !outValue.valid() || !oeValue.valid())
                     {
                         if (context_.diagnostics)
@@ -22765,8 +22772,8 @@ private:
                 continue;
             }
 
-            std::vector<wolvrix::lib::grh::ValueId> operands;
-            std::vector<wolvrix::lib::grh::ValueId> results;
+            std::vector<wolvrix::lib::core::ValueId> operands;
+            std::vector<wolvrix::lib::core::ValueId> results;
             operands.reserve(inputOperands.size() + inoutInOperands.size());
             operands.insert(operands.end(), inputOperands.begin(), inputOperands.end());
             operands.insert(operands.end(), inoutInOperands.begin(), inoutInOperands.end());
@@ -22799,11 +22806,11 @@ private:
                 continue;
             }
 
-            wolvrix::lib::grh::OperationKind kind = instanceInfo.isBlackbox
-                                              ? wolvrix::lib::grh::OperationKind::kBlackbox
-                                              : wolvrix::lib::grh::OperationKind::kInstance;
-            wolvrix::lib::grh::OperationId op =
-                createOp(kind, wolvrix::lib::grh::SymbolId::invalid(), instance.location);
+            wolvrix::lib::core::OperationKind kind = instanceInfo.isBlackbox
+                                              ? ::wolvrix::lib::dialect::grh::op::blackbox
+                                              : ::wolvrix::lib::dialect::grh::op::instance;
+            wolvrix::lib::core::OperationId op =
+                createOp(kind, wolvrix::lib::core::SymbolId::invalid(), instance.location);
             for (const auto& operand : operands)
             {
                 graph_.addOperand(op, operand);
@@ -22857,73 +22864,73 @@ private:
         }
     }
 
-    wolvrix::lib::grh::ValueId makeSliceStatic(wolvrix::lib::grh::ValueId base,
+    wolvrix::lib::core::ValueId makeSliceStatic(wolvrix::lib::core::ValueId base,
                                                int64_t low, int64_t high,
                                                slang::SourceLocation location)
     {
         const int64_t width = high - low + 1;
         if (width <= 0)
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
-        wolvrix::lib::grh::OperationId op =
-            createOp(wolvrix::lib::grh::OperationKind::kSliceStatic,
-                     wolvrix::lib::grh::SymbolId::invalid(),
+        wolvrix::lib::core::OperationId op =
+            createOp(::wolvrix::lib::dialect::grh::op::sliceStatic,
+                     wolvrix::lib::core::SymbolId::invalid(),
                      location);
         graph_.addOperand(op, base);
         graph_.setAttr(op, "sliceStart", low);
         graph_.setAttr(op, "sliceEnd", high);
-        wolvrix::lib::grh::SymbolId sym =
+        wolvrix::lib::core::SymbolId sym =
             makeInternalValueSymbol();
-        const wolvrix::lib::grh::ValueType baseType = graph_.getValue(base).type();
-        wolvrix::lib::grh::ValueId result =
+        const wolvrix::lib::core::ValueType baseType = graph_.getValue(base).type();
+        wolvrix::lib::core::ValueId result =
             graph_.createValue(sym, width, false, baseType);
         graph_.addResult(op, result);
         return result;
     }
 
     // MSB-first concat of graph values (parts.front() occupies the top bits).
-    wolvrix::lib::grh::ValueId makeConcat(std::vector<wolvrix::lib::grh::ValueId> parts,
+    wolvrix::lib::core::ValueId makeConcat(std::vector<wolvrix::lib::core::ValueId> parts,
                                           int32_t width, slang::SourceLocation location)
     {
         if (parts.empty() || width <= 0)
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         if (parts.size() == 1)
         {
             return parts.front();
         }
-        wolvrix::lib::grh::OperationId op =
-            createOp(wolvrix::lib::grh::OperationKind::kConcat,
-                     wolvrix::lib::grh::SymbolId::invalid(),
+        wolvrix::lib::core::OperationId op =
+            createOp(::wolvrix::lib::dialect::grh::op::concat,
+                     wolvrix::lib::core::SymbolId::invalid(),
                      location);
         for (const auto& part : parts)
         {
             graph_.addOperand(op, part);
         }
-        wolvrix::lib::grh::SymbolId sym =
+        wolvrix::lib::core::SymbolId sym =
             makeInternalValueSymbol();
-        wolvrix::lib::grh::ValueId result =
+        wolvrix::lib::core::ValueId result =
             graph_.createValue(sym, width, false, graph_.getValue(parts.front()).type());
         graph_.addResult(op, result);
         return result;
     }
 
-    wolvrix::lib::grh::ValueId makeZero(int64_t width, slang::SourceLocation location)
+    wolvrix::lib::core::ValueId makeZero(int64_t width, slang::SourceLocation location)
     {
         if (width <= 0)
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
-        wolvrix::lib::grh::SymbolId sym =
+        wolvrix::lib::core::SymbolId sym =
             makeInternalValueSymbol();
-        wolvrix::lib::grh::ValueId result =
+        wolvrix::lib::core::ValueId result =
             graph_.createValue(sym, static_cast<int32_t>(width), false,
-                               wolvrix::lib::grh::ValueType::Logic);
-        wolvrix::lib::grh::OperationId op =
-            createOp(wolvrix::lib::grh::OperationKind::kConstant,
-                     wolvrix::lib::grh::SymbolId::invalid(),
+                               wolvrix::lib::core::ValueType::Logic);
+        wolvrix::lib::core::OperationId op =
+            createOp(::wolvrix::lib::dialect::grh::op::constant,
+                     wolvrix::lib::core::SymbolId::invalid(),
                      location);
         graph_.addResult(op, result);
         graph_.setAttr(op, "constValue",
@@ -22931,43 +22938,43 @@ private:
         return result;
     }
 
-    wolvrix::lib::grh::ValueId makeReplicate(wolvrix::lib::grh::ValueId value,
+    wolvrix::lib::core::ValueId makeReplicate(wolvrix::lib::core::ValueId value,
                                              int64_t count,
                                              slang::SourceLocation location)
     {
         if (!value.valid() || count <= 0)
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         const int64_t valueWidth = graph_.getValue(value).width();
         if (valueWidth <= 0)
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         const int64_t width = valueWidth * count;
-        wolvrix::lib::grh::OperationId op =
-            createOp(wolvrix::lib::grh::OperationKind::kReplicate,
-                     wolvrix::lib::grh::SymbolId::invalid(),
+        wolvrix::lib::core::OperationId op =
+            createOp(::wolvrix::lib::dialect::grh::op::replicate,
+                     wolvrix::lib::core::SymbolId::invalid(),
                      location);
         graph_.addOperand(op, value);
         graph_.setAttr(op, "rep", count);
-        wolvrix::lib::grh::SymbolId sym =
+        wolvrix::lib::core::SymbolId sym =
             makeInternalValueSymbol();
-        wolvrix::lib::grh::ValueId result =
+        wolvrix::lib::core::ValueId result =
             graph_.createValue(sym, static_cast<int32_t>(width), false,
                                graph_.getValue(value).type());
         graph_.addResult(op, result);
         return result;
     }
 
-    wolvrix::lib::grh::ValueId resizeValueToWidth(wolvrix::lib::grh::ValueId value,
+    wolvrix::lib::core::ValueId resizeValueToWidth(wolvrix::lib::core::ValueId value,
                                                   int64_t targetWidth,
                                                   bool signExtend,
                                                   slang::SourceLocation location)
     {
         if (!value.valid() || targetWidth <= 0)
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         const int64_t sourceWidth = graph_.getValue(value).width();
         if (sourceWidth <= 0 || sourceWidth == targetWidth)
@@ -22983,10 +22990,10 @@ private:
         {
             return value;
         }
-        wolvrix::lib::grh::ValueId padValue = wolvrix::lib::grh::ValueId::invalid();
+        wolvrix::lib::core::ValueId padValue = wolvrix::lib::core::ValueId::invalid();
         if (signExtend && sourceWidth > 0)
         {
-            wolvrix::lib::grh::ValueId signBit =
+            wolvrix::lib::core::ValueId signBit =
                 makeSliceStatic(value, sourceWidth - 1, sourceWidth - 1, location);
             padValue = makeReplicate(signBit, padWidth, location);
         }
@@ -22996,17 +23003,17 @@ private:
         }
         if (!padValue.valid())
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
-        wolvrix::lib::grh::OperationId op =
-            createOp(wolvrix::lib::grh::OperationKind::kConcat,
-                     wolvrix::lib::grh::SymbolId::invalid(),
+        wolvrix::lib::core::OperationId op =
+            createOp(::wolvrix::lib::dialect::grh::op::concat,
+                     wolvrix::lib::core::SymbolId::invalid(),
                      location);
         graph_.addOperand(op, padValue);
         graph_.addOperand(op, value);
-        wolvrix::lib::grh::SymbolId sym =
+        wolvrix::lib::core::SymbolId sym =
             makeInternalValueSymbol();
-        wolvrix::lib::grh::ValueId result =
+        wolvrix::lib::core::ValueId result =
             graph_.createValue(sym, static_cast<int32_t>(targetWidth),
                                signExtend, graph_.getValue(value).type());
         graph_.addResult(op, result);
@@ -23021,14 +23028,14 @@ private:
         }
 
         auto emitAggregateLaneSlice =
-            [&](wolvrix::lib::grh::ValueId value,
+            [&](wolvrix::lib::core::ValueId value,
                 int64_t lane,
                 int64_t laneWidth,
-                wolvrix::lib::grh::ValueType valueType,
-                slang::SourceLocation location) -> wolvrix::lib::grh::ValueId {
+                wolvrix::lib::core::ValueType valueType,
+                slang::SourceLocation location) -> wolvrix::lib::core::ValueId {
             if (!value.valid() || lane < 0 || laneWidth <= 0)
             {
-                return wolvrix::lib::grh::ValueId::invalid();
+                return wolvrix::lib::core::ValueId::invalid();
             }
             const int64_t low = lane * laneWidth;
             const int64_t high = low + laneWidth - 1;
@@ -23037,7 +23044,7 @@ private:
         auto replaceWholePackedAggregateReads =
             [&](PlanSymbolId target,
                 std::vector<InstanceSliceWrite>& writes,
-                wolvrix::lib::grh::ValueId targetValue,
+                wolvrix::lib::core::ValueId targetValue,
                 int64_t targetWidth,
                 slang::SourceLocation location) -> bool {
             if (!target.valid() || writes.size() != 1 || !writes.front().value.valid())
@@ -23065,15 +23072,15 @@ private:
             {
                 return false;
             }
-            // stage-04: the whole-read artifact is a kRegisterReadPort result
-            // (a kConcat from the retired row-concat read is also accepted).
-            const wolvrix::lib::grh::OperationId targetDef =
+            // stage-04: the whole-read artifact is a grh.registerReadPort result
+            // (a grh.concat from the retired row-concat read is also accepted).
+            const wolvrix::lib::core::OperationId targetDef =
                 graph_.getValue(targetValue).definingOp();
             if (!targetDef.valid() ||
                 (graph_.getOperation(targetDef).kind() !=
-                     wolvrix::lib::grh::OperationKind::kConcat &&
+                     ::wolvrix::lib::dialect::grh::op::concat &&
                  graph_.getOperation(targetDef).kind() !=
-                     wolvrix::lib::grh::OperationKind::kRegisterReadPort))
+                     ::wolvrix::lib::dialect::grh::op::registerReadPort))
             {
                 return false;
             }
@@ -23095,14 +23102,14 @@ private:
                 {
                     continue;
                 }
-                wolvrix::lib::grh::ValueId laneValue =
+                wolvrix::lib::core::ValueId laneValue =
                     emitAggregateLaneSlice(write.value, *address, laneWidth,
                                            signal.valueType, location);
                 if (!laneValue.valid())
                 {
                     continue;
                 }
-                graph_.replaceAllUsesWithView(read.value, laneValue);
+                ::wolvrix::lib::dialect::grh::replaceAllUsesWithView(graph_, read.value, laneValue);
                 if (read.expr != kInvalidPlanIndex &&
                     read.expr < static_cast<ExprNodeId>(valueByExpr_.size()))
                 {
@@ -23116,26 +23123,26 @@ private:
                 return false;
             }
 
-            wolvrix::lib::grh::ValueId fullValue =
+            wolvrix::lib::core::ValueId fullValue =
                 resizeValueToWidth(write.value, targetWidth,
                                    graph_.getValue(write.value).isSigned(), location);
             if (fullValue.valid())
             {
                 // shape 即类型：被替换的声明值可能带聚合 shape，而 fullValue
                 // 是扁平计算结果。别名两侧类型必须一致，因此给 fullValue 套一个
-                // 目标类型的 kAssign 视图。
+                // 目标类型的 grh.assign 视图。
                 const std::span<const int64_t> targetShape = graph_.valueShape(targetValue);
                 const std::span<const int64_t> fullShape = graph_.valueShape(fullValue);
                 if (!std::equal(targetShape.begin(), targetShape.end(),
                                 fullShape.begin(), fullShape.end()) &&
                     graph_.valueWidth(targetValue) == graph_.valueWidth(fullValue))
                 {
-                    const wolvrix::lib::grh::ValueId view = graph_.createValue(
+                    const wolvrix::lib::core::ValueId view = graph_.createValue(
                         makeInternalValueSymbol(), graph_.valueWidth(fullValue),
                         graph_.valueSigned(fullValue), graph_.valueType(fullValue), targetShape);
-                    const wolvrix::lib::grh::OperationId viewOp =
-                        createOp(wolvrix::lib::grh::OperationKind::kAssign,
-                                 wolvrix::lib::grh::SymbolId::invalid(), location);
+                    const wolvrix::lib::core::OperationId viewOp =
+                        createOp(::wolvrix::lib::dialect::grh::op::assign,
+                                 wolvrix::lib::core::SymbolId::invalid(), location);
                     graph_.addOperand(viewOp, fullValue);
                     graph_.addResult(viewOp, view);
                     fullValue = view;
@@ -23156,7 +23163,7 @@ private:
             slang::SourceLocation writeLoc = writes.front().location;
             PlanSymbolId target;
             target.index = targetIndex;
-            wolvrix::lib::grh::ValueId targetValue = valueForSymbol(target);
+            wolvrix::lib::core::ValueId targetValue = valueForSymbol(target);
             if (!targetValue.valid())
             {
                 continue;
@@ -23171,7 +23178,7 @@ private:
             {
                 continue;
             }
-            wolvrix::lib::grh::ValueId baseValue = targetValue;
+            wolvrix::lib::core::ValueId baseValue = targetValue;
             int64_t baseWidth = targetWidth;
             bool hasWritebackBase = false;
             for (const auto& entry : writeBack_.entries)
@@ -23181,7 +23188,7 @@ private:
                 {
                     continue;
                 }
-                wolvrix::lib::grh::ValueId mergedBase = emitExpr(entry.nextValue);
+                wolvrix::lib::core::ValueId mergedBase = emitExpr(entry.nextValue);
                 if (mergedBase.valid())
                 {
                     baseValue = mergedBase;
@@ -23226,7 +23233,7 @@ private:
             struct Segment {
                 int64_t low = 0;
                 int64_t high = 0;
-                wolvrix::lib::grh::ValueId value = wolvrix::lib::grh::ValueId::invalid();
+                wolvrix::lib::core::ValueId value = wolvrix::lib::core::ValueId::invalid();
                 bool fromBase = false;
             };
             std::vector<Segment> segments;
@@ -23263,12 +23270,12 @@ private:
                                            baseValue, true});
             }
 
-            std::vector<wolvrix::lib::grh::ValueId> concatOperands;
+            std::vector<wolvrix::lib::core::ValueId> concatOperands;
             concatOperands.reserve(segments.size());
             for (auto it = segments.rbegin(); it != segments.rend(); ++it)
             {
                 const Segment& seg = *it;
-                wolvrix::lib::grh::ValueId segValue = seg.value;
+                wolvrix::lib::core::ValueId segValue = seg.value;
                 const int64_t segWidth = seg.high - seg.low + 1;
                 if (seg.fromBase)
                 {
@@ -23309,29 +23316,29 @@ private:
                 continue;
             }
 
-            wolvrix::lib::grh::ValueId merged = concatOperands.front();
+            wolvrix::lib::core::ValueId merged = concatOperands.front();
             if (concatOperands.size() > 1)
             {
-                wolvrix::lib::grh::OperationId op =
-                    createOp(wolvrix::lib::grh::OperationKind::kConcat,
-                             wolvrix::lib::grh::SymbolId::invalid(),
+                wolvrix::lib::core::OperationId op =
+                    createOp(::wolvrix::lib::dialect::grh::op::concat,
+                             wolvrix::lib::core::SymbolId::invalid(),
                              writeLoc);
                 for (const auto& operand : concatOperands)
                 {
                     graph_.addOperand(op, operand);
                 }
-                wolvrix::lib::grh::SymbolId sym =
+                wolvrix::lib::core::SymbolId sym =
                     makeInternalValueSymbol();
-                wolvrix::lib::grh::ValueId result =
+                wolvrix::lib::core::ValueId result =
                     graph_.createValue(sym, targetWidth, false,
                                        graph_.getValue(targetValue).type());
                 graph_.addResult(op, result);
                 merged = result;
             }
 
-            wolvrix::lib::grh::OperationId assignOp =
-                createOp(wolvrix::lib::grh::OperationKind::kAssign,
-                         wolvrix::lib::grh::SymbolId::invalid(),
+            wolvrix::lib::core::OperationId assignOp =
+                createOp(::wolvrix::lib::dialect::grh::op::assign,
+                         wolvrix::lib::core::SymbolId::invalid(),
                          writeLoc);
             graph_.addOperand(assignOp, merged);
             graph_.addResult(assignOp, targetValue);
@@ -23343,9 +23350,9 @@ private:
             {
                 continue;
             }
-            wolvrix::lib::grh::OperationId op =
-                createOp(wolvrix::lib::grh::OperationKind::kXMRWrite,
-                         wolvrix::lib::grh::SymbolId::invalid(),
+            wolvrix::lib::core::OperationId op =
+                createOp(::wolvrix::lib::dialect::grh::op::xmrWrite,
+                         wolvrix::lib::core::SymbolId::invalid(),
                          write.location);
             graph_.addOperand(op, write.value);
             graph_.setAttr(op, "xmrPath", write.xmrPath);
@@ -23396,26 +23403,26 @@ private:
                     continue;
                 }
             }
-            wolvrix::lib::grh::ValueId data = emitExpr(write.value);
+            wolvrix::lib::core::ValueId data = emitExpr(write.value);
             if (!data.valid())
             {
                 continue;
             }
-            wolvrix::lib::grh::OperationId op =
-                createOp(wolvrix::lib::grh::OperationKind::kXMRWrite,
-                         wolvrix::lib::grh::SymbolId::invalid(),
+            wolvrix::lib::core::OperationId op =
+                createOp(::wolvrix::lib::dialect::grh::op::xmrWrite,
+                         wolvrix::lib::core::SymbolId::invalid(),
                          write.location);
             graph_.addOperand(op, data);
             graph_.setAttr(op, "xmrPath", write.xmrPath);
         }
     }
 
-    wolvrix::lib::grh::ValueId emitConnectionExpr(const slang::ast::Expression& expr)
+    wolvrix::lib::core::ValueId emitConnectionExpr(const slang::ast::Expression& expr)
     {
         ExprNodeId id = connectionLowerer_.lowerExpression(expr);
         if (id == kInvalidPlanIndex)
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         ensureConnectionMemoryRead(id, expr.sourceRange.start());
         return emitExpr(id);
@@ -23448,8 +23455,8 @@ private:
                 break;
             }
             const bool isSliceAddress =
-                node.op == wolvrix::lib::grh::OperationKind::kSliceDynamic ||
-                node.op == wolvrix::lib::grh::OperationKind::kSliceArray;
+                node.op == ::wolvrix::lib::dialect::grh::op::sliceDynamic ||
+                node.op == ::wolvrix::lib::dialect::grh::op::sliceArray;
             if (!isSliceAddress)
             {
                 break;
@@ -23500,7 +23507,7 @@ private:
             {
                 const ExprNode& dataNode = lowering_.values[dataStep.node];
                 if (dataNode.kind == ExprNodeKind::Operation &&
-                    dataNode.op == wolvrix::lib::grh::OperationKind::kSliceDynamic)
+                    dataNode.op == ::wolvrix::lib::dialect::grh::op::sliceDynamic)
                 {
                     return;
                 }
@@ -23537,7 +23544,7 @@ private:
             node.location = location;
             return addExprNode(std::move(node));
         };
-        auto addOp = [&](wolvrix::lib::grh::OperationKind op,
+        auto addOp = [&](wolvrix::lib::core::OperationKind op,
                          std::vector<ExprNodeId> ops) -> ExprNodeId {
             for (ExprNodeId opId : ops)
             {
@@ -23567,24 +23574,24 @@ private:
                     if (dim.left != 0)
                     {
                         ExprNodeId offset = addConst(dim.left);
-                        term = addOp(wolvrix::lib::grh::OperationKind::kSub,
+                        term = addOp(::wolvrix::lib::dialect::grh::op::sub,
                                      {term, offset});
                     }
                 }
                 else
                 {
                     ExprNodeId offset = addConst(dim.left);
-                    term = addOp(wolvrix::lib::grh::OperationKind::kSub,
+                    term = addOp(::wolvrix::lib::dialect::grh::op::sub,
                                  {offset, term});
                 }
             }
             else
             {
-                // Packed dim: kSliceArray steps are already lane-normalized by
-                // the connection lowerer; a kSliceDynamic step is a flattened
+                // Packed dim: grh.sliceArray steps are already lane-normalized by
+                // the connection lowerer; a grh.sliceDynamic step is a flattened
                 // bit select, not an element select.
                 const ExprNode& stepNode = lowering_.values[selectSteps[i].node];
-                if (stepNode.op == wolvrix::lib::grh::OperationKind::kSliceDynamic)
+                if (stepNode.op == ::wolvrix::lib::dialect::grh::op::sliceDynamic)
                 {
                     return;
                 }
@@ -23682,7 +23689,7 @@ private:
 
     void registerExprNode()
     {
-        valueByExpr_.push_back(wolvrix::lib::grh::ValueId::invalid());
+        valueByExpr_.push_back(wolvrix::lib::core::ValueId::invalid());
         memoryReadIndexByExpr_.push_back(kInvalidMemoryReadIndex);
     }
 
@@ -23739,7 +23746,7 @@ private:
                 ExprNodeId offsetId = addSyntheticNode(std::move(offsetNode));
                 ExprNode subNode;
                 subNode.kind = ExprNodeKind::Operation;
-                subNode.op = wolvrix::lib::grh::OperationKind::kSub;
+                subNode.op = ::wolvrix::lib::dialect::grh::op::sub;
                 subNode.operands = {adjustedId, offsetId};
                 subNode.location = location;
                 subNode.widthHint = indexWidthHint;
@@ -23777,7 +23784,7 @@ private:
                                              location);
                 ExprNode mulNode;
                 mulNode.kind = ExprNodeKind::Operation;
-                mulNode.op = wolvrix::lib::grh::OperationKind::kMul;
+                mulNode.op = ::wolvrix::lib::dialect::grh::op::mul;
                 mulNode.operands = {adjustedId, widthId};
                 mulNode.location = location;
                 mulNode.widthHint = mulWidth;
@@ -23803,7 +23810,7 @@ private:
                     ExprNodeId zeroId = addSyntheticNode(std::move(zeroNode));
                     ExprNode sliceNode;
                     sliceNode.kind = ExprNodeKind::Operation;
-                    sliceNode.op = wolvrix::lib::grh::OperationKind::kSliceDynamic;
+                    sliceNode.op = ::wolvrix::lib::dialect::grh::op::sliceDynamic;
                     sliceNode.operands = {adjustedId, zeroId};
                     sliceNode.location = location;
                     sliceNode.widthHint = clampWidth;
@@ -23848,7 +23855,7 @@ private:
                 ExprNodeId highId = addSyntheticNode(std::move(constNode));
                 ExprNode subNode;
                 subNode.kind = ExprNodeKind::Operation;
-                subNode.op = wolvrix::lib::grh::OperationKind::kSub;
+                subNode.op = ::wolvrix::lib::dialect::grh::op::sub;
                 subNode.operands = {highId, index};
                 subNode.location = location;
                 subNode.widthHint = indexWidthHint;
@@ -23866,7 +23873,7 @@ private:
             ExprNodeId lowId = addSyntheticNode(std::move(constNode));
             ExprNode subNode;
             subNode.kind = ExprNodeKind::Operation;
-            subNode.op = wolvrix::lib::grh::OperationKind::kSub;
+            subNode.op = ::wolvrix::lib::dialect::grh::op::sub;
             subNode.operands = {index, lowId};
             subNode.location = location;
             subNode.widthHint = indexWidthHint;
@@ -23915,7 +23922,7 @@ private:
             ExprNodeId widthId = addSyntheticNode(std::move(widthNode));
             ExprNode mulNode;
             mulNode.kind = ExprNodeKind::Operation;
-            mulNode.op = wolvrix::lib::grh::OperationKind::kMul;
+            mulNode.op = ::wolvrix::lib::dialect::grh::op::mul;
             mulNode.operands = {laneIndex, widthId};
             mulNode.location = location;
             mulNode.widthHint = static_cast<int32_t>(mulWidthHint);
@@ -23986,7 +23993,7 @@ private:
             return addSyntheticNode(std::move(node));
         }
 
-        ExprNodeId makeOperationNode(wolvrix::lib::grh::OperationKind op,
+        ExprNodeId makeOperationNode(wolvrix::lib::core::OperationKind op,
                                      std::vector<ExprNodeId> operands, int32_t widthHint,
                                      slang::SourceLocation location)
         {
@@ -24011,14 +24018,14 @@ private:
         ExprNodeId makeSliceDynamicNode(ExprNodeId value, ExprNodeId index, int32_t width,
                                         slang::SourceLocation location)
         {
-            return makeOperationNode(wolvrix::lib::grh::OperationKind::kSliceDynamic,
+            return makeOperationNode(::wolvrix::lib::dialect::grh::op::sliceDynamic,
                                      {value, index}, width, location);
         }
 
         ExprNodeId makeSliceArrayNode(ExprNodeId value, ExprNodeId index, int32_t width,
                                       slang::SourceLocation location)
         {
-            return makeOperationNode(wolvrix::lib::grh::OperationKind::kSliceArray,
+            return makeOperationNode(::wolvrix::lib::dialect::grh::op::sliceArray,
                                      {value, index}, width, location);
         }
 
@@ -24039,9 +24046,9 @@ private:
                 {
                     return false;
                 }
-                if (node.op != wolvrix::lib::grh::OperationKind::kSliceDynamic &&
-                    node.op != wolvrix::lib::grh::OperationKind::kSliceArray &&
-                    node.op != wolvrix::lib::grh::OperationKind::kAssign)
+                if (node.op != ::wolvrix::lib::dialect::grh::op::sliceDynamic &&
+                    node.op != ::wolvrix::lib::dialect::grh::op::sliceArray &&
+                    node.op != ::wolvrix::lib::dialect::grh::op::assign)
                 {
                     return false;
                 }
@@ -24059,14 +24066,14 @@ private:
             {
                 if (low != 0)
                 {
-                    index = makeOperationNode(wolvrix::lib::grh::OperationKind::kSub,
+                    index = makeOperationNode(::wolvrix::lib::dialect::grh::op::sub,
                                               {index, makeConstNode(std::to_string(low), location)},
                                               32, location);
                 }
             }
             else
             {
-                index = makeOperationNode(wolvrix::lib::grh::OperationKind::kSub,
+                index = makeOperationNode(::wolvrix::lib::dialect::grh::op::sub,
                                           {makeConstNode(std::to_string(high), location), index},
                                           32, location);
             }
@@ -24091,7 +24098,7 @@ private:
                     if (dim.left != 0)
                     {
                         normalized = makeOperationNode(
-                            wolvrix::lib::grh::OperationKind::kSub,
+                            ::wolvrix::lib::dialect::grh::op::sub,
                             {normalized, makeConstNode(std::to_string(dim.left), location)},
                             32, location);
                     }
@@ -24099,7 +24106,7 @@ private:
                 else
                 {
                     normalized = makeOperationNode(
-                        wolvrix::lib::grh::OperationKind::kSub,
+                        ::wolvrix::lib::dialect::grh::op::sub,
                         {makeConstNode(std::to_string(dim.left), location), normalized},
                         32, location);
                 }
@@ -24210,7 +24217,7 @@ private:
                 for (std::size_t i = 0; i < lhs.size(); ++i)
                 {
                     const ExprNode& node = state_.lowering_.values[lhs[i]];
-                    out.push_back(makeOperationNode(wolvrix::lib::grh::OperationKind::kMux,
+                    out.push_back(makeOperationNode(::wolvrix::lib::dialect::grh::op::mux,
                                                     {guard, lhs[i], rhs[i]},
                                                     node.widthHint, cond->sourceRange.start()));
                 }
@@ -24418,7 +24425,7 @@ private:
                 else
                 {
                     elements[position] = makeOperationNode(
-                        wolvrix::lib::grh::OperationKind::kConcat, std::move(values), 0,
+                        ::wolvrix::lib::dialect::grh::op::concat, std::move(values), 0,
                         valueExpr.sourceRange.start());
                 }
             };
@@ -24485,7 +24492,7 @@ private:
             {
                 std::reverse(elements.begin(), elements.end());
             }
-            return makeOperationNode(wolvrix::lib::grh::OperationKind::kArrayCreate,
+            return makeOperationNode(::wolvrix::lib::dialect::grh::op::arrayCreate,
                                      std::move(elements), 0, expr.sourceRange.start());
         }
 
@@ -24566,14 +24573,14 @@ private:
                     }
                     parts.push_back(value);
                 }
-                return makeOperationNode(wolvrix::lib::grh::OperationKind::kConcat,
+                return makeOperationNode(::wolvrix::lib::dialect::grh::op::concat,
                                          std::move(parts),
                                          static_cast<int32_t>(std::min<int64_t>(
                                              total > 0 ? total : 1,
                                              std::numeric_limits<int32_t>::max())),
                                          expr.sourceRange.start());
             }
-            return makeOperationNode(wolvrix::lib::grh::OperationKind::kConcat,
+            return makeOperationNode(::wolvrix::lib::dialect::grh::op::concat,
                                      std::move(leaves),
                                      static_cast<int32_t>(std::min<int64_t>(
                                          total > 0 ? total : 1,
@@ -24680,7 +24687,7 @@ private:
                             if (dim.left != 0)
                             {
                                 normalized = makeOperationNode(
-                                    wolvrix::lib::grh::OperationKind::kSub,
+                                    ::wolvrix::lib::dialect::grh::op::sub,
                                     {normalized,
                                      makeConstNode(std::to_string(dim.left),
                                                    expr.sourceRange.start())},
@@ -24690,7 +24697,7 @@ private:
                         else
                         {
                             normalized = makeOperationNode(
-                                wolvrix::lib::grh::OperationKind::kSub,
+                                ::wolvrix::lib::dialect::grh::op::sub,
                                 {makeConstNode(std::to_string(dim.left),
                                                expr.sourceRange.start()),
                                  normalized},
@@ -24963,7 +24970,7 @@ private:
                     }
                     ExprNodeId zeroId = addSyntheticNode(std::move(zeroNode));
                     node.kind = ExprNodeKind::Operation;
-                    node.op = wolvrix::lib::grh::OperationKind::kSub;
+                    node.op = ::wolvrix::lib::dialect::grh::op::sub;
                     node.operands = {zeroId, operand};
                     node.isSigned = signExtend;
                     if (targetWidth > 0)
@@ -25028,7 +25035,7 @@ private:
                     return kInvalidPlanIndex;
                 }
                 node.kind = ExprNodeKind::Operation;
-                node.op = wolvrix::lib::grh::OperationKind::kMux;
+                node.op = ::wolvrix::lib::dialect::grh::op::mux;
                 node.operands = {condId, lhs, rhs};
                 return addNode(expr, std::move(node));
             }
@@ -25050,7 +25057,7 @@ private:
                     operands.push_back(id);
                 }
                 node.kind = ExprNodeKind::Operation;
-                node.op = wolvrix::lib::grh::OperationKind::kConcat;
+                node.op = ::wolvrix::lib::dialect::grh::op::concat;
                 node.operands = std::move(operands);
                 return addNode(expr, std::move(node));
             }
@@ -25063,7 +25070,7 @@ private:
                     return kInvalidPlanIndex;
                 }
                 node.kind = ExprNodeKind::Operation;
-                node.op = wolvrix::lib::grh::OperationKind::kReplicate;
+                node.op = ::wolvrix::lib::dialect::grh::op::replicate;
                 node.operands = {count, concat};
                 return addNode(expr, std::move(node));
             }
@@ -25080,7 +25087,7 @@ private:
                     index = adjustPackedElementLaneIndex(select->value().type, index,
                                                          select->sourceRange.start());
                     node.kind = ExprNodeKind::Operation;
-                    node.op = wolvrix::lib::grh::OperationKind::kSliceArray;
+                    node.op = ::wolvrix::lib::dialect::grh::op::sliceArray;
                     node.operands = {value, index};
                     node.widthHint = *elementWidth;
                     node.sliceWidth = *elementWidth;
@@ -25089,7 +25096,7 @@ private:
                 index = adjustPackedIndex(select->value().type, index,
                                           select->sourceRange.start());
                 node.kind = ExprNodeKind::Operation;
-                node.op = wolvrix::lib::grh::OperationKind::kSliceDynamic;
+                node.op = ::wolvrix::lib::dialect::grh::op::sliceDynamic;
                 node.operands = {value, index};
                 return addNode(expr, std::move(node));
             }
@@ -25131,7 +25138,7 @@ private:
                 auto addSub = [&](ExprNodeId lhs, ExprNodeId rhs) -> ExprNodeId {
                     ExprNode subNode;
                     subNode.kind = ExprNodeKind::Operation;
-                    subNode.op = wolvrix::lib::grh::OperationKind::kSub;
+                    subNode.op = ::wolvrix::lib::dialect::grh::op::sub;
                     subNode.operands = {lhs, rhs};
                     subNode.location = range->sourceRange.start();
                     subNode.widthHint = indexWidth;
@@ -25140,7 +25147,7 @@ private:
                 auto addAdd = [&](ExprNodeId lhs, ExprNodeId rhs) -> ExprNodeId {
                     ExprNode addNodeValue;
                     addNodeValue.kind = ExprNodeKind::Operation;
-                    addNodeValue.op = wolvrix::lib::grh::OperationKind::kAdd;
+                    addNodeValue.op = ::wolvrix::lib::dialect::grh::op::add;
                     addNodeValue.operands = {lhs, rhs};
                     addNodeValue.location = range->sourceRange.start();
                     addNodeValue.widthHint = indexWidth;
@@ -25272,7 +25279,7 @@ private:
                     return kInvalidPlanIndex;
                 }
                 node.kind = ExprNodeKind::Operation;
-                node.op = wolvrix::lib::grh::OperationKind::kSliceDynamic;
+                node.op = ::wolvrix::lib::dialect::grh::op::sliceDynamic;
                 node.operands = {value, indexExpr};
                 return addNode(expr, std::move(node));
             }
@@ -25333,7 +25340,7 @@ private:
             }
             ExprNode node;
             node.kind = ExprNodeKind::Operation;
-            node.op = wolvrix::lib::grh::OperationKind::kSliceDynamic;
+            node.op = ::wolvrix::lib::dialect::grh::op::sliceDynamic;
             node.operands = {value, index};
             node.location = location;
             node.widthHint = width > 0 ? width : 1;
@@ -25386,7 +25393,7 @@ private:
                 ExprNodeId countId = addSyntheticNode(std::move(countNode));
                 ExprNode repNode;
                 repNode.kind = ExprNodeKind::Operation;
-                repNode.op = wolvrix::lib::grh::OperationKind::kReplicate;
+                repNode.op = ::wolvrix::lib::dialect::grh::op::replicate;
                 repNode.operands = {countId, signBit};
                 repNode.location = location;
                 repNode.widthHint = padWidth;
@@ -25407,7 +25414,7 @@ private:
             }
             ExprNode concatNode;
             concatNode.kind = ExprNodeKind::Operation;
-            concatNode.op = wolvrix::lib::grh::OperationKind::kConcat;
+            concatNode.op = ::wolvrix::lib::dialect::grh::op::concat;
             concatNode.operands = {pad, value};
             concatNode.location = location;
             concatNode.widthHint = targetWidth;
@@ -25427,9 +25434,9 @@ private:
         std::unordered_map<const slang::ast::Expression*, ExprNodeId> lowered_;
     };
 
-    wolvrix::lib::grh::ValueId emitConstant(const ExprNode& node)
+    wolvrix::lib::core::ValueId emitConstant(const ExprNode& node)
     {
-        wolvrix::lib::grh::SymbolId symbol = makeConstValueSymbol();
+        wolvrix::lib::core::SymbolId symbol = makeConstValueSymbol();
         int32_t width = node.widthHint;
         if (width <= 0)
         {
@@ -25447,22 +25454,22 @@ private:
             }
         }
         width = normalizeWidth(width);
-        wolvrix::lib::grh::ValueId value =
+        wolvrix::lib::core::ValueId value =
             graph_.createValue(symbol, width, node.isSigned, node.valueType);
-        wolvrix::lib::grh::OperationId op =
-            createOp(wolvrix::lib::grh::OperationKind::kConstant,
-                     wolvrix::lib::grh::SymbolId::invalid(),
+        wolvrix::lib::core::OperationId op =
+            createOp(::wolvrix::lib::dialect::grh::op::constant,
+                     wolvrix::lib::core::SymbolId::invalid(),
                      node.location);
         graph_.addResult(op, value);
         graph_.setAttr(op, "constValue", node.literal);
         return value;
     }
 
-    wolvrix::lib::grh::ValueId emitExpr(ExprNodeId id)
+    wolvrix::lib::core::ValueId emitExpr(ExprNodeId id)
     {
         if (id == kInvalidPlanIndex || id >= lowering_.values.size())
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         if (valueByExpr_[id].valid())
         {
@@ -25478,7 +25485,7 @@ private:
                 context_.diagnostics->error(lowering_.values[id].location,
                                             "Combinational cycle in expression graph");
             }
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
         struct EmitExprInFlightGuard
         {
@@ -25489,7 +25496,7 @@ private:
         EmitExprInFlightGuard inFlightGuard{emitExprInFlight_, id};
         if (memoryReadIndexByExpr_[id] != kInvalidMemoryReadIndex)
         {
-            wolvrix::lib::grh::ValueId value = emitMemoryRead(id);
+            wolvrix::lib::core::ValueId value = emitMemoryRead(id);
             if (value.valid())
             {
                 return value;
@@ -25498,13 +25505,13 @@ private:
         const ExprNode& node = lowering_.values[id];
         if (node.kind == ExprNodeKind::Constant)
         {
-            wolvrix::lib::grh::ValueId value = emitConstant(node);
+            wolvrix::lib::core::ValueId value = emitConstant(node);
             valueByExpr_[id] = value;
             return value;
         }
         if (node.kind == ExprNodeKind::Symbol)
         {
-            wolvrix::lib::grh::ValueId value = valueForSymbol(node.symbol);
+            wolvrix::lib::core::ValueId value = valueForSymbol(node.symbol);
             if (!value.valid() && context_.diagnostics)
             {
                 context_.diagnostics->error(node.location,
@@ -25516,12 +25523,12 @@ private:
         if (node.kind == ExprNodeKind::XmrRead)
         {
             const int32_t width = normalizeWidth(node.widthHint);
-            wolvrix::lib::grh::SymbolId sym = makeInternalValueSymbol();
-            wolvrix::lib::grh::ValueId result =
+            wolvrix::lib::core::SymbolId sym = makeInternalValueSymbol();
+            wolvrix::lib::core::ValueId result =
                 graph_.createValue(sym, width, node.isSigned, node.valueType);
-            wolvrix::lib::grh::OperationId op =
-                createOp(wolvrix::lib::grh::OperationKind::kXMRRead,
-                         wolvrix::lib::grh::SymbolId::invalid(),
+            wolvrix::lib::core::OperationId op =
+                createOp(::wolvrix::lib::dialect::grh::op::xmrRead,
+                         wolvrix::lib::core::SymbolId::invalid(),
                          node.location);
             graph_.addResult(op, result);
             graph_.setAttr(op, "xmrPath", node.xmrPath);
@@ -25530,22 +25537,22 @@ private:
         }
         if (node.kind != ExprNodeKind::Operation)
         {
-            return wolvrix::lib::grh::ValueId::invalid();
+            return wolvrix::lib::core::ValueId::invalid();
         }
 
-        std::vector<wolvrix::lib::grh::ValueId> operands;
+        std::vector<wolvrix::lib::core::ValueId> operands;
         operands.reserve(node.operands.size());
         for (ExprNodeId operandId : node.operands)
         {
-            wolvrix::lib::grh::ValueId operandValue = emitExpr(operandId);
+            wolvrix::lib::core::ValueId operandValue = emitExpr(operandId);
             if (!operandValue.valid())
             {
-                return wolvrix::lib::grh::ValueId::invalid();
+                return wolvrix::lib::core::ValueId::invalid();
             }
             operands.push_back(operandValue);
         }
 
-        if (node.op == wolvrix::lib::grh::OperationKind::kReplicate && operands.size() >= 2)
+        if (node.op == ::wolvrix::lib::dialect::grh::op::replicate && operands.size() >= 2)
         {
             auto count = evalConstInt(plan_, lowering_, node.operands[0]);
             if (!count || *count <= 0)
@@ -25556,15 +25563,15 @@ private:
                         node.location,
                         "Replication count must be constant in graph assembly");
                 }
-                return wolvrix::lib::grh::ValueId::invalid();
+                return wolvrix::lib::core::ValueId::invalid();
             }
-            wolvrix::lib::grh::OperationId op =
-                createOp(wolvrix::lib::grh::OperationKind::kReplicate,
-                         wolvrix::lib::grh::SymbolId::invalid(),
+            wolvrix::lib::core::OperationId op =
+                createOp(::wolvrix::lib::dialect::grh::op::replicate,
+                         wolvrix::lib::core::SymbolId::invalid(),
                          node.location);
             graph_.addOperand(op, operands[1]);
             graph_.setAttr(op, "rep", static_cast<int64_t>(*count));
-            wolvrix::lib::grh::SymbolId sym =
+            wolvrix::lib::core::SymbolId sym =
                 makeInternalValueSymbol();
             const int64_t operandWidth = graph_.valueWidth(operands[1]);
             const int64_t maxWidth = std::numeric_limits<int32_t>::max();
@@ -25576,29 +25583,29 @@ private:
                         node.location,
                         "Replication result width is invalid or exceeds the GRH limit");
                 }
-                return wolvrix::lib::grh::ValueId::invalid();
+                return wolvrix::lib::core::ValueId::invalid();
             }
             const int32_t width = static_cast<int32_t>(*count * operandWidth);
-            wolvrix::lib::grh::ValueId result =
+            wolvrix::lib::core::ValueId result =
                 graph_.createValue(sym, width, false, node.valueType);
             graph_.addResult(op, result);
             valueByExpr_[id] = result;
             return result;
         }
 
-        if (node.op == wolvrix::lib::grh::OperationKind::kSliceDynamic && operands.size() >= 2)
+        if (node.op == ::wolvrix::lib::dialect::grh::op::sliceDynamic && operands.size() >= 2)
         {
             const int32_t width = normalizeWidth(node.widthHint);
             std::optional<int64_t> staticOffset =
                 evalConstInt(plan_, lowering_, node.operands[1]);
             if (width > 0)
             {
-                const wolvrix::lib::grh::Value offsetValue = graph_.getValue(operands[1]);
-                const wolvrix::lib::grh::OperationId defOpId = offsetValue.definingOp();
+                const wolvrix::lib::core::Value offsetValue = graph_.getValue(operands[1]);
+                const wolvrix::lib::core::OperationId defOpId = offsetValue.definingOp();
                 if (!staticOffset && defOpId.valid())
                 {
-                    const wolvrix::lib::grh::Operation defOp = graph_.getOperation(defOpId);
-                    if (defOp.kind() == wolvrix::lib::grh::OperationKind::kConstant)
+                    const wolvrix::lib::core::Operation defOp = graph_.getOperation(defOpId);
+                    if (defOp.kind() == ::wolvrix::lib::dialect::grh::op::constant)
                     {
                         if (auto literal = defOp.attr("constValue"))
                         {
@@ -25632,7 +25639,7 @@ private:
                 const int64_t end = start + static_cast<int64_t>(width) - 1;
                 if (baseWidth <= 0 || (end >= start && end < baseWidth))
                 {
-                    wolvrix::lib::grh::ValueId result =
+                    wolvrix::lib::core::ValueId result =
                         createStaticSliceValue(operands[0], start, end,
                                                false, node.valueType, node.location);
                     if (result.valid())
@@ -25643,32 +25650,32 @@ private:
                 }
             }
 
-            wolvrix::lib::grh::OperationId op =
-                createOp(wolvrix::lib::grh::OperationKind::kSliceDynamic,
-                         wolvrix::lib::grh::SymbolId::invalid(),
+            wolvrix::lib::core::OperationId op =
+                createOp(::wolvrix::lib::dialect::grh::op::sliceDynamic,
+                         wolvrix::lib::core::SymbolId::invalid(),
                          node.location);
             graph_.addOperand(op, operands[0]);
             graph_.addOperand(op, operands[1]);
             graph_.setAttr(op, "sliceWidth", static_cast<int64_t>(width));
-            wolvrix::lib::grh::SymbolId sym =
+            wolvrix::lib::core::SymbolId sym =
                 makeInternalValueSymbol();
-            wolvrix::lib::grh::ValueId result =
+            wolvrix::lib::core::ValueId result =
                 graph_.createValue(sym, width, false, node.valueType);
             graph_.addResult(op, result);
             valueByExpr_[id] = result;
             return result;
         }
 
-        if (node.op == wolvrix::lib::grh::OperationKind::kSliceArray && operands.size() >= 2)
+        if (node.op == ::wolvrix::lib::dialect::grh::op::sliceArray && operands.size() >= 2)
         {
-            // stage-02/04: kSliceArray carries no sliceWidth attr; geometry
+            // stage-02/04: grh.sliceArray carries no sliceWidth attr; geometry
             // comes from the base value's shape. 1..k index operands select
             // along the leading shape dims; fewer than rank indices yields
             // the sub-array baseShape[k:]. Bases without a shape keep the
             // stage-02 1-D bridge backfill (e.g. temps of non-array exprs).
             const int32_t width = normalizeWidth(node.sliceWidth > 0 ? node.sliceWidth
                                                                      : node.widthHint);
-            wolvrix::lib::grh::ValueId baseValue = operands[0];
+            wolvrix::lib::core::ValueId baseValue = operands[0];
             const int64_t baseWidth = graph_.getValue(baseValue).width();
             std::span<const int64_t> baseShape = graph_.valueShape(baseValue);
             if (baseShape.empty())
@@ -25677,15 +25684,15 @@ private:
                 {
                     const std::array<int64_t, 1> bridgeShape{baseWidth / width};
                     // shape 创建即定型：不原地回填扁平 base，改用一个带 shape 的
-                    // kAssign 视图作为 kSliceArray 的 base。
-                    const wolvrix::lib::grh::SymbolId viewSym = makeInternalValueSymbol();
-                    wolvrix::lib::grh::ValueId view = graph_.createValue(
+                    // grh.assign 视图作为 grh.sliceArray 的 base。
+                    const wolvrix::lib::core::SymbolId viewSym = makeInternalValueSymbol();
+                    wolvrix::lib::core::ValueId view = graph_.createValue(
                         viewSym, static_cast<int32_t>(baseWidth),
                         graph_.valueSigned(baseValue), graph_.valueType(baseValue),
                         std::span<const int64_t>(bridgeShape.data(), bridgeShape.size()));
-                    const wolvrix::lib::grh::OperationId viewOp =
-                        createOp(wolvrix::lib::grh::OperationKind::kAssign,
-                                 wolvrix::lib::grh::SymbolId::invalid(), node.location);
+                    const wolvrix::lib::core::OperationId viewOp =
+                        createOp(::wolvrix::lib::dialect::grh::op::assign,
+                                 wolvrix::lib::core::SymbolId::invalid(), node.location);
                     graph_.addOperand(viewOp, baseValue);
                     graph_.addResult(viewOp, view);
                     baseValue = view;
@@ -25695,7 +25702,7 @@ private:
                 {
                     context_.diagnostics->error(
                         node.location,
-                        "kSliceArray base width " + std::to_string(baseWidth) +
+                        "grh.sliceArray base width " + std::to_string(baseWidth) +
                             " is not divisible by element width " + std::to_string(width));
                 }
             }
@@ -25705,10 +25712,10 @@ private:
                 if (context_.diagnostics)
                 {
                     context_.diagnostics->error(
-                        node.location, "kSliceArray index count exceeds base shape rank");
+                        node.location, "grh.sliceArray index count exceeds base shape rank");
                 }
-                valueByExpr_[id] = wolvrix::lib::grh::ValueId::invalid();
-                return wolvrix::lib::grh::ValueId::invalid();
+                valueByExpr_[id] = wolvrix::lib::core::ValueId::invalid();
+                return wolvrix::lib::core::ValueId::invalid();
             }
             // Flat width of the selected element/sub-array.
             int64_t subWidth = baseWidth;
@@ -25721,21 +25728,21 @@ private:
                 }
             }
 
-            wolvrix::lib::grh::OperationId op =
-                createOp(wolvrix::lib::grh::OperationKind::kSliceArray,
-                         wolvrix::lib::grh::SymbolId::invalid(),
+            wolvrix::lib::core::OperationId op =
+                createOp(::wolvrix::lib::dialect::grh::op::sliceArray,
+                         wolvrix::lib::core::SymbolId::invalid(),
                          node.location);
             graph_.addOperand(op, baseValue);
             for (std::size_t i = 0; i < indexCount; ++i)
             {
                 graph_.addOperand(op, operands[1 + i]);
             }
-            wolvrix::lib::grh::SymbolId sym =
+            wolvrix::lib::core::SymbolId sym =
                 makeInternalValueSymbol();
             const std::span<const int64_t> resultShape =
                 baseShape.size() > indexCount ? baseShape.subspan(indexCount)
                                               : std::span<const int64_t>{};
-            wolvrix::lib::grh::ValueId result =
+            wolvrix::lib::core::ValueId result =
                 graph_.createValue(sym, static_cast<int32_t>(subWidth > 0 ? subWidth : width),
                                    false, node.valueType, resultShape);
             graph_.addResult(op, result);
@@ -25743,39 +25750,39 @@ private:
             return result;
         }
 
-        if (node.op == wolvrix::lib::grh::OperationKind::kArrayCreate)
+        if (node.op == ::wolvrix::lib::dialect::grh::op::arrayCreate)
         {
-            wolvrix::lib::grh::ValueId result;
+            wolvrix::lib::core::ValueId result;
             try {
                 if (node.arrayElementType) for (auto& value : operands) {
                     const auto& type = *node.arrayElementType;
                     if (graph_.valueLogicalType(value) == type) continue;
                     if (graph_.valueWidth(value) != type.width || graph_.valueType(value) != type.kind)
                         throw std::invalid_argument("Array constructor element width/type differs from its source type");
-                    const auto alias = createOp(wolvrix::lib::grh::OperationKind::kAssign,
-                        wolvrix::lib::grh::SymbolId::invalid(), node.location);
+                    const auto alias = createOp(::wolvrix::lib::dialect::grh::op::assign,
+                        wolvrix::lib::core::SymbolId::invalid(), node.location);
                     const auto normalized = graph_.createValue(makeInternalValueSymbol(), type);
                     graph_.addOperand(alias, value); graph_.addResult(alias, normalized);
                     value = normalized;
                 }
-                result = graph_.createArray(operands);
+                result = ::wolvrix::lib::dialect::grh::createArray(graph_, operands);
             }
             catch (const std::invalid_argument& error) {
                 if (context_.diagnostics) context_.diagnostics->error(node.location, error.what());
-                valueByExpr_[id] = wolvrix::lib::grh::ValueId::invalid();
-                return wolvrix::lib::grh::ValueId::invalid();
+                valueByExpr_[id] = wolvrix::lib::core::ValueId::invalid();
+                return wolvrix::lib::core::ValueId::invalid();
             }
             maybeSetOpSrcLoc(graph_.valueDef(result), node.location);
             valueByExpr_[id] = result;
             return result;
         }
-        wolvrix::lib::grh::OperationId op =
-            createOp(node.op, wolvrix::lib::grh::SymbolId::invalid(), node.location);
+        wolvrix::lib::core::OperationId op =
+            createOp(node.op, wolvrix::lib::core::SymbolId::invalid(), node.location);
         for (const auto& operand : operands)
         {
             graph_.addOperand(op, operand);
         }
-        if (node.op == wolvrix::lib::grh::OperationKind::kSystemFunction)
+        if (node.op == ::wolvrix::lib::dialect::grh::op::systemFunction)
         {
             if (!node.systemName.empty())
             {
@@ -25789,10 +25796,10 @@ private:
             graph_.setAttr(op, "hasTiming", node.hasTiming);
         }
 
-        wolvrix::lib::grh::SymbolId sym =
+        wolvrix::lib::core::SymbolId sym =
             makeInternalValueSymbol();
         int32_t width = node.widthHint;
-        if (node.op == wolvrix::lib::grh::OperationKind::kConcat)
+        if (node.op == ::wolvrix::lib::dialect::grh::op::concat)
         {
             // stage-07: a concat's result width is always the operand width
             // sum -- the plan-stage widthHint is advisory and has repeatedly
@@ -25810,22 +25817,22 @@ private:
         {
             switch (node.op)
             {
-            case wolvrix::lib::grh::OperationKind::kLogicAnd:
-            case wolvrix::lib::grh::OperationKind::kLogicOr:
-            case wolvrix::lib::grh::OperationKind::kLogicNot:
-            case wolvrix::lib::grh::OperationKind::kEq:
-            case wolvrix::lib::grh::OperationKind::kNe:
-            case wolvrix::lib::grh::OperationKind::kCaseEq:
-            case wolvrix::lib::grh::OperationKind::kCaseNe:
-            case wolvrix::lib::grh::OperationKind::kWildcardEq:
-            case wolvrix::lib::grh::OperationKind::kWildcardNe:
-            case wolvrix::lib::grh::OperationKind::kLt:
-            case wolvrix::lib::grh::OperationKind::kLe:
-            case wolvrix::lib::grh::OperationKind::kGt:
-            case wolvrix::lib::grh::OperationKind::kGe:
+            case ::wolvrix::lib::dialect::grh::op::logicAnd:
+            case ::wolvrix::lib::dialect::grh::op::logicOr:
+            case ::wolvrix::lib::dialect::grh::op::logicNot:
+            case ::wolvrix::lib::dialect::grh::op::eq:
+            case ::wolvrix::lib::dialect::grh::op::ne:
+            case ::wolvrix::lib::dialect::grh::op::caseEq:
+            case ::wolvrix::lib::dialect::grh::op::caseNe:
+            case ::wolvrix::lib::dialect::grh::op::wildcardEq:
+            case ::wolvrix::lib::dialect::grh::op::wildcardNe:
+            case ::wolvrix::lib::dialect::grh::op::lt:
+            case ::wolvrix::lib::dialect::grh::op::le:
+            case ::wolvrix::lib::dialect::grh::op::gt:
+            case ::wolvrix::lib::dialect::grh::op::ge:
                 width = 1;
                 break;
-            case wolvrix::lib::grh::OperationKind::kMux:
+            case ::wolvrix::lib::dialect::grh::op::mux:
                 if (operands.size() > 1)
                 {
                     width = graph_.getValue(operands[1]).width();
@@ -25840,7 +25847,7 @@ private:
             }
         }
         width = normalizeWidth(width);
-        wolvrix::lib::grh::ValueId result =
+        wolvrix::lib::core::ValueId result =
             graph_.createValue(sym, width, node.isSigned, node.valueType);
         graph_.addResult(op, result);
         valueByExpr_[id] = result;
@@ -25882,14 +25889,14 @@ private:
             return std::to_string(normalized) + "'b" + bits;
         };
         auto makeMaskValue = [&](int32_t width, int64_t low, int64_t span,
-                                 slang::SourceLocation location) -> wolvrix::lib::grh::ValueId {
-            wolvrix::lib::grh::SymbolId sym = makeInternalValueSymbol();
+                                 slang::SourceLocation location) -> wolvrix::lib::core::ValueId {
+            wolvrix::lib::core::SymbolId sym = makeInternalValueSymbol();
             const int32_t normalized = normalizeWidth(width);
-            wolvrix::lib::grh::ValueId value =
-                graph_.createValue(sym, normalized, false, wolvrix::lib::grh::ValueType::Logic);
-            wolvrix::lib::grh::OperationId op =
-                createOp(wolvrix::lib::grh::OperationKind::kConstant,
-                         wolvrix::lib::grh::SymbolId::invalid(),
+            wolvrix::lib::core::ValueId value =
+                graph_.createValue(sym, normalized, false, wolvrix::lib::core::ValueType::Logic);
+            wolvrix::lib::core::OperationId op =
+                createOp(::wolvrix::lib::dialect::grh::op::constant,
+                         wolvrix::lib::core::SymbolId::invalid(),
                          location);
             graph_.addResult(op, value);
             graph_.setAttr(op, "constValue", makeMaskLiteral(normalized, low, span));
@@ -25909,7 +25916,7 @@ private:
 
             if (entry.domain == ControlDomain::Combinational)
             {
-                wolvrix::lib::grh::ValueId targetValue = valueForSymbol(entry.target);
+                wolvrix::lib::core::ValueId targetValue = valueForSymbol(entry.target);
                 if (!targetValue.valid())
                 {
                     if (context_.diagnostics)
@@ -25919,14 +25926,14 @@ private:
                     }
                     continue;
                 }
-                wolvrix::lib::grh::ValueId nextValue = emitExpr(entry.nextValue);
+                wolvrix::lib::core::ValueId nextValue = emitExpr(entry.nextValue);
                 if (!nextValue.valid())
                 {
                     continue;
                 }
-                wolvrix::lib::grh::OperationId op =
-                    createOp(wolvrix::lib::grh::OperationKind::kAssign,
-                             wolvrix::lib::grh::SymbolId::invalid(),
+                wolvrix::lib::core::OperationId op =
+                    createOp(::wolvrix::lib::dialect::grh::op::assign,
+                             wolvrix::lib::core::SymbolId::invalid(),
                              entry.location);
                 graph_.addOperand(op, nextValue);
                 graph_.addResult(op, targetValue);
@@ -25945,8 +25952,8 @@ private:
                 continue;
             }
 
-            wolvrix::lib::grh::ValueId updateCond = emitExpr(entry.updateCond);
-            wolvrix::lib::grh::ValueId nextValue = emitExpr(entry.nextValue);
+            wolvrix::lib::core::ValueId updateCond = emitExpr(entry.updateCond);
+            wolvrix::lib::core::ValueId nextValue = emitExpr(entry.nextValue);
             if (!updateCond.valid() || !nextValue.valid())
             {
                 continue;
@@ -25962,7 +25969,7 @@ private:
                 continue;
             }
 
-            wolvrix::lib::grh::ValueId targetValue = valueForSymbol(entry.target);
+            wolvrix::lib::core::ValueId targetValue = valueForSymbol(entry.target);
             if (!targetValue.valid())
             {
                 if (context_.diagnostics)
@@ -25983,8 +25990,8 @@ private:
                 maskSpan = entry.sliceWidth;
             }
             // stage-03: the register write family splits whole writes
-            // (kRegisterWritePort, no mask operand) from masked writes
-            // (kRegisterWriteMaskPort); latch writes keep the built-in mask.
+            // (grh.registerWritePort, no mask operand) from masked writes
+            // (grh.registerWriteMaskPort); latch writes keep the built-in mask.
             const bool wholeWrite = maskLow == 0 && maskSpan == targetWidth;
             // stage-07: the register write family contract requires nextValue
             // at exactly the register width (grh.verify); resize against the
@@ -26000,7 +26007,7 @@ private:
                     continue;
                 }
             }
-            wolvrix::lib::grh::ValueId maskValue;
+            wolvrix::lib::core::ValueId maskValue;
             if (!wholeWrite || !isSequential)
             {
                 maskValue = makeMaskValue(targetWidth, maskLow, maskSpan, entry.location);
@@ -26017,10 +26024,10 @@ private:
                 {
                     continue;
                 }
-                wolvrix::lib::grh::SymbolId opSym = makeInternalOpSymbol();
-                wolvrix::lib::grh::OperationId op =
-                    createOp(wholeWrite ? wolvrix::lib::grh::OperationKind::kRegisterWritePort
-                                        : wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort,
+                wolvrix::lib::core::SymbolId opSym = makeInternalOpSymbol();
+                wolvrix::lib::core::OperationId op =
+                    createOp(wholeWrite ? ::wolvrix::lib::dialect::grh::op::registerWritePort
+                                        : ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort,
                              opSym, entry.location);
                 graph_.addOperand(op, updateCond);
                 graph_.addOperand(op, nextValue);
@@ -26030,7 +26037,7 @@ private:
                 }
                 for (ExprNodeId evtId : entry.eventOperands)
                 {
-                    wolvrix::lib::grh::ValueId evt = emitExpr(evtId);
+                    wolvrix::lib::core::ValueId evt = emitExpr(evtId);
                     if (!evt.valid())
                     {
                         continue;
@@ -26045,7 +26052,7 @@ private:
                 }
                 graph_.setAttr(op, "eventEdge", std::move(edges));
                 graph_.setAttr(op, "regSymbol", std::string(regName));
-                graph_.assignWriterOrder(op, regName);
+                writerOrder_.assign(graph_, op, regName);
                 continue;
             }
 
@@ -26054,33 +26061,34 @@ private:
             {
                 continue;
             }
-            wolvrix::lib::grh::SymbolId opSym = makeInternalOpSymbol();
-            wolvrix::lib::grh::OperationId op =
-                createOp(wolvrix::lib::grh::OperationKind::kLatchWritePort,
+            wolvrix::lib::core::SymbolId opSym = makeInternalOpSymbol();
+            wolvrix::lib::core::OperationId op =
+                createOp(::wolvrix::lib::dialect::grh::op::latchWritePort,
                          opSym, entry.location);
             graph_.addOperand(op, updateCond);
             graph_.addOperand(op, nextValue);
             graph_.addOperand(op, maskValue);
             graph_.setAttr(op, "latchSymbol", std::string(latchName));
-            graph_.assignWriterOrder(op, latchName);
+            writerOrder_.assign(graph_, op, latchName);
         }
     }
 
     ConvertContext& context_;
     GraphAssembler& assembler_;
-    wolvrix::lib::grh::Graph& graph_;
+    wolvrix::lib::core::Graph& graph_;
+    wolvrix::lib::dialect::grh::WriterOrder writerOrder_;
     const ModulePlan& plan_;
     LoweringPlan& lowering_;
     const WriteBackPlan& writeBack_;
     const slang::SourceManager* sourceManager_ = nullptr;
-    std::vector<wolvrix::lib::grh::SymbolId> symbolIds_;
-    std::vector<wolvrix::lib::grh::ValueId> valueBySymbol_;
-    std::vector<wolvrix::lib::grh::ValueId> valueByExpr_;
+    std::vector<wolvrix::lib::core::SymbolId> symbolIds_;
+    std::vector<wolvrix::lib::core::ValueId> valueBySymbol_;
+    std::vector<wolvrix::lib::core::ValueId> valueByExpr_;
     std::unordered_set<ExprNodeId> emitExprInFlight_;
-    std::vector<wolvrix::lib::grh::OperationId> memoryOpBySymbol_;
+    std::vector<wolvrix::lib::core::OperationId> memoryOpBySymbol_;
     std::vector<std::string> memorySymbolName_;
     std::vector<StorageKind> storageBySymbol_;
-    std::vector<wolvrix::lib::grh::OperationId> storageOpBySymbol_;
+    std::vector<wolvrix::lib::core::OperationId> storageOpBySymbol_;
     std::vector<slang::SourceLocation> storageLocation_;
     std::vector<int32_t> memoryReadIndexByExpr_;
     ConnectionExprLowerer connectionLowerer_;
@@ -26093,37 +26101,37 @@ private:
         std::vector<EventEdge> eventEdges;
         std::vector<ExprNodeId> eventOperands;
         ExprNodeId expr = kInvalidPlanIndex;
-        wolvrix::lib::grh::ValueId value = wolvrix::lib::grh::ValueId::invalid();
+        wolvrix::lib::core::ValueId value = wolvrix::lib::core::ValueId::invalid();
     };
     std::vector<EmittedMemoryRead> emittedMemoryReads_;
     std::unordered_map<uint64_t, std::vector<std::size_t>> emittedReadBuckets_;
     struct InstanceXmrWrite {
         std::string xmrPath;
-        wolvrix::lib::grh::ValueId value = wolvrix::lib::grh::ValueId::invalid();
+        wolvrix::lib::core::ValueId value = wolvrix::lib::core::ValueId::invalid();
         slang::SourceLocation location{};
     };
     struct InstanceSliceWrite {
         PlanSymbolId target;
         int64_t low = 0;
         int64_t width = 0;
-        wolvrix::lib::grh::ValueId value = wolvrix::lib::grh::ValueId::invalid();
+        wolvrix::lib::core::ValueId value = wolvrix::lib::core::ValueId::invalid();
         slang::SourceLocation location{};
         bool explicitSlice = false;
     };
     std::vector<InstanceXmrWrite> instanceXmrWrites_;
     std::unordered_map<uint32_t, std::vector<InstanceSliceWrite>> instanceSliceWrites_;
     std::unordered_set<uint32_t> instanceMergedTargets_;
-    wolvrix::lib::grh::SymbolId makeInternalOpSymbol()
+    wolvrix::lib::core::SymbolId makeInternalOpSymbol()
     {
         return graph_.makeInternalOpSym();
     }
 
-    wolvrix::lib::grh::SymbolId makeInternalValueSymbol()
+    wolvrix::lib::core::SymbolId makeInternalValueSymbol()
     {
         return graph_.makeInternalValSym();
     }
 
-    wolvrix::lib::grh::SymbolId makeConstValueSymbol()
+    wolvrix::lib::core::SymbolId makeConstValueSymbol()
     {
         return graph_.makeInternalValSym();
     }
@@ -26133,7 +26141,7 @@ namespace {
 
 std::string normalizeGraphIdent(std::string_view text, std::string_view fallback)
 {
-    std::string out = wolvrix::lib::grh::Graph::normalizeComponent(text);
+    std::string out = wolvrix::lib::core::Graph::normalizeComponent(text);
     if (out.empty())
     {
         out = std::string(fallback);
@@ -26260,7 +26268,7 @@ const std::string& GraphAssembler::resolveGraphName(const PlanKey& key,
     return inserted->second;
 }
 
-wolvrix::lib::grh::Graph& GraphAssembler::build(const PlanKey& key, const ModulePlan& plan,
+wolvrix::lib::core::Graph& GraphAssembler::build(const PlanKey& key, const ModulePlan& plan,
                                       LoweringPlan& lowering, const WriteBackPlan& writeBack)
 {
     std::string moduleName;
@@ -26269,7 +26277,7 @@ wolvrix::lib::grh::Graph& GraphAssembler::build(const PlanKey& key, const Module
         moduleName = std::string(plan.symbolTable.text(plan.moduleSymbol));
     }
     const std::string& finalSymbol = resolveGraphName(key, moduleName);
-    wolvrix::lib::grh::Graph* graph = nullptr;
+    wolvrix::lib::core::Graph* graph = nullptr;
     if (designMutex_)
     {
         std::lock_guard<std::mutex> lock(*designMutex_);
@@ -26348,7 +26356,7 @@ void markInstanceReady(ConvertContext& context, const PlanKey& key)
     }
 }
 
-void runSlangPrebind(const slang::ast::RootSymbol& root, Logger* logger, bool timingEnabled)
+void runSlangPrebind(const slang::ast::RootSymbol& root, core::Logger* logger, bool timingEnabled)
 {
     logPassStart(logger, timingEnabled, "pass0-slang-prebind", {});
     const auto prebindStart = ConvertClock::now();
@@ -26734,7 +26742,7 @@ void runPlanQueueParallel(PlanTaskQueue& queue, std::size_t threadCount,
     }
 }
 
-void finalizeTopGraphs(wolvrix::lib::grh::Design& design, GraphAssembler& graphAssembler,
+void finalizeTopGraphs(wolvrix::lib::core::Design& design, GraphAssembler& graphAssembler,
                        const TopGraphInfo& info, ConvertContext& context,
                        std::mutex& designMutex)
 {
@@ -26746,7 +26754,7 @@ void finalizeTopGraphs(wolvrix::lib::grh::Design& design, GraphAssembler& graphA
             moduleName = nameIt->second;
         }
         const std::string& graphName = graphAssembler.resolveGraphName(topKey, moduleName);
-        wolvrix::lib::grh::Graph* graph = design.findGraph(graphName);
+        wolvrix::lib::core::Graph* graph = design.findGraph(graphName);
         if (!graph)
         {
             if (context.diagnostics)
@@ -26772,7 +26780,7 @@ void finalizeTopGraphs(wolvrix::lib::grh::Design& design, GraphAssembler& graphA
             {
                 continue;
             }
-            const wolvrix::lib::grh::Graph* existing = design.findGraph(alias);
+            const wolvrix::lib::core::Graph* existing = design.findGraph(alias);
             if (existing && existing->symbol() != graph->symbol())
             {
                 if (context.diagnostics)
@@ -26801,9 +26809,9 @@ ConvertDriver::ConvertDriver(ConvertOptions options)
     }
 }
 
-wolvrix::lib::grh::Design ConvertDriver::convert(const slang::ast::RootSymbol& root)
+wolvrix::lib::core::Design ConvertDriver::convert(const slang::ast::RootSymbol& root)
 {
-    wolvrix::lib::grh::Design design;
+    wolvrix::lib::core::Design design;
 
     planCache_.clear();
     planQueue_.reset();

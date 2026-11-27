@@ -1,4 +1,4 @@
-#include "core/toposort.hpp"
+#include "core/detail/toposort.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-using namespace wolvrix::lib::toposort;
+using namespace wolvrix::lib::core::detail;
 
 namespace
 {

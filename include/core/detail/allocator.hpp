@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace wolvrix::lib::allocator {
+namespace wolvrix::lib::core::detail {
 
 struct Configuration {
     bool mimalloc;
@@ -25,4 +25,4 @@ struct Statistics {
 // merge their counters before a complete process snapshot can be taken.
 Statistics statistics() noexcept;
 
-} // namespace wolvrix::lib::allocator
+} // namespace wolvrix::lib::core::detail

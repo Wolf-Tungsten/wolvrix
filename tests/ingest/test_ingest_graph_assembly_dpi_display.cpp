@@ -1,4 +1,5 @@
 #include "ingest/sv.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -64,7 +65,7 @@ std::unique_ptr<CompilationBundle> compileInput(const std::filesystem::path& sou
     return bundle;
 }
 
-std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation& op, std::string_view key) {
+std::optional<std::string> getAttrString(const wolvrix::lib::core::Operation& op, std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
         return std::nullopt;
@@ -75,7 +76,7 @@ std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation& op,
     return std::nullopt;
 }
 
-std::optional<bool> getAttrBool(const wolvrix::lib::grh::Operation& op, std::string_view key) {
+std::optional<bool> getAttrBool(const wolvrix::lib::core::Operation& op, std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
         return std::nullopt;
@@ -86,7 +87,7 @@ std::optional<bool> getAttrBool(const wolvrix::lib::grh::Operation& op, std::str
     return std::nullopt;
 }
 
-std::optional<int64_t> getAttrInt(const wolvrix::lib::grh::Operation& op, std::string_view key) {
+std::optional<int64_t> getAttrInt(const wolvrix::lib::core::Operation& op, std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
         return std::nullopt;
@@ -97,7 +98,7 @@ std::optional<int64_t> getAttrInt(const wolvrix::lib::grh::Operation& op, std::s
     return std::nullopt;
 }
 
-std::optional<std::vector<std::string>> getAttrStrings(const wolvrix::lib::grh::Operation& op,
+std::optional<std::vector<std::string>> getAttrStrings(const wolvrix::lib::core::Operation& op,
                                                        std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
@@ -109,7 +110,7 @@ std::optional<std::vector<std::string>> getAttrStrings(const wolvrix::lib::grh::
     return std::nullopt;
 }
 
-std::optional<std::vector<int64_t>> getAttrInts(const wolvrix::lib::grh::Operation& op,
+std::optional<std::vector<int64_t>> getAttrInts(const wolvrix::lib::core::Operation& op,
                                                 std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
@@ -121,7 +122,7 @@ std::optional<std::vector<int64_t>> getAttrInts(const wolvrix::lib::grh::Operati
     return std::nullopt;
 }
 
-std::optional<std::vector<bool>> getAttrBools(const wolvrix::lib::grh::Operation& op, std::string_view key) {
+std::optional<std::vector<bool>> getAttrBools(const wolvrix::lib::core::Operation& op, std::string_view key) {
     auto attr = op.attr(key);
     if (!attr) {
         return std::nullopt;
@@ -132,17 +133,17 @@ std::optional<std::vector<bool>> getAttrBools(const wolvrix::lib::grh::Operation
     return std::nullopt;
 }
 
-std::optional<std::string> getConstLiteral(const wolvrix::lib::grh::Graph& graph, wolvrix::lib::grh::ValueId valueId) {
+std::optional<std::string> getConstLiteral(const wolvrix::lib::core::Graph& graph, wolvrix::lib::core::ValueId valueId) {
     if (!valueId.valid()) {
         return std::nullopt;
     }
-    const wolvrix::lib::grh::Value value = graph.getValue(valueId);
-    const wolvrix::lib::grh::OperationId defOpId = value.definingOp();
+    const wolvrix::lib::core::Value value = graph.getValue(valueId);
+    const wolvrix::lib::core::OperationId defOpId = value.definingOp();
     if (!defOpId.valid()) {
         return std::nullopt;
     }
-    const wolvrix::lib::grh::Operation defOp = graph.getOperation(defOpId);
-    if (defOp.kind() != wolvrix::lib::grh::OperationKind::kConstant) {
+    const wolvrix::lib::core::Operation defOp = graph.getOperation(defOpId);
+    if (defOp.kind() != ::wolvrix::lib::dialect::grh::op::constant) {
         return std::nullopt;
     }
     return getAttrString(defOp, "constValue");
@@ -155,7 +156,7 @@ int testGraphAssemblyDpiDisplay(const std::filesystem::path& sourcePath) {
     }
 
     wolvrix::lib::ingest::ConvertDriver driver;
-    wolvrix::lib::grh::Design design = driver.convert(bundle->compilation->getRoot());
+    wolvrix::lib::core::Design design = driver.convert(bundle->compilation->getRoot());
 
     if (design.topGraphs().size() != 1) {
         return fail("Expected exactly one top graph");
@@ -164,20 +165,20 @@ int testGraphAssemblyDpiDisplay(const std::filesystem::path& sourcePath) {
         return fail("Unexpected top graph name");
     }
 
-    const wolvrix::lib::grh::Graph* graph = design.findGraph("graph_assembly_dpi_display");
+    const wolvrix::lib::core::Graph* graph = design.findGraph("graph_assembly_dpi_display");
     if (!graph) {
         return fail("Missing graph_assembly_dpi_display graph");
     }
 
-    wolvrix::lib::grh::OperationId displayOpId = wolvrix::lib::grh::OperationId::invalid();
-    wolvrix::lib::grh::OperationId errorDisplayOpId = wolvrix::lib::grh::OperationId::invalid();
-    std::unordered_map<std::string, wolvrix::lib::grh::OperationId> importOps;
-    std::unordered_map<std::string, wolvrix::lib::grh::OperationId> callOps;
+    wolvrix::lib::core::OperationId displayOpId = wolvrix::lib::core::OperationId::invalid();
+    wolvrix::lib::core::OperationId errorDisplayOpId = wolvrix::lib::core::OperationId::invalid();
+    std::unordered_map<std::string, wolvrix::lib::core::OperationId> importOps;
+    std::unordered_map<std::string, wolvrix::lib::core::OperationId> callOps;
 
-    for (wolvrix::lib::grh::OperationId opId : graph->operations()) {
-        wolvrix::lib::grh::Operation op = graph->getOperation(opId);
+    for (wolvrix::lib::core::OperationId opId : graph->operations()) {
+        wolvrix::lib::core::Operation op = graph->getOperation(opId);
         switch (op.kind()) {
-        case wolvrix::lib::grh::OperationKind::kSystemTask:
+        case ::wolvrix::lib::dialect::grh::op::systemTask:
             if (auto name = getAttrString(op, "name")) {
                 if (*name == "display") {
                     displayOpId = opId;
@@ -186,10 +187,10 @@ int testGraphAssemblyDpiDisplay(const std::filesystem::path& sourcePath) {
                 }
             }
             break;
-        case wolvrix::lib::grh::OperationKind::kDpicImport:
+        case ::wolvrix::lib::dialect::grh::op::dpicImport:
             importOps.emplace(std::string(op.symbolText()), opId);
             break;
-        case wolvrix::lib::grh::OperationKind::kDpicCall: {
+        case ::wolvrix::lib::dialect::grh::op::dpicCall: {
             auto target = getAttrString(op, "targetImportSymbol");
             if (target) {
                 callOps.emplace(*target, opId);
@@ -202,33 +203,33 @@ int testGraphAssemblyDpiDisplay(const std::filesystem::path& sourcePath) {
     }
 
     if (!displayOpId.valid()) {
-        return fail("Missing kSystemTask display op");
+        return fail("Missing grh.systemTask display op");
     }
     if (!errorDisplayOpId.valid()) {
-        return fail("Missing kSystemTask error op");
+        return fail("Missing grh.systemTask error op");
     }
 
-    const wolvrix::lib::grh::Operation displayOp = graph->getOperation(displayOpId);
+    const wolvrix::lib::core::Operation displayOp = graph->getOperation(displayOpId);
     auto displayEdges = getAttrStrings(displayOp, "eventEdge");
     if (!displayEdges || displayEdges->size() != 1 || (*displayEdges)[0] != "posedge") {
-        return fail("kSystemTask display missing eventEdge");
+        return fail("grh.systemTask display missing eventEdge");
     }
     const auto displayOperands = displayOp.operands();
     if (displayOperands.size() != 4) {
-        return fail("kSystemTask display operand count mismatch");
+        return fail("grh.systemTask display operand count mismatch");
     }
     auto displayFormat = getConstLiteral(*graph, displayOperands[1]);
     if (!displayFormat || (*displayFormat != "a=%0d" && *displayFormat != "\"a=%0d\"")) {
-        return fail("kSystemTask display format literal mismatch");
+        return fail("grh.systemTask display format literal mismatch");
     }
     if (graph->getValue(displayOperands[2]).symbolText() != "a") {
-        return fail("kSystemTask display arg operand mismatch");
+        return fail("grh.systemTask display arg operand mismatch");
     }
     if (graph->getValue(displayOperands[3]).symbolText() != "clk") {
-        return fail("kSystemTask display event operand mismatch");
+        return fail("grh.systemTask display event operand mismatch");
     }
 
-    const wolvrix::lib::grh::Operation errorOp = graph->getOperation(errorDisplayOpId);
+    const wolvrix::lib::core::Operation errorOp = graph->getOperation(errorDisplayOpId);
     auto errorEdges = getAttrStrings(errorOp, "eventEdge");
     if (!errorEdges || errorEdges->size() != 1 || (*errorEdges)[0] != "posedge") {
         return fail("error system task missing eventEdge");
@@ -254,7 +255,7 @@ int testGraphAssemblyDpiDisplay(const std::filesystem::path& sourcePath) {
         return fail("Missing dpi_add import op");
     }
 
-    const wolvrix::lib::grh::Operation captureImport = graph->getOperation(itCaptureImport->second);
+    const wolvrix::lib::core::Operation captureImport = graph->getOperation(itCaptureImport->second);
     auto capDirs = getAttrStrings(captureImport, "argsDirection");
     auto capWidths = getAttrInts(captureImport, "argsWidth");
     auto capNames = getAttrStrings(captureImport, "argsName");
@@ -279,7 +280,7 @@ int testGraphAssemblyDpiDisplay(const std::filesystem::path& sourcePath) {
         return fail("dpi_capture hasReturn mismatch");
     }
 
-    const wolvrix::lib::grh::Operation addImport = graph->getOperation(itAddImport->second);
+    const wolvrix::lib::core::Operation addImport = graph->getOperation(itAddImport->second);
     auto addDirs = getAttrStrings(addImport, "argsDirection");
     auto addWidths = getAttrInts(addImport, "argsWidth");
     auto addNames = getAttrStrings(addImport, "argsName");
@@ -315,7 +316,7 @@ int testGraphAssemblyDpiDisplay(const std::filesystem::path& sourcePath) {
         return fail("Missing dpi_add call op");
     }
 
-    const wolvrix::lib::grh::Operation captureCall = graph->getOperation(itCaptureCall->second);
+    const wolvrix::lib::core::Operation captureCall = graph->getOperation(itCaptureCall->second);
     auto capCallEdges = getAttrStrings(captureCall, "eventEdge");
     auto capCallIn = getAttrStrings(captureCall, "inArgName");
     auto capCallOut = getAttrStrings(captureCall, "outArgName");
@@ -351,7 +352,7 @@ int testGraphAssemblyDpiDisplay(const std::filesystem::path& sourcePath) {
         return fail("dpi_capture call result mismatch");
     }
 
-    const wolvrix::lib::grh::Operation addCall = graph->getOperation(itAddCall->second);
+    const wolvrix::lib::core::Operation addCall = graph->getOperation(itAddCall->second);
     auto addCallEdges = getAttrStrings(addCall, "eventEdge");
     auto addCallIn = getAttrStrings(addCall, "inArgName");
     auto addCallOut = getAttrStrings(addCall, "outArgName");

@@ -1,7 +1,7 @@
 #ifndef WOLVRIX_TRANSFORM_NODE_EVOLUTION_HPP
 #define WOLVRIX_TRANSFORM_NODE_EVOLUTION_HPP
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -19,7 +19,7 @@ namespace wolvrix::lib::transform
     public:
         // A public pass scope defers its connection commit until finish();
         // legacy Node evidence still records each reasoned transaction.
-        SemanticNodeEvolution(grh::Graph& graph, const std::string& path,
+        SemanticNodeEvolution(core::Graph& graph, const std::string& path,
                               const std::string& pass, const std::string& inputSha256 = {},
                               bool publicPassScope = false);
         ~SemanticNodeEvolution();
@@ -27,9 +27,9 @@ namespace wolvrix::lib::transform
         SemanticNodeEvolution& operator=(const SemanticNodeEvolution&) = delete;
         bool enabled() const noexcept { return static_cast<bool>(impl_); }
         void begin(std::string reason);
-        void touch(grh::SemanticId id);
-        void touchOperation(grh::OperationId operation, bool forcePublicTouch = true);
-        void lineage(grh::SemanticId before, grh::SemanticId after,
+        void touch(core::SemanticId id);
+        void touchOperation(core::OperationId operation, bool forcePublicTouch = true);
+        void lineage(core::SemanticId before, core::SemanticId after,
                      std::span<const int64_t> coordinates = {});
         void commit();
         // The caller restores the actual IR and membership before aborting.
@@ -40,10 +40,10 @@ namespace wolvrix::lib::transform
         struct Impl;
         void abortPublicPass() noexcept;
         std::unique_ptr<Impl> impl_;
-        grh::Graph* graph_ = nullptr;
+        core::Graph* graph_ = nullptr;
         std::string pass_;
         bool publicPassScope_ = false;
-        grh::SemanticExchangeObserver* publicPassObserver_ = nullptr;
+        core::SemanticExchangeObserver* publicPassObserver_ = nullptr;
     };
 
     // Optional native evidence. The recorder does not infer rewrite reasons.
@@ -67,21 +67,21 @@ namespace wolvrix::lib::transform
             int64_t offset = 0, width = 0, element = -1;
         };
 
-        GraphEvolutionTrace(grh::Graph &graph, const std::string &path, const std::string &pass,
+        GraphEvolutionTrace(core::Graph &graph, const std::string &path, const std::string &pass,
                             const std::string &inputSha256 = {}, bool sourceEndpointsOnly = false);
         ~GraphEvolutionTrace();
         GraphEvolutionTrace(const GraphEvolutionTrace &) = delete;
         GraphEvolutionTrace &operator=(const GraphEvolutionTrace &) = delete;
 
-        static Ref ref(grh::OperationId operation) noexcept;
-        static Ref ref(grh::ValueId value) noexcept;
-        static Ref graphRef(const grh::Graph &graph) noexcept;
+        static Ref ref(core::OperationId operation) noexcept;
+        static Ref ref(core::ValueId value) noexcept;
+        static Ref graphRef(const core::Graph &graph) noexcept;
         bool enabled() const noexcept { return static_cast<bool>(impl_); }
         void step(std::string action, std::string reason, std::vector<Ref> before,
                   std::vector<Ref> after);
         void step(std::string action, std::string reason, std::vector<Ref> before,
                   std::vector<Ref> after, Geometry geometry);
-        void retain(grh::OperationId operation, std::string reason);
+        void retain(core::OperationId operation, std::string reason);
         void finish();
 
     private:

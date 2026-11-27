@@ -131,7 +131,7 @@ against actual publication calls. Each site's comparison/copy/synchronization
 retains its operation origin; the combined flush is owner bookkeeping.
 
 General right-hand sides can use a typed literal for a direct scalar Logic
-`kConstant` up to 64 bits. This does not look through assigns or held samples.
+`grh.constant` up to 64 bits. This does not look through assigns or held samples.
 The defining operation, its counter, boundary copy, role synchronization and
 activity publication remain at the original site. Cross-owner substitution
 requires an earlier nonsink whose constant precedes every potentially throwing
@@ -423,7 +423,7 @@ budget; this only changes the artifact size check, not generated C++ contents.
 
 ## Types, arrays and external ABI
 
-Scalar TwoState Logic `kMux` and `kPrioritySelect` results up to 64 bits use
+Scalar TwoState Logic `grh.mux` and `kPrioritySelect` results up to 64 bits use
 `numeric_select(condition, yes, no)`. Both data arguments are passed by value
 after the existing sign extension, truncation and width cleanup. The helper
 returns `__builtin_unpredictable(condition) ? yes : no`, allowing a conditional

@@ -1,5 +1,7 @@
-#include "core/allocator.hpp"
-#include "core/grh.hpp"
+#include "core/detail/allocator.hpp"
+#include "core/detail/graph_profile.hpp"
+#include "dialect/grh/ops.hpp"
+#include "core/wolvrix.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,8 +22,8 @@
 
 namespace {
 
-using namespace wolvrix::lib::grh;
-using Statistics = wolvrix::lib::allocator::Statistics;
+using namespace wolvrix::lib::core;
+using Statistics = wolvrix::lib::core::detail::Statistics;
 
 constexpr double nearZeroThreshold = 0.01;
 constexpr std::size_t nearZeroMinimumOperations = 1048576;
@@ -61,7 +63,7 @@ void require(bool condition, const char* message) {
 }
 
 Statistics snapshot() {
-    const Statistics value = wolvrix::lib::allocator::statistics();
+    const Statistics value = wolvrix::lib::core::detail::statistics();
     require(value.enabled, "bundled mimalloc MI_STAT=1 statistics are required");
     require(value.liveThreads == 0, "allocator snapshot has a live worker thread");
     require(value.allocations == value.normalAllocations + value.hugeAllocations,
@@ -159,7 +161,7 @@ struct Inputs {
 
     Inputs() : graph(design.createGraph("payload-input")) {
         value = graph.createValue(32, false, ValueType::Logic, payloadShape);
-        operation = graph.createOperation(OperationKind::kConstant);
+        operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant);
         graph.addResult(operation, value);
         graph.setAttr(operation, "bool", true);
         graph.setAttr(operation, "int", int64_t{7});
@@ -204,9 +206,9 @@ ValueId createValue(Graph& graph, bool named, bool payload, std::size_t index) {
 }
 
 OperationId createOperation(Graph& graph, bool named, std::size_t index) {
-    if (!named) return graph.createOperation(OperationKind::kAssign);
+    if (!named) return graph.createOperation(::wolvrix::lib::dialect::grh::op::assign);
     std::array<char, 128> buffer;
-    return graph.createOperation(OperationKind::kAssign,
+    return graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                  graph.internSymbol(longName(buffer, true, index)));
 }
 
@@ -292,7 +294,7 @@ void verify(const Graph& graph, std::size_t count, std::string_view workload,
         const OperationId op = operations[index];
         const auto operands = graph.opOperands(op);
         const auto results = graph.opResults(op);
-        require(graph.opKind(op) == OperationKind::kAssign && operands.size() == 1 &&
+        require(graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::assign && operands.size() == 1 &&
                     operands[0] == values[index] && results.size() == 1 &&
                     results[0] == values[index + 1], "result chain mismatch");
         require(graph.valueDef(values[index + 1]) == op &&
@@ -400,7 +402,7 @@ void measurement(std::ostream& output, const Measurement& value) {
 
 void report(std::ostream& output, const Options& configuration,
             const std::array<Measurement, 2>& control, const std::vector<Result>& results) {
-    const auto allocator = wolvrix::lib::allocator::configuration();
+    const auto allocator = wolvrix::lib::core::detail::configuration();
     output << std::setprecision(12)
            << "{\n  \"schema\":\"wolvrix.grh-allocation-bench.v1\",\n"
            << "  \"scope\":\"native Graph construction/clone/import allocation events only; "
@@ -457,8 +459,8 @@ int main(int argc, char** argv) {
                          "[--output results.json]\n";
             return 0;
         }
-        setGraphProfileEnabled(false);
-        require(wolvrix::lib::allocator::configuration().mimalloc,
+        ::wolvrix::lib::core::detail::setGraphProfileEnabled(false);
+        require(wolvrix::lib::core::detail::configuration().mimalloc,
                 "native mimalloc allocator is required");
         const auto control = controls();
         const Inputs inputs;

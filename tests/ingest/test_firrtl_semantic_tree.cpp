@@ -1,4 +1,5 @@
 #include "firrtl_test_fixture.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/load.hpp"
 #include "core/store.hpp"
 #include "transform/hier_flatten.hpp"
@@ -9,44 +10,44 @@
 namespace {
 using namespace firrtl_test;
 
-grh::SemanticId nodeAt(const grh::Graph& graph, const std::vector<std::string>& path) {
+::wolvrix::lib::core::SemanticId nodeAt(const ::wolvrix::lib::core::Graph& graph, const std::vector<std::string>& path) {
     const auto* tree = graph.semanticTree();
     require(tree, "missing SemanticTree");
-    grh::SemanticId found = 0;
+    ::wolvrix::lib::core::SemanticId found = 0;
     for (const auto id : tree->nodeIds()) {
         if (tree->path(id) != path) continue;
         require(!found, "duplicate semantic Node path");
         found = id;
     }
-    require(found, "missing semantic Node: " + grh::SemanticTree::qualifiedName(path));
+    require(found, "missing semantic Node: " + ::wolvrix::lib::core::SemanticTree::qualifiedName(path));
     return found;
 }
 
-grh::SemanticId flatNode(const grh::Graph& graph, const std::vector<std::string>& path) {
+::wolvrix::lib::core::SemanticId flatNode(const ::wolvrix::lib::core::Graph& graph, const std::vector<std::string>& path) {
     const auto* tree = graph.semanticTree();
-    const auto qualified = grh::SemanticTree::qualifiedName(path);
+    const auto qualified = ::wolvrix::lib::core::SemanticTree::qualifiedName(path);
     for (const auto id : tree->nodeIds())
         if (tree->node(id).parent == tree->root() && tree->name(id) == qualified) return id;
     throw std::runtime_error("missing flattened semantic Node: " + qualified);
 }
 
-bool owns(const grh::Graph& graph, grh::OperationId operation, grh::SemanticId node) {
+bool owns(const ::wolvrix::lib::core::Graph& graph, ::wolvrix::lib::core::OperationId operation, ::wolvrix::lib::core::SemanticId node) {
     const auto ids = graph.opSemanticIds(operation);
     return std::find(ids.begin(), ids.end(), node) != ids.end();
 }
 
-std::size_t membersOfKind(const grh::Graph& graph, grh::SemanticId node, grh::OperationKind kind) {
+std::size_t membersOfKind(const ::wolvrix::lib::core::Graph& graph, ::wolvrix::lib::core::SemanticId node, ::wolvrix::lib::core::OperationKind kind) {
     const auto members = graph.semanticNodeOperations(node);
     return std::count_if(members.begin(), members.end(), [&](const auto op) { return graph.opKind(op) == kind; });
 }
 
-void requireCovered(const grh::Graph& graph) {
+void requireCovered(const ::wolvrix::lib::core::Graph& graph) {
     const auto* tree = graph.semanticTree();
     require(tree, "semantic coverage requires a SemanticTree");
     const auto errors = graph.validateSemanticTree();
     require(errors.empty(), errors.empty() ? "" : errors.front());
     require(graph.semanticBindings().empty(), "FIRRTL still creates the retired binding schema");
-    std::unordered_set<grh::OperationId, grh::OperationIdHash> covered;
+    std::unordered_set<::wolvrix::lib::core::OperationId, ::wolvrix::lib::core::OperationIdHash> covered;
     for (const auto id : tree->nodeIds()) {
         require(tree->pathContains(tree->node(id).parent), "Node parent is not a Path");
         for (const auto op : graph.semanticNodeOperations(id)) {
@@ -59,22 +60,22 @@ void requireCovered(const grh::Graph& graph) {
         }
     }
     for (const auto op : graph.operations())
-        require(covered.contains(op), "unowned FIRRTL op: " + std::string(grh::toString(graph.opKind(op))));
+        require(covered.contains(op), "unowned FIRRTL op: " + std::string(::wolvrix::lib::core::toString(graph.opKind(op))));
 }
 
-grh::Design roundtrip(const grh::Design& design) {
-    wolvrix::lib::store::StoreOptions options;
-    options.jsonMode = wolvrix::lib::store::JsonPrintMode::PrettyCompact;
-    const auto json = wolvrix::lib::store::StoreJson().storeToString(design, options);
+::wolvrix::lib::core::Design roundtrip(const ::wolvrix::lib::core::Design& design) {
+    wolvrix::lib::core::StoreOptions options;
+    options.jsonMode = wolvrix::lib::core::JsonPrintMode::PrettyCompact;
+    const auto json = wolvrix::lib::core::StoreJson().storeToString(design, options);
     require(json.has_value(), "failed to store SemanticTree checkpoint");
-    auto restored = wolvrix::lib::load::LoadJson().load(*json);
-    const auto second = wolvrix::lib::store::StoreJson().storeToString(restored, options);
+    auto restored = wolvrix::lib::core::LoadJson().load(*json);
+    const auto second = wolvrix::lib::core::StoreJson().storeToString(restored, options);
     require(second && *second == *json, "SemanticTree checkpoint is not byte-stable");
     for (const auto& [name, graph] : restored.graphs()) requireCovered(*graph);
     return restored;
 }
 
-grh::Design fixture(std::string_view name, std::string_view source) {
+::wolvrix::lib::core::Design fixture(std::string_view name, std::string_view source) {
     const auto path = artifact("firrtl-semantic-tree") / (std::string(name) + ".fir");
     std::ofstream(path) << source;
     auto result = firrtl_test::design(path);
@@ -114,11 +115,11 @@ circuit top :
     }
     const auto n = nodeAt(top, {"top", "n"});
     const auto alias = nodeAt(top, {"top", "alias"});
-    require(membersOfKind(top, n, grh::OperationKind::kAdd) == 1 &&
-            membersOfKind(top, n, grh::OperationKind::kConstant) >= 2,
+    require(membersOfKind(top, n, ::wolvrix::lib::dialect::grh::op::add) == 1 &&
+            membersOfKind(top, n, ::wolvrix::lib::dialect::grh::op::constant) >= 2,
             "named expression Node does not own its actual expression implementation");
     require(top.semanticNodeOperations(alias).size() == 1 &&
-            membersOfKind(top, alias, grh::OperationKind::kAssign) == 1,
+            membersOfKind(top, alias, ::wolvrix::lib::dialect::grh::op::assign) == 1,
             "alias Node swallowed its named input's operations");
     roundtrip(design);
 }
@@ -163,12 +164,12 @@ circuit top :
     require(current != next && tree->node(current).parent == tree->node(next).parent,
             "state current/next are not distinct leaf Nodes");
     require(top.semanticNodeOperations(current).size() == 2 &&
-            membersOfKind(top, current, grh::OperationKind::kRegister) == 1 &&
-            membersOfKind(top, current, grh::OperationKind::kRegisterReadPort) == 1,
+            membersOfKind(top, current, ::wolvrix::lib::dialect::grh::op::registerDecl) == 1 &&
+            membersOfKind(top, current, ::wolvrix::lib::dialect::grh::op::registerReadPort) == 1,
             "current-state Node does not own exactly the actual declaration/read");
-    require(membersOfKind(top, next, grh::OperationKind::kRegisterWritePort) == 3,
+    require(membersOfKind(top, next, ::wolvrix::lib::dialect::grh::op::registerWritePort) == 3,
             "next-state Node omits an ordinary/reset ordered writer");
-    require(membersOfKind(top, arrayNext, grh::OperationKind::kRegisterWriteArrayPort) == 1,
+    require(membersOfKind(top, arrayNext, ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort) == 1,
             "array next-state Node omits the indexed writer");
     for (const auto& name : {"idle", "idleArray"}) {
         const auto heldCurrent = nodeAt(top, {"top", name});
@@ -180,25 +181,25 @@ circuit top :
                 "writer-free next Node does not anchor the actual current value hold boundary");
     }
     for (const auto op : top.semanticNodeOperations(next)) {
-        if (top.opKind(op) != grh::OperationKind::kRegisterWritePort) continue;
+        if (top.opKind(op) != ::wolvrix::lib::dialect::grh::op::registerWritePort) continue;
         require(!owns(top, op, current) && top.opOperands(op).size() == 4 &&
                 top.getOperation(op).attr("writerOrder") && top.getOperation(op).attr("eventEdge"),
                 "next-state membership lost actual enable/data/clock/reset/order context");
     }
     std::size_t shared = 0, effects = 0;
     for (const auto op : top.operations()) {
-        if (top.opKind(op) == grh::OperationKind::kMux && owns(top, op, y) && owns(top, op, z)) {
+        if (top.opKind(op) == ::wolvrix::lib::dialect::grh::op::mux && owns(top, op, y) && owns(top, op, z)) {
             ++shared;
             require(owns(top, op, next), "cached nested guard lost a later next-state consumer");
         }
-        if (top.opKind(op) != grh::OperationKind::kSystemTask) continue;
+        if (top.opKind(op) != ::wolvrix::lib::dialect::grh::op::systemTask) continue;
         ++effects;
         const auto ids = top.opSemanticIds(op);
         require(ids.size() == 1 && tree->name(ids.front()).starts_with("effect@"),
                 "effect task is not a member of its ordinary named leaf");
     }
     require(shared >= 2 && effects == 2, "guard sharing or effect Nodes are missing");
-    require(membersOfKind(top, nodeAt(top, {"top", "guard_2"}), grh::OperationKind::kAnd) == 1,
+    require(membersOfKind(top, nodeAt(top, {"top", "guard_2"}), ::wolvrix::lib::dialect::grh::op::bitAnd) == 1,
             "generated guards replaced a legal named computation");
     for (const auto id : tree->nodeIds())
         require(!tree->name(id).starts_with("when@"), "pure control occurrence became a redundant Node");
@@ -231,16 +232,16 @@ circuit top :
 )FIR");
     const auto& top = *design.findGraph("top");
     const auto storage = nodeAt(top, {"top", "mem", "$storage"});
-    require(membersOfKind(top, storage, grh::OperationKind::kRegister) == 1 &&
+    require(membersOfKind(top, storage, ::wolvrix::lib::dialect::grh::op::registerDecl) == 1 &&
             top.semanticNodeAnchors(storage).empty(), "memory storage does not directly own its actual state op");
     const auto empty = nodeAt(top, {"top", "emptyMemory", "$storage"});
     require(top.semanticNodeOperations(empty).empty(), "empty memory acquired fabricated storage");
     const auto address = nodeAt(top, {"top", "r$ADDR0"});
     const auto addressNext = nodeAt(top, {"top", "r$ADDR0$NEXT"});
-    require(membersOfKind(top, address, grh::OperationKind::kRegister) == 1 &&
-            membersOfKind(top, address, grh::OperationKind::kRegisterReadPort) == 1 &&
+    require(membersOfKind(top, address, ::wolvrix::lib::dialect::grh::op::registerDecl) == 1 &&
+            membersOfKind(top, address, ::wolvrix::lib::dialect::grh::op::registerReadPort) == 1 &&
             top.semanticNodeAnchors(address).size() == 1 &&
-            membersOfKind(top, addressNext, grh::OperationKind::kRegisterWritePort) == 1,
+            membersOfKind(top, addressNext, ::wolvrix::lib::dialect::grh::op::registerWritePort) == 1,
             "read-address pipeline current/next do not own their actual state implementation");
     const auto restored = roundtrip(design);
     for (const bool globalPlan : {false, true}) {
@@ -256,9 +257,9 @@ circuit top :
             const auto current = flatNode(flat, portPath);
             portPath.back() += "$NEXT";
             const auto next = flatNode(flat, portPath);
-            require(membersOfKind(flat, current, grh::OperationKind::kRegister) == 1 &&
-                    membersOfKind(flat, current, grh::OperationKind::kRegisterReadPort) == 1 &&
-                    membersOfKind(flat, next, grh::OperationKind::kRegisterWritePort) == 1,
+            require(membersOfKind(flat, current, ::wolvrix::lib::dialect::grh::op::registerDecl) == 1 &&
+                    membersOfKind(flat, current, ::wolvrix::lib::dialect::grh::op::registerReadPort) == 1 &&
+                    membersOfKind(flat, next, ::wolvrix::lib::dialect::grh::op::registerWritePort) == 1,
                     "flattened read address current/next names lost state members");
             const auto boundary = flat.semanticBoundaryUsesForNode(current);
             require(std::any_of(boundary.begin(), boundary.end(), [next](const auto& use) {
@@ -290,8 +291,8 @@ circuit top :
     connect y, p.a
 )FIR");
     const auto& graph = *aggregate.findGraph("top");
-    require(membersOfKind(graph, nodeAt(graph, {"top", "m", "$storage", "a"}), grh::OperationKind::kRegister) == 1 &&
-            membersOfKind(graph, nodeAt(graph, {"top", "m", "$storage", "b"}), grh::OperationKind::kRegister) == 1,
+    require(membersOfKind(graph, nodeAt(graph, {"top", "m", "$storage", "a"}), ::wolvrix::lib::dialect::grh::op::registerDecl) == 1 &&
+            membersOfKind(graph, nodeAt(graph, {"top", "m", "$storage", "b"}), ::wolvrix::lib::dialect::grh::op::registerDecl) == 1,
             "aggregate storage field Nodes are missing");
     const auto a = nodeAt(graph, {"top", "p", "a"}), b = nodeAt(graph, {"top", "p", "b"});
     require(std::any_of(graph.operations().begin(), graph.operations().end(), [&](const auto op) {
@@ -317,8 +318,8 @@ circuit top :
     const auto scalarStorage = nodeAt(scalarGraph, {"top", "queue", "data"});
     const auto scalarNext = nodeAt(scalarGraph, {"top", "queue", "data$NEXT"});
     nodeAt(scalarGraph, {"top", "w", "empty"});
-    require(membersOfKind(scalarGraph, scalarStorage, grh::OperationKind::kRegister) == 1 &&
-            membersOfKind(scalarGraph, scalarNext, grh::OperationKind::kRegisterWriteMaskPort) == 1,
+    require(membersOfKind(scalarGraph, scalarStorage, ::wolvrix::lib::dialect::grh::op::registerDecl) == 1 &&
+            membersOfKind(scalarGraph, scalarNext, ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort) == 1,
             "scalar memory current and next names do not own the actual state members");
     const auto boundary = scalarGraph.semanticBoundaryUsesForNode(scalarStorage);
     require(std::any_of(boundary.begin(), boundary.end(), [&](const auto& use) {
@@ -354,9 +355,9 @@ circuit top :
 )FIR");
     const auto& standardGraph = *standard.findGraph("top");
     require(membersOfKind(standardGraph, nodeAt(standardGraph, {"top", "m", "$storage"}),
-                          grh::OperationKind::kRegister) == 1 &&
+                          ::wolvrix::lib::dialect::grh::op::registerDecl) == 1 &&
             membersOfKind(standardGraph, nodeAt(standardGraph, {"top", "m", "w", "data"}),
-                          grh::OperationKind::kRegisterWriteArrayMaskPort) == 1,
+                          ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort) == 1,
             "standard memory ports/storage lost their actual members");
     nodeAt(standardGraph, {"top", "m", "w", "data$PIPE0$NEXT"});
     roundtrip(standard);
@@ -405,7 +406,7 @@ circuit top :
             std::get<std::vector<int64_t>>(*formalNodes).size() == 4,
             "formal semantic port map omitted elided endpoints");
     for (const auto op : top.operations()) {
-        if (top.opKind(op) != grh::OperationKind::kInstance || !owns(top, op, c0a)) continue;
+        if (top.opKind(op) != ::wolvrix::lib::dialect::grh::op::instance || !owns(top, op, c0a)) continue;
         require(owns(top, op, c0y) && top.opSemanticIds(op).size() == 4 &&
                 std::get<std::vector<std::string>>(*top.getOperation(op).attr("semanticPortNames")).size() == 4 &&
                 std::get<std::vector<int64_t>>(*top.getOperation(op).attr("semanticPortNodes")).size() == 4,
@@ -426,8 +427,8 @@ circuit top :
         for (const auto id : tree->nodeIds())
             require(tree->node(id).parent == tree->root(), "flatten did not attach every Node directly to root");
         for (const auto& instance : {"c0", "c1"}) {
-            require(membersOfKind(flat, flatNode(flat, {instance, "n"}), grh::OperationKind::kAdd) == 1 &&
-                    membersOfKind(flat, flatNode(flat, {instance, "l0", "inner"}), grh::OperationKind::kAdd) == 1,
+            require(membersOfKind(flat, flatNode(flat, {instance, "n"}), ::wolvrix::lib::dialect::grh::op::add) == 1 &&
+                    membersOfKind(flat, flatNode(flat, {instance, "l0", "inner"}), ::wolvrix::lib::dialect::grh::op::add) == 1,
                     "instance op members were not independently relocated");
             require(flat.semanticNodeAnchors(flatNode(flat, {instance, "a"})).size() == 1,
                     "flatten lost an empty-op input/alias Node anchor");

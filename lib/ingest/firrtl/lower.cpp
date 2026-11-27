@@ -1,6 +1,7 @@
 #include "semantic.hpp"
-#include "core/comb_array_update.hpp"
-#include "core/state.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
+#include "dialect/grh/comb_array_update.hpp"
 #include "slang/numeric/SVInt.h"
 #include "slang/util/SmallVector.h"
 
@@ -13,9 +14,9 @@
 
 namespace wolvrix::lib::ingest::firrtl::detail {
 namespace {
-using grh::LogicalType;
-using grh::OperationKind;
-using grh::ValueId;
+using core::LogicalType;
+using core::OperationKind;
+using core::ValueId;
 using LeafKey = std::pair<std::string, std::vector<std::string>>;
 
 struct AccessPath {
@@ -82,14 +83,14 @@ struct Driver {
     std::map<int64_t, int> coverage;
     // Current packed provenance.  Static indexed writes replace pieces in
     // this map, so a later field overwrite does not retain the old aggregate
-    // value merely as an operand of a historical kConcat.
+    // value merely as an operand of a historical grh.concat.
     std::unique_ptr<DriverPieces> pieces;
     bool trackPieceDefinedGuards = false;
     std::string regSymbol;
-    grh::SemanticId semantic = 0;
-    grh::SemanticId nextSemantic = 0;
+    core::SemanticId semantic = 0;
+    core::SemanticId nextSemantic = 0;
     std::unique_ptr<DriverUpdates> updates;
-    grh::SemanticId directSource = 0;
+    core::SemanticId directSource = 0;
     // Defined paths for scalar drivers that have an explicit invalidate.
     int definedGuard = 1;
 };
@@ -135,12 +136,13 @@ struct LeafKeyLess {
 
 class Lowerer {
 public:
-    Lowerer(Semantics& semantics, grh::Graph& graph, const FirrtlOptions& options)
+    Lowerer(Semantics& semantics, core::Graph& graph, const FirrtlOptions& options)
         : semantics_(semantics), graph_(graph), options_(options), sourceFile_(semantics.source.path().generic_string()) {}
     ModuleSignature run();
 private:
     Semantics& semantics_;
-    grh::Graph& graph_;
+    core::Graph& graph_;
+    dialect::grh::WriterOrder writerOrder_;
     const FirrtlOptions& options_;
     // Source locations are attached to every generated op/value, but the
     // source file and line-level FIRRTL info are shared by a large number of
@@ -155,45 +157,45 @@ private:
     // storage and Driver addresses belong to stable, never-erased map nodes.
     std::unordered_map<std::string_view, Driver*> rootDrivers_;
     std::vector<Driver*> pendingUpdates_;
-    std::map<LeafKey, grh::SemanticId, LeafKeyLess> semanticLeaves_;
-    std::map<std::pair<grh::SemanticPathId, std::string>, grh::SemanticPathId> semanticPaths_;
-    std::set<std::pair<grh::SemanticPathId, std::string>> semanticNames_;
-    std::unordered_map<grh::SemanticId, uint32_t> semanticPipelineIndices_;
+    std::map<LeafKey, core::SemanticId, LeafKeyLess> semanticLeaves_;
+    std::map<std::pair<core::SemanticPathId, std::string>, core::SemanticPathId> semanticPaths_;
+    std::set<std::pair<core::SemanticPathId, std::string>> semanticNames_;
+    std::unordered_map<core::SemanticId, uint32_t> semanticPipelineIndices_;
     std::vector<int64_t> semanticReadAddressNodes_;
     struct GuardValue {
         ValueId value;
-        std::vector<grh::OperationId> operations;
-        std::vector<grh::SemanticId> consumers;
-        std::vector<grh::SemanticBoundaryUse> references;
+        std::vector<core::OperationId> operations;
+        std::vector<core::SemanticId> consumers;
+        std::vector<core::SemanticBoundaryUse> references;
     };
     std::map<int, GuardValue> guards_;
     int currentGuard_ = -1;
-    grh::SemanticId currentSemantic_ = 0;
+    core::SemanticId currentSemantic_ = 0;
     class SemanticScope {
     public:
-        SemanticScope(grh::SemanticId& current, grh::SemanticId semantic)
+        SemanticScope(core::SemanticId& current, core::SemanticId semantic)
             : current_(current), previous_(std::exchange(current, semantic)) {}
         ~SemanticScope() { current_ = previous_; }
     private:
-        grh::SemanticId& current_;
-        grh::SemanticId previous_;
+        core::SemanticId& current_;
+        core::SemanticId previous_;
     };
-    void setOpSemantic(grh::OperationId operation);
-    void setOpSemantic(grh::OperationId operation, grh::SemanticId semantic);
-    std::string reserveGeneratedSemanticName(grh::SemanticPathId parent, std::string name);
-    grh::SemanticId generatedSemantic(std::string name);
-    grh::SemanticId generatedSemantic(grh::SemanticPathId parent, std::string name);
-    grh::SemanticPathId semanticPath(grh::SemanticPathId parent, std::string_view name);
-    grh::SemanticId semanticLeaf(std::string_view name, std::span<const std::string> fields);
+    void setOpSemantic(core::OperationId operation);
+    void setOpSemantic(core::OperationId operation, core::SemanticId semantic);
+    std::string reserveGeneratedSemanticName(core::SemanticPathId parent, std::string name);
+    core::SemanticId generatedSemantic(std::string name);
+    core::SemanticId generatedSemantic(core::SemanticPathId parent, std::string name);
+    core::SemanticPathId semanticPath(core::SemanticPathId parent, std::string_view name);
+    core::SemanticId semanticLeaf(std::string_view name, std::span<const std::string> fields);
     void finishGuardSemantics();
-    void boundaryReference(grh::SemanticId source, ValueId value,
-                           grh::OperationId user = {}, uint32_t operand = std::numeric_limits<uint32_t>::max());
+    void boundaryReference(core::SemanticId source, ValueId value,
+                           core::OperationId user = {}, uint32_t operand = std::numeric_limits<uint32_t>::max());
     Driver* rootDriver(std::string_view name) const;
     Driver& findDriver(std::string_view name, std::span<const std::string> fields);
     const Driver& findDriver(std::string_view name, std::span<const std::string> fields) const;
     Driver& findDriver(std::string_view name, std::span<const std::string_view> fields);
     const Driver& findDriver(std::string_view name, std::span<const std::string_view> fields) const;
-    grh::SrcLocView location(Range range) const;
+    core::SrcLocView location(Range range) const;
     LogicalType logical(const Leaf& leaf) const;
     const Leaf& projected(ExprId expression, const std::vector<std::string>& fields) const;
     ValueId op(OperationKind kind, const LogicalType& type, std::span<const ValueId> args, Range range);
@@ -214,7 +216,7 @@ private:
     void stateWrite(const Driver& driver, const Declaration::Register& state, ValueId enable,
                     const std::vector<ValueId>& indices, ValueId data, Range range);
     ValueId expression(ExprId id, const std::vector<std::string>& fields = {},
-                       grh::SemanticId* directSource = nullptr);
+                       core::SemanticId* directSource = nullptr);
     ValueId primitive(ExprId id, const LogicalType& type);
     ValueId guard(int id, Range range);
     bool tracksInvalidation(const Driver& driver, const AccessPath& path) const;
@@ -224,7 +226,7 @@ private:
     void finishUpdates();
     void cover(Driver& driver, int64_t begin, int64_t end, int guard);
     void drive(ValueId target, ValueId source, Range range, bool root = false,
-               grh::SemanticId directSource = 0);
+               core::SemanticId directSource = 0);
     void checkCycles() const;
     void memories();
     bool memorySource(const LeafKey& key) const;
@@ -233,8 +235,8 @@ private:
     void instances();
 };
 
-grh::SrcLocView Lowerer::location(Range range) const {
-    grh::SrcLocView result;
+core::SrcLocView Lowerer::location(Range range) const {
+    core::SrcLocView result;
     result.file = sourceFile_;
     result.line = static_cast<uint32_t>(range.line);
     result.column = static_cast<uint32_t>(range.column);
@@ -282,8 +284,8 @@ const Driver& Lowerer::findDriver(std::string_view name, std::span<const std::st
     return found->second;
 }
 LogicalType Lowerer::logical(const Leaf& leaf) const {
-    return {grh::ValueType::Logic, static_cast<int32_t>(semantics_.total(leaf)),
-            semantics_.resolvedKind(leaf.type) == TypeKind::SInt, grh::LogicDomain::FourState, leaf.shape};
+    return {core::ValueType::Logic, static_cast<int32_t>(semantics_.total(leaf)),
+            semantics_.resolvedKind(leaf.type) == TypeKind::SInt, core::LogicDomain::FourState, leaf.shape};
 }
 const Leaf& Lowerer::projected(ExprId id, const std::vector<std::string>& fields) const {
     const auto& leaves = semantics_.leavesCached(semantics_.expressions[id]);
@@ -292,31 +294,31 @@ const Leaf& Lowerer::projected(ExprId id, const std::vector<std::string>& fields
     if (found == leaves.end()) throw std::logic_error("invalid FIRRTL expression leaf");
     return *found;
 }
-void Lowerer::setOpSemantic(grh::OperationId operation) {
+void Lowerer::setOpSemantic(core::OperationId operation) {
     setOpSemantic(operation, currentSemantic_);
 }
-void Lowerer::setOpSemantic(grh::OperationId operation, grh::SemanticId semantic) {
-    if (semantic) graph_.setOpSemanticIds(operation, std::span<const grh::SemanticId>(&semantic, 1));
+void Lowerer::setOpSemantic(core::OperationId operation, core::SemanticId semantic) {
+    if (semantic) graph_.setOpSemanticIds(operation, std::span<const core::SemanticId>(&semantic, 1));
     else if (currentGuard_ >= 0 && graph_.semanticTree())
         guards_.at(currentGuard_).operations.push_back(operation);
 }
-grh::SemanticId Lowerer::generatedSemantic(std::string name) {
+core::SemanticId Lowerer::generatedSemantic(std::string name) {
     auto* tree = graph_.semanticTree();
     if (!tree) return 0;
     return generatedSemantic(tree->root(), std::move(name));
 }
-grh::SemanticId Lowerer::generatedSemantic(grh::SemanticPathId parent, std::string name) {
+core::SemanticId Lowerer::generatedSemantic(core::SemanticPathId parent, std::string name) {
     auto* tree = graph_.semanticTree();
     if (!tree || !parent) return 0;
     return tree->addNode(parent, reserveGeneratedSemanticName(parent, std::move(name)));
 }
-std::string Lowerer::reserveGeneratedSemanticName(grh::SemanticPathId parent, std::string name) {
+std::string Lowerer::reserveGeneratedSemanticName(core::SemanticPathId parent, std::string name) {
     const auto base = name;
     for (uint32_t suffix = 1; !semanticNames_.emplace(parent, name).second; ++suffix)
         name = base + "$" + std::to_string(suffix);
     return name;
 }
-grh::SemanticPathId Lowerer::semanticPath(grh::SemanticPathId parent, std::string_view name) {
+core::SemanticPathId Lowerer::semanticPath(core::SemanticPathId parent, std::string_view name) {
     auto* tree = graph_.semanticTree();
     if (!tree || !parent) return 0;
     auto [found, inserted] = semanticPaths_.try_emplace(std::pair{parent, std::string(name)});
@@ -327,7 +329,7 @@ grh::SemanticPathId Lowerer::semanticPath(grh::SemanticPathId parent, std::strin
     }
     return found->second;
 }
-grh::SemanticId Lowerer::semanticLeaf(std::string_view name, std::span<const std::string> fields) {
+core::SemanticId Lowerer::semanticLeaf(std::string_view name, std::span<const std::string> fields) {
     auto* tree = graph_.semanticTree();
     if (!tree) return 0;
     auto [found, inserted] = semanticLeaves_.try_emplace(LeafKey{std::string(name), {fields.begin(), fields.end()}});
@@ -366,7 +368,7 @@ ValueId Lowerer::op(OperationKind kind, const LogicalType& type, std::span<const
     return result;
 }
 ValueId Lowerer::constant(const LogicalType& type, std::string bits, Range range) {
-    const auto value = op(OperationKind::kConstant, type, {}, range);
+    const auto value = op(::wolvrix::lib::dialect::grh::op::constant, type, {}, range);
     if (value) graph_.setAttr(graph_.valueDef(value), "constValue", std::to_string(type.width) + (type.isSigned ? "'sb" : "'b") + bits);
     return value;
 }
@@ -376,20 +378,20 @@ ValueId Lowerer::number(int64_t value, int32_t width, Range range) {
     do { bits += char('0' + (unsignedValue & 1)); unsignedValue >>= 1; } while (unsignedValue);
     std::reverse(bits.begin(), bits.end());
     if (bits.size() > static_cast<std::size_t>(width)) bits.erase(0, bits.size() - width);
-    return constant({grh::ValueType::Logic, width, false}, std::move(bits), range);
+    return constant({core::ValueType::Logic, width, false}, std::move(bits), range);
 }
 ValueId Lowerer::invalid(const LogicalType& type, Range range) {
     return constant(type, options_.invalidPolicy == FirrtlInvalidPolicy::Unknown ? "x" : "0", range);
 }
 ValueId Lowerer::view(ValueId value, const LogicalType& type, Range range) {
     if (graph_.valueLogicalType(value) == type) return value;
-    return op(OperationKind::kAssign, type, {value}, range);
+    return op(::wolvrix::lib::dialect::grh::op::assign, type, {value}, range);
 }
 ValueId Lowerer::slice(ValueId value, int64_t start, int64_t width, bool sign, Range range) {
     if (!width) return {};
-    const LogicalType type{grh::ValueType::Logic, static_cast<int32_t>(width), sign};
+    const LogicalType type{core::ValueType::Logic, static_cast<int32_t>(width), sign};
     if (start == 0 && graph_.valueWidth(value) == width) return view(value, type, range);
-    const auto result = op(OperationKind::kSliceStatic, type, {value}, range);
+    const auto result = op(::wolvrix::lib::dialect::grh::op::sliceStatic, type, {value}, range);
     graph_.setAttr(graph_.valueDef(result), "sliceStart", start);
     graph_.setAttr(graph_.valueDef(result), "sliceEnd", start + width - 1);
     return result;
@@ -406,10 +408,10 @@ ValueId Lowerer::adapt(ValueId value, const LogicalType& type, Range range) {
         children.reserve(type.shape[0]);
         for (int64_t i = 0; i < type.shape[0]; ++i) {
             auto sourceType = original; sourceType.width /= original.shape[0]; sourceType.shape.erase(sourceType.shape.begin());
-            const auto child = op(OperationKind::kSliceArray, sourceType, {value, number(i, 32, range)}, range);
+            const auto child = op(::wolvrix::lib::dialect::grh::op::sliceArray, sourceType, {value, number(i, 32, range)}, range);
             children.push_back(adapt(child, childType, range));
         }
-        return op(OperationKind::kArrayCreate, type, children, range);
+        return op(::wolvrix::lib::dialect::grh::op::arrayCreate, type, children, range);
     }
     if (original.width > type.width) return slice(value, 0, type.width, type.isSigned, range);
     const auto extra = type.width - original.width;
@@ -417,11 +419,11 @@ ValueId Lowerer::adapt(ValueId value, const LogicalType& type, Range range) {
     if (original.isSigned) {
         high = slice(value, original.width - 1, 1, false, range);
         if (extra > 1) {
-            const auto repeated = op(OperationKind::kReplicate, {grh::ValueType::Logic, extra, false}, {high}, range);
+            const auto repeated = op(::wolvrix::lib::dialect::grh::op::replicate, {core::ValueType::Logic, extra, false}, {high}, range);
             graph_.setAttr(graph_.valueDef(repeated), "rep", int64_t(extra)); high = repeated;
         }
     } else high = number(0, extra, range);
-    return op(OperationKind::kConcat, type, {high, value}, range);
+    return op(::wolvrix::lib::dialect::grh::op::concat, type, {high, value}, range);
 }
 
 bool Lowerer::access(ExprId id, AccessPath& path) const {
@@ -447,8 +449,8 @@ ValueId Lowerer::index(ExprId id) {
 }
 ValueId Lowerer::inBounds(ValueId value, int64_t extent, Range range) {
     const auto width = std::max(graph_.valueWidth(value), static_cast<int32_t>(std::bit_width(static_cast<uint64_t>(extent))));
-    const LogicalType type{grh::ValueType::Logic, width, false};
-    return op(OperationKind::kLt, {grh::ValueType::Logic, 1, false}, {adapt(value, type, range), number(extent, width, range)}, range);
+    const LogicalType type{core::ValueType::Logic, width, false};
+    return op(::wolvrix::lib::dialect::grh::op::lt, {core::ValueType::Logic, 1, false}, {adapt(value, type, range), number(extent, width, range)}, range);
 }
 ValueId Lowerer::read(ValueId base, std::span<const ExprId> indices, Range range) {
     if (indices.empty() || !base) return base;
@@ -467,13 +469,13 @@ ValueId Lowerer::read(ValueId base, std::span<const ExprId> indices, Range range
         const auto value = index(indices[i]); operands.push_back(value);
         if (semantics_.staticIndex(indices[i])) continue;
         const auto inside = inBounds(value, original.shape[i], range);
-        valid = valid ? op(OperationKind::kAnd, {grh::ValueType::Logic, 1, false}, {valid, inside}, range) : inside;
+        valid = valid ? op(::wolvrix::lib::dialect::grh::op::bitAnd, {core::ValueType::Logic, 1, false}, {valid, inside}, range) : inside;
     }
-    const auto result = op(OperationKind::kSliceArray, resultType, operands, range);
-    return valid ? op(OperationKind::kMux, resultType, {valid, result, invalid(resultType, range)}, range) : result;
+    const auto result = op(::wolvrix::lib::dialect::grh::op::sliceArray, resultType, operands, range);
+    return valid ? op(::wolvrix::lib::dialect::grh::op::mux, resultType, {valid, result, invalid(resultType, range)}, range) : result;
 }
 ValueId Lowerer::expression(ExprId id, const std::vector<std::string>& fields,
-                            grh::SemanticId* directSource) {
+                            core::SemanticId* directSource) {
     const auto& expr = semantics_.body.arena.expressions[id];
 
 
@@ -496,7 +498,7 @@ ValueId Lowerer::expression(ExprId id, const std::vector<std::string>& fields,
             if (directSource) *directSource = driver.semantic;
         } else {
             const auto operation = graph_.valueDef(selected);
-            if (operation && graph_.opKind(operation) == OperationKind::kSliceArray)
+            if (operation && graph_.opKind(operation) == ::wolvrix::lib::dialect::grh::op::sliceArray)
                 boundaryReference(driver.semantic, base, operation, 0);
             else boundaryReference(driver.semantic, base);
         }
@@ -517,10 +519,10 @@ ValueId Lowerer::expression(ExprId id, const std::vector<std::string>& fields,
         return constant(type, std::move(value.bits), expr.range);
     }
     if (expr.kind == ExprKind::Mux) {
-        const auto select = adapt(expression(expr.operands[0]), {grh::ValueType::Logic, 1, false}, expr.range);
+        const auto select = adapt(expression(expr.operands[0]), {core::ValueType::Logic, 1, false}, expr.range);
         const auto a = adapt(expression(expr.operands[1], fields), type, expr.range);
         const auto b = adapt(expression(expr.operands[2], fields), type, expr.range);
-        return op(OperationKind::kMux, type, {select, a, b}, expr.range);
+        return op(::wolvrix::lib::dialect::grh::op::mux, type, {select, a, b}, expr.range);
     }
     if (expr.kind == ExprKind::Primitive) {
         return primitive(id, type);
@@ -550,7 +552,7 @@ ValueId Lowerer::primitive(ExprId id, const LogicalType& type) {
         nonzero.reserve(args.size());
         for (const auto arg : args) if (arg) nonzero.push_back(arg);
         return nonzero.size() == 1 ? view(nonzero[0], type, range) :
-            op(OperationKind::kConcat, type, std::span<const ValueId>(nonzero.data(), nonzero.size()), range);
+            op(::wolvrix::lib::dialect::grh::op::concat, type, std::span<const ValueId>(nonzero.data(), nonzero.size()), range);
     }
     if (word == "asUInt" || word == "asSInt" || word == "asClock" || word == "asReset" || word == "asAsyncReset" || word == "cvt" || word == "pad")
         return adapt(args[0], type, range);
@@ -562,22 +564,22 @@ ValueId Lowerer::primitive(ExprId id, const LogicalType& type) {
     if (word == "shl" || word == "dshl" || word == "dshr") {
         const auto input = adapt(args[0], type, range);
         const auto amount = word == "shl" ? number(parameters[0], 32, range) : args[1] ? args[1] : number(0, 1, range);
-        return op(word != "dshr" ? OperationKind::kShl : type.isSigned ? OperationKind::kAShr : OperationKind::kLShr, type, {input, amount}, range);
+        return op(word != "dshr" ? ::wolvrix::lib::dialect::grh::op::shl : type.isSigned ? ::wolvrix::lib::dialect::grh::op::aShr : ::wolvrix::lib::dialect::grh::op::lShr, type, {input, amount}, range);
     }
-    if (word == "neg") return op(OperationKind::kSub, type, {constant(type, "0", range), adapt(args[0], type, range)}, range);
-    if (word == "not") return op(OperationKind::kNot, type, {adapt(args[0], type, range)}, range);
+    if (word == "neg") return op(::wolvrix::lib::dialect::grh::op::sub, type, {constant(type, "0", range), adapt(args[0], type, range)}, range);
+    if (word == "not") return op(::wolvrix::lib::dialect::grh::op::bitNot, type, {adapt(args[0], type, range)}, range);
     if (word == "andr" || word == "orr" || word == "xorr") {
         if (!args[0]) return constant(type, word == "andr" ? "1" : "0", range);
-        return op(word == "andr" ? OperationKind::kReduceAnd : word == "orr" ? OperationKind::kReduceOr : OperationKind::kReduceXor, type, {args[0]}, range);
+        return op(word == "andr" ? ::wolvrix::lib::dialect::grh::op::reduceAnd : word == "orr" ? ::wolvrix::lib::dialect::grh::op::reduceOr : ::wolvrix::lib::dialect::grh::op::reduceXor, type, {args[0]}, range);
     }
     if (word == "mul") {
         if (!args[0] || !args[1]) return constant(type, "0", range);
-        return op(OperationKind::kMul, type, std::span<const ValueId>(args.data(), args.size()), range);
+        return op(::wolvrix::lib::dialect::grh::op::mul, type, std::span<const ValueId>(args.data(), args.size()), range);
     }
     static const std::map<std::string_view, OperationKind> kinds{
-        {"add", OperationKind::kAdd}, {"sub", OperationKind::kSub}, {"div", OperationKind::kDiv}, {"rem", OperationKind::kMod},
-        {"eq", OperationKind::kEq}, {"neq", OperationKind::kNe}, {"lt", OperationKind::kLt}, {"leq", OperationKind::kLe},
-        {"gt", OperationKind::kGt}, {"geq", OperationKind::kGe}, {"and", OperationKind::kAnd}, {"or", OperationKind::kOr}, {"xor", OperationKind::kXor}};
+        {"add", ::wolvrix::lib::dialect::grh::op::add}, {"sub", ::wolvrix::lib::dialect::grh::op::sub}, {"div", ::wolvrix::lib::dialect::grh::op::div}, {"rem", ::wolvrix::lib::dialect::grh::op::mod},
+        {"eq", ::wolvrix::lib::dialect::grh::op::eq}, {"neq", ::wolvrix::lib::dialect::grh::op::ne}, {"lt", ::wolvrix::lib::dialect::grh::op::lt}, {"leq", ::wolvrix::lib::dialect::grh::op::le},
+        {"gt", ::wolvrix::lib::dialect::grh::op::gt}, {"geq", ::wolvrix::lib::dialect::grh::op::ge}, {"and", ::wolvrix::lib::dialect::grh::op::bitAnd}, {"or", ::wolvrix::lib::dialect::grh::op::bitOr}, {"xor", ::wolvrix::lib::dialect::grh::op::bitXor}};
     const bool compare = word == "eq" || word == "neq" || word == "lt" || word == "leq" || word == "gt" || word == "geq";
     const bool divide = word == "div" || word == "rem";
     auto operandType = type;
@@ -588,8 +590,8 @@ ValueId Lowerer::primitive(ExprId id, const LogicalType& type) {
     auto resultType = divide ? operandType : type;
     auto result = adapt(op(kinds.at(word), resultType, {a, b}, range), type, range);
     if (divide) {
-        const auto nonzero = op(OperationKind::kReduceOr, {grh::ValueType::Logic, 1, false}, {b}, range);
-        result = op(OperationKind::kMux, type, {nonzero, result, invalid(type, range)}, range);
+        const auto nonzero = op(::wolvrix::lib::dialect::grh::op::reduceOr, {core::ValueType::Logic, 1, false}, {b}, range);
+        result = op(::wolvrix::lib::dialect::grh::op::mux, type, {nonzero, result, invalid(type, range)}, range);
     }
     return result;
 }
@@ -609,16 +611,16 @@ ValueId Lowerer::stateRead(const Driver& driver, std::span<const ExprId> indices
         const auto value = index(indices[i]); args.push_back(value);
         if (semantics_.staticIndex(indices[i])) continue;
         const auto inside = inBounds(value, shape[i], range);
-        valid = valid ? op(OperationKind::kAnd, {grh::ValueType::Logic, 1, false}, {valid, inside}, range) : inside;
+        valid = valid ? op(::wolvrix::lib::dialect::grh::op::bitAnd, {core::ValueType::Logic, 1, false}, {valid, inside}, range) : inside;
     }
-    const auto result = op(OperationKind::kRegisterReadArrayPort, type, args, range);
+    const auto result = op(::wolvrix::lib::dialect::grh::op::registerReadArrayPort, type, args, range);
     graph_.setAttr(graph_.valueDef(result), "regSymbol", driver.regSymbol);
-    return valid ? op(OperationKind::kMux, type, {valid, result, invalid(type, range)}, range) : result;
+    return valid ? op(::wolvrix::lib::dialect::grh::op::mux, type, {valid, result, invalid(type, range)}, range) : result;
 }
 void Lowerer::stateWrite(const Driver& driver, const Declaration::Register& state, ValueId enable,
                          const std::vector<ValueId>& indices, ValueId data, Range range) {
     SemanticScope scope(currentSemantic_, driver.nextSemantic);
-    const auto writer = graph_.createTemporaryOperation(indices.empty() ? OperationKind::kRegisterWritePort : OperationKind::kRegisterWriteArrayPort);
+    const auto writer = graph_.createTemporaryOperation(indices.empty() ? ::wolvrix::lib::dialect::grh::op::registerWritePort : ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort);
     graph_.addOperand(writer, enable);
     for (const auto value : indices) graph_.addOperand(writer, value);
     const auto clock = expression(state.clock);
@@ -631,7 +633,7 @@ void Lowerer::stateWrite(const Driver& driver, const Declaration::Register& stat
         graph_.addOperand(writer, expression(*state.reset)); edges.push_back("posedge");
     }
     graph_.setAttr(writer, "regSymbol", driver.regSymbol); graph_.setAttr(writer, "eventEdge", edges);
-    graph_.assignWriterOrder(writer, driver.regSymbol);
+    writerOrder_.assign(graph_, writer, driver.regSymbol);
     graph_.setOpSrcLocView(writer, location(range));
     // All ordered writers belong to one next-state Node. The real operations
     // retain enable, indices, event and order; no data operand stands in for
@@ -650,11 +652,11 @@ void Lowerer::stateWrite(const Driver& driver, const Declaration::Register& stat
             std::numeric_limits<uint32_t>::max(), "state_update"});
 }
 
-void Lowerer::boundaryReference(grh::SemanticId source, ValueId value,
-                                grh::OperationId user, uint32_t operand)
+void Lowerer::boundaryReference(core::SemanticId source, ValueId value,
+                                core::OperationId user, uint32_t operand)
 {
     if (!source || !value || !graph_.semanticTree()) return;
-    grh::SemanticBoundaryUse use{source, currentSemantic_, value, user, operand, "data"};
+    core::SemanticBoundaryUse use{source, currentSemantic_, value, user, operand, "data"};
     if (currentSemantic_) graph_.addSemanticBoundaryUse(std::move(use));
     else if (currentGuard_ >= 0) guards_.at(currentGuard_).references.push_back(std::move(use));
 }
@@ -673,12 +675,12 @@ ValueId Lowerer::guard(int id, Range range) {
         ~Context() { current = previous; }
     } context{currentGuard_, std::exchange(currentGuard_, id)};
     ValueId result;
-    const LogicalType bit{grh::ValueType::Logic, 1, false};
+    const LogicalType bit{core::ValueType::Logic, 1, false};
     if (id < 2) result = number(id, 1, range);
     else {
         const auto branch = semantics_.guards.branches[id];
         const auto condition = adapt(expression(semantics_.guards.expressions[branch.variable]), bit, range);
-        result = op(OperationKind::kMux, bit, {condition, guard(branch.high, range), guard(branch.low, range)}, range);
+        result = op(::wolvrix::lib::dialect::grh::op::mux, bit, {condition, guard(branch.high, range), guard(branch.low, range)}, range);
     }
     generated.value = result; return result;
 }
@@ -705,7 +707,7 @@ void Lowerer::finishGuardSemantics() {
                 inherited.insert(inherited.end(), consumers.begin(), consumers.end());
             }
         }
-        std::vector<grh::SemanticId>().swap(consumers);
+        std::vector<core::SemanticId>().swap(consumers);
     }
 }
 void Lowerer::cover(Driver& driver, int64_t begin, int64_t end, int guard) {
@@ -747,7 +749,7 @@ void Lowerer::finishUpdates() {
         SemanticScope scope(currentSemantic_, driver->semantic);
         const auto publish = [&](const std::vector<ValueId>& operands) {
             if (updates.indexCounts.empty()) return operands.front();
-            std::vector<grh::CombArrayUpdateEntry> entries;
+            std::vector<dialect::grh::CombArrayUpdateEntry> entries;
             entries.reserve(updates.indexCounts.size());
             std::size_t offset = 1;
             for (const auto count : updates.indexCounts) {
@@ -756,7 +758,7 @@ void Lowerer::finishUpdates() {
                                    operands[offset + rank + 1]});
                 offset += rank + 2;
             }
-            const auto value = graph_.createCombArrayUpdate(operands.front(), entries);
+            const auto value = ::wolvrix::lib::dialect::grh::createCombArrayUpdate(graph_, operands.front(), entries);
             const auto operation = graph_.valueDef(value);
             graph_.setOpAndValueSrcLocView(operation, value, location(updates.range));
             setOpSemantic(operation);
@@ -809,19 +811,19 @@ void Lowerer::connect(const Connection& connection) {
             wholeConnect = !previous;
         }
     }
-    grh::SemanticId directSource = 0;
+    core::SemanticId directSource = 0;
     const auto referenced = connection.invalid ? invalid(dataType, connection.range) :
         expression(connection.source.expression, connection.source.fields, &directSource);
     auto data = connection.invalid ? referenced : adapt(referenced, dataType, connection.range);
     if (semantics_.memoryPorts.contains(path.name)) {
-        const LogicalType bit{grh::ValueType::Logic, 1, false};
+        const LogicalType bit{core::ValueType::Logic, 1, false};
         MemoryWrite write{guard(connection.guard, connection.range), {}, data, connection.range};
         write.indices.reserve(path.indices.size());
         for (std::size_t i = 0; i < path.indices.size(); ++i) {
             const auto value = index(path.indices[i]);
             write.indices.push_back(value);
             if (!semantics_.staticIndex(path.indices[i]))
-                write.enable = op(OperationKind::kAnd, bit,
+                write.enable = op(::wolvrix::lib::dialect::grh::op::bitAnd, bit,
                     {write.enable, inBounds(value, fullType.shape[i], connection.range)}, connection.range);
         }
         auto& writes = memoryWrites_[&driver];
@@ -832,17 +834,17 @@ void Lowerer::connect(const Connection& connection) {
     if (!driver.regSymbol.empty()) {
         const auto& state = *semantics_.declaration(path.name).state;
         auto enable = guard(connection.guard, connection.range);
-        const LogicalType bit{grh::ValueType::Logic, 1, false};
+        const LogicalType bit{core::ValueType::Logic, 1, false};
         if (state.reset) {
-            const auto reset = op(OperationKind::kNot, bit, {expression(*state.reset)}, connection.range);
-            enable = op(OperationKind::kAnd, bit, {enable, reset}, connection.range);
+            const auto reset = op(::wolvrix::lib::dialect::grh::op::bitNot, bit, {expression(*state.reset)}, connection.range);
+            enable = op(::wolvrix::lib::dialect::grh::op::bitAnd, bit, {enable, reset}, connection.range);
         }
         std::vector<ValueId> indices;
         indices.reserve(path.indices.size());
         for (std::size_t i = 0; i < path.indices.size(); ++i) {
             const auto value = index(path.indices[i]); indices.push_back(value);
             if (semantics_.staticIndex(path.indices[i])) continue;
-            enable = op(OperationKind::kAnd, bit, {enable, inBounds(value, fullType.shape[i], connection.range)}, connection.range);
+            enable = op(::wolvrix::lib::dialect::grh::op::bitAnd, bit, {enable, inBounds(value, fullType.shape[i], connection.range)}, connection.range);
         }
         stateWrite(driver, state, enable, indices, data, connection.range);
         return;
@@ -886,7 +888,7 @@ void Lowerer::connect(const Connection& connection) {
         parts.reserve(driver.pieces->size());
         for (auto it = driver.pieces->rbegin(); it != driver.pieces->rend(); ++it)
             parts.push_back(it->second.value);
-        const auto packed = parts.size() == 1 ? parts.front() : op(OperationKind::kConcat, flatType, parts, connection.range);
+        const auto packed = parts.size() == 1 ? parts.front() : op(::wolvrix::lib::dialect::grh::op::concat, flatType, parts, connection.range);
         driver.current = view(packed, fullType, connection.range);
     };
     auto splitPiece = [&](int64_t position) {
@@ -965,7 +967,7 @@ void Lowerer::connect(const Connection& connection) {
             }
             partType.width = static_cast<int32_t>(piece.end - at->first);
             const auto incoming = slice(part, at->first - offset, partType.width, false, connection.range);
-            piece.value = previous ? op(OperationKind::kMux, partType, {enable, incoming, piece.value}, connection.range) : incoming;
+            piece.value = previous ? op(::wolvrix::lib::dialect::grh::op::mux, partType, {enable, incoming, piece.value}, connection.range) : incoming;
             piece.definedGuard = connection.invalid ? 0 : semantics_.guards.disjunction(previous, connection.guard);
         }
         materializePieces();
@@ -989,8 +991,8 @@ void Lowerer::connect(const Connection& connection) {
             std::vector<ValueId> priorParts;
             while (last != first) priorParts.push_back((--last)->second.value);
             const auto prior = priorParts.size() == 1 ? view(priorParts.front(), partType, connection.range) :
-                op(OperationKind::kConcat, partType, priorParts, connection.range);
-            part = op(OperationKind::kMux, partType,
+                op(::wolvrix::lib::dialect::grh::op::concat, partType, priorParts, connection.range);
+            part = op(::wolvrix::lib::dialect::grh::op::mux, partType,
                 {enable, part, prior}, connection.range);
         }
         replacePieceRange(part);
@@ -998,22 +1000,22 @@ void Lowerer::connect(const Connection& connection) {
     }
     if (!(staticWrite && !path.indices.empty())) {
         driver.current = wholeConnect ? data :
-            op(OperationKind::kMux, fullType, {enable, data, view(current, fullType, connection.range)}, connection.range);
+            op(::wolvrix::lib::dialect::grh::op::mux, fullType, {enable, data, view(current, fullType, connection.range)}, connection.range);
         driver.pieces = std::make_unique<DriverPieces>();
         driver.pieces->emplace(0, DriverPiece{fullType.width, view(driver.current, flatType, connection.range)});
     }
 }
 void Lowerer::drive(ValueId target, ValueId source, Range range, bool root,
-                    grh::SemanticId directSource) {
+                    core::SemanticId directSource) {
     if (!target) return;
-    const auto operation = graph_.createTemporaryOperation(OperationKind::kAssign);
+    const auto operation = graph_.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
     graph_.addOperand(operation, source); graph_.addResult(operation, target); graph_.setOpSrcLocView(operation, location(range));
     setOpSemantic(operation);
     if (directSource && currentSemantic_) {
         // The root reference belongs to the assignment's data operand.
         // References from guards and earlier connects keep their own context.
         auto uses = graph_.semanticBoundaryUsesForNode(currentSemantic_);
-        const grh::SemanticBoundaryUse reference{directSource, currentSemantic_, source};
+        const core::SemanticBoundaryUse reference{directSource, currentSemantic_, source};
         if (auto at = std::ranges::find(uses, reference); at != uses.end()) {
             at->user = operation;
             at->operandIndex = 0;
@@ -1021,7 +1023,7 @@ void Lowerer::drive(ValueId target, ValueId source, Range range, bool root,
         }
     }
     if (root && currentSemantic_) {
-        const std::span<const grh::SemanticId> semantic(&currentSemantic_, 1);
+        const std::span<const core::SemanticId> semantic(&currentSemantic_, 1);
         graph_.setValueSemanticIds(target, semantic);
     }
 }
@@ -1036,7 +1038,7 @@ bool Lowerer::memorySource(const LeafKey& key) const {
 ValueId Lowerer::pipeline(ValueId data, ValueId clock, int64_t stages, Range range, bool readAddress) {
     const auto type = graph_.valueLogicalType(data);
     for (int64_t i = 0; i < stages; ++i) {
-        grh::SemanticId current = 0, next = 0;
+        core::SemanticId current = 0, next = 0;
         if (const auto* tree = graph_.semanticTree()) {
             if (!currentSemantic_) throw std::logic_error("FIRRTL memory pipeline has no consumer Node");
             const auto parent = tree->node(currentSemantic_).parent;
@@ -1051,45 +1053,45 @@ ValueId Lowerer::pipeline(ValueId data, ValueId clock, int64_t stages, Range ran
                     {currentSemantic_, current, next});
             }
         }
-        const auto state = graph_.createOperation(OperationKind::kRegister);
+        const auto state = graph_.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl);
         const std::string symbol(graph_.getOperation(state).symbolText());
-        grh::setStateLogicalType(graph_, state, type);
-        grh::InitStep init; init.value = std::to_string(type.width) + (options_.initPolicy == FirrtlInitPolicy::Unknown ? "'bx" : "'b0");
-        grh::setStateInitSpec(graph_, state, {init}); graph_.setOpSrcLocView(state, location(range));
+        dialect::grh::setStateLogicalType(graph_, state, type);
+        dialect::grh::InitStep init; init.value = std::to_string(type.width) + (options_.initPolicy == FirrtlInitPolicy::Unknown ? "'bx" : "'b0");
+        dialect::grh::setStateInitSpec(graph_, state, {init}); graph_.setOpSrcLocView(state, location(range));
         graph_.setAttr(state, "firrtl.memoryPipeline", true);
         setOpSemantic(state, current);
-        const auto write = graph_.createTemporaryOperation(OperationKind::kRegisterWritePort);
+        const auto write = graph_.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::registerWritePort);
         {
             SemanticScope scope(currentSemantic_, next);
             for (const auto value : {number(1, 1, range), data, clock}) graph_.addOperand(write, value);
         }
         graph_.setAttr(write, "regSymbol", symbol); graph_.setAttr(write, "eventEdge", std::vector<std::string>{"posedge"});
-        graph_.assignWriterOrder(write, symbol);
+        writerOrder_.assign(graph_, write, symbol);
         graph_.setOpSrcLocView(write, location(range));
         setOpSemantic(write, next);
         if (current && next) graph_.addSemanticBoundaryUse({next, current, {}, write,
             std::numeric_limits<uint32_t>::max(), "state_update"});
         {
             SemanticScope scope(currentSemantic_, current);
-            data = op(OperationKind::kRegisterReadPort, type, {}, range);
+            data = op(::wolvrix::lib::dialect::grh::op::registerReadPort, type, {}, range);
         }
         graph_.setAttr(graph_.valueDef(data), "regSymbol", symbol);
-        if (current) graph_.setValueSemanticIds(data, std::span<const grh::SemanticId>(&current, 1));
+        if (current) graph_.setValueSemanticIds(data, std::span<const core::SemanticId>(&current, 1));
     }
     return data;
 }
 void Lowerer::memories() {
-    const LogicalType bit{grh::ValueType::Logic, 1, false};
-    const auto both = [&](ValueId a, ValueId b, Range r) { return op(OperationKind::kAnd, bit, {a, b}, r); };
-    std::unordered_map<ValueId, ValueId, grh::ValueIdHash> aliases;
+    const LogicalType bit{core::ValueType::Logic, 1, false};
+    const auto both = [&](ValueId a, ValueId b, Range r) { return op(::wolvrix::lib::dialect::grh::op::bitAnd, bit, {a, b}, r); };
+    std::unordered_map<ValueId, ValueId, core::ValueIdHash> aliases;
     for (const auto& [key, driver] : drivers_)
         if (driver.value && driver.current) aliases.emplace(driver.value, driver.current);
     const auto clockSource = [&](ValueId clock) {
-        std::unordered_set<ValueId, grh::ValueIdHash> visited;
+        std::unordered_set<ValueId, core::ValueIdHash> visited;
         while (visited.insert(clock).second) {
             if (const auto found = aliases.find(clock); found != aliases.end()) { clock = found->second; continue; }
             const auto definition = graph_.valueDef(clock);
-            if (!definition || graph_.opKind(definition) != OperationKind::kAssign) break;
+            if (!definition || graph_.opKind(definition) != ::wolvrix::lib::dialect::grh::op::assign) break;
             const auto operands = graph_.opOperands(definition);
             if (operands.size() != 1 || graph_.valueWidth(operands[0]) != 1) break;
             clock = operands[0];
@@ -1101,7 +1103,7 @@ void Lowerer::memories() {
         AccessPath path;
         if (!access(id, path) || !path.indices.empty()) return false;
         auto value = findDriver(path.name, path.fields.span()).value;
-        std::unordered_set<ValueId, grh::ValueIdHash> visited;
+        std::unordered_set<ValueId, core::ValueIdHash> visited;
         while (value && visited.insert(value).second) {
             if (const auto found = aliases.find(value); found != aliases.end()) {
                 value = found->second;
@@ -1109,14 +1111,14 @@ void Lowerer::memories() {
             }
             const auto definition = graph_.valueDef(value);
             if (!definition) return false;
-            if (graph_.opKind(definition) == OperationKind::kConstant) {
+            if (graph_.opKind(definition) == ::wolvrix::lib::dialect::grh::op::constant) {
                 const auto literal = graph_.opAttrRange(definition).find("constValue");
                 if (!literal) return false;
                 const auto bits = slang::SVInt::fromString(*literal->value().get<std::string>());
                 return !bits.hasUnknown() && bits == 0;
             }
             const auto operands = graph_.opOperands(definition);
-            if (graph_.opKind(definition) != OperationKind::kAssign || operands.size() != 1 ||
+            if (graph_.opKind(definition) != ::wolvrix::lib::dialect::grh::op::assign || operands.size() != 1 ||
                 graph_.valueWidth(operands[0]) != graph_.valueWidth(value)) return false;
             value = operands[0];
         }
@@ -1137,7 +1139,7 @@ void Lowerer::memories() {
         }
         std::map<std::string, ValueId> writeModes;
         if (!memory.standard) for (const auto& port : memory.ports) if (port.read && port.write) {
-            std::vector<grh::SemanticId> semantics;
+            std::vector<core::SemanticId> semantics;
             for (const auto& leaf : semantics_.leavesCached(memory.data)) {
                 const auto semantic = findDriver(port.name, leaf.fields).semantic;
                 if (semantic) semantics.push_back(semantic);
@@ -1149,7 +1151,7 @@ void Lowerer::memories() {
                 const auto writes = memoryWrites_.find(&driver);
                 if (writes == memoryWrites_.end()) continue;
                 for (const auto& write : writes->second)
-                    mode = op(OperationKind::kOr, bit, {mode, write.enable}, port.range);
+                    mode = op(::wolvrix::lib::dialect::grh::op::bitOr, bit, {mode, write.enable}, port.range);
             }
             const auto operations = graph_.operations();
             for (std::size_t i = operationBegin; i < operations.size(); ++i)
@@ -1158,16 +1160,16 @@ void Lowerer::memories() {
             writeModes.emplace(port.name, mode);
         }
         struct Port {
-            const MemoryPort* source; grh::SemanticId semantic = 0;
+            const MemoryPort* source; core::SemanticId semantic = 0;
             ValueId address, clock, readEnable, writeEnable;
             ValueId writeAddress, writeData, writeMask;
         };
-        grh::SemanticPathId memoryPath = 0, storagePath = 0;
+        core::SemanticPathId memoryPath = 0, storagePath = 0;
         for (const auto& leaf : semantics_.leavesCached(memory.data)) {
             const auto type = logical(leaf);
             const bool scalar = canScalarize && type.width && type.shape.empty();
             const auto* tree = graph_.semanticTree();
-            grh::SemanticId storageSemantic = 0;
+            core::SemanticId storageSemantic = 0;
             if (scalar) storageSemantic = semanticLeaf(name, leaf.fields);
             else if (tree) {
                 if (!memoryPath) memoryPath = semanticPath(tree->root(), name);
@@ -1193,11 +1195,11 @@ void Lowerer::memories() {
                 storedLeaf.shape.insert(storedLeaf.shape.begin(), memory.depth);
                 storage.width = static_cast<int32_t>(semantics_.total(storedLeaf));
             }
-            const auto state = graph_.createOperation(OperationKind::kRegister);
+            const auto state = graph_.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl);
             const std::string symbol(graph_.getOperation(state).symbolText());
-            grh::setStateLogicalType(graph_, state, storage);
-            grh::InitStep init; init.value = std::to_string(storage.width) + (options_.initPolicy == FirrtlInitPolicy::Unknown ? "'bx" : "'b0");
-            grh::setStateInitSpec(graph_, state, {init}); graph_.setOpSrcLocView(state, location(memory.range));
+            dialect::grh::setStateLogicalType(graph_, state, storage);
+            dialect::grh::InitStep init; init.value = std::to_string(storage.width) + (options_.initPolicy == FirrtlInitPolicy::Unknown ? "'bx" : "'b0");
+            dialect::grh::setStateInitSpec(graph_, state, {init}); graph_.setOpSrcLocView(state, location(memory.range));
             graph_.setAttr(state, "firrtl.memory", name); graph_.setAttr(state, "firrtl.readUnderWrite", memory.readUnderWrite);
             graph_.setAttr(state, "firrtl.memoryDepth", static_cast<int64_t>(memory.depth));
             graph_.setAttr(state, "firrtl.memoryReadLatency", static_cast<int64_t>(memory.readLatency));
@@ -1206,7 +1208,7 @@ void Lowerer::memories() {
             ValueId scalarData;
             if (scalar) {
                 SemanticScope scope(currentSemantic_, storageSemantic);
-                scalarData = op(OperationKind::kRegisterReadPort, type, {}, memory.range);
+                scalarData = op(::wolvrix::lib::dialect::grh::op::registerReadPort, type, {}, memory.range);
                 graph_.setAttr(graph_.valueDef(scalarData), "regSymbol", symbol);
                 if (storageSemantic) graph_.setValueSemanticIds(scalarData, std::span(&storageSemantic, 1));
             }
@@ -1243,7 +1245,7 @@ void Lowerer::memories() {
                     if (port.read && port.write) {
                         const auto mode = field("wmode").value;
                         boundaryReference(field("wmode").semantic, mode);
-                        lowered.readEnable = both(lowered.readEnable, op(OperationKind::kNot, bit, {mode}, port.range), port.range);
+                        lowered.readEnable = both(lowered.readEnable, op(::wolvrix::lib::dialect::grh::op::bitNot, bit, {mode}, port.range), port.range);
                         lowered.writeEnable = both(lowered.writeEnable, mode, port.range);
                     }
                     if (port.write) {
@@ -1253,7 +1255,7 @@ void Lowerer::memories() {
                         boundaryReference(field(port.read ? "wmask" : "mask", true).semantic, mask);
                         const auto& maskType = graph_.valueLogicalType(mask);
                         if (type.shape.empty()) {
-                            lowered.writeMask = type.width == 1 ? view(mask, type, port.range) : op(OperationKind::kReplicate, type, {mask}, port.range);
+                            lowered.writeMask = type.width == 1 ? view(mask, type, port.range) : op(::wolvrix::lib::dialect::grh::op::replicate, type, {mask}, port.range);
                             if (type.width != 1) graph_.setAttr(graph_.valueDef(lowered.writeMask), "rep", int64_t(type.width));
                         } else {
                             // Repeat each mask leaf's bit across its corresponding data element.
@@ -1262,11 +1264,11 @@ void Lowerer::memories() {
                                 const auto selected = slice(mask, i, 1, false, port.range);
                                 const auto width = type.width / count;
                                 auto expanded = selected;
-                                if (width > 1) { expanded = op(OperationKind::kReplicate, {grh::ValueType::Logic, width, false}, {selected}, port.range); graph_.setAttr(graph_.valueDef(expanded), "rep", width); }
+                                if (width > 1) { expanded = op(::wolvrix::lib::dialect::grh::op::replicate, {core::ValueType::Logic, width, false}, {selected}, port.range); graph_.setAttr(graph_.valueDef(expanded), "rep", width); }
                                 elements.insert(elements.begin(), expanded);
                             }
                             auto flat = type; flat.shape.clear(); flat.isSigned = false;
-                            lowered.writeMask = view(elements.size() == 1 ? elements[0] : op(OperationKind::kConcat, flat, elements, port.range), type, port.range);
+                            lowered.writeMask = view(elements.size() == 1 ? elements[0] : op(::wolvrix::lib::dialect::grh::op::concat, flat, elements, port.range), type, port.range);
                         }
                     }
                 } else {
@@ -1275,10 +1277,10 @@ void Lowerer::memories() {
                         lowered.readEnable = guard(port.guard, port.range);
                     }
                     lowered.clock = clockSource(expression(*port.clock));
-                    if (!scalar && port.read && port.write) lowered.readEnable = both(lowered.readEnable, op(OperationKind::kNot, bit, {writeModes.at(port.name)}, port.range), port.range);
+                    if (!scalar && port.read && port.write) lowered.readEnable = both(lowered.readEnable, op(::wolvrix::lib::dialect::grh::op::bitNot, bit, {writeModes.at(port.name)}, port.range), port.range);
                 }
                 if (memory.standard && port.write) {
-                    lowered.writeEnable = both(lowered.writeEnable, op(OperationKind::kReduceOr, bit, {lowered.writeMask}, port.range), port.range);
+                    lowered.writeEnable = both(lowered.writeEnable, op(::wolvrix::lib::dialect::grh::op::reduceOr, bit, {lowered.writeMask}, port.range), port.range);
                     lowered.writeAddress = lowered.address;
                     for (int64_t i = 1; i < memory.writeLatency; ++i) {
                         if (!scalar) lowered.writeAddress = pipeline(lowered.writeAddress, lowered.clock, 1, port.range);
@@ -1300,8 +1302,8 @@ void Lowerer::memories() {
                 }
                 const auto emitWrite = [&](ValueId enable, ValueId address, std::span<const ValueId> indices,
                                            ValueId data, ValueId mask, Range range) {
-                    const auto writer = graph_.createTemporaryOperation(scalar ? OperationKind::kRegisterWriteMaskPort
-                                                                              : OperationKind::kRegisterWriteArrayMaskPort);
+                    const auto writer = graph_.createTemporaryOperation(scalar ? ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort
+                                                                              : ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort);
                     graph_.addOperand(writer, enable);
                     if (!scalar) graph_.addOperand(writer, address);
                     for (const auto index : indices) graph_.addOperand(writer, index);
@@ -1312,7 +1314,7 @@ void Lowerer::memories() {
                     graph_.setAttr(writer, "firrtl.clockOperand", int64_t(clockOperand));
                     graph_.setAttr(writer, "regSymbol", symbol);
                     graph_.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge"});
-                    graph_.assignWriterOrder(writer, symbol);
+                    writerOrder_.assign(graph_, writer, symbol);
                     graph_.setOpSrcLocView(writer, location(range));
                     setOpSemantic(writer);
                     for (auto use : graph_.semanticBoundaryUsesForValue(port.clock)) {
@@ -1355,11 +1357,11 @@ void Lowerer::memories() {
                         address = pipeline(address, port.clock, memory.readLatency, port.source->range, true);
                         if (gateRead) enable = pipeline(enable, port.clock, memory.readLatency, port.source->range);
                     }
-                    data = op(OperationKind::kRegisterReadArrayPort, type, {address}, port.source->range);
+                    data = op(::wolvrix::lib::dialect::grh::op::registerReadArrayPort, type, {address}, port.source->range);
                     graph_.setAttr(graph_.valueDef(data), "regSymbol", symbol);
                     if (storageSemantic && port.semantic) graph_.addSemanticBoundaryUse({storageSemantic, port.semantic,
                         {}, graph_.valueDef(data), std::numeric_limits<uint32_t>::max(), "storage_read"});
-                    if (gateRead) data = op(OperationKind::kMux, type, {enable, data, invalid(type, port.source->range)}, port.source->range);
+                    if (gateRead) data = op(::wolvrix::lib::dialect::grh::op::mux, type, {enable, data, invalid(type, port.source->range)}, port.source->range);
                     if (!delayAddress) data = pipeline(data, port.clock, memory.readLatency, port.source->range);
                 } else data = invalid(type, port.source->range);
                 std::vector<std::string> fields;
@@ -1378,7 +1380,7 @@ void Lowerer::memories() {
     }
 }
 void Lowerer::effects() {
-    const LogicalType bit{grh::ValueType::Logic, 1, false};
+    const LogicalType bit{core::ValueType::Logic, 1, false};
     for (const auto& effect : semantics_.effects) {
         const auto& statement = semantics_.body.arena.statements[effect.statement];
         SemanticScope scope(currentSemantic_, generatedSemantic(
@@ -1397,11 +1399,11 @@ void Lowerer::effects() {
         }
         const auto clock = expression(operands[0]);
         auto enable = expression(operands[verification ? 2 : 1]);
-        enable = op(OperationKind::kAnd, bit, {enable, guard(effect.guard, statement.range)}, statement.range);
+        enable = op(::wolvrix::lib::dialect::grh::op::bitAnd, bit, {enable, guard(effect.guard, statement.range)}, statement.range);
         if (verification) {
             auto predicate = expression(operands[1]);
-            if (statement.kind != StmtKind::Cover) predicate = op(OperationKind::kNot, bit, {predicate}, statement.range);
-            enable = op(OperationKind::kAnd, bit, {enable, predicate}, statement.range);
+            if (statement.kind != StmtKind::Cover) predicate = op(::wolvrix::lib::dialect::grh::op::bitNot, bit, {predicate}, statement.range);
+            enable = op(::wolvrix::lib::dialect::grh::op::bitAnd, bit, {enable, predicate}, statement.range);
         }
         if (statement.kind == StmtKind::Stop) {
             name = "finish";
@@ -1424,15 +1426,15 @@ void Lowerer::effects() {
             }
             if (statement.kind != StmtKind::Cover && text.find("{{") != std::string::npos) throw Error(statement.range, "FIRRTL special format substitution is not supported yet");
             if (statement.kind != StmtKind::Cover && placeholders != arguments.size()) throw Error(statement.range, "FIRRTL format argument count mismatch");
-            const auto constant = graph_.createTemporaryOperation(OperationKind::kConstant);
-            const auto value = graph_.createTemporaryValue({grh::ValueType::String, 0, false});
+            const auto constant = graph_.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
+            const auto value = graph_.createTemporaryValue({core::ValueType::String, 0, false});
             graph_.addResult(constant, value); graph_.setAttr(constant, "constValue", text); graph_.setOpSrcLocView(constant, location(statement.range));
             setOpSemantic(constant);
             arguments.insert(arguments.begin(), value);
             name = verification && statement.kind != StmtKind::Cover ? "fatal" : "write";
             if (name == "fatal") arguments.insert(arguments.begin(), number(1, 32, statement.range));
         }
-        const auto task = graph_.createOperation(OperationKind::kSystemTask);
+        const auto task = graph_.createOperation(::wolvrix::lib::dialect::grh::op::systemTask);
         graph_.addOperand(task, enable); for (const auto value : arguments) graph_.addOperand(task, value); graph_.addOperand(task, clock);
         graph_.setAttr(task, "firrtl.clockOperand", static_cast<int64_t>(graph_.opOperands(task).size() - 1));
         graph_.setAttr(task, "name", name); graph_.setAttr(task, "eventEdge", std::vector<std::string>{"posedge"});
@@ -1469,7 +1471,7 @@ void Lowerer::effects() {
     }
 }
 void Lowerer::checkCycles() const {
-    std::unordered_map<ValueId, unsigned, grh::ValueIdHash> colors;
+    std::unordered_map<ValueId, unsigned, core::ValueIdHash> colors;
     // Iterative DFS avoids host-stack growth on long chains of named nodes.
     struct Frame { ValueId value; std::size_t next = 0; };
     for (const auto value : graph_.values()) {
@@ -1477,7 +1479,7 @@ void Lowerer::checkCycles() const {
         std::vector<Frame> stack{{value}}; colors[value] = 1;
         while (!stack.empty()) {
             auto& frame = stack.back(); const auto definition = graph_.valueDef(frame.value);
-            if (!definition || graph_.opKind(definition) == OperationKind::kInstance || frame.next == graph_.opOperands(definition).size()) {
+            if (!definition || graph_.opKind(definition) == ::wolvrix::lib::dialect::grh::op::instance || frame.next == graph_.opOperands(definition).size()) {
                 colors[frame.value] = 2; stack.pop_back(); continue;
             }
             const auto dependency = graph_.opOperands(definition)[frame.next++];
@@ -1508,7 +1510,7 @@ void Lowerer::checkCycles() const {
 }
 void Lowerer::instances() {
     for (const auto& instance : semantics_.instances) {
-        const auto operation = graph_.createOperation(OperationKind::kInstance);
+        const auto operation = graph_.createOperation(::wolvrix::lib::dialect::grh::op::instance);
         graph_.setAttr(operation, "moduleName", instance.target);
         graph_.setAttr(operation, "instanceName", instance.name);
         // External-module/instance boundaries retain the FIRRTL statement
@@ -1518,7 +1520,7 @@ void Lowerer::instances() {
         std::vector<std::string> inputs, outputs;
         std::vector<std::string> semanticPorts;
         std::vector<int64_t> semanticPortNodes;
-        std::vector<grh::SemanticId> members;
+        std::vector<core::SemanticId> members;
         const auto& declaration = semantics_.declaration(instance.name);
         for (const auto& leaf : semantics_.leavesCached(declaration.type, declaration.flow)) {
             const auto& driver = findDriver(instance.name, leaf.fields);
@@ -1552,12 +1554,12 @@ ModuleSignature Lowerer::run() {
     signature.location = semantics_.source.position(module.range);
     graph_.setMetadata("firrtl.version", std::string(semantics_.source.version()));
     graph_.setMetadata("firrtl.sourceUnit", std::string(semantics_.source.unit()));
-    graph_.setMetadata("firrtl.guardSemanticPolicy", std::string("consumer-nodes-v2"));
-    graph_.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    if (options_.nodeAnnotations)
+        graph_.setMetadata("firrtl.nodeAnnotations", true);
     graph_.setMetadata("firrtl.invalidPolicy", std::string(options_.invalidPolicy == FirrtlInvalidPolicy::Unknown ? "unknown" : "zero"));
     graph_.setMetadata("firrtl.initPolicy", std::string(options_.initPolicy == FirrtlInitPolicy::Unknown ? "unknown" : "zero"));
     graph_.setMetadata("firrtl.enabledLayers", options_.enabledLayers);
-    grh::SemanticTree* semanticTree = nullptr;
+    core::SemanticTree* semanticTree = nullptr;
     if (options_.nodeAnnotations)
         semanticTree = &graph_.getOrCreateSemanticTree(std::string(semantics_.source.unit()),
             std::string(semantics_.source.circuit()), std::string(module.name));
@@ -1569,13 +1571,13 @@ ModuleSignature Lowerer::run() {
             auto symbol = name; for (const auto& field : leaf.fields) symbol += "__DOT__" + field;
             if (!names.insert(symbol).second) throw Error(declaration.range, "flattened FIRRTL name collision '" + symbol + "'");
             const auto type = logical(leaf); ValueId value;
-            grh::SemanticId semantic = 0;
+            core::SemanticId semantic = 0;
             if (semanticTree)
                 semantic = semanticLeaf(name, leaf.fields);
             if (type.width) {
                 value = declaration.state ? graph_.createTemporaryValue(type) : graph_.createValue(graph_.internSymbol(symbol), type);
                 graph_.setValueSrcLocView(value, location(declaration.range));
-                if (semantic) graph_.setValueSemanticIds(value, std::span<const grh::SemanticId>(&semantic, 1));
+                if (semantic) graph_.setValueSemanticIds(value, std::span<const core::SemanticId>(&semantic, 1));
                 if (declaration.port) {
                     if (leaf.flow == 1) graph_.bindInputPort(symbol, value);
                     else graph_.bindOutputPort(symbol, value);
@@ -1585,15 +1587,15 @@ ModuleSignature Lowerer::run() {
             driver.semantic = semantic;
             if (declaration.state && value) {
                 driver.regSymbol = symbol;
-                const auto state = graph_.createOperation(OperationKind::kRegister, graph_.internSymbol(symbol));
-                grh::setStateLogicalType(graph_, state, type);
-                grh::InitStep init; init.value = std::to_string(type.width) + (options_.initPolicy == FirrtlInitPolicy::Unknown ? "'bx" : "'b0");
-                grh::setStateInitSpec(graph_, state, {init}); graph_.setOpSrcLocView(state, location(declaration.range));
-                const auto read = graph_.createTemporaryOperation(OperationKind::kRegisterReadPort);
+                const auto state = graph_.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph_.internSymbol(symbol));
+                dialect::grh::setStateLogicalType(graph_, state, type);
+                dialect::grh::InitStep init; init.value = std::to_string(type.width) + (options_.initPolicy == FirrtlInitPolicy::Unknown ? "'bx" : "'b0");
+                dialect::grh::setStateInitSpec(graph_, state, {init}); graph_.setOpSrcLocView(state, location(declaration.range));
+                const auto read = graph_.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::registerReadPort);
                 graph_.addResult(read, value); graph_.setAttr(read, "regSymbol", symbol); graph_.setOpSrcLocView(read, location(declaration.range));
                 if (semantic) {
-                    graph_.setOpSemanticIds(state, std::span<const grh::SemanticId>(&semantic, 1));
-                    graph_.setOpSemanticIds(read, std::span<const grh::SemanticId>(&semantic, 1));
+                    graph_.setOpSemanticIds(state, std::span<const core::SemanticId>(&semantic, 1));
+                    graph_.setOpSemanticIds(read, std::span<const core::SemanticId>(&semantic, 1));
                 }
             }
             const auto entry = drivers_.emplace(LeafKey{name, leaf.fields}, std::move(driver)).first;
@@ -1645,7 +1647,7 @@ ModuleSignature Lowerer::run() {
             auto& driver = findDriver(name, leaf.fields);
             if (!driver.value) continue;
             currentSemantic_ = driver.semantic;
-            grh::SemanticId directSource = 0;
+            core::SemanticId directSource = 0;
             const auto rhs = expression(*declaration.definition, leaf.fields, &directSource);
             drive(driver.value, rhs, declaration.range, true, directSource);
             currentSemantic_ = 0;
@@ -1710,12 +1712,12 @@ ModuleSignature Lowerer::run() {
             if (!driver.nextSemantic || !driver.value) continue;
             const auto members = graph_.semanticNodeOperations(driver.nextSemantic);
             if (std::any_of(members.begin(), members.end(), [&](const auto operation) {
-                return grh::isRegisterWritePortKind(graph_.opKind(operation));
+                return dialect::grh::isRegisterWritePortKind(graph_.opKind(operation));
             })) continue;
             // No writer is the real GRH hold operation. Keep the next leaf as
             // an alias of the current value without materializing circuitry.
             const auto current = graph_.valueSemanticIds(driver.value);
-            std::vector<grh::SemanticId> anchors(current.begin(), current.end());
+            std::vector<core::SemanticId> anchors(current.begin(), current.end());
             anchors.push_back(driver.nextSemantic);
             graph_.setValueSemanticIds(driver.value, anchors);
             graph_.addSemanticBoundaryUse({driver.semantic, driver.nextSemantic, driver.value, {},
@@ -1737,7 +1739,7 @@ ModuleSignature Lowerer::run() {
             }
             const auto op = graph_.getOperation(operation);
             throw Error(range, "FIRRTL operation '" + std::string(op.symbolText()) + "' (" +
-                std::string(grh::toString(op.kind())) + ", id=" + std::to_string(operation.index) +
+                std::string(core::toString(op.kind())) + ", id=" + std::to_string(operation.index) +
                 ") has " + (owners.empty() ? "no SemanticTree Node membership" : "an invalid SemanticTree Node membership"));
         }
     }
@@ -1750,7 +1752,7 @@ ModuleSignature Lowerer::run() {
 } // namespace
 
 ModuleSignature lowerModule(const Source& source, const ModuleBody& body,
-                            grh::Design& design, const FirrtlOptions& options,
+                            core::Design& design, const FirrtlOptions& options,
                             const std::map<std::string, ModuleSignature>* interfaces) {
     if (body.interface.kind != ModuleKind::Module)
         throw Error(body.interface.range, "FIRRTL external/class lowering is not supported yet (F06/F07)");
@@ -1760,7 +1762,7 @@ ModuleSignature lowerModule(const Source& source, const ModuleBody& body,
 }
 
 ModuleSignature lowerModule(const Source& source, const ModuleBody& body,
-                            grh::Graph& graph, const FirrtlOptions& options,
+                            core::Graph& graph, const FirrtlOptions& options,
                             const std::map<std::string, ModuleSignature>* interfaces) {
     if (body.interface.kind != ModuleKind::Module)
         throw Error(body.interface.range, "FIRRTL external/class lowering is not supported yet (F06/F07)");
@@ -1768,7 +1770,7 @@ ModuleSignature lowerModule(const Source& source, const ModuleBody& body,
     return Lowerer(semantics, graph, options).run();
 }
 
-ModuleSignature lowerModule(Semantics& semantics, grh::Graph& graph,
+ModuleSignature lowerModule(Semantics& semantics, core::Graph& graph,
                             const FirrtlOptions& options) {
     if (!semantics.analyzed()) throw std::logic_error("FIRRTL lowering requires analyzed semantics");
     return Lowerer(semantics, graph, options).run();

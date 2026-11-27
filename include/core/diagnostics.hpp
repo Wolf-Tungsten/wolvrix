@@ -11,7 +11,7 @@
 
 #include "slang/text/SourceLocation.h"
 
-namespace wolvrix::lib::diag
+namespace wolvrix::lib::core
 {
 
     enum class DiagnosticKind
@@ -83,6 +83,6 @@ namespace wolvrix::lib::diag
         mutable std::mutex mutex_;
     };
 
-} // namespace wolvrix::lib::diag
+} // namespace wolvrix::lib::core
 
 #endif // WOLVRIX_DIAGNOSTICS_HPP

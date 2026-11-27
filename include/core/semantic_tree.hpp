@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace wolvrix::lib::grh {
+namespace wolvrix::lib::core {
 
 // Node and Path IDs are separate domains. Only leaf Node IDs annotate GRH IR.
 using SemanticId = uint32_t;
@@ -179,5 +179,5 @@ private:
     SemanticId sealedNodeIds_ = 0;
 };
 
-} // namespace wolvrix::lib::grh
+} // namespace wolvrix::lib::core
 #endif // WOLVRIX_SEMANTIC_TREE_HPP

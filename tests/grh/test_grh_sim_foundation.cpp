@@ -1,7 +1,8 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/load.hpp"
-#include "core/op_descriptor.hpp"
-#include "core/state.hpp"
+#include "core/op_definition.hpp"
 #include "core/store.hpp"
 #include "core/transform.hpp"
 #include "transform/simplify.hpp"
@@ -13,9 +14,7 @@
 #include <iostream>
 #include <stdexcept>
 
-namespace grh = wolvrix::lib::grh;
 namespace transform = wolvrix::lib::transform;
-namespace store = wolvrix::lib::store;
 
 namespace {
 void require(bool condition, std::string_view message)
@@ -30,17 +29,17 @@ void rejects(const std::function<void()>& action, std::string_view message)
     require(rejected, message);
 }
 
-bool verify(grh::Design& design)
+bool verify(::wolvrix::lib::core::Design& design)
 {
-    transform::PassManager manager;
+    ::wolvrix::lib::core::PassManager manager;
     manager.addPass(std::make_unique<transform::GrhVerifyPass>());
-    transform::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     return manager.run(design, diagnostics).success && !diagnostics.hasError();
 }
 
 void testTypesAndAssign()
 {
-    grh::LogicalType array{grh::ValueType::Logic, 48, true, grh::LogicDomain::TwoState, {2, 3}};
+    ::wolvrix::lib::core::LogicalType array{::wolvrix::lib::core::ValueType::Logic, 48, true, ::wolvrix::lib::core::LogicDomain::TwoState, {2, 3}};
     require(array.leafWidth() == 8, "array geometry");
     for (const std::vector<int64_t> shape : {std::vector<int64_t>{0}, {-1}, {5}, {INT64_MAX, 2}})
     {
@@ -49,10 +48,10 @@ void testTypesAndAssign()
         rejects([&] { invalid.validate(); }, "invalid geometry accepted");
     }
     auto invalid = array;
-    invalid.kind = grh::ValueType::String;
+    invalid.kind = ::wolvrix::lib::core::ValueType::String;
     rejects([&] { invalid.validate(); }, "string array accepted");
 
-    grh::Design design;
+    ::wolvrix::lib::core::Design design;
     auto& graph = design.createGraph("top");
     design.markAsTop("top");
     const auto source = graph.createValue(graph.internSymbol("source"), array);
@@ -61,16 +60,16 @@ void testTypesAndAssign()
     flatType.shape.clear();
     flatType.isSigned = false;
     const auto flat = graph.createValue(graph.internSymbol("flat"), flatType);
-    const auto assign = graph.createOperation(grh::OperationKind::kAssign);
+    const auto assign = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign);
     graph.addOperand(assign, source);
     graph.addResult(assign, flat);
     graph.bindOutputPort("flat", flat);
     require(verify(design), "equal-width array reinterpretation rejected");
     rejects([&] { graph.replaceAllUses(flat, source); }, "different full types aliased");
-    const auto view = graph.replaceAllUsesWithView(flat, source);
+    const auto view = ::wolvrix::lib::dialect::grh::replaceAllUsesWithView(graph, flat, source);
     require(graph.sameValueType(flat, view) && graph.valueShape(source).size() == 2,
             "view changed the source or dropped its result type");
-    require(graph.opKind(graph.valueDef(view)) == grh::OperationKind::kAssign,
+    require(graph.opKind(graph.valueDef(view)) == ::wolvrix::lib::dialect::grh::op::assign,
             "view must use assign");
     require(verify(design), "typed view failed verification");
     auto wrong = flatType;
@@ -79,57 +78,57 @@ void testTypesAndAssign()
     require(!verify(design), "unequal-width assign accepted");
     graph.setValueLogicalType(flat, flatType);
     wrong = flatType;
-    wrong.domain = grh::LogicDomain::FourState;
+    wrong.domain = ::wolvrix::lib::core::LogicDomain::FourState;
     graph.setValueLogicalType(flat, wrong);
     require(!verify(design), "implicit domain projection accepted");
-    require(!grh::parseOperationKind("kAssignAs"), "removed kind still parsed");
+    require(!::wolvrix::lib::core::parseOperationKind("kAssignAs"), "removed kind still parsed");
 }
 
 void testLifecycleAndJson()
 {
-    grh::Design design;
+    ::wolvrix::lib::core::Design design;
     auto& graph = design.createGraph("top");
     design.markAsTop("top");
-    auto type = grh::LogicalType{grh::ValueType::Logic, 8, false, grh::LogicDomain::TwoState, {1}};
+    auto type = ::wolvrix::lib::core::LogicalType{::wolvrix::lib::core::ValueType::Logic, 8, false, ::wolvrix::lib::core::LogicDomain::TwoState, {1}};
     const auto unused = graph.createValue(graph.internSymbol("unused"), type);
     const auto value = graph.createValue(graph.internSymbol("input"), type);
     graph.bindInputPort("input", value);
-    auto stamp = transform::DesignStamp::capture(graph);
+    auto stamp = ::wolvrix::lib::core::DesignStamp::capture(graph);
     graph.setMetadata("test.stage", std::string("complete"));
     require(!stamp.matches(graph), "metadata did not invalidate stamp");
-    stamp = transform::DesignStamp::capture(graph);
+    stamp = ::wolvrix::lib::core::DesignStamp::capture(graph);
     graph.eraseValue(unused);
     require(!stamp.matches(graph), "erase did not invalidate stamp");
-    stamp = transform::DesignStamp::capture(graph);
+    stamp = ::wolvrix::lib::core::DesignStamp::capture(graph);
     graph.freeze();
     require(!stamp.matches(graph), "freeze did not invalidate remapped IDs");
     const auto live = graph.findValue("input");
     require(live.index == 1 && live.generation == 0 && graph.valueLogicalType(live) == type,
             "freeze lost type/domain or failed to compact IDs");
-    stamp = transform::DesignStamp::capture(graph);
+    stamp = ::wolvrix::lib::core::DesignStamp::capture(graph);
     graph.setValueSymbol(live, graph.internSymbol("renamed"));
     require(!stamp.matches(graph), "rename did not invalidate stamp");
-    stamp = transform::DesignStamp::capture(graph);
+    stamp = ::wolvrix::lib::core::DesignStamp::capture(graph);
     const auto result = graph.createValue(type);
     require(!stamp.matches(graph), "create did not invalidate stamp");
-    stamp = transform::DesignStamp::capture(graph);
+    stamp = ::wolvrix::lib::core::DesignStamp::capture(graph);
     graph.bindOutputPort("out", result);
     require(!stamp.matches(graph), "port mutation did not invalidate stamp");
 
     auto clone = design.clone();
     require(clone.instanceId() != design.instanceId(), "clone inherited identity");
-    require(!transform::DesignStamp::capture(graph).matches(*clone.findGraph("top")), "clone reused stamp");
+    require(!::wolvrix::lib::core::DesignStamp::capture(graph).matches(*clone.findGraph("top")), "clone reused stamp");
     require(clone.findGraph("top")->valueLogicalType(clone.findGraph("top")->findValue("renamed")) == type,
             "clone lost full type");
-    for (const auto mode : {store::JsonPrintMode::Compact, store::JsonPrintMode::Pretty,
-                            store::JsonPrintMode::PrettyCompact})
+    for (const auto mode : {::wolvrix::lib::core::JsonPrintMode::Compact, ::wolvrix::lib::core::JsonPrintMode::Pretty,
+                            ::wolvrix::lib::core::JsonPrintMode::PrettyCompact})
     {
-        store::StoreOptions options;
+        ::wolvrix::lib::core::StoreOptions options;
         options.jsonMode = mode;
-        store::StoreJson serializer;
+        ::wolvrix::lib::core::StoreJson serializer;
         const auto json = serializer.storeToString(design, options);
         require(json.has_value(), "store failed");
-        auto restored = grh::Design::fromJsonString(*json);
+        auto restored = ::wolvrix::lib::core::Design::fromJsonString(*json);
         auto& loaded = *restored.findGraph("top");
         require(loaded.valueLogicalType(loaded.findValue("renamed")) == type, "JSON lost domain/shape");
         require(loaded.metadata("test.stage") == graph.metadata("test.stage"), "JSON lost graph metadata");
@@ -137,7 +136,7 @@ void testLifecycleAndJson()
         std::string invalid = *json;
         const auto at = invalid.find("2state");
         invalid.replace(at, 6, "8state");
-        rejects([&] { grh::Design::fromJsonString(invalid); }, "unknown domain accepted");
+        rejects([&] { ::wolvrix::lib::core::Design::fromJsonString(invalid); }, "unknown domain accepted");
     }
     const uint64_t oldIdentity = design.instanceId();
     design = clone.clone();
@@ -147,61 +146,57 @@ void testLifecycleAndJson()
 
 void testSessionAndCompatibility()
 {
-    transform::SessionStore session;
-    rejects([&] { transform::requireSessionValue<int>(nullptr, "x"); }, "null session accepted");
-    rejects([&] { transform::requireSessionValue<int>(&session, "x"); }, "missing slot accepted");
+    ::wolvrix::lib::core::SessionStore session;
+    rejects([&] { ::wolvrix::lib::core::requireSessionValue<int>(nullptr, "x"); }, "null session accepted");
+    rejects([&] { ::wolvrix::lib::core::requireSessionValue<int>(&session, "x"); }, "missing slot accepted");
     session["x"] = nullptr;
-    rejects([&] { transform::requireSessionValue<int>(&session, "x"); }, "null slot accepted");
-    session["x"] = std::make_unique<transform::SessionSlotValue<std::string>>(std::string("x"));
-    rejects([&] { transform::requireSessionValue<int>(&session, "x"); }, "wrong slot type accepted");
-    session["x"] = std::make_unique<transform::SessionSlotValue<int>>(7);
-    require(transform::requireSessionValue<int>(&session, "x") == 7, "typed session read");
+    rejects([&] { ::wolvrix::lib::core::requireSessionValue<int>(&session, "x"); }, "null slot accepted");
+    session["x"] = std::make_unique<::wolvrix::lib::core::SessionSlotValue<std::string>>(std::string("x"));
+    rejects([&] { ::wolvrix::lib::core::requireSessionValue<int>(&session, "x"); }, "wrong slot type accepted");
+    session["x"] = std::make_unique<::wolvrix::lib::core::SessionSlotValue<int>>(7);
+    require(::wolvrix::lib::core::requireSessionValue<int>(&session, "x") == 7, "typed session read");
 
-    grh::Design design;
+    ::wolvrix::lib::core::Design design;
     auto& graph = design.createGraph("top");
-    graph.setMetadata("grhsim.stage", std::string("converted"));
-    transform::PassManager manager;
+    graph.setMetadata("grhsim.stage", std::string("unrecognized-workflow-data"));
+    ::wolvrix::lib::core::PassManager manager;
     manager.addPass(std::make_unique<transform::SimplifyPass>());
-    transform::PassDiagnostics diagnostics;
-    require(!manager.run(design, diagnostics).success, "unadapted simplify accepted simulation form");
-    require(verify(design), "public verifier rejected an empty simulation graph");
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
+    require(manager.run(design, diagnostics).success, "metadata changed pass dialect admission");
+    require(verify(design), "public verifier interpreted workflow metadata");
 }
 
 void testStateTypesAndInitialization()
 {
-    grh::Design design;
+    ::wolvrix::lib::core::Design design;
     auto& graph = design.createGraph("state_types");
     design.markAsTop("state_types");
-    const grh::LogicalType type{grh::ValueType::Logic, 16, false, grh::LogicDomain::TwoState, {2}};
-    const auto state = graph.createOperation(grh::OperationKind::kRegister, graph.internSymbol("q"));
-    grh::setStateLogicalType(graph, state, type);
-    grh::setStateInitSpec(graph, state, {{grh::InitKind::Fill, "8'h0"}});
-    const auto read = graph.createOperation(grh::OperationKind::kRegisterReadPort);
+    const ::wolvrix::lib::core::LogicalType type{::wolvrix::lib::core::ValueType::Logic, 16, false, ::wolvrix::lib::core::LogicDomain::TwoState, {2}};
+    const auto state = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol("q"));
+    ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, state, type);
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Fill, "8'h0"}});
+    const auto read = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort);
     const auto value = graph.createValue(type);
     graph.setAttr(read, "regSymbol", std::string("q"));
     graph.addResult(read, value);
     graph.bindOutputPort("q", value);
     require(verify(design), "valid typed state rejected");
     auto wrong = type;
-    wrong.domain = grh::LogicDomain::FourState;
+    wrong.domain = ::wolvrix::lib::core::LogicDomain::FourState;
     graph.setValueLogicalType(value, wrong);
     require(!verify(design), "read domain mismatch accepted");
     graph.setValueLogicalType(value, type);
     graph.eraseAttr(state, "initSpecValues");
     require(!verify(design), "incomplete typed initializer accepted");
-    grh::setStateInitSpec(graph, state, {{grh::InitKind::Fill, "8'h0"}});
-    graph.setMetadata("grhsim.stage", std::string("converted"));
-    require(verify(design), "canonical converted state rejected");
-    graph.eraseAttr(state, "domain");
-    require(!verify(design), "converted state with implicit domain accepted");
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Fill, "8'h0"}});
 
-    for (const auto kind : {grh::ValueType::Real, grh::ValueType::String})
+    for (const auto kind : {::wolvrix::lib::core::ValueType::Real, ::wolvrix::lib::core::ValueType::String})
     {
-        const auto declaration = graph.createOperation(grh::OperationKind::kRegister);
-        grh::setStateLogicalType(graph, declaration, {kind, 1, false, grh::LogicDomain::FourState, {}});
-        const auto init = grh::stateInitSpec(graph, declaration);
-        require(init.size() == 1 && init[0].kind == grh::InitKind::Constant &&
-                init[0].value == (kind == grh::ValueType::Real ? "0" : ""),
+        const auto declaration = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl);
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, declaration, {kind, 1, false, ::wolvrix::lib::core::LogicDomain::FourState, {}});
+        const auto init = ::wolvrix::lib::dialect::grh::stateInitSpec(graph, declaration);
+        require(init.size() == 1 && init[0].kind == ::wolvrix::lib::dialect::grh::InitKind::Constant &&
+                init[0].value == (kind == ::wolvrix::lib::core::ValueType::Real ? "0" : ""),
                 "non-logic state inherited an unknown-bit default");
     }
 }
@@ -212,39 +207,39 @@ void testHierarchyTypeBoundaries()
     for (const bool shapedParent : {false, true})
     for (const bool wrongDomain : {false, true})
     {
-        grh::Design design;
+        ::wolvrix::lib::core::Design design;
         auto& child = design.createGraph("child");
         auto& top = design.createGraph("top");
         design.markAsTop("top");
-        const grh::LogicalType childType{grh::ValueType::Logic, 16, true, grh::LogicDomain::TwoState, {2}};
+        const ::wolvrix::lib::core::LogicalType childType{::wolvrix::lib::core::ValueType::Logic, 16, true, ::wolvrix::lib::core::LogicDomain::TwoState, {2}};
         auto parentType = childType;
         parentType.isSigned = false;
         parentType.shape = shapedParent ? std::vector<int64_t>{4} : std::vector<int64_t>{};
         auto inputType = parentType;
-        if (wrongDomain) inputType.domain = grh::LogicDomain::FourState;
+        if (wrongDomain) inputType.domain = ::wolvrix::lib::core::LogicDomain::FourState;
         const auto input = child.createValue(child.internSymbol("i"), childType);
         const auto output = child.createValue(child.internSymbol("o"), childType);
         child.bindInputPort("i", input);
         child.bindOutputPort("o", output);
-        const auto invert = child.createOperation(grh::OperationKind::kNot);
+        const auto invert = child.createOperation(::wolvrix::lib::dialect::grh::op::bitNot);
         child.addOperand(invert, input);
         child.addResult(invert, output);
         const auto source = top.createValue(top.internSymbol("source"), inputType);
         const auto result = top.createValue(top.internSymbol("result"), parentType);
         top.bindInputPort("source", source);
         top.bindOutputPort("result", result);
-        const auto instance = top.createOperation(grh::OperationKind::kInstance);
+        const auto instance = top.createOperation(::wolvrix::lib::dialect::grh::op::instance);
         top.addOperand(instance, source);
         top.addResult(instance, result);
         top.setAttr(instance, "moduleName", std::string("child"));
         top.setAttr(instance, "instanceName", std::string("u"));
         top.setAttr(instance, "inputPortName", std::vector<std::string>{"i"});
         top.setAttr(instance, "outputPortName", std::vector<std::string>{"o"});
-        transform::PassManager manager;
+        ::wolvrix::lib::core::PassManager manager;
         if (flatten) manager.addPass(std::make_unique<transform::HierFlattenPass>());
         else manager.addPass(std::make_unique<transform::InstanceInlinePass>(transform::InstanceInlineOptions{"top.u"}));
         manager.addPass(std::make_unique<transform::GrhVerifyPass>());
-        transform::PassDiagnostics diagnostics;
+        ::wolvrix::lib::core::PassDiagnostics diagnostics;
         const auto status = manager.run(design, diagnostics);
         require(status.success != wrongDomain, "hierarchy boundary accepted implicit domain conversion or rejected legal retyping");
         if (wrongDomain) continue;
@@ -252,14 +247,14 @@ void testHierarchyTypeBoundaries()
                 "hierarchy expansion mutated an existing parent value's type");
         bool found = false;
         for (const auto op : top.operations())
-            if (top.opKind(op) == grh::OperationKind::kNot)
+            if (top.opKind(op) == ::wolvrix::lib::dialect::grh::op::bitNot)
             {
                 found = true;
                 require(top.valueLogicalType(top.opOperands(op)[0]) == childType &&
                         top.valueLogicalType(top.opResults(op)[0]) == childType,
                         "hierarchy expansion dropped the child's complete type");
             }
-        require(found && top.opKind(top.valueDef(result)) == grh::OperationKind::kAssign,
+        require(found && top.opKind(top.valueDef(result)) == ::wolvrix::lib::dialect::grh::op::assign,
                 "hierarchy output conversion was not represented by equal-width assign");
     }
 }

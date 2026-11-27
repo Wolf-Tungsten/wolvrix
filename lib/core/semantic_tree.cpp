@@ -4,7 +4,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace wolvrix::lib::grh {
+namespace wolvrix::lib::core {
 
 namespace {
 uint64_t memberKey(SemanticEntityRef entity) {
@@ -505,4 +505,4 @@ void SemanticTree::removeAnchor(SemanticId id, SemanticEntityRef entity) {
     node(id); auto& item = nodes_[id]; removeMember(item.anchorHead, item.anchorCount, entity);
 }
 
-} // namespace wolvrix::lib::grh
+} // namespace wolvrix::lib::core

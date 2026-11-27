@@ -13,12 +13,11 @@ struct ConstantAnalysisOptions {
 // Propagate values that are provably constant through pure ordinary-GRH
 // expressions.  This pass deliberately keeps graph liveness and declaration
 // retention at the caller's boundary; it never runs DCE.
-class ConstantAnalysisPass final : public Pass {
+class ConstantAnalysisPass final : public core::Pass {
 public:
     explicit ConstantAnalysisPass(ConstantAnalysisOptions options = {});
 
-    PassResult run() override;
-    bool supportsDialect(std::string_view dialect) const noexcept override;
+    core::PassResult run() override;
 
 private:
     ConstantAnalysisOptions options_;

@@ -45,15 +45,15 @@ with wolvrix.Session() as sess:
 | [`memory-init-check`](memory-init-check.md) | validate memory initialization consistency | memory checking |
 | [`repcut`](repcut.md) | partition one graph with RepCut | large-graph partitioning |
 | [`simplify`](simplify.md) | run standard IR simplifications | general cleanup and optimization |
-| [`grhsim-dialect-translate`](grhsim-transforms.md) | convert simulation writes/events/calls on the same GRH graph | flat, unpartitioned simulation form; `grh-to-grhsim` is a compatibility alias |
+| [`grhsim-dialect-translate`](grhsim-transforms.md) | convert writes, events and calls on the same Wolvrix IR graph | flat, unpartitioned simulation graph |
 | [`expr-opt`](grhsim-transforms.md#expr-opt) | GSIM-compatible expression-tree cleanup | after external DCE, before conversion |
 | [`used-bits`](grhsim-transforms.md#used-bits) | backward used-bit analysis and width narrowing | after expression cleanup, before conversion |
 | [`split-nodes`](grhsim-transforms.md#split-nodes) | split independently used static bit ranges in scalar GRH expressions | after used-bit narrowing, before the second external DCE |
 | [`constant-analysis`](grhsim-transforms.md#constant-analysis) | propagate provably constant pure GRH expressions | after SplitNodes and an explicit DCE, before conversion |
 | [`alias-analysis`](grhsim-transforms.md#alias-analysis) | redirect identity scalar views to their source values | after constant propagation, before pattern detection |
 | [`pattern-detect`](grhsim-transforms.md#pattern-detect) | expose safe concat/equality patterns | after alias analysis, before common-expression sharing |
-| [`comm-expr`](grhsim-transforms.md#common-expr) | share repeated pure scalar expression trees | before the final explicit DCE and conversion; `common-expr` is a compatibility alias |
-| [`split-event-and-output`](grhsim-transforms.md) | extract Event/Output closures and histories | first simulation owners; `grhsim-split-event-and-output` is an alias |
+| [`common-expr`](grhsim-transforms.md#common-expr) | share repeated pure scalar expression trees | before the final explicit DCE and conversion |
+| [`split-event-and-output`](grhsim-transforms.md) | extract Event/Output closures and histories | first simulation owners |
 | [`split-nonsink-and-sink`](grhsim-transforms.md) | classify General work and state writes by total size | NonSink, SmallSink and LargeSink |
 | [`partition-nonsink`](grhsim-transforms.md#activity-partitioning) | form activity supernodes and leaves | activation granularity |
 | [`partition-sink`](grhsim-transforms.md#sink-groups-and-sinkschedule) | preserve ordered writer runs and publish SinkSchedule | current CPU emission |

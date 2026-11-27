@@ -1,4 +1,5 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
 #include "transform/strip_debug.hpp"
 #include "core/transform.hpp"
 
@@ -8,6 +9,7 @@
 #include <vector>
 
 using namespace wolvrix::lib::transform;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -18,23 +20,23 @@ namespace
         return 1;
     }
 
-    wolvrix::lib::grh::ValueId makeConst(wolvrix::lib::grh::Graph &graph,
+    wolvrix::lib::core::ValueId makeConst(wolvrix::lib::core::Graph &graph,
                                          const std::string &valueName,
                                          const std::string &opName,
                                          int64_t width,
                                          bool isSigned,
                                          const std::string &literal)
     {
-        const wolvrix::lib::grh::SymbolId valueSym = graph.internSymbol(valueName);
-        const wolvrix::lib::grh::SymbolId opSym = graph.internSymbol(opName);
-        const wolvrix::lib::grh::ValueId val = graph.createValue(valueSym, static_cast<int32_t>(width), isSigned);
-        const wolvrix::lib::grh::OperationId op = graph.createOperation(wolvrix::lib::grh::OperationKind::kConstant, opSym);
+        const wolvrix::lib::core::SymbolId valueSym = graph.internSymbol(valueName);
+        const wolvrix::lib::core::SymbolId opSym = graph.internSymbol(opName);
+        const wolvrix::lib::core::ValueId val = graph.createValue(valueSym, static_cast<int32_t>(width), isSigned);
+        const wolvrix::lib::core::OperationId op = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant, opSym);
         graph.addResult(op, val);
         graph.setAttr(op, "constValue", literal);
         return val;
     }
 
-    std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation &op, std::string_view key)
+    std::optional<std::string> getAttrString(const wolvrix::lib::core::Operation &op, std::string_view key)
     {
         auto attr = op.attr(key);
         if (!attr)
@@ -52,58 +54,58 @@ namespace
 
 int runBasicTest()
 {
-    wolvrix::lib::grh::Design design;
-    wolvrix::lib::grh::Graph &graph = design.createGraph("top");
+    wolvrix::lib::core::Design design;
+    wolvrix::lib::core::Graph &graph = design.createGraph("top");
 
     auto makeValue = [&](const std::string &name) {
-        wolvrix::lib::grh::SymbolId sym = graph.internSymbol(name);
+        wolvrix::lib::core::SymbolId sym = graph.internSymbol(name);
         return graph.createValue(sym, 1, false);
     };
 
-    wolvrix::lib::grh::ValueId inA = makeValue("a");
-    wolvrix::lib::grh::ValueId inB = makeValue("b");
+    wolvrix::lib::core::ValueId inA = makeValue("a");
+    wolvrix::lib::core::ValueId inB = makeValue("b");
     graph.bindInputPort("a", inA);
     graph.bindInputPort("b", inB);
 
-    wolvrix::lib::grh::ValueId outY = makeValue("y");
+    wolvrix::lib::core::ValueId outY = makeValue("y");
     graph.bindOutputPort("y", outY);
 
-    wolvrix::lib::grh::ValueId c0 = makeConst(graph, "c0", "c0_op", 1, false, "1'b1");
+    wolvrix::lib::core::ValueId c0 = makeConst(graph, "c0", "c0_op", 1, false, "1'b1");
 
-    wolvrix::lib::grh::OperationId notOp = graph.createOperation(wolvrix::lib::grh::OperationKind::kNot, graph.internSymbol("not_op"));
-    wolvrix::lib::grh::ValueId notVal = makeValue("not_val");
+    wolvrix::lib::core::OperationId notOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot, graph.internSymbol("not_op"));
+    wolvrix::lib::core::ValueId notVal = makeValue("not_val");
     graph.addOperand(notOp, c0);
     graph.addResult(notOp, notVal);
 
-    wolvrix::lib::grh::OperationId dpiImport =
-        graph.createOperation(wolvrix::lib::grh::OperationKind::kDpicImport, graph.internSymbol("dpi_func"));
+    wolvrix::lib::core::OperationId dpiImport =
+        graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, graph.internSymbol("dpi_func"));
     (void)dpiImport;
 
-    wolvrix::lib::grh::OperationId dpiCall =
-        graph.createOperation(wolvrix::lib::grh::OperationKind::kDpicCall, graph.internSymbol("dpi_call"));
+    wolvrix::lib::core::OperationId dpiCall =
+        graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall, graph.internSymbol("dpi_call"));
     graph.addOperand(dpiCall, inA);
     graph.addOperand(dpiCall, c0);
     graph.addOperand(dpiCall, inB);
-    wolvrix::lib::grh::ValueId dpiRes = makeValue("dpi_res");
+    wolvrix::lib::core::ValueId dpiRes = makeValue("dpi_res");
     graph.addResult(dpiCall, dpiRes);
     graph.setAttr(dpiCall, "targetImportSymbol", std::string("dpi_func"));
 
-    wolvrix::lib::grh::OperationId sysTask =
-        graph.createOperation(wolvrix::lib::grh::OperationKind::kSystemTask, graph.internSymbol("sys_task"));
+    wolvrix::lib::core::OperationId sysTask =
+        graph.createOperation(::wolvrix::lib::dialect::grh::op::systemTask, graph.internSymbol("sys_task"));
     graph.addOperand(sysTask, inB);
     graph.setAttr(sysTask, "name", std::string("$display"));
 
-    wolvrix::lib::grh::OperationId inst =
-        graph.createOperation(wolvrix::lib::grh::OperationKind::kInstance, graph.internSymbol("u_child"));
+    wolvrix::lib::core::OperationId inst =
+        graph.createOperation(::wolvrix::lib::dialect::grh::op::instance, graph.internSymbol("u_child"));
     graph.setAttr(inst, "moduleName", std::string("child"));
     graph.setAttr(inst, "inputPortName", std::vector<std::string>{"in1"});
     graph.setAttr(inst, "outputPortName", std::vector<std::string>{"out1"});
-    wolvrix::lib::grh::ValueId instOut = makeValue("inst_out");
+    wolvrix::lib::core::ValueId instOut = makeValue("inst_out");
     graph.addOperand(inst, inA);
     graph.addResult(inst, instOut);
 
-    wolvrix::lib::grh::OperationId assign =
-        graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign, graph.internSymbol("assign_y"));
+    wolvrix::lib::core::OperationId assign =
+        graph.createOperation(::wolvrix::lib::dialect::grh::op::assign, graph.internSymbol("assign_y"));
     graph.addOperand(assign, dpiRes);
     graph.addResult(assign, outY);
 
@@ -224,33 +226,33 @@ int runBasicTest()
 
 int runImportRenameTest()
 {
-    wolvrix::lib::grh::Design design;
-    wolvrix::lib::grh::Graph &graph = design.createGraph("top");
+    wolvrix::lib::core::Design design;
+    wolvrix::lib::core::Graph &graph = design.createGraph("top");
 
     auto makeValue = [&](const std::string &name) {
-        wolvrix::lib::grh::SymbolId sym = graph.internSymbol(name);
+        wolvrix::lib::core::SymbolId sym = graph.internSymbol(name);
         return graph.createValue(sym, 1, false);
     };
 
-    wolvrix::lib::grh::ValueId inDpi = makeValue("in_dpi");
+    wolvrix::lib::core::ValueId inDpi = makeValue("in_dpi");
     graph.bindInputPort("in_dpi", inDpi);
 
-    wolvrix::lib::grh::ValueId outY = makeValue("y");
+    wolvrix::lib::core::ValueId outY = makeValue("y");
     graph.bindOutputPort("y", outY);
 
-    wolvrix::lib::grh::OperationId dpiImport =
-        graph.createOperation(wolvrix::lib::grh::OperationKind::kDpicImport, graph.internSymbol("dpi_func"));
+    wolvrix::lib::core::OperationId dpiImport =
+        graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, graph.internSymbol("dpi_func"));
     (void)dpiImport;
 
-    wolvrix::lib::grh::OperationId dpiCall =
-        graph.createOperation(wolvrix::lib::grh::OperationKind::kDpicCall, graph.internSymbol("dpi_call"));
+    wolvrix::lib::core::OperationId dpiCall =
+        graph.createOperation(::wolvrix::lib::dialect::grh::op::dpicCall, graph.internSymbol("dpi_call"));
     graph.addOperand(dpiCall, inDpi);
-    wolvrix::lib::grh::ValueId dpiRes = makeValue("dpi_res");
+    wolvrix::lib::core::ValueId dpiRes = makeValue("dpi_res");
     graph.addResult(dpiCall, dpiRes);
     graph.setAttr(dpiCall, "targetImportSymbol", std::string("dpi_func"));
 
-    wolvrix::lib::grh::OperationId assign =
-        graph.createOperation(wolvrix::lib::grh::OperationKind::kAssign, graph.internSymbol("assign_y"));
+    wolvrix::lib::core::OperationId assign =
+        graph.createOperation(::wolvrix::lib::dialect::grh::op::assign, graph.internSymbol("assign_y"));
     graph.addOperand(assign, dpiRes);
     graph.addResult(assign, outY);
 
@@ -289,11 +291,11 @@ int runImportRenameTest()
     for (const auto opId : topExt->operations())
     {
         const auto op = topExt->getOperation(opId);
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kDpicImport)
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::dpicImport)
         {
             importSym = std::string(op.symbolText());
         }
-        if (op.kind() == wolvrix::lib::grh::OperationKind::kDpicCall)
+        if (op.kind() == ::wolvrix::lib::dialect::grh::op::dpicCall)
         {
             callTarget = getAttrString(op, "targetImportSymbol");
         }
@@ -313,40 +315,40 @@ int runImportRenameTest()
 
 int runInstancePathTest()
 {
-    wolvrix::lib::grh::Design design;
-    wolvrix::lib::grh::Graph &child = design.createGraph("child");
-    wolvrix::lib::grh::Graph &top = design.createGraph("top");
+    wolvrix::lib::core::Design design;
+    wolvrix::lib::core::Graph &child = design.createGraph("child");
+    wolvrix::lib::core::Graph &top = design.createGraph("top");
 
     auto makeChildValue = [&](const std::string &name) {
-        wolvrix::lib::grh::SymbolId sym = child.internSymbol(name);
+        wolvrix::lib::core::SymbolId sym = child.internSymbol(name);
         return child.createValue(sym, 1, false);
     };
     auto makeTopValue = [&](const std::string &name) {
-        wolvrix::lib::grh::SymbolId sym = top.internSymbol(name);
+        wolvrix::lib::core::SymbolId sym = top.internSymbol(name);
         return top.createValue(sym, 1, false);
     };
 
-    wolvrix::lib::grh::ValueId childIn = makeChildValue("a");
-    wolvrix::lib::grh::ValueId childOut = makeChildValue("y");
+    wolvrix::lib::core::ValueId childIn = makeChildValue("a");
+    wolvrix::lib::core::ValueId childOut = makeChildValue("y");
     child.bindInputPort("a", childIn);
     child.bindOutputPort("y", childOut);
 
-    wolvrix::lib::grh::OperationId sysTask =
-        child.createOperation(wolvrix::lib::grh::OperationKind::kSystemTask, child.internSymbol("child_debug_task"));
+    wolvrix::lib::core::OperationId sysTask =
+        child.createOperation(::wolvrix::lib::dialect::grh::op::systemTask, child.internSymbol("child_debug_task"));
     child.addOperand(sysTask, childIn);
     child.setAttr(sysTask, "name", std::string("$display"));
 
-    wolvrix::lib::grh::OperationId assign =
-        child.createOperation(wolvrix::lib::grh::OperationKind::kAssign, child.internSymbol("assign_y"));
+    wolvrix::lib::core::OperationId assign =
+        child.createOperation(::wolvrix::lib::dialect::grh::op::assign, child.internSymbol("assign_y"));
     child.addOperand(assign, childIn);
     child.addResult(assign, childOut);
 
-    wolvrix::lib::grh::ValueId topIn = makeTopValue("a");
-    wolvrix::lib::grh::ValueId topOut = makeTopValue("y");
+    wolvrix::lib::core::ValueId topIn = makeTopValue("a");
+    wolvrix::lib::core::ValueId topOut = makeTopValue("y");
     top.bindInputPort("a", topIn);
     top.bindOutputPort("y", topOut);
-    wolvrix::lib::grh::OperationId inst =
-        top.createOperation(wolvrix::lib::grh::OperationKind::kInstance, top.internSymbol("u_child"));
+    wolvrix::lib::core::OperationId inst =
+        top.createOperation(::wolvrix::lib::dialect::grh::op::instance, top.internSymbol("u_child"));
     top.addOperand(inst, topIn);
     top.addResult(inst, topOut);
     top.setAttr(inst, "moduleName", std::string("child"));

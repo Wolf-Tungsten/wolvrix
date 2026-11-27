@@ -16,12 +16,12 @@ The simulation stages then operate on that same design:
 
 | Step | Result |
 | --- | --- |
-| `grh-to-grhsim` | Explicit logic domain, edge detectors and simulation writers/calls; no partitions |
-| `dead-code-elim` → `expr-opt` → `used-bits` → `split-nodes` → `dead-code-elim` → `constant-analysis` → `dead-code-elim` → `alias-analysis` → `pattern-detect` → `common-expr` → `dead-code-elim` | GSIM-aligned ordinary-GRH liveness, expression cleanup, used-bit narrowing, scalar splitting, constant propagation, aliasing, pattern detection and common-expression sharing before `grh-to-grhsim`; declaration anchors are off by default |
-| `grhsim-split-event-and-output` | Event, General and Output owners |
-| `grhsim-split-nonsink-and-sink` | General becomes NonSink, SmallSink and LargeSink |
-| `grhsim-partition-nonsink` | Activity partitions and complete leaf owners |
-| `grhsim-partition-sink` | Ordered sink groups/runs and a typed `SinkSchedule` in the session |
+| `grhsim-dialect-translate` | Explicit logic domain, edge detectors and simulation writers/calls; no partitions |
+| `dead-code-elim` → `expr-opt` → `used-bits` → `split-nodes` → `dead-code-elim` → `constant-analysis` → `dead-code-elim` → `alias-analysis` → `pattern-detect` → `common-expr` → `dead-code-elim` | GSIM-aligned ordinary-GRH liveness, expression cleanup, used-bit narrowing, scalar splitting, constant propagation, aliasing, pattern detection and common-expression sharing before `grhsim-dialect-translate`; declaration anchors are off by default |
+| `split-event-and-output` | Event, General and Output owners |
+| `split-nonsink-and-sink` | General becomes NonSink, SmallSink and LargeSink |
+| `partition-nonsink` | Activity partitions and complete leaf owners |
+| `partition-sink` | Ordered sink groups/runs and a typed `SinkSchedule` in the session |
 | `emit_grhsim_cpu_st_cpp` | C++ sources, header, Makefile and manifest |
 
 Pass options and their contracts are specified in [GrhSIM transforms](transform/grhsim-transforms.md).
@@ -43,7 +43,7 @@ with wolvrix.Session() as session:
     # Use the checkpoint's stored sink configuration when rebuilding its schedule.
     info = session.graph_metadata(design="design.main", top="top")
     guard = int(info["metadata"]["grhsim.sinkConfig"])
-    session.run_pass("grhsim-partition-sink", design="design.main", top="top",
+    session.run_pass("partition-sink", design="design.main", top="top",
                      enable_guard_min_size=guard)
     session.emit_grhsim_cpu_st_cpp(design="design.main", top=["top"],
                                  output="ptmp/model", max_function_lines=1024)
@@ -52,16 +52,12 @@ with wolvrix.Session() as session:
 An earlier checkpoint resumes the remaining stages through the shared flow.
 `make reemit_grhsim` is the supported playground entry for this operation.
 
-Every completed stage uses [GRH JSON](grh/grh-json-spec.md), with design-root
-`formatVersion=4` and dialect versions `grh:2`, `grhsim:1` and, when used,
-`grhsim.cpu:1`. Types, InitSpec, declaration/generate metadata, owner paths and
-stage/configuration attributes survive store/load. Resolved schedules and
-emitter storage/chunk plans are not serialized. Load/clone creates a new
-instance; mutations, freeze and rename invalidate resolved schedules. Rebuild
-SinkSchedule in the same session before emission. Missing or stale schedules,
-unknown stages/dialects and retired independent-IR JSON are rejected.
-Older checkpoints are not readable; regenerate them from source. Graph-local IDs
-and SemanticTree node IDs are structural references only within the current Graph.
+Each completed stage uses Wolvrix IR JSON. Types, InitSpec, declaration and
+generate metadata, owner paths, and partition configuration survive store and
+load. Loading or cloning creates a new design instance. Rebuild SinkSchedule
+in that session before emission and after mutations that invalidate it.
+Graph-local IDs and SemanticTree node IDs reference entities in the current
+Graph. [Wolvrix IR JSON specification](grh/grh-json-spec.md)
 
 The removed Python APIs are `lower_grhsim`, `run_grhsim_pass`,
 `run_grhsim_pipeline`, `load_grhsim`, `store_grhsim` and
@@ -82,7 +78,7 @@ function splitting and diagnostics.
 
 | Area | Supported contract and rejection boundary |
 | --- | --- |
-| Logic types | GRH/JSON and transforms represent TwoState/FourState, signedness and multidimensional shape. The CPU emitter requires explicit TwoState Logic and rejects FourState rather than projecting it silently. `grh-to-grhsim` performs the selected projection. |
+| Logic types | GRH/JSON and transforms represent TwoState/FourState, signedness and multidimensional shape. The CPU emitter requires explicit TwoState Logic and rejects FourState rather than projecting it silently. `grhsim-dialect-translate` performs the selected projection. |
 | Arrays | Width is total width; shape is outermost-first. `arrayCreate(a,b)` puts a at element 0/low bits, unlike `concat(a,b)`. Full, partial and dynamic access, masked/whole/fill writes and alias-safe snapshots follow the GRH contracts. Invalid shape, domain mismatch, overflowing geometry and unequal-width assign are rejected. |
 | Host ABI | Little-endian Clang with `_BitInt` support; Logic up to 64 bits uses integer containers, wider leaves use native unsigned `_BitInt` with width masking. Arrays use caller-owned nested storage; ABI/helper boundaries use explicit buffers. Real/String are scalar `double`/`std::string`. |
 | Calls and tasks | Guarded DPI input/output/inout and held results, original effect order, monitor/strobe history, supported formatting/file tasks and finish/error behavior are executed. A live unsupported system function/task fails emission; runtime random supports the no-argument scalar `$random` form up to 32 bits with one held sample per eval. |

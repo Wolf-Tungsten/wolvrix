@@ -1,4 +1,5 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "transform/dead_code_elim.hpp"
 
@@ -12,7 +13,6 @@
 #include <utility>
 #include <vector>
 
-namespace grh = wolvrix::lib::grh;
 namespace transform = wolvrix::lib::transform;
 
 namespace {
@@ -22,10 +22,10 @@ int fail(const std::string &message) {
     return 1;
 }
 
-grh::ValueId constant(grh::Graph &graph, const std::string &name, int32_t width,
-                      const std::string &literal, grh::SemanticId owner) {
+::wolvrix::lib::core::ValueId constant(::wolvrix::lib::core::Graph &graph, const std::string &name, int32_t width,
+                      const std::string &literal, ::wolvrix::lib::core::SemanticId owner) {
     const auto value = graph.createValue(graph.internSymbol(name), width, false);
-    const auto operation = graph.createOperation(grh::OperationKind::kConstant,
+    const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant,
                                                   graph.internSymbol(name + "_op"));
     graph.addResult(operation, value);
     graph.setAttr(operation, "constValue", literal);
@@ -35,12 +35,12 @@ grh::ValueId constant(grh::Graph &graph, const std::string &name, int32_t width,
 }
 
 struct SharedAliasFixture {
-    grh::Design design;
-    grh::Graph &graph;
-    grh::SemanticTree &tree;
-    grh::SemanticId producer, used, unused, consumer;
-    grh::ValueId source, output;
-    grh::OperationId assignment;
+    ::wolvrix::lib::core::Design design;
+    ::wolvrix::lib::core::Graph &graph;
+    ::wolvrix::lib::core::SemanticTree &tree;
+    ::wolvrix::lib::core::SemanticId producer, used, unused, consumer;
+    ::wolvrix::lib::core::ValueId source, output;
+    ::wolvrix::lib::core::OperationId assignment;
 
     SharedAliasFixture(const std::string &name, bool recordUse = true)
         : graph(design.createGraph(name)),
@@ -53,7 +53,7 @@ struct SharedAliasFixture {
         const std::array members{producer, used, unused};
         graph.setValueSemanticIds(source, members);
         output = graph.createValue(graph.internSymbol("output"), 8, false);
-        assignment = graph.createOperation(grh::OperationKind::kAssign,
+        assignment = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                            graph.internSymbol("consume_a_1"));
         graph.addOperand(assignment, source);
         graph.addResult(assignment, output);
@@ -65,10 +65,10 @@ struct SharedAliasFixture {
     }
 
     bool run(bool keepDeclared = false, bool *changed = nullptr) {
-        transform::PassManager manager;
+        ::wolvrix::lib::core::PassManager manager;
         manager.options().keepDeclaredSymbols = keepDeclared;
         manager.addPass(std::make_unique<transform::DeadCodeElimPass>());
-        transform::PassDiagnostics diagnostics;
+        ::wolvrix::lib::core::PassDiagnostics diagnostics;
         const auto result = manager.run(design, diagnostics);
         if (changed) *changed = result.changed;
         return result.success && !diagnostics.hasError() && graph.validateSemanticTree().empty();
@@ -130,7 +130,7 @@ int preserveNativeSourceSets() {
         graph.addValueSemanticIds(fixture.source, {&outside, 1});
         const auto noOperand = std::numeric_limits<uint32_t>::max();
         if (mode == NamedSet || mode == SelectedReadSet) {
-            const auto user = mode == NamedSet ? grh::OperationId{} : graph.valueDef(fixture.source);
+            const auto user = mode == NamedSet ? ::wolvrix::lib::core::OperationId{} : graph.valueDef(fixture.source);
             for (const auto source : {fixture.used, fixture.unused})
                 graph.addSemanticBoundaryUse({source, fixture.consumer, fixture.source, user, noOperand, "data"});
         } else {
@@ -174,10 +174,10 @@ int retireCoveredNamedFallback() {
         auto &graph = fixture.graph;
         auto &tree = fixture.tree;
         const auto noOperand = std::numeric_limits<uint32_t>::max();
-        const auto observe = [&](grh::ValueId input, const std::string &name) {
+        const auto observe = [&](::wolvrix::lib::core::ValueId input, const std::string &name) {
             const auto downstream = tree.addNode(tree.root(), name);
             const auto value = graph.createValue(graph.internSymbol(name + "_value"), 8, false);
-            const auto operation = graph.createOperation(grh::OperationKind::kNot, graph.internSymbol(name + "_op"));
+            const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot, graph.internSymbol(name + "_op"));
             graph.addOperand(operation, input);
             graph.addResult(operation, value);
             graph.setOpSemanticIds(operation, {&downstream, 1});
@@ -196,7 +196,7 @@ int retireCoveredNamedFallback() {
             graph.addSemanticBoundaryUse({fixture.used, target, fixture.source, {}, noOperand, "data"});
         if (mode == MixedNamedSlot) {
             const auto value = graph.createValue(graph.internSymbol("second_target_value"), 8, false);
-            const auto operation = graph.createOperation(grh::OperationKind::kNot, graph.internSymbol("second_target_op"));
+            const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot, graph.internSymbol("second_target_op"));
             graph.addOperand(operation, fixture.source);
             graph.addResult(operation, value);
             graph.setOpSemanticIds(operation, {&target, 1});
@@ -206,7 +206,7 @@ int retireCoveredNamedFallback() {
         if (mode == SelectedTarget) {
             target = fixture.used;
             const auto value = graph.createValue(graph.internSymbol("target_value"), 8, false);
-            const auto operation = graph.createOperation(grh::OperationKind::kAssign, graph.internSymbol("target_op"));
+            const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign, graph.internSymbol("target_op"));
             graph.addOperand(operation, fixture.source);
             graph.addResult(operation, value);
             graph.setOpSemanticIds(operation, {&target, 1});
@@ -232,9 +232,9 @@ int retireCoveredNamedFallback() {
             graph.addSemanticBoundaryUse({target, fixture.used, fixture.source, {}, noOperand, "data"});
         }
         if (mode == SpecialTarget) {
-            grh::SemanticBinding binding;
+            ::wolvrix::lib::core::SemanticBinding binding;
             binding.semantic = target;
-            binding.role = grh::SemanticBindingRole::MemoryReadAddress;
+            binding.role = ::wolvrix::lib::core::SemanticBindingRole::MemoryReadAddress;
             binding.value = fixture.source;
             binding.sourceWidth = 8;
             graph.addSemanticBinding(binding);
@@ -242,12 +242,12 @@ int retireCoveredNamedFallback() {
         if (mode == OpaqueTarget)
             graph.addSemanticBoundaryUse({target, fixture.producer, {}, {}, noOperand, "external_binding"});
         if (mode == StateTarget) {
-            const auto declaration = graph.createOperation(grh::OperationKind::kRegister, graph.internSymbol("unobserved_q"));
+            const auto declaration = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol("unobserved_q"));
             graph.setAttr(declaration, "width", int64_t{8});
             graph.setAttr(declaration, "isSigned", false);
             graph.setOpSemanticIds(declaration, {&target, 1});
             const auto value = graph.createValue(graph.internSymbol("held_q"), 8, false);
-            const auto read = graph.createOperation(grh::OperationKind::kRegisterReadPort, graph.internSymbol("held_q_read"));
+            const auto read = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort, graph.internSymbol("held_q_read"));
             graph.addResult(read, value);
             graph.setAttr(read, "regSymbol", std::string("unobserved_q"));
             graph.setOpSemanticIds(read, {&target, 1});
@@ -279,7 +279,7 @@ int preserveProtectedIdentities() {
         if (mode == 0)
             fixture.graph.bindOutputPort("formal_alias", fixture.source);
         if (mode == 1) {
-            grh::SemanticBinding binding;
+            ::wolvrix::lib::core::SemanticBinding binding;
             binding.semantic = fixture.unused;
             binding.sourceWidth = 0;
             fixture.graph.addSemanticBinding(binding);
@@ -288,9 +288,9 @@ int preserveProtectedIdentities() {
             fixture.graph.addSemanticBoundaryUse({fixture.unused, fixture.producer, {}, {},
                 std::numeric_limits<uint32_t>::max(), "state_update"});
         if (mode == 4) {
-            grh::SemanticBinding binding;
+            ::wolvrix::lib::core::SemanticBinding binding;
             binding.semantic = fixture.unused;
-            binding.role = grh::SemanticBindingRole::MemoryReadAddress;
+            binding.role = ::wolvrix::lib::core::SemanticBindingRole::MemoryReadAddress;
             binding.value = fixture.source;
             binding.sourceWidth = 8;
             fixture.graph.addSemanticBinding(binding);
@@ -302,7 +302,7 @@ int preserveProtectedIdentities() {
 }
 
 int retireUndemandedOperandIdentity() {
-    grh::Design design;
+    ::wolvrix::lib::core::Design design;
     auto &graph = design.createGraph("ordinary_alias_operand_slots");
     auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
     const auto producer = tree.addNode(tree.root(), "producer");
@@ -313,14 +313,14 @@ int retireUndemandedOperandIdentity() {
     const std::array members{producer, high, low};
     graph.setValueSemanticIds(source, members);
     const auto joined = graph.createValue(graph.internSymbol("joined"), 16, false);
-    const auto concat = graph.createOperation(grh::OperationKind::kConcat, graph.internSymbol("concat"));
+    const auto concat = graph.createOperation(::wolvrix::lib::dialect::grh::op::concat, graph.internSymbol("concat"));
     graph.addOperand(concat, source);
     graph.addOperand(concat, source);
     graph.addResult(concat, joined);
     graph.setOpSemanticIds(concat, {&consumer, 1});
     graph.setValueSemanticIds(joined, {&consumer, 1});
     const auto output = graph.createValue(graph.internSymbol("output"), 8, false);
-    const auto slice = graph.createOperation(grh::OperationKind::kSliceStatic, graph.internSymbol("low_bits"));
+    const auto slice = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceStatic, graph.internSymbol("low_bits"));
     graph.addOperand(slice, joined);
     graph.addResult(slice, output);
     graph.setAttr(slice, "sliceStart", int64_t{0});
@@ -330,9 +330,9 @@ int retireUndemandedOperandIdentity() {
     graph.bindOutputPort("out", output);
     graph.addSemanticBoundaryUse({high, consumer, source, concat, 0, "data"});
     graph.addSemanticBoundaryUse({low, consumer, source, concat, 1, "data"});
-    transform::PassManager manager;
+    ::wolvrix::lib::core::PassManager manager;
     manager.addPass(std::make_unique<transform::DeadCodeElimPass>());
-    transform::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     const auto result = manager.run(design, diagnostics);
     if (!result.success || diagnostics.hasError() || tree.contains(high) || !tree.contains(low) ||
         !tree.contains(producer) || !graph.validateSemanticTree().empty())
@@ -341,7 +341,7 @@ int retireUndemandedOperandIdentity() {
 }
 
 int preserveLiveClockIdentity() {
-    grh::Design design;
+    ::wolvrix::lib::core::Design design;
     auto &graph = design.createGraph("live_clock_alias");
     auto &tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
     const auto producer = tree.addNode(tree.root(), "clock_source");
@@ -352,12 +352,12 @@ int preserveLiveClockIdentity() {
     const auto clock = constant(graph, "clock_value", 1, "1'b1", producer);
     const std::array members{producer, clockAlias, unused};
     graph.setValueSemanticIds(clock, members);
-    const auto declaration = graph.createOperation(grh::OperationKind::kRegister, graph.internSymbol("q"));
+    const auto declaration = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol("q"));
     graph.setAttr(declaration, "width", int64_t{8});
     graph.setAttr(declaration, "isSigned", false);
     graph.setOpSemanticIds(declaration, {&current, 1});
     const auto value = graph.createValue(graph.internSymbol("q_value"), 8, false);
-    const auto read = graph.createOperation(grh::OperationKind::kRegisterReadPort, graph.internSymbol("q_read"));
+    const auto read = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort, graph.internSymbol("q_read"));
     graph.addResult(read, value);
     graph.setAttr(read, "regSymbol", std::string("q"));
     graph.setOpSemanticIds(read, {&current, 1});
@@ -365,7 +365,7 @@ int preserveLiveClockIdentity() {
     graph.bindOutputPort("out", value);
     const auto enable = constant(graph, "enable", 1, "1'b1", next);
     const auto data = constant(graph, "data", 8, "8'h46", next);
-    const auto write = graph.createOperation(grh::OperationKind::kRegisterWritePort, graph.internSymbol("q_write"));
+    const auto write = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort, graph.internSymbol("q_write"));
     graph.addOperand(write, enable);
     graph.addOperand(write, data);
     graph.addOperand(write, clock);
@@ -375,9 +375,9 @@ int preserveLiveClockIdentity() {
     graph.setAttr(write, "firrtl.clockOperand", int64_t{2});
     graph.setOpSemanticIds(write, {&next, 1});
     graph.addSemanticBoundaryUse({clockAlias, next, clock, write, 2, "clock"});
-    transform::PassManager manager;
+    ::wolvrix::lib::core::PassManager manager;
     manager.addPass(std::make_unique<transform::DeadCodeElimPass>());
-    transform::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     const auto result = manager.run(design, diagnostics);
     if (!result.success || diagnostics.hasError() || !tree.contains(clockAlias) || tree.contains(unused) ||
         !tree.contains(current) || !tree.contains(next) || graph.opOperands(write)[2] != clock ||
@@ -404,13 +404,13 @@ int proveNextPayloadCoowner() {
         const std::array owners{fixture.consumer, next};
         graph.setOpSemanticIds(fixture.assignment, owners);
         graph.addValueSemanticIds(fixture.output, {&next, 1});
-        const auto state = [&](const std::string &name, grh::SemanticId owner) {
-            const auto declaration = graph.createOperation(grh::OperationKind::kRegister, graph.internSymbol(name));
+        const auto state = [&](const std::string &name, ::wolvrix::lib::core::SemanticId owner) {
+            const auto declaration = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol(name));
             graph.setAttr(declaration, "width", int64_t{8});
             graph.setAttr(declaration, "isSigned", false);
             graph.setOpSemanticIds(declaration, {&owner, 1});
             const auto value = graph.createValue(graph.internSymbol(name + "_read"), 8, false);
-            const auto read = graph.createOperation(grh::OperationKind::kRegisterReadPort,
+            const auto read = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort,
                                                      graph.internSymbol(name + "_read_op"));
             graph.addResult(read, value);
             graph.setAttr(read, "regSymbol", name);
@@ -421,12 +421,12 @@ int proveNextPayloadCoowner() {
         state("q", current);
         const auto enable = constant(graph, "write_enable", 1, "1'b1", next);
         const auto clock = constant(graph, "write_clock", 1, "1'b1", fixture.producer);
-        grh::ValueId payload = fixture.output, writerEnable = enable, writerClock = clock;
+        ::wolvrix::lib::core::ValueId payload = fixture.output, writerEnable = enable, writerClock = clock;
         if (mode == UnrelatedPayload || mode == EnableOnly || mode == ClockOnly)
             payload = constant(graph, "unrelated_payload", 8, "8'h39", next);
         if (mode == EnableOnly || mode == ClockOnly) {
             const auto reduced = graph.createValue(graph.internSymbol("reduced"), 1, false);
-            const auto reduce = graph.createOperation(grh::OperationKind::kReduceOr, graph.internSymbol("reduce"));
+            const auto reduce = graph.createOperation(::wolvrix::lib::dialect::grh::op::reduceOr, graph.internSymbol("reduce"));
             graph.addOperand(reduce, fixture.output);
             graph.addResult(reduce, reduced);
             graph.setOpSemanticIds(reduce, {&next, 1});
@@ -439,7 +439,7 @@ int proveNextPayloadCoowner() {
             const auto owner = mode == ClosureBudget ? next : fixture.consumer;
             for (unsigned index = 0; index < count; ++index) {
                 const auto value = graph.createValue(graph.internSymbol("payload_" + std::to_string(index)), 8, false);
-                const auto forward = graph.createOperation(grh::OperationKind::kAssign,
+                const auto forward = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                     graph.internSymbol("payload_op_" + std::to_string(index)));
                 graph.addOperand(forward, payload);
                 graph.addResult(forward, value);
@@ -448,8 +448,8 @@ int proveNextPayloadCoowner() {
                 payload = value;
             }
         }
-        const auto writer = [&](const std::string &name, grh::SemanticId owner, int64_t order) {
-            const auto write = graph.createOperation(grh::OperationKind::kRegisterWritePort,
+        const auto writer = [&](const std::string &name, ::wolvrix::lib::core::SemanticId owner, int64_t order) {
+            const auto write = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                 graph.internSymbol(name + "_write_" + std::to_string(order)));
             for (const auto operand : {writerEnable, payload, writerClock}) graph.addOperand(write, operand);
             graph.setAttr(write, "regSymbol", name);
@@ -459,10 +459,10 @@ int proveNextPayloadCoowner() {
             graph.setOpSemanticIds(write, {&owner, 1});
             return write;
         };
-        grh::OperationId write;
+        ::wolvrix::lib::core::OperationId write;
         if (mode != HoldOnly) write = writer("q", next, 0);
         if (mode != NoStateRelation) {
-            auto context = mode == ExactStateRelation ? write : grh::OperationId{};
+            auto context = mode == ExactStateRelation ? write : ::wolvrix::lib::core::OperationId{};
             if (mode == ForeignWriterContext) context = writer("q", unrelated, 1);
             graph.addSemanticBoundaryUse({next, mode == WrongCurrent ? unrelated : current, {}, context,
                 std::numeric_limits<uint32_t>::max(), "state_update"});
@@ -482,7 +482,7 @@ int proveNextPayloadCoowner() {
             graph.addSemanticBoundaryUse({fixture.unused, unrelated, fixture.source,
                 fixture.assignment, 0, "data"});
         }
-        grh::SemanticId exterior = 0;
+        ::wolvrix::lib::core::SemanticId exterior = 0;
         if (mode == StickyConflictingSources) {
             // A, B, A then a missing real next owner must stay conflicting.
             // A later equal source cannot reset a previous donor conflict.
@@ -531,13 +531,13 @@ int retireDeadStateAlias() {
         auto &tree = fixture.tree;
         const auto current = tree.addNode(tree.root(), "current");
         const auto other = tree.addNode(tree.root(), "other");
-        const auto state = [&](const std::string &name, grh::SemanticId owner, bool observable) {
-            const auto declaration = graph.createOperation(grh::OperationKind::kRegister, graph.internSymbol(name));
+        const auto state = [&](const std::string &name, ::wolvrix::lib::core::SemanticId owner, bool observable) {
+            const auto declaration = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol(name));
             graph.setAttr(declaration, "width", int64_t{8});
             graph.setAttr(declaration, "isSigned", false);
             graph.setOpSemanticIds(declaration, {&owner, 1});
             const auto value = graph.createValue(graph.internSymbol(name + "_value"), 8, false);
-            const auto read = graph.createOperation(grh::OperationKind::kRegisterReadPort,
+            const auto read = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort,
                 graph.internSymbol(name + "_read"));
             graph.addResult(read, value);
             graph.setAttr(read, "regSymbol", name);
@@ -549,8 +549,8 @@ int retireDeadStateAlias() {
         const auto [declaration, currentValue] = state("q", current, mode == LiveFamily || mode == LiveHold);
         const auto enable = constant(graph, "enable", 1, "1'b1", fixture.producer);
         const auto clock = constant(graph, "clock", 1, "1'b1", fixture.producer);
-        const auto writer = [&](const std::string &name, grh::SemanticId owner, int64_t order) {
-            const auto operation = graph.createOperation(grh::OperationKind::kRegisterWritePort,
+        const auto writer = [&](const std::string &name, ::wolvrix::lib::core::SemanticId owner, int64_t order) {
+            const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort,
                 graph.internSymbol(name + "_write_" + std::to_string(order)));
             for (const auto operand : {enable, fixture.source, clock}) graph.addOperand(operation, operand);
             graph.setAttr(operation, "regSymbol", name);
@@ -560,7 +560,7 @@ int retireDeadStateAlias() {
             graph.setOpSemanticIds(operation, {&owner, 1});
             return operation;
         };
-        grh::OperationId write;
+        ::wolvrix::lib::core::OperationId write;
         if (mode != LiveHold && mode != NoActualWriter) write = writer("q", fixture.unused, 0);
         if (mode == LiveHold) {
             const std::array sourceMembers{fixture.producer, fixture.used};
@@ -569,7 +569,7 @@ int retireDeadStateAlias() {
             graph.addSemanticBoundaryUse({current, fixture.unused, currentValue, {},
                 std::numeric_limits<uint32_t>::max(), "data"});
         }
-        auto context = mode == ExactDeadWriter ? write : grh::OperationId{};
+        auto context = mode == ExactDeadWriter ? write : ::wolvrix::lib::core::OperationId{};
         if (mode == ForeignWriter) context = writer("q", other, 1);
         graph.addSemanticBoundaryUse({fixture.unused, mode == WrongCurrent ? other : current, {}, context,
             std::numeric_limits<uint32_t>::max(), "state_update"});
@@ -583,11 +583,11 @@ int retireDeadStateAlias() {
             graph.addSemanticBoundaryUse({fixture.unused, fixture.used, fixture.source, {},
                 std::numeric_limits<uint32_t>::max(), "data"});
         if (mode == SpecialBinding || mode == ZeroBinding) {
-            grh::SemanticBinding binding;
+            ::wolvrix::lib::core::SemanticBinding binding;
             binding.semantic = fixture.unused;
             binding.sourceWidth = mode == ZeroBinding ? 0 : 8;
             if (mode == SpecialBinding) {
-                binding.role = grh::SemanticBindingRole::MemoryReadAddress;
+                binding.role = ::wolvrix::lib::core::SemanticBindingRole::MemoryReadAddress;
                 binding.value = fixture.source;
             }
             graph.addSemanticBinding(binding);

@@ -1,6 +1,9 @@
 #include "firrtl_test_fixture.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "../transform/grhsim_oracle.hpp"
-#include "core/semantic_exchange.hpp"
+#include "transform/pass_factory.hpp"
+#include "transform/semantic_exchange.hpp"
 #include "emit/grhsim/cpu-st-cpp.hpp"
 #include "emit/system_verilog.hpp"
 
@@ -9,14 +12,14 @@
 namespace {
 using namespace firrtl_test;
 
-std::vector<grh::OperationId> updates(const grh::Graph& graph) {
-    std::vector<grh::OperationId> result;
+std::vector<::wolvrix::lib::core::OperationId> updates(const ::wolvrix::lib::core::Graph& graph) {
+    std::vector<::wolvrix::lib::core::OperationId> result;
     for (const auto operation : graph.operations())
-        if (graph.opKind(operation) == OperationKind::kCombArrayUpdate) result.push_back(operation);
+        if (graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate) result.push_back(operation);
     return result;
 }
 
-std::vector<int64_t> indexCounts(const grh::Graph& graph, grh::OperationId operation) {
+std::vector<int64_t> indexCounts(const ::wolvrix::lib::core::Graph& graph, ::wolvrix::lib::core::OperationId operation) {
     return std::get<std::vector<int64_t>>(*graph.getOperation(operation).attr("indexCounts"));
 }
 
@@ -47,7 +50,7 @@ void mixedRanksAndFinalConnectivity() {
     require(operations.size() == 1, "one driver did not publish one multi-update operation");
     require(indexCounts(graph, operations[0]) == std::vector<int64_t>({2, 1, 0, 2}),
             "mixed-rank update order or whole-array group was lost");
-    require(count(graph, OperationKind::kShl) == 0 && count(graph, OperationKind::kMul) == 0,
+    require(count(graph, ::wolvrix::lib::dialect::grh::op::shl) == 0 && count(graph, ::wolvrix::lib::dialect::grh::op::mul) == 0,
             "dynamic array write still lowered to packed offset/shift operations");
     const auto owners = graph.opSemanticIds(operations[0]);
     require(owners.size() == 1 && graph.semanticTree()->path(owners[0]) ==
@@ -155,9 +158,9 @@ void chirrtlLaneWriters() {
     unsigned writerCount = 0;
     bool hasDynamicLane = false;
     for (const auto writer : graph.operations()) {
-        if (!grh::isRegisterWritePortKind(graph.opKind(writer))) continue;
+        if (!::wolvrix::lib::dialect::grh::isRegisterWritePortKind(graph.opKind(writer))) continue;
         ++writerCount;
-        require(grh::arrayPortIndexCount(graph, writer) == 2,
+        require(::wolvrix::lib::dialect::grh::arrayPortIndexCount(graph, writer) == 2,
                 "mport writer must carry row and lane indices");
         const auto operands = graph.opOperands(writer);
         require(graph.valueWidth(operands[3]) == 4 && graph.valueShape(operands[3]).empty(),
@@ -197,43 +200,43 @@ void unsupportedConsumersRejectBeforeMutation() {
         require(bool(graph.semanticTree()) == annotations && updates(graph).size() == 1,
                 "unsupported-consumer fixture has the wrong tree/operation boundary");
         run(design, std::make_unique<tx::GrhVerifyPass>());
-        const auto before = wolvrix::lib::store::StoreJson{}.storeToString(design);
+        const auto before = wolvrix::lib::core::StoreJson{}.storeToString(design);
         require(before.has_value(), "unsupported-consumer snapshot failed");
-        tx::PassManager manager;
+        ::wolvrix::lib::core::PassManager manager;
         std::string error;
-        auto conversion = tx::makePass("grh-to-grhsim", {}, error);
+        auto conversion = tx::makePass("grhsim-dialect-translate", {}, error);
         require(bool(conversion), error);
         manager.addPass(std::move(conversion));
-        tx::PassDiagnostics rejected;
+        ::wolvrix::lib::core::PassDiagnostics rejected;
         const auto outcome = manager.run(design, rejected);
         require(!outcome.success && !outcome.changed && outcome.stages.empty(),
                 "unsupported conversion executed before preflight rejection");
-        const auto expected = annotations ? "F28 SemanticTree Node membership" : "F30 kCombArrayUpdate";
+        constexpr std::string_view expected = "grh.combArrayUpdate";
         require(std::any_of(rejected.messages().begin(), rejected.messages().end(), [&](const auto& entry) {
             return entry.message.find(expected) != std::string::npos &&
-                entry.message.find("grh-to-grhsim") != std::string::npos;
+                entry.passName == "grhsim-dialect-translate";
         }), "unsupported conversion lacks its preflight diagnostic");
-        require(wolvrix::lib::store::StoreJson{}.storeToString(design) == before,
+        require(wolvrix::lib::core::StoreJson{}.storeToString(design) == before,
                 "unsupported conversion mutated the source graph");
 
         const auto rejectEmitter = [&](auto& emitter, auto& diagnostics, std::string_view backend) {
             const auto output = artifact("firrtl-array-update") / name / backend;
             std::filesystem::remove_all(output);
-            emit::EmitOptions options;
+            ::wolvrix::lib::core::EmitOptions options;
             options.outputDir = output.string();
             const auto emitted = emitter.emit(design, options);
             require(!emitted.success && emitted.artifacts.empty() && !std::filesystem::exists(output),
-                    "unsupported emitter wrote an artifact before rejecting kCombArrayUpdate");
+                    "unsupported emitter wrote an artifact before rejecting grh.combArrayUpdate");
             require(std::any_of(diagnostics.messages().begin(), diagnostics.messages().end(), [](const auto& entry) {
-                return entry.message.find("F30 kCombArrayUpdate emission is not implemented") != std::string::npos;
-            }), "unsupported emitter lacks the shared F30 preflight diagnostic");
-            require(wolvrix::lib::store::StoreJson{}.storeToString(design) == before,
+                return entry.message.find("emission does not support grh.combArrayUpdate") != std::string::npos;
+            }), "unsupported emitter lacks the grh.combArrayUpdate diagnostic");
+            require(wolvrix::lib::core::StoreJson{}.storeToString(design) == before,
                     "unsupported emitter changed the source graph");
         };
-        emit::EmitDiagnostics svDiagnostics;
+        ::wolvrix::lib::core::EmitDiagnostics svDiagnostics;
         emit::EmitSystemVerilog sv(&svDiagnostics);
         rejectEmitter(sv, svDiagnostics, "sv");
-        emit::EmitDiagnostics simDiagnostics;
+        ::wolvrix::lib::core::EmitDiagnostics simDiagnostics;
         emit::GrhSimCpuStCpp sim(&simDiagnostics);
         rejectEmitter(sim, simDiagnostics, "grhsim");
     }
@@ -255,7 +258,7 @@ void sharedOraclePreservesKnownLanesWithUnknownWrites() {
         require(updates(*graph).size() == 1, "unknown-write oracle fixture lost its update operation");
         const auto operation = updates(*graph)[0];
         const auto payload = graph->valueDef(graph->opOperands(operation).back());
-        require(graph->opKind(payload) == OperationKind::kConstant, "invalid write payload is not an explicit constant");
+        require(graph->opKind(payload) == ::wolvrix::lib::dialect::grh::op::constant, "invalid write payload is not an explicit constant");
         for (const bool highImpedance : {false, true}) {
             // FIRRTL invalidate supplies X; an exact Z literal exercises the
             // same public GRH operation independently of frontend policy.
@@ -275,10 +278,10 @@ void sharedOraclePreservesKnownLanesWithUnknownWrites() {
     }
 }
 
-grh::SemanticId semanticNode(const grh::Graph& graph, std::string_view suffix) {
+::wolvrix::lib::core::SemanticId semanticNode(const ::wolvrix::lib::core::Graph& graph, std::string_view suffix) {
     const auto* tree = graph.semanticTree();
     require(tree != nullptr, "split projection lost its SemanticTree");
-    grh::SemanticId found = 0;
+    ::wolvrix::lib::core::SemanticId found = 0;
     for (const auto id : tree->nodeIds()) {
         const auto name = tree->name(id);
         if (name != suffix && !name.ends_with("." + std::string(suffix))) continue;
@@ -288,14 +291,14 @@ grh::SemanticId semanticNode(const grh::Graph& graph, std::string_view suffix) {
     return found;
 }
 
-void runPrefixPass(grh::Design& design, std::string_view name, bool keepDeclared = false) {
-    tx::PassManager manager;
+void runPrefixPass(::wolvrix::lib::core::Design& design, std::string_view name, bool keepDeclared = false) {
+    ::wolvrix::lib::core::PassManager manager;
     manager.options().keepDeclaredSymbols = keepDeclared;
     std::string error;
     auto pass = tx::makePass(name, {}, error);
     require(bool(pass), error);
     manager.addPass(std::move(pass));
-    tx::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     const auto result = manager.run(design, diagnostics);
     std::string messages;
     for (const auto& diagnostic : diagnostics.messages()) messages += diagnostic.message + '\n';
@@ -323,12 +326,12 @@ void rawIngestStaticProjectionsAndStateRanges() {
         const auto target = semanticNode(graph, "target");
         require(source && alias && current && next && wholeCurrent && wholeNext && target,
                 "raw projection fixture lacks original Nodes");
-        std::unique_ptr<grh::SemanticNodeExchange> exchange;
+        std::unique_ptr<::wolvrix::lib::transform::SemanticNodeExchange> exchange;
         if (traced) {
-            grh::SemanticExchangeOptions options;
+            ::wolvrix::lib::transform::SemanticExchangeOptions options;
             options.directory = artifact("firrtl-array-update") / "split-projections";
             options.pass = "split-static-array";
-            exchange = std::make_unique<grh::SemanticNodeExchange>(graph, options);
+            exchange = std::make_unique<::wolvrix::lib::transform::SemanticNodeExchange>(graph, options);
         }
         runPrefixPass(design, "split-static-array");
         if (exchange) exchange->finish();
@@ -377,7 +380,7 @@ void rawIngestStaticProjectionsAndStateRanges() {
                         "static source snapshot or dynamic target update changed");
             }
         }
-        const auto stored = wolvrix::lib::store::StoreJson{}.storeToString(design);
+        const auto stored = wolvrix::lib::core::StoreJson{}.storeToString(design);
         require(stored.has_value(), "raw split projection serialization failed");
         if (plain) require(stored == plain, "semantic trace changed the raw split projection IR");
         else plain = stored;

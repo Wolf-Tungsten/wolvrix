@@ -13,7 +13,7 @@ CLI 参数分别为 `-semantics=2state` 和 `-guarded-writes=2state`。normalize
 
 ## 操作数和示例
 
-写口的 `operands[0]` 总是 1 位更新使能，事件信号排在数据/掩码之后；`regSymbol` 或 `latchSymbol` 指向目标状态。整体写的有效载荷位于 `operands[1]`，所以 `kRegisterWritePort` 使用 `[E, D, events...]`，`kRegisterWriteMaskPort` 使用 `[E, D, M, events...]`，`kLatchWritePort` 使用 `[E, D, M]`。单维 `kRegisterWriteArrayPort` 使用 `[E, i, D, events...]`，其 mask 变体使用 `[E, i, D, M, events...]`。`kRegisterReadPort`/`kLatchReadPort` 无索引，`kRegisterReadArrayPort` 的操作数 `[i]` 读取该寄存器事件发生前的元素（或一维子数组）。
+写口的 `operands[0]` 总是 1 位更新使能，事件信号排在数据/掩码之后；`regSymbol` 或 `latchSymbol` 指向目标状态。整体写的有效载荷位于 `operands[1]`，所以 `grh.registerWritePort` 使用 `[E, D, events...]`，`grh.registerWriteMaskPort` 使用 `[E, D, M, events...]`，`grh.latchWritePort` 使用 `[E, D, M]`。单维 `grh.registerWriteArrayPort` 使用 `[E, i, D, events...]`，其 mask 变体使用 `[E, i, D, M, events...]`。`grh.registerReadPort`/`grh.latchReadPort` 无索引，`grh.registerReadArrayPort` 的操作数 `[i]` 读取该寄存器事件发生前的元素（或一维子数组）。
 
 ```text
 write(E, e, mux(H, D, read(e)))

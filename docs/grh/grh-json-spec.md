@@ -1,11 +1,10 @@
-# GRH JSON 规范（StoreJson）
+# Wolvrix IR JSON 规范（StoreJson）
 
-仿真阶段也使用本格式：`grhsim`/`grhsim.cpu` 扩展操作、阶段属性、完整类型及
-虚拟归属保存在同一个 GRH Graph。独立 GrhSIM JSON loader 已删除；旧模型需从
-原始 SV/GRH 重新生成。SinkSchedule 与 emitter 私有计划不序列化，重载后的
-重建方法见 [仿真流程](../grhsim.md#python-and-checkpoints)。
+GRH 和 GRHSIM 方言共用本格式。JSON 保存注册的 op 名称、完整类型和图属性。
+仿真图的虚拟归属保存在 op 属性中。SinkSchedule 和 emitter 私有计划在加载图后
+重新构建，见 [仿真流程](../grhsim.md#python-and-checkpoints)。
 
-StoreJson 输出 GRH 设计的紧凑 JSON 表示，统一 CLI 与测试的入口。默认写入 `grh.json`（位于 `StoreOptions::outputDir`，缺省为当前工作目录），并通过 `StoreOptions::jsonMode` 控制排版：
+StoreJson 输出 Wolvrix IR 设计的紧凑 JSON 表示，供 CLI 和测试使用。默认写入 `grh.json`（位于 `StoreOptions::outputDir`，缺省为当前工作目录），并通过 `StoreOptions::jsonMode` 控制排版：
 - `Compact`: 单行最紧凑格式。
 - `PrettyCompact`（默认）：保持顶层/Graph 缩进，但 `vals`/`ports`/`ops` 元素各占一行。
 - `Pretty`: 全量缩进换行（每个字段独立一行）。
@@ -21,20 +20,18 @@ Graph metadata 只排序属性指针，不复制属性负载。图名/别名排�
 
 ## 顶层结构
 
-数组构造以普通 op 名 `kArrayCreate` 持久化，operands 按低元素到高元素排列。
+数组构造以普通 op 名 `grh.arrayCreate` 持久化，operands 按低元素到高元素排列。
 结果 value 必须记录 `shape=[N]+element.shape` 和 `w=N*element.w`；没有额外数组属性。
 例如两个 8 位标量按 operands `[a,b]` 构造的结果为 `w=16, shape=[2]`，低字节来自 a。
-载入后由 `grh.verify` 独立复核完整类型；容器布局不变。
+加载通过 GRH 方言的 op 定义校验完整类型。
 
-组合数组更新以 `kCombArrayUpdate` 持久化。唯一必需语义属性 `indexCounts` 使用
+组合数组更新以 `grh.combArrayUpdate` 持久化。唯一必需语义属性 `indexCounts` 使用
 已有 `int[]` 负载 `{ "t":"int[]", "vs":[k0,k1,...] }`。`in` 依次为 base
 及多组 `[enable, indices..., data]`；每组有 `k+2` 项，允许 `0<=k<=rank`。
 `out` 只有一个与 base 完整类型相同的数组 value。列表顺序与全部下标 value
 都是语义，加载时不排序、截断或按名称重建。详见 [GRH IR](grh-ir.md#629-赋值与数据重组)。
-加载器独立校验新 op 的分组和完整类型，非法属性、尾部操作数和错误子数组
-形状直接拒绝。
+加载通过 `grh.combArrayUpdate` 的 op 定义校验分组和完整类型，包括属性、操作数和子数组形状。
 
-- `formatVersion`: 必需且只能为 5，版本属于整个 Design；旧版本和无版本输入直接拒绝，并提示从源重新 ingest。
 - `graphs`: 按图名升序排列的数组，每个元素为单个 Graph 描述。
 - `aliases`: 可选，别名对象。键为 alias，值为目标 Graph 名称（symbol）。
 - `declaredSymbols`: 用户定义模块名数组（必需，缺失视为错误）。
@@ -42,17 +39,11 @@ Graph metadata 只排序属性指针，不复制属性负载。图名/别名排�
 
 ## Graph 结构（按字段顺序输出）
 - `symbol`: 图名称（必需，缺失视为错误）。
-- `dialects`: 方言名到整数版本的对象；当前 writer 写基础 `grh:4`，容器仍为 v5。
-  loader 接受合法 `grh:2` 普通旧图及 `grh:3` 旧图；仅在读取 `grh:3` 时将
-  旧名 `kArrayUpdate` 迁移到 `kCombArrayUpdate`。`grh:2` 不接受数组更新，
-  `grh:3` 不接受新名，`grh:4` 不接受旧名，重写旧图统一输出 `grh:4`。
-  扩展方言按自身版本声明，如 `grhsim:2`、`grhsim.cpu:1`。
-  未知方言、kind 或不支持的版本明确拒绝，不静默降为旧位运算。
-- `semanticTree`: 可选，Graph 自包含的计算 Node 组织；没有此结构时省略，不写 null，也不引用其他 Graph。
+- `semanticTree`: 可选，描述图中 op 的语义分区。各 Node 的成员和边界引用属于该 Graph。
   - `sourceUnit` / `circuit`: 来源单元和电路名。
   - `rootPath`: 根 Path 的显式 ID，固定为 1；根不是 Node。
   - `namesFlattened`: 必需的布尔值，区分原始叶名和已经编码的限定名，避免重复 flatten 时再次转义。
-  - `nextNodeId`: 分配高水位，严格大于所有已分配的 Node ID（包括已删除对象）。写出时始终保存；旧 v5 文件缺少该字段时按最大存活 ID 加一读取。加载后不会重新分配低于该值的 ID。
+  - `nextNodeId`: 必需，记录下一次可分配的 Node ID，严格大于已分配的 Node ID（包括已删除对象）。
   - `paths`: 内部路径数组，每项 `{id,parent,name}`。根的 parent 为 0；其他 parent 必须指向实际 Path。名字非空，同级名字唯一，不能有环。
   - `nodes`: 唯一一种 Node 的数组，每项 `{id,parent,name,ops,anchors}`。Node 永远是叶子，parent 必须指向 Path；名字非空，同级名字唯一。没有 kind、index 或角色分类。
   - Path ID 与 Node ID 属于两个独立的正 uint32 域。ID 显式保存，允许空洞，不依赖数组次序；读入时按 parent 关系构建。普通存储和 clone/compact 不重编号 Node。
@@ -60,7 +51,7 @@ Graph metadata 只排序属性指针，不复制属性负载。图名/别名排�
   - `anchors`: 可选，缺省为空；为本 Node 保留边界的实际 value 局部 ID 集合。输入、别名等 Node 允许 ops 为空；anchors 不是新增 Node 类型，也不恢复旧来源投影。
   - 写出时 Path/Node 按自身 ID 升序，ops/anchors 按对应 Graph 局部 ID 升序，空数组也显式写出。
   - hier-flatten 后 paths 只保留根，所有 Node 直接挂根；限定名中的路径分隔符和原名中的分隔符按 SemanticTree 编码规则区分。
-  加载时拒绝无效父级、重复 ID/名字、悬空或重复成员，以及旧 kind/index/semanticBindings。旧 checkpoint 必须重新 ingest，不能仅修改版本号。
+  加载时检查父级、ID 和名字的唯一性，以及成员引用的有效性。
 - `metadata`: Graph 属性对象，负载编码与 op attrs 相同；保存转换阶段及逻辑域等语义。
   分区/调度缓存、裸实体 ID、CPU 布局及 chunk 不进入此对象。
 - `declaredSymbols`: 模块内部声明的符号名数组（必需）。
@@ -88,12 +79,12 @@ Graph metadata 只排序属性指针，不复制属性负载。图名/别名排�
 - `ops`: 操作列表，保持创建顺序。每个操作包含：
   - `id`: 本份 Graph JSON 内从 1 开始的局部操作 ID；只用于结构关联。
   - `sym`: 符号名；仅语义对象写出，临时对象省略。
-  - `kind`: 操作类型字符串（来自 `wolvrix::lib::grh::toString(OperationKind)`）。
+  - `kind`: 操作类型字符串（来自 `wolvrix::lib::core::toString(OperationKind)`）。
   - `in` / `out`: 操作数与结果值局部 ID 数组，保持插入顺序。
   - `attrs`: 可选属性对象，键为属性名，值为属性负载。FIRRTL effect
-    operations (`kSystemTask`) use `firrtl.line` (int) for the 1-based source
+    operations (`grh.systemTask`) use `firrtl.line` (int) for the 1-based source
     line of the originating FIRRTL statement; FIRRTL instance boundary
-    operations (`kInstance`) use the same attribute for their `inst` statement.
+    operations (`grh.instance`) use the same attribute for their `inst` statement.
     This is the parser line convention used by GSIM's serialized `lineno` and
     survives graph transforms and StoreJson round trips.
   - `loc`: 可选，源码位置与扩展调试信息 `{ file, line, col, endLine, endCol, origin, pass, note }`。
@@ -118,7 +109,7 @@ ingest-firrtl→xmr-resolve→hier-flatten→comb-loop-elim→split-static-array
 也支持 grh.verify、stats、memory-init-check 和 multidriven-guard 只读检查。
 带 SemanticTree 的 Graph 进入尚未迁移的后续 pass 或 GrhSIM 转换/分区时，
 PassManager 在该 pass 修改图之前明确拒绝，不自动删除 SemanticTree。
-`kCombArrayUpdate` 同样只支持上述前序边界；即使没有 SemanticTree，尚未迁移的
+`grh.combArrayUpdate` 同样只支持上述前序边界；即使没有 SemanticTree，尚未迁移的
 后续 pass 和 emitter 也应明确拒绝，不把它默认为已有位运算。
 没有 SemanticTree 且没有新操作的 Graph 继续执行原有变换流程。
 
@@ -129,81 +120,81 @@ C++ `StoreOptions.emitDefUsers`、`emitSourceLocations` 和 Python `store_json` 
 
 ## 存储单元 Port 操作
 - 存储声明类操作使用 `sym` 作为声明名，`attrs` 仅承载类型信息。
-- `kRegister`
+- `grh.registerDecl`
   - `in`: 为空
   - `out`: 为空
   - `attrs.width`: int
   - `attrs.isSigned`: bool
   - `attrs.shape`: int[]，可选，数组寄存器的形状（非空数组）
-- `kRegisterReadPort`
+- `grh.registerReadPort`
   - `in`: 为空
   - `out`: 单个 result（读值）
   - `attrs.regSymbol`: string
-- `kRegisterReadArrayPort`
+- `grh.registerReadArrayPort`
   - `in`: `[i0, i1, ...]`（1..rank 个索引；不足 rank 时读出高维子数组）
   - `out`: 单个 result（元素或子数组读值）
   - `attrs.regSymbol`: string
-- `kRegisterWritePort`
+- `grh.registerWritePort`
   - `in`: `[updateCond, nextValue, event0, event1, ...]`
   - `out`: 为空
   - `attrs.regSymbol`: string
   - `attrs.eventEdge`: string[]
   - `attrs.writerOrder`: int64，非负且同 regSymbol 写组内唯一
-- `kRegisterWriteMaskPort`
+- `grh.registerWriteMaskPort`
   - `in`: `[updateCond, nextValue, mask, event0, event1, ...]`
   - `out`: 为空
   - `attrs.regSymbol`: string
   - `attrs.eventEdge`: string[]
   - `attrs.writerOrder`: int64，非负且同 regSymbol 写组内唯一
-- `kRegisterWriteArrayPort`
+- `grh.registerWriteArrayPort`
   - `in`: `[updateCond, i0..ik-1, data, event0, event1, ...]`（1 ≤ k ≤ rank；k<rank 时 data 为子数组）
   - `out`: 为空
   - `attrs.regSymbol`: string
   - `attrs.eventEdge`: string[]
   - `attrs.writerOrder`: int64，非负且同 regSymbol 写组内唯一
-- `kRegisterWriteArrayMaskPort`
+- `grh.registerWriteArrayMaskPort`
   - `in`: `[updateCond, i0..ik-1, data, mask, event0, event1, ...]`
   - `out`: 为空
   - `attrs.regSymbol`: string
   - `attrs.eventEdge`: string[]
   - `attrs.writerOrder`: int64，非负且同 regSymbol 写组内唯一
-- `kRegisterFillPort`
+- `grh.registerFillPort`
   - `in`: `[updateCond, data, event0, event1, ...]`（data 为元素宽，广播写满全部元素）
   - `out`: 为空
   - `attrs.regSymbol`: string
   - `attrs.eventEdge`: string[]
   - `attrs.writerOrder`: int64，非负且同 regSymbol 写组内唯一
-- `kLatch`
+- `grh.latch`
   - `in`: 为空
   - `out`: 为空
   - `attrs.width`: int
   - `attrs.isSigned`: bool
-- `kLatchReadPort`
+- `grh.latchReadPort`
   - `in`: 为空
   - `out`: 单个 result（读值）
   - `attrs.latchSymbol`: string
-- `kLatchWritePort`
+- `grh.latchWritePort`
   - `in`: `[updateCond, nextValue, mask]`
   - `out`: 为空
   - `attrs.latchSymbol`: string
   - `attrs.writerOrder`: int64，非负且同 latchSymbol 写组内唯一
 
 ## XMR 操作
-- `kXMRRead`
+- `grh.xmrRead`
   - `in`: 为空
   - `out`: 单个 result
   - `attrs.xmrPath`: string，层次路径
-- `kXMRWrite`
+- `grh.xmrWrite`
   - `in`：
     - 非存储目标：`[data]`
-    - `kRegister`（标量）：`[updateCond, nextValue, mask, event0, event1, ...]`
-    - `kRegister`（数组）：`[updateCond, addr, data, mask, event0, event1, ...]`
-    - `kLatch`：`[updateCond, nextValue, mask]`
+    - `grh.registerDecl`（标量）：`[updateCond, nextValue, mask, event0, event1, ...]`
+    - `grh.registerDecl`（数组）：`[updateCond, addr, data, mask, event0, event1, ...]`
+    - `grh.latch`：`[updateCond, nextValue, mask]`
   - `out`: 为空
   - `attrs.xmrPath`: string，层次路径
-  - `attrs.eventEdge`: string[]，仅 `kRegister` 目标必需（长度需匹配事件 operand 数）
+  - `attrs.eventEdge`: string[]，仅 `grh.registerDecl` 目标必需（长度需匹配事件 operand 数）
 
-说明：`kXMRRead/kXMRWrite` 是中间表示，必须在 emit 之前被 resolve pass 展开，
+说明：`grh.xmrRead/grh.xmrWrite` 是中间表示，必须在 emit 之前被 resolve pass 展开，
 JSON 中若仍保留该 op，表示流程未完成。
 
 ## 属性编码
@@ -214,15 +205,15 @@ JSON 中若仍保留该 op，表示流程未完成。
 ## 排序与布局约定
 - Graph 列表按名称排序；`vals`、`ops` 保留创建顺序；端口数组顺序来自 Graph 端口列表（`compact()` / `freeze()` 会按端口名排序）；operation 的 `attrs` 按 key 文本排序，图级 metadata 保持插入顺序。
 - `ops` 数组仅保留创建顺序，**不承载写口优先级语义**。同一 regSymbol 的全部写端口
-  （kRegisterWritePort / kRegisterWriteMaskPort / kRegisterWriteArrayPort /
-  kRegisterWriteArrayMaskPort / kRegisterFillPort）必须带唯一非负 `writerOrder`，
+  （grh.registerWritePort / grh.registerWriteMaskPort / grh.registerWriteArrayPort /
+  grh.registerWriteArrayMaskPort / grh.registerFillPort）必须带唯一非负 `writerOrder`，
   按数值升序应用，同地址重叠位由较大值覆盖（见 grh-ir.md §6.4）。latch 写组使用 latchSymbol 的同一规则。
-  pass 不得依赖数组位置改写优先级；旧图的 declaration-order fallback 仅属迁移兼容行为。
+  写入优先级由 `writerOrder` 表示。
 - `Compact` 模式无多余空格与换行；`PrettyCompact` 模式下 `vals`、`ports.in/out`、`ops` 数组的元素均单行展示；`Pretty` 模式每个字段独立换行。
 
-## 兼容性
+## 加载与校验
 
-版本 4 为值和操作使用独立的 Graph-local 整数命名空间：`vals[].id` 与 `ops[].id` 均为正整数且在各自数组内唯一；`ports`、操作的 `in/out`、值的 `def` 和 `users[].op` 只能引用对应命名空间中已定义的 ID。临时对象没有 `sym` 或 `tmp` 字段，round trip 不会将局部 ID 提升为 SymbolTable symbol。局部 ID 和 SemanticId 由当前 Graph 及其导出顺序决定，不能作为跨文件句柄。
+值和 op 使用独立的 Graph 局部 ID 空间。`vals[].id` 与 `ops[].id` 均为正整数且在各自数组内唯一。`ports`、操作的 `in/out`、值的 `def` 和 `users[].op` 引用对应空间中已定义的 ID。临时对象只有局部 ID。局部 ID 和 SemanticId 用于当前 Graph 内的引用。
 
 `LoadJson::loadFile(path)` 和 Python `read_json_file` 使用 64 KiB 输入缓冲，
 将 JSON 数组保留为可定位的文件区间，按记录读取 value/op 和属性数组。
@@ -240,27 +231,20 @@ Python `Session.semantic_stats` 直接遍历已加载 Graph，返回 `trees/root
 文件错误、语法或图构建错误都在 session 发布新设计之前返回；失败替换
 保留已有设计。
 
-- Design 只接受根 `formatVersion: 5`；v4 及更早版本和无版本输入必须重新从源生成，不提供字段迁移。
-- 属性对象只接受 `{t,v}` 或 `{t,vs}`，不读取旧 k/kind/value/values 别名。
-- 字符串实体引用和 tmp 已删除。扩展 op 必须声明所属方言版本。
-  load 创建新设计实例，不恢复 revision 或 session 分析。
-- GrhSIM 形态仍使用本文容器，op 名为 `grhsim.edge-detect` 等注册名称；阶段保存在
-  metadata 的 `grhsim.stage`。`converted` 图无虚拟归属，后续归属为 op 的
-  `grhsim.partition:string[]`。公开 verifier 拒绝部分转换、非法阶段或不完整归属。
-  不使用旧 `wolvrix.grhsim.v3` 作为统一图的容器。
+- 文件使用当前结构和已注册的 op 名称。加载通过 `OpDefination` 解析并验证这些 op。加载创建新的设计实例。
+- 属性对象使用 `{t,v}` 或 `{t,vs}`。图级 metadata 使用同一编码。
+- GRHSIM 使用 `grhsim.edgeDetect` 等注册 op 名称，op 的 `grhsim.partition:string[]` 保存其分区归属。仿真流程检查转换结果和虚拟归属，并从执行配置恢复运行边界。
 - 状态的完整类型使用声明 attrs 的 `width/isSigned/valueType/domain/shape`。
   typed InitSpec 保存为等长数组 `initSpecKinds/Values/Files/Formats/Starts/Counts/Seeds/HasSeeds/Random`，
   数组完整键名均带 `initSpec` 前缀。kind 是 const/fill/readmem/random；start/count=-1
   表示省略，hasSeeds 区分缺省 seed 与 seed=0。数组顺序就是初始化覆盖顺序。
-  setStateInitSpec 写入这组规范属性并移除旧 initKind/initValue/initFile/initStart/initLen。
+  声明省略整组属性时表示没有显式初始化步骤。`setStateInitSpec` 写入这组属性。
 
 ## 示例
 ```json
 {
-  "formatVersion": 5,
   "graphs": [{
     "symbol": "sample",
-    "dialects": {"grh": 2},
     "semanticTree": {
       "sourceUnit": "unit",
       "circuit": "sample",
@@ -287,7 +271,7 @@ Python `Session.semantic_stats` 直接遍历已加载 Graph，返回 `trees/root
       "inout": []
     },
     "ops": [
-      {"id": 1, "sym": "drv", "kind": "kAssign", "in": [1], "out": [2]}
+      {"id": 1, "sym": "drv", "kind": "grh.assign", "in": [1], "out": [2]}
     ]
   }],
   "aliases": {},

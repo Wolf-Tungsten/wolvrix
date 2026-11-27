@@ -1,4 +1,5 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/load.hpp"
 #include "core/store.hpp"
 
@@ -28,9 +29,9 @@ void writeFile(const std::filesystem::path &path, const std::string &text) {
     require(!stream.fail(), "failed to write fixture");
 }
 
-std::string stored(const grh::Design &design, store::JsonPrintMode mode = store::JsonPrintMode::PrettyCompact) {
-    store::StoreJson writer;
-    store::StoreOptions options;
+std::string stored(const ::wolvrix::lib::core::Design &design, ::wolvrix::lib::core::JsonPrintMode mode = ::wolvrix::lib::core::JsonPrintMode::PrettyCompact) {
+    ::wolvrix::lib::core::StoreJson writer;
+    ::wolvrix::lib::core::StoreOptions options;
     options.jsonMode = mode;
     options.emitDefUsers = true;
     options.emitSourceLocations = true;
@@ -41,7 +42,7 @@ std::string stored(const grh::Design &design, store::JsonPrintMode mode = store:
 
 void checkBoth(const std::filesystem::path &path, const std::string &text) {
     writeFile(path, text);
-    load::LoadJson loader;
+    ::wolvrix::lib::core::LoadJson loader;
     const auto expected = loader.load(text);
     const auto actual = loader.loadFile(path);
     require(stored(actual) == stored(expected), "file/text load differ: " + path.string());
@@ -49,7 +50,7 @@ void checkBoth(const std::filesystem::path &path, const std::string &text) {
 
 void checkRejected(const std::filesystem::path &path, const std::string &text) {
     writeFile(path, text);
-    load::LoadJson loader;
+    ::wolvrix::lib::core::LoadJson loader;
     std::string expectedError;
     try { auto design = loader.load(text); }
     catch (const std::exception &error) { expectedError = error.what(); }
@@ -61,8 +62,8 @@ void checkRejected(const std::filesystem::path &path, const std::string &text) {
     require(actualError == expectedError, "file/text diagnostics differ: " + actualError + " / " + expectedError);
 }
 
-grh::Design fixture() {
-    grh::Design design;
+::wolvrix::lib::core::Design fixture() {
+    ::wolvrix::lib::core::Design design;
     auto &graph = design.createGraph("top");
     design.createGraph("empty");
     design.registerGraphAlias("top_alias", graph);
@@ -76,10 +77,10 @@ grh::Design fixture() {
     graph.bindInputPort("z", z);
     graph.bindInputPort("a", a);
     graph.bindOutputPort("out", out);
-    const auto consumer = graph.createOperation(grh::OperationKind::kAssign, graph.internSymbol("consumer"));
+    const auto consumer = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign, graph.internSymbol("consumer"));
     graph.addOperand(consumer, mid);
     graph.addResult(consumer, out);
-    const auto producer = graph.createOperation(grh::OperationKind::kAdd, graph.internSymbol("producer"));
+    const auto producer = graph.createOperation(::wolvrix::lib::dialect::grh::op::add, graph.internSymbol("producer"));
     graph.addOperand(producer, z);
     graph.addOperand(producer, a);
     graph.addResult(producer, mid);
@@ -104,7 +105,7 @@ grh::Design fixture() {
     graph.setAttr(producer, "originModules", std::vector<std::string>{"u_top$u_producer", "u_alias"});
     graph.setAttr(producer, "note", longText);
     graph.setAttr(producer, "empty", std::vector<std::string>{});
-    grh::SrcLoc location;
+    ::wolvrix::lib::core::SrcLoc location;
     location.file = "test\\file\".fir";
     location.line = 123;
     location.origin = "origin\nline";
@@ -116,8 +117,8 @@ grh::Design fixture() {
     const auto ioOut = graph.createValue(graph.internSymbol("io_out"), 1, false);
     const auto ioOe = graph.createValue(graph.internSymbol("io_oe"), 1, false);
     graph.bindInoutPort("io", ioIn, ioOut, ioOe);
-    graph.createValue(graph.internSymbol("shaped"), 48, true, grh::ValueType::Logic,
-                      std::vector<int64_t>{2, 3}, grh::LogicDomain::TwoState);
+    graph.createValue(graph.internSymbol("shaped"), 48, true, ::wolvrix::lib::core::ValueType::Logic,
+                      std::vector<int64_t>{2, 3}, ::wolvrix::lib::core::LogicDomain::TwoState);
     for (unsigned i = 0; i < 5000; ++i)
         graph.createValue(graph.internSymbol("unused_" + std::to_string(i)), 1, false);
     return design;
@@ -131,20 +132,18 @@ int main() {
         std::filesystem::create_directories(directory);
         auto design = fixture();
         unsigned index = 0;
-        for (const auto mode : {store::JsonPrintMode::Compact, store::JsonPrintMode::PrettyCompact,
-                                store::JsonPrintMode::Pretty}) {
+        for (const auto mode : {::wolvrix::lib::core::JsonPrintMode::Compact, ::wolvrix::lib::core::JsonPrintMode::PrettyCompact,
+                                ::wolvrix::lib::core::JsonPrintMode::Pretty}) {
             checkBoth(directory / ("mode-" + std::to_string(index++) + ".json"), stored(design, mode));
         }
 
         const std::string reordered = R"json({
-          "formatVersion":5,
           "tops":["g"], "aliases":{"alias":"g"}, "declaredSymbols":["design"],
           "graphs":[{
             "ops":[{"id":22,"out":[12],"in":[11],"attrs":{
               "text":{"t":"string","v":"\u00e9\n\\\""},
-              "items":{"t":"int[]","vs":[1,2,3]}},"sym":"assign","kind":"kAssign"}],
+              "items":{"t":"int[]","vs":[1,2,3]}},"sym":"assign","kind":"grh.assign"}],
             "ports":{"out":[{"val":12,"name":"out"}],"in":[{"val":11,"name":"input"}],"inout":[]},
-            "dialects":{"grh":2},
             "metadata":{"opaque":{"t":"string[]","vs":["a","b"]}},
             "generateGroups":[{"symbols":["assign","out"],"name":"grp","scope":"scope"}],
             "vals":[{"id":11,"out":false,"in":true,"inout":false,"domain":"4state","type":"logic","sgn":false,"w":8,"sym":"input",
@@ -154,22 +153,18 @@ int main() {
             "declaredSymbols":["decl"],"symbol":"g","symbol":"ignored duplicate"
           }]
         })json";
-        checkBoth(directory / "reordered-v5.json", reordered);
-        auto legacy = reordered;
-        legacy.replace(legacy.find("\"formatVersion\":5"), std::string("\"formatVersion\":5").size(),
-                       "\"formatVersion\":4");
-        checkRejected(directory / "legacy-v4.json", legacy);
+        checkBoth(directory / "reordered.json", reordered);
         checkRejected(directory / "trailing.json", reordered + "garbage");
         checkRejected(directory / "truncated.json", reordered.substr(0, reordered.size() - 4));
         checkRejected(directory / "invalid-escape.json", "{\"graphs\":[],\"declaredSymbols\":[],\"unknown\":[\"\\q\"]}");
         checkRejected(directory / "invalid-number.json", "{\"graphs\":[],\"declaredSymbols\":[],\"unknown\":[1e99999]}");
-        checkRejected(directory / "unknown-value.json", R"json({"formatVersion":5,"graphs":[{
-            "symbol":"g","dialects":{"grh":2},"metadata":{},"declaredSymbols":[],"vals":[],
-            "ops":[{"id":1,"kind":"kAssign","in":[99],"out":[]}]
+        checkRejected(directory / "unknown-value.json", R"json({"graphs":[{
+            "symbol":"g","metadata":{},"declaredSymbols":[],"vals":[],
+            "ops":[{"id":1,"kind":"grh.assign","in":[99],"out":[]}]
           }],"declaredSymbols":[]})json");
-        checkRejected(directory / "version.json", R"json({"formatVersion":999,"graphs":[],"declaredSymbols":[]})json");
+        checkRejected(directory / "unknown-field.json", R"json({"unknown":0,"graphs":[],"declaredSymbols":[]})json");
         bool missingRejected = false;
-        try { auto result = load::LoadJson().loadFile(directory / "missing.json"); }
+        try { auto result = ::wolvrix::lib::core::LoadJson().loadFile(directory / "missing.json"); }
         catch (const std::exception &) { missingRejected = true; }
         require(missingRejected, "missing file was accepted");
         return 0;

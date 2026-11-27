@@ -1,4 +1,5 @@
-#include "core/state.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "transform/dead_code_elim.hpp"
 #include "transform/verify.hpp"
@@ -13,7 +14,7 @@
 #include <vector>
 
 namespace {
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 using namespace wolvrix::lib::transform;
 const char *activeCase = "initialization";
 
@@ -39,7 +40,7 @@ struct Fixture {
                      std::vector<int64_t> shape = {}) {
         const auto value = graph.createValue(graph.internSymbol(name),
             {ValueType::Logic, width, false, LogicDomain::FourState, std::move(shape)});
-        const auto op = graph.createOperation(OperationKind::kConstant,
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant,
             graph.internSymbol(std::string(name) + "_op"));
         graph.setAttr(op, "constValue", std::string(literal));
         graph.addResult(op, value);
@@ -61,7 +62,7 @@ struct Fixture {
         if (dynamic) return input("index", width);
         const auto source = constant("index_literal", literal, width);
         const auto value = graph.createValue(graph.internSymbol("index"), graph.valueLogicalType(source));
-        const auto op = graph.createOperation(OperationKind::kAssign, graph.internSymbol("index_op"));
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::assign, graph.internSymbol("index_op"));
         graph.addOperand(op, source);
         graph.addResult(op, value);
         own("index", op, value);
@@ -116,7 +117,7 @@ void check(Access access, std::vector<int64_t> shape, const char *literal,
     if (access == Access::Slice) {
         const auto base = f.constant("base", "16'hab53", width, shape);
         const auto output = graph.createValue(graph.internSymbol("output"), 8, false);
-        indexed = graph.createOperation(OperationKind::kSliceArray, graph.internSymbol("slice"));
+        indexed = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceArray, graph.internSymbol("slice"));
         graph.addOperand(indexed, base);
         for (const auto i : indices) graph.addOperand(indexed, i);
         graph.addResult(indexed, output);
@@ -124,15 +125,15 @@ void check(Access access, std::vector<int64_t> shape, const char *literal,
         graph.bindOutputPort("out", output);
         indexSlot = 1;
     } else {
-        const auto declaration = graph.createOperation(OperationKind::kRegister, graph.internSymbol("mem"));
-        setStateLogicalType(graph, declaration, {ValueType::Logic, width, false, LogicDomain::FourState, shape});
+        const auto declaration = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol("mem"));
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, declaration, {ValueType::Logic, width, false, LogicDomain::FourState, shape});
         graph.setAttr(declaration, "firrtl.memory", true);
         f.own("memory", declaration);
         const auto output = graph.createValue(graph.internSymbol("output"),
             access == Access::Read ? LogicalType{ValueType::Logic, 8, false, LogicDomain::FourState, {}} :
             LogicalType{ValueType::Logic, width, false, LogicDomain::FourState, shape});
-        const auto read = graph.createOperation(access == Access::Read ? OperationKind::kRegisterReadArrayPort :
-            OperationKind::kRegisterReadPort, graph.internSymbol("read"));
+        const auto read = graph.createOperation(access == Access::Read ? ::wolvrix::lib::dialect::grh::op::registerReadArrayPort :
+            ::wolvrix::lib::dialect::grh::op::registerReadPort, graph.internSymbol("read"));
         if (access == Access::Read) for (const auto i : indices) graph.addOperand(read, i);
         graph.addResult(read, output);
         graph.setAttr(read, "regSymbol", std::string("mem"));
@@ -142,8 +143,8 @@ void check(Access access, std::vector<int64_t> shape, const char *literal,
             indexed = read;
             indexSlot = 0;
         } else {
-            indexed = graph.createOperation(access == Access::MaskedWrite ? OperationKind::kRegisterWriteArrayMaskPort :
-                OperationKind::kRegisterWriteArrayPort, graph.internSymbol("write"));
+            indexed = graph.createOperation(access == Access::MaskedWrite ? ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort :
+                ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, graph.internSymbol("write"));
             graph.addOperand(indexed, f.constant("enable", unknownEnable ? "1'bx" : "1'b1", 1));
             for (const auto i : indices) graph.addOperand(indexed, i);
             graph.addOperand(indexed, f.input("data", 8));
@@ -173,7 +174,7 @@ void check(Access access, std::vector<int64_t> shape, const char *literal,
     if (replace) {
         require(graph.valueLogicalType(repaired) == indexType, "replacement index type changed");
         require(graph.valueSemanticIds(repaired).empty(), "replacement index gained a named anchor");
-        require(graph.opKind(graph.valueDef(repaired)) == OperationKind::kConstant, "replacement index is undefined");
+        require(graph.opKind(graph.valueDef(repaired)) == ::wolvrix::lib::dialect::grh::op::constant, "replacement index is undefined");
         const auto text = *graph.opAttrRange(graph.valueDef(repaired)).find("constValue")->value().get<std::string>();
         require(slang::SVInt::fromString(text).as<uint64_t>() == 0, "replacement index is not known zero");
     }

@@ -1,7 +1,8 @@
-#include "core/state.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "transform/dead_code_elim.hpp"
-#include "transform/grhsim/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
 #include "transform/split_nodes.hpp"
 #include "transform/verify.hpp"
 #include "grhsim_oracle.hpp"
@@ -15,7 +16,7 @@
 #include <vector>
 
 namespace {
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 using namespace wolvrix::lib::transform;
 
 void require(bool condition, const std::string& message)
@@ -59,7 +60,7 @@ struct Fixture {
 
     ValueId slice(const std::string& name, ValueId source, int32_t low, int32_t width)
     {
-        const auto operation = graph.createOperation(OperationKind::kSliceStatic);
+        const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::sliceStatic);
         graph.addOperand(operation, source);
         graph.setAttr(operation, "sliceStart", int64_t(low));
         graph.setAttr(operation, "sliceEnd", int64_t(low + width - 1));
@@ -112,15 +113,15 @@ void splitUnknownLiteral(bool nodes, bool state, const std::string& pattern)
     OperationId declaration;
     SemanticId parent = 0;
     if (state) {
-        declaration = graph.createOperation(OperationKind::kRegister, graph.internSymbol("held"));
-        setStateLogicalType(graph, declaration, fixture.type(8));
-        setStateInitSpec(graph, declaration, {{InitKind::Constant, literal}});
-        const auto read = graph.createOperation(OperationKind::kRegisterReadPort);
+        declaration = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol("held"));
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, declaration, fixture.type(8));
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, declaration, {{::wolvrix::lib::dialect::grh::InitKind::Constant, literal}});
+        const auto read = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort);
         graph.setAttr(read, "regSymbol", std::string("held"));
         source = fixture.result(read, 8);
         parent = fixture.own("held", source, {declaration, read});
     } else {
-        const auto operation = graph.createOperation(OperationKind::kConstant);
+        const auto operation = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant);
         graph.setAttr(operation, "constValue", literal);
         source = fixture.result(operation, 8);
         parent = fixture.own("literal", source);
@@ -148,9 +149,9 @@ void splitUnknownLiteral(bool nodes, bool state, const std::string& pattern)
     }
     if (state) {
         unsigned members = 0;
-        for (const auto operation : graph.operations()) if (graph.opKind(operation) == OperationKind::kRegister) {
+        for (const auto operation : graph.operations()) if (graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::registerDecl) {
             ++members;
-            require(stateLogicalType(graph, operation).width == 4, "unknown initializer retained an unsplit state");
+            require(::wolvrix::lib::dialect::grh::stateLogicalType(graph, operation).width == 4, "unknown initializer retained an unsplit state");
         }
         require(members == 2, "unknown initializer was not materialized into state members");
     }

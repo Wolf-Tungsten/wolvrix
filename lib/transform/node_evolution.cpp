@@ -1,7 +1,8 @@
 #include "transform/node_evolution.hpp"
+#include "dialect/grh/ops.hpp"
 
 #include "constant_index.hpp"
-#include "core/state.hpp"
+#include "dialect/grh/builders.hpp"
 
 #include <algorithm>
 #include <array>
@@ -93,7 +94,7 @@ namespace wolvrix::lib::transform
             out.put(']');
         }
 
-        void attribute(std::ostream &out, grh::AttrValueView value)
+        void attribute(std::ostream &out, core::AttrValueView value)
         {
             out << "{\"type\":" << static_cast<unsigned>(value.kind()) << ",\"value\":";
             const auto number = [&](double numberValue) {
@@ -114,16 +115,16 @@ namespace wolvrix::lib::transform
             };
             switch (value.kind())
             {
-            case grh::AttrValueKind::Bool: out << (value.asBool() ? "true" : "false"); break;
-            case grh::AttrValueKind::Int: out << value.asInt(); break;
-            case grh::AttrValueKind::Double: number(value.asDouble()); break;
-            case grh::AttrValueKind::String: quoted(out, value.asString()); break;
-            case grh::AttrValueKind::BoolList:
+            case core::AttrValueKind::Bool: out << (value.asBool() ? "true" : "false"); break;
+            case core::AttrValueKind::Int: out << value.asInt(); break;
+            case core::AttrValueKind::Double: number(value.asDouble()); break;
+            case core::AttrValueKind::String: quoted(out, value.asString()); break;
+            case core::AttrValueKind::BoolList:
                 list(value.asBoolList(), [&](bool item) { out << (item ? "true" : "false"); });
                 break;
-            case grh::AttrValueKind::IntList: integers(out, value.asIntList()); break;
-            case grh::AttrValueKind::DoubleList: list(value.asDoubleList(), number); break;
-            case grh::AttrValueKind::StringList:
+            case core::AttrValueKind::IntList: integers(out, value.asIntList()); break;
+            case core::AttrValueKind::DoubleList: list(value.asDoubleList(), number); break;
+            case core::AttrValueKind::StringList:
                 list(value.asStringList(), [&](std::string_view item) { quoted(out, item); });
                 break;
             }
@@ -172,7 +173,7 @@ namespace wolvrix::lib::transform
             return result;
         }
 
-        void location(std::ostream &out, const std::optional<grh::SrcLoc> &loc)
+        void location(std::ostream &out, const std::optional<core::SrcLoc> &loc)
         {
             if (!loc) { out << "null"; return; }
             out << "{\"file\":";
@@ -212,9 +213,9 @@ namespace wolvrix::lib::transform
         {
             // One-based linked rows, rebuilt once for each boundary inventory.
             std::vector<uint32_t> values, operations, valueNext, operationNext;
-            std::span<const grh::SemanticBinding> bindings;
+            std::span<const core::SemanticBinding> bindings;
 
-            explicit BindingIndex(const grh::Graph &graph) : bindings(graph.semanticBindings())
+            explicit BindingIndex(const core::Graph &graph) : bindings(graph.semanticBindings())
             {
                 if (bindings.size() >= std::numeric_limits<uint32_t>::max())
                     throw std::runtime_error("too many node evolution source bindings");
@@ -261,13 +262,13 @@ namespace wolvrix::lib::transform
             return values.empty() ? fallback : values[axis];
         }
 
-        bool indexedWriterBinding(const grh::Graph &graph, const grh::SemanticBinding &binding)
+        bool indexedWriterBinding(const core::Graph &graph, const core::SemanticBinding &binding)
         {
-            if (binding.role != grh::SemanticBindingRole::RegisterNext || !binding.operation) return false;
+            if (binding.role != core::SemanticBindingRole::RegisterNext || !binding.operation) return false;
             const auto kind = graph.opKind(binding.operation);
-            if (kind != grh::OperationKind::kRegisterWriteArrayPort &&
-                kind != grh::OperationKind::kRegisterWriteArrayMaskPort) return false;
-            const auto count = grh::arrayPortIndexCount(graph, binding.operation);
+            if (kind != ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort &&
+                kind != ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort) return false;
+            const auto count = ::wolvrix::lib::dialect::grh::arrayPortIndexCount(graph, binding.operation);
             if (!count || *count > binding.shape.size()) return false;
             for (std::size_t axis = 0; axis < *count; ++axis)
                 if (coordinate(binding.projection, axis, -1) == -1) return true;
@@ -277,8 +278,8 @@ namespace wolvrix::lib::transform
         struct SourceBindingHash
         {
             const BindingIndex &index;
-            const grh::Graph &graph;
-            const grh::SemanticTree *tree;
+            const core::Graph &graph;
+            const core::SemanticTree *tree;
 
             std::size_t operator()(uint32_t row) const
             {
@@ -315,8 +316,8 @@ namespace wolvrix::lib::transform
         struct SourceBindingEqual
         {
             const BindingIndex &index;
-            const grh::Graph &graph;
-            const grh::SemanticTree *tree;
+            const core::Graph &graph;
+            const core::SemanticTree *tree;
 
             bool operator()(uint32_t left, uint32_t right) const
             {
@@ -360,7 +361,7 @@ namespace wolvrix::lib::transform
             Snapshot after;
         };
 
-        grh::Graph &graph;
+        core::Graph &graph;
         std::ofstream out;
         bool sourceOnly = false, finished = false;
         uint64_t beforeCount = 0, afterCount = 0, eventCount = 0;
@@ -378,7 +379,7 @@ namespace wolvrix::lib::transform
         std::vector<Vertex> vertices;
         std::unordered_map<Ref, std::size_t, RefHash> byRef;
 
-        Impl(grh::Graph &graph, const std::string &path, const std::string &pass,
+        Impl(core::Graph &graph, const std::string &path, const std::string &pass,
              const std::string &digest, bool sourceOnly)
             : graph(graph), sourceOnly(sourceOnly)
         {
@@ -566,53 +567,53 @@ namespace wolvrix::lib::transform
                              std::move(geometry)});
         }
 
-        std::optional<grh::OperationId> indexedTarget(grh::OperationId writer) const
+        std::optional<core::OperationId> indexedTarget(core::OperationId writer) const
         {
             const auto kind = graph.opKind(writer);
-            if (kind != grh::OperationKind::kRegisterWriteArrayPort &&
-                kind != grh::OperationKind::kRegisterWriteArrayMaskPort) return std::nullopt;
+            if (kind != ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort &&
+                kind != ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort) return std::nullopt;
             const auto symbol = graph.opAttrRange(writer).find("regSymbol");
             if (!symbol) return std::nullopt;
             const auto name = symbol->value().get<std::string>();
             if (!name) return std::nullopt;
             const auto target = graph.findOperation(*name);
-            if (!target || graph.opKind(target) != grh::OperationKind::kRegister) return std::nullopt;
+            if (!target || graph.opKind(target) != ::wolvrix::lib::dialect::grh::op::registerDecl) return std::nullopt;
             return target;
         }
 
-        std::optional<grh::OperationId> stateTarget(grh::OperationId operation) const
+        std::optional<core::OperationId> stateTarget(core::OperationId operation) const
         {
             const auto symbol = graph.opAttrRange(operation).find("regSymbol");
             if (!symbol) return std::nullopt;
             const auto name = symbol->value().get<std::string>();
             if (!name) return std::nullopt;
             const auto target = graph.findOperation(*name);
-            if (!target || (graph.opKind(target) != grh::OperationKind::kRegister &&
-                            graph.opKind(target) != grh::OperationKind::kLatch)) return std::nullopt;
+            if (!target || (graph.opKind(target) != ::wolvrix::lib::dialect::grh::op::registerDecl &&
+                            graph.opKind(target) != ::wolvrix::lib::dialect::grh::op::latch)) return std::nullopt;
             return target;
         }
 
         struct IndexedUpdate
         {
-            grh::LogicalType stateType;
-            std::vector<grh::ValueId> indices;
+            core::LogicalType stateType;
+            std::vector<core::ValueId> indices;
             std::vector<std::optional<uint64_t>> constants;
             std::vector<int64_t> indexedAxes;
             std::vector<int64_t> payloadShape;
         };
 
-        std::optional<IndexedUpdate> indexedUpdate(const grh::SemanticBinding &binding) const
+        std::optional<IndexedUpdate> indexedUpdate(const core::SemanticBinding &binding) const
         {
-            if (binding.role != grh::SemanticBindingRole::RegisterNext ||
+            if (binding.role != core::SemanticBindingRole::RegisterNext ||
                 !binding.operation || !binding.value) return std::nullopt;
             const auto target = indexedTarget(binding.operation);
             if (!target) return std::nullopt;
-            const auto count = grh::arrayPortIndexCount(graph, binding.operation);
+            const auto count = ::wolvrix::lib::dialect::grh::arrayPortIndexCount(graph, binding.operation);
             const auto operands = graph.opOperands(binding.operation);
             if (!count || !*count || operands.size() <= *count + 1 ||
                 operands[*count + 1] != binding.value) return std::nullopt;
             IndexedUpdate result;
-            result.stateType = grh::stateLogicalType(graph, *target);
+            result.stateType = ::wolvrix::lib::dialect::grh::stateLogicalType(graph, *target);
             if (binding.shape != result.stateType.shape || *count > binding.shape.size() ||
                 binding.sourceWidth != result.stateType.leafWidth() ||
                 binding.sourceSigned != result.stateType.isSigned) return std::nullopt;
@@ -639,7 +640,7 @@ namespace wolvrix::lib::transform
             return result;
         }
 
-        void source(std::ostream &out, const grh::SemanticBinding &binding, bool context)
+        void source(std::ostream &out, const core::SemanticBinding &binding, bool context)
         {
             out << "{\"path\":[";
             const auto *tree = graph.semanticTree();
@@ -652,7 +653,7 @@ namespace wolvrix::lib::transform
                 quoted(out, path[i]);
             }
             out << "],\"role\":";
-            quoted(out, grh::toString(binding.role));
+            quoted(out, core::toString(binding.role));
             out << ",\"shape\":";
             integers(out, binding.shape);
             out << ",\"shapeFieldDepths\":";
@@ -663,8 +664,8 @@ namespace wolvrix::lib::transform
             else integers(out, binding.projection);
             out << ",\"width\":" << binding.sourceWidth << ",\"signed\":"
                 << (binding.sourceSigned ? "true" : "false");
-            const bool broadcast = binding.role == grh::SemanticBindingRole::RegisterNext && binding.operation &&
-                binding.value && graph.opKind(binding.operation) == grh::OperationKind::kRegisterFillPort &&
+            const bool broadcast = binding.role == core::SemanticBindingRole::RegisterNext && binding.operation &&
+                binding.value && graph.opKind(binding.operation) == ::wolvrix::lib::dialect::grh::op::registerFillPort &&
                 graph.valueShape(binding.value).empty();
             if (broadcast) out << ",\"realization\":\"broadcast\"";
             const auto indexed = indexedUpdate(binding);
@@ -698,12 +699,12 @@ namespace wolvrix::lib::transform
                 out << "],\"payloadShape\":";
                 integers(out, indexed->payloadShape);
             }
-            const bool packedRole = binding.role == grh::SemanticBindingRole::Value ||
-                binding.role == grh::SemanticBindingRole::RegisterCurrent ||
-                binding.role == grh::SemanticBindingRole::RegisterNext ||
-                binding.role == grh::SemanticBindingRole::MemoryReadAddress;
+            const bool packedRole = binding.role == core::SemanticBindingRole::Value ||
+                binding.role == core::SemanticBindingRole::RegisterCurrent ||
+                binding.role == core::SemanticBindingRole::RegisterNext ||
+                binding.role == core::SemanticBindingRole::MemoryReadAddress;
             if (!broadcast && !indexed && packedRole && binding.value && !binding.shape.empty() &&
-                graph.valueType(binding.value) == grh::ValueType::Logic && graph.valueShape(binding.value).empty())
+                graph.valueType(binding.value) == core::ValueType::Logic && graph.valueShape(binding.value).empty())
             {
                 int64_t volume = 1;
                 bool valid = binding.sourceWidth > 0;
@@ -718,7 +719,7 @@ namespace wolvrix::lib::transform
                     graph.valueWidth(binding.value) == volume * binding.sourceWidth)
                     out << ",\"realization\":\"packed\",\"packing\":\"row-major-lsb-first\"";
             }
-            if (binding.role == grh::SemanticBindingRole::MemoryStorage && binding.operation)
+            if (binding.role == core::SemanticBindingRole::MemoryStorage && binding.operation)
             {
                 const auto depth = graph.opAttrRange(binding.operation).find("firrtl.memoryDepth");
                 if (depth) out << ",\"storageDepth\":" << depth->value().asInt();
@@ -744,8 +745,8 @@ namespace wolvrix::lib::transform
         {
             std::ostringstream body;
             auto &out = body;
-            const grh::OperationId operation{ref.index, ref.generation, graph.id()};
-            const grh::ValueId value{ref.index, ref.generation, graph.id()};
+            const core::OperationId operation{ref.index, ref.generation, graph.id()};
+            const core::ValueId value{ref.index, ref.generation, graph.id()};
             auto rows = index.rows(ref);
             std::sort(rows.begin(), rows.end(), [&](uint32_t left, uint32_t right) {
                 const auto &a = index.bindings[left], &b = index.bindings[right];
@@ -766,11 +767,11 @@ namespace wolvrix::lib::transform
             out << ",\"declared\":" << (symbol.valid() && graph.isDeclaredSymbol(symbol) ? "true" : "false");
             out << ",\"srcLoc\":";
             location(out, ref.operation ? graph.opSrcLoc(operation) : graph.valueSrcLoc(value));
-            grh::LogicalType type{grh::ValueType::Logic, 0, false, grh::LogicDomain::FourState, {}};
+            core::LogicalType type{core::ValueType::Logic, 0, false, core::LogicDomain::FourState, {}};
             if (!ref.operation) type = graph.valueLogicalType(value);
-            else if (graph.opKind(operation) == grh::OperationKind::kRegister ||
-                     graph.opKind(operation) == grh::OperationKind::kLatch)
-                type = grh::stateLogicalType(graph, operation);
+            else if (graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::registerDecl ||
+                     graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::latch)
+                type = ::wolvrix::lib::dialect::grh::stateLogicalType(graph, operation);
             else if (!graph.opResults(operation).empty())
                 type = graph.valueLogicalType(graph.opResults(operation)[0]);
             out << ",\"physical\":{\"width\":" << (type.width ? type.leafWidth() : 0)
@@ -811,11 +812,11 @@ namespace wolvrix::lib::transform
             if (ref.operation)
             {
                 out << ",\"type\":";
-                quoted(out, grh::toString(type.kind));
+                quoted(out, core::toString(type.kind));
                 out << ",\"domain\":";
-                quoted(out, grh::toString(type.domain));
+                quoted(out, core::toString(type.domain));
                 out << ",\"opKind\":";
-                quoted(out, grh::toString(graph.opKind(operation)));
+                quoted(out, core::toString(graph.opKind(operation)));
                 out << ",\"operands\":[";
                 const auto writeValues = [&](auto values) {
                     for (std::size_t i = 0; i < values.size(); ++i)
@@ -830,7 +831,7 @@ namespace wolvrix::lib::transform
                 out.put(']');
                 if (const auto target = stateTarget(operation))
                 {
-                    const auto stateType = grh::stateLogicalType(graph, *target);
+                    const auto stateType = ::wolvrix::lib::dialect::grh::stateLogicalType(graph, *target);
                     out << ",\"stateTarget\":{\"ref\":";
                     reference(out, GraphEvolutionTrace::ref(*target));
                     out << ",\"width\":" << stateType.leafWidth()
@@ -838,13 +839,13 @@ namespace wolvrix::lib::transform
                         << ",\"signed\":" << (stateType.isSigned ? "true" : "false") << ",\"shape\":";
                     integers(out, stateType.shape);
                     out << ",\"type\":";
-                    quoted(out, grh::toString(stateType.kind));
+                    quoted(out, core::toString(stateType.kind));
                     out << ",\"domain\":";
-                    quoted(out, grh::toString(stateType.domain));
+                    quoted(out, core::toString(stateType.domain));
                     out.put('}');
                 }
                 out << ",\"attrs\":[";
-                std::vector<grh::AttrRef> attrs;
+                std::vector<core::AttrRef> attrs;
                 for (const auto attr : graph.opAttrRange(operation)) attrs.push_back(attr);
                 std::sort(attrs.begin(), attrs.end(), [](auto left, auto right) { return left.key() < right.key(); });
                 for (std::size_t i = 0; i < attrs.size(); ++i)
@@ -864,9 +865,9 @@ namespace wolvrix::lib::transform
                 if (const auto def = graph.valueDef(value)) reference(out, GraphEvolutionTrace::ref(def));
                 else out << "null";
                 out << ",\"type\":";
-                quoted(out, grh::toString(type.kind));
+                quoted(out, core::toString(type.kind));
                 out << ",\"domain\":";
-                quoted(out, grh::toString(type.domain));
+                quoted(out, core::toString(type.domain));
                 out << ",\"input\":" << (graph.valueIsInput(value) ? "true" : "false")
                     << ",\"output\":" << (graph.valueIsOutput(value) ? "true" : "false")
                     << ",\"inout\":" << (graph.valueIsInout(value) ? "true" : "false");
@@ -883,13 +884,13 @@ namespace wolvrix::lib::transform
             out << "{\"name\":";
             quoted(out, graph.symbol());
             out << ",\"sources\":[],\"metadata\":[";
-            std::vector<grh::AttrKV> attrs(graph.metadata().begin(), graph.metadata().end());
+            std::vector<core::AttrKV> attrs(graph.metadata().begin(), graph.metadata().end());
             std::sort(attrs.begin(), attrs.end(), [](const auto &left, const auto &right) { return left.key < right.key; });
             for (std::size_t i = 0; i < attrs.size(); ++i)
             {
                 if (i) out.put(',');
                 out << "{\"key\":"; quoted(out, attrs[i].key);
-                out << ",\"value\":"; attribute(out, grh::AttrValueView(&attrs[i].value));
+                out << ",\"value\":"; attribute(out, core::AttrValueView(&attrs[i].value));
                 out.put('}');
             }
             out << "],\"declaredSymbols\":[";
@@ -1134,7 +1135,7 @@ namespace wolvrix::lib::transform
         }
     };
 
-    GraphEvolutionTrace::GraphEvolutionTrace(grh::Graph &graph, const std::string &path,
+    GraphEvolutionTrace::GraphEvolutionTrace(core::Graph &graph, const std::string &path,
                                              const std::string &pass, const std::string &inputSha256,
                                              bool sourceEndpointsOnly)
     {
@@ -1143,17 +1144,17 @@ namespace wolvrix::lib::transform
 
     GraphEvolutionTrace::~GraphEvolutionTrace() = default;
 
-    GraphEvolutionTrace::Ref GraphEvolutionTrace::ref(grh::OperationId operation) noexcept
+    GraphEvolutionTrace::Ref GraphEvolutionTrace::ref(core::OperationId operation) noexcept
     {
         return {true, operation.index, operation.generation};
     }
 
-    GraphEvolutionTrace::Ref GraphEvolutionTrace::ref(grh::ValueId value) noexcept
+    GraphEvolutionTrace::Ref GraphEvolutionTrace::ref(core::ValueId value) noexcept
     {
         return {false, value.index, value.generation};
     }
 
-    GraphEvolutionTrace::Ref GraphEvolutionTrace::graphRef(const grh::Graph &graph) noexcept
+    GraphEvolutionTrace::Ref GraphEvolutionTrace::graphRef(const core::Graph &graph) noexcept
     {
         return {false, graph.id().index, graph.id().generation, true};
     }
@@ -1171,7 +1172,7 @@ namespace wolvrix::lib::transform
                                  std::make_unique<Geometry>(std::move(geometry)));
     }
 
-    void GraphEvolutionTrace::retain(grh::OperationId operation, std::string reason)
+    void GraphEvolutionTrace::retain(core::OperationId operation, std::string reason)
     {
         step("retain", std::move(reason), {ref(operation)}, {ref(operation)});
     }
@@ -1183,7 +1184,7 @@ namespace wolvrix::lib::transform
 
     namespace
     {
-        std::string semanticNodeBody(const grh::SemanticNodeState& state)
+        std::string semanticNodeBody(const core::SemanticNodeState& state)
         {
             std::ostringstream out;
             out << "{\"id\":" << state.id << ",\"parent\":" << state.parent << ",\"name\":";
@@ -1206,7 +1207,7 @@ namespace wolvrix::lib::transform
             return out.str();
         }
 
-        std::string semanticTreeBody(const grh::SemanticTree* tree)
+        std::string semanticTreeBody(const core::SemanticTree* tree)
         {
             if (!tree) return "null";
             std::ostringstream out;
@@ -1229,23 +1230,23 @@ namespace wolvrix::lib::transform
         }
     }
 
-    struct SemanticNodeEvolution::Impl final : grh::SemanticNodeMutationObserver
+    struct SemanticNodeEvolution::Impl final : core::SemanticNodeMutationObserver
     {
         struct Snapshot {
             uint64_t offset = 0, length = 0;
         };
-        grh::Graph& graph;
+        core::Graph& graph;
         std::ofstream out;
         std::fstream spool;
         std::filesystem::path spoolPath;
         std::vector<Snapshot> expected;
-        std::map<grh::SemanticId, std::optional<grh::SemanticNodeState>> pending;
-        std::unordered_set<grh::SemanticId> forced;
+        std::map<core::SemanticId, std::optional<core::SemanticNodeState>> pending;
+        std::unordered_set<core::SemanticId> forced;
         std::string reason, treeContext;
         uint64_t spoolBytes = 0, beforeCount = 0, liveCount = 0, eventCount = 0;
         bool active = false, finished = false, observing = false;
 
-        Impl(grh::Graph& source, const std::string& path, const std::string& pass,
+        Impl(core::Graph& source, const std::string& path, const std::string& pass,
              const std::string& inputSha256) : graph(source)
         {
             if (!inputSha256.empty() && (inputSha256.size() != 64 ||
@@ -1303,7 +1304,7 @@ namespace wolvrix::lib::transform
             if (!out || !spool) throw std::runtime_error("cannot write Semantic Node evolution evidence");
         }
 
-        std::string saved(grh::SemanticId id)
+        std::string saved(core::SemanticId id)
         {
             if (id >= expected.size() || !expected[id].length) return {};
             const auto snapshot = expected[id];
@@ -1315,7 +1316,7 @@ namespace wolvrix::lib::transform
             return body;
         }
 
-        void save(grh::SemanticId id, const std::string& body)
+        void save(core::SemanticId id, const std::string& body)
         {
             if (id >= expected.size()) expected.resize(static_cast<std::size_t>(id) + 1);
             spool.clear();
@@ -1334,7 +1335,7 @@ namespace wolvrix::lib::transform
             active = true;
         }
 
-        void beforeNodeChange(grh::SemanticId id) override
+        void beforeNodeChange(core::SemanticId id) override
         {
             if (!active || finished) throw std::logic_error("Semantic Node change requires an active edit transaction");
             if (!id || pending.contains(id)) return;
@@ -1344,7 +1345,7 @@ namespace wolvrix::lib::transform
             pending.emplace(id, state);
         }
 
-        void afterNodeAdded(grh::SemanticId id) override
+        void afterNodeAdded(core::SemanticId id) override
         {
             if (!active || finished) throw std::logic_error("Semantic Node add requires an active edit transaction");
             if (pending.contains(id) || !saved(id).empty())
@@ -1352,7 +1353,7 @@ namespace wolvrix::lib::transform
             pending.emplace(id, std::nullopt);
         }
 
-        void touch(grh::SemanticId id)
+        void touch(core::SemanticId id)
         {
             beforeNodeChange(id);
             if (id) forced.insert(id);
@@ -1361,7 +1362,7 @@ namespace wolvrix::lib::transform
         void commit()
         {
             if (!active || finished) throw std::logic_error("Semantic Node commit requires an active edit transaction");
-            std::vector<std::pair<grh::SemanticId, std::string>> before, after;
+            std::vector<std::pair<core::SemanticId, std::string>> before, after;
             const auto* tree = graph.semanticTree();
             for (const auto& [id, state] : pending) {
                 const auto oldBody = state ? semanticNodeBody(*state) : std::string{};
@@ -1429,7 +1430,7 @@ namespace wolvrix::lib::transform
         }
     };
 
-    SemanticNodeEvolution::SemanticNodeEvolution(grh::Graph& graph, const std::string& path,
+    SemanticNodeEvolution::SemanticNodeEvolution(core::Graph& graph, const std::string& path,
                                                  const std::string& pass, const std::string& inputSha256,
                                                  bool publicPassScope)
         : graph_(&graph), pass_(pass), publicPassScope_(publicPassScope)
@@ -1460,12 +1461,12 @@ namespace wolvrix::lib::transform
             throw;
         }
     }
-    void SemanticNodeEvolution::touch(grh::SemanticId id)
+    void SemanticNodeEvolution::touch(core::SemanticId id)
     {
         if (auto* exchange = graph_->semanticExchangeObserver()) exchange->touch(id, true);
         if (impl_) impl_->touch(id);
     }
-    void SemanticNodeEvolution::touchOperation(grh::OperationId operation, bool forcePublicTouch)
+    void SemanticNodeEvolution::touchOperation(core::OperationId operation, bool forcePublicTouch)
     {
         if (!impl_ && !graph_->semanticExchangeObserver()) return;
         const auto ids = graph_->opSemanticIds(operation);
@@ -1475,7 +1476,7 @@ namespace wolvrix::lib::transform
             if (impl_) impl_->touch(id);
         }
     }
-    void SemanticNodeEvolution::lineage(grh::SemanticId before, grh::SemanticId after,
+    void SemanticNodeEvolution::lineage(core::SemanticId before, core::SemanticId after,
                                         std::span<const int64_t> coordinates)
     {
         if (auto* exchange = graph_->semanticExchangeObserver()) exchange->lineage(before, after, coordinates);

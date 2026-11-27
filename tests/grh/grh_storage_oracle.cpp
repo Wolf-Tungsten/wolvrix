@@ -1,4 +1,6 @@
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "core/detail/json_attributes.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/store.hpp"
 
 #include <algorithm>
@@ -14,9 +16,7 @@
 #include <string>
 #include <type_traits>
 
-// This exact translation unit is compiled against both archived and current
-// public headers. Keep backend-specific APIs and conditional code out of it.
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 
 namespace {
 
@@ -227,7 +227,6 @@ public:
             std::cout << "aliases count=" << aliases.size() << '\n';
             for (const auto& alias : aliases) { text(std::cout, alias); std::cout << '\n'; }
         }
-        using namespace wolvrix::lib::store;
         StoreDiagnostics diagnostics;
         StoreJson store(&diagnostics);
         for (const auto mode : {JsonPrintMode::Compact, JsonPrintMode::PrettyCompact, JsonPrintMode::Pretty}) {
@@ -287,10 +286,10 @@ void scenario(Oracle& oracle) {
     const std::string longSymbol = "long_" + std::string(1024, 's');
     graph.createValue(graph.internSymbol(longSymbol), 3, true);
     check("values");
-    auto multi = graph.createOperation(OperationKind::kAdd, graph.internSymbol("multi"));
+    auto multi = graph.createOperation(::wolvrix::lib::dialect::grh::op::add, graph.internSymbol("multi"));
     graph.addResult(multi, r0);
     graph.addResult(multi, r1);
-    auto other = graph.createOperation(OperationKind::kXor, graph.internSymbol("other"));
+    auto other = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitXor, graph.internSymbol("other"));
     graph.addOperand(other, r0);
     graph.addOperand(multi, a);
     graph.addOperand(other, a);
@@ -352,7 +351,7 @@ void scenario(Oracle& oracle) {
     const auto group = graph.addGenerateGroup(graph.internSymbol("scope"), graph.internSymbol("member"));
     graph.addGenerateGroupSymbol(group, graph.valueSymbol(a));
     graph.addGenerateGroupSymbol(group, graph.valueSymbol(r1)); check("declarations");
-    auto erasedOp = graph.createOperation(OperationKind::kConstant, graph.internSymbol("dead_op"));
+    auto erasedOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant, graph.internSymbol("dead_op"));
     auto erasedValue = makeValue("dead_value");
     graph.addResult(erasedOp, erasedValue);
     require(graph.eraseOp(erasedOp), "erase operation failed");
@@ -378,13 +377,13 @@ void scenario(Oracle& oracle) {
     graph.addOperand(multi, b); check("post-freeze-grow");
     graph.bindInputPort("post_in", c);
     graph.bindOutputPort("post_out", r0); check("post-freeze-ports");
-    graph.setOpKind(other, OperationKind::kOr); check("change-operation-kind");
+    graph.setOpKind(other, ::wolvrix::lib::dialect::grh::op::bitOr); check("change-operation-kind");
     const auto replacement = std::array<ValueId, 2>{r1, r1};
     require(graph.eraseOp(multi, replacement), "erase with replacements failed"); check("erase-with-replacements");
     graph.freeze(); check("second-freeze");
     auto& foreign = design.createGraph("foreign");
     const auto foreignValue = foreign.createValue(8, false);
-    const auto foreignOp = foreign.createOperation(OperationKind::kConstant);
+    const auto foreignOp = foreign.createOperation(::wolvrix::lib::dialect::grh::op::constant);
     oracle.reject("foreign-value", design, [&] { (void)graph.valueWidth(foreignValue); });
     oracle.reject("foreign-operation", design, [&] { (void)graph.opKind(foreignOp); });
     design.cloneGraph(graph.symbol(), "local_clone"); check("clone-graph");
@@ -413,7 +412,7 @@ int main(int argc, char** argv) {
         std::filesystem::create_directories(argv[1]);
         std::ofstream runtime(std::filesystem::path(argv[1]) / "runtime-library.txt");
         Dl_info info{};
-        require(dladdr(reinterpret_cast<void*>(&attributeValueIsJsonSerializable), &info) != 0 && info.dli_fname,
+        require(dladdr(reinterpret_cast<void*>(&detail::attributeValueIsJsonSerializable), &info) != 0 && info.dli_fname,
             "cannot resolve loaded GRH library");
         runtime << std::filesystem::canonical(info.dli_fname).string() << '\n';
         require(runtime.good(), "runtime provenance write failed");

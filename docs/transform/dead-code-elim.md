@@ -17,10 +17,10 @@
 
 - 输入、输出和 inout 的 in/out/oe 值；
 - `keep_declared_symbols=True` 时的声明 value 和声明状态；
-- `kInstance`、`kBlackbox`；
-- `kSystemFunction`、`kSystemTask`；
-- `kDpicImport`、`kDpicCall`；
-- `kXMRWrite`。
+- `grh.instance`、`grh.blackbox`；
+- `grh.systemFunction`、`grh.systemTask`；
+- `grh.dpicImport`、`grh.dpicCall`；
+- `grh.xmrWrite`。
 
 register/latch 的声明、读口和写口还按 `regSymbol` / `latchSymbol` 组成状态族。
 状态族一旦活跃，其声明及未被证明冗余的写口保持活跃，写口的数据、使能、索引和事件依赖继续参与反向传播。
@@ -28,7 +28,7 @@ register/latch 的声明、读口和写口还按 `regSymbol` / `latchSymbol` 组
 
 独立 DCE 默认使用 `keep_declared_symbols=False`，与 GSIM 一样不把声明/DontTouch 锚点作为额外保活根；
 显式设置为 True 时仍恢复声明保护。其他 pass 的默认声明策略不因该默认值改变。SemanticId、旧 node 属性和
-来源路径都不是保活根，不能为了保留来源而增加 `kAssign` 或其他计算载体。
+来源路径都不是保活根，不能为了保留来源而增加 `grh.assign` 或其他计算载体。
 
 ## 位区间需求
 
@@ -36,17 +36,17 @@ register/latch 的声明、读口和写口还按 `regSymbol` / `latchSymbol` 组
 “哪些位被需求”；全位需求用内联 `allBits` 标志表示。正位宽 value 的空需求不传播
 root reason。零位宽根仍保持原有结构保活行为。
 
-- `kAssign` 将需求原样传给源值；`kMux` 将数据需求传给两个分支，条件保持全位依赖；
-- `kSliceStatic` 把结果局部区间加上切片起点，映射到源值；常量索引的 `kSliceArray`
+- `grh.assign` 将需求原样传给源值；`grh.mux` 将数据需求传给两个分支，条件保持全位依赖；
+- `grh.sliceStatic` 把结果局部区间加上切片起点，映射到源值；常量索引的 `grh.sliceArray`
   采用相同方向的偏移，未知索引保守需求全部源值；
-- `kConcat` / `kArrayCreate` 先求操作数在结果中的平坦区间，再求交并减去该操作数起点；
+- `grh.concat` / `grh.arrayCreate` 先求操作数在结果中的平坦区间，再求交并减去该操作数起点；
 - 状态族的需求继续传给写口数据；使能、索引和事件操作数保持全位依赖。
 
 状态族需求使用整个状态的平坦位坐标；indexed read 的结果和 indexed write 的 data
 则使用所选行的局部坐标。当前不在这两者之间细化索引映射：
-`kRegisterReadArrayPort` 的任意非空需求保守提升为整个状态需求；
-`kRegisterWriteArrayPort` / `kRegisterWriteArrayMaskPort` 的数据、mask 和其他操作数
-保持全位依赖；`kRegisterFillPort` 的广播元素数据同样保持全位依赖。
+`grh.registerReadArrayPort` 的任意非空需求保守提升为整个状态需求；
+`grh.registerWriteArrayPort` / `grh.registerWriteArrayMaskPort` 的数据、mask 和其他操作数
+保持全位依赖；`grh.registerFillPort` 的广播元素数据同样保持全位依赖。
 常量和动态索引都采用此策略，避免把局部低位误认为状态低位，或把
 状态高位直接截到较窄 data 上并删掉其定义。普通全状态读写仍保留区间精度。
 
@@ -65,7 +65,7 @@ whole read + indexed write，检查两种坐标方向都不会丢失必须的数
 
 静态数组索引与 `split-static-array` 共享私有 `constant_index.hpp` 解析入口：
 使用 `slang::SVInt` 读取字面量，先按常量 producer 的 width/signedness 定宽，再按
-最终等宽 `kAssign` 视图解释 signedness；最多穿过 15 个 assign（常量在第 16 层内）。
+最终等宽 `grh.assign` 视图解释 signedness；最多穿过 15 个 assign（常量在第 16 层内）。
 未知位、负索引、无法表示为 uint64 的值和不支持的 producer 保守视为动态索引。
 例如 `4'b1_0` 是 2；`8'h12` 放入 2-bit value 后也是 2；signed 8-bit producer
 的 `4'hf` 先扩为 8'hff，再经 unsigned assign 得到 255，不能误选元素 15。
@@ -207,8 +207,8 @@ DCE 在需求固定点之后，从后向前计算每组贡献：确定关闭或�
 index operand 替换为同 LogicalType 的匿名零常量，保持 `base,en,index,data`
 布局与 `indexCounts`，然后允许删除旧 idx producer/Node。零常量按完整类型共享，
 归属 consumer 已有 Node，不新增公开 Node；未知、X/Z、动态、非零或越界索引仍
-保守传播。相同的已知零 singleton-axis 规则也适用于 `kSliceArray` 及
-`kRegisterReadArrayPort` / `kRegisterWriteArrayPort` / `kRegisterWriteArrayMaskPort`
+保守传播。相同的已知零 singleton-axis 规则也适用于 `grh.sliceArray` 及
+`grh.registerReadArrayPort` / `grh.registerWriteArrayPort` / `grh.registerWriteArrayMaskPort`
 的实际索引操作数，后者从真实 register declaration 的 shape 确定维长。例如深度 1
 memory writer `[enable,index=0,data,clock]` 只替换 index slot，事件、enable、mask、
 data 与状态族需求均保持原语义。它消除冗余索引计算，不将 memory 改成另一种状态模型。

@@ -2,6 +2,8 @@
 #include "ingest/node_attributes.hpp"
 #include "../lib/ingest/firrtl/semantic.hpp"
 #include "core/store.hpp"
+#include "core/transform.hpp"
+#include "transform/pass_factory.hpp"
 
 #include <chrono>
 #include <fstream>
@@ -11,18 +13,18 @@
 namespace in = wolvrix::lib::ingest;
 namespace fi = in::firrtl;
 namespace tx = wolvrix::lib::transform;
-namespace grh = wolvrix::lib::grh;
+namespace core = wolvrix::lib::core;
 
 int main(int argc, char** argv) {
     try {
         if (argc != 4 && argc != 8) throw std::invalid_argument("usage: inspect-firrtl-nodes INPUT MODULE REPORT [off|prefer|auto legacy|bytes MAX_NODES CLONE]");
         const auto started = std::chrono::steady_clock::now();
-        tx::SessionStore session;
+        core::SessionStore session;
         auto indexed = fi::indexFile(argv[1], "frozen-xs");
         if (!indexed.success()) throw std::invalid_argument("FIRRTL indexing failed");
         const auto index = indexed.source->findModule(argv[2]);
         if (!index) throw std::invalid_argument("missing selected FIRRTL module");
-        grh::Design design; in::FirrtlOptions options;
+        core::Design design; in::FirrtlOptions options;
         options.invalidPolicy = in::FirrtlInvalidPolicy::Zero;
         options.initPolicy = in::FirrtlInitPolicy::Zero;
         std::map<std::string, in::ModuleSignature> interfaces;
@@ -60,9 +62,10 @@ int main(int argc, char** argv) {
             const auto passStarted = std::chrono::steady_clock::now();
             std::string error; auto pass = tx::makePass(name, std::span(args.begin(), args.size()), error);
             if (!pass) throw std::invalid_argument(error);
-            tx::PassManagerOptions managerOptions; managerOptions.session = &session;
-            tx::PassManager manager(managerOptions); manager.addPass(std::move(pass));
-            tx::PassDiagnostics diagnostics;
+            core::PassManagerOptions managerOptions; managerOptions.session = &session;
+            in::node::configureRetention(managerOptions);
+            core::PassManager manager(managerOptions); manager.addPass(std::move(pass));
+            core::PassDiagnostics diagnostics;
             if (!manager.run(design, diagnostics).success) {
                 for (const auto& entry : diagnostics.messages()) std::cerr << entry.message << '\n';
                 throw std::invalid_argument("node inspection pass failed: " + std::string(name));
@@ -75,11 +78,11 @@ int main(int argc, char** argv) {
         };
         execute("hier-flatten");
         execute("simplify", {"-semantics=2state"});
-        execute("grh-to-grhsim");
+        execute("grhsim-dialect-translate");
         if (argc == 8) {
-            execute("grhsim-split-event-and-output");
-            execute("grhsim-split-nonsink-and-sink");
-            const auto split = wolvrix::lib::store::StoreJson{}.storeToString(design);
+            execute("split-event-and-output");
+            execute("split-nonsink-and-sink");
+            const auto split = wolvrix::lib::core::StoreJson{}.storeToString(design);
             if (!split) throw std::invalid_argument("split checkpoint store failed");
             report << "split-checkpoint-bytes=" << split->size() << '\n';
             std::ofstream splitFile(std::string(argv[3]) + ".split.json");
@@ -89,21 +92,21 @@ int main(int argc, char** argv) {
             const std::string cost = "-cost-model=" + std::string(argv[5]);
             const std::string capacity = "-max-supernode-nodes=" + std::string(argv[6]);
             const std::string clone = "-clone-shared=" + std::string(argv[7]);
-            execute("grhsim-partition-nonsink", {hint, cost, capacity, clone});
+            execute("partition-nonsink", {hint, cost, capacity, clone});
             const auto census = graph.metadata("grhsim.nonsinkHintStats");
             for (const auto& value : std::get<std::vector<std::string>>(*census)) report << value << '\n';
             report << "partition-report-stage=nonsink-partitioned-before-simplify\n";
-            execute("grhsim-partition-sink");
+            execute("partition-sink");
             // Save the actual schedule/IR checkpoint for review and CPU reemit.
-            const auto final = wolvrix::lib::store::StoreJson{}.storeToString(design);
+            const auto final = wolvrix::lib::core::StoreJson{}.storeToString(design);
             if (!final) throw std::invalid_argument("partition checkpoint store failed");
             std::ofstream checkpoint(std::string(argv[3]) + ".json");
             checkpoint << *final;
             if (!checkpoint) throw std::invalid_argument("partition checkpoint write failed");
         }
-        const auto json = wolvrix::lib::store::StoreJson{}.storeToString(design);
+        const auto json = wolvrix::lib::core::StoreJson{}.storeToString(design);
         if (!json) throw std::invalid_argument("node checkpoint store failed");
-        auto restored = grh::Design::fromJsonString(*json);
+        auto restored = core::Design::fromJsonString(*json);
         in::node::recordRetention(*restored.findGraph(argv[2]));
         report << "checkpoint-bytes=" << json->size() << '\n';
         // Measure serialization overhead against the same executable graph.
@@ -115,7 +118,7 @@ int main(int argc, char** argv) {
                 if (entry.key.starts_with("firrtl.node")) metadata.emplace_back(entry.key);
             for (const auto& key : metadata) current->eraseMetadata(key);
         }
-        const auto stripped = wolvrix::lib::store::StoreJson{}.storeToString(restored);
+        const auto stripped = wolvrix::lib::core::StoreJson{}.storeToString(restored);
         if (!stripped) throw std::invalid_argument("node-free census serialization failed");
         report << "checkpoint-without-node-attrs-bytes=" << stripped->size() << '\n';
         report << "node-serialization-bytes=" << json->size() - stripped->size() << '\n';

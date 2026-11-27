@@ -1,6 +1,9 @@
-#include "core/state.hpp"
 #include "core/store.hpp"
-#include "transform/grhsim/ops.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
+#include "emit/grhsim/readable-store.hpp"
+#include "dialect/grhsim/ops.hpp"
+#include "transform/pass_factory.hpp"
 #include "transform/grhsim/sink-schedule.hpp"
 
 #include <filesystem>
@@ -10,9 +13,7 @@
 #include <stdexcept>
 
 namespace {
-namespace grh = wolvrix::lib::grh;
 namespace tx = wolvrix::lib::transform;
-namespace store = wolvrix::lib::store;
 
 void require(bool success, std::string_view message) {
     if (!success) throw std::runtime_error(std::string(message));
@@ -22,16 +23,16 @@ void contains(const std::string& text, std::string_view expected) {
     require(text.find(expected) != std::string::npos, "Missing readable text: " + std::string(expected));
 }
 
-void run(grh::Design& design, tx::SessionStore& session, std::string_view name,
+void run(::wolvrix::lib::core::Design& design, ::wolvrix::lib::core::SessionStore& session, std::string_view name,
          std::initializer_list<std::string_view> arguments = {}) {
-    tx::PassManagerOptions options;
+    ::wolvrix::lib::core::PassManagerOptions options;
     options.session = &session;
-    tx::PassManager manager(options);
+    ::wolvrix::lib::core::PassManager manager(options);
     std::string error;
     auto pass = tx::makePass(name, std::span(arguments.begin(), arguments.size()), error);
     require(bool(pass), error);
     manager.addPass(std::move(pass));
-    tx::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     const auto result = manager.run(design, diagnostics);
     if (!result.success) {
         std::string messages;
@@ -41,11 +42,12 @@ void run(grh::Design& design, tx::SessionStore& session, std::string_view name,
 }
 
 void testReadableSnapshot() {
-    grh::Design design;
+    ::wolvrix::lib::core::Design design;
     auto& graph = design.createGraph("CoreTop");
+    ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
     design.markAsTop("CoreTop");
     const auto logical = [](int width, std::vector<int64_t> shape = {}) {
-        return grh::LogicalType{grh::ValueType::Logic, width, false, grh::LogicDomain::TwoState, std::move(shape)};
+        return ::wolvrix::lib::core::LogicalType{::wolvrix::lib::core::ValueType::Logic, width, false, ::wolvrix::lib::core::LogicDomain::TwoState, std::move(shape)};
     };
     const auto input = [&](std::string_view name, int width) {
         const auto value = graph.createValue(graph.internSymbol(name), logical(width));
@@ -54,66 +56,68 @@ void testReadableSnapshot() {
     };
     const auto clock = input("core$clock", 1), enable = input("core$enable", 1);
     const auto data = input("core$alu$operand", 8);
-    const auto state = [&](std::string_view name, grh::LogicalType type) {
-        const auto op = graph.createOperation(grh::OperationKind::kRegister, graph.internSymbol(name));
-        grh::setStateLogicalType(graph, op, type);
-        grh::setStateInitSpec(graph, op, {{grh::InitKind::Constant, "0"}});
+    const auto state = [&](std::string_view name, ::wolvrix::lib::core::LogicalType type) {
+        const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol(name));
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, op, type);
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, op, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "0"}});
         graph.setAttr(op, "originModules", std::vector<std::string>{"CoreTop$core$alu"});
         return op;
     };
     const auto q = state("core$alu$accumulator", logical(8));
     const auto peer = state("core$alu$peer", logical(8));
     const auto memory = state("core$memory$words", logical(32, {4}));
-    const auto readOp = graph.createOperation(grh::OperationKind::kRegisterReadPort);
+    const auto readOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerReadPort);
     graph.setAttr(readOp, "regSymbol", std::string("core$alu$accumulator"));
     const auto current = graph.createValue(graph.internSymbol("core$alu$current"), logical(8));
     graph.addResult(readOp, current);
-    const auto add = graph.createOperation(grh::OperationKind::kAdd, graph.internSymbol("core$alu$sum"));
+    const auto add = graph.createOperation(::wolvrix::lib::dialect::grh::op::add, graph.internSymbol("core$alu$sum"));
     graph.addOperand(add, current); graph.addOperand(add, data);
     const auto result = graph.createValue(graph.internSymbol("core$alu$next"), logical(8));
     graph.addResult(add, result);
     graph.setAttr(add, "originModules", std::vector<std::string>{"CoreTop$core$alu", "CoreTop$core$shared"});
     graph.setOpSrcLoc(add, {"rtl/alu.sv", 42, 7, 42, 25, "ingest", {}, "accumulate\nnext"});
     graph.setValueSrcLoc(result, {"rtl/alu.sv", 42, 7});
-    const auto task = graph.createOperation(grh::OperationKind::kSystemTask);
+    const auto task = graph.createOperation(::wolvrix::lib::dialect::grh::op::systemTask);
     graph.setAttr(task, "name", std::string("display"));
     graph.setAttr(task, "eventEdge", std::vector<std::string>{});
     graph.addOperand(task, enable); graph.addOperand(task, result);
-    const auto writer = graph.createOperation(grh::OperationKind::kRegisterWritePort);
+    const auto writer = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort);
     graph.setAttr(writer, "regSymbol", std::string("core$alu$accumulator"));
-    graph.assignWriterOrder(writer, "core$alu$accumulator");
+    writerOrder.assign(graph, writer, "core$alu$accumulator");
     graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge"});
     graph.addOperand(writer, enable); graph.addOperand(writer, result); graph.addOperand(writer, clock);
-    const auto peerWriter = graph.createOperation(grh::OperationKind::kRegisterWritePort);
+    const auto peerWriter = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort);
     graph.setAttr(peerWriter, "regSymbol", std::string("core$alu$peer"));
-    graph.assignWriterOrder(peerWriter, "core$alu$peer");
+    writerOrder.assign(graph, peerWriter, "core$alu$peer");
     graph.setAttr(peerWriter, "eventEdge", std::vector<std::string>{"posedge"});
     graph.addOperand(peerWriter, enable); graph.addOperand(peerWriter, result); graph.addOperand(peerWriter, clock);
-    const auto fill = graph.createOperation(grh::OperationKind::kRegisterFillPort);
+    const auto fill = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerFillPort);
     graph.setAttr(fill, "regSymbol", std::string("core$memory$words"));
-    graph.assignWriterOrder(fill, "core$memory$words");
+    writerOrder.assign(graph, fill, "core$memory$words");
     graph.setAttr(fill, "eventEdge", std::vector<std::string>{"posedge"});
     graph.addOperand(fill, enable); graph.addOperand(fill, data); graph.addOperand(fill, clock);
     graph.bindOutputPort("accumulator", current);
 
-    store::StoreText early;
+    wolvrix::lib::emit::GrhsimReadableStore early;
     const auto initial = early.storeToString(design);
     require(initial.has_value(), "initial GRH export failed");
-    contains(*initial, "six-phase-model:");
+    require(initial->find("workflow-stage:") == std::string::npos, "raw graph has a simulation workflow stage");
     contains(*initial, "shape=[4] leaf-width=8");
     contains(*initial, "rtl/alu.sv\":42:7");
     contains(*initial, "accumulate\\nnext");
     contains(*initial, "source: unavailable");
 
-    tx::SessionStore session;
-    run(design, session, "grh-to-grhsim");
-    run(design, session, "grhsim-split-event-and-output");
-    run(design, session, "grhsim-split-nonsink-and-sink", {"-mem-min-bytes=4"});
-    run(design, session, "grhsim-partition-nonsink", {"-max-supernode-nodes=4", "-clone-shared=0"});
-    run(design, session, "grhsim-partition-sink", {"-enable-guard-min-size=2"});
-    store::StoreText readable(nullptr, &session);
+    ::wolvrix::lib::core::SessionStore session;
+    run(design, session, "grhsim-dialect-translate");
+    run(design, session, "split-event-and-output");
+    run(design, session, "split-nonsink-and-sink", {"-mem-min-bytes=4"});
+    run(design, session, "partition-nonsink", {"-max-supernode-nodes=4", "-clone-shared=0"});
+    run(design, session, "partition-sink", {"-enable-guard-min-size=2"});
+    wolvrix::lib::emit::GrhsimReadableStore readable(nullptr, &session);
     const auto snapshot = readable.storeToString(design);
     require(snapshot.has_value(), "partitioned export failed");
+    contains(*snapshot, "six-phase-model:");
+    contains(*snapshot, "workflow-stage: \"sink-partitioned\"");
     contains(*snapshot, "status: validated complete=true");
     contains(*snapshot, "logical-partition-tree:");
     contains(*snapshot, "execution-owners:");
@@ -136,7 +140,7 @@ void testReadableSnapshot() {
     contains(*snapshot, "large-commit-runs");
     require(snapshot == readable.storeToString(design), "repeated export changed a snapshot");
 
-    store::StoreOptions options;
+    ::wolvrix::lib::core::StoreOptions options;
     options.outputDir = WOLF_SV_EMIT_ARTIFACT_DIR;
     options.outputFilename = "grhsim-readable.txt";
     const auto saved = readable.store(design, options);
@@ -144,7 +148,7 @@ void testReadableSnapshot() {
     std::ifstream file(saved.artifacts.front());
     const std::string content{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
     require(content == *snapshot, "streaming and string exports disagree");
-    const auto noSession = early.storeToString(design);
+    const auto noSession = wolvrix::lib::emit::GrhsimReadableStore{}.storeToString(design);
     require(noSession.has_value(), "missing session should not block inspection");
     contains(*noSession, "status: unavailable");
     graph.setMetadata("test.invalidate", true);
@@ -153,10 +157,10 @@ void testReadableSnapshot() {
     contains(*stale, "Missing or stale sink schedule");
     require(stale->find("status: validated") == std::string::npos, "stale schedule exported as valid");
 
-    grh::Design noTop;
+    ::wolvrix::lib::core::Design noTop;
     noTop.createGraph("unmarked");
-    store::StoreDiagnostics diagnostics;
-    store::StoreText invalid(&diagnostics);
+    ::wolvrix::lib::core::StoreDiagnostics diagnostics;
+    wolvrix::lib::emit::GrhsimReadableStore invalid(&diagnostics);
     require(!invalid.storeToString(noTop) && diagnostics.hasError(), "missing top should fail");
     (void)q; (void)peer; (void)memory;
 }
@@ -164,6 +168,6 @@ void testReadableSnapshot() {
 
 int main() {
     try { testReadableSnapshot(); }
-    catch (const std::exception& error) { std::cerr << "[store-text] " << error.what() << '\n'; return 1; }
+    catch (const std::exception& error) { std::cerr << "[grhsim-readable-store] " << error.what() << '\n'; return 1; }
     return 0;
 }

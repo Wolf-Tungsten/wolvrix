@@ -19,7 +19,7 @@
    声明 / net / 端口 / 嵌套中的 struct 一律递归拆成叶子字段信号，命名
    `c__DOT__a`（DOT 编码），数组维度迁移到每个字段信号上（详见 §3）。
 3. **数组状态的存储形态**：带 shape 的变量在时序域被写或为数组视图时，统一落成
-   kRegister + shape + 端口族（kRegisterReadArrayPort / WritePort / WriteMaskPort /
+   grh.registerDecl + shape + 端口族（grh.registerReadArrayPort / WritePort / WriteMaskPort /
    WriteArrayPort / WriteArrayMaskPort / FillPort，多索引、部分索引=子数组）。
    "reg 还是 mem" 不再是 ingest 的决策——regLatch/mem 分类全部由 grhsim 后端按
    规模 / 访问模式推导。
@@ -30,9 +30,9 @@
 ### 1.1 同型元素构造
 
 字段拆分后的 struct 数组 concat 若每项恰为一个同型外层元素、目标几何为 `[N]+S`，
-直接产生 `kArrayCreate`；SV MSB 优先次序转换为规范化低元素优先次序。
+直接产生 `grh.arrayCreate`；SV MSB 优先次序转换为规范化低元素优先次序。
 数组 of struct assignment pattern 的逐元素组装同样使用该 op；packed/unpacked 的
-索引方向继续沿用原来的归一化规则。异宽、跨元素边界或其他目标几何的拼接仍为 `kConcat`。
+索引方向继续沿用原来的归一化规则。异宽、跨元素边界或其他目标几何的拼接仍为 `grh.concat`。
 新 op 的结果类型由实际元素推导，不先生产扁平整数再恢复 shape。
 
 ## 2. 数组状态的分类阈值
@@ -59,11 +59,11 @@
 - **嵌套**：嵌套 struct 继续拆（`struct { struct { x, y } f, 标量 b } c[n]` →
   `c__DOT__f__DOT__x[n]`、`c__DOT__b[n]`）。
 - **整体操作逐字段展开**：整体赋值 = 逐字段连接（handleStructAssignment）；
-  整体相等 = 逐字段 kEq 归约；整体 mux = 同 cond 逐字段 kMux；`'{...}` 字面量 =
+  整体相等 = 逐字段 grh.eq 归约；整体 mux = 同 cond 逐字段 grh.mux；`'{...}` 字面量 =
   逐字段构造（含数组-of-struct 的逐索引模式，如 ROB 复位）；数组-of-struct 的
   元素范围选择（`arr[base +: n]`）= 逐叶子数组的范围切片。
 - **扁平布局重建**：需要 packed 位布局的场合（cast/算术/$bits/整体端口连接/
-  XMR/调试引用）按声明顺序 kConcat 现场重建——布局是类型的纯函数。
+  XMR/调试引用）按声明顺序 grh.concat 现场重建——布局是类型的纯函数。
 - **初始化**：`wire struct x = '{...}` 与变量声明初始化经 handleStructRootInitializer
   逐字段展开。
 - **端口与实例**：struct 端口拆为叶子端口（`io__DOT__bits__DOT__...`），实例连接
@@ -73,11 +73,11 @@
 
 | 源形态 | lowering |
 |--------|----------|
-| 数组状态元素读 | kRegisterReadArrayPort 多索引（1..rank，部分索引=子数组） |
-| 数组状态元素写 | kRegisterWriteArrayPort / WriteArrayMaskPort 多索引；行内位/段写合成 mask |
-| 数组状态整体读 | kRegisterReadPort（数组 value 单定义） |
-| 数组状态整体写 | kRegisterWritePort / FillPort |
-| net/组合数组元素读 | kSliceArray 多索引（常量索引保留数组访问） |
+| 数组状态元素读 | grh.registerReadArrayPort 多索引（1..rank，部分索引=子数组） |
+| 数组状态元素写 | grh.registerWriteArrayPort / WriteArrayMaskPort 多索引；行内位/段写合成 mask |
+| 数组状态整体读 | grh.registerReadPort（数组 value 单定义） |
+| 数组状态整体写 | grh.registerWritePort / FillPort |
+| net/组合数组元素读 | grh.sliceArray 多索引（常量索引保留数组访问） |
 | 成员访问（读/写） | 成员链解析到拆分叶子信号 + 剩余索引（无专用位段路径） |
 | 折回叶子元素选择 | 位切片（element width × 剩余维宽） |
 

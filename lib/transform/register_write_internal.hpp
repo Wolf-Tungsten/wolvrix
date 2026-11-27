@@ -1,7 +1,8 @@
 #ifndef WOLVRIX_REGISTER_WRITE_INTERNAL_HPP
 #define WOLVRIX_REGISTER_WRITE_INTERNAL_HPP
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/ops.hpp"
 #include "ingest/node_attributes.hpp"
 
 #include <algorithm>
@@ -14,14 +15,13 @@
 
 namespace wolvrix::lib::transform::write_detail
 {
-    namespace grh = wolvrix::lib::grh;
-    using grh::Graph;
-    using grh::OperationId;
-    using grh::OperationKind;
-    using grh::ValueId;
+    using core::Graph;
+    using core::OperationId;
+    using core::OperationKind;
+    using core::ValueId;
 
     // Borrowed until the next graph mutation or freeze.
-    inline std::optional<grh::AttrValueView> findAttr(const Graph &graph, OperationId op, std::string_view key)
+    inline std::optional<core::AttrValueView> findAttr(const Graph &graph, OperationId op, std::string_view key)
     {
         for (const auto &attr : graph.opAttrRange(op))
             if (attr.key() == key) return attr.value();
@@ -35,8 +35,8 @@ namespace wolvrix::lib::transform::write_detail
             const auto def = graph.valueDef(value);
             if (!def.valid()) break;
             const auto operands = graph.opOperands(def);
-            if ((graph.opKind(def) != OperationKind::kAssign &&
-                 graph.opKind(def) != OperationKind::kConcat) || operands.size() != 1 ||
+            if ((graph.opKind(def) != ::wolvrix::lib::dialect::grh::op::assign &&
+                 graph.opKind(def) != ::wolvrix::lib::dialect::grh::op::concat) || operands.size() != 1 ||
                 graph.valueWidth(operands[0]) != graph.valueWidth(value)) break;
             value = operands[0];
         }
@@ -47,7 +47,7 @@ namespace wolvrix::lib::transform::write_detail
     {
         value = strip(graph, value);
         const auto def = graph.valueDef(value);
-        if (!def.valid() || graph.opKind(def) != OperationKind::kConstant) return std::nullopt;
+        if (!def.valid() || graph.opKind(def) != ::wolvrix::lib::dialect::grh::op::constant) return std::nullopt;
         const auto attr = findAttr(graph, def, "constValue");
         const auto literal = attr ? attr->get<std::string>() : std::nullopt;
         if (!literal) return std::nullopt;
@@ -98,7 +98,7 @@ namespace wolvrix::lib::transform::write_detail
             if (!value.valid())
             {
                 value = graph_.createValue(1, false);
-                const auto op = graph_.createOperation(OperationKind::kConstant, graph_.makeInternalOpSym());
+                const auto op = graph_.createOperation(::wolvrix::lib::dialect::grh::op::constant, graph_.makeInternalOpSym());
                 graph_.addResult(op, value);
                 graph_.setAttr(op, "constValue", std::string(bit ? "1'b1" : "1'b0"));
             }
@@ -110,10 +110,10 @@ namespace wolvrix::lib::transform::write_detail
             value = strip(graph_, value);
             if (const auto bit = constant(graph_, value)) return literal(*bit == 0);
             const auto def = graph_.valueDef(value);
-            if (def.valid() && (graph_.opKind(def) == OperationKind::kLogicNot ||
-                                graph_.opKind(def) == OperationKind::kNot) &&
+            if (def.valid() && (graph_.opKind(def) == ::wolvrix::lib::dialect::grh::op::logicNot ||
+                                graph_.opKind(def) == ::wolvrix::lib::dialect::grh::op::bitNot) &&
                 graph_.opOperands(def).size() == 1) return strip(graph_, graph_.opOperands(def)[0]);
-            return gate(OperationKind::kNot, value, {});
+            return gate(::wolvrix::lib::dialect::grh::op::bitNot, value, {});
         }
 
         ValueId combine(OperationKind kind, ValueId a, ValueId b)
@@ -123,13 +123,13 @@ namespace wolvrix::lib::transform::write_detail
             if (a == b) return a;
             const auto ca = constant(graph_, a);
             const auto cb = constant(graph_, b);
-            if (kind == OperationKind::kAnd)
+            if (kind == ::wolvrix::lib::dialect::grh::op::bitAnd)
             {
                 if ((ca && !*ca) || (cb && !*cb)) return literal(false);
                 if (ca && *ca == 1) return b;
                 if (cb && *cb == 1) return a;
             }
-            if (kind == OperationKind::kOr)
+            if (kind == ::wolvrix::lib::dialect::grh::op::bitOr)
             {
                 if ((ca && *ca == 1) || (cb && *cb == 1)) return literal(true);
                 if (ca && !*ca) return b;
@@ -159,7 +159,7 @@ namespace wolvrix::lib::transform::write_detail
     };
 
     using Literal = std::pair<ValueId, bool>;
-    using Facts = std::unordered_map<ValueId, bool, grh::ValueIdHash>;
+    using Facts = std::unordered_map<ValueId, bool, core::ValueIdHash>;
 
     // A bounded conjunction proof. Recording a compound atom as well as its
     // implied children proves if/else guards disjoint without expanding DNF.
@@ -176,11 +176,11 @@ namespace wolvrix::lib::transform::write_detail
         if (!def.valid() || graph.valueWidth(value) != 1) return true;
         const auto kind = graph.opKind(def);
         const auto operands = graph.opOperands(def);
-        if ((kind == OperationKind::kNot || kind == OperationKind::kLogicNot) && operands.size() == 1)
+        if ((kind == ::wolvrix::lib::dialect::grh::op::bitNot || kind == ::wolvrix::lib::dialect::grh::op::logicNot) && operands.size() == 1)
             return addFacts(graph, operands[0], !positive, facts, budget);
         if (operands.size() == 2 &&
-            ((positive && (kind == OperationKind::kAnd || kind == OperationKind::kLogicAnd)) ||
-             (!positive && (kind == OperationKind::kOr || kind == OperationKind::kLogicOr))))
+            ((positive && (kind == ::wolvrix::lib::dialect::grh::op::bitAnd || kind == ::wolvrix::lib::dialect::grh::op::logicAnd)) ||
+             (!positive && (kind == ::wolvrix::lib::dialect::grh::op::bitOr || kind == ::wolvrix::lib::dialect::grh::op::logicOr))))
             return addFacts(graph, operands[0], positive, facts, budget) &&
                    addFacts(graph, operands[1], positive, facts, budget);
         return true;
@@ -199,13 +199,13 @@ namespace wolvrix::lib::transform::write_detail
         if (!def.valid() || graph.valueWidth(value) != 1) return std::nullopt;
         const auto kind = graph.opKind(def);
         const auto args = graph.opOperands(def);
-        if ((kind == OperationKind::kNot || kind == OperationKind::kLogicNot) && args.size() == 1)
+        if ((kind == ::wolvrix::lib::dialect::grh::op::bitNot || kind == ::wolvrix::lib::dialect::grh::op::logicNot) && args.size() == 1)
         {
             if (auto bit = implied(graph, args[0], facts, budget, depth + 1)) return !*bit;
         }
         if (args.size() != 2) return std::nullopt;
-        const bool isAnd = kind == OperationKind::kAnd || kind == OperationKind::kLogicAnd;
-        const bool isOr = kind == OperationKind::kOr || kind == OperationKind::kLogicOr;
+        const bool isAnd = kind == ::wolvrix::lib::dialect::grh::op::bitAnd || kind == ::wolvrix::lib::dialect::grh::op::logicAnd;
+        const bool isOr = kind == ::wolvrix::lib::dialect::grh::op::bitOr || kind == ::wolvrix::lib::dialect::grh::op::logicOr;
         if (!isAnd && !isOr) return std::nullopt;
         const auto lhs = implied(graph, args[0], facts, budget, depth + 1);
         const auto rhs = implied(graph, args[1], facts, budget, depth + 1);
@@ -230,7 +230,7 @@ namespace wolvrix::lib::transform::write_detail
         return false;
     }
 
-    inline OperationId copyWrite(Graph &graph, const grh::Operation &source,
+    inline OperationId copyWrite(Graph &graph, const core::Operation &source,
                                  const std::vector<ValueId> &operands)
     {
         const auto result = graph.createOperation(source.kind(), graph.makeInternalOpSym());

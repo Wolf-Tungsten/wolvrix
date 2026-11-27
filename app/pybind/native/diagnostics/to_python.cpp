@@ -13,33 +13,33 @@ namespace wolvrix::app::pybind
     namespace
     {
 
-        const char *diagnosticKindText(wolvrix::lib::diag::DiagnosticKind kind)
+        const char *diagnosticKindText(wolvrix::lib::core::DiagnosticKind kind)
         {
             switch (kind)
             {
-            case wolvrix::lib::diag::DiagnosticKind::Warning:
+            case wolvrix::lib::core::DiagnosticKind::Warning:
                 return "warning";
-            case wolvrix::lib::diag::DiagnosticKind::Info:
+            case wolvrix::lib::core::DiagnosticKind::Info:
                 return "info";
-            case wolvrix::lib::diag::DiagnosticKind::Debug:
+            case wolvrix::lib::core::DiagnosticKind::Debug:
                 return "debug";
-            case wolvrix::lib::diag::DiagnosticKind::Error:
+            case wolvrix::lib::core::DiagnosticKind::Error:
             default:
                 return "error";
             }
         }
 
-        const char *diagnosticKindName(wolvrix::lib::diag::DiagnosticKind kind)
+        const char *diagnosticKindName(wolvrix::lib::core::DiagnosticKind kind)
         {
             switch (kind)
             {
-            case wolvrix::lib::diag::DiagnosticKind::Debug:
+            case wolvrix::lib::core::DiagnosticKind::Debug:
                 return "debug";
-            case wolvrix::lib::diag::DiagnosticKind::Info:
+            case wolvrix::lib::core::DiagnosticKind::Info:
                 return "info";
-            case wolvrix::lib::diag::DiagnosticKind::Warning:
+            case wolvrix::lib::core::DiagnosticKind::Warning:
                 return "warning";
-            case wolvrix::lib::diag::DiagnosticKind::Error:
+            case wolvrix::lib::core::DiagnosticKind::Error:
             default:
                 return "error";
             }
@@ -205,7 +205,7 @@ namespace wolvrix::app::pybind
             return snippet;
         }
 
-        std::string formatDiagnostic(const wolvrix::lib::diag::Diagnostic &message,
+        std::string formatDiagnostic(const wolvrix::lib::core::Diagnostic &message,
                                      const slang::SourceManager *sourceManager,
                                      const wolvrix::lib::ingest::SourcePosition *position = nullptr)
         {
@@ -261,7 +261,7 @@ namespace wolvrix::app::pybind
             return out;
         }
 
-        PyObject *diagnosticsToPyList(const std::vector<wolvrix::lib::diag::Diagnostic> &messages,
+        PyObject *diagnosticsToPyList(const std::vector<wolvrix::lib::core::Diagnostic> &messages,
                                       const slang::SourceManager *sourceManager,
                                       const std::vector<wolvrix::lib::ingest::IngestDiagnostic> *ingest = nullptr)
         {
@@ -374,21 +374,21 @@ namespace wolvrix::app::pybind
 
     PyObject *makeIngestActionResult(const wolvrix::lib::ingest::IngestResult &result)
     {
-        std::vector<wolvrix::lib::diag::Diagnostic> messages;
+        std::vector<wolvrix::lib::core::Diagnostic> messages;
         messages.reserve(result.diagnostics.size());
         for (const auto &diagnostic : result.diagnostics)
         {
-            wolvrix::lib::diag::Diagnostic message;
+            wolvrix::lib::core::Diagnostic message;
             switch (diagnostic.kind)
             {
             case wolvrix::lib::ingest::IngestSeverity::Error:
-                message.kind = wolvrix::lib::diag::DiagnosticKind::Error; break;
+                message.kind = wolvrix::lib::core::DiagnosticKind::Error; break;
             case wolvrix::lib::ingest::IngestSeverity::Warning:
-                message.kind = wolvrix::lib::diag::DiagnosticKind::Warning; break;
+                message.kind = wolvrix::lib::core::DiagnosticKind::Warning; break;
             case wolvrix::lib::ingest::IngestSeverity::Info:
-                message.kind = wolvrix::lib::diag::DiagnosticKind::Info; break;
+                message.kind = wolvrix::lib::core::DiagnosticKind::Info; break;
             case wolvrix::lib::ingest::IngestSeverity::Debug:
-                message.kind = wolvrix::lib::diag::DiagnosticKind::Debug; break;
+                message.kind = wolvrix::lib::core::DiagnosticKind::Debug; break;
             }
             message.message = diagnostic.message;
             message.context = diagnostic.context;
@@ -413,7 +413,7 @@ namespace wolvrix::app::pybind
     }
 
     PyObject *makeActionResult(bool success,
-                               const std::vector<wolvrix::lib::diag::Diagnostic> &messages,
+                               const std::vector<wolvrix::lib::core::Diagnostic> &messages,
                                const slang::SourceManager *sourceManager)
     {
         PyObject *diagList = diagnosticsToPyList(messages, sourceManager);
@@ -434,7 +434,7 @@ namespace wolvrix::app::pybind
 
     PyObject *makePassActionResult(bool success,
                                    bool changed,
-                                   const std::vector<wolvrix::lib::diag::Diagnostic> &messages,
+                                   const std::vector<wolvrix::lib::core::Diagnostic> &messages,
                                    const slang::SourceManager *sourceManager)
     {
         PyObject *diagList = diagnosticsToPyList(messages, sourceManager);

@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace wolvrix::lib::grh::detail {
+namespace wolvrix::lib::core::detail {
 
 // Ordinary graph construction has one flat vector. Flatten may retain complete
 // source buffers through a fixed-size page directory; indexing stays O(1).
@@ -194,5 +194,5 @@ private:
     bool paged_ = false;
 };
 
-} // namespace wolvrix::lib::grh::detail
+} // namespace wolvrix::lib::core::detail
 #endif

@@ -14,12 +14,11 @@ struct AliasAnalysisOptions {
 // Propagate identity views in an ordinary GRH graph.  This pass only rewires
 // uses of type-identical scalar assign/full-slice views; it leaves the alias
 // operations and values in place for the caller's explicit DCE boundary.
-class AliasAnalysisPass final : public Pass {
+class AliasAnalysisPass final : public core::Pass {
 public:
     explicit AliasAnalysisPass(AliasAnalysisOptions options = {});
 
-    PassResult run() override;
-    bool supportsDialect(std::string_view dialect) const noexcept override;
+    core::PassResult run() override;
 
 private:
     AliasAnalysisOptions options_;

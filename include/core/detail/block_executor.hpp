@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace wolvrix::lib::grh::detail {
+namespace wolvrix::lib::core::detail {
 
 // A short-lived executor for one flatten/import transaction. Workers remain
 // alive between batches submitted by the owner, but the executor itself owns
@@ -124,6 +124,6 @@ private:
     bool stopping_ = false;
 };
 
-} // namespace wolvrix::lib::grh::detail
+} // namespace wolvrix::lib::core::detail
 
 #endif

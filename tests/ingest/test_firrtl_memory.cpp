@@ -1,4 +1,6 @@
 #include "firrtl_emit_fixture.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "../transform/grhsim_oracle.hpp"
 #include "data/firrtl/memory/workload.hpp"
 
@@ -7,10 +9,10 @@
 namespace {
 using namespace firrtl_test;
 std::vector<std::string> models;
-void requireNoAddressCompare(const grh::Design& design, const std::string& name) {
+void requireNoAddressCompare(const ::wolvrix::lib::core::Design& design, const std::string& name) {
     const auto graph = design.findGraph("top");
     for (const auto op : graph->operations()) {
-        require(graph->opKind(op) != grh::OperationKind::kLt,
+        require(graph->opKind(op) != ::wolvrix::lib::dialect::grh::op::lt,
                 name + " emitted a redundant memory address comparison");
     }
 }
@@ -173,7 +175,7 @@ circuit top :
         for (const auto attr : graph.opAttrRange(op)) {
             if (attr.key() != "firrtl.memoryPipeline") continue;
             ++addressPipelines;
-            require(grh::stateLogicalType(graph, op).width == 1,
+            require(::wolvrix::lib::dialect::grh::stateLogicalType(graph, op).width == 1,
                     "undefined read created non-address pipeline state");
         }
     }
@@ -254,8 +256,8 @@ void chirrtlDepthOne() {
         run(*result.design, std::make_unique<tx::GrhVerifyPass>());
         auto restored = roundTrip(*result.design);
         const auto& graph = *restored.findGraph("top");
-        const auto reader = indexed ? OperationKind::kRegisterReadArrayPort : OperationKind::kRegisterReadPort;
-        const auto writer = indexed ? OperationKind::kRegisterWriteArrayMaskPort : OperationKind::kRegisterWriteMaskPort;
+        const auto reader = indexed ? ::wolvrix::lib::dialect::grh::op::registerReadArrayPort : ::wolvrix::lib::dialect::grh::op::registerReadPort;
+        const auto writer = indexed ? ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort : ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort;
         require(count(graph, reader) == 1 && count(graph, writer) == 1, "depth-one CHIRRTL memory port geometry changed");
         grhsim_test::Oracle oracle(graph);
         const auto cycle = [&](uint64_t en, uint64_t data) {
@@ -326,18 +328,18 @@ void partialArrayPort() {
     std::array<bool, 2> writtenLanes{};
     for (const auto writer : graph.operations()) {
         const auto kind = graph.opKind(writer);
-        if (!grh::isRegisterWritePortKind(kind)) continue;
-        require(grh::arrayPortIndexCount(graph, writer) == 2,
+        if (!::wolvrix::lib::dialect::grh::isRegisterWritePortKind(kind)) continue;
+        require(::wolvrix::lib::dialect::grh::arrayPortIndexCount(graph, writer) == 2,
                 "partial mport writer must address both the row and the lane");
         const auto operands = graph.opOperands(writer);
         require(graph.valueWidth(operands[3]) == 4 && graph.valueShape(operands[3]).empty(),
                 "partial mport writer must carry one leaf of data");
-        if (kind == OperationKind::kRegisterWriteArrayMaskPort)
+        if (kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort)
             require(graph.valueWidth(operands[4]) == 4 && graph.valueShape(operands[4]).empty(),
                     "partial mport mask must describe one leaf");
-        const auto constantIndex = [&](grh::ValueId value) {
+        const auto constantIndex = [&](::wolvrix::lib::core::ValueId value) {
             const auto op = graph.getOperation(graph.valueDef(value));
-            require(op.kind() == OperationKind::kConstant, "static mport index must be a constant");
+            require(op.kind() == ::wolvrix::lib::dialect::grh::op::constant, "static mport index must be a constant");
             return slang::SVInt::fromString(std::get<std::string>(*op.attr("constValue"))).as<unsigned>().value();
         };
         require(constantIndex(operands[1]) == 1, "partial mport writer targets the wrong row");

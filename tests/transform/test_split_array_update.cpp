@@ -1,6 +1,7 @@
-#include "core/comb_array_update.hpp"
-#include "core/semantic_exchange.hpp"
-#include "core/state.hpp"
+#include "dialect/grh/comb_array_update.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
+#include "transform/semantic_exchange.hpp"
 #include "core/transform.hpp"
 #include "transform/split_static_array.hpp"
 #include "transform/verify.hpp"
@@ -19,7 +20,7 @@
 #include <unordered_set>
 
 namespace {
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 using namespace wolvrix::lib::transform;
 using slang::SVInt;
 
@@ -32,7 +33,7 @@ ValueId constant(Graph& graph, const char* name, const char* literal,
     const auto bits = SVInt::fromString(literal);
     const auto value = graph.createValue(graph.internSymbol(name),
         {ValueType::Logic, static_cast<int32_t>(bits.getBitWidth()), false, LogicDomain::FourState, std::move(shape)});
-    const auto operation = graph.createTemporaryOperation(OperationKind::kConstant);
+    const auto operation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
     graph.setAttr(operation, "constValue", std::string(literal));
     graph.addResult(operation, value);
     return value;
@@ -50,7 +51,7 @@ ValueId read(Graph& graph, const char* name, ValueId array, std::span<const Valu
     for (std::size_t axis = 0; axis < indices.size(); ++axis) type.width /= type.shape[axis];
     type.shape.erase(type.shape.begin(), type.shape.begin() + indices.size());
     const auto result = graph.createValue(graph.internSymbol(name), type);
-    const auto operation = graph.createTemporaryOperation(OperationKind::kSliceArray);
+    const auto operation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::sliceArray);
     graph.addOperand(operation, array);
     for (const auto index : indices) graph.addOperand(operation, index);
     graph.addResult(operation, result);
@@ -75,16 +76,16 @@ public:
         for (const auto operand : operands) parts.push_back(get(operand));
         SVInt result;
         switch (graph_.opKind(operation)) {
-        case OperationKind::kConstant:
+        case ::wolvrix::lib::dialect::grh::op::constant:
             result = SVInt::fromString(graph_.opAttrRange(operation).find("constValue")->value().asString());
             break;
-        case OperationKind::kAssign: result = parts.at(0); break;
-        case OperationKind::kArrayCreate:
+        case ::wolvrix::lib::dialect::grh::op::assign: result = parts.at(0); break;
+        case ::wolvrix::lib::dialect::grh::op::arrayCreate:
             std::reverse(parts.begin(), parts.end());
             [[fallthrough]];
-        case OperationKind::kConcat: result = SVInt::concat(parts); break;
-        case OperationKind::kMux: result = SVInt::conditional(parts.at(0), parts.at(1), parts.at(2)); break;
-        case OperationKind::kSliceStatic: {
+        case ::wolvrix::lib::dialect::grh::op::concat: result = SVInt::concat(parts); break;
+        case ::wolvrix::lib::dialect::grh::op::mux: result = SVInt::conditional(parts.at(0), parts.at(1), parts.at(2)); break;
+        case ::wolvrix::lib::dialect::grh::op::sliceStatic: {
             const auto attributes = graph_.opAttrRange(operation);
             const auto start = attributes.find("sliceStart")->value().asInt();
             result = parts.at(0).slice(start + graph_.valueWidth(value) - 1, start);
@@ -142,10 +143,10 @@ void staticProjection(bool trace) {
     const std::array firstRowLeaf{zero, yes};
     const std::array origin{zero, zero};
     const std::array bad{outside};
-    const auto updated = graph.createCombArrayUpdate(base, std::array{
-        CombArrayUpdateEntry{yes, leaf, byte}, CombArrayUpdateEntry{yes, rows, row},
-        CombArrayUpdateEntry{enable, firstRowLeaf, finalByte}, CombArrayUpdateEntry{zero, {}, base},
-        CombArrayUpdateEntry{yes, bad, row}, CombArrayUpdateEntry{yes, origin, zByte}});
+    const auto updated = ::wolvrix::lib::dialect::grh::createCombArrayUpdate(graph, base, std::array{
+        ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{yes, leaf, byte}, ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{yes, rows, row},
+        ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{enable, firstRowLeaf, finalByte}, ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{zero, {}, base},
+        ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{yes, bad, row}, ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{yes, origin, zByte}});
     const auto parent = own(graph, "a", updated);
     std::array<ValueId, 6> outputs;
     for (std::size_t rowIndex = 0; rowIndex < 2; ++rowIndex) {
@@ -159,10 +160,10 @@ void staticProjection(bool trace) {
     }
     const auto rowRead = read(graph, "rowRead", updated, std::array{zero});
     const auto directory = std::filesystem::path(WOLVRIX_ARRAY_UPDATE_ARTIFACT_DIR) / "static";
-    std::unique_ptr<SemanticNodeExchange> exchange;
+    std::unique_ptr<::wolvrix::lib::transform::SemanticNodeExchange> exchange;
     if (trace) {
-        SemanticExchangeOptions options; options.directory = directory; options.pass = "split-static-array";
-        exchange = std::make_unique<SemanticNodeExchange>(graph, options);
+        ::wolvrix::lib::transform::SemanticExchangeOptions options; options.directory = directory; options.pass = "split-static-array";
+        exchange = std::make_unique<::wolvrix::lib::transform::SemanticNodeExchange>(graph, options);
     }
     split(graph);
     require(!graph.semanticTree()->contains(parent), "static update array did not replace its Node");
@@ -222,19 +223,19 @@ void dynamicBoundary() {
     graph.bindInputPort("index", index);
     own(graph, "index", index);
     const std::array indices{yes, index};
-    const auto updated = graph.createCombArrayUpdate(base, std::array{CombArrayUpdateEntry{yes, indices, data}});
+    const auto updated = ::wolvrix::lib::dialect::grh::createCombArrayUpdate(graph, base, std::array{::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{yes, indices, data}});
     const auto parent = own(graph, "a", updated);
     const auto operation = graph.valueDef(updated);
     const auto before = graph.semanticNodeState(parent);
     read(graph, "out", updated, std::array{yes, yes});
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = std::filesystem::path(WOLVRIX_ARRAY_UPDATE_ARTIFACT_DIR) / "dynamic";
     options.pass = "split-static-array";
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     split(graph);
     exchange.finish("split-static-array");
     require(graph.semanticTree()->contains(parent) && graph.semanticNodeState(parent) == before &&
-            graph.opKind(operation) == OperationKind::kCombArrayUpdate,
+            graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate,
             "dynamic update lost its Node identity or native indexed update");
     const auto evolution = contents(options.directory / "evolution.tsv");
     require(evolution.find("dynamic_update_index") != std::string::npos &&
@@ -249,9 +250,9 @@ void decisionRollback() {
     auto& graph = design.createGraph("DecisionRollback");
     const auto value = constant(graph, "value", "8'h12");
     const auto node = own(graph, "value", value);
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = std::filesystem::path(WOLVRIX_ARRAY_UPDATE_ARTIFACT_DIR) / "decision-rollback";
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     bool rejected = false;
     try { exchange.decision(node, "retain", "outside_transaction"); }
     catch (const std::logic_error&) { rejected = true; }
@@ -281,8 +282,8 @@ void overwrittenDynamicHistory() {
     const auto yes = constant(graph, "yes", "1'b1");
     const auto data = constant(graph, "data", "8'hff");
     const auto replacement = constant(graph, "replacement", "16'h1234", {2});
-    const auto updated = graph.createCombArrayUpdate(base, std::array{
-        CombArrayUpdateEntry{yes, std::array{index}, data}, CombArrayUpdateEntry{yes, {}, replacement}});
+    const auto updated = ::wolvrix::lib::dialect::grh::createCombArrayUpdate(graph, base, std::array{
+        ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{yes, std::array{index}, data}, ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{yes, {}, replacement}});
     const auto parent = own(graph, "a", updated);
     const auto zero = constant(graph, "zero", "1'b0");
     const auto low = read(graph, "low", updated, std::array{zero});
@@ -300,14 +301,14 @@ void namedDynamicPayloadCanSplit() {
     auto& graph = design.createGraph("DynamicPayload");
     const auto low = constant(graph, "low", "4'h1");
     const auto high = constant(graph, "high", "4'h2");
-    const auto payload = graph.createArray(std::array{low, high});
+    const auto payload = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{low, high});
     const auto payloadNode = own(graph, "payload", payload);
     const auto base = constant(graph, "base", "16'h4321", {2, 2});
     const auto index = graph.createValue(graph.internSymbol("index"), {ValueType::Logic, 2, false});
     graph.bindInputPort("index", index);
     const auto yes = constant(graph, "yes", "1'b1");
-    const auto updated = graph.createCombArrayUpdate(base, std::array{
-        CombArrayUpdateEntry{yes, std::array{index}, payload}});
+    const auto updated = ::wolvrix::lib::dialect::grh::createCombArrayUpdate(graph, base, std::array{
+        ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{yes, std::array{index}, payload}});
     const auto parent = own(graph, "a", updated);
     const auto zero = constant(graph, "zero", "1'b0");
     read(graph, "out", updated, std::array{zero, zero});
@@ -316,8 +317,8 @@ void namedDynamicPayloadCanSplit() {
             graph.semanticTree()->findNode(graph.semanticTree()->root(), "payload_0") &&
             graph.semanticTree()->findNode(graph.semanticTree()->root(), "payload_1"),
             "dynamic target index incorrectly blocked independent payload Node splitting");
-    require(graph.opKind(graph.valueDef(updated)) == OperationKind::kCombArrayUpdate &&
-            verifyCombArrayUpdate(graph, graph.valueDef(updated)).empty(),
+    require(graph.opKind(graph.valueDef(updated)) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate &&
+            ::wolvrix::lib::dialect::grh::verifyCombArrayUpdate(graph, graph.valueDef(updated)).empty(),
             "payload memberization corrupted the retained indexed update");
 }
 
@@ -326,7 +327,7 @@ void namedDynamicBaseIsSnapshot(bool unknownEnable) {
     auto& graph = design.createGraph("DynamicBaseConsumer");
     const auto low = constant(graph, "low", "8'b1x010010");
     const auto high = constant(graph, "high", "8'h34");
-    const auto base = graph.createArray(std::array{low, high});
+    const auto base = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{low, high});
     const auto source = own(graph, "source", base);
     const auto index = graph.createValue(graph.internSymbol("index"), {ValueType::Logic, 2, false});
     graph.bindInputPort("index", index);
@@ -334,8 +335,8 @@ void namedDynamicBaseIsSnapshot(bool unknownEnable) {
         graph.createValue(graph.internSymbol("enable"), {ValueType::Logic, 1, false});
     if (!unknownEnable) graph.bindInputPort("enable", enable);
     const auto payload = constant(graph, "payload", "8'b01z00101");
-    const auto updated = graph.createCombArrayUpdate(base, std::array{
-        CombArrayUpdateEntry{enable, std::array{index}, payload}});
+    const auto updated = ::wolvrix::lib::dialect::grh::createCombArrayUpdate(graph, base, std::array{
+        ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{enable, std::array{index}, payload}});
     const auto target = own(graph, "target", updated);
     const auto zero = constant(graph, "zero", "1'b0");
     const auto one = constant(graph, "one", "1'b1");
@@ -347,18 +348,18 @@ void namedDynamicBaseIsSnapshot(bool unknownEnable) {
     for (unsigned indexValue = 0; indexValue < 4; ++indexValue)
         for (unsigned enabled = 0; enabled < 2; ++enabled)
             expected.push_back(before.eval({{"index", indexValue}, {"enable", enabled}}).outputs);
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = std::filesystem::path(WOLVRIX_ARRAY_UPDATE_ARTIFACT_DIR) /
         (unknownEnable ? "unknown-enable-base-snapshot" : "dynamic-base-snapshot");
     options.pass = "split-static-array";
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     split(graph);
     exchange.finish("split-static-array");
     const auto* tree = graph.semanticTree();
     require(!tree->contains(source) && tree->contains(target) &&
             tree->findNode(tree->root(), "source_0") && tree->findNode(tree->root(), "source_1"),
             "a different Node's dynamic update blocked source snapshot splitting");
-    require(graph.opKind(graph.valueDef(updated)) == OperationKind::kCombArrayUpdate &&
+    require(graph.opKind(graph.valueDef(updated)) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate &&
             graph.opOperands(graph.valueDef(updated))[0] == base,
             "source memberization rewrote the retained update's old-value snapshot");
     grhsim_test::Oracle after(graph, {}, nullptr, true);
@@ -378,7 +379,7 @@ ValueId arrayProjection(Graph& graph, const char* name, ValueId base, std::span<
     for (std::size_t axis = 0; axis < indices.size(); ++axis) type.width /= type.shape[axis];
     type.shape.erase(type.shape.begin(), type.shape.begin() + indices.size());
     const auto result = graph.createValue(graph.internSymbol(name), type);
-    const auto operation = graph.createTemporaryOperation(OperationKind::kSliceArray);
+    const auto operation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::sliceArray);
     graph.addOperand(operation, base);
     for (const auto index : indices) graph.addOperand(operation, index);
     graph.addResult(operation, result);
@@ -388,7 +389,7 @@ ValueId arrayProjection(Graph& graph, const char* name, ValueId base, std::span<
 ValueId bitProjection(Graph& graph, const char* name, ValueId base, int64_t offset,
                       const LogicalType& type) {
     const auto result = graph.createValue(graph.internSymbol(name), type);
-    const auto operation = graph.createTemporaryOperation(OperationKind::kSliceStatic);
+    const auto operation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::sliceStatic);
     graph.addOperand(operation, base);
     graph.addResult(operation, result);
     graph.setAttr(operation, "sliceStart", offset);
@@ -405,18 +406,18 @@ void namedStaticProjectionChain() {
     const auto d = constant(graph, "d", "8'h43");
     const auto e = constant(graph, "e", "8'h54");
     const auto f = constant(graph, "f", "8'h65");
-    const auto row0 = graph.createArray(std::array{a, b, c});
-    const auto row1 = graph.createArray(std::array{d, e, f});
-    const auto plane0 = graph.createArray(std::array{row0});
-    const auto plane1 = graph.createArray(std::array{row1});
-    const auto source = graph.createArray(std::array{plane0, plane1});
+    const auto row0 = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{a, b, c});
+    const auto row1 = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{d, e, f});
+    const auto plane0 = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{row0});
+    const auto plane1 = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{row1});
+    const auto source = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{plane0, plane1});
     const auto zero = constant(graph, "zero", "1'b0");
     const auto one = constant(graph, "one", "1'b1");
     const auto prefix = arrayProjection(graph, "prefix", source, std::array{one, zero});
     const auto bits = bitProjection(graph, "bits", prefix, 8,
         {ValueType::Logic, 16, false, LogicDomain::FourState, {2}});
     const auto alias = graph.createValue(graph.internSymbol("alias"), graph.valueLogicalType(bits));
-    const auto assign = graph.createTemporaryOperation(OperationKind::kAssign);
+    const auto assign = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
     graph.addOperand(assign, bits);
     graph.addResult(assign, alias);
     // Reverse public order exercises recursive upstream decisions through views.
@@ -443,7 +444,7 @@ void staticBitProjectionCrossesElements() {
     auto& graph = design.createGraph("CrossElementBitProjection");
     const auto low = constant(graph, "low", "16'h3210");
     const auto high = constant(graph, "high", "16'h7654");
-    const auto source = graph.createArray(std::array{low, high});
+    const auto source = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{low, high});
     const auto sourceNode = own(graph, "source", source);
     const auto projected = bitProjection(graph, "projected", source, 4,
         {ValueType::Logic, 16, false, LogicDomain::FourState, {2}});
@@ -466,8 +467,8 @@ void unnamedStaticViewPreservesDynamicRead() {
     auto& graph = design.createGraph("DynamicReadThroughView");
     const auto low = constant(graph, "low", "8'h12");
     const auto high = constant(graph, "high", "8'h34");
-    const auto row = graph.createArray(std::array{low, high});
-    const auto source = graph.createArray(std::array{row, row});
+    const auto row = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{low, high});
+    const auto source = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{row, row});
     const auto sourceNode = own(graph, "source", source);
     const auto zero = constant(graph, "zero", "1'b0");
     const auto view = arrayProjection(graph, "view", source, std::array{zero});
@@ -486,13 +487,13 @@ void sameNodeDynamicBaseRemainsBlocked() {
     auto& graph = design.createGraph("LocalDynamicUpdate");
     const auto low = constant(graph, "low", "8'h12");
     const auto high = constant(graph, "high", "8'h34");
-    const auto base = graph.createArray(std::array{low, high});
+    const auto base = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{low, high});
     const auto parent = own(graph, "a", base);
     const auto index = graph.createValue(graph.internSymbol("index"), {ValueType::Logic, 1, false});
     graph.bindInputPort("index", index);
     const auto yes = constant(graph, "yes", "1'b1");
-    const auto updated = graph.createCombArrayUpdate(base, std::array{
-        CombArrayUpdateEntry{yes, std::array{index}, low}});
+    const auto updated = ::wolvrix::lib::dialect::grh::createCombArrayUpdate(graph, base, std::array{
+        ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{yes, std::array{index}, low}});
     graph.setOpSemanticIds(graph.valueDef(updated), std::span<const SemanticId>(&parent, 1));
     graph.setValueSemanticIds(updated, std::span<const SemanticId>(&parent, 1));
     const auto zero = constant(graph, "zero", "1'b0");
@@ -508,14 +509,14 @@ void mixedDynamicBaseRemainsBlocked(bool sharedResult) {
     auto& graph = design.createGraph(sharedResult ? "MixedResultDynamicUpdate" : "MixedOperationDynamicUpdate");
     const auto low = constant(graph, "low", "8'h12");
     const auto high = constant(graph, "high", "8'h34");
-    const auto base = graph.createArray(std::array{low, high});
+    const auto base = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{low, high});
     const auto source = own(graph, "source", base);
     const auto index = graph.createValue(graph.internSymbol("index"), {ValueType::Logic, 2, false});
     graph.bindInputPort("index", index);
     const auto yes = constant(graph, "yes", "1'b1");
     const auto payload = constant(graph, "payload", "8'haa");
-    const auto updated = graph.createCombArrayUpdate(base, std::array{
-        CombArrayUpdateEntry{yes, std::array{index}, payload}});
+    const auto updated = ::wolvrix::lib::dialect::grh::createCombArrayUpdate(graph, base, std::array{
+        ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{yes, std::array{index}, payload}});
     const auto target = own(graph, "target", updated);
     graph.addOpSemanticIds(graph.valueDef(updated), std::span<const SemanticId>(&source, 1));
     if (sharedResult) {
@@ -533,11 +534,11 @@ void mixedDynamicBaseRemainsBlocked(bool sharedResult) {
     grhsim_test::Oracle before(graph, {}, nullptr, true);
     for (unsigned value = 0; value < 4; ++value)
         expected.push_back(before.eval({{"index", value}}).outputs);
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = std::filesystem::path(WOLVRIX_ARRAY_UPDATE_ARTIFACT_DIR) /
         (sharedResult ? "mixed-result-dynamic-base" : "mixed-operation-dynamic-base");
     options.pass = "split-static-array";
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     split(graph);
     exchange.finish("split-static-array");
     const auto* tree = graph.semanticTree();
@@ -547,7 +548,7 @@ void mixedDynamicBaseRemainsBlocked(bool sharedResult) {
     const auto owners = graph.opSemanticIds(graph.valueDef(updated));
     require(std::find(owners.begin(), owners.end(), source) != owners.end() &&
             std::find(owners.begin(), owners.end(), target) != owners.end() &&
-            graph.opKind(graph.valueDef(updated)) == OperationKind::kCombArrayUpdate &&
+            graph.opKind(graph.valueDef(updated)) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate &&
             graph.opOperands(graph.valueDef(updated))[0] == base,
             "retained mixed-owner update lost an owner or changed its old-value snapshot");
     grhsim_test::Oracle after(graph, {}, nullptr, true);
@@ -565,8 +566,8 @@ void outOfBoundsProjectionRemainsBlocked() {
     auto& graph = design.createGraph("InvalidStaticProjection");
     const auto low = constant(graph, "low", "8'h12");
     const auto high = constant(graph, "high", "8'h34");
-    const auto row = graph.createArray(std::array{low, high});
-    const auto source = graph.createArray(std::array{row, row});
+    const auto row = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{low, high});
+    const auto source = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{row, row});
     const auto sourceNode = own(graph, "source", source);
     const auto outside = constant(graph, "outside", "2'd2");
     const auto view = arrayProjection(graph, "view", source, std::array{outside});
@@ -583,16 +584,16 @@ void dynamicConsumerIgnoresNewMemberOwner() {
     auto& graph = design.createGraph("DynamicConsumerMember");
     const auto low = constant(graph, "low", "8'h12");
     const auto high = constant(graph, "high", "8'h34");
-    const auto base = graph.createArray(std::array{low, high});
+    const auto base = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{low, high});
     const auto index = graph.createValue(graph.internSymbol("index"), {ValueType::Logic, 2, false});
     graph.bindInputPort("index", index);
     const auto selected = graph.createValue(graph.internSymbol("selected"),
         {ValueType::Logic, 8, false, LogicDomain::FourState});
-    const auto dynamicRead = graph.createTemporaryOperation(OperationKind::kSliceArray);
+    const auto dynamicRead = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::sliceArray);
     graph.addOperand(dynamicRead, base);
     graph.addOperand(dynamicRead, index);
     graph.addResult(dynamicRead, selected);
-    const auto collected = graph.createArray(std::array{selected, low});
+    const auto collected = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{selected, low});
     // Visit the consumer first so its scalar member owns the dynamic result
     // before the source records its retain decision.
     const auto consumer = own(graph, "consumer", collected);
@@ -600,10 +601,10 @@ void dynamicConsumerIgnoresNewMemberOwner() {
     const auto zero = constant(graph, "zero", "1'b0");
     read(graph, "out", collected, std::array{zero});
     const auto initialCapacity = graph.semanticTree()->nodeCapacity();
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = std::filesystem::path(WOLVRIX_ARRAY_UPDATE_ARTIFACT_DIR) / "dynamic-consumer-member";
     options.pass = "split-static-array";
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     split(graph);
     exchange.finish("split-static-array");
     const auto member = graph.semanticTree()->findNode(graph.semanticTree()->root(), "consumer_0");
@@ -635,20 +636,20 @@ void shapedStateMaskSnapshot() {
     graph.bindInputPort("clock", clock);
     const auto maskBase = constant(graph, "maskBase", "16'h0000", {2});
     const auto byteMask = constant(graph, "byteMask", "8'hff");
-    const auto mask = graph.createCombArrayUpdate(maskBase, std::array{
-        CombArrayUpdateEntry{yes, std::array{index}, byteMask}});
+    const auto mask = ::wolvrix::lib::dialect::grh::createCombArrayUpdate(graph, maskBase, std::array{
+        ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{yes, std::array{index}, byteMask}});
     const auto maskNode = own(graph, "mask", mask);
     const auto data = constant(graph, "data", "16'h1234", {2});
-    const auto declaration = graph.createOperation(OperationKind::kRegister, graph.internSymbol("r"));
-    setStateLogicalType(graph, declaration, type);
-    setStateInitSpec(graph, declaration, {InitStep{InitKind::Constant, "16'h5aa5"}});
+    const auto declaration = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol("r"));
+    ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, declaration, type);
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, declaration, {::wolvrix::lib::dialect::grh::InitStep{::wolvrix::lib::dialect::grh::InitKind::Constant, "16'h5aa5"}});
     const auto current = graph.createValue(graph.internSymbol("current"), type);
-    const auto reader = graph.createTemporaryOperation(OperationKind::kRegisterReadPort);
+    const auto reader = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::registerReadPort);
     graph.setAttr(reader, "regSymbol", std::string("r"));
     graph.addResult(reader, current);
     auto& tree = graph.getOrCreateSemanticTree("test", "test", graph.symbol());
     const auto currentNode = graph.addSemanticNode({0, tree.root(), "r", {declaration, reader}, {current}});
-    const auto writer = graph.createTemporaryOperation(OperationKind::kRegisterWriteMaskPort);
+    const auto writer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::registerWriteMaskPort);
     for (const auto operand : {yes, data, mask, clock}) graph.addOperand(writer, operand);
     graph.setAttr(writer, "regSymbol", std::string("r"));
     graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge"});
@@ -669,29 +670,29 @@ void shapedStateMaskSnapshot() {
             expected[3] == expected[4] && expected[4] == expected[5] &&
             expected[5] == expected[6] && expected[6] == expected[7],
             "mask snapshot fixture did not observe distinct byte writes and OOB holds");
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = std::filesystem::path(WOLVRIX_ARRAY_UPDATE_ARTIFACT_DIR) / "state-mask";
     options.pass = "split-static-array";
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     split(graph);
     exchange.finish("split-static-array");
     require(!tree.contains(currentNode) && !tree.contains(nextNode) && tree.contains(maskNode) &&
             !graph.findOperation("r") && graph.findOperation("r_0") && graph.findOperation("r_1") &&
-            graph.opKind(graph.valueDef(mask)) == OperationKind::kCombArrayUpdate,
+            graph.opKind(graph.valueDef(mask)) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate,
             "state members did not retain the dynamic mask's independent aggregate snapshot");
     std::size_t scalarWriters = 0;
     for (const auto operation : graph.operations()) {
-        if (graph.opKind(operation) != OperationKind::kRegisterWriteMaskPort) continue;
+        if (graph.opKind(operation) != ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort) continue;
         ++scalarWriters;
         const auto operands = graph.opOperands(operation);
         const auto maskSlice = graph.valueDef(operands[2]);
         require(graph.valueWidth(operands[2]) == 8 && graph.valueShape(operands[2]).empty() &&
-                graph.opKind(maskSlice) == OperationKind::kSliceStatic &&
+                graph.opKind(maskSlice) == ::wolvrix::lib::dialect::grh::op::sliceStatic &&
                 graph.opOperands(maskSlice)[0] == mask,
                 "state mask member expanded or lost the original dynamic snapshot");
     }
     require(scalarWriters == 2, "state mask snapshot did not produce exactly two scalar writers");
-    const auto connections = semanticConnections(graph).connections;
+    const auto connections = ::wolvrix::lib::transform::semanticConnections(graph).connections;
     for (const auto* name : {"next_0", "next_1"}) {
         const auto member = tree.findNode(tree.root(), name);
         require(member && std::any_of(connections.begin(), connections.end(), [&](const auto& use) {

@@ -1,5 +1,7 @@
-#include "core/grh.hpp"
-#include "core/semantic_exchange.hpp"
+#include "core/wolvrix.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
+#include "transform/semantic_exchange.hpp"
 #include "transform/node_evolution.hpp"
 
 #include <algorithm>
@@ -16,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 
 namespace {
 void require(bool condition, const char* message) {
@@ -87,9 +89,9 @@ void testMembershipAndLifecycle() {
     const auto rhs = tree.addNode(tree.root(), "rhs");
     const auto input = tree.addNode(tree.root(), "input");
     const auto deadValue = graph.createTemporaryValue(8, false);
-    const auto deadOp = graph.createTemporaryOperation(OperationKind::kNot);
+    const auto deadOp = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     const auto value = graph.createTemporaryValue(8, false);
-    const auto op = graph.createTemporaryOperation(OperationKind::kNot);
+    const auto op = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     graph.addResult(op, value);
     const std::vector<SemanticId> owners{lhs, rhs, lhs};
     graph.setOpSemanticIds(op, owners);
@@ -138,7 +140,7 @@ void testRemapAndLargeSharedSet() {
     std::vector<SemanticId> nodes;
     for (int i = 0; i < 4096; ++i) nodes.push_back(sourceTree.addNode(sourceTree.root(), "s" + std::to_string(i)));
     const auto value = source.createTemporaryValue(1, false);
-    const auto op = source.createTemporaryOperation(OperationKind::kNot);
+    const auto op = source.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     source.addResult(op, value);
     source.setOpSemanticIds(op, nodes);
     source.setValueSemanticIds(value, nodes);
@@ -147,7 +149,7 @@ void testRemapAndLargeSharedSet() {
     auto& targetTree = target.getOrCreateSemanticTree("unit", "circuit", "Target");
     const auto map = target.appendSemanticTree(source, targetTree.root(), "u");
     const auto targetValue = target.createTemporaryValue(1, false);
-    const auto targetOp = target.createTemporaryOperation(OperationKind::kNot);
+    const auto targetOp = target.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     target.addResult(targetOp, targetValue);
     require(target.remapValueBlockSemantics(source, std::span<const ValueId>(&value, 1),
         std::span<const ValueId>(&targetValue, 1), map.nodeIds) == 1, "anchor remap count differs");
@@ -168,7 +170,7 @@ void testValidationAndView() {
     const auto from = graph.createTemporaryValue(8, false, ValueType::Logic, shape);
     const auto to = graph.createTemporaryValue(8, false);
     graph.setValueSemanticIds(from, std::span<const SemanticId>(&node, 1));
-    const auto view = graph.replaceAllUsesWithView(from, to);
+    const auto view = ::wolvrix::lib::dialect::grh::replaceAllUsesWithView(graph, from, to);
     require(view != to && tree.operations(node).size() == 1, "new shape view has no Node operation membership");
     valid(graph);
     tree.addNode(tree.root(), "wire");
@@ -184,7 +186,7 @@ void testForwardMembershipDiagnostics() {
         for (int index = 0; index < ownerCount; ++index)
             owners.push_back(tree.addNode(tree.root(), "owner" + std::to_string(index)));
         const auto missing = tree.addNode(tree.root(), "missing");
-        const auto operation = graph.createTemporaryOperation(OperationKind::kNot);
+        const auto operation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
         const auto value = graph.createTemporaryValue(1, false);
         graph.setOpSemanticIds(operation, owners);
         graph.setValueSemanticIds(value, owners);
@@ -222,9 +224,9 @@ void testInvalidForwardMemberDiagnostics() {
         auto& graph = design.createGraph("Top");
         auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", "Top");
         const auto node = tree.addNode(tree.root(), "wire");
-        const auto operation = graph.createTemporaryOperation(OperationKind::kNot);
+        const auto operation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
         const auto value = graph.createTemporaryValue(1, false);
-        const auto erasedOperation = graph.createTemporaryOperation(OperationKind::kNot);
+        const auto erasedOperation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
         const auto erasedValue = graph.createTemporaryValue(1, false);
         require(graph.eraseOp(erasedOperation) && graph.eraseValue(erasedValue),
                 "failed to create erased forward-member targets");
@@ -254,7 +256,7 @@ void testNodeEdits() {
     auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", "Top");
     const auto input = graph.createTemporaryValue(8, false);
     const auto result = graph.createTemporaryValue(8, false);
-    const auto op = graph.createTemporaryOperation(OperationKind::kNot);
+    const auto op = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     graph.addOperand(op, input);
     graph.addResult(op, result);
     const auto original = graph.addSemanticNode({0, tree.root(), "array", {op}, {result}});
@@ -314,7 +316,7 @@ void testNodeEdits() {
         graph.replaceSemanticNodes(std::span<const SemanticId>(&shared, 1), duplicate);
     }, "duplicate after IDs changed the tree");
     auto& foreign = design.createGraph("Foreign");
-    const auto foreignOp = foreign.createTemporaryOperation(OperationKind::kNot);
+    const auto foreignOp = foreign.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     rejectUnchanged([&] {
         auto crossGraph = state;
         crossGraph.operations = {foreignOp};
@@ -351,7 +353,7 @@ void testNativeNodeTrace() {
     auto& graph = design.createGraph("Trace");
     auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", "Trace");
     const auto value = graph.createTemporaryValue(1, false);
-    const auto op = graph.createTemporaryOperation(OperationKind::kConstant);
+    const auto op = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
     graph.addResult(op, value);
     const auto original = graph.addSemanticNode({0, tree.root(), "a", {op}, {value}});
     const auto output = std::filesystem::path(WOLVRIX_SEMANTIC_ARTIFACT_DIR);
@@ -425,10 +427,10 @@ void testNativeErasePreflight() {
         const auto value = graph.createTemporaryValue(1, false);
         const auto replacement = graph.createTemporaryValue(1, false);
         const auto consumerResult = graph.createTemporaryValue(1, false);
-        const auto operation = graph.createTemporaryOperation(OperationKind::kConstant);
+        const auto operation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
         const bool eraseValue = mode == 3 || mode == 4;
         if (!eraseValue) graph.addResult(operation, value);
-        const auto consumer = graph.createTemporaryOperation(OperationKind::kNot);
+        const auto consumer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
         const bool hasConsumer = mode == 1 || mode == 2 || mode == 4 || mode == 5 || mode == 6;
         graph.addOperand(consumer, hasConsumer ? value : replacement);
         graph.addResult(consumer, consumerResult);
@@ -473,23 +475,23 @@ void testPublicSemanticExchange() {
     const auto input = graph.createTemporaryValue(8, false);
     const auto array = graph.createTemporaryValue(8, false);
     const auto out = graph.createTemporaryValue(8, false);
-    const auto producer = graph.createTemporaryOperation(OperationKind::kNot);
+    const auto producer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     graph.addOperand(producer, input); graph.addResult(producer, array);
-    const auto consumer = graph.createTemporaryOperation(OperationKind::kAssign);
+    const auto consumer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
     graph.addOperand(consumer, array); graph.addResult(consumer, out);
     const auto source = graph.addSemanticNode({0, tree.root(), "input", {}, {input}});
     const auto parent = graph.addSemanticNode({0, tree.root(), "a", {producer}, {array}});
     const auto sink = graph.addSemanticNode({0, tree.root(), "out", {consumer}, {out}});
     graph.addSemanticBoundaryUse({source, parent, input, producer, 0, "data"});
     graph.addSemanticBoundaryUse({parent, sink, array, consumer, 0, "data"});
-    auto initial = semanticConnections(graph);
+    auto initial = ::wolvrix::lib::transform::semanticConnections(graph);
     require(initial.complete && initial.connections.size() == 2, "native boundary snapshot lost an actual connection");
-    writeSemanticSnapshot(graph, output / "static");
+    ::wolvrix::lib::transform::writeSemanticSnapshot(graph, output / "static");
     require(!std::filesystem::exists(output / "static" / "evolution.tsv"), "static export unexpectedly requires trace");
     {
-        SemanticExchangeOptions options;
+        ::wolvrix::lib::transform::SemanticExchangeOptions options;
         options.directory = output / "trace";
-        SemanticNodeExchange exchange(graph, options);
+        ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
         require(!std::filesystem::exists(options.directory / "evolution.tsv"), "evolution published before native execution finishes");
         exchange.begin("split-static-array", "actual-array-memberization");
         const auto first = graph.addSemanticNode({0, tree.root(), "a_0", {producer}, {array}});
@@ -531,28 +533,28 @@ void testPublicExchangeOwnerMutationRecomputesConsumers() {
     const auto input = graph.createTemporaryValue(1, false);
     const auto unused = graph.createTemporaryValue(1, false);
     const auto result = graph.createTemporaryValue(1, false);
-    const auto consumer = graph.createTemporaryOperation(OperationKind::kNot);
+    const auto consumer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     graph.addOperand(consumer, input);
     graph.addResult(consumer, result);
     const auto source = graph.addSemanticNode({0, tree.root(), "source", {}, {input}});
     const auto competingOwner = graph.addSemanticNode({0, tree.root(), "other", {}, {unused}});
     const auto target = graph.addSemanticNode({0, tree.root(), "target", {consumer}, {result}});
 
-    const auto before = semanticConnections(graph, {&target, 1});
+    const auto before = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
     require(before.complete && before.connections.size() == 1 &&
             before.connections.front().source == source,
             "single value owner did not produce one resolved consumer edge");
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = output;
     options.pass = "owner-mutation-test";
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     exchange.begin("owner-mutation-test", "owner-added-to-consumed-value");
     const std::array owners{source, competingOwner};
     graph.setValueSemanticIds(input, owners);
     exchange.commit();
     exchange.finish("after-owner-mutation");
 
-    const auto after = semanticConnections(graph, {&target, 1});
+    const auto after = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
     require(!after.complete && after.connections.size() == 1 && !after.connections.front().resolved() &&
             after.connections.front().target == target &&
             after.connections.front().candidates == std::vector<SemanticId>{source, competingOwner},
@@ -564,7 +566,7 @@ void testPublicExchangeOwnerMutationRecomputesConsumers() {
             "incremental exchange snapshot did not replay the updated consumer connection");
     options.directory = output / "cached";
     options.validateAtFinish = false;
-    SemanticNodeExchange cached(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange cached(graph, options);
     cached.finish("after-owner-mutation");
     std::ifstream cachedStream(options.directory / "after.connections.tsv");
     const std::string cachedInventory((std::istreambuf_iterator<char>(cachedStream)), std::istreambuf_iterator<char>());
@@ -581,7 +583,7 @@ void testPublicExchangeCandidatePrunedByNodeDeletion(bool resolve = false) {
     auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", "CandidatePrune");
     const auto input = graph.createTemporaryValue(1, false);
     const auto result = graph.createTemporaryValue(1, false);
-    const auto consumer = graph.createTemporaryOperation(OperationKind::kNot);
+    const auto consumer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     graph.addOperand(consumer, input);
     graph.addResult(consumer, result);
     const auto retired = graph.addSemanticNode({0, tree.root(), "retired", {}, {}});
@@ -591,23 +593,23 @@ void testPublicExchangeCandidatePrunedByNodeDeletion(bool resolve = false) {
     const auto owners = resolve ? std::vector<SemanticId>{retired, survivorA} :
                                  std::vector<SemanticId>{retired, survivorA, survivorB};
     graph.setValueSemanticIds(input, owners);
-    const auto before = semanticConnections(graph, {&target, 1});
+    const auto before = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
     require(!before.complete && before.connections.size() == 1 &&
             before.connections.front().target == target &&
             before.connections.front().candidates == owners,
             "candidate-prune fixture did not begin with three ambiguous sources");
 
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = output;
     options.pass = "dead-code-elim";
     options.passInstance = "dead-code-elim#0";
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     exchange.begin("dead-code-elim", "retire-one-ambiguous-source");
     graph.eraseSemanticNode(retired);
     exchange.commitFinal();
     exchange.finish("after-dead-code-elim");
 
-    const auto after = semanticConnections(graph, {&target, 1});
+    const auto after = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
     require(after.connections.size() == 1 && after.connections.front().target == target &&
             (resolve ? after.complete && after.connections.front().source == survivorA :
              !after.complete && after.connections.front().candidates == std::vector<SemanticId>{survivorA, survivorB}),
@@ -661,9 +663,9 @@ void testPublicExchangeDecisionCapture() {
     const auto second = graph.addSemanticNode({0, tree.root(), "second", {}, {}});
     const auto retired = graph.addSemanticNode({0, tree.root(), "retired", {}, {}});
     const std::array multiple{first, second, first};
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = output;
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     exchange.begin("first-pass", "capture-native-decisions");
     exchange.decision(first, "retain", "demand:port", {&second, 1}, 0, 9, {11, 12, 13});
     std::string temporaryReason = "temporary-reason";
@@ -720,10 +722,10 @@ void testPublicExchangeRetiredBoundaryExposesDependency() {
         const auto input = graph.createTemporaryValue(1, false);
         const auto intermediate = graph.createTemporaryValue(1, false);
         const auto result = graph.createTemporaryValue(1, false);
-        const auto producer = graph.createTemporaryOperation(OperationKind::kNot);
+        const auto producer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
         graph.addOperand(producer, input);
         graph.addResult(producer, intermediate);
-        const auto consumer = graph.createTemporaryOperation(OperationKind::kNot);
+        const auto consumer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
         graph.addOperand(consumer, intermediate);
         graph.addResult(consumer, result);
         const auto source = graph.addSemanticNode({0, tree.root(), "source", {}, {input}});
@@ -731,20 +733,20 @@ void testPublicExchangeRetiredBoundaryExposesDependency() {
         const auto target = graph.addSemanticNode({0, tree.root(), "target", {producer, consumer}, {result}});
         if (nativeReference)
             graph.addSemanticBoundaryUse({retired, target, intermediate, consumer, 0, "data"});
-        const auto before = semanticConnections(graph, {&target, 1});
+        const auto before = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
         require(before.complete && before.connections.size() == 1 && before.connections[0].source == retired,
                 "boundary-retirement fixture did not stop at its original public source");
-        SemanticExchangeOptions options;
+        ::wolvrix::lib::transform::SemanticExchangeOptions options;
         options.directory = output;
         options.pass = "dead-code-elim";
         options.passInstance = "dead-code-elim#0";
         options.connectionEvidenceAtFinish = true;
-        SemanticNodeExchange exchange(graph, options);
+        ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
         exchange.begin("dead-code-elim", "retire-public-source");
         graph.eraseSemanticNode(retired);
         exchange.commitFinal();
         exchange.finish("after-dead-code-elim");
-        const auto after = semanticConnections(graph, {&target, 1});
+        const auto after = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
         require(after.complete && after.connections.size() == 1 && after.connections[0].source == source,
                 "retiring the public source did not expose the existing upstream dependency");
         std::ifstream stream(output / "evolution.tsv");
@@ -776,7 +778,7 @@ void testPublicExchangeRetiredBoundaryExposesSameUse() {
             auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
             const auto input = graph.createTemporaryValue(1, false);
             const auto result = graph.createTemporaryValue(1, false);
-            const auto consumer = graph.createTemporaryOperation(OperationKind::kNot);
+            const auto consumer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
             graph.addOperand(consumer, input);
             graph.addResult(consumer, result);
             const auto source = graph.addSemanticNode({0, tree.root(), "source", {}, {input}});
@@ -788,18 +790,18 @@ void testPublicExchangeRetiredBoundaryExposesSameUse() {
             graph.addSemanticBoundaryUse({retired, target, input,
                 contextKind == 1 ? OperationId{} : consumer,
                 exact ? 0 : std::numeric_limits<uint32_t>::max(), "data"});
-            const auto before = semanticConnections(graph, {&target, 1});
+            const auto before = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
             require(before.complete && before.connections.size() == 1 && before.connections.front().source == retired,
                     "same-use fixture did not stop at its original exact public boundary");
-            SemanticExchangeOptions options;
+            ::wolvrix::lib::transform::SemanticExchangeOptions options;
             options.directory = output;
             options.connectionEvidenceAtFinish = true;
-            SemanticNodeExchange exchange(graph, options);
+            ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
             exchange.begin("dead-code-elim", "retire-same-use-boundary");
             graph.eraseSemanticNode(retired);
             exchange.commitFinal();
             exchange.finish("after-dead-code-elim");
-            const auto after = semanticConnections(graph, {&target, 1});
+            const auto after = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
             require(after.complete == !ambiguous && after.connections.size() == 1 &&
                     (ambiguous ? after.connections.front().candidates == sources :
                                  after.connections.front().source == source) &&
@@ -871,13 +873,13 @@ void testPublicExchangePrunedOperandBoundary() {
         const auto result = graph.createTemporaryValue(1, false);
         OperationId oldDefinition;
         if (item.mode == Mode::SelectedRead || item.mode == Mode::WrongUse) {
-            const auto constant = graph.createTemporaryOperation(OperationKind::kConstant);
+            const auto constant = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
             graph.setAttr(constant, "constValue", std::string("0"));
             graph.addResult(constant, item.mode == Mode::SelectedRead ? oldValue : otherValue);
             if (item.mode == Mode::SelectedRead) oldDefinition = constant;
         }
         const bool twoOperands = item.mode == Mode::WrongUse || item.mode == Mode::SlotOnly;
-        const auto operation = graph.createTemporaryOperation(twoOperands ? OperationKind::kOr : OperationKind::kNot);
+        const auto operation = graph.createTemporaryOperation(twoOperands ? ::wolvrix::lib::dialect::grh::op::bitOr : ::wolvrix::lib::dialect::grh::op::bitNot);
         graph.addOperand(operation, oldValue);
         if (twoOperands) graph.addOperand(operation, item.mode == Mode::WrongUse ? otherValue : newValue);
         graph.addResult(operation, result);
@@ -894,7 +896,7 @@ void testPublicExchangePrunedOperandBoundary() {
         OperationId retainedOperation;
         if (item.mode == Mode::RetainedEdge) {
             const auto retainedResult = graph.createTemporaryValue(1, false);
-            retainedOperation = graph.createTemporaryOperation(OperationKind::kNot);
+            retainedOperation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
             graph.addOperand(retainedOperation, oldValue);
             graph.addResult(retainedOperation, retainedResult);
             targetOperations.push_back(retainedOperation);
@@ -917,21 +919,21 @@ void testPublicExchangePrunedOperandBoundary() {
         OperationId unrelatedOperation;
         if (item.mode == Mode::WrongUser) {
             const auto unusedResult = graph.createTemporaryValue(1, false);
-            unrelatedOperation = graph.createTemporaryOperation(OperationKind::kNot);
+            unrelatedOperation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
             graph.addOperand(unrelatedOperation, oldValue);
             graph.addResult(unrelatedOperation, unusedResult);
         }
-        const auto before = semanticConnections(graph, {&target, 1});
+        const auto before = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
         require(before.complete == !ambiguous && before.connections.size() == (item.mode == Mode::SlotOnly ? 2 : 1) &&
                 (ambiguous ? before.connections.front().candidates == std::vector<SemanticId>{source, otherSource} :
                              before.connections.front().source == source),
                 "pruned-operand fixture did not expose its original source or candidate set");
-        SemanticExchangeOptions options;
+        ::wolvrix::lib::transform::SemanticExchangeOptions options;
         options.directory = output;
         options.pass = "dead-code-elim";
         options.passInstance = "dead-code-elim#0";
         options.connectionEvidenceAtFinish = true;
-        SemanticNodeExchange exchange(graph, options);
+        ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
         if (item.mode == Mode::AbortedCapture) {
             exchange.begin("dead-code-elim", "aborted-boundary-capture");
             graph.semanticExchangeObserver()->prepareOperandRewrites(operation);
@@ -968,7 +970,7 @@ void testPublicExchangePrunedOperandBoundary() {
         if (item.mode == Mode::ForcedSourceTouch) exchange.touch(source, true);
         exchange.commitFinal();
         exchange.finish("after-dead-code-elim");
-        const auto after = semanticConnections(graph);
+        const auto after = ::wolvrix::lib::transform::semanticConnections(graph);
         require(after.complete &&
                 after.connections.size() == (item.mode == Mode::DeletedTarget ? 0 :
                     item.mode == Mode::RetainedEdge || item.mode == Mode::SlotOnly ? 2 : 1) &&
@@ -1064,19 +1066,19 @@ void testPublicExchangePrunedOperandBoundarySelection() {
             graph.createTemporaryValue(1, false), graph.createTemporaryValue(1, false)};
         const auto replacementValue = graph.createTemporaryValue(1, false);
         const auto firstResult = graph.createTemporaryValue(1, false);
-        const auto first = graph.createTemporaryOperation(OperationKind::kNot);
+        const auto first = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
         graph.addOperand(first, oldValues[0]);
         graph.addResult(first, firstResult);
         OperationId second;
         ValueId secondResult;
         if (groups) {
             secondResult = graph.createTemporaryValue(1, false);
-            second = graph.createTemporaryOperation(OperationKind::kNot);
+            second = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
             graph.addOperand(second, oldValues[1]);
             graph.addResult(second, secondResult);
         }
         const auto reportedResult = graph.createTemporaryValue(1, false);
-        const auto reported = graph.createTemporaryOperation(groups ? OperationKind::kOr : OperationKind::kNot);
+        const auto reported = graph.createTemporaryOperation(groups ? ::wolvrix::lib::dialect::grh::op::bitOr : ::wolvrix::lib::dialect::grh::op::bitNot);
         graph.addOperand(reported, oldValues[2]);
         if (groups) graph.addOperand(reported, oldValues[3]);
         graph.addResult(reported, reportedResult);
@@ -1109,15 +1111,15 @@ void testPublicExchangePrunedOperandBoundarySelection() {
             graph.addSemanticBoundaryUse({sourceC, target, oldValues[2], reported, 0, "data"});
             graph.addSemanticBoundaryUse({sourceB, target, oldValues[3], reported, 1, "data"});
         }
-        const auto before = semanticConnections(graph, {&target, 1});
+        const auto before = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
         require(before.complete == !groups && before.connections.size() == (!groups ? 1 : reachable ? 4 : 2),
                 "pruned-boundary selection fixture reached an unanchored result or lost candidate groups");
-        SemanticExchangeOptions options;
+        ::wolvrix::lib::transform::SemanticExchangeOptions options;
         options.directory = output;
         options.pass = "dead-code-elim";
         options.passInstance = "dead-code-elim#0";
         options.connectionEvidenceAtFinish = true;
-        SemanticNodeExchange exchange(graph, options);
+        ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
         const auto oldConnectionId = [&](SemanticId source, const std::vector<SemanticId>& candidates) {
             std::string candidateText = "[";
             for (const auto candidate : candidates) {
@@ -1146,7 +1148,7 @@ void testPublicExchangePrunedOperandBoundarySelection() {
                 SemanticBoundaryUse{sourceA, target, oldValues[0], first, 0, "data"},
                 SemanticBoundaryUse{sourceB, target, oldValues[2], reported, 0, "data"}};
             graph.replaceSemanticBoundaryUsesForNode(target, redirected);
-            const auto changed = semanticConnections(graph, {&target, 1});
+            const auto changed = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
             require(changed.complete && changed.connections.size() == 2 &&
                     std::any_of(changed.connections.begin(), changed.connections.end(), [&](const auto& edge) {
                         return edge.source == sourceB && edge.target == target;
@@ -1165,7 +1167,7 @@ void testPublicExchangePrunedOperandBoundarySelection() {
         if (groups) graph.replaceOperands(second, {&replacementValue, 1});
         exchange.commitFinal();
         exchange.finish("after-dead-code-elim");
-        const auto after = semanticConnections(graph);
+        const auto after = ::wolvrix::lib::transform::semanticConnections(graph);
         require(after.complete && after.connections.size() == 1 && after.connections.front().source == replacement &&
                 after.connections.front().target == target,
                 "pruned-boundary selection fixture did not remove its actual old public edges");
@@ -1230,23 +1232,23 @@ void testPublicExchangePrunedOperandBoundaryPath() {
         const auto sourceValue = graph.createTemporaryValue(1, false);
         const auto replacementValue = graph.createTemporaryValue(1, false);
         const auto zeroValue = graph.createTemporaryValue(1, false);
-        const auto zero = graph.createTemporaryOperation(OperationKind::kConstant);
+        const auto zero = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
         graph.setAttr(zero, "constValue", std::string("0"));
         graph.addResult(zero, zeroValue);
         const auto forwarded = graph.createTemporaryValue(1, false);
-        const auto forward = graph.createTemporaryOperation(OperationKind::kAssign);
+        const auto forward = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
         graph.addOperand(forward, sourceValue);
         graph.addResult(forward, forwarded);
         ValueId oldValue = forwarded;
         OperationId outer;
         if (twoSteps) {
             oldValue = graph.createTemporaryValue(1, false);
-            outer = graph.createTemporaryOperation(OperationKind::kAssign);
+            outer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
             graph.addOperand(outer, forwarded);
             graph.addResult(outer, oldValue);
         }
         const auto result = graph.createTemporaryValue(2, false);
-        const auto operation = graph.createTemporaryOperation(OperationKind::kConcat);
+        const auto operation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::concat);
         graph.addOperand(operation, oldValue);
         graph.addOperand(operation, zeroValue);
         graph.addResult(operation, result);
@@ -1257,7 +1259,7 @@ void testPublicExchangePrunedOperandBoundaryPath() {
         if (unreachable || wrongKey) {
             directValue = graph.createTemporaryValue(1, false);
             directResult = graph.createTemporaryValue(1, false);
-            direct = graph.createTemporaryOperation(OperationKind::kNot);
+            direct = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
             graph.addOperand(direct, directValue);
             graph.addResult(direct, directResult);
             graph.setValueSemanticIds(directValue, {&source, 1});
@@ -1275,7 +1277,7 @@ void testPublicExchangePrunedOperandBoundaryPath() {
             anchors.clear();
             for (unsigned i = 0; i < 2; ++i) {
                 const auto aliasValue = graph.createTemporaryValue(2, false);
-                const auto alias = graph.createTemporaryOperation(OperationKind::kAssign);
+                const auto alias = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
                 graph.addOperand(alias, result);
                 graph.addResult(alias, aliasValue);
                 operations.push_back(alias);
@@ -1289,21 +1291,21 @@ void testPublicExchangePrunedOperandBoundaryPath() {
             graph.addSemanticBoundaryUse({secondSource, target, directValue, direct, 0, "data"});
             graph.addSemanticBoundaryUse({thirdSource, target, sourceValue, forward, 0, "data"});
         }
-        const auto before = semanticConnections(graph, {&target, 1});
+        const auto before = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
         require(before.connections.size() == 1 && before.complete == !wrongKey &&
                 (wrongKey ? before.connections.front().candidates == std::vector<SemanticId>{source, secondSource} :
                             before.connections.front().source == source),
                 "native path fixture exposed an unreachable path or changed its immutable before key");
-        SemanticExchangeOptions options;
+        ::wolvrix::lib::transform::SemanticExchangeOptions options;
         options.directory = output;
         options.pass = "dead-code-elim";
         options.passInstance = "dead-code-elim#0";
         options.connectionEvidenceAtFinish = true;
-        SemanticNodeExchange exchange(graph, options);
+        ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
         exchange.begin("dead-code-elim", "prune-only-reported-native-path");
         if (wrongKey) {
             graph.addValueSemanticIds(result, {&target, 1});
-            const auto current = semanticConnections(graph, {&target, 1});
+            const auto current = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
             require(current.connections.size() == 2 &&
                     std::any_of(current.connections.begin(), current.connections.end(), [&](const auto& edge) {
                         return edge.candidates == std::vector<SemanticId>{source, thirdSource};
@@ -1318,7 +1320,7 @@ void testPublicExchangePrunedOperandBoundaryPath() {
         if (direct) graph.replaceOperands(direct, {&replacementValue, 1});
         exchange.commitFinal();
         exchange.finish("after-dead-code-elim");
-        const auto after = semanticConnections(graph, {&target, 1});
+        const auto after = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
         require(after.complete && after.connections.size() == 1 && after.connections.front().source == replacement,
                 "native path fixture did not remove the original surviving-endpoint dependency");
         const auto stepJson = [](ValueId value, OperationId definition, ValueId operand) {
@@ -1395,19 +1397,19 @@ void testPublicExchangeDeadAnchorCone() {
         const auto storageValue = mode == Mode::SelectedRead ? graph.createTemporaryValue(1, false) : sourceValue;
         OperationId sourceDefinition;
         if (mode == Mode::SelectedRead) {
-            sourceDefinition = graph.createTemporaryOperation(OperationKind::kRegisterReadArrayPort);
+            sourceDefinition = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::registerReadArrayPort);
             graph.setAttr(sourceDefinition, "regSymbol", std::string("storage"));
             graph.addResult(sourceDefinition, sourceValue);
         }
         const auto helperValue = graph.createTemporaryValue(1, false);
-        const auto helper = graph.createTemporaryOperation(OperationKind::kAssign);
+        const auto helper = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
         graph.addOperand(helper, sourceValue);
         graph.addResult(helper, helperValue);
         // This helper remains independently observable after its owner's
         // original anchor computation is removed.
         graph.bindOutputPort("helper", helperValue);
         const auto anchorValue = graph.createTemporaryValue(1, false);
-        const auto anchorOperation = graph.createTemporaryOperation(OperationKind::kAssign);
+        const auto anchorOperation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
         graph.addOperand(anchorOperation, helperValue);
         graph.addResult(anchorOperation, anchorValue);
         const auto source = graph.addSemanticNode({0, tree.root(), "source", {}, {storageValue}});
@@ -1422,7 +1424,7 @@ void testPublicExchangeDeadAnchorCone() {
                 graph.addValueSemanticIds(oldSourceValue, {&source, 1});
                 thirdSource = graph.addSemanticNode({0, tree.root(), "third-source", {}, {sourceValue}});
                 oldAnchorValue = graph.createTemporaryValue(1, false);
-                oldAnchorOperation = graph.createTemporaryOperation(OperationKind::kAssign);
+                oldAnchorOperation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
                 graph.addOperand(oldAnchorOperation, oldSourceValue);
                 graph.addResult(oldAnchorOperation, oldAnchorValue);
             }
@@ -1444,18 +1446,18 @@ void testPublicExchangeDeadAnchorCone() {
             graph.addSemanticBoundaryUse({secondSource, target, oldSourceValue, oldAnchorOperation, 0, "data"});
             graph.addSemanticBoundaryUse({thirdSource, target, sourceValue, helper, 0, "data"});
         }
-        const auto before = semanticConnections(graph, {&target, 1});
+        const auto before = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
         const bool ambiguous = mode == Mode::Candidates || wrongKey;
         require(before.complete == !ambiguous && before.connections.size() == 1 &&
                 (ambiguous ? before.connections.front().candidates == std::vector<SemanticId>{source, secondSource} :
                              before.connections.front().source == source),
                 "dead-anchor fixture lost its exact original native dependency key");
-        SemanticExchangeOptions options;
+        ::wolvrix::lib::transform::SemanticExchangeOptions options;
         options.directory = output;
         options.pass = "dead-code-elim";
         options.passInstance = "dead-code-elim#0";
         options.connectionEvidenceAtFinish = true;
-        SemanticNodeExchange exchange(graph, options);
+        ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
         const std::array deadOperations{anchorOperation};
         if (mode == Mode::AbortedCapture) {
             exchange.begin("dead-code-elim", "aborted-anchor-capture");
@@ -1465,7 +1467,7 @@ void testPublicExchangeDeadAnchorCone() {
         exchange.begin("dead-code-elim", "remove-original-anchor-definition");
         if (wrongKey) {
             graph.addValueSemanticIds(anchorValue, {&target, 1});
-            const auto current = semanticConnections(graph, {&target, 1});
+            const auto current = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
             require(current.connections.size() == 2 &&
                     std::any_of(current.connections.begin(), current.connections.end(), [&](const auto& edge) {
                         return edge.candidates == std::vector<SemanticId>{source, thirdSource};
@@ -1491,7 +1493,7 @@ void testPublicExchangeDeadAnchorCone() {
                     (tree.contains(target) && graph.semanticNodeAnchors(target).empty() &&
                      graph.semanticNodeOperations(target).size() >= 1)) &&
                 graph.valueDef(helperValue) == helper && graph.valueIsOutput(helperValue) &&
-                semanticConnections(graph).connections.empty(),
+                ::wolvrix::lib::transform::semanticConnections(graph).connections.empty(),
                 "dead-anchor fixture erased its surviving implementation or retained the old dependency");
         const auto stepJson = [](ValueId value, OperationId definition, ValueId operand) {
             return "{\"value_id\":" + std::to_string(value.index) +
@@ -1571,23 +1573,23 @@ void testPublicExchangeFailedOperationErase() {
     auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
     const auto sourceValue = graph.createTemporaryValue(1, false);
     const auto targetValue = graph.createTemporaryValue(1, false);
-    const auto producer = graph.createTemporaryOperation(OperationKind::kAssign);
+    const auto producer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
     graph.addOperand(producer, sourceValue);
     graph.addResult(producer, targetValue);
     const auto consumerValue = graph.createTemporaryValue(1, false);
-    const auto consumer = graph.createTemporaryOperation(OperationKind::kNot);
+    const auto consumer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     graph.addOperand(consumer, targetValue);
     graph.addResult(consumer, consumerValue);
     const auto source = graph.addSemanticNode({0, tree.root(), "source", {}, {sourceValue}});
     const auto target = graph.addSemanticNode({0, tree.root(), "target", {producer}, {targetValue}});
-    require(semanticConnections(graph, {&target, 1}).connections.size() == 1,
+    require(::wolvrix::lib::transform::semanticConnections(graph, {&target, 1}).connections.size() == 1,
             "failed-erase fixture lost its source-to-target dependency");
 
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = output;
     options.pass = "dead-code-elim";
     options.connectionEvidenceAtFinish = true;
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     exchange.begin("dead-code-elim", "failed-producer-erase");
     const std::array removals{producer};
     exchange.prepareOperationRemovals(removals, {});
@@ -1623,12 +1625,12 @@ void testPublicExchangeDeadAnchorFactRemap() {
         Cone cone;
         cone.sourceValue = graph.createTemporaryValue(1, false);
         cone.helperValue = graph.createTemporaryValue(1, false);
-        cone.helper = graph.createTemporaryOperation(OperationKind::kAssign);
+        cone.helper = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
         graph.addOperand(cone.helper, cone.sourceValue);
         graph.addResult(cone.helper, cone.helperValue);
         graph.bindOutputPort(std::string(prefix) + "-helper", cone.helperValue);
         cone.anchorValue = graph.createTemporaryValue(1, false);
-        cone.anchorOperation = graph.createTemporaryOperation(OperationKind::kAssign);
+        cone.anchorOperation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
         graph.addOperand(cone.anchorOperation, cone.helperValue);
         graph.addResult(cone.anchorOperation, cone.anchorValue);
         cone.source = graph.addSemanticNode({0, tree.root(), std::string(prefix) + "-source", {}, {cone.sourceValue}});
@@ -1639,15 +1641,15 @@ void testPublicExchangeDeadAnchorFactRemap() {
     };
     const auto filtered = addCone("filtered");
     const auto retained = addCone("retained");
-    const auto before = semanticConnections(graph);
+    const auto before = ::wolvrix::lib::transform::semanticConnections(graph);
     require(before.complete && before.connections.size() == 2,
             "dead-anchor remap fixture did not expose both original dependency keys");
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = output;
     options.pass = "dead-code-elim";
     options.passInstance = "dead-code-elim#0";
     options.connectionEvidenceAtFinish = true;
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     exchange.begin("dead-code-elim", "remove-two-original-anchor-definitions");
     const std::array deadOperations{filtered.anchorOperation, retained.anchorOperation};
     exchange.prepareOperationRemovals(deadOperations, {});
@@ -1660,7 +1662,7 @@ void testPublicExchangeDeadAnchorFactRemap() {
     graph.renameSemanticNode(filtered.target, "renamed-filtered-target");
     exchange.commitFinal();
     exchange.finish("after-dead-code-elim");
-    require(semanticConnections(graph).connections.empty() &&
+    require(::wolvrix::lib::transform::semanticConnections(graph).connections.empty() &&
             graph.valueDef(filtered.helperValue) == filtered.helper &&
             graph.valueDef(retained.helperValue) == retained.helper,
             "dead-anchor remap fixture lost its surviving helpers or retained a dependency");
@@ -1723,35 +1725,35 @@ void testPublicExchangeSharedResultfulEdits() {
     const std::array sources{
         graph.addSemanticNode({0, tree.root(), "first", {}, {inputs[0]}}),
         graph.addSemanticNode({0, tree.root(), "second", {}, {inputs[1]}})};
-    const auto inputDefinition = graph.createTemporaryOperation(OperationKind::kConstant);
+    const auto inputDefinition = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
     graph.addResult(inputDefinition, inputs[1]);
     const std::array sharedOwners{
         graph.addSemanticNode({0, tree.root(), "shared-first", {}, {}}),
         graph.addSemanticNode({0, tree.root(), "shared-second", {}, {}})};
     const auto intermediate = graph.createTemporaryValue(1, false);
-    const auto producer = graph.createTemporaryOperation(OperationKind::kNot);
+    const auto producer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     graph.addOperand(producer, inputs[0]);
     graph.addResult(producer, intermediate);
     graph.setOpSemanticIds(producer, sharedOwners);
     const auto result = graph.createTemporaryValue(1, false);
-    const auto consumer = graph.createTemporaryOperation(OperationKind::kNot);
+    const auto consumer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     graph.addOperand(consumer, intermediate);
     graph.addResult(consumer, result);
     const auto target = graph.addSemanticNode({0, tree.root(), "target", {consumer}, {result}});
     const auto unused = graph.createTemporaryValue(1, false);
-    const auto dead = graph.createTemporaryOperation(OperationKind::kNot);
+    const auto dead = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     graph.addOperand(dead, inputs[0]);
     graph.addResult(dead, unused);
     graph.setOpSemanticIds(dead, sharedOwners);
 
-    const auto before = semanticConnections(graph);
+    const auto before = ::wolvrix::lib::transform::semanticConnections(graph);
     require(before.complete && before.connections.size() == 1 && before.connections.front().source == sources[0] &&
             before.connections.front().target == target,
             "shared resultful fixture exposed op membership as a public boundary");
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = output;
     options.connectionEvidenceAtFinish = true;
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     struct MembershipObserver final : SemanticNodeMutationObserver {
         std::vector<SemanticId> changed;
         void beforeNodeChange(SemanticId id) override { changed.push_back(id); }
@@ -1794,7 +1796,7 @@ void testPublicExchangeSharedResultfulEdits() {
             evidenceLine.find("\"mutation_id\":1") != std::string::npos &&
             evidenceLine.find("\"mutation_match\":\"exact_consumer_operand_value\"") != std::string::npos)
             foundConnectionEvidence = true;
-    const auto after = semanticConnections(graph);
+    const auto after = ::wolvrix::lib::transform::semanticConnections(graph);
     require(exchange.finished() && foundConnectionEvidence && foundMutationOwners &&
             after.complete && after.connections.size() == 1 &&
             after.connections.front().source == sources[1] && after.connections.front().target == target &&
@@ -1816,13 +1818,13 @@ void testPublicExchangeTransitiveOwnershipMutation() {
     const auto competing = graph.addSemanticNode({0, tree.root(), "competing", {}, {unused}});
     const auto implementation = graph.addSemanticNode({0, tree.root(), "implementation", {}, {}});
     const auto intermediate = graph.createTemporaryValue(1, false);
-    const auto producer = graph.createTemporaryOperation(OperationKind::kNot);
+    const auto producer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     graph.addOperand(producer, input);
     graph.addResult(producer, intermediate);
     graph.setOpSemanticIds(producer, {&implementation, 1});
     const auto addConsumer = [&](std::string name, ValueId operand) {
         const auto value = graph.createTemporaryValue(1, false);
-        const auto operation = graph.createTemporaryOperation(OperationKind::kNot);
+        const auto operation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
         graph.addOperand(operation, operand);
         graph.addResult(operation, value);
         return std::pair{graph.addSemanticNode({0, tree.root(), std::move(name), {operation}, {value}}), operation};
@@ -1830,14 +1832,14 @@ void testPublicExchangeTransitiveOwnershipMutation() {
     const auto [fallbackTarget, fallbackOp] = addConsumer("fallback", intermediate);
     const auto [exactTarget, exactOp] = addConsumer("exact", input);
     graph.addSemanticBoundaryUse({source, exactTarget, input, exactOp, 0, "data"});
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = output;
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     exchange.begin("owner-edit", "make-transitive-fallback-ambiguous");
     const std::array owners{source, competing};
     graph.setValueSemanticIds(input, owners);
     exchange.commit();
-    const auto ambiguous = semanticConnections(graph, {&fallbackTarget, 1});
+    const auto ambiguous = ::wolvrix::lib::transform::semanticConnections(graph, {&fallbackTarget, 1});
     require(!ambiguous.complete && ambiguous.connections.size() == 1 &&
             ambiguous.connections.front().candidates == std::vector<SemanticId>{source, competing},
             "transitive ownership mutation did not expose both fallback candidates");
@@ -1845,7 +1847,7 @@ void testPublicExchangeTransitiveOwnershipMutation() {
     graph.setValueSemanticIds(input, {&competing, 1});
     exchange.commitFinal();
     exchange.finish("after-transitive-ownership-edit");
-    const auto after = semanticConnections(graph);
+    const auto after = ::wolvrix::lib::transform::semanticConnections(graph);
     require(exchange.finished() && after.complete && after.connections.size() == 2 &&
             std::any_of(after.connections.begin(), after.connections.end(), [&](const auto& edge) {
                 return edge.source == competing && edge.target == fallbackTarget;
@@ -1867,7 +1869,7 @@ void testPublicConnectionTargetSelection() {
     const auto secondSource = graph.addSemanticNode({0, tree.root(), "second", {}, {secondInput, ambiguousInput}});
     const auto addTarget = [&](std::string name, ValueId lhs, ValueId rhs) {
         const auto result = graph.createTemporaryValue(1, false);
-        const auto operation = graph.createTemporaryOperation(OperationKind::kXor);
+        const auto operation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitXor);
         graph.addOperand(operation, lhs);
         graph.addOperand(operation, rhs);
         graph.addResult(operation, result);
@@ -1877,7 +1879,7 @@ void testPublicConnectionTargetSelection() {
     const auto secondTarget = addTarget("resolved", firstInput, secondInput);
     const auto retired = graph.addSemanticNode({0, tree.root(), "retired", {}, {}});
     graph.eraseSemanticNode(retired);
-    const auto complete = semanticConnections(graph);
+    const auto complete = ::wolvrix::lib::transform::semanticConnections(graph);
     require(!complete.complete && complete.connections.size() == 4 &&
             std::count_if(complete.connections.begin(), complete.connections.end(), [&](const auto& edge) {
                 return !edge.resolved() && edge.target == firstTarget &&
@@ -1886,8 +1888,8 @@ void testPublicConnectionTargetSelection() {
             "target-selection fixture lost its native ambiguous dependency");
     const std::array ordered{firstTarget, secondTarget};
     const std::array reordered{secondTarget, firstTarget, secondTarget, retired, firstTarget};
-    const auto selected = semanticConnections(graph, ordered);
-    const auto repeated = semanticConnections(graph, reordered);
+    const auto selected = ::wolvrix::lib::transform::semanticConnections(graph, ordered);
+    const auto repeated = ::wolvrix::lib::transform::semanticConnections(graph, reordered);
     require(selected.connections == complete.connections && repeated.connections == complete.connections &&
             selected.complete == complete.complete && repeated.complete == complete.complete &&
             selected.kindComplete == complete.kindComplete && repeated.kindComplete == complete.kindComplete,
@@ -1907,7 +1909,7 @@ void testPublicExchangeRebuiltIncomingBuckets() {
     std::vector<OperationId> operations;
     const std::array<std::array<std::size_t, 2>, 3> selections{{{0, 2}, {1, 2}, {0, 1}}};
     for (std::size_t index = 0; index < selections.size(); ++index) {
-        const auto operation = graph.createTemporaryOperation(OperationKind::kXor);
+        const auto operation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitXor);
         graph.addOperand(operation, inputs[selections[index][0]]);
         graph.addOperand(operation, inputs[selections[index][1]]);
         const auto result = graph.createTemporaryValue(1, false);
@@ -1915,9 +1917,9 @@ void testPublicExchangeRebuiltIncomingBuckets() {
         graph.addSemanticNode({0, tree.root(), "target" + std::to_string(index), {operation}, {result}});
         operations.push_back(operation);
     }
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = output;
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     exchange.begin("rewire", "defer-indexes-with-multiple-incoming-edges");
     graph.replaceOperand(operations[1], 0, inputs[0]);
     exchange.commitFinal();
@@ -1927,10 +1929,10 @@ void testPublicExchangeRebuiltIncomingBuckets() {
     graph.replaceOperand(operations[1], 1, inputs[0]);
     exchange.commit();
     exchange.finish("after-rewire");
-    const auto actual = semanticConnections(graph);
+    const auto actual = ::wolvrix::lib::transform::semanticConnections(graph);
     require(exchange.finished() && actual.complete && actual.connections.size() == 5,
             "resumed multi-target exchange did not deduplicate the final native dependencies");
-    writeSemanticSnapshot(graph, output / "actual", "", "after-rewire");
+    ::wolvrix::lib::transform::writeSemanticSnapshot(graph, output / "actual", "", "after-rewire");
     const auto definitions = [](const std::filesystem::path& path) {
         std::ifstream input(path);
         require(input.good(), "missing rebuilt-bucket connection inventory");
@@ -1969,16 +1971,16 @@ void testPublicExchangeTransactionLifecycle() {
     auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", "ExchangeLifecycle");
     const std::array inputs{graph.createTemporaryValue(1, false), graph.createTemporaryValue(1, false)};
     const auto result = graph.createTemporaryValue(1, false);
-    const auto consumer = graph.createTemporaryOperation(OperationKind::kNot);
+    const auto consumer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     graph.addOperand(consumer, inputs[0]);
     graph.addResult(consumer, result);
     const std::array sources{
         graph.addSemanticNode({0, tree.root(), "first", {}, {inputs[0]}}),
         graph.addSemanticNode({0, tree.root(), "second", {}, {inputs[1]}})};
     const auto target = graph.addSemanticNode({0, tree.root(), "target", {consumer}, {result}});
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = output;
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     // Every change retires the preceding event's connection. Continue across
     // journal growth and a deferred-index commit followed by another begin.
     for (unsigned step = 0; step < 12; ++step) {
@@ -2001,7 +2003,7 @@ void testPublicExchangeTransactionLifecycle() {
     exchange.commitFinal();
     exchange.finish("after-rewire");
     require(exchange.finished(), "native exchange lifecycle did not finish");
-    const auto actual = semanticConnections(graph);
+    const auto actual = ::wolvrix::lib::transform::semanticConnections(graph);
     require(actual.complete && actual.connections.size() == 1 &&
             actual.connections.front().source == sources[1] && actual.connections.front().target == target &&
             tree.name(target) == "target" && tree.name(sources[0]) == "renamed-first",
@@ -2021,7 +2023,7 @@ void testPublicExchangeTransactionLifecycle() {
             "native lifecycle snapshot lost the final connection");
     options.directory = output / "cached";
     options.validateAtFinish = false;
-    SemanticNodeExchange cached(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange cached(graph, options);
     cached.finish("after-rewire");
     std::ifstream cachedStream(options.directory / "after.connections.tsv");
     const std::string cachedInventory((std::istreambuf_iterator<char>(cachedStream)), std::istreambuf_iterator<char>());
@@ -2038,15 +2040,15 @@ void testPublicExchangeRemovalFromNewNode() {
     auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", "NewNodeRemoval");
     const auto input = graph.createTemporaryValue(1, false);
     const auto dead = graph.createTemporaryValue(1, false);
-    const auto operation = graph.createTemporaryOperation(OperationKind::kNot);
+    const auto operation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     graph.addOperand(operation, input);
     graph.addResult(operation, dead);
     const auto original = graph.addSemanticNode({0, tree.root(), "original", {operation}, {input}});
 
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = output;
     options.pass = "split-static-array";
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     exchange.begin("split", "remove-replaced-operation");
     const auto introduced = graph.addSemanticNode({0, tree.root(), "introduced", {operation}, {input}});
     const auto temporary = graph.addSemanticNode({0, tree.root(), "temporary-member", {}, {}});
@@ -2077,18 +2079,18 @@ void testPublicExchangeDeletedFallbackTarget() {
     const auto input = graph.createTemporaryValue(1, false);
     graph.bindInputPort("input", input);
     const auto result = graph.createTemporaryValue(1, false);
-    const auto operation = graph.createTemporaryOperation(OperationKind::kNot);
+    const auto operation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     graph.addOperand(operation, input);
     graph.addResult(operation, result);
     const auto target = graph.addSemanticNode({0, tree.root(), "deleted-target", {operation}, {result}});
-    const auto before = semanticConnections(graph);
+    const auto before = ::wolvrix::lib::transform::semanticConnections(graph);
     require(tree.size() == 1 && before.connections.size() == 1 &&
             !before.connections.front().resolved() && before.connections.front().target == target &&
             before.connections.front().reason == "missing-native-input-boundary",
             "deleted-fallback fixture lacks an unowned input reader");
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = output;
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     exchange.begin("delete", "retire-only-fallback-target");
     graph.eraseSemanticNode(target);
     require(graph.eraseOp(operation) && graph.eraseValue(result),
@@ -2105,12 +2107,12 @@ void testPublicExchangeDeletedFallbackTarget() {
     exchange.begin("replace", "aborted-empty-transaction");
     exchange.abort();
     exchange.finish("after-replacement");
-    const auto actual = semanticConnections(graph);
+    const auto actual = ::wolvrix::lib::transform::semanticConnections(graph);
     require(exchange.finished() && tree.nodeIds() == std::vector<SemanticId>{source} &&
             graph.semanticNodeAnchors(source) == std::vector<ValueId>{input} &&
             actual.complete && actual.connections.empty(),
             "deleted fallback reader leaked into the next transaction's graph");
-    writeSemanticSnapshot(graph, output / "actual", "", "after-replacement");
+    ::wolvrix::lib::transform::writeSemanticSnapshot(graph, output / "actual", "", "after-replacement");
     const auto inventoryBody = [](const std::filesystem::path& path) {
         std::ifstream input(path);
         require(input.good(), "missing deleted-fallback inventory");
@@ -2133,15 +2135,15 @@ void testPublicExchangeLivenessCommitFailure() {
     auto& graph = design.createGraph("LivenessCommitFailure");
     auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", graph.symbol());
     const auto value = graph.createTemporaryValue(1, false);
-    const auto constant = graph.createTemporaryOperation(OperationKind::kConstant);
+    const auto constant = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
     graph.setAttr(constant, "constValue", std::string("0"));
     graph.addResult(constant, value);
     graph.bindOutputPort("output", value);
     const auto node = graph.addSemanticNode({0, tree.root(), "output", {constant}, {value}});
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = output;
     options.pass = "dead-code-elim";
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     exchange.begin("dead-code-elim", "force-native-evidence-write-failure");
     exchange.livenessRoot({SemanticLivenessRootKind::OutputPort, value.index, value.generation});
     graph.renameSemanticNode(node, "renamed-output");
@@ -2171,17 +2173,17 @@ void testPublicBoundaryAmbiguity() {
     auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", "Ambiguous");
     const auto shared = graph.createTemporaryValue(1, false);
     const auto result = graph.createTemporaryValue(1, false);
-    const auto op = graph.createTemporaryOperation(OperationKind::kNot);
+    const auto op = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     graph.addOperand(op, shared); graph.addResult(op, result);
     const auto first = graph.addSemanticNode({0, tree.root(), "a", {}, {shared}});
     const auto second = graph.addSemanticNode({0, tree.root(), "b", {}, {shared}});
     const auto sink = graph.addSemanticNode({0, tree.root(), "out", {op}, {result}});
-    auto snapshot = semanticConnections(graph, {&sink, 1});
+    auto snapshot = ::wolvrix::lib::transform::semanticConnections(graph, {&sink, 1});
     require(!snapshot.complete && snapshot.connections.size() == 1 && !snapshot.connections.front().resolved() &&
             snapshot.connections.front().candidates == std::vector<SemanticId>{first, second},
             "shared anchor fabricated a resolved source");
     graph.addSemanticBoundaryUse({first, sink, shared, op, 0, "data"});
-    snapshot = semanticConnections(graph, {&sink, 1});
+    snapshot = ::wolvrix::lib::transform::semanticConnections(graph, {&sink, 1});
     require(snapshot.complete && snapshot.connections.size() == 1 && snapshot.connections.front().source == first,
             "exact native use evidence did not disambiguate shared anchor");
 }
@@ -2192,20 +2194,20 @@ void testPublicSelfBoundary() {
     auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", "SelfBoundary");
     const auto input = graph.createTemporaryValue(8, false);
     const auto value = graph.createTemporaryValue(8, false);
-    const auto producer = graph.createTemporaryOperation(OperationKind::kAssign);
+    const auto producer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
     graph.addOperand(producer, input); graph.addResult(producer, value);
-    const auto writer = graph.createTemporaryOperation(OperationKind::kRegisterWritePort);
+    const auto writer = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::registerWritePort);
     graph.addOperand(writer, value);
     const auto source = graph.addSemanticNode({0, tree.root(), "input", {}, {input}});
     const auto target = graph.addSemanticNode({0, tree.root(), "state$NEXT", {producer, writer}, {value}});
     graph.addSemanticBoundaryUse({source, target, input, producer, 0, "data"});
-    auto snapshot = semanticConnections(graph, {&target, 1});
+    auto snapshot = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
     require(snapshot.complete && snapshot.connections.size() == 1 &&
             snapshot.connections.front().source == source && snapshot.connections.front().target == target,
             "writer consuming its own implementation anchor fabricated a self dependency");
     // A true source-language self reference has exact native use evidence.
     graph.addSemanticBoundaryUse({target, target, value, writer, 0, "data"});
-    snapshot = semanticConnections(graph, {&target, 1});
+    snapshot = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
     require(snapshot.complete && snapshot.connections.size() == 2 &&
             std::any_of(snapshot.connections.begin(), snapshot.connections.end(), [&](const auto& edge) {
                 return edge.source == target && edge.target == target && edge.kind == "dependency";
@@ -2221,9 +2223,9 @@ void testPublicNestedReadBoundary() {
     const auto input = graph.createTemporaryValue(8, false);
     const auto selected = graph.createTemporaryValue(8, false);
     const auto result = graph.createTemporaryValue(8, false);
-    const auto read = graph.createTemporaryOperation(OperationKind::kRegisterReadArrayPort);
+    const auto read = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::registerReadArrayPort);
     graph.addOperand(read, index); graph.addResult(read, selected);
-    const auto combine = graph.createTemporaryOperation(OperationKind::kXor);
+    const auto combine = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitXor);
     graph.addOperand(combine, selected); graph.addOperand(combine, input); graph.addResult(combine, result);
     const auto current = graph.addSemanticNode({0, tree.root(), "state", {}, {state}});
     const auto indexNode = graph.addSemanticNode({0, tree.root(), "index", {}, {index}});
@@ -2231,7 +2233,7 @@ void testPublicNestedReadBoundary() {
     const auto target = graph.addSemanticNode({0, tree.root(), "out", {read, combine}, {result}});
     graph.addSemanticBoundaryUse({current, target, selected, read, std::numeric_limits<uint32_t>::max(), "data"});
     graph.addSemanticBoundaryUse({source, target, input, combine, 1, "data"});
-    const auto snapshot = semanticConnections(graph, {&target, 1});
+    const auto snapshot = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
     require(snapshot.complete && snapshot.connections.size() == 3 &&
             std::any_of(snapshot.connections.begin(), snapshot.connections.end(), [&](const auto& edge) {
                 return edge.source == current && edge.target == target;
@@ -2241,7 +2243,7 @@ void testPublicNestedReadBoundary() {
             }), "nested state-read lost its actual index dependency");
     // An exact consumer use takes priority over producer-level provenance.
     graph.addSemanticBoundaryUse({source, target, selected, combine, 0, "data"});
-    const auto exact = semanticConnections(graph, {&target, 1});
+    const auto exact = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
     require(exact.complete && exact.connections.size() == 1 && exact.connections.front().source == source,
             "producer-read provenance overrode the exact native consumer reference");
 }
@@ -2258,12 +2260,12 @@ void testPublicExternalBoundary() {
     graph.addSemanticNode({0, tree.root(), "b", {}, {secondInput}});
     const auto firstOutput = graph.createTemporaryValue(1, false);
     const auto secondOutput = graph.createTemporaryValue(1, false);
-    const auto external = graph.createTemporaryOperation(OperationKind::kBlackbox);
+    const auto external = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::blackbox);
     graph.addOperand(external, firstInput); graph.addOperand(external, secondInput);
     graph.addResult(external, firstOutput); graph.addResult(external, secondOutput);
     graph.addSemanticNode({0, tree.root(), "x", {external}, {firstOutput}});
     graph.addSemanticNode({0, tree.root(), "y", {external}, {secondOutput}});
-    const auto snapshot = semanticConnections(graph);
+    const auto snapshot = ::wolvrix::lib::transform::semanticConnections(graph);
     require(!snapshot.complete && snapshot.connections.size() == 2 &&
             !snapshot.kindComplete.at("external_binding"), "unresolved external boundary was declared complete");
     for (const auto& connection : snapshot.connections)
@@ -2275,10 +2277,10 @@ void testPublicExternalBoundary() {
     const auto unowned = missing.createTemporaryValue(1, false);
     const auto result = missing.createTemporaryValue(1, false);
     missing.bindInputPort("input", unowned);
-    const auto op = missing.createTemporaryOperation(OperationKind::kNot);
+    const auto op = missing.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     missing.addOperand(op, unowned); missing.addResult(op, result);
     missing.addSemanticNode({0, missingTree.root(), "out", {op}, {result}});
-    const auto incomplete = semanticConnections(missing);
+    const auto incomplete = ::wolvrix::lib::transform::semanticConnections(missing);
     require(!incomplete.complete && incomplete.connections.size() == 1 &&
             !incomplete.connections.front().resolved() &&
             incomplete.connections.front().reason == "missing-native-input-boundary",
@@ -2295,7 +2297,7 @@ void testNativeBoundaryLifecycle() {
     const auto input = graph.createTemporaryValue(8, false);
     const auto extra = graph.createTemporaryValue(8, false);
     const auto output = graph.createTemporaryValue(8, false);
-    const auto op = graph.createTemporaryOperation(OperationKind::kNot);
+    const auto op = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     graph.addOperand(op, input); graph.addResult(op, output);
     graph.setValueSemanticIds(input, {&source, 1});
     attach(graph, op, output, target);
@@ -2361,7 +2363,7 @@ void testNativeBoundaryIndexHighFanoutRemoval() {
         const auto suffix = std::to_string(i);
         const auto target = tree.addNode(tree.root(), "target" + suffix);
         const auto value = graph.createTemporaryValue(1, false);
-        const auto operation = graph.createTemporaryOperation(OperationKind::kNot);
+        const auto operation = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::bitNot);
         graph.addSemanticBoundaryUse({source, target, value, operation, 0, "data"});
         targets.push_back(target);
         values.push_back(value);
@@ -2392,17 +2394,17 @@ void testPublicLivenessBinarySpoolLifecycle() {
     auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", "LivenessSpool");
     const auto input = graph.createTemporaryValue(1, false);
     const auto result = graph.createTemporaryValue(1, false);
-    const auto assign = graph.createTemporaryOperation(OperationKind::kAssign);
+    const auto assign = graph.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
     graph.addOperand(assign, input);
     graph.addResult(assign, result);
     graph.bindInputPort("in", input);
     graph.bindOutputPort("out", result);
     const auto source = graph.addSemanticNode({0, tree.root(), "source", {}, {input}});
     const auto target = graph.addSemanticNode({0, tree.root(), "target", {assign}, {}});
-    SemanticExchangeOptions options;
+    ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = output;
     options.pass = "dead-code-elim";
-    SemanticNodeExchange exchange(graph, options);
+    ::wolvrix::lib::transform::SemanticNodeExchange exchange(graph, options);
     SemanticBinding binding;
     binding.semantic = source;
     binding.sourceWidth = 0;

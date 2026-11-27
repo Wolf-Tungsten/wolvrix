@@ -6,12 +6,12 @@
 namespace wolvrix::lib::transform
 {
 
-    class MemoryInitCheckPass : public Pass
+    class MemoryInitCheckPass : public core::Pass
     {
     public:
         MemoryInitCheckPass();
 
-        PassResult run() override;
+        core::PassResult run() override;
     };
 
 } // namespace wolvrix::lib::transform

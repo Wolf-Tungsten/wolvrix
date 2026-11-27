@@ -1,18 +1,22 @@
-// originModules attribution: flatten stamping (incl. top ops and synthetic
-// assigns), CSE signature exclusion + merge union, const pool dedup union.
-#include "core/grh.hpp"
+// SemanticTree attribution through flattening and origin attributes through
+// CSE and constant pooling.
+#include "core/wolvrix.hpp"
+#include "core/detail/rewrite_provenance.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "transform/const_fold.hpp"
 #include "transform/hier_flatten.hpp"
 #include "transform/redundant_elim.hpp"
 
 #include <algorithm>
+#include <array>
 #include <iostream>
 #include <optional>
 #include <string>
 #include <vector>
 
 using namespace wolvrix::lib::transform;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -23,10 +27,10 @@ int fail(const std::string &message)
     return 1;
 }
 
-std::vector<std::string> originsOf(const wolvrix::lib::grh::Graph &graph,
-                                   wolvrix::lib::grh::OperationId op)
+std::vector<std::string> originsOf(const wolvrix::lib::core::Graph &graph,
+                                   wolvrix::lib::core::OperationId op)
 {
-    return getOriginModules(graph, op).value_or(std::vector<std::string>{});
+    return ::wolvrix::lib::core::detail::getOriginModules(graph, op).value_or(std::vector<std::string>{});
 }
 
 bool hasOrigin(const std::vector<std::string> &origins, std::string_view module)
@@ -48,35 +52,42 @@ std::string joinOrigins(const std::vector<std::string> &origins)
     return out;
 }
 
-void addLeafLogic(wolvrix::lib::grh::Graph &child, wolvrix::lib::grh::ValueId in,
-                  wolvrix::lib::grh::ValueId out)
+void addLeafLogic(wolvrix::lib::core::Graph &child, wolvrix::lib::core::ValueId in,
+                  wolvrix::lib::core::ValueId out)
 {
     // Constants are pooled/deduped by const-fold; distinct literals force
     // separate constant ops so the constant-op count stays predictable.
-    const auto constOne = child.createOperation(wolvrix::lib::grh::OperationKind::kConstant,
+    const auto constOne = child.createOperation(::wolvrix::lib::dialect::grh::op::constant,
                                                 child.makeInternalOpSym());
     const auto constOneVal = child.createValue(child.makeInternalValSym(), 8, false);
     child.addResult(constOne, constOneVal);
     child.setAttr(constOne, "constValue", std::string("8'd1"));
 
-    const auto add = child.createOperation(wolvrix::lib::grh::OperationKind::kAdd,
+    const auto add = child.createOperation(::wolvrix::lib::dialect::grh::op::add,
                                            child.makeInternalOpSym());
     child.addOperand(add, in);
     child.addOperand(add, constOneVal);
     const auto sum = child.createValue(child.makeInternalValSym(), 8, false);
     child.addResult(add, sum);
 
-    const auto assign = child.createOperation(wolvrix::lib::grh::OperationKind::kAssign,
+    const auto assign = child.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                               child.makeInternalOpSym());
     child.addOperand(assign, sum);
     child.addResult(assign, out);
+
+    auto& tree = child.getOrCreateSemanticTree("fixture", "top", child.symbol());
+    const auto outputNode = tree.addNode(tree.root(), "out");
+    child.setOpSemanticIds(constOne, std::array{outputNode});
+    child.setOpSemanticIds(add, std::array{outputNode});
+    child.setOpSemanticIds(assign, std::array{outputNode});
+    child.setValueSemanticIds(out, std::array{outputNode});
 }
 
 // child: in -> add(+1) -> out; top: glue invert into two child instances.
-void buildTwoInstanceDesign(wolvrix::lib::grh::Design &design)
+void buildTwoInstanceDesign(wolvrix::lib::core::Design &design)
 {
-    wolvrix::lib::grh::Graph &child = design.createGraph("child");
-    wolvrix::lib::grh::Graph &top = design.createGraph("top");
+    wolvrix::lib::core::Graph &child = design.createGraph("child");
+    wolvrix::lib::core::Graph &top = design.createGraph("top");
     design.markAsTop("top");
 
     const auto childIn = child.createValue(child.internSymbol("in"), 8, false);
@@ -95,38 +106,44 @@ void buildTwoInstanceDesign(wolvrix::lib::grh::Design &design)
     top.bindOutputPort("tout1", topOut1);
     top.bindOutputPort("tout2", topOut2);
 
-    const auto invOp = top.createOperation(wolvrix::lib::grh::OperationKind::kNot,
+    const auto invOp = top.createOperation(::wolvrix::lib::dialect::grh::op::bitNot,
                                            top.makeInternalOpSym());
     top.addOperand(invOp, topIn);
     top.addResult(invOp, inv);
 
-    const auto instA = top.createOperation(wolvrix::lib::grh::OperationKind::kInstance,
+    const auto instA = top.createOperation(::wolvrix::lib::dialect::grh::op::instance,
                                            top.internSymbol("_op_a"));
     top.addOperand(instA, inv);
     top.addResult(instA, link1);
     top.setAttr(instA, "moduleName", std::string("child"));
     top.setAttr(instA, "instanceName", std::string("u_a"));
 
-    const auto instB = top.createOperation(wolvrix::lib::grh::OperationKind::kInstance,
+    const auto instB = top.createOperation(::wolvrix::lib::dialect::grh::op::instance,
                                            top.internSymbol("_op_b"));
     top.addOperand(instB, inv);
     top.addResult(instB, link2);
     top.setAttr(instB, "moduleName", std::string("child"));
     top.setAttr(instB, "instanceName", std::string("u_b"));
 
-    const auto drive1 = top.createOperation(wolvrix::lib::grh::OperationKind::kAssign,
+    const auto drive1 = top.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                             top.makeInternalOpSym());
     top.addOperand(drive1, link1);
     top.addResult(drive1, topOut1);
-    const auto drive2 = top.createOperation(wolvrix::lib::grh::OperationKind::kAssign,
+    const auto drive2 = top.createOperation(::wolvrix::lib::dialect::grh::op::assign,
                                             top.makeInternalOpSym());
     top.addOperand(drive2, link2);
     top.addResult(drive2, topOut2);
+
+    auto& tree = top.getOrCreateSemanticTree("fixture", "top", top.symbol());
+    const auto glue = tree.addNode(tree.root(), "glue");
+    top.setOpSemanticIds(invOp, std::array{glue});
+    top.setOpSemanticIds(drive1, std::array{glue});
+    top.setOpSemanticIds(drive2, std::array{glue});
 }
 
-int testFlattenStamping()
+int testFlattenProvenance()
 {
-    wolvrix::lib::grh::Design design;
+    wolvrix::lib::core::Design design;
     buildTwoInstanceDesign(design);
 
     PassManager manager;
@@ -141,52 +158,38 @@ int testFlattenStamping()
     {
         return fail("expected a single graph after flatten");
     }
-    wolvrix::lib::grh::Graph &top = *design.findGraph("top");
+    wolvrix::lib::core::Graph &top = *design.findGraph("top");
 
-    std::size_t topOps = 0;
-    std::size_t uaOps = 0;
-    std::size_t ubOps = 0;
-    for (const auto opId : top.operations())
+    const auto* tree = top.semanticTree();
+    if (!tree || !tree->isFlat() || !top.validateSemanticTree().empty() ||
+        tree->size() != 3 || top.operations().size() != 9)
     {
-        if (!opId.valid())
-        {
-            continue;
-        }
-        const std::vector<std::string> origins = originsOf(top, opId);
-        if (origins.empty())
-        {
-            return fail("op missing originModules after flatten");
-        }
-        for (const std::string &origin : origins)
-        {
-            if (origin == "top")
-            {
-                ++topOps;
-            }
-            else if (origin == "u_a")
-            {
-                ++uaOps;
-            }
-            else if (origin == "u_b")
-            {
-                ++ubOps;
-            }
-            else
-            {
-                return fail("unexpected origin entry: " + origin);
-            }
-        }
+        return fail("flatten lost the source semantic partitions");
     }
-    // Two pre-existing top assigns + the glue invert.
-    if (topOps != 3)
+    for (const std::string_view name : {"glue", "u_a.out", "u_b.out"})
     {
-        return fail("expected 3 top-stamped ops, got " + std::to_string(topOps));
-    }
-    // child has 3 ops (const/add/assign) cloned per instance.
-    if (uaOps != 3 || ubOps != 3)
-    {
-        return fail("expected 3 ops per instance, got u_a=" + std::to_string(uaOps) +
-                    " u_b=" + std::to_string(ubOps));
+        const auto node = tree->findNode(tree->root(), name);
+        if (!node)
+        {
+            return fail("flatten lost source node " + std::string(name));
+        }
+        const auto members = top.semanticNodeOperations(node);
+        if (members.size() != 3)
+        {
+            return fail("unexpected operation count for source node " + std::string(name));
+        }
+        for (const auto op : members)
+        {
+            const auto ids = top.opSemanticIds(op);
+            if (ids.size() != 1 || ids.front() != node)
+                return fail("flatten shared unrelated source partitions");
+        }
+        if (name != "glue")
+        {
+            const auto anchors = top.semanticNodeAnchors(node);
+            if (anchors.size() != 1 || top.findValue(name == "u_a.out" ? "u_a$out" : "u_b$out") != anchors.front())
+                return fail("flatten lost the output value of " + std::string(name));
+        }
     }
     return 0;
 }
@@ -195,8 +198,8 @@ int testFlattenStamping()
 // origins, plus a duplicate constant pair for the pool union check.
 int testCseUnionAndPool()
 {
-    wolvrix::lib::grh::Design design;
-    wolvrix::lib::grh::Graph &graph = design.createGraph("top");
+    wolvrix::lib::core::Design design;
+    wolvrix::lib::core::Graph &graph = design.createGraph("top");
     design.markAsTop("top");
 
     const auto in = graph.createValue(graph.internSymbol("in"), 8, false);
@@ -204,42 +207,42 @@ int testCseUnionAndPool()
     graph.bindInputPort("in", in);
     graph.bindOutputPort("out", out);
 
-    const auto constA = graph.createOperation(wolvrix::lib::grh::OperationKind::kConstant,
+    const auto constA = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant,
                                               graph.makeInternalOpSym());
     const auto constValA = graph.createValue(graph.makeInternalValSym(), 8, false);
     graph.addResult(constA, constValA);
     graph.setAttr(constA, "constValue", std::string("8'd1"));
-    graph.setAttr(constA, std::string(kOriginModulesKey), std::vector<std::string>{"u_a"});
+    graph.setAttr(constA, std::string(::wolvrix::lib::core::detail::kOriginModulesKey), std::vector<std::string>{"u_a"});
 
-    const auto constB = graph.createOperation(wolvrix::lib::grh::OperationKind::kConstant,
+    const auto constB = graph.createOperation(::wolvrix::lib::dialect::grh::op::constant,
                                               graph.makeInternalOpSym());
     const auto constValB = graph.createValue(graph.makeInternalValSym(), 8, false);
     graph.addResult(constB, constValB);
     graph.setAttr(constB, "constValue", std::string("8'd1"));
-    graph.setAttr(constB, std::string(kOriginModulesKey), std::vector<std::string>{"u_b"});
+    graph.setAttr(constB, std::string(::wolvrix::lib::core::detail::kOriginModulesKey), std::vector<std::string>{"u_b"});
 
-    const auto addA = graph.createOperation(wolvrix::lib::grh::OperationKind::kAdd,
+    const auto addA = graph.createOperation(::wolvrix::lib::dialect::grh::op::add,
                                             graph.makeInternalOpSym());
     graph.addOperand(addA, in);
     graph.addOperand(addA, constValA);
     const auto sumA = graph.createValue(graph.makeInternalValSym(), 8, false);
     graph.addResult(addA, sumA);
-    graph.setAttr(addA, std::string(kOriginModulesKey), std::vector<std::string>{"u_a"});
+    graph.setAttr(addA, std::string(::wolvrix::lib::core::detail::kOriginModulesKey), std::vector<std::string>{"u_a"});
 
-    const auto addB = graph.createOperation(wolvrix::lib::grh::OperationKind::kAdd,
+    const auto addB = graph.createOperation(::wolvrix::lib::dialect::grh::op::add,
                                             graph.makeInternalOpSym());
     graph.addOperand(addB, in);
     graph.addOperand(addB, constValB);
     const auto sumB = graph.createValue(graph.makeInternalValSym(), 8, false);
     graph.addResult(addB, sumB);
-    graph.setAttr(addB, std::string(kOriginModulesKey), std::vector<std::string>{"u_b"});
+    graph.setAttr(addB, std::string(::wolvrix::lib::core::detail::kOriginModulesKey), std::vector<std::string>{"u_b"});
 
-    const auto sink = graph.createOperation(wolvrix::lib::grh::OperationKind::kAdd,
+    const auto sink = graph.createOperation(::wolvrix::lib::dialect::grh::op::add,
                                             graph.makeInternalOpSym());
     graph.addOperand(sink, sumA);
     graph.addOperand(sink, sumB);
     graph.addResult(sink, out);
-    graph.setAttr(sink, std::string(kOriginModulesKey), std::vector<std::string>{"top"});
+    graph.setAttr(sink, std::string(::wolvrix::lib::core::detail::kOriginModulesKey), std::vector<std::string>{"top"});
 
     auto opCount = [&]() {
         std::size_t count = 0;
@@ -285,11 +288,11 @@ int testCseUnionAndPool()
         {
             continue;
         }
-        if (graph.opKind(opId) == wolvrix::lib::grh::OperationKind::kConstant)
+        if (graph.opKind(opId) == ::wolvrix::lib::dialect::grh::op::constant)
         {
             constOrigins = originsOf(graph, opId);
         }
-        else if (graph.opKind(opId) == wolvrix::lib::grh::OperationKind::kAdd &&
+        else if (graph.opKind(opId) == ::wolvrix::lib::dialect::grh::op::add &&
                  opId != sink)
         {
             addOrigins = originsOf(graph, opId);
@@ -314,7 +317,7 @@ int testCseUnionAndPool()
 
 int main()
 {
-    if (const int rc = testFlattenStamping())
+    if (const int rc = testFlattenProvenance())
     {
         return rc;
     }

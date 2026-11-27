@@ -5,7 +5,7 @@
 namespace wolvrix::lib::transform
 {
 
-    class RedundantElimPass : public Pass
+    class RedundantElimPass : public core::Pass
     {
     public:
         struct Stats
@@ -18,7 +18,7 @@ namespace wolvrix::lib::transform
         };
 
         RedundantElimPass();
-        PassResult run() override;
+        core::PassResult run() override;
 
         const Stats& stats() const noexcept { return stats_; }
 

@@ -17,12 +17,12 @@ namespace wolvrix::app::pybind
 {
 
     PyObject *makeActionResult(bool success,
-                               const std::vector<wolvrix::lib::diag::Diagnostic> &messages,
+                               const std::vector<wolvrix::lib::core::Diagnostic> &messages,
                                const slang::SourceManager *sourceManager);
     PyObject *makeIngestActionResult(const wolvrix::lib::ingest::IngestResult &result);
     PyObject *makePassActionResult(bool success,
                                    bool changed,
-                                   const std::vector<wolvrix::lib::diag::Diagnostic> &messages,
+                                   const std::vector<wolvrix::lib::core::Diagnostic> &messages,
                                    const slang::SourceManager *sourceManager);
 
 } // namespace wolvrix::app::pybind

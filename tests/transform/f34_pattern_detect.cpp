@@ -1,4 +1,6 @@
-#include "core/semantic_exchange.hpp"
+#include "transform/pass_factory.hpp"
+#include "transform/semantic_exchange.hpp"
+#include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "grhsim_oracle.hpp"
 
@@ -9,7 +11,7 @@
 #include <stdexcept>
 
 namespace {
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 namespace transform = wolvrix::lib::transform;
 
 void require(bool value, const char* message)
@@ -48,14 +50,14 @@ struct Fixture {
 
     ValueId constant(int32_t width, const char* literal)
     {
-        const auto result = op(OperationKind::kConstant, width, {});
+        const auto result = op(::wolvrix::lib::dialect::grh::op::constant, width, {});
         graph.setAttr(graph.valueDef(result), "constValue", std::string(literal));
         return result;
     }
 
     ValueId slice(ValueId source, int64_t low, int64_t high)
     {
-        const auto result = op(OperationKind::kSliceStatic, high - low + 1, {source});
+        const auto result = op(::wolvrix::lib::dialect::grh::op::sliceStatic, high - low + 1, {source});
         graph.setAttr(graph.valueDef(result), "sliceStart", low);
         graph.setAttr(graph.valueDef(result), "sliceEnd", high);
         return result;
@@ -91,10 +93,10 @@ struct Fixture {
         std::string error;
         auto pass = transform::makePass(name, arguments, error);
         require(bool(pass), error.c_str());
-        transform::PassManager manager;
+        ::wolvrix::lib::core::PassManager manager;
         manager.options().keepDeclaredSymbols = false;
         manager.addPass(std::move(pass));
-        transform::PassDiagnostics diagnostics;
+        ::wolvrix::lib::core::PassDiagnostics diagnostics;
         const auto result = manager.run(design, diagnostics);
         if (!result.success)
             for (const auto& message : diagnostics.messages()) std::cerr << message.message << '\n';
@@ -121,11 +123,11 @@ void concatEquality()
     Fixture f;
     const auto high = f.input("high", 2, true), low = f.input("low", 3);
     const auto highNode = f.own("high", high), lowNode = f.own("low", low);
-    const auto concat = f.op(OperationKind::kConcat, 5, {high, low});
+    const auto concat = f.op(::wolvrix::lib::dialect::grh::op::concat, 5, {high, low});
     const auto concatNode = f.own("concat", concat);
     const auto constant = f.constant(5, "5'h0d");
     const auto constantNode = f.own("constant", constant);
-    const auto match = f.op(OperationKind::kEq, 1, {concat, constant});
+    const auto match = f.op(::wolvrix::lib::dialect::grh::op::eq, 1, {concat, constant});
     const auto matchNode = f.own("match", match);
     const auto concatOp = f.graph.valueDef(concat), matchOp = f.graph.valueDef(match);
     f.graph.addSemanticBoundaryUse({highNode, concatNode, high, concatOp, 0, "data"});
@@ -138,10 +140,10 @@ void concatEquality()
     const auto binding = f.graph.semanticBindingsForNode(matchNode);
 
     {
-        SemanticExchangeOptions options;
+        ::wolvrix::lib::transform::SemanticExchangeOptions options;
         options.directory = WOLVRIX_F34_TEST_ARTIFACT_DIR;
         options.pass = "pattern-detect";
-        SemanticNodeExchange trace(f.graph, options);
+        ::wolvrix::lib::transform::SemanticNodeExchange trace(f.graph, options);
         f.pass("pattern-detect");
         trace.finish("post-pattern-detect");
         std::ifstream journal(options.directory / "evolution.tsv");
@@ -149,7 +151,7 @@ void concatEquality()
         require(contents.find("pattern_concat_equality") != std::string::npos,
                 "PatternDetect did not record its CAT operand changes");
     }
-    require(f.graph.opKind(matchOp) == OperationKind::kAnd && f.graph.valueDef(match) == matchOp &&
+    require(f.graph.opKind(matchOp) == ::wolvrix::lib::dialect::grh::op::bitAnd && f.graph.valueDef(match) == matchOp &&
         f.graph.outputPortValue("match") == match && f.graph.semanticBindingsForNode(matchNode) == binding,
         "CAT comparison did not preserve its result and binding");
     require(f.graph.semanticNodeAnchors(matchNode) == std::vector{match}, "synthesized values became source anchors");
@@ -158,7 +160,7 @@ void concatEquality()
         const auto comparison = f.graph.valueDef(comparisons[i]);
         const auto args = f.graph.opOperands(comparison);
         const auto literal = f.graph.valueDef(args[1]);
-        require(f.graph.opKind(comparison) == OperationKind::kEq && args[0] == (i ? low : high) &&
+        require(f.graph.opKind(comparison) == ::wolvrix::lib::dialect::grh::op::eq && args[0] == (i ? low : high) &&
             f.hasReference(i ? lowNode : highNode, matchNode, args[0], comparison, 0),
             "CAT comparison lost field-specific source slot");
         require(f.graph.opSemanticIds(comparison).size() == 1 && f.graph.opSemanticIds(comparison).front() == matchNode &&
@@ -173,7 +175,7 @@ void concatEquality()
     require(!f.live(concatOp) && !f.tree.contains(concatNode) && !f.tree.contains(constantNode) &&
         f.graph.semanticBindingsForNode(concatNode).empty() && f.graph.semanticBindingsForNode(constantNode).empty(),
         "DCE did not reclaim the replaced CAT members and endpoints");
-    require(semanticConnections(f.graph).complete, "DCE lost the live dependencies");
+    require(::wolvrix::lib::transform::semanticConnections(f.graph).complete, "DCE lost the live dependencies");
     grhsim_test::Oracle oracle(f.graph);
     for (uint64_t highBits = 0; highBits < 4; ++highBits)
         for (uint64_t lowBits = 0; lowBits < 8; ++lowBits) {
@@ -188,17 +190,17 @@ void oneHot()
     Fixture f;
     const auto amount = f.input("amount", 3);
     const auto amountNode = f.own("amount", amount);
-    const auto shift = f.op(OperationKind::kShl, 6, {f.constant(6, "6'h1"), amount});
+    const auto shift = f.op(::wolvrix::lib::dialect::grh::op::shl, 6, {f.constant(6, "6'h1"), amount});
     const auto shiftNode = f.own("shift", shift);
     const auto shiftOp = f.graph.valueDef(shift);
     f.graph.addSemanticBoundaryUse({amountNode, shiftNode, amount, shiftOp, 1, "data"});
-    const auto shiftCopy = f.op(OperationKind::kAssign, 6, {shift});
+    const auto shiftCopy = f.op(::wolvrix::lib::dialect::grh::op::assign, 6, {shift});
     const auto shiftCopyNode = f.own("shiftCopy", shiftCopy);
     const auto truncated = f.slice(shiftCopy, 0, 3);
     const auto truncNode = f.own("truncated", truncated);
-    const auto truncCopy = f.op(OperationKind::kAssign, 4, {truncated});
+    const auto truncCopy = f.op(::wolvrix::lib::dialect::grh::op::assign, 4, {truncated});
     const auto truncCopyNode = f.own("truncCopy", truncCopy);
-    const auto hit = f.slice(f.op(OperationKind::kAssign, 4, {truncCopy}), 2, 2);
+    const auto hit = f.slice(f.op(::wolvrix::lib::dialect::grh::op::assign, 4, {truncCopy}), 2, 2);
     const auto hitNode = f.own("hit", hit);
     const auto hitOp = f.graph.valueDef(hit);
     const auto hitInput = f.graph.opOperands(hitOp)[0];
@@ -211,7 +213,7 @@ void oneHot()
     f.graph.bindOutputPort("wide", wide);
     const auto retainedBit = f.slice(shiftCopy, 2, 2);
     const auto retainedWide = f.slice(shiftCopy, 4, 5);
-    const auto combined = f.op(OperationKind::kConcat, 3, {retainedBit, retainedWide});
+    const auto combined = f.op(::wolvrix::lib::dialect::grh::op::concat, 3, {retainedBit, retainedWide});
     const auto combinedNode = f.own("combined", combined);
     const auto retainedBitOp = f.graph.valueDef(retainedBit);
     f.graph.addOpSemanticIds(retainedBitOp, std::span(&combinedNode, 1));
@@ -220,23 +222,23 @@ void oneHot()
     f.graph.bindOutputPort("combined", combined);
 
     const auto narrowAmount = f.input("narrowAmount", 2);
-    const auto narrowShift = f.op(OperationKind::kShl, 6, {f.constant(6, "6'h1"), narrowAmount});
+    const auto narrowShift = f.op(::wolvrix::lib::dialect::grh::op::shl, 6, {f.constant(6, "6'h1"), narrowAmount});
     const auto impossible = f.slice(narrowShift, 4, 4);
     f.graph.bindOutputPort("impossible", impossible);
 
     f.pass("pattern-detect");
-    require(f.graph.opKind(hitOp) == OperationKind::kSliceStatic, "default semantics changed a four-state shift");
+    require(f.graph.opKind(hitOp) == ::wolvrix::lib::dialect::grh::op::sliceStatic, "default semantics changed a four-state shift");
     f.pass("pattern-detect", true);
-    require(f.graph.opKind(hitOp) == OperationKind::kEq && f.graph.opOperands(hitOp)[0] == amount &&
+    require(f.graph.opKind(hitOp) == ::wolvrix::lib::dialect::grh::op::eq && f.graph.opOperands(hitOp)[0] == amount &&
         f.hasReference(amountNode, hitNode, amount, hitOp, 0), "one-hot comparison lost its shift amount source");
     require(f.graph.semanticBoundaryUsesForOperation(hitOp).size() == 1 &&
-        f.graph.opKind(f.graph.valueDef(impossible)) == OperationKind::kSliceStatic,
+        f.graph.opKind(f.graph.valueDef(impossible)) == ::wolvrix::lib::dialect::grh::op::sliceStatic,
         "one-hot comparison used an index that cannot be represented");
     const auto hitBoundaries = f.graph.semanticBoundaryUsesForNode(hitNode);
     const auto combinedBoundaries = f.graph.semanticBoundaryUsesForNode(combinedNode);
     require(std::ranges::find(hitBoundaries, oldHitBoundary) == hitBoundaries.end(),
         "one-hot comparison kept the obsolete implicit boundary");
-    require(f.graph.opKind(retainedBitOp) == OperationKind::kEq &&
+    require(f.graph.opKind(retainedBitOp) == ::wolvrix::lib::dialect::grh::op::eq &&
         std::ranges::find(combinedBoundaries, survivingBoundary) != combinedBoundaries.end(),
         "one-hot comparison lost an implicit boundary still used by another operand");
     f.pass("dead-code-elim");

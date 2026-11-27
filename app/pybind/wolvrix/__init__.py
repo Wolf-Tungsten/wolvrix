@@ -274,7 +274,7 @@ class Session:
         if keep_declared_symbols is None:
             keep_declared_symbols = canonical_name not in {
                 "dead-code-elim", "split-static-array", "expr-opt", "used-bits", "split-nodes",
-                "constant-analysis", "alias-analysis", "pattern-detect", "common-expr", "comm-expr"
+                "constant-analysis", "alias-analysis", "pattern-detect", "common-expr"
             }
         stage_events = {} if stage_event_fd is None else {
             "stage_event_fd": stage_event_fd,
@@ -552,8 +552,6 @@ def _run_pass_batch(
     if len({id(member._capsule) for member in members}) != len(members):
         raise ValueError("F33 batch native sessions must be distinct")
     canonical_name, pass_args = _compile_run_pass(name, [], named_args)
-    if canonical_name == "comm-expr":
-        canonical_name = "common-expr"
     expected = {
         "constant-analysis": ("constant-analysis#0",),
         "alias-analysis": ("alias-analysis#0",),
@@ -647,8 +645,6 @@ def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tupl
 
 
 _GRHSIM_PASS_OPTIONS = {
-    # Canonical F24 names. Legacy spellings remain below for replaying older
-    # checkpoints and clients.
     "grhsim-dialect-translate": ("top", "logic_domain"),
     "split-event-and-output": ("top",),
     "split-nonsink-and-sink": ("top", "mem_min_bytes"),
@@ -656,9 +652,6 @@ _GRHSIM_PASS_OPTIONS = {
                            "semantic_nodes", "clone_shared", "clone_max_fanout", "max_clones", "clone_lossy_compare",
                            "firrtl_nodes", "cost_model", "report"),
     "partition-sink": ("top", "enable_guard_min_size"),
-    "comm-expr": ("top",),
-    "common-expr": ("top",),
-    "grh-to-grhsim": ("top", "logic_domain"),
     "expr-opt": ("top", "semantics"),
     "used-bits": ("top", "semantics"),
     "split-nodes": ("top", "semantics"),
@@ -666,12 +659,6 @@ _GRHSIM_PASS_OPTIONS = {
     "alias-analysis": ("top", "trace_alias_migrations", "trace_input_sha256"),
     "pattern-detect": ("top", "semantics"),
     "common-expr": ("top",),
-    "grhsim-split-event-and-output": ("top",),
-    "grhsim-split-nonsink-and-sink": ("top", "mem_min_bytes"),
-    "grhsim-partition-nonsink": ("top", "max_supernode_nodes", "segment_penalty",
-                                "semantic_nodes", "clone_shared", "clone_max_fanout", "max_clones", "clone_lossy_compare",
-                                "firrtl_nodes", "cost_model", "report"),
-    "grhsim-partition-sink": ("top", "enable_guard_min_size"),
 }
 
 

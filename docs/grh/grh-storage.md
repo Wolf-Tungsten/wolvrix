@@ -1,6 +1,6 @@
 # GRH 的数据结构：列、池与 ID
 
-本文解释 `core/grh.hpp` 中的实际存储结构。下面先用一张小图展开它的内存内容，
+本文解释 `core/wolvrix.hpp` 中的实际存储结构。下面先用一张小图展开它的内存内容，
 再说明追加、删除和 compact 怎样修改这些内容。公开 API 的完整用法见 [grh-api.md](grh-api.md)。
 
 ## 1. 用同一张小图贯穿说明
@@ -139,7 +139,7 @@ alive_            1       1       1       1
 | `srcLoc_` | uint32_t | SrcLoc 池中的编号 |
 | `alive_` | uint8_t | 实体是否仍然存活 |
 
-例如 `kind_ = [kAdd, kAdd]`，`symbol_ = [add0的SymbolId, add1的SymbolId]`。
+例如 `kind_ = [grh.add, grh.add]`，`symbol_ = [add0的SymbolId, add1的SymbolId]`。
 OperationRow 同样只是这些列的引用集合，不拥有另一份 operands、results 或属性。
 
 ### 2.3 PagedColumn：普通平坦列与块导入共享页
@@ -668,7 +668,7 @@ F29 的 Graph Node 编辑接口只有 add/delete/replace。replace 接收实际�
 关系，不删除共享实现 IR。名字冲突、跨 Graph 或失效成员在修改前拒绝；名字
 索引首次编辑才建立，随后增量维护。成员反向索引由 Graph 同步更新。
 
-已退休 Node ID 不复用。JSON v5 的 `nextNodeId` 保存分配高水位，即使删除最大
+已退休 Node ID 不复用。Wolvrix IR JSON 的 `nextNodeId` 保存分配高水位，即使删除最大
 ID 后存储／加载，也不能把该 ID 分给新 Node；旧 v5 无此字段时采用 maxLive+1。
 可选 `SemanticNodeEvolution` 在真实编辑事务中捕获全部受影响 Node，以统一
 add/delete/replace 记录完整前后身份、名字和实际 op/anchor 引用。关闭 trace
@@ -676,7 +676,7 @@ add/delete/replace 记录完整前后身份、名字和实际 op/anchor 引用�
 该重放范围是 Node 库存和成员关系，实际 op/value 载荷重放属于独立 IR trace。
 
 `validateSemanticTree` 校验 Path 拓扑、名字、所有实际成员存活与双向索引一致。
-JSON v5 只保存 Path、Node、显式 ID、名字和实际 op/value 引用，详见
+Wolvrix IR JSON 只保存 Path、Node、显式 ID、名字和实际 op/value 引用，详见
 [GRH JSON 规范](grh-json-spec.md)。旧 `semanticBindings` 不参与新模型生产或写出；
 v4 不能自动转换成实际计算 Node，应从正常 ingest 重新生成。
 当前支持 ingest→xmr-resolve→hier-flatten→comb-loop-elim→split-static-array；
@@ -684,7 +684,7 @@ v4 不能自动转换成实际计算 Node，应从正常 ingest 重新生成。
 
 ### 公共 Node／连接快照与 pass 轨迹
 
-`core/semantic_exchange.hpp` 的 `writeSemanticSnapshot(graph, directory)`
+`transform/semantic_exchange.hpp` 的 `writeSemanticSnapshot(graph, directory)`
 独立输出 `nodes.tsv` 与 `connections.tsv`。它们只描述当前时刻，Node 列为
 `node_id/name_path_json/native_name`，不包含历史版本或内部 op。
 连接从当前实现及原生具名 boundary use 提取；共享 anchor 无法唯一确定 source
@@ -703,7 +703,7 @@ C++ 对应 `writeSemanticSnapshot` 的第五个参数 `span<const SemanticId>`�
 演化。每个请求 ID 都有 `node` 响应，被删身份明确为 `exists:false`。该文件读取当前
 anchors、owned operations、transient `Graph::semanticBindings()`、原生双向/同值
 boundary uses、实际 defs/users/slot、typed attributes 和精确 formal 身份。这里的
-transient bindings 不通过 JSON v5 保存，不能从旧 IR JSON 缺字段推断它们不存在。
+这些 transient bindings 由当前图的变换过程维护。
 
 扩展固定为一跳：请求 Node 的 anchors/owned ops/bindings/边界提供 seed Values，
 读取这些 Value 的全部实际 defs/users；外围 operand/result 仅给基本信息，标明

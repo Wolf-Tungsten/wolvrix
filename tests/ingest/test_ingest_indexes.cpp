@@ -1,4 +1,5 @@
 #include "firrtl_test_fixture.hpp"
+#include "dialect/grh/ops.hpp"
 #include "../../lib/ingest/firrtl/annotations.hpp"
 #include "../../lib/ingest/firrtl/semantic.hpp"
 #include "../../lib/ingest/mixed.hpp"
@@ -57,19 +58,19 @@ void semanticPorts(std::size_t count) {
 
 enum class BadPort { None, Unknown, Duplicate, Type };
 void linkedPorts(std::size_t count, BadPort bad = BadPort::None) {
-    grh::Design design;
+    ::wolvrix::lib::core::Design design;
     auto& child = design.createGraph("child");
     auto& parent = design.createGraph("parent"); design.markAsTop("parent");
-    std::vector<grh::ValueId> values;
+    std::vector<::wolvrix::lib::core::ValueId> values;
     for (std::size_t i = 0; i < count; ++i) {
         const auto name = "p" + std::to_string(i);
-        const auto input = child.createValue(child.internSymbol(name), {grh::ValueType::Logic, 1, false});
+        const auto input = child.createValue(child.internSymbol(name), {::wolvrix::lib::core::ValueType::Logic, 1, false});
         child.bindInputPort(name, input);
-        const auto value = parent.createValue(parent.internSymbol(name), {grh::ValueType::Logic,
+        const auto value = parent.createValue(parent.internSymbol(name), {::wolvrix::lib::core::ValueType::Logic,
             bad == BadPort::Type && i + 1 == count ? 2 : 1, false});
         parent.bindInputPort(name, value); values.push_back(value);
     }
-    const auto instance = parent.createOperation(OperationKind::kInstance);
+    const auto instance = parent.createOperation(::wolvrix::lib::dialect::grh::op::instance);
     parent.setAttr(instance, "moduleName", std::string("child"));
     std::vector<std::string> names;
     for (std::size_t i = count; i > 0; --i) {
@@ -91,11 +92,11 @@ void linkedPorts(std::size_t count, BadPort bad = BadPort::None) {
 }
 
 void localCycleIsCheckedAfterFlatten() {
-    grh::Design design;
+    ::wolvrix::lib::core::Design design;
     auto& graph = design.createGraph("cycle");
     design.markAsTop("cycle");
     const auto value = graph.createValue(graph.internSymbol("feedback"), 1, false);
-    const auto op = graph.createOperation(grh::OperationKind::kNot);
+    const auto op = graph.createOperation(::wolvrix::lib::dialect::grh::op::bitNot);
     graph.addOperand(op, value);
     graph.addResult(op, value);
     require(!graph.localCyclesChecked(), "cycle fixture unexpectedly carried a proof");
@@ -103,12 +104,12 @@ void localCycleIsCheckedAfterFlatten() {
     std::vector<ingest::IngestDiagnostic> linkedDiagnostics;
     require(ingest::verifyLinkedDesign(design, linkedDiagnostics),
         "structural linked verification rejected the graph before post-flatten cycle analysis");
-    tx::PassManager manager;
+    ::wolvrix::lib::core::PassManager manager;
     manager.addPass(std::make_unique<tx::HierFlattenPass>());
     tx::CombLoopElimOptions options;
     options.failOnTrueLoop = true;
     manager.addPass(std::make_unique<tx::CombLoopElimPass>(options));
-    tx::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     const auto result = manager.run(design, diagnostics);
     require(!result.success, "post-flatten analysis accepted a real combinational cycle");
     require(std::any_of(diagnostics.messages().begin(), diagnostics.messages().end(), [](const auto& diagnostic) {
@@ -128,7 +129,7 @@ void moduleAnnotations(std::size_t modules, std::size_t perModule) {
     const auto annotations = fi::detail::parseAnnotations(json);
     auto indexed = fi::indexText("FIRRTL version 6.0.0\ncircuit top :\n  public module top :\n    skip\n", "annotations.fir", "fixture");
     require(indexed.success(), "annotation source index failed");
-    grh::Design design;
+    ::wolvrix::lib::core::Design design;
     for (std::size_t i = 0; i < modules; ++i) {
         const auto name = "m" + std::to_string(i);
         fi::Module module; module.name = name;

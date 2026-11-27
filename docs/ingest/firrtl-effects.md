@@ -7,7 +7,7 @@ executable support.
 
 ## Clocked effects
 
-Effects use ordinary GRH `kSystemTask` operands
+Effects use ordinary GRH `grh.systemTask` operands
 `[condition, argument0, ..., argumentN, clock]`, with
 `eventEdge=["posedge"]`, `procKind="always"` and `hasTiming=true`. Arguments
 sample old state. Source ordering is retained through the existing scheduler.

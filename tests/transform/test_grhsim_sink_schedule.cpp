@@ -1,5 +1,5 @@
 #include "grhsim_partition_fixture.hpp"
-#include "ingest/node_attributes.hpp"
+#include "dialect/grh/ops.hpp"
 
 namespace {
 using namespace partition_test;
@@ -12,28 +12,28 @@ void testOrderedRunsAndSnapshots() {
     const auto q = fixture.state("q", 8), memory = fixture.state("memory", 32, {4});
     const auto peer = fixture.state("peer", 8), extra = fixture.state("extra", 8);
     const auto qValue = fixture.read(q);
-    const auto sum = fixture.compute(OperationKind::kAdd, Fixture::type(8), {qValue, data});
+    const auto sum = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {qValue, data});
     fixture.task("display", {one, sum}); // Keep the shared parameter in nonsink.
-    std::vector<grh::OperationId> writers;
-    writers.push_back(fixture.write(OperationKind::kRegisterWritePort, q, {enable, data, clock0}));
-    writers.push_back(fixture.write(OperationKind::kRegisterWritePort, peer, {enable, sum, clock1}));
-    writers.push_back(fixture.write(OperationKind::kRegisterWritePort, extra, {enable, sum, clock0}));
-    writers.push_back(fixture.write(OperationKind::kRegisterWriteMaskPort, q, {enable, sum, mask, clock1}));
-    writers.push_back(fixture.write(OperationKind::kRegisterWritePort, q, {enable, sum, clock0, clock1}, {"posedge", "negedge"}));
-    writers.push_back(fixture.write(OperationKind::kRegisterFillPort, memory, {enable, data, clock0}));
-    writers.push_back(fixture.write(OperationKind::kRegisterWriteArrayMaskPort, memory, {enable, address, sum, mask, clock1}));
-    writers.push_back(fixture.write(OperationKind::kRegisterWriteArrayPort, memory, {enable, address, qValue, clock0}));
+    std::vector<::wolvrix::lib::core::OperationId> writers;
+    writers.push_back(fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, q, {enable, data, clock0}));
+    writers.push_back(fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, peer, {enable, sum, clock1}));
+    writers.push_back(fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, extra, {enable, sum, clock0}));
+    writers.push_back(fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteMaskPort, q, {enable, sum, mask, clock1}));
+    writers.push_back(fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, q, {enable, sum, clock0, clock1}, {"posedge", "negedge"}));
+    writers.push_back(fixture.write(::wolvrix::lib::dialect::grh::op::registerFillPort, memory, {enable, data, clock0}));
+    writers.push_back(fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort, memory, {enable, address, sum, mask, clock1}));
+    writers.push_back(fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, memory, {enable, address, qValue, clock0}));
     fixture.graph.bindOutputPort("q", qValue); fixture.graph.bindOutputPort("memory", fixture.read(memory));
     fixture.graph.bindOutputPort("peer", fixture.read(peer)); fixture.graph.bindOutputPort("extra", fixture.read(extra));
     fixture.convert(); const auto reference = fixture.design.clone();
-    run(fixture.design, "grhsim-split-event-and-output", fixture.session);
-    run(fixture.design, "grhsim-split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=4"});
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session, {"-max-supernode-nodes=4"});
+    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=4"});
+    run(fixture.design, "partition-nonsink", fixture.session, {"-max-supernode-nodes=4"});
     const auto nonsinkCheckpoint = json(fixture.design);
-    run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=2"});
+    run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=2"});
     auto& graph = fixture.graph;
     const auto& schedule = sim::requireSinkSchedule(&fixture.session, graph);
-    std::vector<grh::OperationId> order;
+    std::vector<::wolvrix::lib::core::OperationId> order;
     for (const auto& run : schedule.generalRuns) order.insert(order.end(), run.orderedWriters.begin(), run.orderedWriters.end());
     require(order == writers, "clock grouping reordered the original writers");
     require(!schedule.largeCommitRuns.empty(), "large commits omitted");
@@ -51,13 +51,13 @@ void testOrderedRunsAndSnapshots() {
     forged = schedule; std::swap(forged.generalRuns[0], forged.generalRuns[1]);
     require(!sim::verifySinkSchedule(graph, forged).empty(), "reordered schedule passed verification");
     const auto final = json(fixture.design);
-    const auto stamp = tx::DesignStamp::capture(graph);
-    run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=2"});
+    const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(graph);
+    run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=2"});
     require(stamp.matches(graph) && final == json(fixture.design), "schedule rebuild mutated graph");
-    require(!run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=3"}, false), "changed config accepted without restart");
+    require(!run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=3"}, false), "changed config accepted without restart");
     rejects([&] { sim::requireSinkSchedule(&fixture.session, graph); }, "failed reconfiguration retained old complete schedule");
-    auto restarted = grh::Design::fromJsonString(nonsinkCheckpoint);
-    run(restarted, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=3"});
+    auto restarted = ::wolvrix::lib::core::Design::fromJsonString(nonsinkCheckpoint);
+    run(restarted, "partition-sink", fixture.session, {"-enable-guard-min-size=3"});
     require(sim::requireSinkSchedule(&fixture.session, *restarted.findGraph("top")).complete, "prior checkpoint cannot select new sink config");
 }
 
@@ -66,56 +66,56 @@ void testLifecycleAndNegativeContracts() {
     const auto clock = fixture.input("clock"), enable = fixture.input("enable"), data = fixture.input("data", 8);
     const auto unused = fixture.graph.createValue(Fixture::type(8));
     const auto state = fixture.state("q", 8);
-    fixture.write(OperationKind::kRegisterWritePort, state, {enable, data, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {enable, data, clock});
     fixture.graph.bindOutputPort("q", fixture.read(state));
     fixture.convert(); fixture.split(); fixture.partition();
     auto& graph = fixture.graph;
     const auto checkpoint = json(fixture.design);
     const auto initial = sim::requireSinkSchedule(&fixture.session, graph);
     rejects([&] { sim::requireSinkSchedule(nullptr, graph); }, "missing session accepted");
-    tx::SessionStore other;
+    ::wolvrix::lib::core::SessionStore other;
     rejects([&] { sim::requireSinkSchedule(&other, graph); }, "wrong session accepted");
     const auto key = sim::sinkScheduleKey(graph);
-    other[key] = std::make_unique<tx::SessionSlotValue<int>>(7);
+    other[key] = std::make_unique<::wolvrix::lib::core::SessionSlotValue<int>>(7);
     rejects([&] { sim::requireSinkSchedule(&other, graph); }, "wrong slot type accepted");
     auto clone = fixture.design.clone();
     rejects([&] { sim::requireSinkSchedule(&fixture.session, *clone.findGraph("top")); }, "clone reused old instance schedule");
-    const auto sourceStamp = tx::DesignStamp::capture(graph);
-    tx::SessionStore isolated;
+    const auto sourceStamp = ::wolvrix::lib::core::DesignStamp::capture(graph);
+    ::wolvrix::lib::core::SessionStore isolated;
     for (const auto& [name, slot] : fixture.session) isolated.emplace(name, slot->clone());
-    run(clone, "grhsim-partition-sink", isolated);
+    run(clone, "partition-sink", isolated);
     require(sim::requireSinkSchedule(&isolated, *clone.findGraph("top")).complete && sourceStamp.matches(graph) &&
         checkpoint == json(fixture.design), "isolated dry run changed the source graph/session");
     require(sim::requireSinkSchedule(&fixture.session, graph).complete, "dry run invalidated source schedule");
     graph.eraseValue(unused); graph.freeze();
     require(!sim::verifySinkSchedule(graph, initial).empty(), "freeze reused remapped schedule IDs");
-    run(fixture.design, "grhsim-partition-sink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session);
     auto refreshed = sim::requireSinkSchedule(&fixture.session, graph);
     const auto writer = refreshed.generalRuns[0].orderedWriters[0];
     const auto savedOwner = owner(graph, writer);
     graph.setOpSymbol(writer, graph.internSymbol("renamed_writer"));
     rejects([&] { sim::requireSinkSchedule(&fixture.session, graph); }, "rename did not invalidate schedule");
-    run(fixture.design, "grhsim-partition-sink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session);
     require(owner(graph, writer) == savedOwner, "rename changed stable partition identity");
-    grh::ValueId live;
+    ::wolvrix::lib::core::ValueId live;
     for (const auto& port : graph.inputPorts()) if (port.name == "data") live = port.value;
     const auto released = graph.valueSymbol(live);
     graph.setValueSymbol(live, graph.internSymbol("renamed_data"));
     const auto replacement = graph.createValue(Fixture::type(8));
     graph.setValueSymbol(replacement, released);
     rejects([&] { sim::requireSinkSchedule(&fixture.session, graph); }, "symbol transfer reused resolved schedule");
-    run(fixture.design, "grhsim-partition-sink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session);
     require(owner(graph, writer) == savedOwner, "symbol transfer changed partition identity");
     graph.eraseAttr(writer, sim::kPartition);
-    require(!run(fixture.design, "grhsim-partition-sink", fixture.session, {}, false), "partly attributed graph accepted");
+    require(!run(fixture.design, "partition-sink", fixture.session, {}, false), "partly attributed graph accepted");
     rejects([&] { sim::requireSinkSchedule(&fixture.session, graph); }, "failed partition left a consumable schedule");
     graph.setAttr(writer, sim::kPartition, savedOwner);
-    run(fixture.design, "grhsim-partition-sink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session);
     fixture.session.clear();
-    run(fixture.design, "grhsim-partition-sink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session);
     require(sim::requireSinkSchedule(&fixture.session, graph).complete, "cleared scratchpad could not be rebuilt");
-    auto restored = grh::Design::fromJsonString(checkpoint);
-    run(restored, "grhsim-partition-sink", fixture.session);
+    auto restored = ::wolvrix::lib::core::Design::fromJsonString(checkpoint);
+    run(restored, "partition-sink", fixture.session);
     auto& restoredGraph = *restored.findGraph("top");
     require(sim::requireSinkSchedule(&fixture.session, restoredGraph).stamp.instance != initial.stamp.instance, "load kept old graph identity");
     const auto restoredSchedule = sim::requireSinkSchedule(&fixture.session, restoredGraph);
@@ -131,22 +131,22 @@ void testMultidimensionalSamplingAndLatch() {
     const auto i = fixture.input("i", 2), j = fixture.input("j", 3), data = fixture.input("data", 8);
     const auto memory = fixture.state("memory", 64, {2, 4});
     const auto latch = fixture.state("latch", 8);
-    fixture.graph.setOpKind(latch, OperationKind::kLatch);
-    const auto partial = fixture.compute(OperationKind::kReplicate, Fixture::type(32), {data});
+    fixture.graph.setOpKind(latch, ::wolvrix::lib::dialect::grh::op::latch);
+    const auto partial = fixture.compute(::wolvrix::lib::dialect::grh::op::replicate, Fixture::type(32), {data});
     fixture.graph.setAttr(fixture.graph.valueDef(partial), "rep", int64_t{4});
     const auto mask = fixture.constant(8, "8'h5a");
-    fixture.write(OperationKind::kRegisterFillPort, memory, {enable, data, clock});
-    fixture.write(OperationKind::kRegisterWriteArrayPort, memory, {enable, i, partial, clock});
-    fixture.write(OperationKind::kRegisterWriteArrayMaskPort, memory, {enable, i, j, data, mask, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerFillPort, memory, {enable, data, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayPort, memory, {enable, i, partial, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort, memory, {enable, i, j, data, mask, clock});
     const auto read = fixture.read(memory, {i, j});
-    fixture.write(OperationKind::kLatchWritePort, latch, {enable, read, mask});
+    fixture.write(::wolvrix::lib::dialect::grh::op::latchWritePort, latch, {enable, read, mask});
     fixture.graph.bindOutputPort("memory", fixture.read(memory));
     fixture.graph.bindOutputPort("latch", fixture.read(latch));
     fixture.graph.bindOutputPort("read", read);
     fixture.convert();
     const auto reference = fixture.design.clone();
-    run(fixture.design, "grhsim-split-event-and-output", fixture.session);
-    run(fixture.design, "grhsim-split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=8"});
+    run(fixture.design, "split-event-and-output", fixture.session);
+    run(fixture.design, "split-nonsink-and-sink", fixture.session, {"-mem-min-bytes=8"});
     fixture.partition();
     const auto& schedule = sim::requireSinkSchedule(&fixture.session, fixture.graph);
     require(std::any_of(schedule.sinkGroups.begin(), schedule.sinkGroups.end(), [](const auto& group) { return !group.fire; }),
@@ -164,25 +164,25 @@ void testForgedGroupsAndEffectDependencies() {
     const auto one = fixture.constant(1, "1'h1");
     const auto q = fixture.state("q", 8), peer = fixture.state("peer", 8);
     const auto task = fixture.task("display", {one, data});
-    const auto sample = fixture.compute(OperationKind::kSystemFunction, Fixture::type(32), {});
+    const auto sample = fixture.compute(::wolvrix::lib::dialect::grh::op::systemFunction, Fixture::type(32), {});
     fixture.graph.setAttr(fixture.graph.valueDef(sample), "name", std::string("random"));
-    const auto low = fixture.compute(OperationKind::kSliceStatic, Fixture::type(8), {sample});
+    const auto low = fixture.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, Fixture::type(8), {sample});
     fixture.graph.setAttr(fixture.graph.valueDef(low), "sliceStart", int64_t{0});
     fixture.graph.setAttr(fixture.graph.valueDef(low), "sliceEnd", int64_t{7});
-    const auto first = fixture.write(OperationKind::kRegisterWritePort, q, {enable, data, clock});
-    fixture.write(OperationKind::kRegisterWritePort, peer, {enable, low, clock});
-    const auto last = fixture.write(OperationKind::kRegisterWritePort, q, {enable, low, clock});
-    const auto lateProducer = fixture.compute(OperationKind::kNot, Fixture::type(8), {data});
+    const auto first = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, q, {enable, data, clock});
+    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, peer, {enable, low, clock});
+    const auto last = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, q, {enable, low, clock});
+    const auto lateProducer = fixture.compute(::wolvrix::lib::dialect::grh::op::bitNot, Fixture::type(8), {data});
     fixture.graph.replaceOperand(task, 1, lateProducer);
     fixture.convert(); const auto reference = fixture.design.clone(); fixture.split();
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session,
+    run(fixture.design, "partition-nonsink", fixture.session,
         {"-max-supernode-nodes=1", "-clone-shared=0"});
-    run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=2"});
+    run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=2"});
     auto& graph = fixture.graph;
     const auto& schedule = sim::requireSinkSchedule(&fixture.session, graph);
     const auto samplePart = owner(graph, graph.valueDef(sample));
     Owner taskPart;
-    for (const auto op : graph.operations()) if (graph.opKind(op) == sim::kSystemTask) taskPart = owner(graph, op);
+    for (const auto op : graph.operations()) if (graph.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::systemTask) taskPart = owner(graph, op);
     const auto dependencies = sim::requiredNonsinkKeys(schedule, schedule.generalRuns.back());
     const auto taskPosition = std::find(dependencies.begin(), dependencies.end(), taskPart);
     const auto samplePosition = std::find(dependencies.begin(), dependencies.end(), samplePart);
@@ -193,12 +193,12 @@ void testForgedGroupsAndEffectDependencies() {
     const auto checkpoint = json(fixture.design);
     // All operands are ambient or nonsink; only the forged grouping is wrong.
     graph.setAttr(last, sim::kPartition, owner(graph, first));
-    require(!run(fixture.design, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=2"}, false),
+    require(!run(fixture.design, "partition-sink", fixture.session, {"-enable-guard-min-size=2"}, false),
             "group mixing writer priority ranks accepted");
-    auto restored = grh::Design::fromJsonString(checkpoint);
+    auto restored = ::wolvrix::lib::core::Design::fromJsonString(checkpoint);
     auto& restoredGraph = *restored.findGraph("top");
     restoredGraph.setAttr(first, "grhsim.hoistEnable", false);
-    require(!run(restored, "grhsim-partition-sink", fixture.session, {"-enable-guard-min-size=2"}, false),
+    require(!run(restored, "partition-sink", fixture.session, {"-enable-guard-min-size=2"}, false),
             "group mixing local and hoisted guards accepted");
 }
 
@@ -206,14 +206,14 @@ void testExplicitPriority() {
     Fixture fixture;
     const auto clock = fixture.input("clock"), enable = fixture.input("enable");
     const auto q = fixture.state("q", 8);
-    const auto first = fixture.write(OperationKind::kRegisterWritePort, q, {enable, fixture.constant(8, "8'h11"), clock});
-    const auto last = fixture.write(OperationKind::kRegisterWritePort, q, {enable, fixture.constant(8, "8'hee"), clock});
+    const auto first = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, q, {enable, fixture.constant(8, "8'h11"), clock});
+    const auto last = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, q, {enable, fixture.constant(8, "8'hee"), clock});
     fixture.graph.setOpSymbol(first, fixture.graph.internSymbol("z_first"));
     fixture.graph.setOpSymbol(last, fixture.graph.internSymbol("a_last"));
     fixture.graph.setAttr(first, "writerOrder", int64_t{7}); fixture.graph.setAttr(last, "writerOrder", int64_t{3});
     fixture.convert(); const auto reference = fixture.design.clone(); fixture.split(); fixture.partition();
     const auto& schedule = sim::requireSinkSchedule(&fixture.session, fixture.graph);
-    std::vector<grh::OperationId> ordered;
+    std::vector<::wolvrix::lib::core::OperationId> ordered;
     for (const auto& run : schedule.generalRuns)
         ordered.insert(ordered.end(), run.orderedWriters.begin(), run.orderedWriters.end());
     require(ordered == std::vector{last, first},
@@ -225,7 +225,7 @@ void testExplicitPriority() {
     fixture.graph.setOpSymbol(last, fixture.graph.internSymbol("aa_renamed_last"));
     require(owner(fixture.graph, first) == firstOwner && owner(fixture.graph, last) == lastOwner, "writer rename changed partition keys");
     fixture.graph.freeze();
-    run(fixture.design, "grhsim-partition-sink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session);
     const auto& rebuilt = sim::requireSinkSchedule(&fixture.session, fixture.graph);
     compare(reference, fixture.design, {"q"}, {{{"clock", 0}, {"enable", 1}}, {{"clock", 1}}}, "explicit-priority-freeze", &rebuilt);
 }
@@ -235,24 +235,63 @@ void testSharedSinkConeAfterSimplify() {
     const auto clock = fixture.input("clock"), enable = fixture.input("enable");
     const auto q = fixture.state("q", 8);
     const auto a = fixture.constant(8, "8'h11"), b = fixture.constant(8, "8'h22");
-    const auto first = fixture.write(OperationKind::kRegisterWritePort, q, {enable, a, clock});
-    const auto second = fixture.write(OperationKind::kRegisterWritePort, q, {enable, b, clock});
+    const auto first = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, q, {enable, a, clock});
+    const auto second = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, q, {enable, b, clock});
     fixture.graph.bindOutputPort("q", fixture.read(q));
     fixture.convert();
     fixture.graph.setAttr(fixture.graph.valueDef(b), "constValue", std::string("8'h11"));
+    // Model shared work after a broad sink-region rewrite. The two final
+    // writer priorities will require separate copies of this producer.
     const auto reference = fixture.design.clone();
     fixture.split();
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session);
+    auto& graph = fixture.graph;
+    const auto source = graph.valueDef(a);
+    const auto secondProducer = graph.valueDef(b);
+    graph.replaceOperand(second, 2, a);
+    require(graph.eraseOp(secondProducer) && graph.eraseValue(b), "could not prepare shared sink input");
+    auto& tree = graph.getOrCreateSemanticTree("source", "top", "top");
+    const auto producerNode = graph.addSemanticNode({0, tree.root(), "producer", {source}, {a}});
+    for (const auto writer : {first, second}) {
+        const auto name = writer == first ? "first" : "second";
+        const auto writerNode = graph.addSemanticNode({0, tree.root(), name, {writer}, {}});
+        graph.addSemanticBoundaryUse({producerNode, writerNode, a, writer, 2, "data"});
+        ::wolvrix::lib::core::SemanticBinding binding;
+        binding.semantic = writerNode;
+        binding.role = ::wolvrix::lib::core::SemanticBindingRole::RegisterNext;
+        binding.operation = writer;
+        binding.value = a;
+        binding.sourceWidth = 8;
+        graph.addSemanticBinding(std::move(binding));
+    }
+    run(fixture.design, "partition-nonsink", fixture.session);
     require(fixture.graph.opOperands(first)[2] == fixture.graph.opOperands(second)[2],
             "fixture did not exercise CSE sharing within the broad sink region");
-    run(fixture.design, "grhsim-partition-sink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session);
     const auto firstData = fixture.graph.opOperands(first)[2], secondData = fixture.graph.opOperands(second)[2];
     require(firstData != secondData && owner(fixture.graph, fixture.graph.valueDef(firstData)) == owner(fixture.graph, first) &&
             owner(fixture.graph, fixture.graph.valueDef(secondData)) == owner(fixture.graph, second),
             "sink partitioning did not clone shared computation into final groups");
+    for (const auto writer : {first, second}) {
+        const auto payload = graph.opOperands(writer)[2];
+        const auto bindings = graph.semanticBindingsForOperation(writer);
+        const auto boundaries = graph.semanticBoundaryUsesForOperation(writer);
+        require(bindings.size() == 1 && bindings.front().value == payload && boundaries.size() == 1 &&
+                boundaries.front().value == payload && boundaries.front().operandIndex == 2,
+                "writer lost the semantic endpoint or boundary of its sink copy");
+    }
+    require(graph.validateSemanticTree().empty() && graph.validateSemanticBindings().empty(),
+            "sink partitioning invalidated the SemanticTree");
     const auto& schedule = sim::requireSinkSchedule(&fixture.session, fixture.graph);
     compare(reference, fixture.design, {"q"}, {{{"clock", 0}, {"enable", 1}}, {{"clock", 1}},
         {{"clock", 0}}, {{"clock", 1}, {"enable", 0}}}, "sink-cse-clones", &schedule);
+}
+
+void annotateAddChain(::wolvrix::lib::core::Graph& graph) {
+    auto& tree = graph.getOrCreateSemanticTree("test", "top", "top");
+    for (const auto op : graph.operations()) if (graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::add) {
+        const auto name = graph.symbolText(graph.operationSymbol(op));
+        graph.setOpSemanticIds(op, std::array{tree.addNode(tree.root(), name)});
+    }
 }
 
 void testSharedRunDependencyClosure() {
@@ -260,30 +299,25 @@ void testSharedRunDependencyClosure() {
     const auto clock = fixture.input("clock"), enable = fixture.input("enable"), input = fixture.input("input", 8);
     const auto one = fixture.constant(8, "8'd1");
     auto data = input;
-    for (unsigned i = 0; i < 32; ++i) data = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, one});
+    for (unsigned i = 0; i < 32; ++i) data = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, one});
     fixture.task("display", {enable, data}); // Retain the shared chain in General.
     for (unsigned i = 0; i < 128; ++i) {
         const auto state = fixture.state("state" + std::to_string(i), 8);
-        fixture.write(OperationKind::kRegisterWritePort, state, {enable, data, clock});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {enable, data, clock});
     }
-    run(fixture.design, "grh-to-grhsim", fixture.session); fixture.split();
+    run(fixture.design, "grhsim-dialect-translate", fixture.session); fixture.split();
     // Explicit source nodes keep a long Node DAG for transitive prerequisites;
     // an unannotated chain now correctly forms one whole MFFC.
-    for (const auto op : fixture.graph.operations()) if (fixture.graph.opKind(op) == OperationKind::kAdd) {
-        const auto key = wolvrix::lib::ingest::node::key({"test", "top", "top", {},
-            std::string(fixture.graph.symbolText(fixture.graph.operationSymbol(op))), {}});
-        wolvrix::lib::ingest::node::write(fixture.graph, op, {{key}, {}, {key}});
-    }
-    wolvrix::lib::ingest::node::establishPolicy(fixture.graph);
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session,
+    annotateAddChain(fixture.graph);
+    run(fixture.design, "partition-nonsink", fixture.session,
         {"-max-supernode-nodes=8", "-clone-shared=0", "-firrtl-nodes=prefer"});
     std::set<Owner> expected;
     for (const auto op : fixture.graph.operations()) {
         const auto path = owner(fixture.graph, op);
-        if (path.size() == 4 && fixture.graph.opKind(op) == OperationKind::kAdd) expected.insert(path);
+        if (path.size() == 4 && fixture.graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::add) expected.insert(path);
     }
     require(expected.size() > 8, "Shared dependency fixture lost its leaf chain");
-    run(fixture.design, "grhsim-partition-sink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session);
     const auto& schedule = sim::requireSinkSchedule(&fixture.session, fixture.graph);
     require(schedule.generalRuns.size() == 1 && schedule.generalRuns[0].orderedWriters.size() == 128,
             "Independent same-clock writers did not form one ordered run");
@@ -301,28 +335,23 @@ void testInterleavedRunsShareDependencyDag() {
     auto data = input;
     constexpr unsigned depth = 192, writers = 256;
     for (unsigned i = 0; i < depth; ++i)
-        data = fixture.compute(OperationKind::kAdd, Fixture::type(8), {data, one});
+        data = fixture.compute(::wolvrix::lib::dialect::grh::op::add, Fixture::type(8), {data, one});
     fixture.task("display", {enable, data});
     for (unsigned i = 0; i < writers; ++i) {
         const auto state = fixture.state("state" + std::to_string(i), 8);
-        fixture.write(OperationKind::kRegisterWritePort, state, {enable, data, i & 1 ? clock1 : clock0});
+        fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {enable, data, i & 1 ? clock1 : clock0});
     }
     fixture.convert(); fixture.split();
-    for (const auto op : fixture.graph.operations()) if (fixture.graph.opKind(op) == OperationKind::kAdd) {
-        const auto key = wolvrix::lib::ingest::node::key({"test", "top", "top", {},
-            std::string(fixture.graph.symbolText(fixture.graph.operationSymbol(op))), {}});
-        wolvrix::lib::ingest::node::write(fixture.graph, op, {{key}, {}, {key}});
-    }
-    wolvrix::lib::ingest::node::establishPolicy(fixture.graph);
-    run(fixture.design, "grhsim-partition-nonsink", fixture.session,
+    annotateAddChain(fixture.graph);
+    run(fixture.design, "partition-nonsink", fixture.session,
         {"-max-supernode-nodes=8", "-clone-shared=0", "-firrtl-nodes=prefer"});
     std::set<Owner> expected;
     for (const auto op : fixture.graph.operations()) {
         const auto path = owner(fixture.graph, op);
-        if (path.size() == 4 && fixture.graph.opKind(op) == OperationKind::kAdd) expected.insert(path);
+        if (path.size() == 4 && fixture.graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::add) expected.insert(path);
     }
     require(expected.size() == depth, "Interleaved fixture lost its shared ancestor chain");
-    run(fixture.design, "grhsim-partition-sink", fixture.session);
+    run(fixture.design, "partition-sink", fixture.session);
     const auto& schedule = sim::requireSinkSchedule(&fixture.session, fixture.graph);
     require(schedule.generalRuns.size() == writers, "Interleaved clocks did not create repeated writer runs");
     std::size_t roots = 0, expanded = 0;
@@ -362,6 +391,7 @@ int main() {
         testOrderedRunsAndSnapshots(); testLifecycleAndNegativeContracts();
         testMultidimensionalSamplingAndLatch(); testForgedGroupsAndEffectDependencies();
         testExplicitPriority();
+        testSharedSinkConeAfterSimplify();
         testSharedRunDependencyClosure();
         testInterleavedRunsShareDependencyDag();
     }

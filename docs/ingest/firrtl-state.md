@@ -20,7 +20,7 @@ invalid fields in constant aggregate reset values are supported. Invalid data
 retains the selected invalid policy. Synchronous reset data
 can depend on inputs or old state, including the register itself.
 
-Bundle fields become separate named `kRegister` declarations. Vector dimensions
+Bundle fields become separate named `grh.registerDecl` declarations. Vector dimensions
 remain on each leaf's LogicalType, including arrays within Bundle arrays.
 Zero-width and zero-extent leaves are elided. A named state declaration owns its
 source symbol; its whole-state read uses an internal value symbol.
@@ -35,7 +35,7 @@ zero. The graph records `firrtl.initPolicy` independently of `firrtl.invalidPoli
 A regreset's reset value is not its simulation initial value. Invalidation and
 out-of-bounds reads follow invalidPolicy; out-of-bounds writes do nothing.
 Initial GRH values and state retain FourState regardless of either choice.
-The existing `grh-to-grhsim` pass performs its explicit TwoState projection,
+The existing `grhsim-dialect-translate` pass performs its explicit TwoState projection,
 where X becomes zero. These FIRRTL options do not modify SV input behavior.
 
 The XiangShan FIRRTL pipeline runs `remove-singleton-state-axis` after
@@ -61,8 +61,8 @@ when en1 :
   connect table[addr1], table[addr0]
 ```
 
-This produces one `kRegister` with width=256 and shape=[32], plus two
-`kRegisterWriteArrayPort` operations in that order:
+This produces one `grh.registerDecl` with width=256 and shape=[32], plus two
+`grh.registerWriteArrayPort` operations in that order:
 
 | Writer | Operands | Meaning |
 | --- | --- | --- |
@@ -70,9 +70,9 @@ This produces one `kRegister` with width=256 and shape=[32], plus two
 | Second | `[en1 & bound1, addr1, oldRead, clock]` | Write old table[addr0] at addr1 on clock posedge |
 
 Both carry regSymbol=table and eventEdge=[posedge]. A whole write uses
-`kRegisterWritePort [enable,data,clock]`. Indexed reads use
-`kRegisterReadArrayPort [index0,...]`, with regSymbol and a suffix-shaped result;
-whole reads use `kRegisterReadPort []`. Index operands correspond to shape
+`grh.registerWritePort [enable,data,clock]`. Indexed reads use
+`grh.registerReadArrayPort [index0,...]`, with regSymbol and a suffix-shaped result;
+whole reads use `grh.registerReadPort []`. Index operands correspond to shape
 dimensions from outermost to innermost; row-major element zero occupies low bits.
 
 For an indexed writer, operand zero is the effective one-bit enable, followed
@@ -98,7 +98,7 @@ For example, `reg table : UInt<4>[3][2], clock` declares 24 bits with shape
 
 | FIRRTL access | Normalized GRH behavior |
 | --- | --- |
-| `table[i]` | `kRegisterReadArrayPort [i]` returns width 12, shape `[3]`; select invalid if `i >= 2` |
+| `table[i]` | `grh.registerReadArrayPort [i]` returns width 12, shape `[3]`; select invalid if `i >= 2` |
 | `table[i][UInt<2>(2)]` | Read operands `[i,2]` return a scalar width 4; only `i < 2` is checked |
 | `table[i][UInt<2>(3)]` | Scalar width-4 invalid constant, independent of `i` |
 | `connect table[i][UInt<2>(2)], data` | Writer operands `[enable & (i < 2), i, 2, data, clock]` |
@@ -108,7 +108,7 @@ In the writer row, `enable` includes the containing condition and any ordinary
 write reset gate. These direct register writes identify their target region
 through index operands. CHIRRTL mports additionally carry a per-bit memory
 write mask so unwritten portions of the addressed row retain state. The mask is
-consumed by a memory writer such as `kRegisterWriteArrayMaskPort
+consumed by a memory writer such as `grh.registerWriteArrayMaskPort
 [enable,addr,data,bitMask,clock]`: `addr` selects the row, `data` supplies one
 complete row, and each one in the row-width `bitMask` permits that bit to change.
 Ordinary wires and outputs use a local mask only when merging dynamic partial

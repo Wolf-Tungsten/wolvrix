@@ -1,6 +1,8 @@
-#include "core/comb_array_update.hpp"
-#include "core/semantic_exchange.hpp"
-#include "core/state.hpp"
+#include "dialect/grh/comb_array_update.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
+#include "transform/pass_factory.hpp"
+#include "transform/semantic_exchange.hpp"
 #include "core/transform.hpp"
 #include "ingest/firrtl.hpp"
 #include "ingest/node_attributes.hpp"
@@ -20,7 +22,7 @@
 
 namespace {
 using namespace wolvrix::lib;
-using namespace grh;
+using namespace wolvrix::lib::core;
 
 void require(bool condition, const char* message)
 {
@@ -30,6 +32,7 @@ void require(bool condition, const char* message)
 struct Fixture {
     Design design;
     Graph& graph = design.createGraph("Top");
+    ::wolvrix::lib::dialect::grh::WriterOrder writerOrder;
     SemanticTree& tree = graph.getOrCreateSemanticTree("fixture.fir", "Top", "Top");
 
     Fixture() { design.markAsTop("Top"); }
@@ -61,11 +64,11 @@ struct Fixture {
         return node;
     }
 
-    void pass(std::unique_ptr<transform::Pass> pass, bool keepDeclaredSymbols = false) {
-        transform::PassManager manager;
+    void pass(std::unique_ptr<::wolvrix::lib::core::Pass> pass, bool keepDeclaredSymbols = false) {
+        ::wolvrix::lib::core::PassManager manager;
         manager.options().keepDeclaredSymbols = keepDeclaredSymbols;
         manager.addPass(std::move(pass));
-        transform::PassDiagnostics diagnostics;
+        ::wolvrix::lib::core::PassDiagnostics diagnostics;
         const auto result = manager.run(design, diagnostics);
         if (!result.success)
             for (const auto& item : diagnostics.messages()) std::cerr << item.message << '\n';
@@ -83,10 +86,9 @@ void retainedBindings()
     std::array<ValueId, 5> copies;
     std::array<SemanticId, 5> nodes;
     std::array<OperationId, 5> consumers;
-    f.graph.setMetadata("firrtl.nodeSchema", int64_t{2});
     for (std::size_t i = 0; i < copies.size(); ++i) {
         const auto name = "copy" + std::to_string(i);
-        copies[i] = f.compute(OperationKind::kNot, 8, {input});
+        copies[i] = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 8, {input});
         const auto op = f.graph.valueDef(copies[i]);
         nodes[i] = f.own(name, copies[i]);
         const auto origin = ingest::node::key({"fixture", "Top", "Top", {}, name, {}});
@@ -95,7 +97,7 @@ void retainedBindings()
         attrs.origins = {origin};
         attrs.roots = {{origin, 0}};
         ingest::node::write(f.graph, op, std::move(attrs));
-        const auto result = f.compute(OperationKind::kAnd, 8, {gate, copies[i]});
+        const auto result = f.compute(::wolvrix::lib::dialect::grh::op::bitAnd, 8, {gate, copies[i]});
         consumers[i] = f.graph.valueDef(result);
         const auto output = "out" + std::to_string(i);
         const auto consumer = f.own(output, result);
@@ -105,10 +107,10 @@ void retainedBindings()
     const auto representative = f.graph.valueDef(copies[0]);
     const auto before = f.graph.operations().size();
     {
-        SemanticExchangeOptions options;
+        ::wolvrix::lib::transform::SemanticExchangeOptions options;
         options.directory = WOLVRIX_F34_TEST_ARTIFACT_DIR;
         options.pass = "common-expr";
-        SemanticNodeExchange trace(f.graph, options);
+        ::wolvrix::lib::transform::SemanticNodeExchange trace(f.graph, options);
         f.pass(std::make_unique<transform::CommonExprPass>(), true);
         trace.finish("post-common-expr");
         std::ifstream journal(options.directory / "evolution.tsv");
@@ -149,10 +151,9 @@ void namedExpressionRetirement()
     Fixture f;
     const auto index = f.input("index", 9);
     const auto indexNode = f.own("index", index);
-    const auto zero = f.compute(OperationKind::kConstant, 9, {});
+    const auto zero = f.compute(::wolvrix::lib::dialect::grh::op::constant, 9, {});
     f.graph.setAttr(f.graph.valueDef(zero), "constValue", std::string("9'h0"));
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
-    f.graph.setMetadata("firrtl.nodeSchema", int64_t{2});
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
 
     // GSIM allocates sibling SuperNodes by name and visits them in reverse
     // order. The winner here is neither the first nor the last declaration.
@@ -163,9 +164,9 @@ void namedExpressionRetirement()
     std::vector<OperationId> consumers;
     std::vector<SemanticId> outputNodes;
     for (std::size_t i = 0; i < names.size(); ++i) {
-        const auto predicate = f.compute(OperationKind::kEq, 1, {index, zero});
+        const auto predicate = f.compute(::wolvrix::lib::dialect::grh::op::eq, 1, {index, zero});
         const auto predicateOp = f.graph.valueDef(predicate);
-        copies[i] = f.compute(OperationKind::kAssign, 1, {predicate});
+        copies[i] = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {predicate});
         const auto root = f.graph.valueDef(copies[i]);
         nodes[i] = f.own(names[i], copies[i]);
         f.graph.setOpSemanticIds(predicateOp, std::span(&nodes[i], 1));
@@ -179,7 +180,7 @@ void namedExpressionRetirement()
         ingest::node::write(f.graph, root, std::move(attrs));
 
         const auto addConsumer = [&] {
-            const auto result = f.compute(OperationKind::kAssign, 1, {copies[i]});
+            const auto result = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {copies[i]});
             const auto operation = f.graph.valueDef(result);
             const auto output = "out" + std::to_string(consumers.size());
             const auto outputNode = f.own(output, result);
@@ -242,14 +243,14 @@ void namedExpressionRetirement()
 void namedConsumerCount()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto data = f.input("data", 1);
     const auto valid = f.input("valid", 1);
     const auto gate = f.input("gate", 1);
     const auto dataNode = f.own("data", data);
     const auto validNode = f.own("valid", valid);
-    const auto first = f.compute(OperationKind::kAnd, 1, {data, valid});
-    const auto second = f.compute(OperationKind::kAnd, 1, {data, valid});
+    const auto first = f.compute(::wolvrix::lib::dialect::grh::op::bitAnd, 1, {data, valid});
+    const auto second = f.compute(::wolvrix::lib::dialect::grh::op::bitAnd, 1, {data, valid});
     const auto firstNode = f.own("first", first);
     const auto secondNode = f.own("second", second);
     for (const auto node : {firstNode, secondNode}) {
@@ -257,10 +258,10 @@ void namedConsumerCount()
         f.graph.addSemanticBoundaryUse({validNode, node, valid});
     }
 
-    const auto masked = f.compute(OperationKind::kAnd, 1, {first, gate});
-    const auto inverted = f.compute(OperationKind::kNot, 1, {first});
-    const auto left = f.compute(OperationKind::kOr, 1, {masked, inverted});
-    const auto right = f.compute(OperationKind::kAssign, 1, {second});
+    const auto masked = f.compute(::wolvrix::lib::dialect::grh::op::bitAnd, 1, {first, gate});
+    const auto inverted = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 1, {first});
+    const auto left = f.compute(::wolvrix::lib::dialect::grh::op::bitOr, 1, {masked, inverted});
+    const auto right = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {second});
     const auto leftNode = f.own("left", left);
     const auto rightNode = f.own("right", right);
     f.graph.bindOutputPort("left", left);
@@ -301,18 +302,18 @@ void namedConsumerCount()
 void namedTwoAssignmentNodes()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto data = f.input("data", 1);
     const auto dataNode = f.own("data", data);
     std::array<SemanticId, 2> names;
     std::array<ValueId, 2> values;
     for (std::size_t i = 0; i < names.size(); ++i) {
-        values[i] = f.compute(OperationKind::kAssign, 1, {data});
+        values[i] = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {data});
         names[i] = f.own("copy" + std::to_string(i), values[i]);
         const auto assignment = f.graph.valueDef(values[i]);
         f.graph.addSemanticBoundaryUse({dataNode, names[i], data, assignment, 0, "data"});
     }
-    const auto output = f.compute(OperationKind::kXor, 1, {values[0], values[1]});
+    const auto output = f.compute(::wolvrix::lib::dialect::grh::op::bitXor, 1, {values[0], values[1]});
     const auto outputNode = f.own("out", output);
     f.graph.bindOutputPort("out", output);
     const auto consumer = f.graph.valueDef(output);
@@ -347,19 +348,19 @@ void namedTwoAssignmentNodes()
 void sharedAssignmentCanRepresentDuplicate()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto input = f.input("data", 1);
     const auto inputNode = f.own("data", input);
-    const auto shared = f.compute(OperationKind::kAssign, 1, {input});
+    const auto shared = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {input});
     const auto sharedNode = f.own("shared", shared);
-    const auto duplicate = f.compute(OperationKind::kAssign, 1, {input});
+    const auto duplicate = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {input});
     const auto duplicateNode = f.own("duplicate", duplicate);
     const auto sharedOp = f.graph.valueDef(shared);
     const auto duplicateOp = f.graph.valueDef(duplicate);
     f.graph.addSemanticBoundaryUse({inputNode, sharedNode, input, sharedOp, 0, "data"});
     f.graph.addSemanticBoundaryUse({inputNode, duplicateNode, input, duplicateOp, 0, "data"});
 
-    const auto out = f.compute(OperationKind::kAnd, 1, {shared, duplicate});
+    const auto out = f.compute(::wolvrix::lib::dialect::grh::op::bitAnd, 1, {shared, duplicate});
     const auto outNode = f.own("out", out);
     const auto outOp = f.graph.valueDef(out);
     f.graph.addOpSemanticIds(sharedOp, std::span(&outNode, 1));
@@ -390,22 +391,22 @@ void sharedAssignmentWithSamePhysicalInput()
 {
     for (const bool sameInput : {false, true}) {
         Fixture f;
-        f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+        f.graph.setMetadata("firrtl.nodeAnnotations", true);
         const auto input = f.input("data", 1);
         f.own("first_source", input);
         f.own("second_source", input);
 
-        const auto expression = f.compute(OperationKind::kNot, 1, {input});
-        const auto alternate = sameInput ? expression : f.compute(OperationKind::kNot, 1, {input});
-        const auto intermediate = f.compute(OperationKind::kAssign, 1, {alternate});
-        const auto duplicate = f.compute(OperationKind::kAssign, 1, {intermediate});
-        const auto representative = f.compute(OperationKind::kAssign, 1, {expression});
+        const auto expression = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 1, {input});
+        const auto alternate = sameInput ? expression : f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 1, {input});
+        const auto intermediate = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {alternate});
+        const auto duplicate = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {intermediate});
+        const auto representative = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {expression});
         const auto duplicateNode = f.own("duplicate", duplicate);
         const auto representativeNode = f.own("representative", representative);
         const auto duplicateOp = f.graph.valueDef(duplicate);
         const auto representativeOp = f.graph.valueDef(representative);
 
-        const auto out = f.compute(OperationKind::kAnd, 1, {duplicate, representative});
+        const auto out = f.compute(::wolvrix::lib::dialect::grh::op::bitAnd, 1, {duplicate, representative});
         const auto outNode = f.own("out", out);
         const auto outOp = f.graph.valueDef(out);
         f.graph.addOpSemanticIds(duplicateOp, std::span(&outNode, 1));
@@ -441,7 +442,7 @@ void sharedAssignmentWithSamePhysicalInput()
 void sharedMuxRetiresDuplicateLanes()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const std::array selectors{f.input("select", 1), f.input("yes", 1), f.input("no", 1)};
     const std::array inputs{f.own("select", selectors[0]), f.own("yes", selectors[1]),
                             f.own("no", selectors[2])};
@@ -451,14 +452,14 @@ void sharedMuxRetiresDuplicateLanes()
     std::array<OperationId, 5> outputOps;
     for (std::size_t i = 0; i < lanes.size(); ++i) {
         const auto name = std::to_string(i);
-        const auto lane = f.compute(OperationKind::kMux, 1, {selectors[0], selectors[1], selectors[2]});
+        const auto lane = f.compute(::wolvrix::lib::dialect::grh::op::mux, 1, {selectors[0], selectors[1], selectors[2]});
         lanes[i] = f.own("lane" + name, lane);
         laneOps[i] = f.graph.valueDef(lane);
         for (uint32_t input = 0; input < inputs.size(); ++input)
             f.graph.addSemanticBoundaryUse({inputs[input], lanes[i], selectors[input], laneOps[i], input, "data"});
 
         const auto outputGate = f.input("gate" + name, 1);
-        const auto out = f.compute(OperationKind::kMux, 1, {outputGate, lane, selectors[2]});
+        const auto out = f.compute(::wolvrix::lib::dialect::grh::op::mux, 1, {outputGate, lane, selectors[2]});
         outputs[i] = f.own("out" + name, out);
         outputOps[i] = f.graph.valueDef(out);
         f.graph.addOpSemanticIds(laneOps[i], std::span(&outputs[i], 1));
@@ -503,15 +504,15 @@ void sharedMuxRetiresDuplicateLanes()
 void namedCrossInstanceExpressions()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto enable = f.input("enable", 1);
     const auto valid = f.input("valid", 1);
     const auto enableNode = f.own("enable", enable);
     const auto validNode = f.own("valid", valid);
     const auto busy = f.tree.addPath(f.tree.root(), "intBusyTable");
     const auto tags = f.tree.addPath(f.tree.root(), "rcTagTable");
-    const auto duplicate = f.compute(OperationKind::kAnd, 1, {enable, valid});
-    const auto representative = f.compute(OperationKind::kAnd, 1, {enable, valid});
+    const auto duplicate = f.compute(::wolvrix::lib::dialect::grh::op::bitAnd, 1, {enable, valid});
+    const auto representative = f.compute(::wolvrix::lib::dialect::grh::op::bitAnd, 1, {enable, valid});
     const auto duplicateNode = f.own("_tmp_T", duplicate, busy);
     const auto representativeNode = f.own("writeEnable", representative, tags);
     for (const auto node : {duplicateNode, representativeNode}) {
@@ -523,7 +524,7 @@ void namedCrossInstanceExpressions()
         const bool useDuplicate = i < 2;
         const auto value = useDuplicate ? duplicate : representative;
         const auto source = useDuplicate ? duplicateNode : representativeNode;
-        const auto output = f.compute(OperationKind::kAssign, 1, {value});
+        const auto output = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {value});
         consumers[i] = f.graph.valueDef(output);
         const auto name = "out" + std::to_string(i);
         const auto target = f.own(name, output);
@@ -554,18 +555,18 @@ void namedCrossInstanceExpressions()
 void representativeUsesEarlierDependencyOrder()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto input = f.input("input", 1);
     const auto inputNode = f.own("input", input);
-    const auto forwarded = f.compute(OperationKind::kAssign, 1, {input});
+    const auto forwarded = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {input});
     const auto forwardingNode = f.own("aForward", forwarded);
     f.graph.addSemanticBoundaryUse({inputNode, forwardingNode, input, f.graph.valueDef(forwarded), 0, "data"});
 
-    const auto duplicate = f.compute(OperationKind::kNot, 1, {forwarded});
+    const auto duplicate = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 1, {forwarded});
     const auto duplicateNode = f.own("zDuplicate", duplicate);
     const auto duplicateOp = f.graph.valueDef(duplicate);
     f.graph.addSemanticBoundaryUse({forwardingNode, duplicateNode, forwarded, duplicateOp, 0, "data"});
-    const auto representative = f.compute(OperationKind::kNot, 1, {input});
+    const auto representative = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 1, {input});
     const auto representativeNode = f.own("aRepresentative", representative);
     f.graph.addSemanticBoundaryUse({inputNode, representativeNode, input, f.graph.valueDef(representative), 0, "data"});
 
@@ -573,7 +574,7 @@ void representativeUsesEarlierDependencyOrder()
              std::tuple{"one", duplicateNode, duplicate},
              std::tuple{"two", duplicateNode, duplicate},
              std::tuple{"three", representativeNode, representative}}) {
-        const auto result = f.compute(OperationKind::kAssign, 1, {value});
+        const auto result = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {value});
         const auto consumer = f.own(name, result);
         f.graph.addSemanticBoundaryUse({node, consumer, value, f.graph.valueDef(result), 0, "data"});
         f.graph.bindOutputPort(name, result);
@@ -595,7 +596,7 @@ void representativeUsesEarlierDependencyOrder()
 void representativeRetiresDuplicateRegisterDataName()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto data = f.input("data", 1);
     const auto enable = f.input("enable", 1);
     const auto clock = f.input("clock", 1);
@@ -603,36 +604,36 @@ void representativeRetiresDuplicateRegisterDataName()
     const auto enableNode = f.own("enable", enable);
     const auto clockNode = f.own("clock", clock);
 
-    const auto representative = f.compute(OperationKind::kAssign, 1, {data});
+    const auto representative = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {data});
     const auto representativeNode = f.own("aRepresentative", representative);
     const auto representativeOp = f.graph.valueDef(representative);
     f.graph.addSemanticBoundaryUse({dataNode, representativeNode, data, representativeOp, 0, "data"});
 
-    const auto duplicate = f.compute(OperationKind::kAssign, 1, {data});
+    const auto duplicate = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {data});
     const auto duplicateNode = f.own("zRegisterDataAlias", duplicate);
     const auto duplicateOp = f.graph.valueDef(duplicate);
     f.graph.addSemanticBoundaryUse({dataNode, duplicateNode, data, duplicateOp, 0, "data"});
 
-    const auto enableCopy = f.compute(OperationKind::kAssign, 1, {enable});
+    const auto enableCopy = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {enable});
     const auto enableCopyNode = f.own("enableCopy", enableCopy);
-    const auto writeEnable = f.compute(OperationKind::kAssign, 1, {enable});
+    const auto writeEnable = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {enable});
     const auto writeEnableNode = f.own("writeEnable", writeEnable);
     for (const auto [node, value] : {std::pair{enableCopyNode, enableCopy}, std::pair{writeEnableNode, writeEnable}})
         f.graph.addSemanticBoundaryUse({enableNode, node, enable, f.graph.valueDef(value), 0, "data"});
 
-    const auto state = f.graph.createOperation(OperationKind::kRegister, f.graph.internSymbol("state"));
+    const auto state = f.graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, f.graph.internSymbol("state"));
     const LogicalType stateType{ValueType::Logic, 1, false, LogicDomain::TwoState, {}};
-    setStateLogicalType(f.graph, state, stateType);
-    f.graph.setAttr(state, "initValue", std::string("1'b0"));
-    const auto read = f.compute(OperationKind::kRegisterReadPort, 1, {});
+    ::wolvrix::lib::dialect::grh::setStateLogicalType(f.graph, state, stateType);
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(f.graph, state, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "1'b0"}});
+    const auto read = f.compute(::wolvrix::lib::dialect::grh::op::registerReadPort, 1, {});
     const auto readOp = f.graph.valueDef(read);
     f.graph.setAttr(readOp, "regSymbol", std::string("state"));
 
-    const auto writer = f.graph.createOperation(OperationKind::kRegisterWritePort);
+    const auto writer = f.graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort);
     for (const auto value : {writeEnable, duplicate, clock}) f.graph.addOperand(writer, value);
     f.graph.setAttr(writer, "regSymbol", std::string("state"));
     f.graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge"});
-    f.graph.assignWriterOrder(writer, "state");
+    f.writerOrder.assign(f.graph, writer, "state");
     const auto stateNode = f.graph.addSemanticNode(
         {0, f.tree.root(), "state", {state, writer, readOp}, {read}});
     f.graph.bindOutputPort("state", read);
@@ -647,7 +648,7 @@ void representativeRetiresDuplicateRegisterDataName()
     next.sourceWidth = 1;
     f.graph.addSemanticBinding(next);
 
-    const auto output = f.compute(OperationKind::kAssign, 1, {representative});
+    const auto output = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {representative});
     const auto outputNode = f.own("output", output);
     const auto outputOp = f.graph.valueDef(output);
     f.graph.addSemanticBoundaryUse({representativeNode, outputNode, representative, outputOp, 0, "data"});
@@ -697,14 +698,14 @@ void representativeRetiresDuplicateRegisterDataName()
 void equivalentScalarRegisterReads()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto tag = f.input("tag", 8);
     const auto tagNode = f.own("tag", tag);
     const LogicalType type{ValueType::Logic, 8, false, LogicDomain::TwoState, {}};
     const auto addState = [&](const std::string& name, std::string init) {
-        const auto declaration = f.graph.createOperation(OperationKind::kRegister, f.graph.internSymbol(name));
-        setStateLogicalType(f.graph, declaration, type);
-        f.graph.setAttr(declaration, "initValue", std::move(init));
+        const auto declaration = f.graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, f.graph.internSymbol(name));
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(f.graph, declaration, type);
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(f.graph, declaration, {{::wolvrix::lib::dialect::grh::InitKind::Constant, std::move(init)}});
         return f.graph.addSemanticNode({0, f.tree.root(), name, {declaration}, {}});
     };
     const auto state = addState("state", "8'h12");
@@ -715,9 +716,9 @@ void equivalentScalarRegisterReads()
     std::array<OperationId, names.size()> reads;
     for (std::size_t i = 0; i < names.size(); ++i) {
         const bool other = i == 2;
-        const auto read = f.compute(OperationKind::kRegisterReadPort, 8, {});
+        const auto read = f.compute(::wolvrix::lib::dialect::grh::op::registerReadPort, 8, {});
         f.graph.setAttr(f.graph.valueDef(read), "regSymbol", std::string(other ? "otherState" : "state"));
-        const auto predicate = f.compute(OperationKind::kEq, 1, {read, tag});
+        const auto predicate = f.compute(::wolvrix::lib::dialect::grh::op::eq, 1, {read, tag});
         predicates[i] = predicate;
         nodes[i] = f.own(names[i], predicate);
         const auto readOp = f.graph.valueDef(read);
@@ -730,7 +731,7 @@ void equivalentScalarRegisterReads()
         f.graph.addSemanticBoundaryUse({tagNode, nodes[i], tag, op, 1, "data"});
         for (int copy = 0; copy < (i == 1 ? 2 : 1); ++copy) {
             const auto name = std::string(names[i]) + std::to_string(copy);
-            const auto value = f.compute(OperationKind::kAssign, 1, {predicate});
+            const auto value = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {predicate});
             const auto output = f.own(name, value);
             f.graph.addSemanticBoundaryUse({nodes[i], output, predicate, f.graph.valueDef(value), 0, "data"});
             f.graph.bindOutputPort(name, value);
@@ -764,11 +765,11 @@ void equivalentStaticRegisterArrayReads()
     request.firrtl.invalidPolicy = ingest::FirrtlInvalidPolicy::Zero;
     auto ingested = ingest::readSources(request);
     require(ingested.success(), "array-read FIRRTL ingest failed");
-    const auto run = [&](std::unique_ptr<transform::Pass> pass) {
-        transform::PassManager manager;
+    const auto run = [&](std::unique_ptr<::wolvrix::lib::core::Pass> pass) {
+        ::wolvrix::lib::core::PassManager manager;
         manager.options().keepDeclaredSymbols = false;
         manager.addPass(std::move(pass));
-        transform::PassDiagnostics diagnostics;
+        ::wolvrix::lib::core::PassDiagnostics diagnostics;
         const auto result = manager.run(*ingested.design, diagnostics);
         if (!result.success)
             for (const auto& item : diagnostics.messages()) std::cerr << item.message << '\n';
@@ -784,7 +785,7 @@ void equivalentStaticRegisterArrayReads()
         for (const auto* name : matches) {
             const auto node = find(prefix + name);
             require(node && std::ranges::any_of(graph.semanticNodeOperations(node), [&](OperationId op) {
-                return graph.opKind(op) == OperationKind::kRegisterReadArrayPort;
+                return graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort;
             }), "array-read fixture did not retain indexed state under the comparison");
         }
     }
@@ -819,27 +820,27 @@ void equivalentStaticRegisterArrayReads()
 void equivalentDynamicRegisterArrayReads()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto row = f.input("row", 2);
     const auto column = f.input("column", 2);
     const auto rowNode = f.own("row", row);
     const auto columnNode = f.own("column", column);
     const auto addState = [&](const char* name, const char* initializer) {
-        const auto storage = f.graph.createOperation(OperationKind::kRegister, f.graph.internSymbol(name));
-        setStateLogicalType(f.graph, storage, {ValueType::Logic, 32, false, LogicDomain::TwoState, {2, 2}});
-        setStateInitSpec(f.graph, storage, {{InitKind::Constant, initializer}});
+        const auto storage = f.graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, f.graph.internSymbol(name));
+        ::wolvrix::lib::dialect::grh::setStateLogicalType(f.graph, storage, {ValueType::Logic, 32, false, LogicDomain::TwoState, {2, 2}});
+        ::wolvrix::lib::dialect::grh::setStateInitSpec(f.graph, storage, {{::wolvrix::lib::dialect::grh::InitKind::Constant, initializer}});
         return f.graph.addSemanticNode({0, f.tree.root(), name, {storage}, {}});
     };
     const auto state = addState("state", "32'hd1b28546");
     const auto otherState = addState("otherState", "32'h1d2b5864");
     const auto addComparison = [&](const char* name, bool swapped, bool other, int consumers) {
-        const auto first = f.compute(OperationKind::kAssign, 2, {swapped ? column : row});
-        const auto second = f.compute(OperationKind::kAssign, 2, {swapped ? row : column});
-        const auto read = f.compute(OperationKind::kRegisterReadArrayPort, 8, {first, second});
+        const auto first = f.compute(::wolvrix::lib::dialect::grh::op::assign, 2, {swapped ? column : row});
+        const auto second = f.compute(::wolvrix::lib::dialect::grh::op::assign, 2, {swapped ? row : column});
+        const auto read = f.compute(::wolvrix::lib::dialect::grh::op::registerReadArrayPort, 8, {first, second});
         const auto readOp = f.graph.valueDef(read);
         f.graph.setAttr(readOp, "regSymbol", std::string(other ? "otherState" : "state"));
-        const auto view = f.compute(OperationKind::kAssign, 8, {read});
-        const auto value = f.compute(OperationKind::kNot, 8, {view});
+        const auto view = f.compute(::wolvrix::lib::dialect::grh::op::assign, 8, {read});
+        const auto value = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 8, {view});
         const auto node = f.own(name, value);
         for (const auto op : {f.graph.valueDef(first), f.graph.valueDef(second), readOp, f.graph.valueDef(view)})
             f.graph.setOpSemanticIds(op, std::span(&node, 1));
@@ -848,7 +849,7 @@ void equivalentDynamicRegisterArrayReads()
         f.graph.addSemanticBoundaryUse({columnNode, node, column, f.graph.valueDef(swapped ? first : second), 0});
         for (int i = 0; i < consumers; ++i) {
             const auto outputName = std::string(name) + std::to_string(i);
-            const auto result = f.compute(OperationKind::kAssign, 8, {value});
+            const auto result = f.compute(::wolvrix::lib::dialect::grh::op::assign, 8, {value});
             const auto output = f.own(outputName, result);
             f.graph.addSemanticBoundaryUse({node, output, value, f.graph.valueDef(result), 0});
             f.graph.bindOutputPort(outputName, result);
@@ -887,12 +888,12 @@ void equivalentDynamicRegisterArrayReads()
 void representativeRetiresDuplicateRegisterReadIndex()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto selector = f.input("selector", 3);
     const auto selectorNode = f.own("selector", selector);
-    const auto storage = f.graph.createOperation(OperationKind::kRegister, f.graph.internSymbol("state"));
-    setStateLogicalType(f.graph, storage, {ValueType::Logic, 24, false, LogicDomain::TwoState, {3}});
-    setStateInitSpec(f.graph, storage, {{InitKind::Constant, "24'ha76329"}});
+    const auto storage = f.graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, f.graph.internSymbol("state"));
+    ::wolvrix::lib::dialect::grh::setStateLogicalType(f.graph, storage, {ValueType::Logic, 24, false, LogicDomain::TwoState, {3}});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(f.graph, storage, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "24'ha76329"}});
     const auto storageNode = f.graph.addSemanticNode({0, f.tree.root(), "state", {storage}, {}});
 
     std::array<ValueId, 2> indices;
@@ -900,18 +901,18 @@ void representativeRetiresDuplicateRegisterReadIndex()
     std::array<SemanticId, 2> readNodes;
     std::array<OperationId, 2> readOps;
     for (std::size_t i = 0; i < indices.size(); ++i) {
-        const auto slice = f.compute(OperationKind::kSliceStatic, 2, {selector});
+        const auto slice = f.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, 2, {selector});
         const auto sliceOp = f.graph.valueDef(slice);
         f.graph.setAttr(sliceOp, "sliceStart", int64_t{0});
         f.graph.setAttr(sliceOp, "sliceEnd", int64_t{1});
-        const auto index = f.compute(OperationKind::kAssign, 2, {slice});
+        const auto index = f.compute(::wolvrix::lib::dialect::grh::op::assign, 2, {slice});
         indices[i] = index;
         const auto indexNode = f.own(i == 0 ? "aDuplicate" : "zRepresentative", index);
         indexNodes[i] = indexNode;
         f.graph.setOpSemanticIds(sliceOp, std::span(&indexNode, 1));
         f.graph.addSemanticBoundaryUse({selectorNode, indexNode, selector, sliceOp, 0});
 
-        const auto read = f.compute(OperationKind::kRegisterReadArrayPort, 8, {index});
+        const auto read = f.compute(::wolvrix::lib::dialect::grh::op::registerReadArrayPort, 8, {index});
         const auto readOp = f.graph.valueDef(read);
         readOps[i] = readOp;
         f.graph.setAttr(readOp, "regSymbol", std::string("state"));
@@ -966,10 +967,10 @@ void namedArrayBoundariesKeepIndependentRepresentatives()
         std::string error;
         auto pass = transform::makePass(name, arguments, error);
         require(bool(pass), "array boundary pipeline rejected a pass");
-        transform::PassManager manager;
+        ::wolvrix::lib::core::PassManager manager;
         manager.options().keepDeclaredSymbols = false;
         manager.addPass(std::move(pass));
-        transform::PassDiagnostics diagnostics;
+        ::wolvrix::lib::core::PassDiagnostics diagnostics;
         const auto result = manager.run(*ingested.design, diagnostics);
         if (!result.success)
             for (const auto& diagnostic : diagnostics.messages()) std::cerr << diagnostic.message << '\n';
@@ -1001,12 +1002,12 @@ void namedArrayBoundariesKeepIndependentRepresentatives()
 void arrayMembersUseCreationOrderInSourceRanks()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto input = f.input("input", 1);
     const auto inputNode = f.own("input", input);
     constexpr int64_t laneCount = 12;
     const auto packed = f.graph.createValue({ValueType::Logic, laneCount, false, LogicDomain::TwoState, {laneCount}});
-    const auto pack = f.graph.createOperation(OperationKind::kArrayCreate);
+    const auto pack = f.graph.createOperation(::wolvrix::lib::dialect::grh::op::arrayCreate);
     for (int64_t lane = 0; lane < laneCount; ++lane) f.graph.addOperand(pack, input);
     f.graph.addResult(pack, packed);
     const auto arrayNode = f.graph.addSemanticNode({0, f.tree.root(), "lanes", {pack}, {packed}});
@@ -1026,7 +1027,7 @@ void arrayMembersUseCreationOrderInSourceRanks()
 void namedConsumersAfterArrayDependencyCycle()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto data = f.input("data", 1);
     const auto gate = f.input("gate", 1);
     const auto index = f.input("index", 1);
@@ -1034,10 +1035,10 @@ void namedConsumersAfterArrayDependencyCycle()
     const auto gateNode = f.own("gate", gate);
     const auto indexNode = f.own("index", index);
 
-    const auto initial = f.graph.createArray(std::array{data, gate});
-    const auto lane = f.compute(OperationKind::kSliceArray, 1, {initial, index});
+    const auto initial = ::wolvrix::lib::dialect::grh::createArray(f.graph, std::array{data, gate});
+    const auto lane = f.compute(::wolvrix::lib::dialect::grh::op::sliceArray, 1, {initial, index});
     const auto laneNode = f.own("lane", lane);
-    const auto updated = f.graph.createArray(std::array{data, lane});
+    const auto updated = ::wolvrix::lib::dialect::grh::createArray(f.graph, std::array{data, lane});
     const auto updatedOp = f.graph.valueDef(updated);
     // The array's earlier snapshot supplies the lane that feeds its final value.
     const auto arrayNode = f.graph.addSemanticNode(
@@ -1047,7 +1048,7 @@ void namedConsumersAfterArrayDependencyCycle()
     f.graph.addSemanticBoundaryUse({dataNode, arrayNode, data, updatedOp, 0, "data"});
     f.graph.addSemanticBoundaryUse({laneNode, arrayNode, lane, updatedOp, 1, "data"});
 
-    const auto selected = f.compute(OperationKind::kSliceArray, 1, {updated, index});
+    const auto selected = f.compute(::wolvrix::lib::dialect::grh::op::sliceArray, 1, {updated, index});
     const auto selectedNode = f.own("selected", selected);
     const auto selectedOp = f.graph.valueDef(selected);
     f.graph.addSemanticBoundaryUse({arrayNode, selectedNode, updated, selectedOp, 0, "data"});
@@ -1056,13 +1057,13 @@ void namedConsumersAfterArrayDependencyCycle()
     std::array<SemanticId, 2> nodes;
     std::size_t port = 0;
     for (std::size_t i = 0; i < nodes.size(); ++i) {
-        const auto value = f.compute(OperationKind::kXor, 1, {selected, gate});
+        const auto value = f.compute(::wolvrix::lib::dialect::grh::op::bitXor, 1, {selected, gate});
         const auto op = f.graph.valueDef(value);
         nodes[i] = f.own(i == 0 ? "aDuplicate" : "zRepresentative", value);
         f.graph.addSemanticBoundaryUse({selectedNode, nodes[i], selected, op, 0, "data"});
         f.graph.addSemanticBoundaryUse({gateNode, nodes[i], gate, op, 1, "data"});
         for (std::size_t j = 0; j <= i; ++j) {
-            const auto output = f.compute(OperationKind::kAssign, 1, {value});
+            const auto output = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {value});
             const auto name = "out" + std::to_string(port++);
             const auto consumer = f.own(name, output);
             f.graph.bindOutputPort(name, output);
@@ -1071,7 +1072,7 @@ void namedConsumersAfterArrayDependencyCycle()
     }
     f.tree.flatten();
     f.pass(std::make_unique<transform::SplitStaticArrayPass>());
-    const auto connections = semanticConnections(f.graph).connections;
+    const auto connections = ::wolvrix::lib::transform::semanticConnections(f.graph).connections;
     const auto dependsOn = [&](SemanticId target, SemanticId source) {
         return std::ranges::any_of(connections, [&](const auto& edge) {
             return edge.source == source && edge.target == target && edge.kind == "dependency";
@@ -1110,7 +1111,7 @@ void namedConsumersAfterArrayDependencyCycle()
 void namedEquivalentPredecessors()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto data = f.input("data", 1);
     const auto gate = f.input("gate", 1);
     const auto dataNode = f.own("data", data);
@@ -1121,12 +1122,12 @@ void namedEquivalentPredecessors()
     std::array<SemanticId, 2> predecessorNodes, resultNodes;
     std::vector<OperationId> consumers;
     for (std::size_t i = 0; i < resultNodes.size(); ++i) {
-        const auto predecessor = f.compute(OperationKind::kNot, 1, {data});
+        const auto predecessor = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 1, {data});
         predecessorNodes[i] = f.own(predecessorNames[i], predecessor);
         f.graph.addSemanticBoundaryUse({dataNode, predecessorNodes[i], data});
         // Flattened array input wiring adds an unnamed, same-type copy.
-        const auto operand = i == 1 ? f.compute(OperationKind::kAssign, 1, {predecessor}) : predecessor;
-        results[i] = f.compute(OperationKind::kAnd, 1, {operand, gate});
+        const auto operand = i == 1 ? f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {predecessor}) : predecessor;
+        results[i] = f.compute(::wolvrix::lib::dialect::grh::op::bitAnd, 1, {operand, gate});
         resultNodes[i] = f.own(resultNames[i], results[i]);
         const auto operation = f.graph.valueDef(results[i]);
         const auto referenceUser = i == 1 ? f.graph.valueDef(operand) : operation;
@@ -1134,7 +1135,7 @@ void namedEquivalentPredecessors()
         f.graph.addSemanticBoundaryUse({predecessorNodes[i], resultNodes[i], predecessor, referenceUser, 0, "data"});
         f.graph.addSemanticBoundaryUse({gateNode, resultNodes[i], gate, operation, 1, "data"});
         for (std::size_t j = 0; j < 2 - i; ++j) {
-            const auto out = f.compute(OperationKind::kAssign, 1, {results[i]});
+            const auto out = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {results[i]});
             const auto name = "out" + std::to_string(consumers.size());
             const auto target = f.own(name, out);
             f.graph.bindOutputPort(name, out);
@@ -1169,15 +1170,15 @@ void namedEquivalentPredecessors()
 void namedPredecessorsShareUnownedValueWithOwnedBoundaries()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto data = f.input("data", 1);
     const auto gate = f.input("gate", 1);
     const auto dataNode = f.own("data", data);
     const auto gateNode = f.own("gate", gate);
-    const auto shared = f.compute(OperationKind::kNot, 1, {data});
+    const auto shared = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 1, {data});
 
     const auto makeBoundary = [&](const std::string& name) {
-        const auto boundaryValue = f.compute(OperationKind::kAssign, 1, {shared});
+        const auto boundaryValue = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {shared});
         const auto boundaryNode = f.own(name, boundaryValue);
         const auto assignment = f.graph.valueDef(boundaryValue);
         f.graph.setOpSemanticIds(assignment, {});
@@ -1194,14 +1195,14 @@ void namedPredecessorsShareUnownedValueWithOwnedBoundaries()
     std::array<ValueId, resultCount> results;
     std::array<OperationId, resultCount> consumers;
     for (std::size_t index = 0; index < boundaries.size(); ++index) {
-        results[index] = f.compute(OperationKind::kAnd, 1, {shared, gate});
+        results[index] = f.compute(::wolvrix::lib::dialect::grh::op::bitAnd, 1, {shared, gate});
         resultNodes[index] = f.own("result" + std::to_string(index), results[index]);
         const auto operation = f.graph.valueDef(results[index]);
         f.graph.addSemanticBoundaryUse({boundaries[index].first, resultNodes[index], shared,
                                         boundaries[index].second, 0, "data"});
         f.graph.addSemanticBoundaryUse({gateNode, resultNodes[index], gate, operation, 1, "data"});
 
-        const auto output = f.compute(OperationKind::kAssign, 1, {results[index]});
+        const auto output = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {results[index]});
         const auto outputName = "out" + std::to_string(index);
         const auto outputNode = f.own(outputName, output);
         f.graph.bindOutputPort(outputName, output);
@@ -1235,25 +1236,25 @@ void namedPredecessorsShareUnownedValueWithOwnedBoundaries()
 void namedConsumersUseEquivalentInputValues()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto data = f.input("data", 1);
     const auto gate = f.input("gate", 1);
     const auto gateNode = f.own("gate", gate);
-    const auto shared = f.compute(OperationKind::kNot, 1, {data});
+    const auto shared = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 1, {data});
     const auto sourceA = f.own("sourceA", shared);
     const auto sourceB = f.own("sourceB", shared);
     constexpr std::size_t resultCount = 5;
     std::array<SemanticId, resultCount> resultNodes;
     std::array<ValueId, resultCount> results;
     for (std::size_t i = 0; i < resultCount; ++i) {
-        results[i] = f.compute(OperationKind::kAnd, 1, {shared, gate});
+        results[i] = f.compute(::wolvrix::lib::dialect::grh::op::bitAnd, 1, {shared, gate});
         const auto name = "result" + std::to_string(i);
         resultNodes[i] = f.own(name, results[i]);
         const auto operation = f.graph.valueDef(results[i]);
         const auto source = i % 2 == 0 ? sourceA : sourceB;
         f.graph.addSemanticBoundaryUse({source, resultNodes[i], shared, operation, 0, "data"});
         f.graph.addSemanticBoundaryUse({gateNode, resultNodes[i], gate, operation, 1, "data"});
-        const auto output = f.compute(OperationKind::kAssign, 1, {results[i]});
+        const auto output = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {results[i]});
         const auto outputName = "out" + std::to_string(i);
         const auto outputNode = f.own(outputName, output);
         f.graph.bindOutputPort(outputName, output);
@@ -1280,22 +1281,22 @@ void namedConsumersUseEquivalentInputValues()
 void namedSharedConcatPredecessors()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto hi = f.input("hi", 1);
     const auto lo = f.input("lo", 1);
-    const auto packed = f.compute(OperationKind::kConcat, 2, {hi, lo});
-    const auto shared = f.compute(OperationKind::kAssign, 2, {packed});
-    const auto reversed = f.compute(OperationKind::kConcat, 2, {lo, hi});
-    const auto other = f.compute(OperationKind::kAssign, 2, {reversed});
+    const auto packed = f.compute(::wolvrix::lib::dialect::grh::op::concat, 2, {hi, lo});
+    const auto shared = f.compute(::wolvrix::lib::dialect::grh::op::assign, 2, {packed});
+    const auto reversed = f.compute(::wolvrix::lib::dialect::grh::op::concat, 2, {lo, hi});
+    const auto other = f.compute(::wolvrix::lib::dialect::grh::op::assign, 2, {reversed});
     const std::array sources{shared, shared, other};
     std::array<SemanticId, 3> predecessors;
     std::array<SemanticId, 3> results;
     for (std::size_t i = 0; i < sources.size(); ++i) {
         predecessors[i] = f.own("predecessor" + std::to_string(i), sources[i]);
-        const auto value = f.compute(OperationKind::kAssign, 2, {sources[i]});
+        const auto value = f.compute(::wolvrix::lib::dialect::grh::op::assign, 2, {sources[i]});
         results[i] = f.own("result" + std::to_string(i), value);
         f.graph.addSemanticBoundaryUse({predecessors[i], results[i], sources[i], f.graph.valueDef(value), 0, "data"});
-        const auto out = f.compute(OperationKind::kAssign, 2, {value});
+        const auto out = f.compute(::wolvrix::lib::dialect::grh::op::assign, 2, {value});
         const auto name = "out" + std::to_string(i);
         const auto target = f.own(name, out);
         f.graph.bindOutputPort(name, out);
@@ -1322,18 +1323,18 @@ void namedAssignmentsWithSharedIntermediate()
 {
     for (const bool anchored : {false, true}) {
         Fixture f;
-        f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+        f.graph.setMetadata("firrtl.nodeAnnotations", true);
         const auto hi = f.input("hi", 1);
         const auto lo = f.input("lo", 1);
         const auto hiNode = f.own("hi", hi);
         const auto loNode = f.own("lo", lo);
-        const auto packed = f.compute(OperationKind::kConcat, 2, {hi, lo});
+        const auto packed = f.compute(::wolvrix::lib::dialect::grh::op::concat, 2, {hi, lo});
         const auto pack = f.graph.valueDef(packed);
-        const auto inverted = f.compute(OperationKind::kNot, 2, {packed});
+        const auto inverted = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 2, {packed});
         const auto otherOwner = f.graph.addSemanticNode(
             {0, f.tree.root(), "inverted", {f.graph.valueDef(inverted)}, anchored ? std::vector{packed} : std::vector<ValueId>{}});
-        const auto first = f.compute(OperationKind::kAssign, 2, {packed});
-        const auto second = f.compute(OperationKind::kAssign, 2, {packed});
+        const auto first = f.compute(::wolvrix::lib::dialect::grh::op::assign, 2, {packed});
+        const auto second = f.compute(::wolvrix::lib::dialect::grh::op::assign, 2, {packed});
         const auto firstNode = f.own("first", first);
         const auto secondNode = f.own("second", second);
         const std::array owners{otherOwner, firstNode, secondNode};
@@ -1342,8 +1343,8 @@ void namedAssignmentsWithSharedIntermediate()
             f.graph.addSemanticBoundaryUse({hiNode, node, hi});
             f.graph.addSemanticBoundaryUse({loNode, node, lo});
         }
-        const auto left = f.compute(OperationKind::kAssign, 2, {first});
-        const auto right = f.compute(OperationKind::kAssign, 2, {second});
+        const auto left = f.compute(::wolvrix::lib::dialect::grh::op::assign, 2, {first});
+        const auto right = f.compute(::wolvrix::lib::dialect::grh::op::assign, 2, {second});
         const auto leftNode = f.own("left", left);
         const auto rightNode = f.own("right", right);
         const auto leftOp = f.graph.valueDef(left);
@@ -1388,18 +1389,18 @@ void namedAssignmentsWithSharedIntermediate()
 void namedProjectionPredecessors()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto data = f.input("data", 2);
     const auto gate = f.input("gate", 1);
     const auto dataNode = f.own("data", data);
     const auto gateNode = f.own("gate", gate);
-    const auto directCopy = f.compute(OperationKind::kAssign, 1, {gate});
+    const auto directCopy = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {gate});
     const auto directCopyNode = f.own("directCopy", directCopy);
     f.graph.addSemanticBoundaryUse({gateNode, directCopyNode, gate, f.graph.valueDef(directCopy), 0, "data"});
-    const auto directCopyOutput = f.compute(OperationKind::kNot, 1, {directCopy});
+    const auto directCopyOutput = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 1, {directCopy});
     f.graph.bindOutputPort("directCopy", directCopyOutput);
     const auto slice = [&](int64_t bit) {
-        const auto value = f.compute(OperationKind::kSliceStatic, 1, {data});
+        const auto value = f.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, 1, {data});
         const auto op = f.graph.valueDef(value);
         f.graph.setAttr(op, "sliceStart", bit);
         f.graph.setAttr(op, "sliceEnd", bit);
@@ -1420,7 +1421,7 @@ void namedProjectionPredecessors()
 
     const auto namedProjection = [&](const std::string& name, int64_t bit) {
         const auto projected = slice(bit);
-        const auto endpoint = f.compute(OperationKind::kAssign, 1, {projected});
+        const auto endpoint = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {projected});
         const auto node = f.own(name, endpoint);
         const auto operation = f.graph.valueDef(projected);
         f.graph.setOpSemanticIds(operation, std::span(&node, 1));
@@ -1434,20 +1435,20 @@ void namedProjectionPredecessors()
     std::array<OperationId, 3> consumers;
     for (std::size_t i = 0; i < results.size(); ++i) {
         const auto [source, endpoint] = predecessors[i];
-        results[i] = f.compute(OperationKind::kAnd, 1, {endpoint, gate});
+        results[i] = f.compute(::wolvrix::lib::dialect::grh::op::bitAnd, 1, {endpoint, gate});
         resultNodes[i] = f.own("result" + std::to_string(i), results[i]);
         const auto op = f.graph.valueDef(results[i]);
         f.graph.addSemanticBoundaryUse({source, resultNodes[i], endpoint, op, 0, "data"});
         f.graph.addSemanticBoundaryUse({gateNode, resultNodes[i], gate, op, 1, "data"});
         const auto output = "out" + std::to_string(i);
-        const auto out = f.compute(OperationKind::kAssign, 1, {results[i]});
+        const auto out = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {results[i]});
         const auto target = f.own(output, out);
         f.graph.bindOutputPort(output, out);
         const auto user = f.graph.valueDef(out);
         f.graph.addSemanticBoundaryUse({resultNodes[i], target, results[i], user, 0, "data"});
         consumers[i] = user;
         if (i == 0) {
-            const auto extra = f.compute(OperationKind::kAssign, 1, {results[i]});
+            const auto extra = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {results[i]});
             const auto extraNode = f.own("extra", extra);
             f.graph.bindOutputPort("extra", extra);
             f.graph.addSemanticBoundaryUse({resultNodes[i], extraNode, results[i], f.graph.valueDef(extra), 0, "data"});
@@ -1481,7 +1482,7 @@ void namedProjectionPredecessors()
 void splitArrayNormalizesIdentityConcatAnchors()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     std::array<ValueId, 4> lanes;
     std::array<SemanticId, 4> laneNodes;
     for (std::size_t index = 0; index < lanes.size(); ++index) {
@@ -1493,7 +1494,7 @@ void splitArrayNormalizesIdentityConcatAnchors()
     const auto makeNamedConcat = [&](const std::string& name, bool reverse, std::size_t aliasCount) {
         std::array<ValueId, 4> inputs{lanes[3], lanes[2], lanes[1], lanes[0]};
         if (reverse) std::ranges::reverse(inputs);
-        const auto concat = f.graph.createOperation(OperationKind::kConcat);
+        const auto concat = f.graph.createOperation(::wolvrix::lib::dialect::grh::op::concat);
         const auto packed = f.graph.createValue({ValueType::Logic, 4, false, LogicDomain::TwoState, {}});
         for (const auto input : inputs) f.graph.addOperand(concat, input);
         f.graph.addResult(concat, packed);
@@ -1501,7 +1502,7 @@ void splitArrayNormalizesIdentityConcatAnchors()
         std::vector<OperationId> ownedOperations{concat};
         ValueId anchor = packed;
         for (std::size_t index = 0; index < aliasCount; ++index) {
-            anchor = f.compute(OperationKind::kAssign, 4, {anchor});
+            anchor = f.compute(::wolvrix::lib::dialect::grh::op::assign, 4, {anchor});
             ownedOperations.push_back(f.graph.valueDef(anchor));
         }
         const auto node = f.graph.addSemanticNode(
@@ -1515,7 +1516,7 @@ void splitArrayNormalizesIdentityConcatAnchors()
             f.graph.addSemanticBoundaryUse(
                 {laneNodes[index], node, inputs[index], concat, static_cast<uint32_t>(index), "data"});
 
-        const auto output = f.compute(OperationKind::kAssign, 4, {anchor});
+        const auto output = f.compute(::wolvrix::lib::dialect::grh::op::assign, 4, {anchor});
         const auto outputName = name + "Out";
         const auto outputNode = f.own(outputName, output);
         f.graph.bindOutputPort(outputName, output);
@@ -1570,20 +1571,20 @@ void splitArrayNormalizesIdentityConcatAnchors()
 void projectionWrapperCannotShareWithItsConsumer()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto data = f.input("data", 2);
-    const auto consumer = f.graph.createOperation(OperationKind::kAssign);
-    const auto slice = f.compute(OperationKind::kSliceStatic, 1, {data});
+    const auto consumer = f.graph.createOperation(::wolvrix::lib::dialect::grh::op::assign);
+    const auto slice = f.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, 1, {data});
     f.graph.setAttr(f.graph.valueDef(slice), "sliceStart", int64_t{1});
     f.graph.setAttr(f.graph.valueDef(slice), "sliceEnd", int64_t{1});
-    const auto wrapped = f.compute(OperationKind::kAssign, 1, {slice});
+    const auto wrapped = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {slice});
     f.own("wrapped", wrapped);
 
     const auto copy = f.graph.createValue(f.graph.valueLogicalType(wrapped));
     f.graph.addOperand(consumer, wrapped);
     f.graph.addResult(consumer, copy);
     f.own("copy", copy);
-    const auto out = f.compute(OperationKind::kAnd, 1, {wrapped, copy});
+    const auto out = f.compute(::wolvrix::lib::dialect::grh::op::bitAnd, 1, {wrapped, copy});
     f.graph.bindOutputPort("out", out);
 
     f.pass(std::make_unique<transform::CommonExprPass>());
@@ -1597,19 +1598,19 @@ void packedArrayConsumers()
 {
     for (const bool shaped : {false, true}) {
         Fixture f;
-        f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+        f.graph.setMetadata("firrtl.nodeAnnotations", true);
         const auto data = f.input("data", 3);
         const auto dataNode = f.own("data", data);
-        const auto first = f.compute(OperationKind::kNot, 3, {data});
-        const auto second = f.compute(OperationKind::kNot, 3, {data});
+        const auto first = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 3, {data});
+        const auto second = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 3, {data});
         const auto firstNode = f.own("first", first);
         const auto secondNode = f.own("second", second);
         for (const auto node : {firstNode, secondNode})
             f.graph.addSemanticBoundaryUse({dataNode, node, data});
 
-        const auto packed = f.compute(OperationKind::kConcat, 6, {first, first});
+        const auto packed = f.compute(::wolvrix::lib::dialect::grh::op::concat, 6, {first, first});
         const auto pack = f.graph.valueDef(packed);
-        const auto view = f.graph.createOperation(OperationKind::kAssign);
+        const auto view = f.graph.createOperation(::wolvrix::lib::dialect::grh::op::assign);
         const auto lanes = f.graph.createValue({ValueType::Logic, 6, false, LogicDomain::TwoState,
                                                shaped ? std::vector<int64_t>{2} : std::vector<int64_t>{}});
         f.graph.addOperand(view, packed);
@@ -1618,8 +1619,8 @@ void packedArrayConsumers()
         f.graph.setOpSemanticIds(pack, std::span(&lanesNode, 1));
         f.graph.addSemanticBoundaryUse({firstNode, lanesNode, first});
 
-        const auto out = f.compute(OperationKind::kAssign, 6, {lanes});
-        const auto scalar = f.compute(OperationKind::kAssign, 3, {second});
+        const auto out = f.compute(::wolvrix::lib::dialect::grh::op::assign, 6, {lanes});
+        const auto scalar = f.compute(::wolvrix::lib::dialect::grh::op::assign, 3, {second});
         f.graph.addSemanticBoundaryUse({secondNode, f.own("scalar", scalar), second});
         f.graph.bindOutputPort("out", out);
         f.graph.bindOutputPort("scalar", scalar);
@@ -1647,15 +1648,15 @@ void arrayValueIdentity()
     const auto index = f.input("index", 1);
     const auto data = f.input("data", 8);
     const std::array coordinate{index};
-    const std::array writes{CombArrayUpdateEntry{enable, coordinate, data}};
-    const std::array arrays{f.graph.createCombArrayUpdate(base, writes), f.graph.createCombArrayUpdate(base, writes)};
+    const std::array writes{::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{enable, coordinate, data}};
+    const std::array arrays{::wolvrix::lib::dialect::grh::createCombArrayUpdate(f.graph, base, writes), ::wolvrix::lib::dialect::grh::createCombArrayUpdate(f.graph, base, writes)};
     std::array<ValueId, 2> representatives;
     std::array<OperationId, 10> consumers;
     for (std::size_t i = 0; i < consumers.size(); ++i) {
-        const auto read = f.compute(OperationKind::kSliceArray, 8, {arrays[i / 5], index});
+        const auto read = f.compute(::wolvrix::lib::dialect::grh::op::sliceArray, 8, {arrays[i / 5], index});
         f.own("read" + std::to_string(i), read);
         if (i % 5 == 0) representatives[i / 5] = read;
-        const auto out = f.compute(OperationKind::kAssign, 8, {read});
+        const auto out = f.compute(::wolvrix::lib::dialect::grh::op::assign, 8, {read});
         consumers[i] = f.graph.valueDef(out);
         f.graph.bindOutputPort("out" + std::to_string(i), out);
     }
@@ -1677,21 +1678,21 @@ void arrayValueIdentity()
 void equivalentConstantSpellings()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto input = f.input("request", 3);
     const auto inputNode = f.own("request", input);
     constexpr std::array literals{"3'b001", "3'h1", "3'd2"};
     std::array<SemanticId, literals.size()> comparisons;
     for (std::size_t i = 0; i < literals.size(); ++i) {
-        const auto constant = f.compute(OperationKind::kConstant, 3, {});
+        const auto constant = f.compute(::wolvrix::lib::dialect::grh::op::constant, 3, {});
         f.graph.setAttr(f.graph.valueDef(constant), "constValue", std::string(literals[i]));
-        const auto equal = f.compute(OperationKind::kEq, 1, {input, constant});
-        const auto result = f.compute(OperationKind::kAssign, 1, {equal});
+        const auto equal = f.compute(::wolvrix::lib::dialect::grh::op::eq, 1, {input, constant});
+        const auto result = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {equal});
         comparisons[i] = f.own("compare" + std::to_string(i), result);
         f.graph.setOpSemanticIds(f.graph.valueDef(constant), std::span(&comparisons[i], 1));
         f.graph.setOpSemanticIds(f.graph.valueDef(equal), std::span(&comparisons[i], 1));
         f.graph.addSemanticBoundaryUse({inputNode, comparisons[i], input, f.graph.valueDef(equal), 0, "data"});
-        const auto out = f.compute(OperationKind::kAssign, 1, {result});
+        const auto out = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {result});
         const auto name = "out" + std::to_string(i);
         const auto outNode = f.own(name, out);
         f.graph.addSemanticBoundaryUse({comparisons[i], outNode, result, f.graph.valueDef(out), 0, "data"});
@@ -1722,23 +1723,23 @@ void equivalentConstantSpellings()
 void constantForwardingKeepsIndependentSources()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     constexpr std::array literals{"3'b001", "3'h1"};
     std::array<ValueId, literals.size()> aliases;
     std::array<OperationId, literals.size()> outputs;
     for (std::size_t i = 0; i < literals.size(); ++i) {
         const auto suffix = std::to_string(i);
-        const auto constant = f.compute(OperationKind::kConstant, 3, {});
+        const auto constant = f.compute(::wolvrix::lib::dialect::grh::op::constant, 3, {});
         f.graph.setAttr(f.graph.valueDef(constant), "constValue", std::string(literals[i]));
         const auto source = f.own("source" + suffix, constant);
-        aliases[i] = f.compute(OperationKind::kAssign, 3, {constant});
+        aliases[i] = f.compute(::wolvrix::lib::dialect::grh::op::assign, 3, {constant});
         const auto copy = f.graph.valueDef(aliases[i]);
         f.graph.setAttr(copy, "firrtl.constantAssignment", true);
         const auto alias = f.own("copy" + suffix, aliases[i]);
         f.graph.addSemanticBoundaryUse({source, alias, constant, copy, 0, "data"});
         for (const auto* prefix : {"out", "extra"}) {
             const auto name = prefix + suffix;
-            const auto output = f.compute(OperationKind::kAssign, 3, {aliases[i]});
+            const auto output = f.compute(::wolvrix::lib::dialect::grh::op::assign, 3, {aliases[i]});
             const auto operation = f.graph.valueDef(output);
             const auto owner = f.own(name, output);
             f.graph.bindOutputPort(name, output);
@@ -1762,16 +1763,16 @@ void constantForwardingKeepsIndependentSources()
 void equivalentArrayCoordinates()
 {
     Fixture f;
-    f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto array = f.input("array", 16, {2});
     const auto arrayNode = f.own("array", array);
     const auto dynamicIndex = f.input("index", 2);
     const auto indexNode = f.own("index", dynamicIndex);
     const std::array indices{
-        f.compute(OperationKind::kConstant, 1, {}),
-        f.compute(OperationKind::kConstant, 32, {}),
-        f.compute(OperationKind::kConstant, 1, {}),
-        f.compute(OperationKind::kConstant, 2, {}),
+        f.compute(::wolvrix::lib::dialect::grh::op::constant, 1, {}),
+        f.compute(::wolvrix::lib::dialect::grh::op::constant, 32, {}),
+        f.compute(::wolvrix::lib::dialect::grh::op::constant, 1, {}),
+        f.compute(::wolvrix::lib::dialect::grh::op::constant, 2, {}),
         dynamicIndex};
     const std::array literals{"1'b0", "32'b0", "1'b1", "2'b10"};
     for (std::size_t i = 0; i < literals.size(); ++i)
@@ -1779,15 +1780,15 @@ void equivalentArrayCoordinates()
 
     std::array<SemanticId, indices.size()> reads;
     for (std::size_t i = 0; i < indices.size(); ++i) {
-        const auto read = f.compute(OperationKind::kSliceArray, 8, {array, indices[i]});
+        const auto read = f.compute(::wolvrix::lib::dialect::grh::op::sliceArray, 8, {array, indices[i]});
         const auto readOp = f.graph.valueDef(read);
-        const auto result = f.compute(OperationKind::kAssign, 8, {read});
+        const auto result = f.compute(::wolvrix::lib::dialect::grh::op::assign, 8, {read});
         reads[i] = f.own("read" + std::to_string(i), result);
         f.graph.setOpSemanticIds(readOp, std::span(&reads[i], 1));
         f.graph.addSemanticBoundaryUse({arrayNode, reads[i], array, readOp, 0, "data"});
         if (indices[i] == dynamicIndex)
             f.graph.addSemanticBoundaryUse({indexNode, reads[i], dynamicIndex, readOp, 1, "data"});
-        const auto out = f.compute(OperationKind::kAssign, 8, {result});
+        const auto out = f.compute(::wolvrix::lib::dialect::grh::op::assign, 8, {result});
         const auto outName = "out" + std::to_string(i);
         const auto outNode = f.own(outName, out);
         f.graph.addSemanticBoundaryUse({reads[i], outNode, result, f.graph.valueDef(out), 0, "data"});
@@ -1817,22 +1818,22 @@ void namedAssignmentsWithResolvedInputs()
     for (const auto inputKind : {InputKind::Shared, InputKind::Distinct, InputKind::Unresolved,
                                 InputKind::Array, InputKind::ArrayCohort}) {
         Fixture f;
-        f.graph.setMetadata("firrtl.semanticNodePolicy", std::string("leaf-op-members-v1"));
+        f.graph.setMetadata("firrtl.nodeAnnotations", true);
         const bool arrayCohort = inputKind == InputKind::ArrayCohort;
         const bool arrayInput = inputKind == InputKind::Array || arrayCohort;
         const auto input = arrayInput ? f.input("input", 2, {2}) : f.input("input", 1);
         auto firstInput = input;
         auto secondInput = input;
         if (inputKind == InputKind::Distinct) {
-            firstInput = f.compute(OperationKind::kAssign, 1, {input});
-            secondInput = f.compute(OperationKind::kAssign, 1, {input});
+            firstInput = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {input});
+            secondInput = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {input});
             f.own("first_input", firstInput);
             f.own("second_input", secondInput);
         } else if (arrayInput) {
             const auto arrayNode = f.own("input", input);
-            const auto index = f.compute(OperationKind::kConstant, 1, {});
+            const auto index = f.compute(::wolvrix::lib::dialect::grh::op::constant, 1, {});
             f.graph.setAttr(f.graph.valueDef(index), "constValue", std::string("1'b0"));
-            firstInput = f.compute(OperationKind::kSliceArray, 1, {input, index});
+            firstInput = f.compute(::wolvrix::lib::dialect::grh::op::sliceArray, 1, {input, index});
             secondInput = firstInput;
             const auto readNode = f.own("read", firstInput);
             f.graph.addSemanticBoundaryUse({arrayNode, readNode, input, f.graph.valueDef(firstInput), 0, "data"});
@@ -1844,11 +1845,11 @@ void namedAssignmentsWithResolvedInputs()
         std::vector<SemanticId> nodes(arrayCohort ? 5 : 2);
         for (std::size_t i = 0; i < nodes.size(); ++i) {
             const auto data = i == 0 ? firstInput : secondInput;
-            const auto packed = f.compute(OperationKind::kConcat, 2, {data, extra});
-            const auto copy = f.compute(OperationKind::kAssign, 2, {packed});
+            const auto packed = f.compute(::wolvrix::lib::dialect::grh::op::concat, 2, {data, extra});
+            const auto copy = f.compute(::wolvrix::lib::dialect::grh::op::assign, 2, {packed});
             nodes[i] = f.own("expression" + std::to_string(i), copy);
             f.graph.setOpSemanticIds(f.graph.valueDef(packed), std::span(&nodes[i], 1));
-            const auto out = f.compute(OperationKind::kAssign, 2, {copy});
+            const auto out = f.compute(::wolvrix::lib::dialect::grh::op::assign, 2, {copy});
             const auto outName = "out" + std::to_string(i);
             const auto outNode = f.own(outName, out);
             f.graph.addSemanticBoundaryUse({nodes[i], outNode, copy, f.graph.valueDef(out), 0, "data"});
@@ -1885,23 +1886,25 @@ void partitionOwnersAreRejected()
 {
     Fixture f;
     const auto input = f.input("input", 257);
-    const auto first = f.compute(OperationKind::kNot, 257, {input});
-    const auto second = f.compute(OperationKind::kNot, 257, {input});
+    const auto first = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 257, {input});
+    const auto second = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 257, {input});
     const auto firstOp = f.graph.valueDef(first);
     const auto secondOp = f.graph.valueDef(second);
     const auto firstNode = f.own("first", first);
     const auto secondNode = f.own("second", second);
     f.graph.setAttr(firstOp, "grhsim.partition", std::vector<std::string>{"left"});
     f.graph.setAttr(secondOp, "grhsim.partition", std::vector<std::string>{"right"});
-    require(!ingest::node::sameScope(f.graph, firstOp, secondOp), "different execution owners compared equal");
     const auto firstState = f.graph.semanticNodeState(firstNode);
     const auto secondState = f.graph.semanticNodeState(secondNode);
-    const auto stamp = transform::DesignStamp::capture(f.graph);
-    transform::PassManager manager;
+    const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(f.graph);
+    ::wolvrix::lib::core::PassManager manager;
     manager.addPass(std::make_unique<transform::CommonExprPass>());
-    transform::PassDiagnostics diagnostics;
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
     const auto result = manager.run(f.design, diagnostics);
     require(!result.success && stamp.matches(f.graph), "CSE accepted or mutated a partitioned graph");
+    require(diagnostics.hasError() && diagnostics.messages().size() == 1 &&
+            diagnostics.messages().front().message.find("requires unpartitioned GRH input") != std::string::npos,
+            "CSE did not report unsupported execution ownership");
     require(f.graph.semanticNodeState(firstNode) == firstState &&
             f.graph.semanticNodeState(secondNode) == secondState,
             "CSE changed memberships from different execution owners");

@@ -1,6 +1,9 @@
 #include "transform/activity_schedule.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
+#include "input_validation.hpp"
 
-#include "core/toposort.hpp"
+#include "core/detail/toposort.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -30,7 +33,7 @@ namespace wolvrix::lib::transform
 
     namespace
     {
-        std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation &op,
+        std::optional<std::string> getAttrString(const wolvrix::lib::core::Operation &op,
                                                  std::string_view key)
         {
             const auto attr = op.attr(key);
@@ -65,7 +68,7 @@ namespace wolvrix::lib::transform
         }
 
         template <typename T>
-        std::optional<T> getAttrValue(const wolvrix::lib::grh::Operation &op, std::string_view key)
+        std::optional<T> getAttrValue(const wolvrix::lib::core::Operation &op, std::string_view key)
         {
             const auto attr = op.attr(key);
             if (!attr)
@@ -80,9 +83,9 @@ namespace wolvrix::lib::transform
         }
 
         using ValueCanonicalMap =
-            std::unordered_map<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash>;
+            std::unordered_map<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash>;
 
-        wolvrix::lib::grh::ValueId canonicalActivityValue(wolvrix::lib::grh::ValueId value,
+        wolvrix::lib::core::ValueId canonicalActivityValue(wolvrix::lib::core::ValueId value,
                                                           const ValueCanonicalMap *canonicalValues)
         {
             if (canonicalValues == nullptr)
@@ -97,7 +100,7 @@ namespace wolvrix::lib::transform
             return it->second;
         }
 
-        bool isSinkPartitionOp(const wolvrix::lib::grh::Operation &op)
+        bool isSinkPartitionOp(const wolvrix::lib::core::Operation &op)
         {
             if (!op.results().empty())
             {
@@ -105,39 +108,39 @@ namespace wolvrix::lib::transform
             }
             switch (op.kind())
             {
-            case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayMaskPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterFillPort:
-            case wolvrix::lib::grh::OperationKind::kLatchWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerFillPort:
+            case ::wolvrix::lib::dialect::grh::op::latchWritePort:
                 return true;
             default:
                 return false;
             }
         }
 
-        std::string describeOp(const wolvrix::lib::grh::Graph &graph,
-                               wolvrix::lib::grh::OperationId opId)
+        std::string describeOp(const wolvrix::lib::core::Graph &graph,
+                               wolvrix::lib::core::OperationId opId)
         {
-            const wolvrix::lib::grh::Operation op = graph.getOperation(opId);
+            const wolvrix::lib::core::Operation op = graph.getOperation(opId);
             if (!op.symbolText().empty())
             {
                 return std::string(op.symbolText());
             }
             std::ostringstream oss;
-            oss << wolvrix::lib::grh::toString(op.kind()) << "#" << opId.index;
+            oss << wolvrix::lib::core::toString(op.kind()) << "#" << opId.index;
             return oss.str();
         }
 
-        std::string describeValue(const wolvrix::lib::grh::Graph &graph,
-                                  wolvrix::lib::grh::ValueId value)
+        std::string describeValue(const wolvrix::lib::core::Graph &graph,
+                                  wolvrix::lib::core::ValueId value)
         {
             if (!value.valid())
             {
                 return "<invalid>";
             }
-            const wolvrix::lib::grh::Value valueInfo = graph.getValue(value);
+            const wolvrix::lib::core::Value valueInfo = graph.getValue(value);
             std::ostringstream oss;
             if (!valueInfo.symbolText().empty())
             {
@@ -175,14 +178,14 @@ namespace wolvrix::lib::transform
             return out;
         }
 
-        wolvrix::lib::grh::OperationId findUniqueInstance(const wolvrix::lib::grh::Graph &graph,
+        wolvrix::lib::core::OperationId findUniqueInstance(const wolvrix::lib::core::Graph &graph,
                                                           std::string_view instanceName)
         {
-            wolvrix::lib::grh::OperationId found = wolvrix::lib::grh::OperationId::invalid();
+            wolvrix::lib::core::OperationId found = wolvrix::lib::core::OperationId::invalid();
             for (const auto opId : graph.operations())
             {
                 const auto op = graph.getOperation(opId);
-                if (op.kind() != wolvrix::lib::grh::OperationKind::kInstance)
+                if (op.kind() != ::wolvrix::lib::dialect::grh::op::instance)
                 {
                     continue;
                 }
@@ -193,14 +196,14 @@ namespace wolvrix::lib::transform
                 }
                 if (found.valid())
                 {
-                    return wolvrix::lib::grh::OperationId::invalid();
+                    return wolvrix::lib::core::OperationId::invalid();
                 }
                 found = opId;
             }
             return found;
         }
 
-        std::optional<std::string> resolveTargetGraphName(wolvrix::lib::grh::Design &design,
+        std::optional<std::string> resolveTargetGraphName(wolvrix::lib::core::Design &design,
                                                           std::string_view path,
                                                           std::string &error)
         {
@@ -251,46 +254,46 @@ namespace wolvrix::lib::transform
             return current->symbol();
         }
 
-        bool isHierLikeOpKind(wolvrix::lib::grh::OperationKind kind) noexcept
+        bool isHierLikeOpKind(wolvrix::lib::core::OperationKind kind) noexcept
         {
             switch (kind)
             {
-            case wolvrix::lib::grh::OperationKind::kInstance:
-            case wolvrix::lib::grh::OperationKind::kBlackbox:
-            case wolvrix::lib::grh::OperationKind::kXMRRead:
-            case wolvrix::lib::grh::OperationKind::kXMRWrite:
+            case ::wolvrix::lib::dialect::grh::op::instance:
+            case ::wolvrix::lib::dialect::grh::op::blackbox:
+            case ::wolvrix::lib::dialect::grh::op::xmrRead:
+            case ::wolvrix::lib::dialect::grh::op::xmrWrite:
                 return true;
             default:
                 return false;
             }
         }
 
-        bool isStorageDeclOpKind(wolvrix::lib::grh::OperationKind kind) noexcept
+        bool isStorageDeclOpKind(wolvrix::lib::core::OperationKind kind) noexcept
         {
             switch (kind)
             {
-            case wolvrix::lib::grh::OperationKind::kRegister:
-            case wolvrix::lib::grh::OperationKind::kLatch:
-            case wolvrix::lib::grh::OperationKind::kDpicImport:
+            case ::wolvrix::lib::dialect::grh::op::registerDecl:
+            case ::wolvrix::lib::dialect::grh::op::latch:
+            case ::wolvrix::lib::dialect::grh::op::dpicImport:
                 return true;
             default:
                 return false;
             }
         }
 
-        bool isPartitionableOpKind(wolvrix::lib::grh::OperationKind kind) noexcept
+        bool isPartitionableOpKind(wolvrix::lib::core::OperationKind kind) noexcept
         {
             return !isStorageDeclOpKind(kind) && !isHierLikeOpKind(kind);
         }
 
-        std::optional<std::string> stateSymbolForReadOp(const wolvrix::lib::grh::Operation &op)
+        std::optional<std::string> stateSymbolForReadOp(const wolvrix::lib::core::Operation &op)
         {
             switch (op.kind())
             {
-            case wolvrix::lib::grh::OperationKind::kRegisterReadPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerReadPort:
+            case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
                 return getAttrString(op, "regSymbol");
-            case wolvrix::lib::grh::OperationKind::kLatchReadPort:
+            case ::wolvrix::lib::dialect::grh::op::latchReadPort:
                 return getAttrString(op, "latchSymbol");
             default:
                 return std::nullopt;
@@ -303,7 +306,7 @@ namespace wolvrix::lib::transform
             ActivityScheduleOpToSupernode opToSupernode;
             std::vector<std::vector<uint32_t>> dag;
             ActivityScheduleValueFanout valueFanout;
-            std::vector<wolvrix::lib::grh::OperationKind> valueSourceKind;
+            std::vector<wolvrix::lib::core::OperationKind> valueSourceKind;
             std::vector<uint32_t> valueSourceSupernode;
             ActivityScheduleTopoOrder topoOrder;
             ActivityScheduleStateReadSupernodes stateReadSupernodes;
@@ -422,7 +425,7 @@ namespace wolvrix::lib::transform
         ActivityScheduleSummaryStats buildActivityScheduleSummaryStats(const ActivityScheduleBuild &build,
                                                                        const RewriteBuildT &rewrite,
                                                                        const OpDataT &opData,
-                                                                       const wolvrix::lib::grh::Graph &graph)
+                                                                       const wolvrix::lib::core::Graph &graph)
         {
             ActivityScheduleSummaryStats stats;
             std::unordered_set<uint64_t> otherComputeUniquePairs;
@@ -501,7 +504,7 @@ namespace wolvrix::lib::transform
                 stats.boundaryActivationEdges += fanout.size();
                 const std::string sourceKindName =
                     valueIndex + 1 < build.valueSourceKind.size()
-                        ? std::string(wolvrix::lib::grh::toString(build.valueSourceKind[valueIndex + 1]))
+                        ? std::string(wolvrix::lib::core::toString(build.valueSourceKind[valueIndex + 1]))
                         : std::string("unknown");
                 stats.activationEdgesBySourceKind[sourceKindName] += fanout.size();
                 stats.activationSourceValuesBySourceKind[sourceKindName] += 1;
@@ -509,14 +512,14 @@ namespace wolvrix::lib::transform
                 {
                     switch (build.valueSourceKind[valueIndex + 1])
                     {
-                    case wolvrix::lib::grh::OperationKind::kRegisterReadPort:
-                    case wolvrix::lib::grh::OperationKind::kLatchReadPort:
+                    case ::wolvrix::lib::dialect::grh::op::registerReadPort:
+                    case ::wolvrix::lib::dialect::grh::op::latchReadPort:
                         stats.stateReadActivationEdges += fanout.size();
                         break;
-                    case wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort:
+                    case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
                         stats.memoryReadActivationEdges += fanout.size();
                         break;
-                    case wolvrix::lib::grh::OperationKind::kConstant:
+                    case ::wolvrix::lib::dialect::grh::op::constant:
                         stats.constantActivationEdges += fanout.size();
                         break;
                     default:
@@ -550,10 +553,10 @@ namespace wolvrix::lib::transform
                 }
                 const bool isOtherCompute =
                     valueIndex + 1 >= build.valueSourceKind.size() ||
-                    (build.valueSourceKind[valueIndex + 1] != wolvrix::lib::grh::OperationKind::kRegisterReadPort &&
-                     build.valueSourceKind[valueIndex + 1] != wolvrix::lib::grh::OperationKind::kLatchReadPort &&
-                     build.valueSourceKind[valueIndex + 1] != wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort &&
-                     build.valueSourceKind[valueIndex + 1] != wolvrix::lib::grh::OperationKind::kConstant);
+                    (build.valueSourceKind[valueIndex + 1] != ::wolvrix::lib::dialect::grh::op::registerReadPort &&
+                     build.valueSourceKind[valueIndex + 1] != ::wolvrix::lib::dialect::grh::op::latchReadPort &&
+                     build.valueSourceKind[valueIndex + 1] != ::wolvrix::lib::dialect::grh::op::registerReadArrayPort &&
+                     build.valueSourceKind[valueIndex + 1] != ::wolvrix::lib::dialect::grh::op::constant);
                 const uint32_t sourceSupernode =
                     valueIndex + 1 < build.valueSourceSupernode.size() ? build.valueSourceSupernode[valueIndex + 1]
                                                                        : kInvalidActivitySupernodeId;
@@ -589,9 +592,9 @@ namespace wolvrix::lib::transform
         }
         struct ActivityOpData
         {
-            std::vector<wolvrix::lib::grh::OperationId> topoOps;
-            std::vector<wolvrix::lib::grh::SymbolId> topoSymbols;
-            std::vector<wolvrix::lib::grh::OperationKind> topoKinds;
+            std::vector<wolvrix::lib::core::OperationId> topoOps;
+            std::vector<wolvrix::lib::core::SymbolId> topoSymbols;
+            std::vector<wolvrix::lib::core::OperationKind> topoKinds;
             std::vector<uint8_t> topoSinkOnly;
             std::vector<std::pair<uint32_t, uint32_t>> topoEdges;
             std::vector<uint32_t> topoPosByOpIndex;
@@ -599,8 +602,8 @@ namespace wolvrix::lib::transform
         };
 
         bool topoLessOp(const ActivityOpData &opData,
-                        wolvrix::lib::grh::OperationId lhs,
-                        wolvrix::lib::grh::OperationId rhs);
+                        wolvrix::lib::core::OperationId lhs,
+                        wolvrix::lib::core::OperationId rhs);
 
         struct SinkPartition
         {
@@ -756,7 +759,7 @@ namespace wolvrix::lib::transform
             std::vector<uint32_t> size;
         };
 
-        ActivityOpData buildActivityOpData(const wolvrix::lib::grh::Graph &graph,
+        ActivityOpData buildActivityOpData(const wolvrix::lib::core::Graph &graph,
                                            std::string &error)
         {
             ActivityOpData data;
@@ -766,7 +769,7 @@ namespace wolvrix::lib::transform
                 data.maxOpIndex = std::max<std::size_t>(data.maxOpIndex, opId.index);
             }
 
-            std::vector<wolvrix::lib::grh::OperationId> eligibleOps;
+            std::vector<wolvrix::lib::core::OperationId> eligibleOps;
             eligibleOps.reserve(graph.operations().size());
             for (const auto opId : graph.operations())
             {
@@ -788,14 +791,14 @@ namespace wolvrix::lib::transform
                 eligibleByOpIndex[opId.index] = 1;
             }
 
-            wolvrix::lib::toposort::TopoDag<wolvrix::lib::grh::OperationId, wolvrix::lib::grh::OperationIdHash> topoDag;
+            wolvrix::lib::core::detail::TopoDag<wolvrix::lib::core::OperationId, wolvrix::lib::core::OperationIdHash> topoDag;
             topoDag.reserveNodes(eligibleOps.size());
             for (const auto opId : eligibleOps)
             {
                 topoDag.addNode(opId);
             }
 
-            std::vector<std::pair<wolvrix::lib::grh::OperationId, wolvrix::lib::grh::OperationId>> opEdges;
+            std::vector<std::pair<wolvrix::lib::core::OperationId, wolvrix::lib::core::OperationId>> opEdges;
             opEdges.reserve(eligibleOps.size() * 2);
             for (const auto opId : eligibleOps)
             {
@@ -866,8 +869,8 @@ namespace wolvrix::lib::transform
             return data;
         }
 
-        std::string normalizedSinkEventKey(const wolvrix::lib::grh::Graph &graph,
-                                           const wolvrix::lib::grh::Operation &op,
+        std::string normalizedSinkEventKey(const wolvrix::lib::core::Graph &graph,
+                                           const wolvrix::lib::core::Operation &op,
                                            const ValueCanonicalMap *canonicalValues)
         {
             const auto edges =
@@ -881,16 +884,16 @@ namespace wolvrix::lib::transform
             std::size_t eventStart = operands.size();
             switch (op.kind())
             {
-            case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayMaskPort:
-            case wolvrix::lib::grh::OperationKind::kLatchWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::latchWritePort:
             {
-                // kRegisterFillPort intentionally stays in the default
+                // grh.registerFillPort intentionally stays in the default
                 // ("opaque") bucket, mirroring the retired kMemoryFillPort.
                 const std::optional<std::size_t> start =
-                    wolvrix::lib::grh::firstEventOperandIndex(op);
+                    ::wolvrix::lib::dialect::grh::firstEventOperandIndex(op);
                 if (!start)
                 {
                     return "opaque";
@@ -898,8 +901,8 @@ namespace wolvrix::lib::transform
                 eventStart = *start;
                 break;
             }
-            case wolvrix::lib::grh::OperationKind::kSystemTask:
-            case wolvrix::lib::grh::OperationKind::kDpicCall:
+            case ::wolvrix::lib::dialect::grh::op::systemTask:
+            case ::wolvrix::lib::dialect::grh::op::dpicCall:
                 eventStart = operands.size() >= edges.size() ? operands.size() - edges.size() : operands.size();
                 break;
             default:
@@ -938,7 +941,7 @@ namespace wolvrix::lib::transform
         }
 
         std::vector<std::vector<uint32_t>> buildAtomicSinkUnits(
-            const wolvrix::lib::grh::Graph &graph,
+            const wolvrix::lib::core::Graph &graph,
             const ActivityOpData &opData,
             const std::vector<uint32_t> &positions)
         {
@@ -955,15 +958,15 @@ namespace wolvrix::lib::transform
             return units;
         }
 
-        std::optional<wolvrix::lib::grh::ValueId> sinkUpdateCondValue(const wolvrix::lib::grh::Operation &op)
+        std::optional<wolvrix::lib::core::ValueId> sinkUpdateCondValue(const wolvrix::lib::core::Operation &op)
         {
             switch (op.kind())
             {
-            case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayMaskPort:
-            case wolvrix::lib::grh::OperationKind::kLatchWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::latchWritePort:
                 break;
             default:
                 return std::nullopt;
@@ -977,9 +980,9 @@ namespace wolvrix::lib::transform
             return operands[0];
         }
 
-        std::string normalizedSinkEventGuardKey(const wolvrix::lib::grh::Graph &graph,
-                                                const wolvrix::lib::grh::Operation &op,
-                                                wolvrix::lib::grh::OperationId opId,
+        std::string normalizedSinkEventGuardKey(const wolvrix::lib::core::Graph &graph,
+                                                const wolvrix::lib::core::Operation &op,
+                                                wolvrix::lib::core::OperationId opId,
                                                 const ValueCanonicalMap *canonicalValues)
         {
             std::ostringstream key;
@@ -1001,7 +1004,7 @@ namespace wolvrix::lib::transform
             return key.str();
         }
 
-        SinkPartition buildEventClusteredSinkPartition(const wolvrix::lib::grh::Graph &graph,
+        SinkPartition buildEventClusteredSinkPartition(const wolvrix::lib::core::Graph &graph,
                                                        const ActivityOpData &opData,
                                                        const std::vector<uint32_t> &topoPositions,
                                                        std::size_t maxSize,
@@ -1205,15 +1208,15 @@ namespace wolvrix::lib::transform
 
         struct ComputeNode
         {
-            std::vector<wolvrix::lib::grh::OperationId> ops;
-            std::vector<wolvrix::lib::grh::ValueId> boundaryInputs;
+            std::vector<wolvrix::lib::core::OperationId> ops;
+            std::vector<wolvrix::lib::core::ValueId> boundaryInputs;
             bool commonExpr = false;
         };
 
         struct CommitNode
         {
-            std::vector<wolvrix::lib::grh::OperationId> ops;
-            std::vector<wolvrix::lib::grh::ValueId> inputValues;
+            std::vector<wolvrix::lib::core::OperationId> ops;
+            std::vector<wolvrix::lib::core::ValueId> inputValues;
         };
 
         struct ComputeRewriteBuild
@@ -1241,7 +1244,7 @@ namespace wolvrix::lib::transform
         }
 
         void appendFinalSupernodeSummary(std::ostringstream &oss,
-                                         const wolvrix::lib::grh::Graph &graph,
+                                         const wolvrix::lib::core::Graph &graph,
                                          const ComputeRewriteBuild &rewrite,
                                          const ActivityScheduleBuild &build,
                                          const std::vector<std::vector<uint32_t>> &computeNodesBySupernode,
@@ -1302,7 +1305,7 @@ namespace wolvrix::lib::transform
         }
 
         void appendFinalEdgeReasons(std::ostringstream &oss,
-                                    const wolvrix::lib::grh::Graph &graph,
+                                    const wolvrix::lib::core::Graph &graph,
                                     const ComputeRewriteBuild &rewrite,
                                     const ActivityScheduleBuild &build,
                                     const std::vector<uint32_t> &supernodeOfOp,
@@ -1365,7 +1368,7 @@ namespace wolvrix::lib::transform
             }
         }
 
-        std::string describeFinalScheduleCycle(const wolvrix::lib::grh::Graph &graph,
+        std::string describeFinalScheduleCycle(const wolvrix::lib::core::Graph &graph,
                                                const ComputeRewriteBuild &rewrite,
                                                const ActivityScheduleBuild &build,
                                                const std::vector<std::vector<uint32_t>> &computeNodesBySupernode,
@@ -1424,21 +1427,21 @@ namespace wolvrix::lib::transform
             return oss.str();
         }
 
-        ActivityOpClass classifyActivityOp(wolvrix::lib::grh::OperationKind kind) noexcept
+        ActivityOpClass classifyActivityOp(wolvrix::lib::core::OperationKind kind) noexcept
         {
             switch (kind)
             {
-            case wolvrix::lib::grh::OperationKind::kConstant:
-            case wolvrix::lib::grh::OperationKind::kRegisterReadPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort:
-            case wolvrix::lib::grh::OperationKind::kLatchReadPort:
+            case ::wolvrix::lib::dialect::grh::op::constant:
+            case ::wolvrix::lib::dialect::grh::op::registerReadPort:
+            case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::latchReadPort:
                 return ActivityOpClass::Source;
-            case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayMaskPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterFillPort:
-            case wolvrix::lib::grh::OperationKind::kLatchWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerFillPort:
+            case ::wolvrix::lib::dialect::grh::op::latchWritePort:
                 return ActivityOpClass::Sink;
             default:
                 break;
@@ -1450,7 +1453,7 @@ namespace wolvrix::lib::transform
             return ActivityOpClass::Compute;
         }
 
-        std::vector<ActivityOpClass> buildOpClasses(const wolvrix::lib::grh::Graph &graph,
+        std::vector<ActivityOpClass> buildOpClasses(const wolvrix::lib::core::Graph &graph,
                                                     std::size_t maxOpIndex)
         {
             std::vector<ActivityOpClass> out(maxOpIndex + 1, ActivityOpClass::Unsupported);
@@ -1464,19 +1467,19 @@ namespace wolvrix::lib::transform
             return out;
         }
 
-        bool vectorContainsValue(const std::vector<wolvrix::lib::grh::ValueId> &values,
-                                 wolvrix::lib::grh::ValueId value)
+        bool vectorContainsValue(const std::vector<wolvrix::lib::core::ValueId> &values,
+                                 wolvrix::lib::core::ValueId value)
         {
             return std::find(values.begin(), values.end(), value) != values.end();
         }
 
-        std::vector<wolvrix::lib::grh::OperationId>
-        uniqueOpsPreservingOrder(const std::vector<wolvrix::lib::grh::OperationId> &ops)
+        std::vector<wolvrix::lib::core::OperationId>
+        uniqueOpsPreservingOrder(const std::vector<wolvrix::lib::core::OperationId> &ops)
         {
-            std::vector<wolvrix::lib::grh::OperationId> out;
+            std::vector<wolvrix::lib::core::OperationId> out;
             out.reserve(ops.size());
-            std::unordered_set<wolvrix::lib::grh::OperationId,
-                               wolvrix::lib::grh::OperationIdHash>
+            std::unordered_set<wolvrix::lib::core::OperationId,
+                               wolvrix::lib::core::OperationIdHash>
                 seen;
             seen.reserve(ops.size());
             for (const auto opId : ops)
@@ -1489,8 +1492,8 @@ namespace wolvrix::lib::transform
             return out;
         }
 
-        bool isDeclaredValue(const wolvrix::lib::grh::Graph &graph,
-                             wolvrix::lib::grh::ValueId value) noexcept
+        bool isDeclaredValue(const wolvrix::lib::core::Graph &graph,
+                             wolvrix::lib::core::ValueId value) noexcept
         {
             if (!value.valid())
             {
@@ -1500,9 +1503,9 @@ namespace wolvrix::lib::transform
             return symbol.valid() && graph.isDeclaredSymbol(symbol);
         }
 
-        bool isDeclaredCutValue(const wolvrix::lib::grh::Graph &graph,
+        bool isDeclaredCutValue(const wolvrix::lib::core::Graph &graph,
                                 const ValueCanonicalMap &canonicalValues,
-                                wolvrix::lib::grh::ValueId value) noexcept
+                                wolvrix::lib::core::ValueId value) noexcept
         {
             if (isDeclaredValue(graph, value))
             {
@@ -1512,10 +1515,10 @@ namespace wolvrix::lib::transform
             return canonical != value && isDeclaredValue(graph, canonical);
         }
 
-        wolvrix::lib::grh::OperationId cloneSingleResultSourceOp(wolvrix::lib::grh::Graph &graph,
-                                                                 wolvrix::lib::grh::OperationId sourceOpId,
-                                                                 wolvrix::lib::grh::ValueId sourceValue,
-                                                                 wolvrix::lib::grh::ValueId &cloneValue,
+        wolvrix::lib::core::OperationId cloneSingleResultSourceOp(wolvrix::lib::core::Graph &graph,
+                                                                 wolvrix::lib::core::OperationId sourceOpId,
+                                                                 wolvrix::lib::core::ValueId sourceValue,
+                                                                 wolvrix::lib::core::ValueId &cloneValue,
                                                                  std::string &error)
         {
             try
@@ -1550,21 +1553,21 @@ namespace wolvrix::lib::transform
             {
                 error = "activity-schedule source clone failed source=" +
                         describeOp(graph, sourceOpId) + ": " + ex.what();
-                return wolvrix::lib::grh::OperationId::invalid();
+                return wolvrix::lib::core::OperationId::invalid();
             }
         }
 
-        bool cloneSourceUsesForCompute(wolvrix::lib::grh::Graph &graph,
+        bool cloneSourceUsesForCompute(wolvrix::lib::core::Graph &graph,
                                        std::vector<ActivityOpClass> &opClasses,
                                        ComputeNodeRewriteStats &stats,
                                        ValueCanonicalMap &canonicalValues,
                                        bool &graphChanged,
                                        std::string &error)
         {
-            using wolvrix::lib::grh::OperationId;
-            using wolvrix::lib::grh::OperationIdHash;
-            using wolvrix::lib::grh::ValueId;
-            using wolvrix::lib::grh::ValueUser;
+            using wolvrix::lib::core::OperationId;
+            using wolvrix::lib::core::OperationIdHash;
+            using wolvrix::lib::core::ValueId;
+            using wolvrix::lib::core::ValueUser;
 
             struct Rewrite
             {
@@ -1640,41 +1643,41 @@ namespace wolvrix::lib::transform
             return true;
         }
 
-        bool isLocalSharedComputeOpKind(wolvrix::lib::grh::OperationKind kind) noexcept
+        bool isLocalSharedComputeOpKind(wolvrix::lib::core::OperationKind kind) noexcept
         {
             switch (kind)
             {
-            case wolvrix::lib::grh::OperationKind::kConstant:
-            case wolvrix::lib::grh::OperationKind::kRegisterReadPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterReadArrayPort:
-            case wolvrix::lib::grh::OperationKind::kLatchReadPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWritePort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteMaskPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterWriteArrayMaskPort:
-            case wolvrix::lib::grh::OperationKind::kRegisterFillPort:
-            case wolvrix::lib::grh::OperationKind::kLatchWritePort:
-            case wolvrix::lib::grh::OperationKind::kSystemFunction:
-            case wolvrix::lib::grh::OperationKind::kSystemTask:
-            case wolvrix::lib::grh::OperationKind::kDpicCall:
-            case wolvrix::lib::grh::OperationKind::kInstance:
-            case wolvrix::lib::grh::OperationKind::kBlackbox:
-            case wolvrix::lib::grh::OperationKind::kDpicImport:
-            case wolvrix::lib::grh::OperationKind::kXMRRead:
-            case wolvrix::lib::grh::OperationKind::kXMRWrite:
+            case ::wolvrix::lib::dialect::grh::op::constant:
+            case ::wolvrix::lib::dialect::grh::op::registerReadPort:
+            case ::wolvrix::lib::dialect::grh::op::registerReadArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::latchReadPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWritePort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort:
+            case ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort:
+            case ::wolvrix::lib::dialect::grh::op::registerFillPort:
+            case ::wolvrix::lib::dialect::grh::op::latchWritePort:
+            case ::wolvrix::lib::dialect::grh::op::systemFunction:
+            case ::wolvrix::lib::dialect::grh::op::systemTask:
+            case ::wolvrix::lib::dialect::grh::op::dpicCall:
+            case ::wolvrix::lib::dialect::grh::op::instance:
+            case ::wolvrix::lib::dialect::grh::op::blackbox:
+            case ::wolvrix::lib::dialect::grh::op::dpicImport:
+            case ::wolvrix::lib::dialect::grh::op::xmrRead:
+            case ::wolvrix::lib::dialect::grh::op::xmrWrite:
                 return false;
             default:
                 return true;
             }
         }
 
-        bool opHasSideEffects(const wolvrix::lib::grh::Operation &op)
+        bool opHasSideEffects(const wolvrix::lib::core::Operation &op)
         {
             return getAttrValue<bool>(op, "hasSideEffects").value_or(false);
         }
 
-        std::size_t semanticConsumerCount(const wolvrix::lib::grh::Graph &graph,
-                                          wolvrix::lib::grh::ValueId value,
+        std::size_t semanticConsumerCount(const wolvrix::lib::core::Graph &graph,
+                                          wolvrix::lib::core::ValueId value,
                                           const std::vector<ActivityOpClass> &opClasses,
                                           uint32_t currentNode,
                                           const std::vector<uint32_t> &nodeOfOp)
@@ -1703,9 +1706,9 @@ namespace wolvrix::lib::transform
             return consumers.size();
         }
 
-        bool isEarliestSemanticConsumer(const wolvrix::lib::grh::Graph &graph,
-                                        wolvrix::lib::grh::ValueId value,
-                                        wolvrix::lib::grh::OperationId candidate,
+        bool isEarliestSemanticConsumer(const wolvrix::lib::core::Graph &graph,
+                                        wolvrix::lib::core::ValueId value,
+                                        wolvrix::lib::core::OperationId candidate,
                                         const std::vector<ActivityOpClass> &opClasses,
                                         const ActivityOpData &opData)
         {
@@ -1719,7 +1722,7 @@ namespace wolvrix::lib::transform
                 return false;
             }
             uint32_t bestPos = kInvalidActivitySupernodeId;
-            wolvrix::lib::grh::OperationId bestOp = wolvrix::lib::grh::OperationId::invalid();
+            wolvrix::lib::core::OperationId bestOp = wolvrix::lib::core::OperationId::invalid();
             const auto valueInfo = graph.getValue(value);
             for (const auto &user : valueInfo.users())
             {
@@ -1738,7 +1741,7 @@ namespace wolvrix::lib::transform
                 {
                     continue;
                 }
-                if (bestOp == wolvrix::lib::grh::OperationId::invalid() ||
+                if (bestOp == wolvrix::lib::core::OperationId::invalid() ||
                     userPos < bestPos ||
                     (userPos == bestPos && user.operation.index < bestOp.index))
                 {
@@ -1749,15 +1752,15 @@ namespace wolvrix::lib::transform
             return bestOp == candidate;
         }
 
-        bool otherSemanticConsumerCanReachNode(const wolvrix::lib::grh::Graph &graph,
-                                               wolvrix::lib::grh::ValueId value,
-                                               wolvrix::lib::grh::OperationId currentConsumer,
-                                               const std::vector<wolvrix::lib::grh::OperationId> &nodeOps,
+        bool otherSemanticConsumerCanReachNode(const wolvrix::lib::core::Graph &graph,
+                                               wolvrix::lib::core::ValueId value,
+                                               wolvrix::lib::core::OperationId currentConsumer,
+                                               const std::vector<wolvrix::lib::core::OperationId> &nodeOps,
                                                const std::vector<ActivityOpClass> &opClasses,
                                                const ActivityOpData &opData)
         {
-            std::unordered_set<wolvrix::lib::grh::OperationId,
-                               wolvrix::lib::grh::OperationIdHash>
+            std::unordered_set<wolvrix::lib::core::OperationId,
+                               wolvrix::lib::core::OperationIdHash>
                 targets;
             targets.reserve(nodeOps.size());
             uint32_t maxTargetPos = 0;
@@ -1783,7 +1786,7 @@ namespace wolvrix::lib::transform
             }
 
             constexpr std::size_t kMaxReachabilityVisits = 4096;
-            const auto canFollow = [&](wolvrix::lib::grh::OperationId opId)
+            const auto canFollow = [&](wolvrix::lib::core::OperationId opId)
             {
                 if (!opId.valid() || opId.index >= opClasses.size() ||
                     opId.index >= opData.topoPosByOpIndex.size())
@@ -1809,9 +1812,9 @@ namespace wolvrix::lib::transform
                     continue;
                 }
 
-                std::vector<wolvrix::lib::grh::OperationId> stack;
-                std::unordered_set<wolvrix::lib::grh::OperationId,
-                                   wolvrix::lib::grh::OperationIdHash>
+                std::vector<wolvrix::lib::core::OperationId> stack;
+                std::unordered_set<wolvrix::lib::core::OperationId,
+                                   wolvrix::lib::core::OperationIdHash>
                     seen;
                 stack.push_back(start);
                 seen.insert(start);
@@ -1898,7 +1901,7 @@ namespace wolvrix::lib::transform
         class ComputeNodeBuilder
         {
         public:
-            ComputeNodeBuilder(wolvrix::lib::grh::Graph &graph,
+            ComputeNodeBuilder(wolvrix::lib::core::Graph &graph,
                                const ActivityScheduleOptions &options,
                                const ActivityOpData &opData,
                                std::vector<ActivityOpClass> &opClasses,
@@ -1913,7 +1916,7 @@ namespace wolvrix::lib::transform
             {
             }
 
-            uint32_t ensureSourceOwnerNode(wolvrix::lib::grh::OperationId opId)
+            uint32_t ensureSourceOwnerNode(wolvrix::lib::core::OperationId opId)
             {
                 if (!opId.valid())
                 {
@@ -1931,7 +1934,7 @@ namespace wolvrix::lib::transform
                 return owner;
             }
 
-            uint32_t ensureComputeNodeForOp(wolvrix::lib::grh::OperationId opId, bool commonExpr)
+            uint32_t ensureComputeNodeForOp(wolvrix::lib::core::OperationId opId, bool commonExpr)
             {
                 if (!opId.valid())
                 {
@@ -1949,7 +1952,7 @@ namespace wolvrix::lib::transform
             }
 
         private:
-            void ensureOpCapacity(wolvrix::lib::grh::OperationId opId)
+            void ensureOpCapacity(wolvrix::lib::core::OperationId opId)
             {
                 if (opId.index >= build_.computeNodeOfOp.size())
                 {
@@ -1982,7 +1985,7 @@ namespace wolvrix::lib::transform
                 return nodeId < build_.computeNodes.size() && build_.computeNodes[nodeId].ops.size() < maxOps;
             }
 
-            void addBoundary(uint32_t nodeId, wolvrix::lib::grh::ValueId value)
+            void addBoundary(uint32_t nodeId, wolvrix::lib::core::ValueId value)
             {
                 if (nodeId >= build_.computeNodes.size() || !value.valid())
                 {
@@ -1995,12 +1998,12 @@ namespace wolvrix::lib::transform
                 }
             }
 
-            void noteExistingCommonOwner(wolvrix::lib::grh::OperationId defOp,
-                                         wolvrix::lib::grh::ValueId value)
+            void noteExistingCommonOwner(wolvrix::lib::core::OperationId defOp,
+                                         wolvrix::lib::core::ValueId value)
             {
                 ++build_.stats.computeNodeBoundaryInputExistingCommonOwner;
                 build_.stats.computeNodeBoundaryExistingCommonOwnerByKind[
-                    std::string(wolvrix::lib::grh::toString(graph_.opKind(defOp)))]++;
+                    std::string(wolvrix::lib::core::toString(graph_.opKind(defOp)))]++;
                 const auto valueInfo = graph_.getValue(value);
                 build_.stats.computeNodeBoundaryExistingCommonOwnerByWidthBucket[
                     widthBucket(valueInfo.width())]++;
@@ -2008,7 +2011,7 @@ namespace wolvrix::lib::transform
                     fanoutBucket(valueInfo.users().size())]++;
             }
 
-            void absorbOp(uint32_t nodeId, wolvrix::lib::grh::OperationId opId)
+            void absorbOp(uint32_t nodeId, wolvrix::lib::core::OperationId opId)
             {
                 if (nodeId >= build_.computeNodes.size() || !opId.valid() || !error_.empty())
                 {
@@ -2024,7 +2027,7 @@ namespace wolvrix::lib::transform
                 processOperandsBounded(nodeId, opId);
             }
 
-            bool absorbSourceOp(uint32_t nodeId, wolvrix::lib::grh::OperationId opId)
+            bool absorbSourceOp(uint32_t nodeId, wolvrix::lib::core::OperationId opId)
             {
                 if (nodeId >= build_.computeNodes.size() || !opId.valid())
                 {
@@ -2048,7 +2051,7 @@ namespace wolvrix::lib::transform
                 return true;
             }
 
-            void processOperandsBounded(uint32_t nodeId, wolvrix::lib::grh::OperationId opId)
+            void processOperandsBounded(uint32_t nodeId, wolvrix::lib::core::OperationId opId)
             {
                 if (nodeId >= build_.computeNodes.size() || !opId.valid() || !error_.empty())
                 {
@@ -2084,10 +2087,10 @@ namespace wolvrix::lib::transform
                 drainingPendingOperands_ = false;
             }
 
-            void processOperands(uint32_t nodeId, wolvrix::lib::grh::OperationId opId)
+            void processOperands(uint32_t nodeId, wolvrix::lib::core::OperationId opId)
             {
                     const auto originalOperands = graph_.opOperands(opId);
-                    std::vector<wolvrix::lib::grh::ValueId> operands(originalOperands.begin(), originalOperands.end());
+                    std::vector<wolvrix::lib::core::ValueId> operands(originalOperands.begin(), originalOperands.end());
                     const std::size_t operandCount = operands.size();
                     for (std::size_t operandIndex = 0; operandIndex < operandCount; ++operandIndex)
                     {
@@ -2260,7 +2263,7 @@ namespace wolvrix::lib::transform
                 }
             }
 
-            wolvrix::lib::grh::Graph &graph_;
+            wolvrix::lib::core::Graph &graph_;
             const ActivityScheduleOptions &options_;
             const ActivityOpData &opData_;
             std::vector<ActivityOpClass> &opClasses_;
@@ -2269,7 +2272,7 @@ namespace wolvrix::lib::transform
             static constexpr std::size_t kMaxOperandProcessRecursion = 256;
             std::size_t operandProcessDepth_ = 0;
             bool drainingPendingOperands_ = false;
-            std::vector<std::pair<uint32_t, wolvrix::lib::grh::OperationId>> pendingOperandProcesses_;
+            std::vector<std::pair<uint32_t, wolvrix::lib::core::OperationId>> pendingOperandProcesses_;
         };
 
         struct ClusterValueEdges
@@ -2283,7 +2286,7 @@ namespace wolvrix::lib::transform
             std::unordered_map<uint64_t, std::size_t> weights;
             std::vector<std::vector<std::pair<uint32_t, std::size_t>>> outgoing;
             std::vector<ValueFanout> valueFanouts;
-            std::vector<wolvrix::lib::grh::ValueId> fanoutValues;
+            std::vector<wolvrix::lib::core::ValueId> fanoutValues;
             std::vector<std::vector<uint32_t>> sourceValuesByCluster;
             std::vector<std::vector<uint32_t>> targetValuesByCluster;
             std::vector<std::vector<uint32_t>> commitSuccsByCluster;
@@ -2328,7 +2331,7 @@ namespace wolvrix::lib::transform
         std::vector<uint32_t> topoOrderForDag(const std::vector<std::vector<uint32_t>> &dag,
                                               const std::vector<std::size_t> *layerOrderKeys = nullptr)
         {
-            wolvrix::lib::toposort::TopoDag<uint32_t> topoDag;
+            wolvrix::lib::core::detail::TopoDag<uint32_t> topoDag;
             topoDag.reserveNodes(dag.size());
             for (uint32_t node = 0; node < dag.size(); ++node)
             {
@@ -2532,14 +2535,14 @@ namespace wolvrix::lib::transform
 
         void buildComputeDag(ComputeRewriteBuild &build,
                              const std::vector<uint32_t> &nodeOfOpByIndex,
-                             const wolvrix::lib::grh::Graph &graph)
+                             const wolvrix::lib::core::Graph &graph)
         {
             build.computeDag.assign(build.computeNodes.size(), {});
             build.stats.computeNodeBoundaryValues = 0;
             build.stats.computeNodeBoundaryDeclaredValues = 0;
             build.stats.computeNodeBoundaryDeclaredEdges = 0;
             std::unordered_set<uint64_t> seen;
-            std::unordered_set<wolvrix::lib::grh::ValueId, wolvrix::lib::grh::ValueIdHash> seenDeclaredValues;
+            std::unordered_set<wolvrix::lib::core::ValueId, wolvrix::lib::core::ValueIdHash> seenDeclaredValues;
             std::unordered_set<uint64_t> seenDeclaredEdges;
             for (uint32_t nodeId = 0; nodeId < build.computeNodes.size(); ++nodeId)
             {
@@ -2580,7 +2583,7 @@ namespace wolvrix::lib::transform
             }
         }
 
-        uint32_t topoPosForOp(const ActivityOpData &opData, wolvrix::lib::grh::OperationId opId)
+        uint32_t topoPosForOp(const ActivityOpData &opData, wolvrix::lib::core::OperationId opId)
         {
             if (!opId.valid() || opId.index >= opData.topoPosByOpIndex.size())
             {
@@ -2590,8 +2593,8 @@ namespace wolvrix::lib::transform
         }
 
         bool topoLessOp(const ActivityOpData &opData,
-                        wolvrix::lib::grh::OperationId lhs,
-                        wolvrix::lib::grh::OperationId rhs)
+                        wolvrix::lib::core::OperationId lhs,
+                        wolvrix::lib::core::OperationId rhs)
         {
             const uint32_t lhsPos = topoPosForOp(opData, lhs);
             const uint32_t rhsPos = topoPosForOp(opData, rhs);
@@ -2611,7 +2614,7 @@ namespace wolvrix::lib::transform
         }
 
         void recomputeComputeNodeOwnersAndBoundaries(ComputeRewriteBuild &build,
-                                                     const wolvrix::lib::grh::Graph &graph)
+                                                     const wolvrix::lib::core::Graph &graph)
         {
             std::size_t mapSize = build.computeNodeOfOp.size();
             for (const auto &node : build.computeNodes)
@@ -2657,7 +2660,7 @@ namespace wolvrix::lib::transform
         }
 
         bool computeNodeHasDeclaredCutViolation(const ComputeRewriteBuild &build,
-                                                const wolvrix::lib::grh::Graph &graph,
+                                                const wolvrix::lib::core::Graph &graph,
                                                 uint32_t nodeId)
         {
             if (!build.declaredValueComputeNodeBoundary || nodeId >= build.computeNodes.size())
@@ -2687,7 +2690,7 @@ namespace wolvrix::lib::transform
         }
 
         bool hasDeclaredCutViolation(const ComputeRewriteBuild &build,
-                                     const wolvrix::lib::grh::Graph &graph)
+                                     const wolvrix::lib::core::Graph &graph)
         {
             if (!build.declaredValueComputeNodeBoundary)
             {
@@ -2704,7 +2707,7 @@ namespace wolvrix::lib::transform
         }
 
         bool splitDeclaredCutComputeNodes(ComputeRewriteBuild &build,
-                                          const wolvrix::lib::grh::Graph &graph,
+                                          const wolvrix::lib::core::Graph &graph,
                                           const ActivityOpData &opData)
         {
             if (!build.declaredValueComputeNodeBoundary)
@@ -2725,12 +2728,12 @@ namespace wolvrix::lib::transform
                     continue;
                 }
 
-                std::vector<wolvrix::lib::grh::OperationId> orderedOps = node.ops;
+                std::vector<wolvrix::lib::core::OperationId> orderedOps = node.ops;
                 std::sort(orderedOps.begin(), orderedOps.end(), [&](const auto lhs, const auto rhs) {
                     return topoLessOp(opData, lhs, rhs);
                 });
 
-                std::vector<wolvrix::lib::grh::OperationId> chunkOps;
+                std::vector<wolvrix::lib::core::OperationId> chunkOps;
                 std::unordered_set<uint32_t> chunkOpIndices;
                 auto flushChunk = [&]() {
                     if (chunkOps.empty())
@@ -2791,7 +2794,7 @@ namespace wolvrix::lib::transform
         }
 
         bool splitCycleComputeNodesToSingletons(ComputeRewriteBuild &build,
-                                                const wolvrix::lib::grh::Graph &graph,
+                                                const wolvrix::lib::core::Graph &graph,
                                                 const ActivityOpData &opData,
                                                 const std::vector<uint32_t> &cycle)
         {
@@ -2837,7 +2840,7 @@ namespace wolvrix::lib::transform
                     nextNodes.push_back(std::move(copy));
                     continue;
                 }
-                std::vector<wolvrix::lib::grh::OperationId> orderedOps = node.ops;
+                std::vector<wolvrix::lib::core::OperationId> orderedOps = node.ops;
                 std::sort(orderedOps.begin(), orderedOps.end(), [&](const auto lhs, const auto rhs) {
                     return topoLessOp(opData, lhs, rhs);
                 });
@@ -2855,7 +2858,7 @@ namespace wolvrix::lib::transform
         }
 
         void appendComputeNodeSummary(std::ostringstream &oss,
-                                      const wolvrix::lib::grh::Graph &graph,
+                                      const wolvrix::lib::core::Graph &graph,
                                       const ComputeRewriteBuild &build,
                                       const ActivityOpData &opData,
                                       uint32_t nodeId)
@@ -2919,7 +2922,7 @@ namespace wolvrix::lib::transform
         }
 
         void appendComputeNodeEdgeReasons(std::ostringstream &oss,
-                                          const wolvrix::lib::grh::Graph &graph,
+                                          const wolvrix::lib::core::Graph &graph,
                                           const ComputeRewriteBuild &build,
                                           const ActivityOpData &opData,
                                           uint32_t from,
@@ -3058,16 +3061,16 @@ namespace wolvrix::lib::transform
 
         ClusterValueEdges buildClusterValueEdges(const NodeClusterView &view,
                                                  const ComputeRewriteBuild &rewrite,
-                                                 const wolvrix::lib::grh::Graph &graph)
+                                                 const wolvrix::lib::core::Graph &graph)
         {
             ClusterValueEdges out;
             out.outgoing.resize(view.members.size());
             out.sourceValuesByCluster.resize(view.members.size());
             out.targetValuesByCluster.resize(view.members.size());
             out.commitSuccsByCluster.resize(view.members.size());
-            std::unordered_map<wolvrix::lib::grh::ValueId,
+            std::unordered_map<wolvrix::lib::core::ValueId,
                                uint32_t,
-                               wolvrix::lib::grh::ValueIdHash>
+                               wolvrix::lib::core::ValueIdHash>
                 valueToFanout;
             for (uint32_t toCluster = 0; toCluster < view.members.size(); ++toCluster)
             {
@@ -3193,7 +3196,7 @@ namespace wolvrix::lib::transform
         void recordInitialComputeSupernodeStats(const NodeClusterView &view,
                                                 const ClusterValueEdges &valueEdges,
                                                 ComputeRewriteBuild &rewrite,
-                                                const wolvrix::lib::grh::Graph &graph,
+                                                const wolvrix::lib::core::Graph &graph,
                                                 const std::vector<uint32_t> &nodeOpSizes)
         {
             auto &stats = rewrite.stats;
@@ -3214,7 +3217,7 @@ namespace wolvrix::lib::transform
             std::unordered_set<std::size_t> boundaryValues;
             boundaryValues.reserve(valueEdges.valueFanouts.size() + rewrite.commitNodes.size());
 
-            auto noteComputeFanout = [&](wolvrix::lib::grh::ValueId value, uint32_t from, uint32_t to) {
+            auto noteComputeFanout = [&](wolvrix::lib::core::ValueId value, uint32_t from, uint32_t to) {
                 if (!value.valid() || from == kInvalidActivitySupernodeId ||
                     to == kInvalidActivitySupernodeId || from == to)
                 {
@@ -3351,7 +3354,7 @@ namespace wolvrix::lib::transform
 
         std::string summarizeCoarsenClusterShape(const NodeClusterView &view,
                                                  const ComputeRewriteBuild &rewrite,
-                                                 const wolvrix::lib::grh::Graph &graph,
+                                                 const wolvrix::lib::core::Graph &graph,
                                                  const std::vector<uint32_t> &nodeOpSizes)
         {
             std::size_t isolated = 0;
@@ -3420,11 +3423,11 @@ namespace wolvrix::lib::transform
                         {
                             continue;
                         }
-                        ++boundaryDefKinds[std::string(wolvrix::lib::grh::toString(graph.opKind(defOp)))];
+                        ++boundaryDefKinds[std::string(wolvrix::lib::core::toString(graph.opKind(defOp)))];
                         if (!computeNode.ops.empty())
                         {
                             ++boundaryUseKinds[
-                                std::string(wolvrix::lib::grh::toString(graph.opKind(computeNode.ops.front())))];
+                                std::string(wolvrix::lib::core::toString(graph.opKind(computeNode.ops.front())))];
                         }
                     }
                 }
@@ -3459,7 +3462,7 @@ namespace wolvrix::lib::transform
                                             const std::vector<std::vector<uint32_t>> &nodeDag,
                                             std::size_t nodeCount,
                                             const ComputeRewriteBuild *rewrite,
-                                            const wolvrix::lib::grh::Graph *graph)
+                                            const wolvrix::lib::core::Graph *graph)
         {
             if (clusters.empty())
             {
@@ -3512,7 +3515,7 @@ namespace wolvrix::lib::transform
                                   const std::vector<uint32_t> &nodeOpSizes,
                                   std::size_t maxOps,
                                   const ComputeRewriteBuild &rewrite,
-                                  const wolvrix::lib::grh::Graph &graph)
+                                  const wolvrix::lib::core::Graph &graph)
         {
             const auto view = buildNodeClusterView(clusters, nodeDag, nodeCount);
             std::unordered_map<std::uint64_t, std::vector<std::vector<uint32_t>>> buckets;
@@ -3618,7 +3621,7 @@ namespace wolvrix::lib::transform
                               const std::vector<uint32_t> &nodeOpSizes,
                               std::size_t maxOps,
                               const ComputeRewriteBuild &rewrite,
-                              const wolvrix::lib::grh::Graph &graph)
+                              const wolvrix::lib::core::Graph &graph)
         {
             const auto view = buildNodeClusterView(clusters, nodeDag, nodeCount);
             const auto valueEdges = buildClusterValueEdges(view, rewrite, graph);
@@ -3712,7 +3715,7 @@ namespace wolvrix::lib::transform
                              const std::vector<uint32_t> &nodeOpSizes,
                              std::size_t maxOps,
                              const ComputeRewriteBuild &rewrite,
-                             const wolvrix::lib::grh::Graph &graph)
+                             const wolvrix::lib::core::Graph &graph)
         {
             const auto view = buildNodeClusterView(clusters, nodeDag, nodeCount);
             const auto valueEdges = buildClusterValueEdges(view, rewrite, graph);
@@ -3959,13 +3962,13 @@ namespace wolvrix::lib::transform
             return out;
         }
 
-        bool topoSortLocalOps(const wolvrix::lib::grh::Graph &graph,
-                              const std::vector<wolvrix::lib::grh::OperationId> &ops,
-                              std::vector<wolvrix::lib::grh::OperationId> &out,
+        bool topoSortLocalOps(const wolvrix::lib::core::Graph &graph,
+                              const std::vector<wolvrix::lib::core::OperationId> &ops,
+                              std::vector<wolvrix::lib::core::OperationId> &out,
                               std::string &error)
         {
             out.clear();
-            const std::vector<wolvrix::lib::grh::OperationId> uniqueOps =
+            const std::vector<wolvrix::lib::core::OperationId> uniqueOps =
                 uniqueOpsPreservingOrder(ops);
             if (uniqueOps.size() < 2)
             {
@@ -3973,15 +3976,15 @@ namespace wolvrix::lib::transform
                 return true;
             }
 
-            std::unordered_set<wolvrix::lib::grh::OperationId, wolvrix::lib::grh::OperationIdHash> local;
+            std::unordered_set<wolvrix::lib::core::OperationId, wolvrix::lib::core::OperationIdHash> local;
             local.reserve(uniqueOps.size());
             for (const auto opId : uniqueOps)
             {
                 local.insert(opId);
             }
 
-            wolvrix::lib::toposort::TopoDag<wolvrix::lib::grh::OperationId,
-                                            wolvrix::lib::grh::OperationIdHash>
+            wolvrix::lib::core::detail::TopoDag<wolvrix::lib::core::OperationId,
+                                            wolvrix::lib::core::OperationIdHash>
                 dag;
             dag.reserveNodes(uniqueOps.size());
             for (const auto opId : uniqueOps)
@@ -4006,7 +4009,7 @@ namespace wolvrix::lib::transform
                 out.reserve(uniqueOps.size());
                 for (const auto &layer : layers)
                 {
-                    std::vector<wolvrix::lib::grh::OperationId> ordered(layer.begin(), layer.end());
+                    std::vector<wolvrix::lib::core::OperationId> ordered(layer.begin(), layer.end());
                     std::sort(ordered.begin(),
                               ordered.end(),
                               [](const auto lhs, const auto rhs)
@@ -4047,7 +4050,7 @@ namespace wolvrix::lib::transform
             }
         }
 
-        bool buildComputeNodeRewrite(wolvrix::lib::grh::Graph &graph,
+        bool buildComputeNodeRewrite(wolvrix::lib::core::Graph &graph,
                                      const ActivityScheduleOptions &options,
                                      const ActivityOpData &opData,
                                      std::vector<ActivityOpClass> &opClasses,
@@ -4110,7 +4113,7 @@ namespace wolvrix::lib::transform
                 out.commitNodes.push_back(std::move(commit));
             }
 
-            auto ensureRootValue = [&](wolvrix::lib::grh::ValueId value, bool commitRoot) {
+            auto ensureRootValue = [&](wolvrix::lib::core::ValueId value, bool commitRoot) {
                 if (!value.valid() || value.graph != graph.id())
                 {
                     if (commitRoot)
@@ -4300,7 +4303,7 @@ namespace wolvrix::lib::transform
             return true;
         }
 
-        bool exportComputeDagJson(const wolvrix::lib::grh::Graph &graph,
+        bool exportComputeDagJson(const wolvrix::lib::core::Graph &graph,
                                   const ActivityScheduleOptions &options,
                                   const ComputeRewriteBuild &rewrite,
                                   std::string &error)
@@ -4310,9 +4313,9 @@ namespace wolvrix::lib::transform
                 return true;
             }
 
-            using wolvrix::lib::grh::OperationId;
-            using wolvrix::lib::grh::OperationIdHash;
-            using wolvrix::lib::grh::ValueId;
+            using wolvrix::lib::core::OperationId;
+            using wolvrix::lib::core::OperationIdHash;
+            using wolvrix::lib::core::ValueId;
 
             std::vector<OperationId> ops;
             std::unordered_set<OperationId, OperationIdHash> seenOps;
@@ -4454,7 +4457,7 @@ namespace wolvrix::lib::transform
                 const auto op = graph.getOperation(opId);
                 out << "    {\"id\":" << nodeId
                     << ",\"op_id\":" << opId.index
-                    << ",\"kind\":\"" << escapeJsonString(std::string(wolvrix::lib::grh::toString(op.kind())))
+                    << ",\"kind\":\"" << escapeJsonString(std::string(wolvrix::lib::core::toString(op.kind())))
                     << "\",\"symbol\":\"" << escapeJsonString(std::string(op.symbolText()))
                     << "\",\"topo_pos\":" << nodeId
                     << ",\"attrs\":{\"granularity\":\"op\""
@@ -4520,7 +4523,7 @@ namespace wolvrix::lib::transform
             return true;
         }
 
-        bool materializeComputeNodeSchedule(const wolvrix::lib::grh::Graph &graph,
+        bool materializeComputeNodeSchedule(const wolvrix::lib::core::Graph &graph,
                                             const ActivityScheduleOptions &options,
                                             const ActivityOpData &opData,
                                             ComputeRewriteBuild &rewrite,
@@ -4774,7 +4777,7 @@ namespace wolvrix::lib::transform
             };
             for (uint32_t segmentId = 0; segmentId < computeSupernodes.size(); ++segmentId)
             {
-                std::vector<wolvrix::lib::grh::OperationId> ops;
+                std::vector<wolvrix::lib::core::OperationId> ops;
                 std::vector<uint32_t> supernodeComputeNodes;
                 auto flushComputeSupernode = [&]() -> bool
                 {
@@ -4782,7 +4785,7 @@ namespace wolvrix::lib::transform
                     {
                         return true;
                     }
-                    std::vector<wolvrix::lib::grh::OperationId> orderedOps;
+                    std::vector<wolvrix::lib::core::OperationId> orderedOps;
                     if (!topoSortLocalOps(graph, ops, orderedOps, error))
                     {
                         return false;
@@ -4807,7 +4810,7 @@ namespace wolvrix::lib::transform
                         maxOpsPerSplitComputeNode != 0 &&
                         nodeOps.size() > maxOpsPerSplitComputeNode)
                     {
-                        std::vector<wolvrix::lib::grh::OperationId> orderedNodeOps;
+                        std::vector<wolvrix::lib::core::OperationId> orderedNodeOps;
                         if (!topoSortLocalOps(graph, nodeOps, orderedNodeOps, error))
                         {
                             return false;
@@ -4821,7 +4824,7 @@ namespace wolvrix::lib::transform
                             }
                             const std::size_t end =
                                 std::min(orderedNodeOps.size(), begin + maxOpsPerSplitComputeNode);
-                            std::vector<wolvrix::lib::grh::OperationId> chunkOps(
+                            std::vector<wolvrix::lib::core::OperationId> chunkOps(
                                 orderedNodeOps.begin() + static_cast<std::ptrdiff_t>(begin),
                                 orderedNodeOps.begin() + static_cast<std::ptrdiff_t>(end));
                             build.supernodeToOps.push_back(std::move(chunkOps));
@@ -4880,7 +4883,7 @@ namespace wolvrix::lib::transform
             {
                 build.valueFanout.assign(graph.values().back().index, {});
                 build.valueSourceKind.assign(graph.values().back().index + 1,
-                                             wolvrix::lib::grh::OperationKind::kConstant);
+                                             ::wolvrix::lib::dialect::grh::op::constant);
                 build.valueSourceSupernode.assign(graph.values().back().index + 1, kInvalidActivitySupernodeId);
                 for (const auto valueId : graph.values())
                 {
@@ -5047,24 +5050,24 @@ namespace wolvrix::lib::transform
     } // namespace
 
     ActivitySchedulePass::ActivitySchedulePass()
-        : Pass("activity-schedule",
+        : core::Pass("activity-schedule",
                "activity-schedule",
-               "Build activity schedule for a single graph"),
+               "Build activity schedule for a single graph", detail::validateRtlInputWithoutSemanticPartitions),
           options_({})
     {
     }
 
     ActivitySchedulePass::ActivitySchedulePass(ActivityScheduleOptions options)
-        : Pass("activity-schedule",
+        : core::Pass("activity-schedule",
                "activity-schedule",
-               "Build activity schedule for a single graph"),
+               "Build activity schedule for a single graph", detail::validateRtlInputWithoutSemanticPartitions),
           options_(std::move(options))
     {
     }
 
-    PassResult ActivitySchedulePass::run()
+    core::PassResult ActivitySchedulePass::run()
     {
-        PassResult result;
+        core::PassResult result;
         const auto totalStart = std::chrono::steady_clock::now();
         if (options_.path.empty())
         {
@@ -5117,7 +5120,7 @@ namespace wolvrix::lib::transform
         }
 
         bool graphChanged = false;
-        std::vector<wolvrix::lib::grh::OperationId> opsNeedingSymbol;
+        std::vector<wolvrix::lib::core::OperationId> opsNeedingSymbol;
         opsNeedingSymbol.reserve(graph->operations().size());
         for (const auto opId : graph->operations())
         {
@@ -5127,7 +5130,7 @@ namespace wolvrix::lib::transform
                 error(*graph,
                       op,
                       "activity-schedule guard: target graph must not contain hierarchical ops kind=" +
-                          std::string(wolvrix::lib::grh::toString(op.kind())));
+                          std::string(wolvrix::lib::core::toString(op.kind())));
                 result.failed = true;
             }
             if (!graph->operationSymbol(opId).valid() && isPartitionableOpKind(op.kind()))

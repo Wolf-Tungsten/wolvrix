@@ -82,7 +82,7 @@ Both Python mixed-source entry points accept `pipeline="grh-pre-flatten"`:
 diagnostics = session.read_firrtl(
     "rtl/Top.fir",
     tops=["Top"],
-    firrtl_options={"node_annotations": True, "lower_threads": 10},
+    firrtl_options={"node_annotations": False, "lower_threads": 10},
     pipeline="grh-pre-flatten",
     out_design="design.main",
 )

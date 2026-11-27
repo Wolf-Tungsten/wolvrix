@@ -1,6 +1,9 @@
 #include "transform/instance_inline.hpp"
+#include "core/detail/rewrite_provenance.hpp"
+#include "dialect/grh/ops.hpp"
+#include "input_validation.hpp"
 
-#include "core/grh.hpp"
+#include "core/wolvrix.hpp"
 #include "core/transform.hpp"
 
 #include <functional>
@@ -15,29 +18,29 @@ namespace wolvrix::lib::transform
 
     namespace
     {
-        using ValueMap = std::unordered_map<wolvrix::lib::grh::ValueId,
-                                            wolvrix::lib::grh::ValueId,
-                                            wolvrix::lib::grh::ValueIdHash>;
+        using ValueMap = std::unordered_map<wolvrix::lib::core::ValueId,
+                                            wolvrix::lib::core::ValueId,
+                                            wolvrix::lib::core::ValueIdHash>;
 
         struct PendingAttr
         {
-            wolvrix::lib::grh::OperationId op;
+            wolvrix::lib::core::OperationId op;
             std::string key;
             std::string oldValue;
         };
 
         struct AliasOutput
         {
-            wolvrix::lib::grh::ValueId source;
-            wolvrix::lib::grh::ValueId target;
+            wolvrix::lib::core::ValueId source;
+            wolvrix::lib::core::ValueId target;
         };
 
         struct ResolvedTarget
         {
-            wolvrix::lib::grh::Graph *rootGraph = nullptr;
-            wolvrix::lib::grh::Graph *parentGraph = nullptr;
-            wolvrix::lib::grh::Graph *childGraph = nullptr;
-            wolvrix::lib::grh::OperationId instanceOp = wolvrix::lib::grh::OperationId::invalid();
+            wolvrix::lib::core::Graph *rootGraph = nullptr;
+            wolvrix::lib::core::Graph *parentGraph = nullptr;
+            wolvrix::lib::core::Graph *childGraph = nullptr;
+            wolvrix::lib::core::OperationId instanceOp = wolvrix::lib::core::OperationId::invalid();
             std::vector<std::string> segments;
             std::string prefix;
         };
@@ -52,11 +55,11 @@ namespace wolvrix::lib::transform
 
         struct Reporter
         {
-            std::function<void(const wolvrix::lib::grh::Graph &, std::string)> graphError;
-            std::function<void(const wolvrix::lib::grh::Graph &, const wolvrix::lib::grh::Operation &, std::string)> opError;
+            std::function<void(const wolvrix::lib::core::Graph &, std::string)> graphError;
+            std::function<void(const wolvrix::lib::core::Graph &, const wolvrix::lib::core::Operation &, std::string)> opError;
         };
 
-        std::optional<std::string> getAttrString(const wolvrix::lib::grh::Operation &op,
+        std::optional<std::string> getAttrString(const wolvrix::lib::core::Operation &op,
                                                  std::string_view key)
         {
             auto attr = op.attr(key);
@@ -71,7 +74,7 @@ namespace wolvrix::lib::transform
             return std::nullopt;
         }
 
-        std::optional<std::vector<std::string>> getAttrStrings(const wolvrix::lib::grh::Operation &op,
+        std::optional<std::vector<std::string>> getAttrStrings(const wolvrix::lib::core::Operation &op,
                                                                std::string_view key)
         {
             auto attr = op.attr(key);
@@ -110,7 +113,7 @@ namespace wolvrix::lib::transform
             return out;
         }
 
-        bool hasXmrOps(const wolvrix::lib::grh::Graph &graph)
+        bool hasXmrOps(const wolvrix::lib::core::Graph &graph)
         {
             for (const auto opId : graph.operations())
             {
@@ -119,8 +122,8 @@ namespace wolvrix::lib::transform
                     continue;
                 }
                 const auto op = graph.getOperation(opId);
-                if (op.kind() == wolvrix::lib::grh::OperationKind::kXMRRead ||
-                    op.kind() == wolvrix::lib::grh::OperationKind::kXMRWrite)
+                if (op.kind() == ::wolvrix::lib::dialect::grh::op::xmrRead ||
+                    op.kind() == ::wolvrix::lib::dialect::grh::op::xmrWrite)
                 {
                     return true;
                 }
@@ -128,12 +131,12 @@ namespace wolvrix::lib::transform
             return false;
         }
 
-        bool isStatefulKind(wolvrix::lib::grh::OperationKind kind)
+        bool isStatefulKind(wolvrix::lib::core::OperationKind kind)
         {
             switch (kind)
             {
-            case wolvrix::lib::grh::OperationKind::kRegister:
-            case wolvrix::lib::grh::OperationKind::kLatch:
+            case ::wolvrix::lib::dialect::grh::op::registerDecl:
+            case ::wolvrix::lib::dialect::grh::op::latch:
                 return true;
             default:
                 return false;
@@ -142,7 +145,7 @@ namespace wolvrix::lib::transform
 
         std::string normalizeComponent(std::string_view text)
         {
-            std::string normalized = wolvrix::lib::grh::Graph::normalizeComponent(text);
+            std::string normalized = wolvrix::lib::core::Graph::normalizeComponent(text);
             if (normalized.empty())
             {
                 normalized = "inst";
@@ -166,14 +169,14 @@ namespace wolvrix::lib::transform
             return out;
         }
 
-        wolvrix::lib::grh::SymbolId internUniqueSymbol(wolvrix::lib::grh::Graph &graph,
+        wolvrix::lib::core::SymbolId internUniqueSymbol(wolvrix::lib::core::Graph &graph,
                                                        const std::string &base)
         {
             std::string candidate = base;
             int suffix = 0;
             while (true)
             {
-                wolvrix::lib::grh::SymbolId sym = graph.internSymbol(candidate);
+                wolvrix::lib::core::SymbolId sym = graph.internSymbol(candidate);
                 if (sym.valid())
                 {
                     return sym;
@@ -182,8 +185,8 @@ namespace wolvrix::lib::transform
             }
         }
 
-        bool attrsEqual(const wolvrix::lib::grh::Operation &lhs,
-                        const wolvrix::lib::grh::Operation &rhs)
+        bool attrsEqual(const wolvrix::lib::core::Operation &lhs,
+                        const wolvrix::lib::core::Operation &rhs)
         {
             const auto lhsAttrs = lhs.attrs();
             const auto rhsAttrs = rhs.attrs();
@@ -205,15 +208,15 @@ namespace wolvrix::lib::transform
         // DPI import equivalence is a signature check: provenance attrs such
         // as originModules differ per defining module and must not block the
         // merge of duplicate import declarations.
-        bool dpiAttrsEqual(const wolvrix::lib::grh::Operation &lhs,
-                           const wolvrix::lib::grh::Operation &rhs)
+        bool dpiAttrsEqual(const wolvrix::lib::core::Operation &lhs,
+                           const wolvrix::lib::core::Operation &rhs)
         {
-            auto attrCount = [](const wolvrix::lib::grh::Operation &op)
+            auto attrCount = [](const wolvrix::lib::core::Operation &op)
             {
                 std::size_t count = 0;
                 for (const auto &attr : op.attrs())
                 {
-                    if (attr.key != kOriginModulesKey)
+                    if (attr.key != core::detail::kOriginModulesKey)
                     {
                         ++count;
                     }
@@ -226,7 +229,7 @@ namespace wolvrix::lib::transform
             }
             for (const auto &attr : lhs.attrs())
             {
-                if (attr.key == kOriginModulesKey)
+                if (attr.key == core::detail::kOriginModulesKey)
                 {
                     continue;
                 }
@@ -258,11 +261,11 @@ namespace wolvrix::lib::transform
             return prefix;
         }
 
-        wolvrix::lib::grh::OperationId findUniqueInstance(const wolvrix::lib::grh::Graph &graph,
+        wolvrix::lib::core::OperationId findUniqueInstance(const wolvrix::lib::core::Graph &graph,
                                                           std::string_view instanceName,
                                                           std::string &error)
         {
-            wolvrix::lib::grh::OperationId found = wolvrix::lib::grh::OperationId::invalid();
+            wolvrix::lib::core::OperationId found = wolvrix::lib::core::OperationId::invalid();
             for (const auto opId : graph.operations())
             {
                 if (!opId.valid())
@@ -270,7 +273,7 @@ namespace wolvrix::lib::transform
                     continue;
                 }
                 const auto op = graph.getOperation(opId);
-                if (op.kind() != wolvrix::lib::grh::OperationKind::kInstance)
+                if (op.kind() != ::wolvrix::lib::dialect::grh::op::instance)
                 {
                     continue;
                 }
@@ -282,7 +285,7 @@ namespace wolvrix::lib::transform
                 if (found.valid())
                 {
                     error = "duplicate instanceName in graph: " + std::string(instanceName);
-                    return wolvrix::lib::grh::OperationId::invalid();
+                    return wolvrix::lib::core::OperationId::invalid();
                 }
                 found = opId;
             }
@@ -293,7 +296,7 @@ namespace wolvrix::lib::transform
             return found;
         }
 
-        std::optional<ResolvedTarget> resolveTargetPath(wolvrix::lib::grh::Design &design,
+        std::optional<ResolvedTarget> resolveTargetPath(wolvrix::lib::core::Design &design,
                                                         std::string_view path,
                                                         std::string &error)
         {
@@ -304,14 +307,14 @@ namespace wolvrix::lib::transform
                 return std::nullopt;
             }
 
-            wolvrix::lib::grh::Graph *root = design.findGraph(segments.front());
+            wolvrix::lib::core::Graph *root = design.findGraph(segments.front());
             if (root == nullptr)
             {
                 error = "instance-inline root graph not found: " + segments.front();
                 return std::nullopt;
             }
 
-            wolvrix::lib::grh::Graph *current = root;
+            wolvrix::lib::core::Graph *current = root;
             for (std::size_t i = 1; i < segments.size(); ++i)
             {
                 std::string hopError;
@@ -328,7 +331,7 @@ namespace wolvrix::lib::transform
                     error = "instance-inline instance missing moduleName: " + segments[i];
                     return std::nullopt;
                 }
-                wolvrix::lib::grh::Graph *child = design.findGraph(*moduleName);
+                wolvrix::lib::core::Graph *child = design.findGraph(*moduleName);
                 if (child == nullptr)
                 {
                     error = "instance-inline child graph not found: " + *moduleName;
@@ -347,11 +350,11 @@ namespace wolvrix::lib::transform
         }
 
         bool addResultChecked(const Reporter &reporter,
-                              const wolvrix::lib::grh::Graph &source,
-                              wolvrix::lib::grh::Graph &target,
-                              wolvrix::lib::grh::OperationId newOp,
-                              wolvrix::lib::grh::ValueId newValue,
-                              const wolvrix::lib::grh::Operation &srcOp,
+                              const wolvrix::lib::core::Graph &source,
+                              wolvrix::lib::core::Graph &target,
+                              wolvrix::lib::core::OperationId newOp,
+                              wolvrix::lib::core::ValueId newValue,
+                              const wolvrix::lib::core::Operation &srcOp,
                               std::string_view path)
         {
             if (!newValue.valid())
@@ -375,10 +378,10 @@ namespace wolvrix::lib::transform
             return true;
         }
 
-        wolvrix::lib::grh::ValueId mapInputPortType(wolvrix::lib::grh::Graph &parent,
-                                                     const wolvrix::lib::grh::Graph &child,
-                                                     wolvrix::lib::grh::ValueId childValue,
-                                                     wolvrix::lib::grh::ValueId parentValue,
+        wolvrix::lib::core::ValueId mapInputPortType(wolvrix::lib::core::Graph &parent,
+                                                     const wolvrix::lib::core::Graph &child,
+                                                     wolvrix::lib::core::ValueId childValue,
+                                                     wolvrix::lib::core::ValueId parentValue,
                                                      std::string &error)
         {
             const auto expected = child.valueLogicalType(childValue);
@@ -392,18 +395,18 @@ namespace wolvrix::lib::transform
                 error = "instance-inline input port requires equal width and compatible kind/domain";
                 return {};
             }
-            const wolvrix::lib::grh::ValueId view = parent.createTemporaryValue(expected);
-            const wolvrix::lib::grh::OperationId assign =
-                parent.createTemporaryOperation(wolvrix::lib::grh::OperationKind::kAssign);
+            const wolvrix::lib::core::ValueId view = parent.createTemporaryValue(expected);
+            const wolvrix::lib::core::OperationId assign =
+                parent.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::assign);
             parent.addOperand(assign, parentValue);
             parent.addResult(assign, view);
             return view;
         }
 
-        bool mapOutputPortType(wolvrix::lib::grh::Graph &parent,
-                               const wolvrix::lib::grh::Graph &child,
-                               wolvrix::lib::grh::ValueId childValue,
-                               wolvrix::lib::grh::ValueId parentValue,
+        bool mapOutputPortType(wolvrix::lib::core::Graph &parent,
+                               const wolvrix::lib::core::Graph &child,
+                               wolvrix::lib::core::ValueId childValue,
+                               wolvrix::lib::core::ValueId parentValue,
                                ValueMap &portMap, std::vector<AliasOutput> &aliases,
                                std::string &error)
         {
@@ -425,9 +428,9 @@ namespace wolvrix::lib::transform
             return true;
         }
 
-        bool buildPortMap(const wolvrix::lib::grh::Graph &child,
-                          wolvrix::lib::grh::Graph &parent,
-                          const wolvrix::lib::grh::Operation &instOp,
+        bool buildPortMap(const wolvrix::lib::core::Graph &child,
+                          wolvrix::lib::core::Graph &parent,
+                          const wolvrix::lib::core::Operation &instOp,
                           ValueMap &portMap,
                           std::vector<AliasOutput> &aliasOutputs,
                           std::string &error)
@@ -459,7 +462,7 @@ namespace wolvrix::lib::transform
                 return false;
             }
 
-            std::unordered_map<std::string_view, wolvrix::lib::grh::ValueId> childInputsByName;
+            std::unordered_map<std::string_view, wolvrix::lib::core::ValueId> childInputsByName;
             if (inputNames)
             {
                 childInputsByName.reserve(child.inputPorts().size());
@@ -471,7 +474,7 @@ namespace wolvrix::lib::transform
 
             for (std::size_t i = 0; i < inputCount; ++i)
             {
-                wolvrix::lib::grh::ValueId childValue = wolvrix::lib::grh::ValueId::invalid();
+                wolvrix::lib::core::ValueId childValue = wolvrix::lib::core::ValueId::invalid();
                 if (inputNames)
                 {
                     auto it = childInputsByName.find((*inputNames)[i]);
@@ -491,7 +494,7 @@ namespace wolvrix::lib::transform
                 portMap.emplace(childValue, mapped);
             }
 
-            std::unordered_map<std::string_view, wolvrix::lib::grh::ValueId> childOutputsByName;
+            std::unordered_map<std::string_view, wolvrix::lib::core::ValueId> childOutputsByName;
             if (outputNames)
             {
                 childOutputsByName.reserve(child.outputPorts().size());
@@ -503,7 +506,7 @@ namespace wolvrix::lib::transform
 
             for (std::size_t i = 0; i < outputCount; ++i)
             {
-                wolvrix::lib::grh::ValueId childValue = wolvrix::lib::grh::ValueId::invalid();
+                wolvrix::lib::core::ValueId childValue = wolvrix::lib::core::ValueId::invalid();
                 if (outputNames)
                 {
                     auto it = childOutputsByName.find((*outputNames)[i]);
@@ -570,7 +573,7 @@ namespace wolvrix::lib::transform
             auto &source = *targetInfo.childGraph;
             auto &target = *targetInfo.parentGraph;
 
-            auto requireMappedPort = [&](wolvrix::lib::grh::ValueId valueId, std::string_view role) {
+            auto requireMappedPort = [&](wolvrix::lib::core::ValueId valueId, std::string_view role) {
                 if (portMap.find(valueId) == portMap.end())
                 {
                     reporter.graphError(source, "instance-inline missing mapping for port value (" + std::string(role) + ")");
@@ -610,7 +613,7 @@ namespace wolvrix::lib::transform
                     continue;
                 }
                 const auto value = source.getValue(valueId);
-                wolvrix::lib::grh::SymbolId newSym = wolvrix::lib::grh::SymbolId::invalid();
+                wolvrix::lib::core::SymbolId newSym = wolvrix::lib::core::SymbolId::invalid();
                 if (source.isDeclaredSymbol(value.symbol()))
                 {
                     const std::string base = std::string(value.symbolText());
@@ -638,9 +641,9 @@ namespace wolvrix::lib::transform
             std::unordered_map<std::string, std::string> opRename;
             std::vector<PendingAttr> pendingAttrs;
 
-            auto rewriteAttr = [&](wolvrix::lib::grh::OperationId newOp,
+            auto rewriteAttr = [&](wolvrix::lib::core::OperationId newOp,
                                    const std::string &key,
-                                   const wolvrix::lib::grh::AttributeValue &value) {
+                                   const wolvrix::lib::core::AttributeValue &value) {
                 target.setAttr(newOp, key, value);
                 if (key != "regSymbol" &&
                     key != "latchSymbol" && key != "targetImportSymbol")
@@ -670,19 +673,19 @@ namespace wolvrix::lib::transform
                 }
                 const auto op = source.getOperation(opId);
 
-                if (op.kind() == wolvrix::lib::grh::OperationKind::kDpicImport)
+                if (op.kind() == ::wolvrix::lib::dialect::grh::op::dpicImport)
                 {
                     const std::string opName = std::string(op.symbolText());
                     if (opName.empty())
                     {
-                        reporter.opError(source, op, "instance-inline encountered kDpicImport without symbol");
+                        reporter.opError(source, op, "instance-inline encountered grh.dpicImport without symbol");
                         return false;
                     }
                     const auto existingId = target.findOperation(opName);
                     if (existingId.valid())
                     {
                         const auto existing = target.getOperation(existingId);
-                        if (existing.kind() != wolvrix::lib::grh::OperationKind::kDpicImport ||
+                        if (existing.kind() != ::wolvrix::lib::dialect::grh::op::dpicImport ||
                             !dpiAttrsEqual(existing, op))
                         {
                             reporter.opError(source, op, "instance-inline DPI import conflicts with existing operation");
@@ -693,16 +696,16 @@ namespace wolvrix::lib::transform
                         // without originModules belongs to the graph being
                         // inlined.
                         std::vector<std::string> origins =
-                            getOriginModules(source, opId).value_or(std::vector<std::string>{targetInfo.prefix});
+                            core::detail::getOriginModules(source, opId).value_or(std::vector<std::string>{targetInfo.prefix});
                         if (!origins.empty())
                         {
                             std::vector<std::string> merged =
-                                getOriginModules(target, existingId).value_or(std::vector<std::string>{});
+                                core::detail::getOriginModules(target, existingId).value_or(std::vector<std::string>{});
                             for (const std::string &module : origins)
                             {
-                                appendOriginModule(merged, module);
+                                core::detail::appendOriginModule(merged, module);
                             }
-                            target.setAttr(existingId, kOriginModulesKey, std::move(merged));
+                            target.setAttr(existingId, core::detail::kOriginModulesKey, std::move(merged));
                         }
                         opRename.emplace(opName, opName);
                         continue;
@@ -718,7 +721,7 @@ namespace wolvrix::lib::transform
                         reporter.opError(source, op, "instance-inline DPI import symbol collision");
                         return false;
                     }
-                    const auto newOp = target.createOperation(wolvrix::lib::grh::OperationKind::kDpicImport, sym);
+                    const auto newOp = target.createOperation(::wolvrix::lib::dialect::grh::op::dpicImport, sym);
                     if (op.srcLoc())
                     {
                         target.setOpSrcLoc(newOp, *op.srcLoc());
@@ -732,7 +735,7 @@ namespace wolvrix::lib::transform
                     continue;
                 }
 
-                wolvrix::lib::grh::SymbolId newSym = wolvrix::lib::grh::SymbolId::invalid();
+                wolvrix::lib::core::SymbolId newSym = wolvrix::lib::core::SymbolId::invalid();
                 if ((op.symbol().valid() && source.isDeclaredSymbol(op.symbol())) || isStatefulKind(op.kind()))
                 {
                     const std::string base = std::string(op.symbolText());
@@ -767,16 +770,16 @@ namespace wolvrix::lib::transform
                 // inlined instance's path (dedup, stable order).
                 {
                     std::vector<std::string> origins =
-                        getOriginModules(target, newOp).value_or(std::vector<std::string>{});
+                        core::detail::getOriginModules(target, newOp).value_or(std::vector<std::string>{});
                     if (origins.empty())
                     {
                         origins.push_back(targetInfo.prefix);
                     }
                     else
                     {
-                        prependOriginModule(origins, targetInfo.prefix);
+                        core::detail::prependOriginModule(origins, targetInfo.prefix);
                     }
-                    target.setAttr(newOp, kOriginModulesKey, std::move(origins));
+                    target.setAttr(newOp, core::detail::kOriginModulesKey, std::move(origins));
                 }
                 for (const auto operand : op.operands())
                 {
@@ -829,12 +832,12 @@ namespace wolvrix::lib::transform
                     return false;
                 }
                 const auto assignOp =
-                    target.createOperation(wolvrix::lib::grh::OperationKind::kAssign, target.makeInternalOpSym());
+                    target.createOperation(::wolvrix::lib::dialect::grh::op::assign, target.makeInternalOpSym());
                 target.addOperand(assignOp, alias.source);
                 target.addResult(assignOp, alias.target);
-                target.setOpSrcLoc(assignOp, makeTransformSrcLoc("instance-inline", "alias_output"));
+                target.setOpSrcLoc(assignOp, core::detail::makeTransformSrcLoc("instance-inline", "alias_output"));
                 // Synthetic alias assign exists because of this instance.
-                target.setAttr(assignOp, kOriginModulesKey,
+                target.setAttr(assignOp, core::detail::kOriginModulesKey,
                                std::vector<std::string>{targetInfo.prefix});
                 ++stats.aliasAssigns;
                 ++stats.opsCloned;
@@ -851,14 +854,14 @@ namespace wolvrix::lib::transform
     }
 
     InstanceInlinePass::InstanceInlinePass(InstanceInlineOptions options)
-        : Pass("instance-inline", "instance-inline", "Inline one selected instance without recursive flatten"),
+        : core::Pass("instance-inline", "instance-inline", "Inline one selected instance without recursive flatten", detail::validateRtlInputWithoutSemanticPartitions),
           options_(std::move(options))
     {
     }
 
-    PassResult InstanceInlinePass::run()
+    core::PassResult InstanceInlinePass::run()
     {
-        PassResult result;
+        core::PassResult result;
 
         if (options_.path.empty())
         {
@@ -907,11 +910,11 @@ namespace wolvrix::lib::transform
 
         CloneStats stats;
         const Reporter reporter{
-            [this](const wolvrix::lib::grh::Graph &graph, std::string message) {
+            [this](const wolvrix::lib::core::Graph &graph, std::string message) {
                 error(graph, std::move(message));
             },
-            [this](const wolvrix::lib::grh::Graph &graph,
-                   const wolvrix::lib::grh::Operation &op,
+            [this](const wolvrix::lib::core::Graph &graph,
+                   const wolvrix::lib::core::Operation &op,
                    std::string message) {
                 error(graph, op, std::move(message));
             }};

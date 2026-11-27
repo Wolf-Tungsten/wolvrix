@@ -1,5 +1,7 @@
 #include "emit/system_verilog.hpp"
-#include "core/grh.hpp"
+#include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
+#include "core/wolvrix.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -8,7 +10,7 @@
 #include <vector>
 
 using namespace wolvrix::lib::emit;
-using namespace wolvrix::lib::grh;
+using namespace wolvrix::lib::core;
 
 namespace
 {
@@ -35,14 +37,14 @@ Design buildDesign()
     Graph &graph = design.createGraph("mem_init");
     design.markAsTop(graph.symbol());
 
-    OperationId memOp = graph.createOperation(OperationKind::kRegister, graph.internSymbol("mem"));
+    OperationId memOp = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol("mem"));
     graph.setAttr(memOp, "width", static_cast<int64_t>(128));
     graph.setAttr(memOp, "isSigned", false);
     graph.setAttr(memOp, "shape", std::vector<int64_t>{16});
-    graph.setAttr(memOp, "initKind", std::vector<std::string>{"readmemh", "readmemb"});
-    graph.setAttr(memOp, "initFile", std::vector<std::string>{"mem_init.hex", "mem_init.bin"});
-    graph.setAttr(memOp, "initStart", std::vector<int64_t>{-1, 2});
-    graph.setAttr(memOp, "initLen", std::vector<int64_t>{0, 6});
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, memOp, {
+        {::wolvrix::lib::dialect::grh::InitKind::Readmem, {}, "mem_init.hex", "hex"},
+        {::wolvrix::lib::dialect::grh::InitKind::Readmem, {}, "mem_init.bin", "bin", 2, 6},
+    });
 
     return design;
 }

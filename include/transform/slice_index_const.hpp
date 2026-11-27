@@ -6,12 +6,12 @@
 namespace wolvrix::lib::transform
 {
 
-    class SliceIndexConstPass : public Pass
+    class SliceIndexConstPass : public core::Pass
     {
     public:
         SliceIndexConstPass();
 
-        PassResult run() override;
+        core::PassResult run() override;
     };
 
 } // namespace wolvrix::lib::transform

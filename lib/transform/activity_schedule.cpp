@@ -2855,13 +2855,12 @@ namespace wolvrix::lib::transform
                     }
                     if (!isLocalSharedComputeOpKind(graph_.opKind(defOp)))
                     {
-                        if (opHasSideEffects(graph_.getOperation(defOp)))
+                        // This operand crosses a node boundary. Its producer
+                        // must run even when computing the value has no side effects.
+                        ensureComputeNodeForOp(defOp, true);
+                        if (!error_.empty())
                         {
-                            ensureComputeNodeForOp(defOp, true);
-                            if (!error_.empty())
-                            {
-                                return;
-                            }
+                            return;
                         }
                         addBoundary(nodeId, operand);
                         ++build_.stats.computeNodeBoundaryInputsTotal;

@@ -3377,6 +3377,7 @@ private:
 
         DpiCallStmt dpi;
         dpi.targetImportSymbol = std::string(subroutine.name);
+        std::vector<std::pair<PlanSymbolId, ExprNodeId>> copyOut;
 
         for (std::size_t i = 0; i < formals.size(); ++i)
         {
@@ -3417,7 +3418,8 @@ private:
                 dpi.results.push_back(resultSymbol);
                 WriteIntent intent;
                 intent.target = targetSymbol;
-                intent.value = makeSymbolExpr(resultSymbol, call.sourceRange.start());
+                intent.value = dpiCopyOutValue(resultSymbol, *formal, actualExpr, call.sourceRange.start());
+                copyOut.emplace_back(targetSymbol, intent.value);
                 intent.guard = currentGuard(call.sourceRange.start());
                 intent.domain = domain;
                 intent.isNonBlocking = false;
@@ -3443,6 +3445,10 @@ private:
         {
             return true;
         }
+        // All input arguments sample pre-call values. Subsequent statements in
+        // this process see the blocking copy-out before their NBA RHS is read.
+        for (const auto& [target, value] : copyOut)
+            updateProceduralValue(target, value);
 
         LoweredStmt stmt;
         stmt.kind = LoweredStmtKind::DpiCall;
@@ -3486,6 +3492,7 @@ private:
 
         DpiCallStmt dpi;
         dpi.targetImportSymbol = std::string(subroutine.name);
+        std::vector<std::pair<PlanSymbolId, ExprNodeId>> copyOut;
 
         for (std::size_t i = 0; i < formals.size(); ++i)
         {
@@ -3526,7 +3533,8 @@ private:
                 dpi.results.push_back(resultSymbol);
                 WriteIntent intent;
                 intent.target = targetSymbol;
-                intent.value = makeSymbolExpr(resultSymbol, call.sourceRange.start());
+                intent.value = dpiCopyOutValue(resultSymbol, *formal, actualExpr, call.sourceRange.start());
+                copyOut.emplace_back(targetSymbol, intent.value);
                 intent.guard = currentGuard(call.sourceRange.start());
                 intent.domain = domain;
                 intent.isNonBlocking = false;
@@ -3548,6 +3556,8 @@ private:
         {
             return kInvalidPlanIndex;
         }
+        for (const auto& [target, value] : copyOut)
+            updateProceduralValue(target, value);
 
         LoweredStmt stmt;
         stmt.kind = LoweredStmtKind::DpiCall;
@@ -6289,6 +6299,23 @@ private:
         node.symbol = symbol;
         node.location = location;
         return addNode(nullptr, std::move(node));
+    }
+
+    ExprNodeId dpiCopyOutValue(PlanSymbolId result, const slang::ast::FormalArgumentSymbol& formal,
+                               const slang::ast::Expression& actual, slang::SourceLocation location)
+    {
+        ExprNodeId value = makeSymbolExpr(result, location);
+        const auto& type = formal.getType();
+        if (type.isIntegral() && actual.type && actual.type->isIntegral() &&
+            (type.getBitWidth() != actual.type->getBitWidth() || type.isSigned() != actual.type->isSigned()))
+        {
+            lowering.values[value].widthHint = clampWidth(type.getBitWidth(), formal, diagnostics, "DPI argument");
+            lowering.values[value].isSigned = type.isSigned();
+            const auto width = clampWidth(actual.type->getBitWidth(), formal, diagnostics, "DPI output target");
+            value = resizeValueToWidth(value, width, type.isSigned(), location);
+            lowering.values[value].isSigned = actual.type->isSigned();
+        }
+        return value;
     }
 
     PlanSymbolId makeTempSymbol()
@@ -10095,6 +10122,7 @@ void collectSignals(const slang::ast::InstanceBodySymbol& body, ModulePlan& plan
             if (auto packedMemory =
                     analyzePackedElementMemoryType(variable->getType(), *variable, diagnostics))
             {
+                info.rowsFromPackedArray = true;
                 typeInfo.width = packedMemory->first;
                 typeInfo.memoryRows = packedMemory->second;
                 typeInfo.unpackedDims.clear();
@@ -15207,7 +15235,7 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
         return id;
     };
 
-    auto isPackedAggregateSymbol = [&](PlanSymbolId symbol) -> bool {
+    auto rowsFromPackedArray = [&](PlanSymbolId symbol) -> bool {
         if (!symbol.valid() || symbol.index >= signalBySymbol.size())
         {
             return false;
@@ -15215,7 +15243,7 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
         const SignalId signal = signalBySymbol[symbol.index];
         return signal != kInvalidPlanIndex &&
                signal < static_cast<SignalId>(plan.signals.size()) &&
-               isPackedAggregateVariable(plan.signals[signal]);
+               plan.signals[signal].rowsFromPackedArray;
     };
 
     auto getMemoryReadCandidate = [&](ExprNodeId id, MemoryReadUse& out) -> bool {
@@ -15257,7 +15285,7 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
                 lowering.values[next].kind == ExprNodeKind::Symbol)
             {
                 if (node.op == wolvrix::lib::grh::OperationKind::kSliceDynamic &&
-                    isPackedAggregateSymbol(lowering.values[next].symbol))
+                    rowsFromPackedArray(lowering.values[next].symbol))
                 {
                     return false;
                 }
@@ -15426,6 +15454,26 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
 
     for (const auto& stmt : lowering.loweredStmts)
     {
+        if (stmt.kind == LoweredStmtKind::DpiCall)
+        {
+            // The call samples these expressions at its event. An indexed
+            // memory operand supplies the current row without a read register.
+            std::unordered_set<ExprNodeId> visited;
+            auto visitInput = [&](ExprNodeId id) {
+                visitExpr(visitExpr, id, ControlDomain::Combinational, {}, {},
+                          kInvalidPlanIndex, stmt.location, visited);
+            };
+            visitInput(stmt.updateCond);
+            for (ExprNodeId arg : stmt.dpiCall.inArgs)
+            {
+                visitInput(arg);
+            }
+            for (ExprNodeId event : stmt.eventOperands)
+            {
+                visitInput(event);
+            }
+            continue;
+        }
         if (stmt.kind != LoweredStmtKind::Write)
         {
             continue;
@@ -16811,8 +16859,10 @@ public:
         createSignalValues();
         createInoutSignalValues();
         createMemoryOps();
-        emitMemoryPorts();
+        // Memory ports can consume same-process DPI results. A memory read used
+        // as a call argument is materialized on demand by emitExpr().
         emitSideEffects();
+        emitMemoryPorts();
         emitInstances();
         emitInstanceSliceWrites();
         emitXmrWrites();
@@ -20033,7 +20083,8 @@ private:
                 dataStep.node < static_cast<ExprNodeId>(lowering_.values.size()))
             {
                 const ExprNode& dataNode = lowering_.values[dataStep.node];
-                if (dataNode.kind == ExprNodeKind::Operation &&
+                if (plan_.signals[signal].rowsFromPackedArray &&
+                    dataNode.kind == ExprNodeKind::Operation &&
                     dataNode.op == wolvrix::lib::grh::OperationKind::kSliceDynamic)
                 {
                     return;

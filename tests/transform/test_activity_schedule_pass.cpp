@@ -1056,6 +1056,71 @@ int main()
     }
 
     {
+        currentCase = "indirect DPI and system function results";
+        using namespace wolvrix::lib::grh;
+        Design design;
+        auto &graph = design.createGraph("call_results");
+        design.markAsTop(graph.symbol());
+        const auto clk = makeValue(graph, "clk", 1);
+        graph.bindInputPort("clk", clk);
+        const auto enabled = makeConstant(graph, "one", "enabled", 1, "1'b1");
+        const auto dpiImport = graph.createOperation(OperationKind::kDpicImport, graph.internSymbol("sample"));
+        graph.setAttr(dpiImport, "argsDirection", std::vector<std::string>{});
+        graph.setAttr(dpiImport, "argsName", std::vector<std::string>{});
+        graph.setAttr(dpiImport, "argsWidth", std::vector<int64_t>{});
+        graph.setAttr(dpiImport, "argsSigned", std::vector<bool>{});
+        graph.setAttr(dpiImport, "argsType", std::vector<std::string>{});
+        graph.setAttr(dpiImport, "hasReturn", true);
+        graph.setAttr(dpiImport, "returnWidth", int64_t{8});
+        graph.setAttr(dpiImport, "returnSigned", false);
+        graph.setAttr(dpiImport, "returnType", std::string("logic"));
+        const auto sample = makeValue(graph, "sample_value", 8);
+        const auto call = graph.createOperation(OperationKind::kDpicCall);
+        graph.setAttr(call, "targetImportSymbol", std::string("sample"));
+        graph.setAttr(call, "hasReturn", true);
+        graph.setAttr(call, "inArgName", std::vector<std::string>{});
+        graph.setAttr(call, "outArgName", std::vector<std::string>{});
+        graph.setAttr(call, "eventEdge", std::vector<std::string>{"posedge"});
+        graph.addOperand(call, enabled);
+        graph.addOperand(call, clk);
+        graph.addResult(call, sample);
+
+        const auto width = makeValue(graph, "width", 32);
+        const auto clog2 = graph.createOperation(OperationKind::kSystemFunction);
+        graph.setAttr(clog2, "name", std::string("clog2"));
+        graph.addOperand(clog2, sample);
+        graph.addResult(clog2, width);
+        const auto tagged = makeValue(graph, "tagged", 40);
+        const auto concat = graph.createOperation(OperationKind::kConcat);
+        graph.addOperand(concat, width);
+        graph.addOperand(concat, sample);
+        graph.addResult(concat, tagged);
+        graph.bindOutputPort("tagged", tagged);
+
+        SessionStore session;
+        PassManager manager;
+        manager.options().session = &session;
+        manager.addPass(std::make_unique<ActivitySchedulePass>(ActivityScheduleOptions{.path = graph.symbol()}));
+        PassDiagnostics diagnostics;
+        if (!manager.run(design, diagnostics).success)
+            return fail("Could not schedule indirect call results");
+        const auto schedule = loadSchedule(session, graph.symbol());
+        if (const int rc = validateCommonScheduleShape(graph, schedule); rc != 0)
+            return rc;
+        std::vector<OperationId> callsAndConsumer;
+        for (const auto node : *schedule.topoOrder)
+        {
+            for (const auto op : (*schedule.supernodeToOps)[node])
+            {
+                if (op == call || op == clog2 || op == concat)
+                    callsAndConsumer.push_back(op);
+            }
+        }
+        if (callsAndConsumer != std::vector<OperationId>{call, clog2, concat})
+            return fail("Expected the DPI call and pure system function exactly once before their consumers");
+    }
+
+    {
         currentCase = "source_compute";
         wolvrix::lib::grh::Design design;
         auto &graph = design.createGraph("source_compute");

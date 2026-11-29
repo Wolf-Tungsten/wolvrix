@@ -173,10 +173,17 @@ int testGraphAssemblyDpiDisplay(const std::filesystem::path& sourcePath) {
     wolvrix::lib::grh::OperationId errorDisplayOpId = wolvrix::lib::grh::OperationId::invalid();
     std::unordered_map<std::string, wolvrix::lib::grh::OperationId> importOps;
     std::unordered_map<std::string, wolvrix::lib::grh::OperationId> callOps;
+    std::vector<wolvrix::lib::grh::OperationId> cellReads, cellWrites;
 
     for (wolvrix::lib::grh::OperationId opId : graph->operations()) {
         wolvrix::lib::grh::Operation op = graph->getOperation(opId);
         switch (op.kind()) {
+        case wolvrix::lib::grh::OperationKind::kMemoryReadPort:
+            if (getAttrString(op, "memSymbol") == "cells") cellReads.push_back(opId);
+            break;
+        case wolvrix::lib::grh::OperationKind::kMemoryWritePort:
+            if (getAttrString(op, "memSymbol") == "cells") cellWrites.push_back(opId);
+            break;
         case wolvrix::lib::grh::OperationKind::kSystemTask:
             if (auto name = getAttrString(op, "name")) {
                 if (*name == "display") {
@@ -386,6 +393,25 @@ int testGraphAssemblyDpiDisplay(const std::filesystem::path& sourcePath) {
     }
     if (graph->getValue(addCallResults[0]).symbolText().find("_val_") != 0) {
         return fail("dpi_add call return symbol mismatch");
+    }
+
+    if (!callOps.contains("dpi_update") || cellReads.size() != 1 || cellWrites.size() != 1) {
+        return fail("Expected one DPI update and one read/write port for cells");
+    }
+    const auto update = graph->getOperation(callOps.at("dpi_update"));
+    const auto write = graph->getOperation(cellWrites.front());
+    if (update.operands().size() != 3 || update.results().size() != 3 || write.operands().size() != 5 ||
+        graph->valueDef(update.operands()[1]) != cellReads.front() ||
+        write.operands()[1] != update.results()[2] || write.operands()[2] != update.results()[0] ||
+        write.operands()[4] != update.operands()[2]) {
+        return fail("Expected the DPI call to read cells and supply its write address and data on the same edge");
+    }
+    const auto enableOp = graph->valueDef(write.operands()[0]);
+    if (!enableOp.valid() || graph->opKind(enableOp) != wolvrix::lib::grh::OperationKind::kSliceStatic ||
+        graph->opOperands(enableOp)[0] != update.results()[1] ||
+        getAttrInt(graph->getOperation(enableOp), "sliceStart") != 0 ||
+        graph->valueWidth(write.operands()[0]) != 1) {
+        return fail("Expected the memory enable to use bit zero of the current DPI output");
     }
 
     return 0;

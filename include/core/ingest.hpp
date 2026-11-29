@@ -196,6 +196,9 @@ struct SignalInfo {
     int64_t memoryRows = 0;
     std::vector<int32_t> packedDims;
     std::vector<UnpackedDimInfo> unpackedDims;
+    // The planner can represent a packed array as memory rows. Its bit
+    // selects still index the packed value. Unpacked array selects index rows.
+    bool rowsFromPackedArray = false;
 };
 
 struct InstanceParameter {

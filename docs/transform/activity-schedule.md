@@ -94,6 +94,8 @@ clone、same-Kahn-level packing 和 post-DP refinement 均为默认关闭的 bou
 3. 如果发生 clone，pass 重新 `freeze()` 并重建 `ActivityOpData` / `opClasses`。
 4. `buildComputeNodeRewrite(...)` 先按 sink event key / guard key 构造 `commitNodes`，
    再从 commit input、output/inout 根和无 result compute op 出发构造 `computeNodes`。
+   回溯到 `kDpicCall` 或 `kSystemFunction` 的结果时，为该生产者建立或复用计算节点。
+   例如，DPI 输出经过 `kSliceStatic` 驱动内存写使能时，同一时钟沿依次执行调用、取位和写提交。
    guard-event 模式同时按 `min(requested cap, 4096)` 的 baseline cluster 给每个 sink op
    分配 graph-global commit locality group；默认 8192 cap 只合并 execution cluster，不合并
    该 locality group。关闭 guard-event 模式时 locality group 等于直接 event chunk。

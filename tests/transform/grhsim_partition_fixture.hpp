@@ -127,8 +127,8 @@ struct Fixture {
         run(design, "common-expr", session);
         run(design, "grh-to-grhsim", session);
     }
-    void split() { run(design, "split-event-output", session); run(design, "split-compute-commit", session); }
-    void partition() { run(design, "partition-compute", session); run(design, "partition-commit", session); }
+    void split() { run(design, "split-event-output", session); }
+    void partition() { run(design, "activity-partition", session); run(design, "split-compute-commit", session); }
 };
 
 inline void compare(const ::wolvrix::lib::core::Design& reference, const ::wolvrix::lib::core::Design& candidate,

@@ -81,7 +81,6 @@ int main(int argc, char** argv) {
         execute("grh-to-grhsim");
         if (argc == 5) {
             execute("split-event-output");
-            execute("split-compute-commit");
             const auto split = wolvrix::lib::core::StoreJson{}.storeToString(design);
             if (!split) throw std::invalid_argument("split checkpoint store failed");
             report << "split-checkpoint-bytes=" << split->size() << '\n';
@@ -90,8 +89,8 @@ int main(int argc, char** argv) {
             if (!splitFile) throw std::invalid_argument("split checkpoint write failed");
             const std::string capacity = "-max-supernode-nodes=" + std::string(argv[4]);
             const std::string trace = "-merge-trace=" + std::string(argv[3]) + ".merge.tsv";
-            execute("partition-compute", {capacity, trace});
-            execute("partition-commit");
+            execute("activity-partition", {capacity, trace});
+            execute("split-compute-commit");
             // Save the actual schedule/IR checkpoint for review and CPU reemit.
             const auto final = wolvrix::lib::core::StoreJson{}.storeToString(design);
             if (!final) throw std::invalid_argument("partition checkpoint store failed");

@@ -109,9 +109,8 @@ void testReadableSnapshot() {
     ::wolvrix::lib::core::SessionStore session;
     run(design, session, "grh-to-grhsim");
     run(design, session, "split-event-output");
+    run(design, session, "activity-partition", {"-max-supernode-nodes=4"});
     run(design, session, "split-compute-commit");
-    run(design, session, "partition-compute", {"-max-supernode-nodes=4"});
-    run(design, session, "partition-commit");
     wolvrix::lib::emit::GrhsimReadableStore readable(nullptr, &session);
     const auto snapshot = readable.storeToString(design);
     require(snapshot.has_value(), "partitioned export failed");
@@ -123,7 +122,7 @@ void testReadableSnapshot() {
     contains(*snapshot, "logical-partition-tree:");
     contains(*snapshot, "execution-owners:");
     contains(*snapshot, "logical-owner=[\"compute\",");
-    contains(*snapshot, "logical-owner=[\"commit\"]");
+    contains(*snapshot, "logical-owner=[\"commit\", \"sn_");
     contains(*snapshot, "origin-set[");
     contains(*snapshot, "CoreTop$core$shared");
     contains(*snapshot, "kind=grhsim.registerWritePort");

@@ -1,4 +1,4 @@
-#include "transform/grhsim/partition-compute.hpp"
+#include "transform/grhsim/activity-partition.hpp"
 
 #include "dialect/grh/ops.hpp"
 #include "partition-internal.hpp"
@@ -20,13 +20,12 @@ using SuperId = uint32_t;
 constexpr uint32_t absent = std::numeric_limits<uint32_t>::max();
 constexpr std::size_t coarsenLimit = 7000;
 constexpr std::size_t siblingLimit = 30;
-constexpr std::string_view partitioned = "grhsim.computePartitioned";
-
 struct ComputeNode {
     std::vector<OperationId> operations;
     SemanticId semantic = 0;
     std::optional<NodeId> condition;
     std::string_view special;
+    bool state = false;
 };
 
 struct Edge {
@@ -326,8 +325,20 @@ private:
         ComputeGraph result;
         std::fill(primary_.begin(), primary_.end(), absent);
         std::vector<SemanticId> ids;
+        std::unordered_map<OperationId, NodeId, OperationIdHash> stateNodes;
         for (uint32_t i = 0; i < topo_.size(); ++i) {
             const auto op = topo_[i];
+            if (dialect::grhsim::isWriter(graph_.opKind(op))) {
+                const auto target = dialect::grhsim::writerTarget(graph_, op);
+                const auto [entry, inserted] = stateNodes.try_emplace(target, result.nodes.size());
+                if (inserted) {
+                    collectSemantics(target, ids);
+                    const auto semantic = ids.size() == 1 ? ids.front() : SemanticId{};
+                    result.nodes.push_back({{}, semantic, std::nullopt, {}, true});
+                }
+                nodeOf_[op.index] = entry->second;
+                continue;
+            }
             collectSemantics(op, ids);
             const bool external = isExternal(graph_, op);
             const SemanticId semantic = ids.size() == 1 || (external && !ids.empty()) ? ids.front() : 0;
@@ -396,9 +407,9 @@ private:
         return found;
     }
 
-    bool attach(Supergraph& graph, NodeId source, NodeId target) {
+    bool attach(const ComputeGraph& compute, Supergraph& graph, NodeId source, NodeId target) {
         if (source == target) return true;
-        if (target == absent || !graph.nodes[target].special.empty()) return false;
+        if (target == absent || compute.nodes[target].state || !graph.nodes[target].special.empty()) return false;
         const auto& node = graph.nodes[source];
         if (node.depNext.contains(target)) {
             if (hasIndirectPath(graph, source, target)) return false;
@@ -419,7 +430,7 @@ private:
             const auto op = topo_[i];
             const auto source = nodeOf_[op.index];
             auto& node = compute.nodes[source];
-            if (isExternal(graph_, op) || !node.special.empty()) continue;
+            if (node.state || isExternal(graph_, op) || !node.special.empty()) continue;
             if (node.semantic && (split.empty() || !split[i])) continue;
             collectSemantics(op, ids);
             if (ids.empty()) {
@@ -430,7 +441,7 @@ private:
             const auto adjacent = [&](const std::set<NodeId>& neighbors) {
                 for (const auto target : neighbors) {
                     const auto semantic = compute.nodes[target].semantic;
-                    if (std::binary_search(ids.begin(), ids.end(), semantic) && attach(graph, source, target))
+                    if (std::binary_search(ids.begin(), ids.end(), semantic) && attach(compute, graph, source, target))
                         return true;
                 }
                 return false;
@@ -438,10 +449,10 @@ private:
             if (adjacent(graph.nodes[source].next) || adjacent(graph.nodes[source].prev)) continue;
 
             const auto useOwner = [&](SemanticId id) {
-                if (attach(graph, source, primary_[id])) return true;
+                if (attach(compute, graph, source, primary_[id])) return true;
                 const auto found = fragments_.find(id);
                 if (found == fragments_.end()) return false;
-                return std::ranges::any_of(found->second, [&](NodeId target) { return attach(graph, source, target); });
+                return std::ranges::any_of(found->second, [&](NodeId target) { return attach(compute, graph, source, target); });
             };
             if (std::ranges::any_of(ids, useOwner)) continue;
 
@@ -456,7 +467,7 @@ private:
         // the named node that consumes it. Then try producers for the rest.
         const auto attachUnnamed = [&](NodeId source, const std::set<NodeId>& neighbors) {
             for (const auto target : neighbors)
-                if (compute.nodes[target].semantic && attach(graph, source, target)) return;
+                if (compute.nodes[target].semantic && attach(compute, graph, source, target)) return;
         };
         for (auto it = unnamed.rbegin(); it != unnamed.rend(); ++it)
             attachUnnamed(*it, graph.nodes[*it].next);
@@ -472,7 +483,7 @@ private:
         for (const auto group : graph.order) {
             const auto id = static_cast<NodeId>(result.nodes.size());
             const auto& node = provisional.nodes[group];
-            result.nodes.push_back({{}, node.semantic, std::nullopt, node.special});
+            result.nodes.push_back({{}, node.semantic, std::nullopt, node.special, node.state});
             for (const auto member : graph.nodes[group].members) compact[member] = id;
         }
         for (const auto op : topo_) {
@@ -495,7 +506,7 @@ private:
     void findConditions(ComputeGraph& graph) const {
         for (NodeId id = 0; id < graph.nodes.size(); ++id) {
             auto& node = graph.nodes[id];
-            if (!node.semantic || !node.special.empty()) continue;
+            if (!node.semantic || node.state || !node.special.empty()) continue;
             const auto anchors = graph_.semanticNodeAnchors(node.semantic);
             if (anchors.size() != 1 || !graph_.valueLogicalType(anchors.front()).shape.empty()) continue;
             auto op = graph_.valueDef(anchors.front());
@@ -702,7 +713,13 @@ void identifyNodes(Trace& trace, const Graph& graph, const ComputeGraph& compute
         if (!node.special.empty()) trace.row("special", id, node.special);
         if (node.semantic)
             trace.row("semantic", id, node.semantic, Trace::escaped(traceName(*tree, node.semantic)));
-        for (const auto op : node.operations) trace.row("operation", id, op.index, op.generation);
+        for (const auto op : node.operations) {
+            trace.row("operation", id, op.index, op.generation);
+            if (node.state)
+                if (const auto reset = core::readAttribute<std::string>(graph, op, "firrtl.resetWriter"))
+                    trace.row("reset-writer", node.semantic, node.semantic ? Trace::escaped(traceName(*tree, node.semantic)) : "",
+                              op.index, *reset);
+        }
     }
     if (tree) {
         for (const auto& use : graph.semanticBoundaryUses())
@@ -724,22 +741,23 @@ void identifyNodes(Trace& trace, const Graph& graph, const ComputeGraph& compute
 
 } // namespace
 
-PartitionComputePass::PartitionComputePass(PartitionComputeOptions options)
-    : core::Pass("partition-compute", "partition-compute", "Partition Compute semantic Nodes"),
+ActivityPartitionPass::ActivityPartitionPass(ActivityPartitionOptions options)
+    : core::Pass("activity-partition", "activity-partition", "Partition Compute logic and state writes"),
       options_(std::move(options)) {}
 
-core::PassResult PartitionComputePass::run() {
+core::PassResult ActivityPartitionPass::run() {
     core::PassResult result;
     Graph* graph = nullptr;
     try {
         if (!options_.maxSupernodeNodes) throw std::invalid_argument("Compute supernode capacity must be positive");
         graph = &partitionGraph(design(), options_.top);
-        if (simulationStage(*graph) != "compute-commit-split")
-            throw std::invalid_argument("Compute partitioning requires split-compute-commit");
+        const auto stage = simulationStage(*graph);
+        if (stage != "event-output-split" && stage != "compute-commit-split")
+            throw std::invalid_argument("Activity partitioning requires split-event-output");
 
         constexpr std::array<std::string_view, 1> computeOwner{"compute"};
         const auto topo = topological(*graph, [&](OperationId op) {
-            return sameOwner(ownerView(*graph, op), computeOwner);
+            return sameOwner(ownerView(*graph, op), computeOwner) || dialect::grhsim::isWriter(graph->opKind(op));
         });
         Trace trace(options_.trace);
         trace.row("graph", Trace::escaped(graph->symbol()),
@@ -749,8 +767,7 @@ core::PassResult PartitionComputePass::run() {
         auto [compute, clusters] = NodeBuilder(*graph, topo).build(trace);
         identifyNodes(trace, *graph, compute);
         trace.snapshot("entry", clusters);
-        // Reset writers are represented by Event/Commit. Their phase
-        // projection is captured by the excluded semantic members.
+        // Reset writers share a state Node with the other writes to their target.
         trace.snapshot("mergeResetAll", clusters);
         mergeWhen(clusters, compute, options_.mergeWhenSize, trace);
         trace.snapshot("mergeWhenNodes", clusters);
@@ -766,16 +783,32 @@ core::PassResult PartitionComputePass::run() {
 
         std::vector<std::string> executionOrder;
         executionOrder.reserve(clusters.order.size());
+        std::vector<int64_t> ordinals(clusters.nodes.size());
+        for (std::size_t ordinal = 0; ordinal < clusters.order.size(); ++ordinal)
+            ordinals[clusters.order[ordinal]] = static_cast<int64_t>(ordinal);
+        std::vector<int64_t> dataEdges, dependencyEdges;
         result.changed = true;
         for (const auto super : clusters.order) {
             auto& key = executionOrder.emplace_back("sn_" + std::to_string(super));
-            for (const auto node : clusters.nodes[super].members) {
+            const auto& cluster = clusters.nodes[super];
+            for (const auto node : cluster.members) {
                 const Owner path{"compute", key, "node_" + std::to_string(node)};
                 for (const auto op : compute.nodes[node].operations) graph->setAttr(op, kPartition, path);
             }
+            for (const auto to : cluster.depNext) {
+                dependencyEdges.push_back(ordinals[super]);
+                dependencyEdges.push_back(ordinals[to]);
+                if (cluster.next.contains(to)) {
+                    dataEdges.push_back(ordinals[super]);
+                    dataEdges.push_back(ordinals[to]);
+                }
+            }
         }
-        graph->setMetadata("grhsim.computePartitionOrder", std::move(executionOrder));
-        graph->setMetadata(partitioned, true);
+        graph->setMetadata(kComputePartitionOrder, std::move(executionOrder));
+        graph->setMetadata(kActivityDataEdges, std::move(dataEdges));
+        graph->setMetadata(kActivityDependencyEdges, std::move(dependencyEdges));
+        graph->eraseMetadata("grhsim.computeCommitSplit");
+        graph->setMetadata(kActivityPartitioned, true);
         verifyPartitionResult(*graph);
         logInfo("compute_nodes=" + std::to_string(compute.nodes.size()) +
                 " supernodes=" + std::to_string(clusters.order.size()));

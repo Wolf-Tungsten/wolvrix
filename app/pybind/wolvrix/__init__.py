@@ -453,11 +453,36 @@ class Session:
         trace_underscore_values: bool = False,
         execution_counters: bool = False,
         max_output_file_bytes: int = 4 * 1024 * 1024 * 1024,
+        shadow_commit: bool = True,
+        inline_supernodes: bool = True,
+        branchless_publications: bool = True,
+        private_mux_regions: bool = True,
+        compact_boundaries: bool = True,
+        private_mux_threshold: int = 5,
+        inspection_artifacts: bool = True,
+        split_sibling_marking: bool = False,
+        sparse_commit_words: str = "",
+        hoist_commit_word_enable: bool = False,
+        sparse_compute_bytes: str = "",
+        group_commit_events: bool = False,
+        guard_compute_batches: bool = False,
+        unroll_sibling_marking: bool = False,
+        precise_scalar_shadows: bool = False,
+        restore_consumed_sibling_bit: bool = False,
+        guard_write_arguments: bool = False,
+        inline_compute_segment_bytes: int = 0,
+        nested_private_mux_regions: bool = False,
+        guard_inline_compute_words: bool = False,
+        commit_dirty_hints: bool = False,
     ) -> list[dict]:
         """Emit readable C++ for the partitioned design with this session's CommitSchedule."""
         self._ensure_open()
         if not isinstance(max_output_file_bytes, int) or not 0 < max_output_file_bytes < 2**64:
             raise ValueError("max_output_file_bytes must be a positive uint64")
+        if not isinstance(private_mux_threshold, int) or not 0 <= private_mux_threshold < 2**31:
+            raise ValueError("private_mux_threshold must be a nonnegative int32")
+        if not isinstance(inline_compute_segment_bytes, int) or not 0 <= inline_compute_segment_bytes < 2**64:
+            raise ValueError("inline_compute_segment_bytes must be a uint64")
         success, diagnostics = _native.session_emit_grhsim_cpu_st_cpp(
             self._capsule, design=design, output=output, top=top or [],
             max_function_lines=max_function_lines, max_tu_bytes=max_tu_bytes,
@@ -465,6 +490,23 @@ class Session:
             trace_underscore_values=bool(trace_underscore_values),
             execution_counters=bool(execution_counters),
             max_output_file_bytes=max_output_file_bytes,
+            shadow_commit=shadow_commit, inline_supernodes=inline_supernodes,
+            branchless_publications=branchless_publications, private_mux_regions=private_mux_regions,
+            compact_boundaries=compact_boundaries, private_mux_threshold=private_mux_threshold,
+            inspection_artifacts=inspection_artifacts,
+            split_sibling_marking=split_sibling_marking, sparse_commit_words=sparse_commit_words,
+            hoist_commit_word_enable=hoist_commit_word_enable,
+            sparse_compute_bytes=sparse_compute_bytes,
+            group_commit_events=group_commit_events,
+            guard_compute_batches=guard_compute_batches,
+            unroll_sibling_marking=unroll_sibling_marking,
+            precise_scalar_shadows=precise_scalar_shadows,
+            restore_consumed_sibling_bit=restore_consumed_sibling_bit,
+            guard_write_arguments=guard_write_arguments,
+            inline_compute_segment_bytes=inline_compute_segment_bytes,
+            nested_private_mux_regions=nested_private_mux_regions,
+            guard_inline_compute_words=guard_inline_compute_words,
+            commit_dirty_hints=commit_dirty_hints,
         )
         return self._complete_action(
             "emit_grhsim_cpu_st_cpp", diagnostics, success=bool(success),
@@ -639,8 +681,7 @@ _GRHSIM_PASS_OPTIONS = {
     "grh-to-grhsim": ("top", "logic_domain"),
     "split-event-output": ("top",),
     "split-compute-commit": ("top",),
-    "partition-compute": ("top", "max_supernode_nodes", "merge_when_size", "merge_trace"),
-    "partition-commit": ("top",),
+    "activity-partition": ("top", "max_supernode_nodes", "merge_when_size", "merge_trace"),
     "expr-opt": ("top", "semantics"),
     "used-bits": ("top", "semantics"),
     "split-nodes": ("top", "semantics"),

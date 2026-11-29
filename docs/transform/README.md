@@ -54,9 +54,8 @@ with wolvrix.Session() as sess:
 | [`pattern-detect`](grhsim-transforms.md#pattern-detect) | expose safe concat/equality patterns | after alias analysis, before common-expression sharing |
 | [`common-expr`](grhsim-transforms.md#common-expr) | share repeated pure scalar expression trees | before the final explicit DCE and conversion |
 | [`split-event-output`](grhsim-transforms.md#phase-extraction-and-partitioning) | extract Event and Output cones | phase owners |
-| [`split-compute-commit`](grhsim-transforms.md#phase-extraction-and-partitioning) | move design state writes to Commit | Compute and Commit owners |
-| [`partition-compute`](grhsim-transforms.md#phase-extraction-and-partitioning) | group SemanticTree Nodes into SuperNodes | activation and execution order |
-| [`partition-commit`](grhsim-transforms.md#phase-extraction-and-partitioning) | group writers by priority and edges | CommitSchedule for CPU emission |
+| [`activity-partition`](grhsim-transforms.md#phase-extraction-and-partitioning) | group SemanticTree nodes and state writer nodes into SuperNodes | activation and execution order |
+| [`split-compute-commit`](grhsim-transforms.md#phase-extraction-and-partitioning) | move state writers to shadows and group by priority and edges | Compute and Commit owners and CommitSchedule for CPU emission |
 | [`stats`](stats.md) | collect design statistics | analysis and debugging |
 
 ## Internal Passes Used By `simplify`

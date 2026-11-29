@@ -14,8 +14,7 @@
 #include "transform/used_bits.hpp"
 #include "transform/grhsim/split-event-output.hpp"
 #include "transform/grhsim/split-compute-commit.hpp"
-#include "transform/grhsim/partition-compute.hpp"
-#include "transform/grhsim/partition-commit.hpp"
+#include "transform/grhsim/activity-partition.hpp"
 #include "transform/instance_inline.hpp"
 #include "transform/latch_transparent_read.hpp"
 #include "transform/memory_init_check.hpp"
@@ -71,9 +70,8 @@ namespace wolvrix::lib::transform
             "common-expr",
             "grh-to-grhsim",
             "split-event-output",
+            "activity-partition",
             "split-compute-commit",
-            "partition-compute",
-            "partition-commit",
             "latch-transparent-read",
             "memory-read-retime",
             "slice-index-const",
@@ -98,10 +96,10 @@ namespace wolvrix::lib::transform
                                    std::string &error)
     {
         std::string normalized = normalizePassName(name);
-        if (normalized == "split-event-output" || normalized == "split-compute-commit" ||
-            normalized == "partition-compute" || normalized == "partition-commit")
+        if (normalized == "split-event-output" || normalized == "activity-partition" ||
+            normalized == "split-compute-commit")
         {
-            grhsim::PartitionComputeOptions computeOptions;
+            grhsim::ActivityPartitionOptions computeOptions;
             std::unordered_set<std::string_view> seen;
             for (const auto argument : args)
             {
@@ -114,7 +112,7 @@ namespace wolvrix::lib::transform
                     computeOptions.top = value;
                     continue;
                 }
-                if (normalized == "partition-compute") {
+                if (normalized == "activity-partition") {
                     if (key == "-merge-trace" && !value.empty()) {
                         computeOptions.trace = value;
                         continue;
@@ -139,9 +137,7 @@ namespace wolvrix::lib::transform
                 return std::make_unique<grhsim::SplitEventOutputPass>(grhsim::SplitEventOutputOptions{computeOptions.top});
             if (normalized == "split-compute-commit")
                 return std::make_unique<grhsim::SplitComputeCommitPass>(grhsim::SplitComputeCommitOptions{computeOptions.top});
-            if (normalized == "partition-compute")
-                return std::make_unique<grhsim::PartitionComputePass>(std::move(computeOptions));
-            return std::make_unique<grhsim::PartitionCommitPass>(grhsim::PartitionCommitOptions{computeOptions.top});
+            return std::make_unique<grhsim::ActivityPartitionPass>(std::move(computeOptions));
         }
         if (normalized == "expr-opt" || normalized == "used-bits" || normalized == "split-nodes" || normalized == "constant-analysis" ||
             normalized == "alias-analysis" || normalized == "pattern-detect" || normalized == "common-expr")

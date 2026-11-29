@@ -266,8 +266,8 @@ void namedConsumerCount()
     const auto rightNode = f.own("right", right);
     f.graph.bindOutputPort("left", left);
     f.graph.bindOutputPort("right", right);
-    // Two SSA uses belong to one named Node. Both equivalent and/or nodes
-    // have one distinct named consumer and stay individually observable.
+    // Two SSA uses belong to one named Node. Each expression has one
+    // distinct named consumer and keeps its own producer.
     for (const auto value : {masked, inverted}) {
         const auto operation = f.graph.valueDef(value);
         f.graph.setOpSemanticIds(operation, std::span(&leftNode, 1));
@@ -283,9 +283,9 @@ void namedConsumerCount()
     const auto firstBindings = f.graph.semanticBindingsForNode(firstNode);
     const auto secondBindings = f.graph.semanticBindingsForNode(secondNode);
     require(firstBindings.size() == 1 && secondBindings.size() == 1 &&
-            firstBindings.front().value == secondBindings.front().value &&
-            f.graph.opOperands(rightOp).front() == firstBindings.front().value,
-            "CSE missed physical sharing when both source names remain observable");
+            firstBindings.front().value == first && secondBindings.front().value == second &&
+            f.graph.opOperands(rightOp).front() == second,
+            "CSE shared expressions with only one named consumer each");
     grhsim_test::Oracle oracle(f.graph);
     for (const uint64_t dataBit : {0, 1})
         for (const uint64_t validBit : {0, 1})
@@ -297,6 +297,127 @@ void namedConsumerCount()
                         slang::SVInt::fromString(outputs.at("right")).as<uint64_t>() == rightExpected,
                         "two-name CSE changed a consumer result");
             }
+}
+
+void namedComparisonWithOneConsumer()
+{
+    namespace op = ::wolvrix::lib::dialect::grh::op;
+    Fixture f;
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
+    const auto index = f.input("index", 3);
+    const auto gate = f.input("gate", 1);
+    const auto indexNode = f.own("index", index);
+    const auto zero = f.compute(op::constant, 3, {});
+    f.graph.setAttr(f.graph.valueDef(zero), "constValue", std::string("3'h0"));
+
+    const auto intMatch = f.compute(op::eq, 1, {index, zero});
+    const auto fpMatch = f.compute(op::eq, 1, {index, zero});
+    const auto intNode = f.own("int_match", intMatch);
+    const auto fpNode = f.own("fp_match", fpMatch);
+    const auto intComparison = f.graph.valueDef(intMatch);
+    const auto fpComparison = f.graph.valueDef(fpMatch);
+    f.graph.addSemanticBoundaryUse({indexNode, intNode, index, intComparison, 0, "data"});
+    f.graph.addSemanticBoundaryUse({indexNode, fpNode, index, fpComparison, 0, "data"});
+
+    const auto intOut = f.compute(op::bitAnd, 1, {intMatch, gate});
+    const auto fpTerm = f.compute(op::bitXor, 1, {fpMatch, gate});
+    const auto fpOut = f.compute(op::bitOr, 1, {fpTerm, fpMatch});
+    const auto intOutNode = f.own("int_out", intOut);
+    const auto fpOutNode = f.own("fp_out", fpOut);
+    const auto intUser = f.graph.valueDef(intOut);
+    const auto fpIntermediate = f.graph.valueDef(fpTerm);
+    const auto fpUser = f.graph.valueDef(fpOut);
+    f.graph.addSemanticBoundaryUse({intNode, intOutNode, intMatch, intUser, 0, "data"});
+    // The unnamed intermediate and the output both use the FP comparison.
+    // The two references are part of the same source consumer.
+    f.graph.addSemanticBoundaryUse({fpNode, fpOutNode, fpMatch, fpIntermediate, 0, "data"});
+    f.graph.addSemanticBoundaryUse({fpNode, fpOutNode, fpMatch, fpUser, 1, "data"});
+    f.graph.bindOutputPort("int_out", intOut);
+    f.graph.bindOutputPort("fp_out", fpOut);
+
+    const auto checkComparisons = [&] {
+        require(f.tree.contains(intNode) && f.tree.contains(fpNode),
+                "CSE retired a comparison with one named consumer");
+        const auto intBindings = f.graph.semanticBindingsForNode(intNode);
+        const auto fpBindings = f.graph.semanticBindingsForNode(fpNode);
+        require(intBindings.size() == 1 && intBindings.front().value == intMatch &&
+                fpBindings.size() == 1 && fpBindings.front().value == fpMatch,
+                "CSE shared comparisons whose SSA uses belong to one named consumer each");
+        require(f.graph.valueDef(intMatch) == intComparison && f.graph.valueDef(fpMatch) == fpComparison &&
+                f.graph.opOperands(intUser)[0] == intMatch &&
+                f.graph.opOperands(fpIntermediate)[0] == fpMatch && f.graph.opOperands(fpUser)[1] == fpMatch,
+                "CSE changed the producer of a named comparison or one of its uses");
+    };
+    f.pass(std::make_unique<transform::CommonExprPass>());
+    checkComparisons();
+    f.pass(std::make_unique<transform::DeadCodeElimPass>());
+    checkComparisons();
+
+    grhsim_test::Oracle oracle(f.graph);
+    for (const uint64_t indexBits : {0, 7}) {
+        for (const uint64_t gateBit : {0, 1}) {
+            const auto outputs = oracle.eval({{"index", indexBits}, {"gate", gateBit}}).outputs;
+            const uint64_t match = indexBits == 0;
+            require(slang::SVInt::fromString(outputs.at("int_out")).as<uint64_t>() == (match & gateBit) &&
+                    slang::SVInt::fromString(outputs.at("fp_out")).as<uint64_t>() == ((match ^ gateBit) | match),
+                    "CSE changed a comparison consumer result");
+        }
+    }
+}
+
+void namedWrappedLogic()
+{
+    namespace op = ::wolvrix::lib::dialect::grh::op;
+    for (const auto [kind, count] : {std::pair{op::bitAnd, 4}, std::pair{op::bitAnd, 5},
+                                    std::pair{op::eq, 2}, std::pair{op::mux, 2}}) {
+        Fixture f;
+        f.graph.setMetadata("firrtl.nodeAnnotations", true);
+        const auto match = f.input("match", 1);
+        const auto enable = f.input("enable", 1);
+        const auto matchNode = f.own("match", match);
+        const auto enableNode = f.own("enable", enable);
+        const auto fallback = f.compute(op::constant, 1, {});
+        f.graph.setAttr(f.graph.valueDef(fallback), "constValue", std::string("1'b0"));
+        std::vector<SemanticId> names;
+        std::vector<std::pair<ValueId, OperationId>> uses;
+        for (int i = 0; i < count; ++i) {
+            const auto logic = kind == op::mux ? f.compute(kind, 1, {match, enable, fallback}) :
+                                                f.compute(kind, 1, {match, enable});
+            const auto logicOp = f.graph.valueDef(logic);
+            const auto result = f.compute(op::assign, 1, {logic});
+            const auto node = f.own("logic" + std::to_string(i), result);
+            names.push_back(node);
+            f.graph.setOpSemanticIds(logicOp, std::span(&node, 1));
+            f.graph.addSemanticBoundaryUse({matchNode, node, match, logicOp, 0, "data"});
+            f.graph.addSemanticBoundaryUse({enableNode, node, enable, logicOp, 1, "data"});
+
+            const auto output = f.compute(op::assign, 1, {result});
+            const auto outputName = "out" + std::to_string(i);
+            const auto consumer = f.own(outputName, output);
+            const auto consumerOp = f.graph.valueDef(output);
+            f.graph.addSemanticBoundaryUse({node, consumer, result, consumerOp, 0, "data"});
+            f.graph.bindOutputPort(outputName, output);
+            uses.emplace_back(result, consumerOp);
+        }
+
+        f.pass(std::make_unique<transform::CommonExprPass>());
+        f.pass(std::make_unique<transform::DeadCodeElimPass>());
+        const auto retained = std::ranges::count_if(names, [&](const auto node) { return f.tree.contains(node); });
+        require(retained == (count == 5 ? 1 : count), "CSE used the copy threshold for wrapped logic");
+        if (count < 5) {
+            for (const auto& [value, consumer] : uses)
+                require(f.graph.opOperands(consumer).front() == value, "CSE redirected independent wrapped logic");
+        }
+
+        grhsim_test::Oracle oracle(f.graph);
+        for (uint64_t bits = 0; bits < 4; ++bits) {
+            const auto outputs = oracle.eval({{"match", bits & 1}, {"enable", bits >> 1}}).outputs;
+            for (const auto& [_, value] : outputs)
+                require(slang::SVInt::fromString(value).as<uint64_t>() ==
+                            uint64_t(bits == 3 || (kind == op::eq && bits == 0)),
+                        "CSE changed a wrapped logic result");
+        }
+    }
 }
 
 void namedTwoAssignmentNodes()
@@ -342,6 +463,60 @@ void namedTwoAssignmentNodes()
         const auto outputs = oracle.eval({{"data", bit}}).outputs;
         require(slang::SVInt::fromString(outputs.at("out")).as<uint64_t>() == 0,
                 "CSE changed a two-name assignment result");
+    }
+}
+
+void namedSliceThroughLocalCopies()
+{
+    namespace op = ::wolvrix::lib::dialect::grh::op;
+    Fixture f;
+    f.graph.setMetadata("firrtl.nodeAnnotations", true);
+    const auto tag = f.input("tag", 3);
+    const auto tagNode = f.own("tag", tag);
+    std::array<SemanticId, 3> slices;
+    std::array<ValueId, 3> anchors;
+    std::array<OperationId, 3> consumers;
+    for (std::size_t index = 0; index < slices.size(); ++index) {
+        const auto bits = f.compute(op::sliceStatic, 2, {tag});
+        const auto slice = f.graph.valueDef(bits);
+        f.graph.setAttr(slice, "sliceStart", int64_t{0});
+        f.graph.setAttr(slice, "sliceEnd", int64_t{1});
+        const auto localCopy = f.compute(op::assign, 2, {bits});
+        const auto anchor = f.compute(op::assign, 2, {localCopy});
+        const auto node = f.own("tagSlice" + std::to_string(index), anchor);
+        f.graph.setOpSemanticIds(slice, std::span(&node, 1));
+        f.graph.setOpSemanticIds(f.graph.valueDef(localCopy), std::span(&node, 1));
+        f.graph.addSemanticBoundaryUse({tagNode, node, tag, slice, 0});
+        slices[index] = node;
+        anchors[index] = anchor;
+
+        const auto highName = "high" + std::to_string(index);
+        const auto high = f.input(highName, 1);
+        const auto highNode = f.own(highName, high);
+        const auto result = f.compute(op::concat, 3, {high, anchor});
+        const auto outputName = "out" + std::to_string(index);
+        const auto output = f.own(outputName, result);
+        consumers[index] = f.graph.valueDef(result);
+        f.graph.addSemanticBoundaryUse({highNode, output, high, consumers[index], 0});
+        f.graph.addSemanticBoundaryUse({node, output, anchor, consumers[index], 1});
+        f.graph.bindOutputPort(outputName, result);
+    }
+
+    f.pass(std::make_unique<transform::CommonExprPass>());
+    f.pass(std::make_unique<transform::DeadCodeElimPass>());
+    for (std::size_t index = 0; index < slices.size(); ++index) {
+        require(f.tree.contains(slices[index]), "CSE retired a named slice wrapped by local identity copies");
+        require(f.graph.opOperands(consumers[index])[1] == anchors[index],
+                "CSE redirected an independent slice consumer");
+    }
+    grhsim_test::Oracle oracle(f.graph);
+    for (uint64_t tagBits = 0; tagBits < 8; ++tagBits) {
+        const auto outputs = oracle.eval({{"tag", tagBits}, {"high0", 0}, {"high1", 1}, {"high2", 0}}).outputs;
+        const auto low = tagBits & 3;
+        require(slang::SVInt::fromString(outputs.at("out0")).as<uint64_t>() == low &&
+                slang::SVInt::fromString(outputs.at("out1")).as<uint64_t>() == (4 | low) &&
+                slang::SVInt::fromString(outputs.at("out2")).as<uint64_t>() == low,
+                "CSE changed a local slice consumer output");
     }
 }
 
@@ -1917,7 +2092,10 @@ int main()
         retainedBindings();
         namedExpressionRetirement();
         namedConsumerCount();
+        namedComparisonWithOneConsumer();
+        namedWrappedLogic();
         namedTwoAssignmentNodes();
+        namedSliceThroughLocalCopies();
         sharedAssignmentCanRepresentDuplicate();
         sharedAssignmentWithSamePhysicalInput();
         sharedMuxRetiresDuplicateLanes();

@@ -12,6 +12,7 @@ struct SplitComputeCommitOptions {
 class SplitComputeCommitPass final : public core::Pass {
 public:
     explicit SplitComputeCommitPass(SplitComputeCommitOptions options = {});
+    bool publishesStageMetadata() const noexcept override { return true; }
     core::PassResult run() override;
 private:
     SplitComputeCommitOptions options_;

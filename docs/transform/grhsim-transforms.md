@@ -22,9 +22,8 @@ dead-code-elim (keep_declared_symbols=false)
   → dead-code-elim (keep_declared_symbols=false)
   → grh-to-grhsim
   → split-event-output
+  → activity-partition
   → split-compute-commit
-  → partition-compute
-  → partition-commit
   → emit/grhsim/cpu-st-cpp.cpp
 ```
 
@@ -39,9 +38,8 @@ dead-code-elim (keep_declared_symbols=false)
 | `pattern-detect` | `-top`, `-semantics=2state|4state` | the unique top, 4state, declaration anchors off |
 | `common-expr` | `-top` | the unique top; declaration anchors off |
 | `split-event-output` | `-top` | the unique top |
+| `activity-partition` | `-top`, `-max-supernode-nodes`, `-merge-when-size`, `-merge-trace` | the unique top, 35, 5, no trace |
 | `split-compute-commit` | `-top` | the unique top |
-| `partition-compute` | `-top`, `-max-supernode-nodes`, `-merge-when-size`, `-merge-trace` | the unique top, 35, 5, no trace |
-| `partition-commit` | `-top` | the unique top |
 
 Factory arguments use `-key=value`, as with other ordinary passes. An explicitly selected top must
 exist; without `-top` there must be exactly one top. Reports are diagnostics,
@@ -373,26 +371,30 @@ bit-register packing pass is part of this pipeline.
 roots. It moves exclusive computations and makes copies for shared pure/read
 dependencies. State declarations and external call identities remain shared.
 Compute owns system calls, including the scheduling of deferred output.
-`split-compute-commit` moves exactly the design-state write operations to
-Commit. Their data, mask, dynamic index and enable remain pre-commit values.
-
-`partition-compute` uses SemanticTree membership and anchors to build the Node
-graph. It combines Nodes into SuperNodes using the GSIM coarsening and initial
-partition steps, and stores the topological order in the graph. The optional
+`activity-partition` uses SemanticTree membership and anchors to build the Node
+graph. Every scalar or array state contributes one node for all of its writers,
+with weight one. The pass combines nodes into SuperNodes using the GSIM
+coarsening and initial partition steps and records the topological order and
+edges in the graph. The optional
 `-merge-trace` TSV records semantic members, dependency edges, decisions,
 dynamic-programming windows and stage snapshots. Output and Event owners keep
-one-component paths. Compute ops use `[compute,supernode,node]`.
+one-component paths. Compute operations and state writers use
+`[compute,supernode,node]` at this stage.
 
-`partition-commit` ranks each target's writers by `writerOrder`, then groups
-writers from the whole graph by rank and normalized edge-detector list. Each
-priority level completes before the next begins. Empty edge lists distinguish
-level-sensitive blocks from clocked blocks that cannot fire. The pass publishes
-a revision-local `CommitSchedule` in the session.
+`split-compute-commit` moves the writers to `[commit,supernode,node]` and clones
+their constant operands into Commit. The graph retains the Activity partition
+order and edges. The pass ranks each target's writers by `writerOrder`.
+Consecutive array writes with statically disjoint ranges may share a rank.
+It groups writers by rank and normalized edge-detector list. Writers of one
+SuperNode in one clocked block form its shadow partition. Each priority level
+completes before the next begins. Level-sensitive blocks are handled separately
+from clocked blocks with empty edge lists, which cannot fire. The pass
+publishes a revision-local `CommitSchedule` in the session.
 
 ## Checkpoints and validation
 
-Wolvrix IR JSON preserves phase owners and the Compute order. After loading a
-completed checkpoint, run `partition-commit` in the current session to resolve
+Wolvrix IR JSON preserves phase owners and the Activity graph. After loading a
+completed checkpoint, run `split-compute-commit` in the current session to resolve
 writer and detector IDs. A changed graph revision invalidates the resolved
 schedule. Passes report malformed local contracts, missing owners, illegal
 cross-phase dependencies or cyclic execution graphs before the emitter runs.

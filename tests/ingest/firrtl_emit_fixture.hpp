@@ -43,10 +43,10 @@ inline void pass(::wolvrix::lib::core::Design& design, ::wolvrix::lib::core::Ses
 inline void generate(::wolvrix::lib::core::Design& design, const std::filesystem::path& path, std::string_view driverText,
                      std::initializer_list<std::string_view> partitionOptions = {}) {
     ::wolvrix::lib::core::SessionStore session;
-    for (const auto name : {"grh-to-grhsim", "split-event-output", "split-compute-commit"})
+    for (const auto name : {"grh-to-grhsim", "split-event-output"})
         pass(design, session, name);
-    pass(design, session, "partition-compute", partitionOptions);
-    pass(design, session, "partition-commit");
+    pass(design, session, "activity-partition", partitionOptions);
+    pass(design, session, "split-compute-commit");
     valid(design);
     std::filesystem::remove_all(path); std::filesystem::create_directories(path);
     namespace emit = wolvrix::lib::emit;

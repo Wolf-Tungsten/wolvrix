@@ -23,8 +23,10 @@ struct Code {
     // Operations folded into this statement still belong to its split helper.
     std::vector<std::string> sourceOperations;
     std::string suffix;
+    std::vector<Code> alternative;
     static Code line(std::string text, bool terminal = false);
     static Code block(std::string header, std::vector<Code> body);
+    static Code conditional(std::string condition, std::vector<Code> yes, std::vector<Code> no);
     static Code doWhile(std::vector<Code> body, std::string condition);
     // Documentation stays attached to the statement and does not affect its
     // line cost, local references, or extraction boundaries.
@@ -69,6 +71,7 @@ struct Function {
     // their executing part. Single-part declaration spills may then use a local
     // aggregate; shared/repeated locals retain the source-function lifetime.
     bool localizePrivateNumericSpills = false;
+    bool splitByLineBudget = true;
 };
 
 struct WrittenFunction {

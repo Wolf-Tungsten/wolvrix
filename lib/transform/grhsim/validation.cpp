@@ -54,7 +54,7 @@ namespace {
         return result;
     }
 
-    std::string partitionTopology(const Graph& graph, bool partitionedCompute)
+    std::string partitionTopology(const Graph& graph, bool partitionedCompute, bool activityPartitioned)
     {
         const auto operations = graph.operations();
         uint32_t last = 0;
@@ -79,7 +79,9 @@ namespace {
                 const auto source = positions[producer.index];
                 // Cross-phase pulses and held samples are protocol boundaries,
                 // not same-round combinational dependencies.
-                if (!owners[source].empty() && owners[source][0] == owners[target][0]) edges.emplace_back(source, target);
+                if (!owners[source].empty() && (owners[source][0] == owners[target][0] ||
+                    (activityPartitioned && owners[source][0] == "compute" && owners[target][0] == "commit")))
+                    edges.emplace_back(source, target);
             }
         }
         std::optional<std::size_t> previous;
@@ -127,7 +129,8 @@ namespace {
         const auto noOrdinal = order->size();
         std::vector<std::size_t> opOrdinals(owners.size(), noOrdinal);
         for (std::size_t i = 0; i < owners.size(); ++i) {
-            if (owners[i].size() != 3 || owners[i][0] != "compute") continue;
+            if (owners[i].size() != 3 || (owners[i][0] != "compute" &&
+                !(activityPartitioned && owners[i][0] == "commit"))) continue;
             const auto found = ordinals.find(owners[i][1]);
             if (found == ordinals.end())
                 return "Compute supernode missing from partition order: " + std::string(owners[i][1]);
@@ -141,6 +144,18 @@ namespace {
             if (from != noOrdinal && to != noOrdinal && from > to)
                 return "Compute partition order contradicts a dependency";
         }
+        if (activityPartitioned) {
+            for (const auto key : {kActivityDataEdges, kActivityDependencyEdges}) {
+                const auto recorded = graph.metadata(key);
+                const auto* links = recorded ? std::get_if<std::vector<int64_t>>(&*recorded) : nullptr;
+                if (!links || links->size() % 2) return "Invalid frozen Activity partition edges";
+                for (std::size_t i = 0; i < links->size(); i += 2) {
+                    const auto from = (*links)[i], to = (*links)[i + 1];
+                    if (from < 0 || from >= to || static_cast<std::size_t>(to) >= order->size())
+                        return "Frozen Activity partition edges contradict the partition order";
+                }
+            }
+        }
         return {};
     }
 
@@ -149,7 +164,8 @@ namespace {
 std::string simulationStage(const core::Graph& graph)
 {
     if (graph.metadata(kExecutionFailed)) throw std::invalid_argument("Incomplete GrhSIM execution transformation");
-    if (graph.metadata("grhsim.commitPartitioned")) return "commit-partitioned";
+    if (graph.metadata(kCommitPartitioned)) return "commit-partitioned";
+    if (graph.metadata(kActivityPartitioned)) return "activity-partitioned";
     if (graph.metadata("grhsim.computePartitioned")) return "compute-partitioned";
     if (graph.metadata("grhsim.computeCommitSplit")) return "compute-commit-split";
     if (graph.metadata("grhsim.eventOutputSplit")) return "event-output-split";
@@ -174,9 +190,12 @@ std::string verifyGraph(const core::Graph& graph)
     if (stage.empty()) return "Run grh-to-grhsim before simulation optimizations";
     std::set<Owner> leaves;
     std::unordered_map<OperationId, std::unordered_set<int64_t>, OperationIdHash> writerOrders;
+    std::unordered_map<OperationId, StringListView, OperationIdHash> stateWriterOwners;
     const bool splitCommit = stage == "compute-commit-split" ||
                              stage == "compute-partitioned" || stage == "commit-partitioned";
-    const bool partitionedCompute = stage == "compute-partitioned" || stage == "commit-partitioned";
+    const bool activityPartitioned = graph.metadata(kActivityPartitioned).has_value();
+    const bool partitionedCompute = activityPartitioned || stage == "compute-partitioned" ||
+                                    stage == "commit-partitioned";
     std::set<int64_t> effectOrders;
     const auto pathOf = [&](OperationId op) {
         return ownerAttribute(graph, op).value_or(StringListView{});
@@ -222,7 +241,8 @@ std::string verifyGraph(const core::Graph& graph)
             const bool compute = root == "compute";
             if (!compute && root != "event" && root != "output" && root != "commit")
                 return "Unknown virtual partition root";
-            const std::size_t ownerSize = compute && partitionedCompute ? 3 : 1;
+            const std::size_t ownerSize = (compute && partitionedCompute) ||
+                                          (root == "commit" && activityPartitioned) ? 3 : 1;
             if (owner->size() != ownerSize)
                 return "Invalid partition owner depth";
             for (const auto component : *owner)
@@ -232,10 +252,17 @@ std::string verifyGraph(const core::Graph& graph)
             if (kind == dialect::grhsim::op::edgeDetect && root != "event")
                 return "edgeDetect must belong to Event";
             const bool writer = dialect::grhsim::isWriter(kind);
-            if (root == "commit" && (!splitCommit || !writer))
-                return "Commit accepts only design state writes";
+            if (root == "commit" && (!splitCommit || (!writer &&
+                !(activityPartitioned && kind == dialect::grh::op::constant))))
+                return "Commit accepts only design state writes and their constants";
             if (writer && root != (splitCommit ? "commit" : "compute"))
                 return "Design state writer has the wrong phase owner";
+            if (writer && activityPartitioned) {
+                const auto target = dialect::grhsim::writerTarget(graph, op);
+                const auto [first, inserted] = stateWriterOwners.try_emplace(target, *owner);
+                if (!inserted && !sameOwner(first->second, *owner))
+                    return "Writers to one state must share an Activity node";
+            }
 
             const bool external = operationEffect(graph, op) == OpEffect::External;
             const bool sample = core::readAttribute<bool>(graph, op, "grhsim.sampleBoundary").value_or(false);
@@ -282,7 +309,7 @@ std::string verifyGraph(const core::Graph& graph)
         for (const auto& port : graph.outputPorts()) if (!validOutput(port.value)) return "Top output was not extracted to Output";
         for (const auto& port : graph.inoutPorts())
             if (!validOutput(port.out) || !validOutput(port.oe)) return "Top inout was not extracted to Output";
-        if (const auto problem = partitionTopology(graph, partitionedCompute); !problem.empty()) return problem;
+        if (const auto problem = partitionTopology(graph, partitionedCompute, activityPartitioned); !problem.empty()) return problem;
     }
     return {};
 }

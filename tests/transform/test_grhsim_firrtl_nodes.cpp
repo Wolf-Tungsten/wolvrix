@@ -34,7 +34,7 @@ std::string partition(Fixture& fixture, std::string_view label,
     fixture.split();
     const auto trace = artifact(std::string(label) + ".tsv");
     const auto option = "-merge-trace=" + trace.string();
-    run(fixture.design, "partition-compute", fixture.session,
+    run(fixture.design, "activity-partition", fixture.session,
         {"-max-supernode-nodes=2", whenSize, option});
     std::ifstream input(trace);
     require(input.is_open(), "Compute trace is missing");
@@ -268,11 +268,11 @@ circuit top :
     }
     require(whens == 1 && resets == 1, "FIRRTL lowered branch and reset without their provenance");
     core::SessionStore session;
-    for (const std::string_view pass : {"grh-to-grhsim", "split-event-output", "split-compute-commit"})
+    for (const std::string_view pass : {"grh-to-grhsim", "split-event-output"})
         run(design, pass, session);
     const auto trace = artifact("branch-trace.tsv");
     const auto traceOption = "-merge-trace=" + trace.string();
-    run(design, "partition-compute", session, {traceOption});
+    run(design, "activity-partition", session, {traceOption});
     std::ifstream input(trace);
     const std::string content{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
     require(content.find("reset-writer\t") != std::string::npos, "Trace did not classify the reset Commit writer");

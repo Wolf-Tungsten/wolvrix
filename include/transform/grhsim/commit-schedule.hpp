@@ -5,6 +5,11 @@
 
 namespace wolvrix::lib::transform::grhsim {
 
+struct ShadowPartition {
+    std::string computeOwner;
+    std::vector<core::OperationId> writers;
+};
+
 struct CommitBlock {
     std::size_t priority = 0;
     // A clocked block with no edges never fires. A level-sensitive block
@@ -12,6 +17,7 @@ struct CommitBlock {
     std::vector<core::ValueId> edges;
     bool levelSensitive = false;
     std::vector<core::OperationId> writers;
+    std::vector<ShadowPartition> shadows;
 };
 
 struct CommitSchedule {

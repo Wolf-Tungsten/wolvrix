@@ -134,9 +134,8 @@ The split/partition passes assign string-vector `grhsim.partition` owner paths:
 | --- | --- |
 | `converted` | none |
 | `event-output-split` | `[compute]`, `[event]`, `[output]` |
-| `compute-commit-split` | Design state writes move from `[compute]` to `[commit]`. |
-| `compute-partitioned` | Compute ops gain `[compute,supernodeKey,nodeKey]`, and the graph records the SuperNode order. |
-| `commit-partitioned` | `partition-commit` publishes ordered Commit blocks in the transformation session. |
+| `activity-partitioned` | Compute ops and state writers gain `[compute,supernodeKey,nodeKey]`. The graph records the ordered SuperNode DAG. |
+| `commit-partitioned` | Writer paths become `[commit,supernodeKey,nodeKey]`. Cloned constants use the same path. `split-compute-commit` publishes ordered blocks and shadow membership in the transformation session. |
 
 Event and Output each form a single owner. Design state declarations and DPI
 imports remain shared. Every executable op belongs to one owner. Event provides
@@ -147,5 +146,5 @@ and must be acyclic.
 
 Store/load preserves string owner paths, types and graph attributes. The
 resolved operation IDs in a Commit schedule belong to the current graph
-instance and revision. Run `partition-commit` after loading a partitioned
-graph to get a schedule for that instance.
+instance and revision. Run `split-compute-commit` after loading a completed
+checkpoint to get a schedule for that instance.

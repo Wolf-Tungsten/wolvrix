@@ -8,11 +8,16 @@ namespace wolvrix::lib::emit::grhsim_detail {
 
 Code Code::line(std::string text, bool terminal) {
     if (text.find('\n') != std::string::npos) throw std::invalid_argument("C++ statement contains a newline");
-    return {std::move(text), {}, false, terminal, {}, {}, {}, {}};
+    return {std::move(text), {}, false, terminal, {}, {}, {}, {}, {}};
 }
 Code Code::block(std::string header, std::vector<Code> body) {
     if (header.find('\n') != std::string::npos) throw std::invalid_argument("C++ scope contains a newline");
-    return {std::move(header), std::move(body), true, false, {}, {}, {}, {}};
+    return {std::move(header), std::move(body), true, false, {}, {}, {}, {}, {}};
+}
+Code Code::conditional(std::string condition, std::vector<Code> yes, std::vector<Code> no) {
+    auto code = block("if (" + std::move(condition) + ")", std::move(yes));
+    code.alternative = std::move(no);
+    return code;
 }
 Code Code::doWhile(std::vector<Code> body, std::string condition) {
     if (condition.find('\n') != std::string::npos) throw std::invalid_argument("C++ condition contains a newline");
@@ -27,6 +32,8 @@ Code Code::commented(Code code, std::string comment) {
 std::size_t Code::lines() const {
     std::size_t result = scope ? 2 : 1;
     for (const auto& child : body) result += child.lines();
+    if (!alternative.empty()) ++result;
+    for (const auto& child : alternative) result += child.lines();
     return result;
 }
 
@@ -146,6 +153,10 @@ void render(const std::vector<Code>& body, std::string& output, std::size_t inde
             inlineComment(statement.comment) + "\n";
         if (statement.scope) {
             render(statement.body, output, indent + 4, names, helper, returnsValue, returnControl);
+            if (!statement.alternative.empty()) {
+                output += padding + "} else {\n";
+                render(statement.alternative, output, indent + 4, names, helper, returnsValue, returnControl);
+            }
             output += std::string(indent, ' ') + "}" + replace(statement.suffix, names) + "\n";
         }
     }
@@ -161,19 +172,22 @@ void references(const Code& statement, const LocalIndex& locals,
     placeholders(statement.text, localUse);
     placeholders(statement.suffix, localUse);
     for (const auto& child : statement.body) references(child, locals, result);
+    for (const auto& child : statement.alternative) references(child, locals, result);
 }
 void references(const std::vector<Code>& body, const LocalIndex& locals,
                 std::set<std::string>& result) {
     for (const auto& statement : body) references(statement, locals, result);
 }
 bool hasTerminal(const Code& code) {
-    return code.terminal || std::any_of(code.body.begin(), code.body.end(), hasTerminal);
+    return code.terminal || std::any_of(code.body.begin(), code.body.end(), hasTerminal) ||
+        std::any_of(code.alternative.begin(), code.alternative.end(), hasTerminal);
 }
 void operationReferences(const std::vector<Code>& body, std::set<std::string>& result) {
     for (const auto& statement : body) {
         if (!statement.sourceOperation.empty()) result.insert(statement.sourceOperation);
         result.insert(statement.sourceOperations.begin(), statement.sourceOperations.end());
         operationReferences(statement.body, result);
+        operationReferences(statement.alternative, result);
     }
 }
 void controlReferences(const std::vector<Code>& body, bool helper, bool returnsValue,
@@ -189,6 +203,7 @@ void controlReferences(const std::vector<Code>& body, bool helper, bool returnsV
             if (returnsValue) result.insert("chunk_result");
         } else if (statement.scope) {
             controlReferences(statement.body, helper, returnsValue, returnControl, result);
+            controlReferences(statement.alternative, helper, returnsValue, returnControl, result);
         }
     }
 }
@@ -257,6 +272,8 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
         if (helper && returnControl && statement.terminal && statement.text != "@__chunk_return_check@")
             lines += returnsValue ? 2 : 1;
         for (const auto& child : statement.body) lines += self(self, child, helper);
+        if (!statement.alternative.empty()) ++lines;
+        for (const auto& child : statement.alternative) lines += self(self, child, helper);
         return lines;
     };
     const auto cost = [&](std::size_t index) {
@@ -320,7 +337,6 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
                 for (const auto& name : used)
                     if (!shared.contains(name) && !source.locals[localIndex.at(name)].parameter) ++lines;
                 if (lines <= maxLines) continue;
-                const std::string name = source.name + "_chunk" + std::to_string(parts.size() + extracted.size());
                 const bool terminal = hasTerminal(scope);
                 if (terminal && !returnControl) {
                     if (std::any_of(source.locals.begin(), source.locals.end(), [](const Local& local) {
@@ -332,20 +348,22 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
                 }
                 const bool repeated = parts[index].repeated || scope.text == "do" ||
                     scope.text.starts_with("for (") || scope.text.starts_with("while (");
-                std::vector<Code> inner = std::move(scope.body);
-                auto sourceOperations = parts[index].sourceOperations;
-                sourceOperations.insert(scope.sourceOperations.begin(), scope.sourceOperations.end());
-                if (!scope.sourceOperation.empty()) {
-                    sourceOperations.insert(scope.sourceOperation);
-                    // Preserve a tagged scope in both the controlling function
-                    // and its extracted implementation without replacing a
-                    // distinct tag already carried by the first inner statement.
-                    if (!inner.empty() && inner.front().sourceOperation.empty())
-                        inner.front().sourceOperation = scope.sourceOperation;
-                }
-                scope.body = {Code::line(name + "(chunkFrame);")};
-                if (terminal) scope.body.push_back(Code::line("@__chunk_return_check@", true));
-                extracted.push_back({name, std::move(inner), repeated, std::move(sourceOperations)});
+                const auto extractArm = [&](std::vector<Code>& arm) {
+                    const std::string name = source.name + "_chunk" + std::to_string(parts.size() + extracted.size());
+                    const bool armReturns = std::any_of(arm.begin(), arm.end(), hasTerminal);
+                    auto sourceOperations = parts[index].sourceOperations;
+                    sourceOperations.insert(scope.sourceOperations.begin(), scope.sourceOperations.end());
+                    if (!scope.sourceOperation.empty()) {
+                        sourceOperations.insert(scope.sourceOperation);
+                        if (!arm.empty() && arm.front().sourceOperation.empty())
+                            arm.front().sourceOperation = scope.sourceOperation;
+                    }
+                    extracted.push_back({name, std::move(arm), repeated, std::move(sourceOperations)});
+                    arm = {Code::line(name + "(chunkFrame);")};
+                    if (armReturns) arm.push_back(Code::line("@__chunk_return_check@", true));
+                };
+                extractArm(scope.body);
+                if (!scope.alternative.empty()) extractArm(scope.alternative);
             }
             if (!extracted.empty()) {
                 for (auto& part : extracted) parts.push_back(std::move(part));
@@ -430,6 +448,7 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
                     statement.text += "();";
                 }
                 self(self, statement.body);
+                self(self, statement.alternative);
             }
         };
         for (auto& part : parts) stripFrameArgument(stripFrameArgument, part.body);

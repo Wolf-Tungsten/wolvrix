@@ -108,6 +108,47 @@ bool wrapsStaticProjection(const Graph& graph, OperationId op)
            identityAssignment(graph, op);
 }
 
+bool implementsNamedSlice(const Graph& graph, OperationId copy, SemanticId node)
+{
+    namespace op = ::wolvrix::lib::dialect::grh::op;
+    // Direct projection wrappers also represent register index views. Detect
+    // a slice behind the extra local copy left by split-nodes.
+    if (wrapsStaticProjection(graph, copy)) return false;
+    for (auto remaining = graph.operations().size(); remaining && identityAssignment(graph, copy); --remaining) {
+        const auto input = graph.opOperands(copy).front();
+        if (!graph.valueSemanticIds(input).empty() || !graph.semanticBindingsForValue(input).empty()) return false;
+        const auto producer = graph.valueDef(input);
+        if (!producer) return false;
+        const auto owners = graph.opSemanticIds(producer);
+        if (owners.size() != 1 || owners.front() != node) return false;
+        if (graph.opKind(producer) == op::sliceStatic) return true;
+        copy = producer;
+    }
+    return false;
+}
+
+bool implementsNamedLogic(const Graph& graph, OperationId copy, SemanticId node)
+{
+    namespace op = ::wolvrix::lib::dialect::grh::op;
+    const auto operands = graph.opOperands(copy);
+    if (operands.size() != 1) return false;
+    const auto input = operands.front();
+    const auto producer = graph.valueDef(input);
+    if (!producer) return false;
+    const auto kind = graph.opKind(producer);
+    // Comparisons between named values can implement distinct downstream
+    // paths. Keep the existing sharing rules for local constants and reads.
+    const bool comparesNamedValues = kind == op::eq &&
+        std::ranges::all_of(graph.opOperands(producer), [&](ValueId value) {
+            return !graph.valueSemanticIds(value).empty();
+        });
+    if (kind != op::bitAnd && kind != op::mux && !comparesNamedValues) return false;
+    const auto owners = graph.opSemanticIds(producer);
+    return owners.size() == 1 && owners.front() == node &&
+           graph.valueSemanticIds(input).empty() && graph.semanticBindingsForValue(input).empty() &&
+           identityAssignment(graph, copy);
+}
+
 OperationId wholeScalarRegister(const Graph& graph, OperationId op)
 {
     if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::registerReadPort || !graph.opOperands(op).empty()) return {};
@@ -514,6 +555,50 @@ bool hasMultipleNamedConsumers(const Graph& graph, SemanticId node)
     return detail::hasRepeatedArrayLanes(graph, {anchor.index, anchor.generation, graph.id()});
 }
 
+bool unusedAssignmentChain(const Graph& graph, OperationId operation)
+{
+    while (unnamedIdentityAssignment(graph, operation) && graph.opSemanticIds(operation).empty()) {
+        const auto value = graph.opResults(operation).front();
+        if (graph.valueIsInput(value) || graph.isDeclaredSymbol(graph.valueSymbol(value)) ||
+            graph.isDeclaredSymbol(graph.operationSymbol(operation)) ||
+            !graph.semanticBindingsForValue(value).empty() ||
+            !graph.semanticBoundaryUseIndicesForValue(value).empty()) return false;
+        const auto users = graph.valueUsers(value);
+        if (users.empty()) return true;
+        if (users.size() != 1) return false;
+        operation = users.front().operation;
+    }
+    return false;
+}
+
+bool hasMultiplePhysicalConsumers(const Graph& graph, ValueId value)
+{
+    const auto owners = graph.valueSemanticIds(value);
+    if (owners.size() != 1) return true;
+    const auto owner = owners.front();
+    const auto uses = graph.semanticBoundaryUses();
+    const auto rows = graph.semanticBoundaryUseIndicesForSource(owner);
+    SemanticId consumer = 0;
+    for (const auto row : rows) {
+        const auto& use = uses[row];
+        if (use.kind != "data" || use.value != value || use.target == owner) continue;
+        if (consumer && consumer != use.target) return true;
+        consumer = use.target;
+    }
+    if (!consumer) return true;
+    for (const auto& user : graph.valueUsers(value)) {
+        const auto userOwners = graph.opSemanticIds(user.operation);
+        if (userOwners.size() == 1 && userOwners.front() == consumer) continue;
+        if (userOwners.empty() && std::ranges::any_of(rows, [&](std::size_t row) {
+                const auto& use = uses[row];
+                return use.kind == "data" && use.value == value && use.target == consumer &&
+                       use.user == user.operation && use.operandIndex == user.operandIndex;
+            })) continue;
+        if (!unusedAssignmentChain(graph, user.operation)) return true;
+    }
+    return false;
+}
+
 std::vector<uint8_t> protectedPortNodes(const Graph& graph)
 {
     std::vector<uint8_t> protectedNodes(graph.semanticTree()->nodeCapacity());
@@ -759,7 +844,6 @@ std::size_t shareCommonExpressions(Graph& graph, bool retireNamedNodes)
             if (nodes.size() == 1 && graph.semanticTree()->anchors(nodes.front()).size() == 1)
                 projectionKeys.emplace(nodes.front(), interner.valueKey(result));
         }
-        // Physical sharing uses distinct SSA operations as consumers.
         const auto expression = interner.rootKey(op, result, projectionWrapper);
         groups[expression].push_back({op, result, multipleConsumers});
     }
@@ -943,14 +1027,16 @@ std::size_t shareCommonExpressions(Graph& graph, bool retireNamedNodes)
             std::size_t physicalRepresentative = 0;
             for (const auto& [inputs, named] : byPredecessors) {
                 if (named.members.size() < 2) continue;
-                // Scalar copies of array-derived values follow the normal
-                // expression sharing threshold.
-                const bool assignmentGroup = !named.resolvedArrayInputs &&
-                    std::ranges::all_of(named.members, [&](const auto& member) {
-                        return graph.opKind(entries[member.second].op) == ::wolvrix::lib::dialect::grh::op::assign;
-                    });
-                if (named.members.size() < kMinimumCommonExpressions && width <= kBasicWidth &&
-                    !named.multipleConsumers && !assignmentGroup) continue;
+                if (named.members.size() < kMinimumCommonExpressions && width <= kBasicWidth && !named.multipleConsumers) {
+                    // Scalar copies of array-derived values follow the normal
+                    // expression sharing threshold, as do named slice computations.
+                    if (named.resolvedArrayInputs || !std::ranges::all_of(named.members, [&](const auto& member) {
+                            const auto copy = entries[member.second].op;
+                            return graph.opKind(copy) == ::wolvrix::lib::dialect::grh::op::assign &&
+                                   !implementsNamedLogic(graph, copy, member.first) &&
+                                   !implementsNamedSlice(graph, copy, member.first);
+                        })) continue;
+                }
                 // Later rewrites can collapse distinct paths and change traversal order.
                 // Only use the source order when it ranks the entire group.
                 const bool ranked = std::ranges::all_of(named.members, [&](const auto& member) {
@@ -1029,6 +1115,11 @@ std::size_t shareCommonExpressions(Graph& graph, bool retireNamedNodes)
     }
     // Share the remaining physical expressions after redirecting the named
     // nodes. A subgroup's named representative can itself share another value.
+    const auto hasPhysicalSharingFanout = [&](const Entry& entry) {
+        // Several SSA users can implement a single downstream FIRRTL Node.
+        return entry.multipleConsumers &&
+               (!retireNamedNodes || hasMultiplePhysicalConsumers(graph, entry.value));
+    };
     std::vector<SemanticId> representativeNodes;
     for (const auto& [key, entries] : groups) {
         (void)key;
@@ -1036,7 +1127,7 @@ std::size_t shareCommonExpressions(Graph& graph, bool retireNamedNodes)
         const auto& representative = entries.front();
         const bool merge = entries.size() >= kMinimumCommonExpressions ||
                            graph.valueWidth(representative.value) > kBasicWidth ||
-                           std::ranges::any_of(entries, &Entry::multipleConsumers);
+                           std::ranges::any_of(entries, hasPhysicalSharingFanout);
         if (!merge) continue;
         if (observer) {
             const auto ids = graph.valueSemanticIds(representative.value);

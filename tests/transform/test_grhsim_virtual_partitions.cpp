@@ -120,21 +120,17 @@ void testConesAndRestart() {
     for (unsigned i = 0; i < 64; ++i) inputs.push_back({{"clk", (i / 2) & 1}, {"enable", i % 7 != 0}, {"address", (i / 4) & 3}, {"data", (i * 3) & 255}});
     inputs.push_back(inputs.back()); inputs.push_back(inputs.back());
     compare(reference, candidate, {"memory", "q"}, inputs, "event-output");
-    run(candidate, "split-compute-commit", fixture.session);
-    require(fixture.session.empty(), "split published an extra plan");
-    candidate = ::wolvrix::lib::core::Design::fromJsonString(json(candidate));
-    compare(reference, candidate, {"memory", "q"}, inputs, "compute-commit");
-    run(candidate, "partition-compute", fixture.session, {"-max-supernode-nodes=4"});
+    run(candidate, "activity-partition", fixture.session, {"-max-supernode-nodes=4"});
     require(fixture.session.empty(), "activity cutter published an extra plan");
     const auto activity = json(candidate);
-    partition_test::checkpoint(candidate, "compute-partitioned");
+    partition_test::checkpoint(candidate, "activity-partitioned");
     candidate = ::wolvrix::lib::core::Design::fromJsonString(activity);
-    run(candidate, "partition-commit", fixture.session);
+    run(candidate, "split-compute-commit", fixture.session);
     const auto& schedule = sim::requireCommitSchedule(&fixture.session, *candidate.findGraph("top"));
     compare(reference, candidate, {"memory", "q"}, inputs, "commit-schedule", &schedule);
     auto reloaded = ::wolvrix::lib::core::Design::fromJsonString(json(candidate));
     rejects([&] { sim::requireCommitSchedule(&fixture.session, *reloaded.findGraph("top")); }, "load reused resolved schedule");
-    run(reloaded, "partition-commit", fixture.session);
+    run(reloaded, "split-compute-commit", fixture.session);
     const auto& rebuilt = sim::requireCommitSchedule(&fixture.session, *reloaded.findGraph("top"));
     compare(reference, reloaded, {"memory", "q"}, inputs, "commit-restart", &rebuilt);
 }
@@ -151,21 +147,26 @@ void testCommitBoundaryAndFailures() {
     const auto largeWrite = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, large, {enable, d512, clk});
     fixture.convert();
     const auto before = json(fixture.design);
-    require(!run(fixture.design, "partition-compute", fixture.session, {}, false) && before == json(fixture.design), "out-of-order pass mutated the graph");
+    require(!run(fixture.design, "activity-partition", fixture.session, {}, false) && before == json(fixture.design), "out-of-order pass mutated the graph");
     fixture.split();
-    require(owner(fixture.graph, smallWrite) == Owner{"commit"} &&
-            owner(fixture.graph, largeWrite) == Owner{"commit"},
+    require(!run(fixture.design, "split-compute-commit", fixture.session, {}, false) &&
+                owner(fixture.graph, smallWrite) == Owner{"compute"},
+            "Commit split before Activity changed writer ownership");
+    fixture.partition();
+    const auto smallOwner = owner(fixture.graph, smallWrite);
+    require(smallOwner.size() == 3 && smallOwner.front() == "commit" &&
+            owner(fixture.graph, largeWrite).front() == "commit",
             "Array and scalar writers must use the same Commit phase");
     auto& graph = fixture.graph;
-    graph.setAttr(smallWrite, sim::kPartition, Owner{"compute"});
+    graph.setAttr(smallWrite, sim::kPartition, Owner{"compute", smallOwner[1], smallOwner[2]});
     require(!sim::verifyGraph(graph).empty(), "Compute accepted a split state writer");
-    graph.setAttr(smallWrite, sim::kPartition, Owner{"commit"});
+    graph.setAttr(smallWrite, sim::kPartition, smallOwner);
     const auto input = graph.opOperands(largeWrite)[2];
     const auto def = graph.valueDef(input);
     require(def.valid(), "large data has no computation");
     graph.setAttr(def, sim::kPartition, Owner{"output"});
     require(!sim::verifyGraph(graph).empty(), "ordinary Output-to-Commit dependency accepted");
-    for (const std::string_view name : {"split-event-output", "split-compute-commit", "partition-compute", "partition-commit"}) {
+    for (const std::string_view name : {"split-event-output", "activity-partition", "split-compute-commit"}) {
         std::string error;
         const std::array<std::string_view, 1> lines{"-max-function-lines=4"};
         require(!tx::makePass(name, lines, error), "chunk parameter accepted by partition pass");
@@ -182,7 +183,7 @@ void testActivityAndCloneIsolation() {
     const auto right = fixture.compute(::wolvrix::lib::dialect::grh::op::bitXor, Fixture::type(8), {inverted, b});
     fixture.task("display", {one, left}); fixture.task("display", {one, right});
     fixture.convert(); const auto reference = fixture.design.clone(); fixture.split();
-    run(fixture.design, "partition-compute", fixture.session, {"-max-supernode-nodes=1"});
+    run(fixture.design, "activity-partition", fixture.session, {"-max-supernode-nodes=1"});
     std::set<Owner> owners;
     std::size_t nots = 0;
     for (const auto op : fixture.graph.operations()) if (fixture.graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::bitNot) {
@@ -191,7 +192,7 @@ void testActivityAndCloneIsolation() {
     }
     require(nots == 1 && owners.size() == 1, "clone introduced an unavailable input activation");
     require(count(fixture.graph, ::wolvrix::lib::dialect::grh::op::bitNot) == 1, "partition simplify changed bounded sharing");
-    run(fixture.design, "partition-commit", fixture.session);
+    run(fixture.design, "split-compute-commit", fixture.session);
     const auto& schedule = sim::requireCommitSchedule(&fixture.session, fixture.graph);
     std::vector<std::map<std::string, uint64_t>> inputs;
     for (unsigned i = 0; i < 128; ++i) inputs.push_back({{"x", i}, {"a", i * 17}, {"b", i * 11}});
@@ -224,8 +225,8 @@ void testActivityWeightsAndQuotientValidation() {
     Fixture fixture;
     const auto c0 = fixture.input("c0"), c1 = fixture.input("c1"), en = fixture.input("en"), data = fixture.input("data");
     const auto q0 = fixture.state("q0", 1), q1 = fixture.state("q1", 1);
-    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, q0, {en, data, c0});
-    fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, q1, {en, data, c1});
+    const auto w0 = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, q0, {en, data, c0});
+    const auto w1 = fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, q1, {en, data, c1});
     fixture.convert();
     const auto detectors = [&] {
         std::vector<::wolvrix::lib::core::OperationId> ops;
@@ -244,7 +245,11 @@ void testActivityWeightsAndQuotientValidation() {
     auto& graph = fixture.graph;
     graph.replaceOperand(graph.valueDef(b), 0, a);
     graph.replaceOperand(graph.valueDef(c), 0, b);
-    run(fixture.design, "partition-compute", fixture.session);
+    run(fixture.design, "activity-partition", fixture.session);
+    graph.setMetadata(sim::kActivityDataEdges, std::vector<int64_t>{});
+    graph.setMetadata(sim::kActivityDependencyEdges, std::vector<int64_t>{});
+    graph.setAttr(w0, sim::kPartition, Owner{"compute", "s0", "w0"});
+    graph.setAttr(w1, sim::kPartition, Owner{"compute", "s0", "w1"});
     graph.setAttr(graph.valueDef(a), sim::kPartition, Owner{"compute", "s0", "n0"});
     graph.setAttr(graph.valueDef(b), sim::kPartition, Owner{"compute", "s1", "n1"});
     graph.setAttr(graph.valueDef(c), sim::kPartition, Owner{"compute", "s0", "n0"});
@@ -292,7 +297,7 @@ void testPulseOutputAndFourStateTaskArguments() {
             "Monitor introduced design state");
     require(fourState.graph.valueDomain(x) == ::wolvrix::lib::core::LogicDomain::FourState, "partitioning projected four-state values");
     auto restored = ::wolvrix::lib::core::Design::fromJsonString(json(fourState.design));
-    run(restored, "partition-commit", fourState.session);
+    run(restored, "split-compute-commit", fourState.session);
 }
 }
 

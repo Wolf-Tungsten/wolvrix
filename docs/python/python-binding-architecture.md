@@ -106,9 +106,9 @@ In this example, `stats.dut` is produced by one native stage and then consumed b
 
 Simulation follows this same workflow on an ordinary `design` key. Use
 `run_pass("grh-to-grhsim", ...)`, the simulation transforms and
-`emit_grhsim_cpu_st_cpp(...)` in the same session. `partition-commit`
+`emit_grhsim_cpu_st_cpp(...)` in the same session. `split-compute-commit`
 publishes a typed CommitSchedule bound to the current graph instance and revision.
-Run `partition-commit` again after loading a partitioned graph. The schedule
+Run `split-compute-commit` again after loading a completed checkpoint. The schedule
 is a session artifact. The independent `lower_grhsim`,
 `run_grhsim_pass`, `run_grhsim_pipeline`, `load_grhsim`, `store_grhsim` and
 `list_grhsim_passes` APIs have been removed from both Python and native exports.

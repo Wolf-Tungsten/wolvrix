@@ -161,8 +161,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/split_nodes.cpp
     lib/transform/grhsim/split-event-output.cpp
     lib/transform/grhsim/split-compute-commit.cpp
-    lib/transform/grhsim/partition-compute.cpp
-    lib/transform/grhsim/partition-commit.cpp
+    lib/transform/grhsim/activity-partition.cpp
     lib/transform/demo_stats.cpp
     lib/transform/const_fold.cpp
     lib/transform/redundant_elim.cpp
@@ -252,7 +251,7 @@ target_compile_definitions(wolvrix-lib
     PRIVATE
         WOLVRIX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
-set_source_files_properties(lib/transform/grhsim/partition-compute.cpp
+set_source_files_properties(lib/transform/grhsim/activity-partition.cpp
     PROPERTIES COMPILE_DEFINITIONS "WOLVRIX_GIT_SHA=\"${WOLVRIX_GIT_SHA}\"")
 set_target_properties(wolvrix-lib PROPERTIES
     BUILD_RPATH "$ORIGIN"

@@ -19,9 +19,8 @@ GRH optimizations.
 | --- | --- |
 | `grh-to-grhsim` | Explicit edge detectors and same-named simulation writers and calls |
 | `split-event-output` | Event and Output dependency cones, with surviving Compute owners |
-| `split-compute-commit` | Design-state writes owned by Commit |
-| `partition-compute` | SemanticTree Nodes, a SuperNode DAG and its execution order |
-| `partition-commit` | Globally prioritized writer blocks in the session's `CommitSchedule` |
+| `activity-partition` | SemanticTree Nodes and state writer nodes in an ordered SuperNode DAG |
+| `split-compute-commit` | Design-state writes moved to shadows and grouped into prioritized blocks in the session's `CommitSchedule` |
 | `emit_grhsim_cpu_st_cpp` | C++ sources, header, Makefile and manifest |
 
 See [GRHSIM transforms](transform/grhsim-transforms.md) for pass options.
@@ -36,22 +35,24 @@ import wolvrix
 
 with wolvrix.Session() as session:
     session.read_json_file("ptmp/model.json", out_design="design.main")
-    session.run_pass("partition-commit", design="design.main", top="top")
+    session.run_pass("split-compute-commit", design="design.main", top="top")
     session.emit_grhsim_cpu_st_cpp(design="design.main", top=["top"],
                                   output="ptmp/model", max_function_lines=1024)
 ```
 
 Use `make reemit_grhsim` to resume earlier checkpoints and emit. JSON preserves
-ownership and Compute order, and the session resolves current graph IDs.
+ownership and the Activity partition order and edges. The session resolves
+current graph IDs.
 [Wolvrix IR JSON specification](grh/grh-json-spec.md)
 
 ## Execution and supported boundaries
 
 Each eval captures inputs once, iterates Event → Compute → Commit while
-Commit requests another round, then publishes Output once. Every writer reads
-its pre-commit operands. Scalar writes activate readers on a change at each
-write. Valid array writes activate all readers of that array. The next round
-sees the state after all priority blocks finish. Monitor reports and strobe
+Commit requests another round, then publishes Output once. Each clocked block
+consumes dirty shadows when one of its events fires. Every writer reads its
+pre-commit operands. A scalar change or valid array write activates state
+readers and dirties other shadows of the target. The next round sees the state
+after all priority blocks finish. Monitor reports and strobe
 requests use the converged boundary values in Output.
 [Emitter specification](emit/grhsim-cpu-st-cpp.md)
 

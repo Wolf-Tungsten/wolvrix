@@ -156,6 +156,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/activity_schedule.cpp
     lib/transform/grhsim/validation.cpp
     lib/transform/grhsim/grh-to-grhsim.cpp
+    lib/transform/event_exemption.cpp
     lib/transform/expr_opt.cpp
     lib/transform/used_bits.cpp
     lib/transform/split_nodes.cpp

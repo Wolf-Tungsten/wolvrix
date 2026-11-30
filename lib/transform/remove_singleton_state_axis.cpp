@@ -159,6 +159,8 @@ void rewriteWrite(Graph& graph, OperationId port, const LogicalType& type,
         graph.eraseOperand(port, 1);
         if (const auto clock = graph.opAttrRange(port).find("firrtl.clockOperand"))
             graph.setAttr(port, "firrtl.clockOperand", clock->value().asInt() - 1);
+        if (const auto reset = graph.opAttrRange(port).find("firrtl.asyncResetOperand"))
+            graph.setAttr(port, "firrtl.asyncResetOperand", reset->value().asInt() - 1);
         graph.setOpKind(port, masked ? ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort
                                      : ::wolvrix::lib::dialect::grh::op::registerWritePort);
     }

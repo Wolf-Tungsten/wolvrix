@@ -4,6 +4,8 @@
 #include "transform/pass_factory.hpp"
 #include "transform/grhsim/validation.hpp"
 
+#include <algorithm>
+
 namespace {
 using namespace partition_test;
 
@@ -266,6 +268,96 @@ void testActivityWeightsAndQuotientValidation() {
             "Compute partition order accepted an inverted dependency");
 }
 
+void testEventFreePartition(bool isolateRisingCalls = false) {
+    using namespace ::wolvrix::lib::dialect::grh;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    graph.setMetadata("firrtl.version", std::string("4.0.0"));
+    const auto clock = fixture.input("clock"), reset = fixture.input("reset");
+    const auto enable = fixture.input("enable"), one = fixture.constant(1, "1'h1");
+    const auto q = fixture.state("q", 1), r = fixture.state("r", 1);
+    const auto qRead = fixture.read(q), rRead = fixture.read(r);
+    const auto next = fixture.compute(op::bitNot, Fixture::type(1), {rRead});
+    graph.bindOutputPort("out", next);
+    const auto first = fixture.write(op::registerWritePort, q, {enable, next, clock});
+    const auto second = fixture.write(op::registerWritePort, q, {reset, one, clock});
+    const auto feedback = fixture.write(op::registerWritePort, r, {one, qRead, clock});
+    for (const auto write : {first, second, feedback}) graph.setAttr(write, "firrtl.clockOperand", int64_t{2});
+    const auto task = fixture.task("display", {one, next, clock}, {"posedge"});
+    const auto secondTask = fixture.task("display", {one, next, clock}, {"posedge"});
+    auto& tree = graph.getOrCreateSemanticTree("source", "top", "top");
+    graph.addSemanticNode({0, tree.root(), "producer_and_tasks", {graph.valueDef(next), task, secondTask}, {next}});
+    run(fixture.design, "event-exemption", fixture.session);
+    run(fixture.design, "grh-to-grhsim", fixture.session);
+    require(!run(fixture.design, "split-event-output", fixture.session, {}, false),
+            "Single-clock graph entered general Event split");
+    if (isolateRisingCalls) {
+        run(fixture.design, "event-free-activity-partition", fixture.session, {"-isolate-rising-calls=1"});
+    } else {
+        run(fixture.design, "event-free-activity-partition", fixture.session, {"-max-supernode-nodes=1"});
+    }
+    const auto owners = owner(graph, first);
+    require(sim::simulationStage(graph) == "event-free-activity-partitioned", "Wrong F42 stage");
+    require(owners.size() == 3 && owners[0] == "compute" && owner(graph, second) == owners,
+            "F42 writes to a shared NEXT slot must share a Compute node");
+    require(owner(graph, task).at(0) == "compute" && count(graph, op::bitNot, {"output"}) == 1,
+            "Shared output/effect operation must have a post-commit output computation");
+    if (isolateRisingCalls) {
+        for (const auto call : {task, secondTask}) {
+            const auto partition = owner(graph, call).at(1);
+            require(std::ranges::count_if(graph.operations(), [&](auto op) {
+                const auto path = owner(graph, op);
+                return path.size() > 1 && path[0] == "compute" && path[1] == partition;
+            }) == 1, "A rising system task shares its Compute partition");
+        }
+    }
+    require(count(graph, ::wolvrix::lib::dialect::grhsim::op::edgeDetect) == 0,
+            "Event-free partition retained an edge detector");
+    auto restored = ::wolvrix::lib::core::Design::fromJsonString(json(fixture.design));
+    require(sim::verifyGraph(*restored.findGraph("top")).empty(), "F42 partition did not survive roundtrip");
+    const auto frozen = json(restored);
+    run(restored, "event-free-activity-partition", fixture.session);
+    require(json(restored) == frozen, "F42 checkpoint restart changed the frozen partition");
+    require(!run(restored, "split-compute-commit", fixture.session, {}, false), "F42 graph entered generic Commit");
+}
+
+void testEventFreeCycleDiagnostic() {
+    using namespace ::wolvrix::lib::core;
+    using namespace ::wolvrix::lib::dialect::grh;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    fixture.input("clock"); fixture.input("reset");
+    graph.setMetadata("firrtl.version", std::string("4.0.0"));
+    const auto x = fixture.input("x");
+    const auto a = fixture.compute(op::bitNot, Fixture::type(1), {x});
+    const auto b = fixture.compute(op::bitNot, Fixture::type(1), {a});
+    graph.bindOutputPort("out", b);
+    run(fixture.design, "event-exemption", fixture.session);
+    run(fixture.design, "grh-to-grhsim", fixture.session);
+    const auto rejectCycle = [&](std::initializer_list<std::string_view> members) {
+        const auto before = json(fixture.design);
+        PassManager manager;
+        PassDiagnostics diagnostics;
+        std::string error;
+        manager.addPass(tx::makePass("event-free-activity-partition", {}, error));
+        require(!manager.run(fixture.design, diagnostics).success, "F42 accepted combinational cycle");
+        const bool reported = std::ranges::any_of(diagnostics.messages(), [&](const auto& entry) {
+            return entry.message.find("SCC members:") != std::string::npos &&
+                   entry.message.find("cycle edges:") != std::string::npos &&
+                   std::ranges::all_of(members, [&](auto member) {
+                       return entry.message.find(member) != std::string::npos;
+                   });
+        });
+        require(reported && before == json(fixture.design), "Missing F42 cycle diagnostic or mutated rejected graph");
+    };
+    const auto aOp = graph.valueDef(a), bOp = graph.valueDef(b);
+    const auto aName = graph.operationDisplayName(aOp), bName = graph.operationDisplayName(bOp);
+    graph.replaceOperand(aOp, 0, a);
+    rejectCycle({aName});
+    graph.replaceOperand(aOp, 0, b);
+    rejectCycle({aName, bName});
+}
+
 void testPulseOutputAndFourStateTaskArguments() {
     Fixture pulse;
     const auto clock = pulse.input("clock"), enable = pulse.input("enable"), data = pulse.input("data");
@@ -305,7 +397,8 @@ int main() {
     try {
         testEventOutputDemand(); testConesAndRestart(); testCommitBoundaryAndFailures(); testActivityAndCloneIsolation();
         testEffectSampling(); testActivityWeightsAndQuotientValidation();
-        testPulseOutputAndFourStateTaskArguments();
+        testPulseOutputAndFourStateTaskArguments(); testEventFreePartition(); testEventFreePartition(true);
+        testEventFreeCycleDiagnostic();
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

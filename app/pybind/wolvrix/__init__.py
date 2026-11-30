@@ -513,6 +513,16 @@ class Session:
             design=design, output=output,
         )
 
+    def emit_grhsim_single_clock_cpu_st_cpp(
+        self, *, design: str, output: str, top: list[str] | None = None, **options,
+    ) -> list[dict]:
+        """Emit C++ from the single-clock activity partition and its NEXT layout."""
+        self._ensure_open()
+        success, diagnostics = _native.session_emit_grhsim_single_clock_cpu_st_cpp(
+            self._capsule, design=design, output=output, top=top or [], **options)
+        return self._complete_action("emit_grhsim_single_clock_cpu_st_cpp", diagnostics,
+                                     success=bool(success), design=design, output=output)
+
     def emit_verilator_repcut_package(
         self,
         *,
@@ -678,6 +688,9 @@ def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tupl
 
 
 _GRHSIM_PASS_OPTIONS = {
+    "event-exemption": ("top", "clock", "reset"),
+    "event-free-activity-partition": ("top", "max_supernode_nodes", "merge_when_size", "merge_trace",
+                                      "isolate_rising_calls"),
     "grh-to-grhsim": ("top", "logic_domain"),
     "split-event-output": ("top",),
     "split-compute-commit": ("top",),

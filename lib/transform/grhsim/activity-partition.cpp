@@ -242,8 +242,8 @@ std::vector<bool> cyclicNodes(const Supergraph& graph) {
 
 class NodeBuilder {
 public:
-    NodeBuilder(const Graph& graph, std::span<const OperationId> topo)
-        : graph_(graph), topo_(topo), tree_(graph.semanticTree()) {
+    NodeBuilder(const Graph& graph, std::span<const OperationId> topo, bool isolateRisingCalls)
+        : graph_(graph), topo_(topo), tree_(graph.semanticTree()), isolateRisingCalls_(isolateRisingCalls) {
         uint32_t last = 0;
         for (const auto op : topo) last = std::max(last, op.index);
         nodeOf_.resize(static_cast<std::size_t>(last) + 1, absent);
@@ -279,6 +279,7 @@ private:
     const Graph& graph_;
     std::span<const OperationId> topo_;
     const SemanticTree* tree_;
+    bool isolateRisingCalls_;
     std::vector<NodeId> nodeOf_;
     std::vector<NodeId> primary_;
     std::map<SemanticId, std::vector<NodeId>> fragments_;
@@ -292,6 +293,9 @@ private:
     std::string_view callPartitionKind(OperationId op) const {
         const auto kind = graph_.opKind(op);
         if (kind == dialect::grhsim::op::dpicCall) return "external-module";
+        if (kind == dialect::grhsim::op::systemTask && isolateRisingCalls_ &&
+            core::readAttribute<bool>(graph_, op, "eventDriven").value_or(false))
+            return "rising-system-task";
         // An unclocked task executes on its own operand activity. Coarsening
         // with other Nodes would also execute it on unrelated activity.
         if (kind == dialect::grhsim::op::systemTask &&
@@ -341,15 +345,16 @@ private:
             }
             collectSemantics(op, ids);
             const bool external = isExternal(graph_, op);
+            const auto special = callPartitionKind(op);
             const SemanticId semantic = ids.size() == 1 || (external && !ids.empty()) ? ids.front() : 0;
             auto id = static_cast<NodeId>(result.nodes.size());
-            if (semantic && !external && (split.empty() || !split[i])) {
+            if (semantic && !external && special != "rising-system-task" && (split.empty() || !split[i])) {
                 auto& primary = primary_[semantic];
                 if (primary == absent) primary = id;
                 id = primary;
             }
             if (id == result.nodes.size())
-                result.nodes.push_back({{}, semantic, std::nullopt, callPartitionKind(op)});
+                result.nodes.push_back({{}, semantic, std::nullopt, special});
             nodeOf_[op.index] = id;
         }
 
@@ -739,6 +744,63 @@ void identifyNodes(Trace& trace, const Graph& graph, const ComputeGraph& compute
     }
 }
 
+std::string partitionActivity(Graph& graph, const ActivityPartitionOptions& options, bool& changed) {
+    constexpr std::array<std::string_view, 1> computeOwner{"compute"};
+    const auto topo = topological(graph, [&](OperationId op) {
+        return sameOwner(ownerView(graph, op), computeOwner) || dialect::grhsim::isWriter(graph.opKind(op));
+    });
+    Trace trace(options.trace);
+    trace.row("graph", Trace::escaped(graph.symbol()),
+              graph.semanticTree() ? Trace::escaped(graph.semanticTree()->sourceUnit()) : "",
+              options.maxSupernodeNodes, options.mergeWhenSize, coarsenLimit, siblingLimit);
+    trace.row("revision", WOLVRIX_GIT_SHA);
+    auto [compute, clusters] = NodeBuilder(graph, topo, options.isolateRisingCalls).build(trace);
+    identifyNodes(trace, graph, compute);
+    trace.snapshot("entry", clusters);
+    // Reset writers share a state Node with the other writes to their target.
+    trace.snapshot("mergeResetAll", clusters);
+    mergeWhen(clusters, compute, options.mergeWhenSize, trace);
+    trace.snapshot("mergeWhenNodes", clusters);
+    mergeDegreeOne(clusters, true, trace);
+    trace.snapshot("mergeOut1", clusters);
+    mergeDegreeOne(clusters, false, trace);
+    trace.snapshot("mergeIn1", clusters);
+    mergeSiblings(clusters, trace);
+    trace.snapshot("mergeSublings", clusters);
+    initialPartition(clusters, options.maxSupernodeNodes, trace);
+    trace.snapshot("graphInitPartition", clusters);
+    trace.finish();
+
+    std::vector<std::string> executionOrder;
+    executionOrder.reserve(clusters.order.size());
+    std::vector<int64_t> ordinals(clusters.nodes.size());
+    for (std::size_t ordinal = 0; ordinal < clusters.order.size(); ++ordinal)
+        ordinals[clusters.order[ordinal]] = static_cast<int64_t>(ordinal);
+    std::vector<int64_t> dataEdges, dependencyEdges;
+    changed = true;
+    for (const auto super : clusters.order) {
+        auto& key = executionOrder.emplace_back("sn_" + std::to_string(super));
+        const auto& cluster = clusters.nodes[super];
+        for (const auto node : cluster.members) {
+            const Owner path{"compute", key, "node_" + std::to_string(node)};
+            for (const auto op : compute.nodes[node].operations) graph.setAttr(op, kPartition, path);
+        }
+        for (const auto to : cluster.depNext) {
+            dependencyEdges.push_back(ordinals[super]);
+            dependencyEdges.push_back(ordinals[to]);
+            if (cluster.next.contains(to)) {
+                dataEdges.push_back(ordinals[super]);
+                dataEdges.push_back(ordinals[to]);
+            }
+        }
+    }
+    graph.setMetadata(kComputePartitionOrder, std::move(executionOrder));
+    graph.setMetadata(kActivityDataEdges, std::move(dataEdges));
+    graph.setMetadata(kActivityDependencyEdges, std::move(dependencyEdges));
+    return "compute_nodes=" + std::to_string(compute.nodes.size()) +
+           " supernodes=" + std::to_string(clusters.order.size());
+}
+
 } // namespace
 
 ActivityPartitionPass::ActivityPartitionPass(ActivityPartitionOptions options)
@@ -755,63 +817,38 @@ core::PassResult ActivityPartitionPass::run() {
         if (stage != "event-output-split" && stage != "compute-commit-split")
             throw std::invalid_argument("Activity partitioning requires split-event-output");
 
-        constexpr std::array<std::string_view, 1> computeOwner{"compute"};
-        const auto topo = topological(*graph, [&](OperationId op) {
-            return sameOwner(ownerView(*graph, op), computeOwner) || dialect::grhsim::isWriter(graph->opKind(op));
-        });
-        Trace trace(options_.trace);
-        trace.row("graph", Trace::escaped(graph->symbol()),
-                  graph->semanticTree() ? Trace::escaped(graph->semanticTree()->sourceUnit()) : "",
-                  options_.maxSupernodeNodes, options_.mergeWhenSize, coarsenLimit, siblingLimit);
-        trace.row("revision", WOLVRIX_GIT_SHA);
-        auto [compute, clusters] = NodeBuilder(*graph, topo).build(trace);
-        identifyNodes(trace, *graph, compute);
-        trace.snapshot("entry", clusters);
-        // Reset writers share a state Node with the other writes to their target.
-        trace.snapshot("mergeResetAll", clusters);
-        mergeWhen(clusters, compute, options_.mergeWhenSize, trace);
-        trace.snapshot("mergeWhenNodes", clusters);
-        mergeDegreeOne(clusters, true, trace);
-        trace.snapshot("mergeOut1", clusters);
-        mergeDegreeOne(clusters, false, trace);
-        trace.snapshot("mergeIn1", clusters);
-        mergeSiblings(clusters, trace);
-        trace.snapshot("mergeSublings", clusters);
-        initialPartition(clusters, options_.maxSupernodeNodes, trace);
-        trace.snapshot("graphInitPartition", clusters);
-        trace.finish();
-
-        std::vector<std::string> executionOrder;
-        executionOrder.reserve(clusters.order.size());
-        std::vector<int64_t> ordinals(clusters.nodes.size());
-        for (std::size_t ordinal = 0; ordinal < clusters.order.size(); ++ordinal)
-            ordinals[clusters.order[ordinal]] = static_cast<int64_t>(ordinal);
-        std::vector<int64_t> dataEdges, dependencyEdges;
-        result.changed = true;
-        for (const auto super : clusters.order) {
-            auto& key = executionOrder.emplace_back("sn_" + std::to_string(super));
-            const auto& cluster = clusters.nodes[super];
-            for (const auto node : cluster.members) {
-                const Owner path{"compute", key, "node_" + std::to_string(node)};
-                for (const auto op : compute.nodes[node].operations) graph->setAttr(op, kPartition, path);
-            }
-            for (const auto to : cluster.depNext) {
-                dependencyEdges.push_back(ordinals[super]);
-                dependencyEdges.push_back(ordinals[to]);
-                if (cluster.next.contains(to)) {
-                    dataEdges.push_back(ordinals[super]);
-                    dataEdges.push_back(ordinals[to]);
-                }
-            }
-        }
-        graph->setMetadata(kComputePartitionOrder, std::move(executionOrder));
-        graph->setMetadata(kActivityDataEdges, std::move(dataEdges));
-        graph->setMetadata(kActivityDependencyEdges, std::move(dependencyEdges));
+        const auto summary = partitionActivity(*graph, options_, result.changed);
         graph->eraseMetadata("grhsim.computeCommitSplit");
         graph->setMetadata(kActivityPartitioned, true);
         verifyPartitionResult(*graph);
-        logInfo("compute_nodes=" + std::to_string(compute.nodes.size()) +
-                " supernodes=" + std::to_string(clusters.order.size()));
+        logInfo(summary);
+    } catch (const std::exception& exception) {
+        if (graph && result.changed) markExecutionFailed(*graph, id());
+        error(exception.what(), graph ? graph->symbol() : std::string{});
+        result.failed = true;
+    }
+    return result;
+}
+
+EventFreeActivityPartitionPass::EventFreeActivityPartitionPass(ActivityPartitionOptions options)
+    : core::Pass("event-free-activity-partition", "event-free-activity-partition",
+                 "Partition a single-clock graph for one rising-edge traversal"), options_(std::move(options)) {}
+
+core::PassResult EventFreeActivityPartitionPass::run() {
+    core::PassResult result;
+    Graph* graph = nullptr;
+    try {
+        if (!options_.maxSupernodeNodes) throw std::invalid_argument("Compute supernode capacity must be positive");
+        graph = &partitionGraph(design(), options_.top);
+        const auto stage = simulationStage(*graph);
+        if (stage == "event-free-activity-partitioned") return result; // Frozen topology is self-contained.
+        if (stage != "converted" || !isEventFreeModel(*graph))
+            throw std::invalid_argument("event-free-activity-partition requires a converted single-clock model");
+        assignPhaseOwners(*graph, false, result.changed);
+        const auto summary = partitionActivity(*graph, options_, result.changed);
+        graph->setMetadata(kEventFreeActivityPartitioned, true);
+        verifyPartitionResult(*graph);
+        logInfo(summary);
     } catch (const std::exception& exception) {
         if (graph && result.changed) markExecutionFailed(*graph, id());
         error(exception.what(), graph ? graph->symbol() : std::string{});

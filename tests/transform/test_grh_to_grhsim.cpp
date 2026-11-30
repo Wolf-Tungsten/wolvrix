@@ -2,6 +2,7 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "core/store.hpp"
+#include "transform/event_exemption.hpp"
 #include "transform/pass_factory.hpp"
 #include "transform/grhsim/grh-to-grhsim.hpp"
 #include "dialect/grhsim/ops.hpp"
@@ -100,6 +101,119 @@ std::string checkpoint(const ::wolvrix::lib::core::Design& design)
     const auto json = serializer.storeToString(design);
     require(json.has_value(), "store failed");
     return *json;
+}
+
+void testEventExemption()
+{
+    using namespace wolvrix::lib;
+    namespace op = dialect::grh::op;
+    core::Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    graph.setMetadata("firrtl.version", std::string("4.2.0"));
+    const auto clk = input(graph, "clock", logic(1));
+    const auto reset = input(graph, "reset", logic(1));
+    const auto en = input(graph, "enable", logic(1));
+    const auto d = input(graph, "d", logic(1));
+    const auto gated = graph.createValue(logic(1));
+    operation(graph, op::bitAnd, "gateClock", {clk, en}, {gated});
+    state(graph, "q", logic(1));
+    const auto normal = operation(graph, op::registerWritePort, "normal", {en, d, gated, reset});
+    const auto rst = operation(graph, op::registerWritePort, "rst", {reset, d, gated, reset});
+    for (const auto writer : {normal, rst}) {
+        graph.setAttr(writer, "regSymbol", std::string("q"));
+        graph.setAttr(writer, "writerOrder", int64_t(writer == normal ? 0 : 1));
+        graph.setAttr(writer, "firrtl.clockOperand", int64_t(2));
+        graph.setAttr(writer, "firrtl.asyncResetOperand", int64_t(3));
+        graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge", "posedge"});
+    }
+    graph.setAttr(rst, "firrtl.resetWriter", std::string("async"));
+    state(graph, "jtag", logic(1));
+    const auto stoppedClock = constant(graph, logic(1), "1'h0");
+    const auto stopped = operation(graph, op::registerWritePort, "stopped", {en, d, stoppedClock});
+    graph.setAttr(stopped, "regSymbol", std::string("jtag"));
+    graph.setAttr(stopped, "writerOrder", int64_t(0));
+    graph.setAttr(stopped, "firrtl.clockOperand", int64_t(2));
+    graph.setAttr(stopped, "eventEdge", std::vector<std::string>{"posedge"});
+    const auto one = constant(graph, logic(1), "1'h1");
+    state(graph, "divider", logic(1));
+    const auto derivedClock = graph.createValue(logic(1));
+    const auto dividerRead = operation(graph, op::registerReadPort, "readDivider", {}, {derivedClock});
+    graph.setAttr(dividerRead, "regSymbol", std::string("divider"));
+    const auto inverted = graph.createValue(logic(1));
+    operation(graph, op::bitNot, "divideByTwo", {derivedClock}, {inverted});
+    const auto dividerWrite = operation(graph, op::registerWritePort, "writeDivider", {one, inverted, clk});
+    state(graph, "downstream", logic(1));
+    const auto downstream = operation(graph, op::registerWritePort, "writeDownstream", {en, d, derivedClock});
+    for (const auto [writer, target] : {std::pair{dividerWrite, "divider"}, std::pair{downstream, "downstream"}}) {
+        graph.setAttr(writer, "regSymbol", std::string(target));
+        graph.setAttr(writer, "writerOrder", int64_t(0));
+        graph.setAttr(writer, "firrtl.clockOperand", int64_t(2));
+        graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge"});
+    }
+    const auto task = operation(graph, op::systemTask, "edgeCall", {en, d, clk});
+    graph.setAttr(task, "name", std::string("display"));
+    graph.setAttr(task, "eventEdge", std::vector<std::string>{"posedge"});
+    const auto run = [&](std::string_view expectedError = "") {
+        core::PassManager manager;
+        manager.addPass(std::make_unique<transform::EventExemptionPass>());
+        core::PassDiagnostics diagnostics;
+        const auto result = manager.run(design, diagnostics);
+        if (expectedError.empty()) {
+            for (const auto& entry : diagnostics.messages())
+                if (!result.success) std::cerr << entry.message << '\n';
+        } else {
+            require(std::ranges::any_of(diagnostics.messages(), [&](const auto& entry) {
+                return entry.message.find("rst for q") != std::string::npos &&
+                       entry.message.find(expectedError) != std::string::npos;
+            }), "event-exemption did not identify the invalid writer and slot");
+        }
+        return result.success;
+    };
+    const auto reject = [&](std::string_view diagnostic) {
+        const auto stamp = core::DesignStamp::capture(graph);
+        require(!run(diagnostic) && stamp.matches(graph), "bad FIRRTL event role modified the graph");
+    };
+    graph.eraseAttr(rst, "firrtl.clockOperand");
+    reject("firrtl.clockOperand");
+    for (const int64_t slot : {0, 3, 7}) {
+        graph.setAttr(rst, "firrtl.clockOperand", slot);
+        reject(slot == 3 ? "firrtl.asyncResetOperand" : "firrtl.clockOperand");
+    }
+    graph.setAttr(rst, "firrtl.clockOperand", int64_t(2));
+    graph.eraseAttr(rst, "firrtl.asyncResetOperand");
+    reject("event tail not covered");
+    graph.setAttr(rst, "firrtl.asyncResetOperand", int64_t(3));
+    graph.setAttr(rst, "eventEdge", std::vector<std::string>{"negedge", "posedge"});
+    reject("unsupported clock edge");
+    graph.setAttr(rst, "eventEdge", std::vector<std::string>{"posedge", "posedge"});
+    require(run(), "event-exemption failed");
+    const auto stoppedEnable = graph.valueDef(graph.opOperands(stopped)[0]);
+    require(stoppedEnable && graph.opKind(stoppedEnable) == op::constant &&
+            slang::SVInt::fromString(*core::readAttribute<std::string>(graph, stoppedEnable, "constValue")) == 0,
+            "stopped-clock writer lost its disabled gate");
+    require(graph.opOperands(normal).size() == 3 && graph.opOperands(rst).size() == 3 &&
+            graph.opOperands(rst)[0] == reset && graph.opOperands(normal)[0] != en,
+            "gated normal or ungated async reset write lost its predicate");
+    require(graph.opOperands(normal).back() == graph.opOperands(rst).back() &&
+            graph.opOperands(normal).back() == graph.opOperands(task).back(), "exempt slots differ");
+    require(graph.opOperands(downstream)[0] == en && graph.opOperands(dividerWrite)[1] == inverted,
+            "derived-clock folding changed the enable or divider data path");
+    require(verifies(design) && convert(design), "exempt graph did not verify and convert");
+    const auto fire = graph.opOperands(downstream)[0];
+    require(count(graph, dialect::grhsim::op::edgeDetect) == 0 &&
+            graph.opOperands(normal)[0] == fire && graph.opOperands(task)[0] == fire &&
+            graph.opOperands(downstream)[1] == en &&
+            graph.opKind(graph.valueDef(fire)) == op::constant &&
+            slang::SVInt::fromString(*core::readAttribute<std::string>(graph, graph.valueDef(fire), "constValue")) == 1 &&
+            core::readAttribute<bool>(graph, task, "eventDriven") == true,
+            "event-free conversion lost the implicit clock");
+    const auto restored = core::Design::fromJsonString(checkpoint(design));
+    const auto& restoredGraph = *restored.findGraph("top");
+    require(sim::isEventFreeModel(restoredGraph) &&
+            core::readAttribute<int64_t>(restoredGraph, restoredGraph.findOperation("normal"), "writerOrder") == 0 &&
+            core::readAttribute<int64_t>(restoredGraph, restoredGraph.findOperation("rst"), "writerOrder") == 1,
+            "event-free conversion checkpoint lost model identity or write order");
 }
 
 void testCompleteConversion()
@@ -629,6 +743,7 @@ int main()
 {
     try
     {
+        testEventExemption();
         testCompleteConversion();
         testHistoryInitialization();
         testSharedEventHelpers();

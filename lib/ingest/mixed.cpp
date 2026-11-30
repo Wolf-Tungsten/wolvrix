@@ -1,4 +1,6 @@
 #include "mixed.hpp"
+#include "core/attributes.hpp"
+#include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 
 #include "ingest/firrtl.hpp"
@@ -1004,10 +1006,18 @@ std::string Transaction::importSv(IngestResult parsed, const std::string& top) {
     for (const auto& name : added) {
         auto& graph = *design_.findGraph(name);
         for (const auto op : graph.operations()) {
-            if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::instance) continue;
-            const auto module = attribute(graph, op, "moduleName");
-            if (!names.contains(module)) throw std::invalid_argument("unresolved SV implementation: " + module);
-            graph.setAttr(op, "moduleName", names.at(module));
+            const auto kind = graph.opKind(op);
+            if (kind == dialect::grh::op::instance) {
+                const auto module = attribute(graph, op, "moduleName");
+                if (!names.contains(module)) throw std::invalid_argument("unresolved SV implementation: " + module);
+                graph.setAttr(op, "moduleName", names.at(module));
+            } else if (dialect::grh::isRegisterWritePortKind(kind)) {
+                const auto edges = core::readAttribute<std::vector<std::string>>(graph, op, "eventEdge");
+                // A sole event on a clocked SV writer identifies its clock.
+                // Multi-event SV writers need explicit role information.
+                if (edges && edges->size() == 1 && !graph.opOperands(op).empty())
+                    graph.setAttr(op, "firrtl.clockOperand", static_cast<int64_t>(graph.opOperands(op).size() - 1));
+            }
         }
     }
     for (const auto& name : added) bindDeclarations(*design_.findGraph(name));

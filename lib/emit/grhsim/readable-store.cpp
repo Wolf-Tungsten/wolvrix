@@ -212,7 +212,7 @@ void GrhsimReadableStore::writeGraphDetails(std::ostream& out, const core::Graph
         out << "  workflow-stage: unavailable ("; writeQuoted(out, error.what()); out << ")\n";
     }
     writePartitions(out, graph);
-    writeSchedule(out, graph);
+    if (!sim::isEventFreeModel(graph)) writeSchedule(out, graph);
 }
 
 void GrhsimReadableStore::writeOperationDetails(std::ostream& out, const core::Graph& graph,
@@ -369,7 +369,11 @@ void GrhsimReadableStore::writeDesign(std::ostream& out, const core::Design& des
     out << "# Entity IDs (op<index>.<generation>, v<index>.<generation>) identify this graph snapshot.\n";
     out << "# This is an inspection view; use GRH JSON for round-trip persistence.\n";
     out << "tops:"; for (const auto* top : tops) { out << ' '; quoted(out, top->symbol()); } out << "\n\n";
-    writePrelude(out);
+    if (std::ranges::any_of(tops, [](const auto* top) { return sim::isEventFreeModel(*top); })) {
+        out << "single-clock-model:\n"
+               "  A rising edge samples inputs and runs the ordered Compute partitions once.\n"
+               "  Writers merge NEXT values, Commit publishes them, and Output observes the new state.\n\n";
+    } else writePrelude(out);
     std::vector<const core::Graph*> graphs;
     for (const auto& [symbol, graph] : design.graphs()) graphs.push_back(graph.get());
     std::sort(graphs.begin(), graphs.end(), [](const auto* left, const auto* right) { return left->symbol() < right->symbol(); });

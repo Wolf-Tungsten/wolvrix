@@ -11,6 +11,12 @@
 
 namespace wolvrix::lib::transform::grhsim::detail {
 
+// The F42 caller only places post-commit output cones; it never creates an Event phase.
+void assignPhaseOwners(Graph& graph, bool extractEvents, bool& changed);
+
+std::string cycleDiagnostic(const Graph& graph, std::span<const std::size_t> remaining,
+                            std::span<const OperationId> nextEffect);
+
 inline constexpr std::string_view kSampleBoundary = "grhsim.sampleBoundary";
 
 inline bool declaration(const Graph& graph, OperationId op) {
@@ -88,7 +94,7 @@ inline std::vector<OperationId> topological(const Graph& graph,
                 if (included.at(user.operation.index) && --degree[user.operation.index] == 0) ready.push(user.operation);
         if (const auto next = effectNext[op.index]; next && --degree[next.index] == 0) ready.push(next);
     }
-    if (result.size() != count) throw std::invalid_argument("Combinational cycle in simulation graph");
+    if (result.size() != count) throw std::invalid_argument(cycleDiagnostic(graph, degree, effectNext));
     return result;
 }
 

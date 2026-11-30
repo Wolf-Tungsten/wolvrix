@@ -269,9 +269,31 @@ OperationId verifyStateTarget(const Graph& graph, OperationId op, OperationKind 
 
 enum class RegisterWriteAccess { Whole, Indexed, Fill };
 
+std::string verifyExemptEvent(const Graph& graph, OperationId op)
+{
+    const auto exempt = readAttribute<bool>(graph, op, "firrtl.eventExempt");
+    if (!exempt) return {};
+    if (!*exempt || graph.metadata("grhsim.model") != std::optional<AttributeValue>(std::string("single-clock")))
+        return "event exemption requires a single-clock graph";
+    const auto edges = readAttribute<std::vector<std::string>>(graph, op, "eventEdge");
+    const auto args = graph.opOperands(op);
+    if (args.empty() || !edges || *edges != std::vector<std::string>{"posedge"})
+        return "malformed exempt event tail";
+    const auto pulse = args.back();
+    const auto def = graph.valueDef(pulse);
+    if (!def || graph.opKind(def) != constant || graph.valueWidth(pulse) != 1 ||
+        graph.valueType(pulse) != ValueType::Logic || !graph.valueShape(pulse).empty())
+        return "exempt event must be constant one";
+    const auto literal = readAttribute<std::string>(graph, def, "constValue");
+    if (!literal) return "exempt event missing constant value";
+    const auto value = slang::SVInt::fromString(*literal).resize(1);
+    return !value.hasUnknown() && value.getRawPtr()[0] == 1 ? "" : "exempt event must be constant one";
+}
+
 std::string verifyRegisterWrite(const Graph& graph, OperationId op, const Warning& warning,
                                 RegisterWriteAccess access, bool masked)
 {
+    if (const auto problem = verifyExemptEvent(graph, op); !problem.empty()) return problem;
     const auto target = verifyStateTarget(graph, op, registerDecl, "regSymbol");
     const auto state = stateLogicalType(graph, target);
     if (readAttribute<int64_t>(graph, op, "writerOrder").value() < 0) return "writerOrder must be nonnegative";
@@ -1207,6 +1229,8 @@ public:
     // name, eventEdge, procKind, and hasTiming describe the call and its triggering conditions.
     SystemTaskDefination()
         : OpDefination(systemTask, "grh.systemTask", "grh") {}
+
+    std::string verify(const Graph& graph, OperationId op) const override { return verifyExemptEvent(graph, op); }
 };
 
 class DpicImportDefination final : public OpDefination {
@@ -1226,6 +1250,8 @@ public:
     // The import symbol, argument names, event edges, and hasReturn describe the call layout.
     DpicCallDefination()
         : OpDefination(dpicCall, "grh.dpicCall", "grh") {}
+
+    std::string verify(const Graph& graph, OperationId op) const override { return verifyExemptEvent(graph, op); }
 };
 
 class XMRReadDefination final : public OpDefination {

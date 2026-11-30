@@ -355,10 +355,13 @@ for (unsigned epoch = 0; epoch < 2; ++epoch) {
 void manualCase(const ::wolvrix::lib::core::Design& design, ::wolvrix::lib::core::SessionStore& session,
                 std::string label, std::size_t budget, const std::string& support,
                 const std::string& body, bool waveform,
-                const std::map<std::string, std::string>& attributes) {
+                const std::map<std::string, std::string>& attributes, bool singleClock = false) {
     const auto path = artifact(label);
     std::filesystem::remove_all(path); std::filesystem::create_directories(path);
-    ::wolvrix::lib::core::EmitDiagnostics diagnostics; emit::GrhSimCpuStCpp emitter(&diagnostics);
+    ::wolvrix::lib::core::EmitDiagnostics diagnostics;
+    emit::GrhSimSingleClockCpuStCpp single(&diagnostics);
+    emit::GrhSimCpuStCpp general(&diagnostics);
+    ::wolvrix::lib::core::Emit& emitter = singleClock ? static_cast<::wolvrix::lib::core::Emit&>(single) : general;
     ::wolvrix::lib::core::EmitOptions options;
     options.outputDir = (path / "model").string(); options.session = &session;
     options.attributes = {{"max-function-lines", std::to_string(budget)}, {"max-tu-bytes", "4096"}, {"waveform", waveform ? "declared-symbols" : "none"}};
@@ -1799,6 +1802,521 @@ for (unsigned epoch = 0; epoch < 3; ++epoch) {
 }
 )CPP";
     for (const auto budget : {16, 1024}) manualCase(fixture, "dpi-trigger-b" + std::to_string(budget), budget, support, body);
+}
+
+void testSingleClockNext() {
+    namespace stateOps = ::wolvrix::lib::dialect::grh;
+    namespace grh = ::wolvrix::lib::dialect::grh::op;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    graph.setMetadata("firrtl.version", std::string("3.2.0"));
+    const auto clock = fixture.input("clock");
+    fixture.input("reset");
+    const auto en = fixture.input("en");
+    const auto observe = fixture.input("observe");
+    const auto restoreRow = fixture.input("restore_row");
+    const auto data = fixture.input("data", 8), address = fixture.input("addr", 2);
+    const auto q = fixture.state("first", 8), r = fixture.state("second", 8);
+    const auto mem = fixture.state("table", 32, {4});
+    stateOps::setStateInitSpec(graph, mem, {{stateOps::InitKind::Constant, "32'h0000005a"}});
+    const auto oldQ = fixture.read(q);
+    const auto inc = fixture.constant(8, "8'h01"), low = fixture.constant(8, "8'h0f");
+    const auto high = fixture.constant(8, "8'hfc");
+    const auto one = fixture.constant(1, "1'b1");
+    const auto write = [&](OperationKind kind, auto state, std::initializer_list<::wolvrix::lib::core::ValueId> args) {
+        const auto op = fixture.write(kind, state, args);
+        graph.setAttr(op, "firrtl.clockOperand", int64_t(args.size() - 1));
+    };
+    const auto oldR = fixture.read(r);
+    write(grh::registerWritePort, q, {en, data, clock});
+    write(grh::registerWritePort, q, {fixture.input("swap"), oldR, clock});
+    write(grh::registerWritePort, r, {one, oldQ, clock});
+    write(grh::registerWriteArrayMaskPort, mem, {en, address, data, high, clock});
+    write(grh::registerWriteArrayMaskPort, mem, {en, address, oldQ, low, clock});
+    const auto oldRow = fixture.read(mem, {address});
+    write(grh::registerWriteArrayPort, mem, {restoreRow, address, oldRow, clock});
+    graph.bindOutputPort("next_plus_one", fixture.compute(grh::add, Fixture::type(8), {oldQ, inc}));
+    graph.bindOutputPort("prior", oldR);
+    graph.bindOutputPort("row", oldRow);
+    graph.bindOutputPort("untouched", fixture.read(mem, {fixture.constant(2, "2'd0")}));
+    const auto imported = graph.createOperation(grh::dpicImport, graph.internSymbol("record_sample"));
+    graph.setAttr(imported, "argsName", std::vector<std::string>{"sample"});
+    graph.setAttr(imported, "argsDirection", std::vector<std::string>{"input"});
+    graph.setAttr(imported, "argsWidth", std::vector<int64_t>{8});
+    graph.setAttr(imported, "argsSigned", std::vector<bool>{false});
+    graph.setAttr(imported, "hasReturn", false);
+    const auto dpi = graph.createOperation(grh::dpicCall);
+    for (const auto arg : {observe, oldQ, clock}) graph.addOperand(dpi, arg);
+    graph.setAttr(dpi, "eventEdge", std::vector<std::string>{"posedge"});
+    graph.setAttr(dpi, "targetImportSymbol", std::string("record_sample"));
+    run(fixture.design, "event-exemption", fixture.session);
+    fixture.convert();
+    run(fixture.design, "event-free-activity-partition", fixture.session, {"-max-supernode-nodes=1"});
+    const std::string support = R"CPP(
+#include <fstream>
+#include <map>
+
+template<class Model> constexpr bool has_clock = requires(Model model) { model.clock; };
+template<class Model> constexpr bool has_eval = requires(Model model) { model.eval(); };
+template<class Model> constexpr bool has_clock_setter = requires(Model model) { model.grhsim_gen_clock(1); };
+template<class Model> constexpr bool has_reset_setter = requires(Model model) { model.grhsim_gen_reset(1); };
+static_assert(!has_clock<GrhSIM_top> && !has_eval<GrhSIM_top> &&
+              !has_clock_setter<GrhSIM_top> && !has_reset_setter<GrhSIM_top>);
+static unsigned calls;
+static std::uint8_t sample;
+extern "C" void record_sample(std::uint8_t v) { ++calls; sample = v; }
+)CPP";
+    const std::string body = R"CPP(
+for (unsigned epoch = 0; epoch < 2; ++epoch) {
+    model.init();
+    calls = 0;
+    unsigned steps = 0;
+    std::map<unsigned, unsigned> previousFires;
+    const auto step = [&]() {
+        model.step();
+        const auto counters = model.perf_counters();
+        ++steps;
+        assert(counters.evalCount == steps && counters.totalRoundCount == steps &&
+               counters.round1Count == steps && counters.round2Count == 0);
+        model.dump_runtime_profile();
+        std::ifstream profile("profile.tsv");
+        std::string header, phase;
+        assert(std::getline(profile, header) && header.starts_with("supernode_id\tphase\tfires\t"));
+        unsigned id, fires;
+        std::uint64_t ticks;
+        while (profile >> id >> phase >> fires >> ticks) {
+            assert(phase == "Compute" && fires >= previousFires[id] && fires - previousFires[id] <= 1);
+            previousFires[id] = fires;
+        }
+        assert(profile.eof() && !previousFires.empty());
+    };
+    model.en = model.observe = true;
+    model.data = 0x21; model.addr = 3;
+    step();
+    assert(calls == 1 && sample == 0 && model.next_plus_one == 0x22 && model.prior == 0 && model.row == 0x20);
+    model.data = 0xa7;
+    step();
+    assert(calls == 2 && sample == 0x21 && model.next_plus_one == 0xa8 && model.prior == 0x21 && model.row == 0xa1);
+    step();
+    assert(calls == 3 && sample == 0xa7 && model.row == 0xa7);
+    step();
+    assert(calls == 4 && sample == 0xa7 && model.row == 0xa7);
+
+    model.en = false; model.observe = false; model.swap = true;
+    step();
+    model.en = true; model.swap = false; model.data = 0x09;
+    step();
+    assert(model.next_plus_one == 0x0a && model.prior == 0xa7);
+    model.en = false; model.swap = true;
+    step();
+    assert(model.next_plus_one == 0xa8 && model.prior == 0x09);
+    step();
+    assert(model.next_plus_one == 0x0a && model.prior == 0xa7);
+
+    const auto row = model.row;
+    model.reset = true;
+    assert(calls == 4);
+    step();
+    assert(calls == 4 && model.row == row);
+    model.reset = false;
+    step();
+    assert(calls == 4 && model.row == row);
+}
+
+model.init();
+model.addr = 3;
+model.step();
+assert(model.untouched == 0x5a && model.row == 0);
+model.en = true;
+model.swap = true;
+model.restore_row = true;
+model.data = 0xff;
+const auto beforeCancellation = model.perf_counters();
+model.step();
+const auto afterCancellation = model.perf_counters();
+assert(afterCancellation.touchedWriteCount >= beforeCancellation.touchedWriteCount + 5);
+assert(afterCancellation.touchedScalarStateCount == beforeCancellation.touchedScalarStateCount);
+assert(model.next_plus_one == 1 && model.prior == 0 && model.row == 0 && model.untouched == 0x5a);
+model.step();
+const auto afterQuietStep = model.perf_counters();
+// The clocked DPI owner still runs even when observe is disabled.
+assert(afterQuietStep.computeBatchExecCount == afterCancellation.computeBatchExecCount + 1);
+assert(afterQuietStep.touchedWriteCount == afterCancellation.touchedWriteCount);
+)CPP";
+    manualCase(fixture.design, fixture.session, "single-clock-next", 16, support, body, false, {}, true);
+    manualCase(fixture.design, fixture.session, "single-clock-next-no-inline", 64, support, body, false,
+               {{"inline-supernodes", "off"}}, true);
+    const auto generated = generatedCpp(artifact("single-clock-next") / "model");
+    require(generated.find("previous_clock") == std::string::npos,
+            "Single-clock model retained clock history");
+    require(generated.find("compute_partition_pending_bits = next_active_bits;") != std::string::npos &&
+            generated.find("next_array_dirty") == std::string::npos &&
+            generated.find("next_dirty_") == std::string::npos,
+            "Single-clock Commit must hand off the next bitmap and publish the queued copies");
+    const std::regex step(R"REGEX(void GrhSIM_top::step\(\)\s*\{([^}]*)\})REGEX");
+    std::smatch wrapper;
+    require(std::regex_search(generated, wrapper, step), "Missing generated step body");
+    const auto sequence = wrapper[1].str();
+    std::size_t position = 0;
+    for (const auto* call : {"p_input();", "p_compute();", "p_commit();", "p_output();"}) {
+        const auto next = sequence.find(call, position);
+        require(next != std::string::npos && sequence.find(call, next + 1) == std::string::npos,
+                "Single-clock step must call each phase in order exactly once");
+        position = next + 1;
+    }
+}
+
+void testSingleClockNextAfterDpiException() {
+    namespace grh = ::wolvrix::lib::dialect::grh::op;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    graph.setMetadata("firrtl.version", std::string("3.2.0"));
+    const auto clock = fixture.input("clock");
+    fixture.input("reset");
+    const auto writeEnable = fixture.input("write_enable");
+    const auto captureEnable = fixture.input("capture_enable");
+    const auto interrupt = fixture.input("interrupt");
+    const auto data = fixture.input("data", 8);
+    const auto state = fixture.state("staged", 8);
+    const auto captured = fixture.state("captured", 8);
+    const auto current = fixture.read(state);
+    const auto write = fixture.write(grh::registerWritePort, state, {writeEnable, data, clock});
+    const auto capture = fixture.write(grh::registerWritePort, captured, {captureEnable, current, clock});
+    for (const auto op : {write, capture}) graph.setAttr(op, "firrtl.clockOperand", int64_t{2});
+    graph.bindOutputPort("published", fixture.read(state));
+    graph.bindOutputPort("snapshot", fixture.read(captured));
+
+    constexpr auto callback = "interrupt_single_clock_compute";
+    const auto imported = graph.createOperation(grh::dpicImport, graph.internSymbol(callback));
+    graph.setAttr(imported, "argsName", std::vector<std::string>{});
+    graph.setAttr(imported, "argsDirection", std::vector<std::string>{});
+    graph.setAttr(imported, "argsWidth", std::vector<int64_t>{});
+    graph.setAttr(imported, "argsSigned", std::vector<bool>{});
+    graph.setAttr(imported, "hasReturn", false);
+    const auto dpi = graph.createOperation(grh::dpicCall);
+    graph.addOperand(dpi, interrupt);
+    graph.addOperand(dpi, clock);
+    graph.setAttr(dpi, "eventEdge", std::vector<std::string>{"posedge"});
+    graph.setAttr(dpi, "targetImportSymbol", std::string(callback));
+
+    run(fixture.design, "event-exemption", fixture.session);
+    fixture.convert();
+    run(fixture.design, "event-free-activity-partition", fixture.session);
+    // Ensure the callback interrupts Compute between the writer and reader.
+    for (const auto op : graph.operations()) {
+        const auto path = owner(graph, op);
+        if (path.empty() || path.front() != "compute") continue;
+        const auto* partition = "capture";
+        if (op == write || graph.opKind(op) == grh::constant) partition = "write";
+        else if (op == dpi) partition = "callback";
+        graph.setAttr(op, sim::kPartition, Owner{"compute", partition, "node"});
+    }
+    setTestComputeOrder(fixture, {"write", "callback", "capture"});
+
+    const std::string support = R"CPP(
+struct CallbackError {};
+extern "C" void interrupt_single_clock_compute() { throw CallbackError{}; }
+)CPP";
+    const std::string body = R"CPP(
+model.init();
+model.capture_enable = true;
+model.step();
+assert(model.published == 0 && model.snapshot == 0);
+
+model.write_enable = true;
+model.interrupt = true;
+for (unsigned value : {17u, 23u, 91u}) {
+    model.data = value;
+    try {
+        model.step();
+        assert(false);
+    } catch (const CallbackError&) {
+        assert(model.published == 0 && model.snapshot == 0);
+    }
+}
+
+model.write_enable = false;
+model.interrupt = false;
+model.step();
+assert(model.published == 91 && model.snapshot == 0);
+model.step();
+assert(model.published == 91 && model.snapshot == 91);
+)CPP";
+    manualCase(fixture.design, fixture.session, "single-clock-next-after-dpi-exception", 64, support, body, false,
+               {{"inline-supernodes", "off"}}, true);
+}
+
+void testSingleClockFirrtlResetAndDivider() {
+    namespace core = ::wolvrix::lib::core;
+    namespace grh = ::wolvrix::lib::dialect::grh;
+    namespace ingest = ::wolvrix::lib::ingest;
+    const auto source = artifact("single-clock-reset-divider.fir");
+    std::ofstream(source) << R"FIR(FIRRTL version 6.0.0
+circuit top :
+  module State :
+    input clock : Clock
+    input reset : UInt<1>
+    input gate : UInt<1>
+    input data : UInt<4>
+    input wen : UInt<1>
+    output async_out : UInt<4>
+    output sync_out : UInt<4>
+    output local_out : UInt<4>
+    output div_out : UInt<1>
+    output count_out : UInt<4>
+    output mem_out : UInt<4>
+    node gated = asClock(and(asUInt(clock), gate))
+    reg pipe : UInt<1>, clock
+    connect pipe, reset
+    regreset async_q : UInt<4>, gated, asAsyncReset(reset), UInt<4>(5)
+    connect async_q, data
+    regreset sync_q : UInt<4>, gated, pipe, UInt<4>(7)
+    connect sync_q, data
+    regreset reset_pipe : UInt<1>, clock, asAsyncReset(reset), UInt<1>(1)
+    connect reset_pipe, UInt<1>(0)
+    regreset local_q : UInt<4>, clock, reset_pipe, UInt<4>(6)
+    connect local_q, data
+    reg div : UInt<1>, clock
+    connect div, not(div)
+    reg derived : UInt<4>, asClock(div)
+    connect derived, tail(add(derived, UInt<4>(1)), 1)
+    mem m :
+      data-type => UInt<4>
+      depth => 2
+      reader => r
+      writer => w
+      read-latency => 1
+      write-latency => 1
+      read-under-write => old
+    connect m.r.addr, UInt<1>(0)
+    connect m.r.clk, clock
+    connect m.r.en, UInt<1>(1)
+    connect m.w.addr, UInt<1>(0)
+    connect m.w.clk, clock
+    connect m.w.en, wen
+    connect m.w.data, data
+    connect m.w.mask, UInt<1>(1)
+    connect async_out, async_q
+    connect sync_out, sync_q
+    connect local_out, local_q
+    connect div_out, div
+    connect count_out, derived
+    connect mem_out, m.r.data
+  public module top :
+    input clock : Clock
+    input reset : UInt<1>
+    input gate : UInt<1>
+    input data : UInt<4>
+    input wen : UInt<1>
+    output async_out : UInt<4>
+    output sync_out : UInt<4>
+    output local_out : UInt<4>
+    output div_out : UInt<1>
+    output count_out : UInt<4>
+    output mem_out : UInt<4>
+    inst s of State
+    connect s.clock, clock
+    connect s.reset, reset
+    connect s.gate, gate
+    connect s.data, data
+    connect s.wen, wen
+    connect async_out, s.async_out
+    connect sync_out, s.sync_out
+    connect local_out, s.local_out
+    connect div_out, s.div_out
+    connect count_out, s.count_out
+    connect mem_out, s.mem_out
+)FIR";
+    ingest::IngestRequest request;
+    request.sources = {{ingest::SourceLanguage::Firrtl, source, "firrtl"}};
+    request.tops = {"top"};
+    request.firrtl.invalidPolicy = ingest::FirrtlInvalidPolicy::Zero;
+    request.firrtl.initPolicy = ingest::FirrtlInitPolicy::Zero;
+    auto parsed = ingest::readSources(request);
+    if (!parsed.success()) {
+        std::string message = "Single-clock FIRRTL fixture ingest failed";
+        for (const auto& entry : parsed.diagnostics) message += "\n" + entry.message;
+        throw std::runtime_error(message);
+    }
+    const auto checkAnnotations = [&](const core::Graph& graph) {
+        std::size_t plainWriters = 0, asyncWriters = 0, syncResets = 0, pipelineWriters = 0;
+        for (const auto op : graph.operations()) {
+            if (!grh::isRegisterWritePortKind(graph.opKind(op))) continue;
+            const auto args = graph.opOperands(op);
+            const auto edges = core::readAttribute<std::vector<std::string>>(graph, op, "eventEdge");
+            const auto clock = core::readAttribute<int64_t>(graph, op, "firrtl.clockOperand");
+            const auto reset = core::readAttribute<int64_t>(graph, op, "firrtl.asyncResetOperand");
+            const auto resetKind = core::readAttribute<std::string>(graph, op, "firrtl.resetWriter");
+            require(edges && edges->size() == (reset ? 2 : 1) &&
+                    clock == static_cast<int64_t>(args.size() - edges->size()) &&
+                    std::ranges::all_of(*edges, [](const auto& edge) { return edge == "posedge"; }),
+                    "FIRRTL writer has an incomplete clock/reset event annotation");
+            if (reset) {
+                ++asyncWriters;
+                require(*reset == *clock + 1, "Asynchronous writer lost its reset slot");
+            } else if (resetKind == "sync") {
+                ++syncResets;
+            } else {
+                ++plainWriters;
+            }
+            const auto state = graph.findOperation(*core::readAttribute<std::string>(graph, op, "regSymbol"));
+            if (core::readAttribute<bool>(graph, state, "firrtl.memoryPipeline") == true) ++pipelineWriters;
+        }
+        require(plainWriters >= 5 && asyncWriters == 4 && syncResets == 2 && pipelineWriters >= 1,
+                "FIRRTL fixture did not cover its intended annotated writer kinds");
+    };
+    auto& design = *parsed.design;
+    checkAnnotations(*design.findGraph("State"));
+    core::SessionStore session;
+    run(design, "hier-flatten", session);
+    checkAnnotations(*design.findGraph("top"));
+    auto general = design.clone();
+    core::SessionStore generalSession;
+    for (const auto name : {"grh-to-grhsim", "split-event-output", "activity-partition", "split-compute-commit"})
+        run(general, name, generalSession);
+    run(design, "event-exemption", session);
+    run(design, "grh-to-grhsim", session);
+    run(design, "event-free-activity-partition", session);
+    core::EmitDiagnostics diagnostics;
+    core::EmitOptions options;
+    const auto pairingOutput = artifact("single-clock-emitter-pairing");
+    std::filesystem::remove_all(pairingOutput);
+    options.attributes = {{"waveform", "none"}};
+    core::EmitDiagnostics expectedRejection;
+    emit::GrhSimSingleClockCpuStCpp singleEmitter(&expectedRejection);
+    emit::GrhSimCpuStCpp genericEmitter(&diagnostics);
+    options.session = &generalSession;
+    options.outputDir = (pairingOutput / "general-rejected").string();
+    require(!singleEmitter.emit(general, options).success, "General GRHSIM partition entered the single-clock emitter");
+    options.outputDir = (pairingOutput / "general").string();
+    if (!genericEmitter.emit(general, options).success) {
+        std::string message = "General GRHSIM partition could not use the general emitter";
+        for (const auto& entry : diagnostics.messages()) message += "\n" + entry.message;
+        throw std::runtime_error(message);
+    }
+    options.session = &session;
+    options.outputDir = (pairingOutput / "single-rejected").string();
+    require(!genericEmitter.emit(design, options).success,
+            "Single-clock GRHSIM partition entered the general emitter");
+    const std::string body = R"CPP(
+model.init();
+unsigned cycle = 0;
+const auto step = [&](unsigned asyncValue, unsigned syncValue, unsigned memoryValue) {
+    model.step();
+    ++cycle;
+    assert(model.count_out == cycle && model.div_out == (cycle & 1));
+    assert(model.async_out == asyncValue && model.sync_out == syncValue && model.mem_out == memoryValue);
+};
+model.gate = true; model.wen = true; model.data = 9;
+step(9, 9, 0);
+model.gate = false; model.wen = false; model.data = 11;
+step(9, 9, 9);
+model.reset = true;
+assert(model.async_out == 9 && model.sync_out == 9);
+step(5, 9, 9);
+model.gate = true;
+step(5, 7, 9);
+model.reset = false;
+step(11, 7, 9);
+step(11, 11, 9);
+model.reset = true;
+model.reset = false;
+step(11, 11, 9);
+assert(model.local_out == 11);
+model.init();
+model.data = 12;
+model.reset = true;
+model.step();
+assert(model.local_out == 6);
+model.reset = false;
+model.step();
+assert(model.local_out == 6);
+model.step();
+assert(model.local_out == 12);
+)CPP";
+    manualCase(design, session, "single-clock-reset-divider", 16, "", body, false, {}, true);
+}
+
+void testSingleClockMixedWriter() {
+    namespace core = ::wolvrix::lib::core;
+    namespace grh = ::wolvrix::lib::dialect::grh;
+    namespace ingest = ::wolvrix::lib::ingest;
+    const auto firrtl = artifact("single-clock-mixed-writer.fir");
+    const auto sv = artifact("single-clock-mixed-writer.sv");
+    std::ofstream(firrtl) << R"FIR(FIRRTL version 6.0.0
+circuit top :
+  extmodule SyncRead :
+    input clock : Clock
+    input en : UInt<1>
+    input addr : UInt<8>
+    output q : UInt<8>
+    defname = SyncRead
+  public module top :
+    input clock : Clock
+    input reset : UInt<1>
+    input en : UInt<1>
+    input addr : UInt<8>
+    output data : UInt<8>
+    inst rd of SyncRead
+    connect rd.clock, clock
+    connect rd.en, en
+    connect rd.addr, addr
+    connect data, rd.q
+)FIR";
+    std::ofstream(sv) << R"SV(module ReadModel(input bit clock, input bit en, input bit [7:0] addr,
+                                          output bit [7:0] q);
+    import "DPI-C" function byte unsigned read_data(input byte unsigned address);
+    always @(posedge clock)
+        if (en) q <= read_data(addr);
+endmodule
+)SV";
+    ingest::IngestRequest request;
+    request.sources = {{ingest::SourceLanguage::Firrtl, firrtl, "firrtl"},
+                       {ingest::SourceLanguage::SystemVerilog, sv, "sv"}};
+    request.externalBindings.push_back({
+        .sourceUnit = "firrtl", .moduleName = "SyncRead",
+        .implementation = {ingest::SourceLanguage::SystemVerilog, "sv", "ReadModel", {}}, .ports = {}});
+    auto parsed = ingest::readSources(request);
+    if (!parsed.success()) {
+        std::string message = "Single-clock mixed writer fixture ingest failed";
+        for (const auto& entry : parsed.diagnostics) message += "\n" + entry.message;
+        throw std::runtime_error(message);
+    }
+    auto& design = *parsed.design;
+    core::SessionStore session;
+    run(design, "hier-flatten", session);
+    auto& graph = *design.findGraph("top");
+    std::size_t writers = 0;
+    for (const auto op : graph.operations()) {
+        if (!grh::isRegisterWritePortKind(graph.opKind(op))) continue;
+        ++writers;
+        const auto args = graph.opOperands(op);
+        require(core::readAttribute<int64_t>(graph, op, "firrtl.clockOperand") ==
+                static_cast<int64_t>(args.size() - 1), "Mixed SV writer lost its clock annotation");
+    }
+    require(writers == 1, "Mixed writer fixture did not produce the expected SV state write");
+    for (const auto name : {"event-exemption", "grh-to-grhsim", "event-free-activity-partition"})
+        run(design, name, session);
+    const std::string support = R"CPP(
+static unsigned calls;
+extern "C" std::uint8_t read_data(std::uint8_t address) {
+    return address + ++calls;
+}
+)CPP";
+    const std::string body = R"CPP(
+model.init();
+model.en = true;
+model.addr = 32;
+model.step();
+assert(calls == 1 && model.data == 33);
+model.step();
+assert(calls == 2 && model.data == 34);
+model.en = false;
+model.addr = 40;
+model.step();
+assert(calls == 2 && model.data == 34);
+)CPP";
+    manualCase(design, session, "single-clock-mixed-writer", 16, support, body, false, {}, true);
 }
 
 void testDpiEventSample() {
@@ -5229,7 +5747,7 @@ int main() {
     // Literal-format cases join the same generated-model execution target.
     try { testChunkWriter(); testModels(); testNamedModelStores(); testMultipleComputePartitionActivation(); testLargeStoreConstruction(); testChunkExecution(); testEffectsAndCalls(); testFirrtlLiteralFormats(); testDpiTriggerActivation(); testDpiIntegralAliases(); testDpiMixedTypes(); testArrayViewsAndWide(); testContiguousArrayImages(); testPackedBoolUnpack(); testLargeConcatExpressions(); testArrayViewElision(); testReadmemAndRandomInit(); testNonconvergence(); testMemoryActivationAndCancellation(); testDeferredTasks(); testScalarCancellation(); testWholeArrayWriteActivation(); testWaveformContents(); testExecutionCounters(); generateObservationModels(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-    try { testDpiEventSample(); testSystemVerilogMonitor(); testUnclockedTaskActivation(); testCombArrayUpdate(); testGuardedWriteArguments(); }
+    try { testSingleClockNext(); testSingleClockNextAfterDpiException(); testSingleClockFirrtlResetAndDivider(); testSingleClockMixedWriter(); testDpiEventSample(); testSystemVerilogMonitor(); testUnclockedTaskActivation(); testCombArrayUpdate(); testGuardedWriteArguments(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     try { testSameRoundComputePropagation(); testComputePendingWordGuard(); testComputeBatchGuard();
           testComputePendingAfterDpiException(); testEvalPortLifetime(); }

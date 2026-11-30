@@ -12,11 +12,21 @@ struct ActivityPartitionOptions {
     uint32_t maxSupernodeNodes = 35;
     uint32_t mergeWhenSize = 5;
     std::filesystem::path trace;
+    bool isolateRisingCalls = false;
 };
 
 class ActivityPartitionPass final : public core::Pass {
 public:
     explicit ActivityPartitionPass(ActivityPartitionOptions options = {});
+    core::PassResult run() override;
+
+private:
+    ActivityPartitionOptions options_;
+};
+
+class EventFreeActivityPartitionPass final : public core::Pass {
+public:
+    explicit EventFreeActivityPartitionPass(ActivityPartitionOptions options = {});
     core::PassResult run() override;
 
 private:

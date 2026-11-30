@@ -45,6 +45,7 @@ struct OpConversion {
     std::vector<std::pair<std::size_t, LogicalType>> inputViews;
     std::optional<std::string> literalFormat;
     ValueId literalFormatValue;
+    bool exempt = false;
 };
 
 struct EventKey {
@@ -455,6 +456,7 @@ core::PassResult GrhToGrhsimPass::run()
             states.push_back({op, type, std::move(init)});
         }
         phase("state-contracts-done");
+        const bool singleClock = isEventFreeModel(*graph);
         EventInitialValue initial(*graph, states, domain);
         std::vector<OpConversion> conversions;
         std::unordered_map<std::string, std::unordered_set<int64_t>> usedWriterOrders;
@@ -499,7 +501,17 @@ core::PassResult GrhToGrhsimPass::run()
                         (args.empty() ? ")" : ", condition=" + std::string(toString(graph->valueType(args[0]))) +
                         "[" + std::to_string(graph->valueWidth(args[0])) + "])"));
                 if (dialect::grhsim::isWriter(*kind) && edges.empty()) throw std::invalid_argument("Clocked writer has no events");
-                for (std::size_t i = 0; i < edges.size(); ++i)
+                conversion.exempt = core::readAttribute<bool>(*graph, op, "firrtl.eventExempt").value_or(false);
+                if (conversion.exempt != (singleClock && !edges.empty()))
+                    throw std::invalid_argument("Missing or unexpected FIRRTL event exemption: " + graph->operationDisplayName(op));
+                if (conversion.exempt) {
+                    const auto pulse = args.back();
+                    const auto producer = graph->valueDef(pulse);
+                    if (edges.size() != 1 || edges.front() != "posedge" || !scalarBit(*graph, pulse) ||
+                        !producer || graph->opKind(producer) != dialect::grh::op::constant || initial.eval(pulse) != 1)
+                        throw std::invalid_argument("Expected a constant-one exempt event slot: " + graph->operationDisplayName(op));
+                }
+                for (std::size_t i = 0; !conversion.exempt && i < edges.size(); ++i)
                 {
                     const auto event = args[args.size() - edges.size() + i];
                     if (!scalarBit(*graph, event) || (edges[i] != "posedge" && edges[i] != "negedge" && edges[i] != "both"))
@@ -765,7 +777,8 @@ core::PassResult GrhToGrhsimPass::run()
                 inheritSemanticTimed(view, value, {op, sourceDef}, {sourceValue});
             }
             ValueId fire;
-            const auto eventStart = graph->opOperands(op).size() - conversion.events.size();
+            const std::size_t eventCount = conversion.exempt ? 1 : conversion.events.size();
+            const auto eventStart = graph->opOperands(op).size() - eventCount;
             const auto boundaryUses = graph->semanticTree() && (!conversion.events.empty() || conversion.literalFormat)
                 ? graph->semanticBoundaryUsesForOperation(op) : std::vector<SemanticBoundaryUse>{};
             for (std::size_t eventIndex = 0; eventIndex < conversion.events.size(); ++eventIndex)
@@ -829,7 +842,7 @@ core::PassResult GrhToGrhsimPass::run()
             }
             if (conversion.kind != dialect::grhsim::op::latchWritePort && conversion.kind != dialect::grhsim::op::systemFunction)
             {
-                for (std::size_t i = 0; i < conversion.events.size(); ++i)
+                for (std::size_t i = 0; i < eventCount; ++i)
                     graph->eraseOperand(op, graph->opOperands(op).size() - 1);
                 if (conversion.literalFormat)
                 {
@@ -856,13 +869,15 @@ core::PassResult GrhToGrhsimPass::run()
             graph->eraseAttr(op, "eventEdge");
             graph->eraseAttr(op, "clkPolarity");
             graph->eraseAttr(op, "firrtl.clockOperand");
+            graph->eraseAttr(op, "firrtl.asyncResetOperand");
+            graph->eraseAttr(op, "firrtl.eventExempt");
             if (dialect::grhsim::isWriter(conversion.kind)) graph->setAttr(op, "writerOrder", conversion.writerOrder);
             if (conversion.kind == dialect::grhsim::op::systemTask || conversion.kind == dialect::grhsim::op::dpicCall)
             {
-                graph->setAttr(op, "eventDriven", !conversion.events.empty());
+                graph->setAttr(op, "eventDriven", eventCount != 0);
                 if (!graph->getOperation(op).attr("procKind"))
-                    graph->setAttr(op, "procKind", std::string(conversion.events.empty() ? "always_comb" : "always"));
-                if (!graph->getOperation(op).attr("hasTiming")) graph->setAttr(op, "hasTiming", !conversion.events.empty());
+                    graph->setAttr(op, "procKind", std::string(eventCount ? "always" : "always_comb"));
+                if (!graph->getOperation(op).attr("hasTiming")) graph->setAttr(op, "hasTiming", eventCount != 0);
             }
             if (conversion.kind == dialect::grhsim::op::systemFunction)
             {

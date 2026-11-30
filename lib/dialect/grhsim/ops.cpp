@@ -44,6 +44,19 @@ namespace {
         return kind == op::registerWriteMaskPort || kind == op::registerWriteArrayMaskPort || kind == op::latchWritePort;
     }
 
+    bool validConsumerFire(const Graph& graph, ValueId fire, bool eventDriven)
+    {
+        if (graph.metadata("grhsim.model") == std::optional<AttributeValue>(std::string("single-clock"))) {
+            const auto producer = graph.valueDef(fire);
+            if (!producer || graph.opKind(producer) != grh::op::constant || !bit(graph, fire, true)) return false;
+            const auto literal = readAttribute<std::string>(graph, producer, "constValue");
+            if (!literal) return false;
+            const auto bits = slang::SVInt::fromString(*literal);
+            return !bits.hasUnknown() && bits.getRawPtr()[0] == 1;
+        }
+        return isFire(graph, fire, !eventDriven);
+    }
+
     std::string verifyRegisterNextBinding(const Graph& graph, const SemanticBinding& binding)
     {
         if (binding.role != SemanticBindingRole::RegisterNext) return {};
@@ -59,7 +72,7 @@ namespace {
         const OperationKind kind = graph.opKind(op);
         const auto operands = graph.opOperands(op);
         const bool latch = kind == op::latchWritePort;
-        if (!latch && !isFire(graph, operands[0])) return "Clocked write fire is not an edge pulse or legal OR";
+        if (!latch && !validConsumerFire(graph, operands[0], true)) return "Invalid clocked write fire";
         if (!bit(graph, operands[latch ? 0 : 1])) return "Write enable must be one scalar Logic bit";
         const auto order = ir::readAttribute<int64_t>(graph, op, "writerOrder");
         if (!order || *order < 0) return "Write requires nonnegative writerOrder";
@@ -105,7 +118,7 @@ namespace {
     {
         const auto operands = graph.opOperands(op);
         const bool eventDriven = ir::readAttribute<bool>(graph, op, "eventDriven").value();
-        if (!isFire(graph, operands[0], !eventDriven) || !bit(graph, operands[1])) return "Invalid task fire/callCond";
+        if (!validConsumerFire(graph, operands[0], eventDriven) || !bit(graph, operands[1])) return "Invalid task fire/callCond";
         if (ir::readAttribute<std::string>(graph, op, "name")->empty()) return "Task name is empty";
         if (ir::readAttribute<std::string>(graph, op, "procKind")->empty()) return "Task process kind is empty";
         if (ir::readAttribute<std::string>(graph, op, kLiteralFormat) &&
@@ -140,7 +153,7 @@ namespace {
     {
         const auto operands = graph.opOperands(op);
         const bool eventDriven = ir::readAttribute<bool>(graph, op, "eventDriven").value();
-        if (!isFire(graph, operands[0], !eventDriven) || !bit(graph, operands[1])) return "Invalid DPI fire/callCond";
+        if (!validConsumerFire(graph, operands[0], eventDriven) || !bit(graph, operands[1])) return "Invalid DPI fire/callCond";
         if (ir::readAttribute<std::string>(graph, op, "procKind")->empty()) return "DPI process kind is empty";
         return verifyDpiSignature(graph, op, 2);
     }

@@ -13,7 +13,8 @@
 namespace wolvrix::app::pybind
 {
 
-    PyObject *py_session_emit_grhsim_cpu_st_cpp(PyObject *, PyObject *args, PyObject *kwargs)
+    template<class Emitter>
+    static PyObject *emitGrhSimCpp(PyObject *args, PyObject *kwargs)
     {
         PyObject *sessionObj = nullptr;
         const char *designKey = nullptr;
@@ -43,6 +44,8 @@ namespace wolvrix::app::pybind
         unsigned long long inlineComputeSegmentBytes = 0;
         int guardInlineComputeWords = 0;
         int commitDirtyHints = 0;
+        int denseNextArrays = 0;
+        int sparseNextCommit = 0;
         static const char *kwlist[] = {"session", "design", "output", "top", "max_function_lines", "max_tu_bytes",
                                       "max_round", "waveform", "trace_underscore_values", "execution_counters",
                                       "max_output_file_bytes", "shadow_commit", "inline_supernodes", "branchless_publications",
@@ -52,8 +55,9 @@ namespace wolvrix::app::pybind
                                       "guard_compute_batches", "unroll_sibling_marking", "precise_scalar_shadows",
                                       "restore_consumed_sibling_bit", "guard_write_arguments",
                                       "inline_compute_segment_bytes", "nested_private_mux_regions",
-                                      "guard_inline_compute_words", "commit_dirty_hints", nullptr};
-        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|OKKKpppKpppppippspsppppppKppp", const_cast<char **>(kwlist),
+                                      "guard_inline_compute_words", "commit_dirty_hints", "dense_next_arrays",
+                                      "sparse_next_commit", nullptr};
+        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|OKKKpppKpppppippspsppppppKppppp", const_cast<char **>(kwlist),
                 &sessionObj, &designKey, &output, &topObj, &maxFunctionLines, &maxTuBytes, &maxRound,
                 &waveform, &traceUnderscore, &executionCounters, &maxOutputFileBytes,
                 &shadowCommit, &inlineSupernodes, &branchlessPublications, &privateMuxRegions, &compactBoundaries,
@@ -61,7 +65,7 @@ namespace wolvrix::app::pybind
                 &hoistCommitWordEnable, &sparseComputeBytes, &groupCommitEvents, &guardComputeBatches,
                 &unrollSiblingMarking, &preciseScalarShadows, &restoreConsumedSiblingBit, &guardWriteArguments,
                 &inlineComputeSegmentBytes, &nestedPrivateMuxRegions, &guardInlineComputeWords,
-                &commitDirtyHints)) return nullptr;
+                &commitDirtyHints, &denseNextArrays, &sparseNextCommit)) return nullptr;
         if (!maxOutputFileBytes) { PyErr_SetString(PyExc_ValueError, "max_output_file_bytes must be positive"); return nullptr; }
         if (privateMuxThreshold < 0) { PyErr_SetString(PyExc_ValueError, "private_mux_threshold must be nonnegative"); return nullptr; }
         SessionHandle *session = getSessionHandle(sessionObj);
@@ -101,13 +105,25 @@ namespace wolvrix::app::pybind
         if (nestedPrivateMuxRegions) options.attributes["nested-private-mux-regions"] = "on";
         if (guardInlineComputeWords) options.attributes["guard-inline-compute-words"] = "on";
         if (commitDirtyHints) options.attributes["commit-dirty-hints"] = "on";
+        if (denseNextArrays) options.attributes["dense-next-arrays"] = "on";
+        if (sparseNextCommit) options.attributes["sparse-next-commit"] = "on";
         if (inlineComputeSegmentBytes)
             options.attributes["inline-compute-segment-bytes"] = std::to_string(inlineComputeSegmentBytes);
         wolvrix::lib::core::EmitDiagnostics diagnostics;
-        wolvrix::lib::emit::GrhSimCpuStCpp emitter(&diagnostics);
+        Emitter emitter(&diagnostics);
         const auto result = emitter.emit(*design, options);
         return makeActionResult(result.success && !diagnostics.hasError(), diagnostics.messages(),
                                 sessionDesignSourceManager(*session, designKey));
+    }
+
+    PyObject *py_session_emit_grhsim_cpu_st_cpp(PyObject *, PyObject *args, PyObject *kwargs)
+    {
+        return emitGrhSimCpp<wolvrix::lib::emit::GrhSimCpuStCpp>(args, kwargs);
+    }
+
+    PyObject *py_session_emit_grhsim_single_clock_cpu_st_cpp(PyObject *, PyObject *args, PyObject *kwargs)
+    {
+        return emitGrhSimCpp<wolvrix::lib::emit::GrhSimSingleClockCpuStCpp>(args, kwargs);
     }
 
     PyObject *py_session_emit_sv(PyObject * /*self*/, PyObject *args, PyObject *kwargs)

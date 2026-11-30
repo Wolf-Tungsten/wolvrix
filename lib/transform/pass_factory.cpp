@@ -8,6 +8,7 @@
 #include "transform/constant_analysis.hpp"
 #include "transform/dead_code_elim.hpp"
 #include "transform/demo_stats.hpp"
+#include "transform/event_exemption.hpp"
 #include "transform/hier_flatten.hpp"
 #include "transform/grhsim/grh-to-grhsim.hpp"
 #include "transform/expr_opt.hpp"
@@ -69,8 +70,10 @@ namespace wolvrix::lib::transform
             "pattern-detect",
             "common-expr",
             "grh-to-grhsim",
+            "event-exemption",
             "split-event-output",
             "activity-partition",
+            "event-free-activity-partition",
             "split-compute-commit",
             "latch-transparent-read",
             "memory-read-retime",
@@ -96,7 +99,8 @@ namespace wolvrix::lib::transform
                                    std::string &error)
     {
         std::string normalized = normalizePassName(name);
-        if (normalized == "split-event-output" || normalized == "activity-partition" ||
+        const bool activity = normalized == "activity-partition" || normalized == "event-free-activity-partition";
+        if (normalized == "split-event-output" || activity ||
             normalized == "split-compute-commit")
         {
             grhsim::ActivityPartitionOptions computeOptions;
@@ -112,7 +116,12 @@ namespace wolvrix::lib::transform
                     computeOptions.top = value;
                     continue;
                 }
-                if (normalized == "activity-partition") {
+                if (activity) {
+                    if (normalized == "event-free-activity-partition" && key == "-isolate-rising-calls" &&
+                        (value == "1" || value == "0")) {
+                        computeOptions.isolateRisingCalls = value == "1";
+                        continue;
+                    }
                     if (key == "-merge-trace" && !value.empty()) {
                         computeOptions.trace = value;
                         continue;
@@ -137,6 +146,8 @@ namespace wolvrix::lib::transform
                 return std::make_unique<grhsim::SplitEventOutputPass>(grhsim::SplitEventOutputOptions{computeOptions.top});
             if (normalized == "split-compute-commit")
                 return std::make_unique<grhsim::SplitComputeCommitPass>(grhsim::SplitComputeCommitOptions{computeOptions.top});
+            if (normalized == "event-free-activity-partition")
+                return std::make_unique<grhsim::EventFreeActivityPartitionPass>(std::move(computeOptions));
             return std::make_unique<grhsim::ActivityPartitionPass>(std::move(computeOptions));
         }
         if (normalized == "expr-opt" || normalized == "used-bits" || normalized == "split-nodes" || normalized == "constant-analysis" ||
@@ -168,6 +179,18 @@ namespace wolvrix::lib::transform
             if (normalized == "pattern-detect") return std::make_unique<PatternDetectPass>(PatternDetectOptions{top, twoState});
             if (normalized == "common-expr") return std::make_unique<CommonExprPass>(CommonExprOptions{top});
             throw std::logic_error("unreachable GRH transform factory branch");
+        }
+        if (normalized == "event-exemption")
+        {
+            EventExemptionOptions options;
+            for (const auto argument : args)
+            {
+                if (argument.starts_with("-top=")) options.top = argument.substr(5);
+                else if (argument.starts_with("-clock=")) options.clockPort = argument.substr(7);
+                else if (argument.starts_with("-reset=")) options.resetPort = argument.substr(7);
+                else { error = "Unknown event-exemption option: " + std::string(argument); return nullptr; }
+            }
+            return std::make_unique<EventExemptionPass>(std::move(options));
         }
         if (normalized == "grh-to-grhsim")
         {

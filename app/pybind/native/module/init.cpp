@@ -126,6 +126,8 @@ static PyMethodDef WolvrixMethods[] = {
      "session_emit_sv(session, design, output, top=None, split_modules=False) -> (success, diagnostics)"},
     {"session_emit_grhsim_cpu_st_cpp", reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_emit_grhsim_cpu_st_cpp),
      METH_VARARGS | METH_KEYWORDS, "Emit the partitioned ordinary GRH design using its current CommitSchedule."},
+    {"session_emit_grhsim_single_clock_cpu_st_cpp", reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_emit_grhsim_single_clock_cpu_st_cpp),
+     METH_VARARGS | METH_KEYWORDS, "Emit a partitioned, single-clock FIRRTL model."},
     {"session_emit_verilator_repcut_package",
      reinterpret_cast<PyCFunction>(wolvrix::app::pybind::py_session_emit_verilator_repcut_package),
      METH_VARARGS | METH_KEYWORDS,

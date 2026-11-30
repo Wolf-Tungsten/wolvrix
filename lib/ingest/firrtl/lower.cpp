@@ -631,6 +631,7 @@ void Lowerer::stateWrite(const Driver& driver, const Declaration::Register& stat
     std::vector<std::string> edges{"posedge"};
     const bool asynchronous = state.reset && semantics_.resolvedKind(semantics_.expressions[*state.reset]) == TypeKind::AsyncReset;
     if (asynchronous) {
+        graph_.setAttr(writer, "firrtl.asyncResetOperand", int64_t(clockOperand + 1));
         graph_.addOperand(writer, expression(*state.reset)); edges.push_back("posedge");
     }
     if (resetWriter) graph_.setAttr(writer, "firrtl.resetWriter", std::string(asynchronous ? "async" : "sync"));
@@ -1076,6 +1077,7 @@ ValueId Lowerer::pipeline(ValueId data, ValueId clock, int64_t stages, Range ran
             for (const auto value : {number(1, 1, range), data, clock}) graph_.addOperand(write, value);
         }
         graph_.setAttr(write, "regSymbol", symbol); graph_.setAttr(write, "eventEdge", std::vector<std::string>{"posedge"});
+        graph_.setAttr(write, "firrtl.clockOperand", int64_t(2));
         writerOrder_.assign(graph_, write, symbol);
         graph_.setOpSrcLocView(write, location(range));
         setOpSemantic(write, next);

@@ -5,15 +5,30 @@
 
 namespace wolvrix::lib::emit {
 
-// Consumes the ordinary GRH design and the current session's CommitSchedule.
-class GrhSimCpuStCpp final : public core::Emit {
-public:
+class GrhSimCpuCpp : public core::Emit {
+protected:
     using core::Emit::Emit;
+    core::EmitResult generate(const core::Design&, std::span<const core::Graph* const>,
+                              const core::EmitOptions&, bool singleClock);
+};
+
+class GrhSimCpuStCpp final : public GrhSimCpuCpp {
+public:
+    using GrhSimCpuCpp::GrhSimCpuCpp;
     static constexpr std::string_view id = "grhsim-cpu-st-cpp";
 private:
     core::EmitResult emitImpl(const core::Design& design,
                         std::span<const core::Graph* const> tops,
                         const core::EmitOptions& options) override;
+};
+
+class GrhSimSingleClockCpuStCpp final : public GrhSimCpuCpp {
+public:
+    using GrhSimCpuCpp::GrhSimCpuCpp;
+    static constexpr std::string_view id = "grhsim-single-clock-cpu-st-cpp";
+private:
+    core::EmitResult emitImpl(const core::Design& design, std::span<const core::Graph* const> tops,
+                              const core::EmitOptions& options) override;
 };
 
 }

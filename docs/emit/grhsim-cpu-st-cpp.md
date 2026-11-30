@@ -81,6 +81,18 @@ The emitter options `shadow-commit`, `inline-supernodes`,
 default to `on`. Each option accepts `off` independently. In the playground
 Make workflows, pass the corresponding names in `GRHSIM_CPP_DISABLE`.
 
+The single-clock emitter keeps complete NEXT storage for each written state.
+Compute applies enabled writes in writer order, using NEXT for masked merges
+and CUR for design state reads. A change in the final NEXT value schedules one
+copy and sets the state's readers in `next_active_bits`. Each array shares one
+change decision and one reader set across all its elements. Commit copies the
+scheduled states to CUR and replaces the current activity bitmap in bulk.
+Initialization and startup reset synchronize both stores.
+
+The `dense-next-arrays` and `sparse-next-commit` options remain accepted for
+compatibility. Single-clock generation always uses the activity handoff.
+`commit-stats.json` reports the number of NEXT states and activity bytes.
+
 `nested-private-mux-regions` allows a private scalar mux to move into the
 enclosing mux arm that consumes it. The lookup stays within the Compute owner
 and stops at shared values and published boundaries. A nested mux with an

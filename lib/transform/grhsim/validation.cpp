@@ -161,9 +161,21 @@ namespace {
 
 }
 
+bool isEventFreeModel(const core::Graph& graph)
+{
+    return graph.metadata("grhsim.model") == std::optional<core::AttributeValue>(std::string("single-clock"));
+}
+
 std::string simulationStage(const core::Graph& graph)
 {
     if (graph.metadata(kExecutionFailed)) throw std::invalid_argument("Incomplete GrhSIM execution transformation");
+    if (graph.metadata(kEventFreeActivityPartitioned)) {
+        if (!isEventFreeModel(graph) || graph.metadata(kActivityPartitioned) || graph.metadata(kCommitPartitioned) ||
+            graph.metadata("grhsim.eventOutputSplit") || graph.metadata("grhsim.computeCommitSplit") ||
+            graph.metadata("grhsim.computePartitioned") || !graph.metadata("grhsim.logicDomain"))
+            throw std::invalid_argument("Invalid event-free activity partition checkpoint");
+        return "event-free-activity-partitioned";
+    }
     if (graph.metadata(kCommitPartitioned)) return "commit-partitioned";
     if (graph.metadata(kActivityPartitioned)) return "activity-partitioned";
     if (graph.metadata("grhsim.computePartitioned")) return "compute-partitioned";
@@ -193,7 +205,10 @@ std::string verifyGraph(const core::Graph& graph)
     std::unordered_map<OperationId, StringListView, OperationIdHash> stateWriterOwners;
     const bool splitCommit = stage == "compute-commit-split" ||
                              stage == "compute-partitioned" || stage == "commit-partitioned";
-    const bool activityPartitioned = graph.metadata(kActivityPartitioned).has_value();
+    const bool singleClock = isEventFreeModel(graph);
+    if (singleClock && stage != "converted" && stage != "event-free-activity-partitioned")
+        return "Single-clock model has an incompatible partition stage";
+    const bool activityPartitioned = stage == "event-free-activity-partitioned" || graph.metadata(kActivityPartitioned).has_value();
     const bool partitionedCompute = activityPartitioned || stage == "compute-partitioned" ||
                                     stage == "commit-partitioned";
     std::set<int64_t> effectOrders;
@@ -206,6 +221,9 @@ std::string verifyGraph(const core::Graph& graph)
     for (const OperationId op : graph.operations())
     {
         const OperationKind kind = graph.opKind(op);
+        if (singleClock && (kind == dialect::grhsim::op::edgeDetect || kind == dialect::grhsim::op::latchWritePort ||
+            kind == dialect::grh::op::latch))
+            return "Event-free model contains an edge detector or a level-sensitive state";
         const auto* definition = findOpDefinition(kind);
         if (!definition || (definition->dialect != "grh" && definition->dialect != "grhsim"))
             return "Simulation pipeline cannot process " + std::string(toString(kind));
@@ -239,6 +257,8 @@ std::string verifyGraph(const core::Graph& graph)
             if (declaration) return "Shared declarations have no partition owner";
             const auto root = (*owner)[0];
             const bool compute = root == "compute";
+            if (singleClock && !compute && root != "output")
+                return "Single-clock model has an Event or Commit partition owner";
             if (!compute && root != "event" && root != "output" && root != "commit")
                 return "Unknown virtual partition root";
             const std::size_t ownerSize = (compute && partitionedCompute) ||

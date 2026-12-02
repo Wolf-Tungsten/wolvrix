@@ -20,7 +20,7 @@ namespace wolvrix::app::pybind
         const char *designKey = nullptr;
         const char *output = nullptr;
         PyObject *topObj = Py_None;
-        unsigned long long maxFunctionLines = 1024;
+        unsigned long long maxFunctionLines = Emitter::defaultMaxFunctionLines;
         unsigned long long maxTuBytes = 1024 * 1024;
         unsigned long long maxRound = 100000;
         int waveform = 0;

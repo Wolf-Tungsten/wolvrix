@@ -16,6 +16,7 @@ class GrhSimCpuStCpp final : public GrhSimCpuCpp {
 public:
     using GrhSimCpuCpp::GrhSimCpuCpp;
     static constexpr std::string_view id = "grhsim-cpu-st-cpp";
+    static constexpr std::size_t defaultMaxFunctionLines = 1024;
 private:
     core::EmitResult emitImpl(const core::Design& design,
                         std::span<const core::Graph* const> tops,
@@ -26,6 +27,7 @@ class GrhSimSingleClockCpuStCpp final : public GrhSimCpuCpp {
 public:
     using GrhSimCpuCpp::GrhSimCpuCpp;
     static constexpr std::string_view id = "grhsim-single-clock-cpu-st-cpp";
+    static constexpr std::size_t defaultMaxFunctionLines = 16384;
 private:
     core::EmitResult emitImpl(const core::Design& design, std::span<const core::Graph* const> tops,
                               const core::EmitOptions& options) override;

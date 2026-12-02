@@ -278,7 +278,9 @@ public:
     CpuStEmitContext(const core::Graph& graph, const sim::CommitSchedule& schedule, const core::EmitOptions& options,
                      bool singleClock, std::string counterSnapshot = {})
         : graph_(graph), schedule_(schedule), options_(options), singleClock_(singleClock),
-          maxLines_(option(options, "max-function-lines", 1024)),
+          maxLines_(option(options, "max-function-lines", singleClock
+              ? GrhSimSingleClockCpuStCpp::defaultMaxFunctionLines
+              : GrhSimCpuStCpp::defaultMaxFunctionLines)),
           tuBytes_(option(options, "max-tu-bytes", 1024 * 1024)),
           maxRounds_(option(options, "max-round", 100000)),
           inlineSupernodes_(toggle(options, "inline-supernodes", !singleClock)),

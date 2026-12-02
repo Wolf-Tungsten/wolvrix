@@ -2286,9 +2286,11 @@ void testSingleClockNextAfterDpiException() {
     const auto clock = fixture.input("clock");
     fixture.input("reset");
     const auto writeEnable = fixture.input("write_enable");
+    const auto overrideEnable = fixture.input("override_enable");
     const auto captureEnable = fixture.input("capture_enable");
     const auto interrupt = fixture.input("interrupt");
     const auto data = fixture.input("data", 8);
+    const auto overrideData = fixture.input("override_data", 8);
     const auto select = fixture.input("select_array");
     const auto addr = fixture.input("address", 10);
     const auto state = fixture.state("staged", 8);
@@ -2301,8 +2303,9 @@ void testSingleClockNextAfterDpiException() {
     const auto firstCell = fixture.constant(1, "1'b0");
     const auto current = fixture.read(state);
     const auto write = fixture.write(grh::registerWritePort, state, {writeEnable, data, clock});
+    const auto overrideWrite = fixture.write(grh::registerWritePort, state, {overrideEnable, overrideData, clock});
     const auto capture = fixture.write(grh::registerWritePort, captured, {captureEnable, current, clock});
-    for (const auto op : {write, capture}) graph.setAttr(op, "firrtl.clockOperand", int64_t{2});
+    for (const auto op : {write, overrideWrite, capture}) graph.setAttr(op, "firrtl.clockOperand", int64_t{2});
     const auto writeCell = fixture.write(grh::registerWriteArrayPort, table,
                                          {writeEnable, addr, lastCell, data, clock});
     const auto writeMasked = fixture.write(grh::registerWriteArrayMaskPort, table,
@@ -2325,6 +2328,7 @@ void testSingleClockNextAfterDpiException() {
     graph.bindOutputPort("snapshot", fixture.read(captured));
     graph.bindOutputPort("array_cell", fixture.read(table, {addr, lastCell}));
     graph.bindOutputPort("masked_cell", fixture.read(table, {addr, firstCell}));
+    graph.bindOutputPort("zero_row", fixture.read(table, {firstCell, lastCell}));
     graph.bindOutputPort("fixed_row", fixture.read(table, {row6, lastCell}));
     graph.bindOutputPort("early_row", tableRead);
     graph.bindOutputPort("direct_row", directRead);
@@ -2359,7 +2363,7 @@ void testSingleClockNextAfterDpiException() {
         const auto path = owner(graph, op);
         if (path.empty() || path.front() != "compute") continue;
         const auto* partition = "capture";
-        if (op == write || op == writeCell || op == writeMasked || op == writeFixedRow)
+        if (op == write || op == overrideWrite || op == writeCell || op == writeMasked || op == writeFixedRow)
             partition = "write";
         else if (op == dpi) partition = "callback";
         else if (op == directWrite) partition = "direct_write";
@@ -2386,9 +2390,11 @@ model.select_array = true;
 
 model.write_enable = true;
 model.interrupt = true;
+model.override_data = 117;
 for (unsigned value : {17u, 23u, 91u}) {
     model.data = value;
     model.address = value == 17 ? 4 : 5;
+    model.override_enable = value == 91;
     try {
         model.step();
         assert(false);
@@ -2401,14 +2407,15 @@ for (unsigned value : {17u, 23u, 91u}) {
 }
 
 model.write_enable = false;
+model.override_enable = false;
 model.interrupt = false;
 model.step();
-assert(model.published == 91 && model.snapshot == 0);
+assert(model.published == 117 && model.snapshot == 0);
 assert(model.array_cell == 91 && model.masked_cell == 11 && model.early_row == 17);
 assert(model.fixed_row == 91);
 assert(model.selected[0] && !model.selected[23]);
 model.step();
-assert(model.published == 91 && model.snapshot == 91);
+assert(model.published == 117 && model.snapshot == 117);
 assert(model.latched_table == 17);
 
 model.address = 513;
@@ -2440,6 +2447,37 @@ assert(model.direct_row == 73 && model.latched_direct == 0);
 model.direct_enable = false;
 model.step();
 assert(model.latched_direct == 73);
+
+// Restore the committed scalar with the later writer, clearing its dirty bit.
+model.capture_enable = false;
+model.write_enable = true;
+model.override_enable = true;
+model.override_data = model.published;
+model.address = 0;
+model.data = 0x35;
+const auto committed = model.published;
+const auto beforeCancellation = model.perf_counters();
+model.step();
+assert(model.published == committed && model.zero_row == 0x35 && model.masked_cell == 0x05);
+assert(model.perf_counters().touchedScalarStateCount == beforeCancellation.touchedScalarStateCount);
+
+model.override_enable = false;
+model.address = 512;
+model.data = 0xbe;
+const auto beforeOutOfBounds = model.perf_counters();
+model.step();
+assert(model.published == 0xbe && model.array_cell == 0 && model.zero_row == 0x35);
+// Only the scalar and fixed-row writer are valid at this address.
+assert(model.perf_counters().touchedWriteCount == beforeOutOfBounds.touchedWriteCount + 2);
+
+model.write_enable = false;
+model.address = 0;
+model.data = 0xff;
+const auto beforeDisabled = model.perf_counters();
+model.step();
+assert(model.published == 0xbe && model.zero_row == 0x35 && model.masked_cell == 0x05);
+assert(model.perf_counters().touchedWriteCount == beforeDisabled.touchedWriteCount);
+assert(model.perf_counters().touchedScalarStateCount == beforeDisabled.touchedScalarStateCount);
 
 model.init();
 model.address = 5;

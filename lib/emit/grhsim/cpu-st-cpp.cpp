@@ -343,6 +343,11 @@ private:
     std::unordered_set<OperationId, core::OperationIdHash> arrayReadsOutsideCompute_;
     std::size_t wholeWriteNextArrays_ = 0;
     std::size_t constantArrayRowMarks_ = 0;
+    struct WriteSiteCounts {
+        std::size_t branchFree = 0;
+        std::map<std::string, std::size_t> guarded;
+    };
+    WriteSiteCounts scalarWriteSites_, arrayWriteSites_;
     std::string nextArrayRows(OperationId state) const {
         return fieldRef("next_array_rows", name(state));
     }
@@ -535,9 +540,12 @@ private:
     std::string privateMuxStats() const;
     void codeMap(std::ostream& output, const std::vector<WrittenFunctions>& written,
                  const std::map<std::string, std::string>& sources) const;
-    void countOperation(std::vector<Code>& code, OperationId op, std::string category = "operation") {
+    void countOperation(std::vector<Code>& code, OperationId op, std::string category = "operation",
+                        std::string_view enabled = {}) {
         if (counterSnapshot_.empty()) return;
-        code.push_back(Code::line("++opExecCounts_[" + std::to_string(counterSites_.size()) + "];"));
+        const auto counter = "opExecCounts_[" + std::to_string(counterSites_.size()) + "]";
+        code.push_back(Code::line(enabled.empty() ? "++" + counter + ";" :
+            counter + " += " + std::string(enabled) + ";"));
         counterSites_.push_back({op, std::move(category), function_->name});
     }
 
@@ -2917,6 +2925,111 @@ void CpuStEmitContext::writer(std::vector<Code>& code, OperationId op, bool enab
     const auto value = [&](std::size_t i) { return readSource(args[i]); };
     auto condition = enableTest ? writerEnable(op) : std::string{};
 
+    if (singleClock_) {
+        const bool array = !type.shape.empty();
+        const auto grouped = scalarNextSlots_.find(state);
+        auto& sites = array ? arrayWriteSites_ : scalarWriteSites_;
+        const auto narrowScalar = [](const LogicalType& operand) {
+            return operand.kind == core::ValueType::Logic && operand.shape.empty() && operand.width <= 64;
+        };
+        const char* guardReason = nullptr;
+        if (array && (!indexed || dataIndex - 2 != type.shape.size() || !constantIndices.empty()))
+            guardReason = "aggregate_or_partial_write";
+        else if (!narrowScalar(element) || !narrowScalar(dataType) ||
+                 (masked && !narrowScalar(graph_.valueLogicalType(args.back()))))
+            guardReason = "wide_or_nonnumeric_operand";
+        else if (inPlaceNextArrays_.contains(state))
+            guardReason = "in_place_publication";
+        else if (grouped == scalarNextSlots_.end())
+            guardReason = "pending_copy_bookkeeping";
+        else if (!enableTest)
+            guardReason = "outer_enable_guard";
+
+        if (guardReason) {
+            ++sites.guarded[guardReason];
+        } else {
+            ++sites.branchFree;
+            const auto enabled = temporary("bool", "write_enabled");
+            std::vector<Code> indices;
+            std::string destination = nextStateRef(state);
+            std::string outerIndex;
+            std::optional<uint64_t> constantOuter;
+            condition = "static_cast<bool>(" + condition + ")";
+            for (std::size_t axis = 0; axis < type.shape.size(); ++axis) {
+                const auto id = args[axis + 2];
+                const auto source = value(axis + 2);
+                const auto constant = boundedSimulationConstantIndex(graph_, id);
+                const bool inBounds = constant && *constant < static_cast<uint64_t>(type.shape[axis]);
+                const auto literal = constantSources_.find(id);
+                std::string index;
+                if (inBounds && literal != constantSources_.end() && literal->second == source) {
+                    index = std::to_string(*constant);
+                } else {
+                    const auto raw = "static_cast<" + unsignedType(graph_.valueWidth(id)) + ">(" + source + ")";
+                    condition += " & (" + raw + " < " + std::to_string(type.shape[axis]) + ")";
+                    index = type.shape[axis] == 1 ? "0" :
+                        "numeric_select(" + enabled + ", static_cast<std::size_t>(" + raw + "), std::size_t{0})";
+                    if (type.shape[axis] != 1) {
+                        const auto clamped = temporary("std::size_t", "write_index");
+                        indices.push_back(Code::line(clamped + " = " + index + ";"));
+                        index = clamped;
+                    }
+                }
+                destination += "[" + index + "]";
+                if (axis == 0) {
+                    outerIndex = index;
+                    if (inBounds) constantOuter = constant;
+                }
+            }
+            code.push_back(Code::line(enabled + " = " + condition + ";"));
+            code.insert(code.end(), std::make_move_iterator(indices.begin()), std::make_move_iterator(indices.end()));
+            countOperation(code, op, "writer-commit", enabled);
+            code.push_back(Code::line("if constexpr (WOLVRIX_GRHSIM_PERF) perf_.touchedWriteCount += " + enabled + ";"));
+            const auto writeMask = "-static_cast<std::uint64_t>(" + enabled + ")";
+
+            // Numeric scalar sources are already materialized. The write only
+            // reads the source and, for a masked port, the selected staged leaf.
+            auto replacement = clean(value(dataIndex), element);
+            if (masked) {
+                const auto mask = clean(value(args.size() - 1), element);
+                replacement = clean("(" + destination + " & ~" + mask + ") | (" + replacement +
+                    " & " + mask + ")", element);
+            }
+            const auto& slot = grouped->second;
+            const auto dirty = scalarNextDirty(slot.group);
+            const auto lane = "UINT8_C(" + std::to_string(slot.mask) + ")";
+            if (array) {
+                if (bitmapNextArrays_.contains(state)) {
+                    auto word = outerIndex + " / 64";
+                    auto bit = "(UINT64_C(1) << (" + outerIndex + " % 64))";
+                    if (constantOuter) {
+                        word = std::to_string(*constantOuter / 64);
+                        bit = "UINT64_C(" + std::to_string(std::uint64_t{1} << (*constantOuter % 64)) + ")";
+                        ++constantArrayRowMarks_;
+                    }
+                    code.push_back(Code::line(nextArrayRows(state) + ".dirty[" + word +
+                        "] |= " + bit + " & " + writeMask + ";"));
+                }
+                code.push_back(Code::line(dirty + " |= " + lane + " & " + writeMask + ";"));
+            }
+            code.push_back(Code::line(destination + " = numeric_select(" + enabled + ", " + replacement +
+                ", " + destination + ");"));
+            if (!array) {
+                const auto changed = destination + " != " + stateRef(state);
+                const auto dirtyMask = "(" + lane + " & " + writeMask + ")";
+                code.push_back(Code::line(dirty + " = (" + dirty + " & ~" + dirtyMask + ") | "
+                    "(-static_cast<std::uint64_t>(" + changed + ") & " + dirtyMask + ");"));
+                if (resetWakeOwners_.contains(state))
+                    code.push_back(Code::line(nextStateWritten(state) + " |= " + enabled + ";"));
+            } else if (const auto reset = resetWakeOwners_.find(state); reset != resetWakeOwners_.end()) {
+                const auto writerOwner = ordinal_.at(owner_);
+                if (writerOwner < reset->second) activate(code, {reset->second}, writerOwner, enabled);
+            }
+            statePublications_.insert(state);
+            return;
+        }
+    }
+
     std::string start = "0";
     std::string outerIndex;
     int64_t count = type.width / element.width;
@@ -4894,6 +5007,23 @@ std::string CpuStEmitContext::commitStats() const {
         << ",\n  \"publication_aggregation_sites\": " << publicationAggregationSites_;
     if (singleClock_) out << ",\n  \"next_states\": " << nextStates_.size()
                          << ",\n  \"next_active_bytes\": " << (computeOwners_.size() + 7) / 8;
+    if (singleClock_) {
+        const auto writeSites = [&](std::string_view name, const WriteSiteCounts& sites) {
+            std::size_t guarded = 0;
+            for (const auto& [reason, count] : sites.guarded) guarded += count;
+            out << ",\n  " << quote(name) << ": {\"branch_free\": " << sites.branchFree
+                << ", \"guarded\": " << guarded << ", \"guarded_reasons\": {";
+            bool first = true;
+            for (const auto& [reason, count] : sites.guarded) {
+                if (!first) out << ", ";
+                out << quote(reason) << ": " << count;
+                first = false;
+            }
+            out << "}}";
+        };
+        writeSites("scalar_write_sites", scalarWriteSites_);
+        writeSites("array_write_sites", arrayWriteSites_);
+    }
     if (compactNextArrays_) out << ",\n  \"in_place_next_arrays\": " << inPlaceNextArrays_.size()
                                 << ",\n  \"row_tracked_next_arrays\": " << rowNextStates_.size()
                                 << ",\n  \"whole_write_next_arrays\": " << wholeWriteNextArrays_

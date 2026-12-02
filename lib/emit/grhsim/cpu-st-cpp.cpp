@@ -284,10 +284,14 @@ public:
           tuBytes_(option(options, "max-tu-bytes", 1024 * 1024)),
           maxRounds_(option(options, "max-round", 100000)),
           inlineSupernodes_(toggle(options, "inline-supernodes", !singleClock)),
-          privateMuxRegionsEnabled_(toggle(options, "private-mux-regions", true)),
+          privateMuxRegionsEnabled_(toggle(options, "private-mux-regions", singleClock
+              ? GrhSimSingleClockCpuStCpp::defaultPrivateMuxRegions
+              : GrhSimCpuStCpp::defaultPrivateMuxRegions)),
           nestedPrivateMuxRegions_(privateMuxRegionsEnabled_ && toggle(options, "nested-private-mux-regions", false)),
           compactBoundaries_(toggle(options, "compact-boundaries", true)),
-          privateMuxThreshold_(option(options, "private-mux-threshold", 5, true)),
+          privateMuxThreshold_(option(options, "private-mux-threshold", singleClock
+              ? GrhSimSingleClockCpuStCpp::defaultPrivateMuxThreshold
+              : GrhSimCpuStCpp::defaultPrivateMuxThreshold, true)),
           guardComputeBatches_(toggle(options, "guard-compute-batches", false)),
           compactComputeDispatch_(singleClock && !inlineSupernodes_ &&
                                   toggle(options, "compact-compute-dispatch", singleClock)),

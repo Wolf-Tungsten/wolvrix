@@ -17,6 +17,8 @@ public:
     using GrhSimCpuCpp::GrhSimCpuCpp;
     static constexpr std::string_view id = "grhsim-cpu-st-cpp";
     static constexpr std::size_t defaultMaxFunctionLines = 1024;
+    static constexpr bool defaultPrivateMuxRegions = true;
+    static constexpr int defaultPrivateMuxThreshold = 5;
 private:
     core::EmitResult emitImpl(const core::Design& design,
                         std::span<const core::Graph* const> tops,
@@ -28,6 +30,8 @@ public:
     using GrhSimCpuCpp::GrhSimCpuCpp;
     static constexpr std::string_view id = "grhsim-single-clock-cpu-st-cpp";
     static constexpr std::size_t defaultMaxFunctionLines = 16384;
+    static constexpr bool defaultPrivateMuxRegions = false;
+    static constexpr int defaultPrivateMuxThreshold = 5;
 private:
     core::EmitResult emitImpl(const core::Design& design, std::span<const core::Graph* const> tops,
                               const core::EmitOptions& options) override;

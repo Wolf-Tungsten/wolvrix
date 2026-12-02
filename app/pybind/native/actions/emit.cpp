@@ -28,7 +28,8 @@ namespace wolvrix::app::pybind
         int executionCounters = 0;
         unsigned long long maxOutputFileBytes = 4ULL * 1024 * 1024 * 1024;
         int shadowCommit = 1, inlineSupernodes = 0, branchlessPublications = 1;
-        int privateMuxRegions = 1, compactBoundaries = 1, privateMuxThreshold = 5;
+        int privateMuxRegions = Emitter::defaultPrivateMuxRegions, compactBoundaries = 1;
+        int privateMuxThreshold = Emitter::defaultPrivateMuxThreshold;
         int inspectionArtifacts = 1;
         int splitSiblingMarking = 0;
         int hoistCommitWordEnable = 0;

@@ -1935,8 +1935,11 @@ void testSingleClockNext() {
     const auto observe = fixture.input("observe");
     const auto restoreRow = fixture.input("restore_row");
     const auto data = fixture.input("data", 8), address = fixture.input("addr", 2);
+    const auto resettableEnable = fixture.input("resettable_en");
+    const auto resetAddress = fixture.input("reset_addr", 3);
     const auto q = fixture.state("first", 8), r = fixture.state("second", 8);
     const auto resettable = fixture.state("resettable", 8);
+    const auto resettableTable = fixture.state("resettable_table", 32, {4});
     const auto mem = fixture.state("table", 32, {4});
     stateOps::setStateInitSpec(graph, mem, {{stateOps::InitKind::Constant, "32'h0000005a"}});
     const auto oldQ = fixture.read(q);
@@ -1957,11 +1960,20 @@ void testSingleClockNext() {
     write(grh::registerWriteArrayPort, mem, {restoreRow, address, oldRow, clock});
     // An older checkpoint can carry a normal write that is independent of
     // reset. The later reset group must win even while its input is stable.
-    write(grh::registerWritePort, resettable, {fixture.input("resettable_en"), data, clock});
-    const auto resetWriter = fixture.write(grh::registerWritePort, resettable, {reset, fixture.constant(8, "8'd0"), clock});
-    graph.setAttr(resetWriter, "firrtl.clockOperand", int64_t(2));
-    graph.setAttr(resetWriter, "firrtl.resetWriter", std::string("sync"));
+    const auto rowOne = fixture.constant(2, "2'd1");
+    write(grh::registerWritePort, resettable, {resettableEnable, data, clock});
+    write(grh::registerWriteArrayPort, resettableTable, {resettableEnable, rowOne, data, clock});
+    const auto resetWriter = fixture.write(grh::registerWritePort, resettable,
+        {reset, fixture.constant(8, "8'd0"), clock});
+    const auto resetRowWriter = fixture.write(grh::registerWriteArrayMaskPort, resettableTable,
+        {reset, resetAddress, fixture.constant(8, "8'hf0"), high, clock});
+    for (const auto op : {resetWriter, resetRowWriter}) {
+        graph.setAttr(op, "firrtl.clockOperand", int64_t(graph.opOperands(op).size() - 1));
+        graph.setAttr(op, "firrtl.resetWriter", std::string("sync"));
+    }
     graph.bindOutputPort("resettable_out", fixture.read(resettable));
+    graph.bindOutputPort("resettable_row", fixture.read(resettableTable, {rowOne}));
+    graph.bindOutputPort("resettable_untouched", fixture.read(resettableTable, {fixture.constant(2, "2'd0")}));
     graph.bindOutputPort("next_plus_one", fixture.compute(grh::add, Fixture::type(8), {oldQ, inc}));
     graph.bindOutputPort("prior", oldR);
     graph.bindOutputPort("row", oldRow);
@@ -1979,6 +1991,8 @@ void testSingleClockNext() {
     run(fixture.design, "event-exemption", fixture.session);
     fixture.convert();
     run(fixture.design, "event-free-activity-partition", fixture.session, {"-max-supernode-nodes=1"});
+    require(owner(graph, resetWriter) == owner(graph, resetRowWriter),
+            "Scalar and indexed array reset writers must share an Activity node");
     const std::string support = R"CPP(
 #include <fstream>
 #include <map>
@@ -2073,19 +2087,25 @@ assert(afterQuietStep.touchedWriteCount == afterCancellation.touchedWriteCount);
 model.init();
 model.resettable_en = true;
 model.data = 42;
+model.reset_addr = 1;
 model.step();
-assert(model.resettable_out == 42);
+assert(model.resettable_out == 42 && model.resettable_row == 42 && model.resettable_untouched == 0);
 model.reset = true;
 model.step();
-assert(model.resettable_out == 0);
+assert(model.resettable_out == 0 && model.resettable_row == 0xf2 && model.resettable_untouched == 0);
 const auto resetWriteCount = model.perf_counters().touchedScalarStateCount;
 model.data = 17;
 model.step();
 assert(model.resettable_out == 0 && model.perf_counters().touchedScalarStateCount == resetWriteCount);
+assert(model.resettable_row == 0xf1 && model.resettable_untouched == 0);
+model.reset_addr = 4;
+model.data = 19;
+model.step();
+assert(model.resettable_out == 0 && model.resettable_row == 19 && model.resettable_untouched == 0);
 model.reset = false;
 model.data = 23;
 model.step();
-assert(model.resettable_out == 23);
+assert(model.resettable_out == 23 && model.resettable_row == 23 && model.resettable_untouched == 0);
 )CPP";
     manualCase(fixture.design, fixture.session, "single-clock-next", 16, support, body, false,
                {{"inline-supernodes", "on"}, {"compact-supernode-expressions", "off"},

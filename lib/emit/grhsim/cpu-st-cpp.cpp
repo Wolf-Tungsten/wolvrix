@@ -3,6 +3,7 @@
 
 #include "function-writer.hpp"
 #include "json-writer.hpp"
+#include "reset-write-guards.hpp"
 #include "../../transform/constant_index.hpp"
 #include "emit/readmem.hpp"
 #include "core/op_definition.hpp"
@@ -330,6 +331,7 @@ private:
     bool singleClock_;
     std::string rootClockSample_;
     ValueId startupResetPort_;
+    std::optional<ResetWriteGuards> resetWriteGuards_;
     std::vector<std::pair<OperationId, ValueId>> startupResetWrites_;
     std::vector<OperationId> nextStates_;
     std::unordered_map<OperationId, std::size_t, core::OperationIdHash> nextOrdinals_;
@@ -348,6 +350,7 @@ private:
         std::map<std::string, std::size_t> guarded;
     };
     WriteSiteCounts scalarWriteSites_, arrayWriteSites_;
+    std::size_t resetGuardCount_ = 0, mergedResetGuardCount_ = 0;
     std::string nextArrayRows(OperationId state) const {
         return fieldRef("next_array_rows", name(state));
     }
@@ -681,6 +684,7 @@ private:
                    std::span<const OperationId> guardedArguments = {});
     void emitComputeOperations(std::vector<Code>& code, const std::vector<OperationId>& ops,
                                const GuardedWrite& guardedWrite);
+    ValueId writerEnableValue(OperationId op) const;
     Function buildSuperNode(std::size_t ordinal, std::string functionName, std::string activationFlags);
     std::string writerEnable(OperationId op);
     void writer(std::vector<Code>& code, OperationId op, bool enableTest = true,
@@ -927,6 +931,7 @@ void CpuStEmitContext::analyze() {
         if (const auto reset = graph_.metadata("grhsim.resetPort");
             reset && std::holds_alternative<std::string>(*reset))
             startupResetPort_ = graph_.inputPortValue(std::get<std::string>(*reset));
+        if (startupResetPort_) resetWriteGuards_.emplace(graph_, startupResetPort_);
     }
     const auto throughAliases = [&](ValueId value) {
         for (auto op = graph_.valueDef(value); op && graph_.opKind(op) == dialect::grh::op::assign;
@@ -2464,8 +2469,82 @@ void CpuStEmitContext::emitComputeOperations(std::vector<Code>& code, const std:
         if (op == guardedWrite.task) operation(code, op, guardedWrite.arguments);
         else operation(code, op);
     };
+    struct ResetWrite {
+        std::size_t first, writer;
+        ValueId guard;
+    };
+    std::vector<ResetWrite> resetWrites;
+    if (resetWriteGuards_) {
+        const auto narrowLogic = [&](ValueId value) {
+            const auto type = graph_.valueLogicalType(value);
+            return type.kind == core::ValueType::Logic && type.domain == core::LogicDomain::TwoState &&
+                type.shape.empty() && type.width <= 64;
+        };
+        for (std::size_t i = 0; i < ops.size(); ++i) {
+            const auto op = ops[i];
+            if (!dialect::grhsim::isWriter(graph_.opKind(op))) continue;
+            const auto enable = resetWriteGuards_->guard(writerEnableValue(op));
+            if (!enable) continue;
+            auto first = i;
+            // Sink a contiguous suffix of private computations. Keep their
+            // order and stop at state writes, external calls and shared data.
+            // Private mux regions already plan their own conditional producers.
+            if (!privateMuxRegionsEnabled_) {
+                GuardedOperations privateData;
+                while (first > 0) {
+                    const auto producer = ops[first - 1];
+                    if (dialect::grhsim::isWriter(graph_.opKind(producer)) || guarded.contains(producer)) break;
+                    if (operationIsElided(producer)) {
+                        --first;
+                        continue;
+                    }
+                    const auto inputs = graph_.opOperands(producer);
+                    const auto results = graph_.opResults(producer);
+                    if (results.size() != 1 || core::operationEffect(graph_, producer) != core::OpEffect::Pure ||
+                        graph_.opKind(producer) == dialect::grhsim::op::systemFunction || leafPlans_.contains(producer) ||
+                        !std::ranges::all_of(inputs, narrowLogic)) break;
+                    const auto value = results.front();
+                    if (storage_.contains(value) || snapshotViews_.contains(value) || graph_.valueIsOutput(value) ||
+                        monitorSubscribers_.contains(value) || !narrowLogic(value)) break;
+                    const auto users = graph_.valueUsers(value);
+                    const std::size_t firstPayload = graph_.opKind(op) == dialect::grhsim::op::latchWritePort ? 1 : 2;
+                    if (users.empty() || !std::ranges::all_of(users, [&](const auto& user) {
+                            return (user.operation == op && user.operandIndex >= firstPayload) ||
+                                privateData.contains(user.operation);
+                        })) break;
+                    privateData.insert(producer);
+                    --first;
+                }
+            }
+            resetWrites.push_back({first, i, enable});
+        }
+    }
+    const auto emitOrdered = [&](const auto& emitOrdinary) {
+        auto reset = resetWrites.begin();
+        ValueId lastGuard;
+        std::size_t guardEnd = 0, writersInGuard = 0;
+        for (std::size_t i = 0; i < ops.size(); ++i) {
+            if (reset == resetWrites.end() || i != reset->first) {
+                if (!guarded.contains(ops[i])) emitOrdinary(ops[i]);
+                continue;
+            }
+            const auto op = ops[reset->writer];
+            if (lastGuard != reset->guard || guardEnd != code.size()) {
+                code.push_back(Code::block("if (" + writerEnable(op) + ") [[unlikely]]", {}));
+                lastGuard = reset->guard;
+                guardEnd = code.size();
+                writersInGuard = 0;
+                ++resetGuardCount_;
+            }
+            if (++writersInGuard == 2) ++mergedResetGuardCount_;
+            auto& body = code.back().body;
+            for (; i < reset->writer; ++i) operation(body, ops[i]);
+            writer(body, op, false);
+            ++reset;
+        }
+    };
     if (!privateMuxRegionsEnabled_) {
-        for (const auto op : ops) if (!guarded.contains(op)) emit(op);
+        emitOrdered(emit);
         return;
     }
     const auto numericScalar = [&](ValueId value) {
@@ -2590,7 +2669,7 @@ void CpuStEmitContext::emitComputeOperations(std::vector<Code>& code, const std:
         if (op == guardedWrite.task) emit(op);
         else emitRegion(emitRegion, code, op);
     };
-    for (const auto op : ops) if (!guarded.contains(op)) emitTopLevel(op);
+    emitOrdered(emitTopLevel);
 }
 
 std::string CpuStEmitContext::privateMuxStats() const {
@@ -2777,12 +2856,16 @@ void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op,
     if (storage_.contains(id)) publish(code, id, destination);
 }
 
+ValueId CpuStEmitContext::writerEnableValue(OperationId op) const {
+    const bool latch = graph_.opKind(op) == dialect::grhsim::op::latchWritePort;
+    return graph_.opOperands(op)[latch ? 0 : 1];
+}
+
 std::string CpuStEmitContext::writerEnable(OperationId op) {
     if (const auto bit = writerEnableOrdinal_.find(op); bit != writerEnableOrdinal_.end())
         return "(writer_enable_words[" + std::to_string(bit->second / 64) +
             "] & UINT64_C(" + std::to_string(std::uint64_t{1} << (bit->second % 64)) + "))";
-    const auto latch = graph_.opKind(op) == dialect::grhsim::op::latchWritePort;
-    return readSource(graph_.opOperands(op)[latch ? 0 : 1]);
+    return readSource(writerEnableValue(op));
 }
 
 std::string CpuStEmitContext::nextStateWritten(OperationId state) {
@@ -2933,7 +3016,9 @@ void CpuStEmitContext::writer(std::vector<Code>& code, OperationId op, bool enab
             return operand.kind == core::ValueType::Logic && operand.shape.empty() && operand.width <= 64;
         };
         const char* guardReason = nullptr;
-        if (array && (!indexed || dataIndex - 2 != type.shape.size() || !constantIndices.empty()))
+        if (!enableTest)
+            guardReason = "reset_only_enable";
+        else if (array && (!indexed || dataIndex - 2 != type.shape.size() || !constantIndices.empty()))
             guardReason = "aggregate_or_partial_write";
         else if (!narrowScalar(element) || !narrowScalar(dataType) ||
                  (masked && !narrowScalar(graph_.valueLogicalType(args.back()))))
@@ -2942,8 +3027,6 @@ void CpuStEmitContext::writer(std::vector<Code>& code, OperationId op, bool enab
             guardReason = "in_place_publication";
         else if (grouped == scalarNextSlots_.end())
             guardReason = "pending_copy_bookkeeping";
-        else if (!enableTest)
-            guardReason = "outer_enable_guard";
 
         if (guardReason) {
             ++sites.guarded[guardReason];
@@ -5012,6 +5095,8 @@ std::string CpuStEmitContext::commitStats() const {
             std::size_t guarded = 0;
             for (const auto& [reason, count] : sites.guarded) guarded += count;
             out << ",\n  " << quote(name) << ": {\"branch_free\": " << sites.branchFree
+                << ", \"guarded_reset\": " << (sites.guarded.contains("reset_only_enable") ?
+                    sites.guarded.at("reset_only_enable") : 0)
                 << ", \"guarded\": " << guarded << ", \"guarded_reasons\": {";
             bool first = true;
             for (const auto& [reason, count] : sites.guarded) {
@@ -5023,6 +5108,8 @@ std::string CpuStEmitContext::commitStats() const {
         };
         writeSites("scalar_write_sites", scalarWriteSites_);
         writeSites("array_write_sites", arrayWriteSites_);
+        out << ",\n  \"reset_guards\": " << resetGuardCount_
+            << ",\n  \"merged_reset_guards\": " << mergedResetGuardCount_;
     }
     if (compactNextArrays_) out << ",\n  \"in_place_next_arrays\": " << inPlaceNextArrays_.size()
                                 << ",\n  \"row_tracked_next_arrays\": " << rowNextStates_.size()

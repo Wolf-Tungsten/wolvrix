@@ -253,7 +253,9 @@ void inspectFunctions(const std::filesystem::path& directory, std::size_t budget
             if (line == "}") {
                 const bool computeSegment = byteSizedComputeSegments &&
                     signature.starts_with("void GrhSIM_top::compute_active_batch_");
-                require(computeSegment || count <= budget, "Function actually exceeds budget: " + signature);
+                const bool scalarCommit = signature.starts_with("void GrhSIM_top::p_commit_scalars()");
+                require(computeSegment || scalarCommit || count <= budget,
+                        "Function actually exceeds budget: " + signature);
                 report << entry.path().filename().string() << '\t' << signature << '\t' << count << '\n';
                 ++functions; count = 0;
             }
@@ -370,7 +372,6 @@ void manualCase(const ::wolvrix::lib::core::Design& design, ::wolvrix::lib::core
         options.attributes["compact-supernode-expressions"] = "off";
         options.attributes["compact-next-arrays"] = "off";
         options.attributes["compact-compute-dispatch"] = "off";
-        options.attributes["group-scalar-next"] = "off";
         options.attributes["small-next-array-bytes"] = "0";
     }
     for (const auto& [key, value] : attributes) options.attributes[key] = value;
@@ -2088,12 +2089,12 @@ assert(model.resettable_out == 23);
 )CPP";
     manualCase(fixture.design, fixture.session, "single-clock-next", 16, support, body, false,
                {{"inline-supernodes", "on"}, {"compact-supernode-expressions", "off"},
-                {"compact-next-arrays", "off"}, {"compact-compute-dispatch", "off"},
-                {"group-scalar-next", "off"}}, true);
+                {"compact-next-arrays", "off"}, {"compact-compute-dispatch", "off"}}, true);
     manualCase(fixture.design, fixture.session, "single-clock-next-no-inline", 64, support, body, false,
                {{"inline-supernodes", "off"}}, true);
     manualCase(fixture.design, fixture.session, "single-clock-next-grouped", 64, support, body, false,
-               {{"inline-supernodes", "off"}, {"group-scalar-next", "on"}}, true);
+               {{"inline-supernodes", "off"}, {"compact-next-arrays", "on"},
+                {"small-next-array-bytes", "512"}}, true);
     const auto grouped = generatedCpp(artifact("single-clock-next-grouped") / "model");
     require(grouped.find("scalar_next_dirty_") != std::string::npos,
             "Grouped single-clock writes must track their dirty lanes");
@@ -2102,8 +2103,8 @@ assert(model.resettable_out == 23);
             "Single-clock model retained clock history");
     require(generated.find("compute_partition_pending_bits = next_active_bits;") != std::string::npos &&
             generated.find("next_array_dirty") == std::string::npos &&
-            generated.find("next_dirty_") == std::string::npos,
-            "Single-clock Commit must hand off the next bitmap and publish the queued copies");
+            generated.find("p_commit_scalars();") != std::string::npos,
+            "Single-clock Commit must publish staged scalars and hand off the next bitmap");
     const std::regex step(R"REGEX(void GrhSIM_top::step\(\)\s*\{([^}]*)\})REGEX");
     std::smatch wrapper;
     require(std::regex_search(generated, wrapper, step), "Missing generated step body");
@@ -2142,6 +2143,7 @@ void testSingleClockGroupedNextFanout() {
         const auto increment = fixture.input("increment_" + std::to_string(i), 8);
         const auto output = fixture.compute(grh::add, Fixture::type(8), {operand, increment});
         const auto captured = fixture.state("captured_" + std::to_string(i), 8);
+        if (i == 79) graph.bindOutputPort("last_captured", fixture.read(captured));
         const auto writer = fixture.write(grh::registerWritePort, captured, {captureEnable, output, clock});
         graph.setAttr(writer, "firrtl.clockOperand", int64_t{2});
         captureWriters.push_back(writer);
@@ -2186,15 +2188,24 @@ assert(afterSecondWrite.touchedScalarStateCount == afterWrite.touchedScalarState
 assert(model.first_current == 11 && model.second_current == 23);
 model.step();
 assert(model.perf_counters().computeBatchExecCount == afterSecondWrite.computeBatchExecCount + 2);
+
+// The last captured state is in the final, partial word of group flags.
+model.capture_enable = true;
+model.increment_79 = 2;
+model.step();
+assert(model.last_captured == 25);
 )CPP";
     const std::string label = "single-clock-grouped-next-fanout";
     manualCase(fixture.design, fixture.session, label, 64, "", body, false,
-               {{"inline-supernodes", "off"}, {"group-scalar-next", "on"}}, true);
+               {{"inline-supernodes", "off"}}, true);
     const auto generated = generatedCpp(artifact(label) / "model");
-    require(generated.find("activate_next_word(8, static_cast<std::uint16_t>") != std::string::npos,
-            "Grouped writer failed to combine adjacent activation bytes");
-    require(generated.find("copy_next_") == std::string::npos,
-            "Grouped scalar state retained a per-state copy function");
+    require(generated.find("p_commit_scalars();") != std::string::npos &&
+            generated.find("activation_masks[]") != std::string::npos &&
+            generated.find("activation_targets[]") != std::string::npos,
+            "Scalar Commit must read activation masks and targets from tables");
+    require(generated.find("copy_next_") == std::string::npos &&
+            generated.find("activate_next_word(") == std::string::npos,
+            "Scalar Commit retained generated copy or activation calls");
 }
 
 void testSingleClockChangeDrivenTasks() {
@@ -2441,16 +2452,15 @@ assert(model.array_cell == 0 && model.masked_cell == 0 && model.early_row == 0);
     manualCase(fixture.design, fixture.session, label, 64, support, body, false,
                {{"inline-supernodes", "off"}, {"compact-next-arrays", "on"}}, true);
     manualCase(fixture.design, fixture.session, "single-clock-grouped-next-after-dpi-exception", 64, support, body, false,
-               {{"inline-supernodes", "off"}, {"compact-next-arrays", "on"}, {"group-scalar-next", "on"}}, true);
+               {{"compact-next-arrays", "on"}}, true);
     const std::string bitmapLabel = "single-clock-bitmap-next-after-dpi-exception";
     manualCase(fixture.design, fixture.session, bitmapLabel, 64, support, body, false,
                {{"inline-supernodes", "off"}, {"compact-next-arrays", "on"},
-                {"small-next-array-bytes", "512"}, {"bitmap-next-array-rows", "on"},
-                {"group-scalar-next", "on"}}, true);
+                {"small-next-array-bytes", "512"}, {"bitmap-next-array-rows", "on"}}, true);
     const std::string arrayGroupLabel = "single-clock-array-group-after-dpi-exception";
     manualCase(fixture.design, fixture.session, arrayGroupLabel, 64, support, body, false,
                {{"inline-supernodes", "off"}, {"compact-next-arrays", "on"},
-                {"small-next-array-bytes", "1024"}, {"group-scalar-next", "on"}}, true);
+                {"small-next-array-bytes", "1024"}}, true);
     const auto stats = readFile(artifact(label) / "model/commit-stats.json");
     require(stats.find("\"in_place_next_arrays\": 1") != std::string::npos &&
             stats.find("\"row_tracked_next_arrays\": 1") != std::string::npos &&

@@ -196,6 +196,9 @@ std::string unsignedType(int64_t width) {
     if (width > 64) return "unsigned _BitInt(" + std::to_string((width + 63) / 64 * 64) + ")";
     return "std::uint" + std::to_string(width <= 8 ? 8 : width <= 16 ? 16 : width <= 32 ? 32 : 64) + "_t";
 }
+std::uint64_t nativeLogicBytes(std::uint64_t width) {
+    return width <= 64 ? std::bit_ceil((width + 7) / 8) : (width + 63) / 64 * 8;
+}
 std::string cppType(const LogicalType& type) {
     type.validate();
     if (type.kind == core::ValueType::String) return "std::string";
@@ -304,7 +307,6 @@ public:
           compactNextArrays_(singleClock && toggle(options, "compact-next-arrays", singleClock)),
           smallNextArrayBytes_(compactNextArrays_ ? option(options, "small-next-array-bytes", singleClock ? 512 : 0, true) : 0),
           bitmapNextArrayRows_(compactNextArrays_ && toggle(options, "bitmap-next-array-rows", singleClock)),
-          groupScalarNext_(singleClock && toggle(options, "group-scalar-next", singleClock)),
           prefix_("grhsim_" + identifier(graph.symbol())),
           class_("GrhSIM_" + identifier(graph.symbol())), counterSnapshot_(std::move(counterSnapshot)) {
         if (inlineComputeSegmentBytes_ && !inlineSupernodes_)
@@ -347,10 +349,21 @@ private:
     };
     std::vector<std::vector<OperationId>> scalarNextGroups_;
     std::unordered_map<OperationId, ScalarNextSlot, core::OperationIdHash> scalarNextSlots_;
+    struct ScalarCommitRange {
+        OperationId first;
+        OperationId last;
+    };
+    std::vector<ScalarCommitRange> scalarCommitRanges_;
+    bool wideScalarCommitOffsets_ = false;
+    std::size_t scalarCommitGroupCount_ = 0;
+    std::size_t generatedArrayCommitGroupCount_ = 0;
+    std::size_t scalarCommitActivationCount_ = 0;
+    std::size_t scalarCommitTargetBytes_ = 0;
     void planScalarNextGroups(const std::vector<std::size_t>& lastOwners);
+    void layoutScalarCommitStates();
+    void writeScalarCommitLayoutAssertions(std::ostream& out) const;
     std::string scalarNextDirty(std::size_t group) const;
     std::string scalarNextChanged(OperationId state) const;
-    void emitScalarNextCommit(std::vector<Code>& code, const std::vector<OperationId>& states);
     void buildScalarNextCommit(std::vector<Code>& code);
     void buildNextCommit();
     std::size_t maxLines_, tuBytes_, maxRounds_;
@@ -369,7 +382,6 @@ private:
     bool compactNextArrays_;
     std::size_t smallNextArrayBytes_;
     bool bitmapNextArrayRows_;
-    bool groupScalarNext_;
     std::string prefix_, class_;
     EmitPhaseTiming timing_{"context"};
     std::size_t writtenFunctions_ = 0, writtenBytes_ = 0, codeNodes_ = 0;
@@ -1103,7 +1115,7 @@ void CpuStEmitContext::analyze() {
                 const auto width = static_cast<std::size_t>(type.leafWidth());
                 // The generated array stores whole native integers or _BitInt
                 // leaves rounded to 64-bit words.
-                const auto leafBytes = width <= 64 ? std::bit_ceil((width + 7) / 8) : (width + 63) / 64 * 8;
+                const auto leafBytes = nativeLogicBytes(width);
                 const auto leaves = static_cast<std::size_t>(type.width) / width;
                 if (leaves <= smallNextArrayBytes_ / leafBytes) {
                     smallNextArrays_.insert(state);
@@ -1131,8 +1143,7 @@ void CpuStEmitContext::analyze() {
                 return rowNextStates_.contains(state) || smallNextArrays_.contains(state) || inPlaceNextArrays_.contains(state) ||
                     nextWriterCounts_[nextOrdinals_.at(state)] == 1;
             });
-        if (groupScalarNext_ || !smallNextArrays_.empty() || !bitmapNextArrays_.empty())
-            planScalarNextGroups(lastNextOwners);
+        planScalarNextGroups(lastNextOwners);
 
         // A change-driven reset group ordinarily subscribes only to its
         // expression inputs. A mixed writer can also require it to run when
@@ -1223,8 +1234,10 @@ void CpuStEmitContext::analyze() {
     }
     phase("constant-literals");
     // Named stores expose semantic state and boundary fields directly.
+    layoutScalarCommitStates();
     for (const auto& [store, fields] : fields_)
-        fieldLayouts_.emplace(store, writeDirectValueLayout(store + "Type", fields));
+        if (!fieldLayouts_.contains(store))
+            fieldLayouts_.emplace(store, writeDirectValueLayout(store + "Type", fields));
     phase("field-layouts");
     for (auto& [value, reference] : storage_) {
         const auto separator = reference.find('.');
@@ -2785,7 +2798,7 @@ void CpuStEmitContext::planScalarNextGroups(const std::vector<std::size_t>& last
     for (std::size_t i = 0; i < nextStates_.size(); ++i) {
         const auto state = nextStates_[i];
         const auto type = dialect::grh::stateLogicalType(graph_, state);
-        if (!(groupScalarNext_ && type.shape.empty()) &&
+        if (!type.shape.empty() &&
             !smallNextArrays_.contains(state) && !bitmapNextArrays_.contains(state)) continue;
         // Split writers share the slot. Anchor its group to the last owner,
         // where the final value normally becomes known.
@@ -2802,6 +2815,71 @@ void CpuStEmitContext::planScalarNextGroups(const std::vector<std::size_t>& last
             }
         }
     }
+}
+
+void CpuStEmitContext::layoutScalarCommitStates() {
+    scalarCommitRanges_.resize(scalarNextGroups_.size());
+    std::vector<std::pair<std::string_view, bool>> order;
+    order.reserve(scalarNextSlots_.size());
+    std::vector<std::pair<int64_t, OperationId>> scalars;
+    scalars.reserve(scalarNextGroupSize);
+    std::uint64_t offset = 0;
+    for (std::size_t group = 0; group < scalarNextGroups_.size(); ++group) {
+        scalars.clear();
+        for (const auto state : scalarNextGroups_[group]) {
+            if (smallNextArrays_.contains(state) || bitmapNextArrays_.contains(state)) continue;
+            scalars.emplace_back(dialect::grh::stateLogicalType(graph_, state).width, state);
+        }
+        if (scalars.empty()) continue;
+        // Native scalar alignment is nondecreasing with logical width.
+        std::stable_sort(scalars.begin(), scalars.end(), [](const auto& lhs, const auto& rhs) {
+            return lhs.first > rhs.first;
+        });
+        const auto first = scalars.front().second;
+        scalarCommitRanges_[group] = {first, scalars.back().second};
+        // Groups start at an 8-byte boundary. Sorting by alignment leaves
+        // no gaps between scalar members under the generated native ABI.
+        offset = (offset + 7) & ~std::uint64_t{7};
+        wideScalarCommitOffsets_ |= offset > std::numeric_limits<std::uint32_t>::max();
+        for (const auto& [width, state] : scalars) {
+            order.emplace_back(name(state), state == first);
+            offset += nativeLogicBytes(width);
+        }
+    }
+    if (order.empty()) return;
+
+    // Use the same typed member sequence in both stores. Unwritten scalars
+    // and arrays are outside the shared prefix and keep their relative order.
+    for (const auto store : {kCommittedState, kNextState}) {
+        const auto storeName = std::string(store);
+        const auto& fields = fields_.at(storeName);
+        std::unordered_map<std::string_view, std::size_t> byName;
+        byName.reserve(fields.size());
+        for (std::size_t i = 0; i < fields.size(); ++i) byName.emplace(fields[i].name, i);
+        std::vector<Local> ordered;
+        ordered.reserve(fields.size());
+        std::vector<bool> grouped(fields.size());
+        for (const auto& [member, first] : order) {
+            const auto i = byName.at(member);
+            grouped[i] = true;
+            ordered.push_back(fields[i]);
+            if (first) ordered.back().type.insert(0, "alignas(8) ");
+        }
+        for (std::size_t i = 0; i < fields.size(); ++i)
+            if (!grouped[i]) ordered.push_back(fields[i]);
+        fieldLayouts_.emplace(storeName, writeDirectValueLayout(storeName + "Type", ordered));
+    }
+}
+
+void CpuStEmitContext::writeScalarCommitLayoutAssertions(std::ostream& out) const {
+    out << "#define GRHSIM_SCALAR_COMMIT_LAYOUT(first, last) \\\n"
+        << "    static_assert(offsetof(next_stateType, first) % 8 == 0 && \\\n"
+        << "                  offsetof(next_stateType, first) == offsetof(committed_state_valueType, first) && \\\n"
+        << "                  offsetof(next_stateType, last) == offsetof(committed_state_valueType, last) && \\\n"
+        << "                  sizeof(next_stateType::last) == sizeof(committed_state_valueType::last))\n";
+    for (const auto& [first, last] : scalarCommitRanges_)
+        if (first) out << "    GRHSIM_SCALAR_COMMIT_LAYOUT(" << name(first) << ", " << name(last) << ");\n";
+    out << "#undef GRHSIM_SCALAR_COMMIT_LAYOUT\n";
 }
 
 std::string CpuStEmitContext::scalarNextDirty(std::size_t group) const {
@@ -3549,87 +3627,41 @@ void CpuStEmitContext::buildStartupReset() {
     addFunction(std::move(startup));
 }
 
-void CpuStEmitContext::emitScalarNextCommit(std::vector<Code>& code, const std::vector<OperationId>& states) {
-    const auto activeBytes = (computeOwners_.size() + 7) / 8;
-    const auto dirty = scalarNextDirty(scalarNextSlots_.at(states.front()).group);
-    std::map<std::size_t, std::map<std::uint8_t, std::uint64_t>> words;
-    unsigned scalarLanes = 0;
-    for (const auto state : states) {
-        const auto lane = scalarNextSlots_.at(state).mask;
-        const auto current = stateRef(state);
-        const auto next = nextStateRef(state);
-        if (smallNextArrays_.contains(state) || bitmapNextArrays_.contains(state)) {
-            std::vector<Code> write;
-            if (smallNextArrays_.contains(state)) {
-                write.push_back(Code::line(current + " = " + next + ";"));
-            } else {
-                write.push_back(Code::line(nextArrayRows(state) + ".commit(" + current + ", " + next + ");"));
-            }
-            activate(write, stateFanout_[state], {}, {}, "next_active_bits");
-            auto condition = "(" + dirty + " & UINT8_C(" + std::to_string(lane) + "))";
-            if (smallNextArrays_.contains(state)) condition += " && " + current + " != " + next;
-            code.push_back(Code::block("if (" + condition + ")", std::move(write)));
-            continue;
-        }
-        scalarLanes |= lane;
-        for (const auto reader : stateFanout_[state]) {
-            const auto word = reader / 64;
-            words[word][lane] |= std::uint64_t{1} << (reader % 64);
-        }
-        code.push_back(Code::line(current + " = " + next + ";"));
-    }
-    const auto allLanes = (1u << states.size()) - 1;
-    if (scalarLanes) {
-        const auto touched = scalarLanes == allLanes ? dirty :
-            "static_cast<std::uint8_t>(" + dirty + " & UINT8_C(" + std::to_string(scalarLanes) + "))";
-        code.push_back(Code::line("if constexpr (WOLVRIX_GRHSIM_PERF) perf_.touchedScalarStateCount += std::popcount(" +
-                                  touched + ");"));
-    }
-    for (const auto& [word, laneMasks] : words) {
-        const auto firstByte = word * 8;
-        std::uint64_t combined = 0;
-        for (const auto& [lane, mask] : laneMasks) combined |= mask;
-        while (combined) {
-            const auto byteOffset = static_cast<std::size_t>(std::countr_zero(combined) / 8);
-            const auto bytes = static_cast<std::size_t>((std::bit_width(combined) + 7) / 8) - byteOffset;
-            const auto needed = std::bit_ceil(bytes);
-            const auto available = std::min(activeBytes - firstByte, std::size_t{8}) - byteOffset;
-            const auto wordBytes = needed <= available ? needed : std::bit_floor(available);
-            const auto shift = byteOffset * 8;
-            const auto wordMask = (~std::uint64_t{0} >> (64 - wordBytes * 8)) << shift;
-            std::map<std::uint64_t, unsigned> lanesByMask;
-            for (const auto& [lane, mask] : laneMasks) {
-                const auto bits = (mask & wordMask) >> shift;
-                if (bits) lanesByMask[bits] |= lane;
-            }
-            std::string masks;
-            for (const auto& [bits, lanes] : lanesByMask) {
-                if (!masks.empty()) masks += " | ";
-                const auto mask = "UINT64_C(" + std::to_string(bits) + ")";
-                if (lanes == allLanes) masks += mask;
-                else masks += "(static_cast<std::uint64_t>(-((" + dirty + " & UINT8_C(" + std::to_string(lanes) +
-                              ")) != 0)) & " + mask + ")";
-            }
-            const auto type = "std::uint" + std::to_string(wordBytes * 8) + "_t";
-            code.push_back(Code::line("activate_next_word(" + std::to_string(firstByte + byteOffset) + ", static_cast<" +
-                type + ">(" + masks + "));"));
-            combined &= ~wordMask;
-        }
-    }
-    code.push_back(Code::line(dirty + " = 0;"));
-}
-
 void CpuStEmitContext::buildScalarNextCommit(std::vector<Code>& code) {
-    // A block-wide load rejects eight clean groups at once.
+    if (scalarNextGroups_.empty()) return;
+
+    // Array copies still select rows or compare the whole array. Leave mixed
+    // groups dirty for the scalar scan, which copies on any dirty lane. The
+    // passes write disjoint state and only OR activations into the bitmap.
     constexpr std::size_t groupsPerBlock = 8;
     for (std::size_t begin = 0; begin < scalarNextGroups_.size(); begin += groupsPerBlock) {
         const auto end = std::min(begin + groupsPerBlock, scalarNextGroups_.size());
         std::vector<Code> actions;
         for (auto group = begin; group < end; ++group) {
+            const auto dirty = scalarNextDirty(group);
             std::vector<Code> copy;
-            emitScalarNextCommit(copy, scalarNextGroups_[group]);
-            actions.push_back(Code::block("if (" + scalarNextDirty(group) + ")", std::move(copy)));
+            unsigned arrayLanes = 0;
+            for (const auto state : scalarNextGroups_[group]) {
+                const bool small = smallNextArrays_.contains(state);
+                if (!small && !bitmapNextArrays_.contains(state)) continue;
+                const auto lane = scalarNextSlots_.at(state).mask;
+                arrayLanes |= lane;
+                const auto current = stateRef(state);
+                const auto next = nextStateRef(state);
+                std::vector<Code> write{Code::line(small ? current + " = " + next + ";" :
+                    nextArrayRows(state) + ".commit(" + current + ", " + next + ");")};
+                activate(write, stateFanout_[state], {}, {}, "next_active_bits");
+                auto condition = "(" + dirty + " & UINT8_C(" + std::to_string(lane) + "))";
+                if (small) condition += " && " + current + " != " + next;
+                copy.push_back(Code::block("if (" + condition + ")", std::move(write)));
+            }
+            if (!arrayLanes) continue;
+            ++generatedArrayCommitGroupCount_;
+            if (!scalarCommitRanges_[group].first) copy.push_back(Code::line(dirty + " = 0;"));
+            actions.push_back(Code::block("if (" + dirty + " & UINT8_C(" + std::to_string(arrayLanes) + "))",
+                                          std::move(copy)));
         }
+        if (actions.empty()) continue;
         if (end - begin == groupsPerBlock) {
             code.push_back(Code::block("if (scalar_next_word_pending(" + std::to_string(begin) + "))",
                                       std::move(actions)));
@@ -3637,6 +3669,110 @@ void CpuStEmitContext::buildScalarNextCommit(std::vector<Code>& code) {
             code.insert(code.end(), std::make_move_iterator(actions.begin()), std::make_move_iterator(actions.end()));
         }
     }
+
+    scalarCommitGroupCount_ = std::ranges::count_if(scalarCommitRanges_, [](const auto& range) { return bool(range.first); });
+    if (!scalarCommitGroupCount_) return;
+
+    Function commit{"p_commit_scalars"};
+    commit.splitByLineBudget = false;
+    std::ostringstream groups, masks, targets;
+    groups << "struct Group { "
+           << (wideScalarCommitOffsets_ ? "std::uint64_t offset; std::uint32_t " : "std::uint32_t offset, ")
+           << "size, activation, scalar_lanes; };\n"
+           << "    static_assert(sizeof(Group) == " << (wideScalarCommitOffsets_ ? 24 : 16) << ");\n"
+           << "    static constexpr Group groups[] = {\n";
+    masks << "static constexpr std::uint64_t activation_masks[] = {\n";
+    const auto activeBytes = (computeOwners_.size() + 7) / 8;
+    const auto lastActiveOffset = activeBytes - std::min<std::size_t>(activeBytes, 8);
+    const bool wideTargets = lastActiveOffset >= (1u << 24);
+    scalarCommitTargetBytes_ = wideTargets ? 8 : 4;
+    targets << "static constexpr " << (wideTargets ? "std::uint64_t" : "std::uint32_t") << " activation_targets[] = {\n";
+    for (std::size_t group = 0; group < scalarNextGroups_.size(); ++group) {
+        const auto [first, last] = scalarCommitRanges_[group];
+        groups << "        {";
+        if (first) groups << "GRHSIM_SCALAR_RANGE(" << name(first) << ", " << name(last) << "), ";
+        else groups << "0, 0, ";
+        unsigned scalarLanes = 0;
+        for (const auto state : scalarNextGroups_[group])
+            if (!smallNextArrays_.contains(state) && !bitmapNextArrays_.contains(state))
+                scalarLanes |= scalarNextSlots_.at(state).mask;
+        groups << scalarCommitActivationCount_ << ", " << scalarLanes << "},\n";
+        if (!first) continue;
+
+        // Each reader activates when any of its source lanes are dirty.
+        // Merge destination bits that test the same dirty mask in each word.
+        std::map<std::size_t, unsigned> readerLanes;
+        for (const auto state : scalarNextGroups_[group]) {
+            if (smallNextArrays_.contains(state) || bitmapNextArrays_.contains(state)) continue;
+            for (const auto reader : stateFanout_[state]) readerLanes[reader] |= scalarNextSlots_.at(state).mask;
+        }
+        std::map<std::pair<std::size_t, unsigned>, std::uint64_t> wordMasks;
+        for (const auto& [reader, lanes] : readerLanes)
+            wordMasks[{reader / 64, lanes}] |= std::uint64_t{1} << (reader % 64);
+        for (const auto& [target, mask] : wordMasks) {
+            const auto [word, lanes] = target;
+            // Move a partial last word's access backward into the bitmap and
+            // shift its mask to leave the preceding bytes intact.
+            const auto byte = std::min(word * 8, lastActiveOffset);
+            masks << "        UINT64_C(" << (mask << ((word * 8 - byte) * 8)) << "),\n";
+            targets << "        " << ((std::uint64_t{byte} << 8) | lanes) << (wideTargets ? "ull" : "u") << ",\n";
+            ++scalarCommitActivationCount_;
+        }
+    }
+    groups << "        {0, 0, " << scalarCommitActivationCount_ << ", 0}\n    };";
+    if (!scalarCommitActivationCount_) {
+        masks << "        0\n";
+        targets << "        0\n";
+    }
+    masks << "    };";
+    targets << "    };";
+    std::ostringstream body;
+    body << "\n#define GRHSIM_SCALAR_RANGE(first, last) \\\n"
+         << "    offsetof(next_stateType, first), \\\n"
+         << "    offsetof(next_stateType, last) + sizeof(next_stateType::last) - offsetof(next_stateType, first)\n"
+         << "    " << groups.str() << "\n#undef GRHSIM_SCALAR_RANGE\n"
+         << "    " << masks.str() << '\n' << "    " << targets.str() << '\n';
+    if (scalarCommitActivationCount_)
+        body << "    auto* active = next_active_bits.data();\n"
+             << "    constexpr std::size_t active_word_bytes = " << std::min<std::size_t>(8, activeBytes) << ";\n";
+    body << R"CPP(    auto* current = reinterpret_cast<unsigned char*>(&committed_state_value);
+    const auto* next = reinterpret_cast<const unsigned char*>(&next_state);
+    for (std::size_t first = 0; first < scalar_next_dirty_.size(); first += 8) {
+        std::uint64_t pending = 0;
+        std::memcpy(&pending, scalar_next_dirty_.data() + first,
+                    std::min<std::size_t>(8, scalar_next_dirty_.size() - first));
+        while (pending) {
+            const auto shift = std::countr_zero(pending) & ~7u;
+            const auto group = first + shift / 8;
+            const auto dirty = static_cast<std::uint8_t>(pending >> shift);
+            const auto& desc = groups[group];
+            std::memcpy(current + desc.offset, next + desc.offset, desc.size);
+            if constexpr (WOLVRIX_GRHSIM_PERF) perf_.touchedScalarStateCount += std::popcount(dirty & desc.scalar_lanes);
+)CPP";
+    if (scalarCommitActivationCount_) {
+        body << R"CPP(            for (auto i = desc.activation; i < groups[group + 1].activation; ++i) {
+                const auto target = activation_targets[i];
+                const auto mask = activation_masks[i] & -static_cast<std::uint64_t>((dirty & (target & 255u)) != 0);
+                auto* word = active + (target >> 8);
+                std::uint64_t bits = 0;
+                std::memcpy(&bits, word, active_word_bytes);
+                bits |= mask;
+                std::memcpy(word, &bits, active_word_bytes);
+            }
+)CPP";
+    }
+    body << R"CPP(            scalar_next_dirty_[group] = 0;
+            pending &= ~(UINT64_C(255) << shift);
+        }
+    })CPP";
+    std::istringstream bodyLines(std::move(body).str());
+    for (std::string line; std::getline(bodyLines, line);) {
+        if (line.empty()) continue;
+        if (line.starts_with("    ")) line.erase(0, 4);
+        commit.body.push_back(Code::line(std::move(line)));
+    }
+    addFunction(std::move(commit));
+    code.push_back(Code::line("p_commit_scalars();"));
 }
 
 void CpuStEmitContext::buildNextCommit() {
@@ -4760,9 +4896,18 @@ std::string CpuStEmitContext::commitStats() const {
                                   << ",\n  \"grouped_array_next_states\": " << smallNextArrays_.size();
     if (bitmapNextArrayRows_) out << ",\n  \"bitmap_next_array_states\": " << bitmapNextArrays_.size()
                                   << ",\n  \"constant_array_row_marks\": " << constantArrayRowMarks_;
-    if (groupScalarNext_) out << ",\n  \"scalar_next_groups\": " << scalarNextGroups_.size()
+    if (singleClock_) out << ",\n  \"scalar_next_groups\": " << scalarNextGroups_.size()
                              << ",\n  \"grouped_scalar_next_states\": "
-                             << scalarNextSlots_.size() - smallNextArrays_.size() - bitmapNextArrays_.size();
+                             << scalarNextSlots_.size() - smallNextArrays_.size() - bitmapNextArrays_.size()
+                             << ",\n  \"scalar_commit_table_groups\": " << scalarCommitGroupCount_
+                             << ",\n  \"generated_array_commit_groups\": " << generatedArrayCommitGroupCount_
+                             << ",\n  \"scalar_commit_group_table_bytes\": "
+                             << (scalarCommitGroupCount_ ? (scalarNextGroups_.size() + 1) *
+                                     (wideScalarCommitOffsets_ ? 24 : 16) : 0)
+                             << ",\n  \"scalar_commit_activation_entries\": " << scalarCommitActivationCount_
+                             << ",\n  \"scalar_commit_activation_mask_bytes\": " << scalarCommitActivationCount_ * 8
+                             << ",\n  \"scalar_commit_activation_target_bytes\": "
+                             << scalarCommitActivationCount_ * scalarCommitTargetBytes_;
     if (!sparseCommitWords_.empty()) {
         out << ",\n  \"sparse_commit_words\": [";
         for (std::size_t i = 0; i < emittedSparseCommitWords_.size(); ++i) {
@@ -4904,6 +5049,7 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     header.exceptions(std::ios::badbit | std::ios::failbit);
     header << "#pragma once\n#include <algorithm>\n#include <array>\n#include <chrono>\n#include <cctype>\n#include <cstdint>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <functional>\n#include <initializer_list>\n#include <iostream>\n#include <map>\n#include <span>\n#include <sstream>\n#include <stdexcept>\n#include <string>\n#include <string_view>\n#include <vector>\n";
     header << "#include <bit>\n#include <utility>\n";
+    if (scalarCommitGroupCount_) header << "#include <cstddef>\n";
     if (waveform_) header << "#include \"fstapi.h\"\n";
     header << "#if !defined(__clang__) || !defined(__BITINT_MAXWIDTH__)\n#error \"grhsim CPU requires clang with unsigned _BitInt support\"\n#endif\n"
         << "#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n#error \"grhsim CPU requires little-endian word storage\"\n#endif\n"
@@ -4922,7 +5068,8 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     if (rowNextStates_.size() != bitmapNextArrays_.size()) memberNames.insert("PendingArrayRows");
     if (!bitmapNextArrays_.empty()) memberNames.insert("PendingArrayBitmap");
     if (!scalarNextGroups_.empty())
-        memberNames.insert({"scalar_next_dirty_", "scalar_next_word_pending", "activate_next_word"});
+        memberNames.insert("scalar_next_dirty_");
+    if (generatedArrayCommitGroupCount_) memberNames.insert("scalar_next_word_pending");
     if (!startupResetWrites_.empty()) memberNames.insert("first_step_");
     const auto activeWords = (computeOwners_.size() + 7) / 8;
     const bool emitsPendingWord = (!inlineSupernodes_ && activeWords >= 8) || guardedInlineComputeWordCount_ != 0;
@@ -5060,17 +5207,12 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
                << "    bool compute_interrupted_ = false;\n"
                << "    std::array<std::uint8_t," << activeWords << "> next_active_bits{};\n";
     if (!scalarNextGroups_.empty())
-        header << "    std::array<std::uint8_t," << scalarNextGroups_.size() << "> scalar_next_dirty_{};\n"
-            << "    bool scalar_next_word_pending(std::size_t first) const noexcept {\n"
+        header << "    std::array<std::uint8_t," << scalarNextGroups_.size() << "> scalar_next_dirty_{};\n";
+    if (generatedArrayCommitGroupCount_)
+        header << "    bool scalar_next_word_pending(std::size_t first) const noexcept {\n"
             << "        std::uint64_t pending;\n"
             << "        std::memcpy(&pending, scalar_next_dirty_.data() + first, sizeof(pending));\n"
             << "        return pending != 0;\n"
-            << "    }\n"
-            << "    template<class T> void activate_next_word(std::size_t first, T mask) noexcept {\n"
-            << "        T pending;\n"
-            << "        std::memcpy(&pending, next_active_bits.data() + first, sizeof(pending));\n"
-            << "        pending |= mask;\n"
-            << "        std::memcpy(next_active_bits.data() + first, &pending, sizeof(pending));\n"
             << "    }\n";
     // Both scalar operands are already available under the consumer's guard.
     // Passing them by value avoids conditional loads in numeric mux chains.
@@ -5083,6 +5225,7 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
         std::string().swap(layout.declaration);
         header << "    " << store << "Type " << store << "{};\n";
     }
+    if (scalarCommitGroupCount_) writeScalarCommitLayoutAssertions(header);
     header << "    std::array<std::uint8_t," << activeWords << "> compute_partition_pending_bits{};\n";
     if (emitsPendingWord)
         header << "    bool compute_pending_word(std::size_t first) const noexcept {\n"

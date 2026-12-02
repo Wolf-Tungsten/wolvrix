@@ -75,6 +75,9 @@ bool partLocalSpill(const Local& local) {
     return numericSpillType(type);
 }
 
+std::string valueStruct(std::string_view name, const std::vector<Local>& fields,
+                        bool explicitValueInitializers);
+
 // Comments may contain original HDL identifiers and source locations. Keep
 // them on one physical line and outside placeholder substitution/preprocessing.
 std::string sanitizeComment(std::string_view text) {
@@ -190,6 +193,102 @@ void operationReferences(const std::vector<Code>& body, std::set<std::string>& r
         operationReferences(statement.alternative, result);
     }
 }
+
+void foldAdjacentAssignments(std::vector<Code>& body,
+                             const std::map<std::string, std::size_t, std::less<>>& uses) {
+    constexpr std::size_t maxExpressionBytes = 1024;
+    std::size_t retained = 0;
+    for (auto& statement : body) {
+        foldAdjacentAssignments(statement.body, uses);
+        foldAdjacentAssignments(statement.alternative, uses);
+        while (retained != 0) {
+            auto& producer = body[retained - 1];
+            if (!producer.foldableAssignment || statement.scope) break;
+            const auto equal = producer.text.find(" = ");
+            const auto lhs = std::string_view(producer.text).substr(0, equal);
+            const auto used = uses.find(lhs);
+            // Count the defining occurrence and the sole use across the entire
+            // SuperNode. Only substitute into the immediately following line.
+            if (used == uses.end() || used->second != 2) break;
+            const auto pos = statement.text.find(lhs);
+            if (pos == std::string::npos || statement.text.size() + producer.text.size() > maxExpressionBytes) break;
+            const auto rhs = producer.text.substr(equal + 3, producer.text.size() - equal - 4);
+            statement.text.replace(pos, lhs.size(), "(" + rhs + ")");
+            if (!producer.sourceOperation.empty())
+                statement.sourceOperations.push_back(std::move(producer.sourceOperation));
+            statement.sourceOperations.insert(statement.sourceOperations.end(),
+                std::make_move_iterator(producer.sourceOperations.begin()),
+                std::make_move_iterator(producer.sourceOperations.end()));
+            --retained;
+        }
+        if (&body[retained] != &statement) body[retained] = std::move(statement);
+        ++retained;
+    }
+    body.resize(retained);
+}
+
+void omitUnneededInitializers(Function& source) {
+    LocalIndex indices;
+    for (std::size_t i = 0; i < source.locals.size(); ++i) indices.emplace(source.locals[i].name, i);
+    std::vector<bool> defined(source.locals.size()), readBeforeWrite(source.locals.size());
+    std::vector<std::size_t> definitions;
+    const auto define = [&](std::size_t index) {
+        if (defined[index]) return;
+        defined[index] = true;
+        definitions.push_back(index);
+    };
+    const auto read = [&](std::string_view text) {
+        placeholders(text, [&](std::string_view name, std::size_t, std::size_t) {
+            const auto found = indices.find(name);
+            if (found == indices.end()) return false;
+            if (!defined[found->second]) readBeforeWrite[found->second] = true;
+            return true;
+        });
+    };
+    const auto walk = [&](auto&& self, const std::vector<Code>& body) -> void {
+        for (const auto& statement : body) {
+            const std::string_view text = statement.text;
+            if (!statement.scope && text.starts_with('@')) {
+                const auto tokenEnd = text.find('@', 1);
+                if (tokenEnd != std::string_view::npos && text.substr(tokenEnd + 1).starts_with(" = ")) {
+                    if (const auto found = indices.find(text.substr(1, tokenEnd - 1)); found != indices.end()) {
+                        read(text.substr(tokenEnd + 4));
+                        define(found->second);
+                        continue;
+                    }
+                }
+            }
+            read(text);
+            if (!statement.scope) continue;
+            const auto before = definitions.size();
+            self(self, statement.body);
+            read(statement.suffix);
+            if (text.empty()) continue;
+            const bool joinsBothArms = text.starts_with("if (") && !statement.alternative.empty();
+            std::vector<std::size_t> firstArm;
+            if (joinsBothArms)
+                firstArm.assign(definitions.begin() + before, definitions.end());
+            while (definitions.size() > before) {
+                defined[definitions.back()] = false;
+                definitions.pop_back();
+            }
+            self(self, statement.alternative);
+            if (joinsBothArms) {
+                std::erase_if(firstArm, [&](auto index) { return !defined[index]; });
+                while (definitions.size() > before) {
+                    defined[definitions.back()] = false;
+                    definitions.pop_back();
+                }
+                for (const auto index : firstArm) define(index);
+            }
+        }
+    };
+    walk(walk, source.body);
+    for (std::size_t i = 0; i < source.locals.size(); ++i) {
+        auto& local = source.locals[i];
+        if (!readBeforeWrite[i] && partLocalSpill(local)) local.initializer.clear();
+    }
+}
 void controlReferences(const std::vector<Code>& body, bool helper, bool returnsValue,
                        bool returnControl, std::set<std::string>& result) {
     for (const auto& statement : body) {
@@ -211,6 +310,29 @@ void controlReferences(const std::vector<Code>& body, bool helper, bool returnsV
 
 WrittenFunctions writeFunction(Function source, std::string_view className, std::size_t maxLines) {
     if (maxLines < 8) throw std::invalid_argument("max-function-lines must be at least 8 (function/frame/call scaffolding)");
+    if (source.budgetByStatements) {
+        std::map<std::string, std::size_t, std::less<>> uses;
+        for (const auto& local : source.locals) uses.emplace("@" + local.name + "@", 0);
+        const auto count = [&](auto&& self, const std::vector<Code>& body) -> void {
+            const auto countText = [&](std::string_view text) {
+                placeholders(text, [&](std::string_view, std::size_t begin, std::size_t end) {
+                    const auto use = uses.find(text.substr(begin, end - begin));
+                    if (use == uses.end()) return false;
+                    ++use->second;
+                    return true;
+                });
+            };
+            for (const auto& statement : body) {
+                countText(statement.text);
+                countText(statement.suffix);
+                self(self, statement.body);
+                self(self, statement.alternative);
+            }
+        };
+        count(count, source.body);
+        foldAdjacentAssignments(source.body, uses);
+    }
+    if (source.omitProvenLocalInit && source.zeroInitializeLocals) omitUnneededInitializers(source);
     const bool returnsValue = source.result != "void" && !source.result.empty();
     bool returnControl = false;
     struct Part {
@@ -281,7 +403,7 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
         if (index == 0 && !shared.empty()) ++lines;
         if (index == 0) lines += sharedParameters.size();
         if (!localFrameRefs[index].empty()) ++lines;
-        for (const auto& name : refs[index])
+        if (!source.budgetByStatements) for (const auto& name : refs[index])
             if (!shared.contains(name) && !localFrameRefs[index].contains(name) &&
                 !source.locals[localIndex.at(name)].parameter) ++lines;
         for (const auto& statement : parts[index].body) lines += statementLines(statementLines, statement, index != 0);
@@ -334,7 +456,7 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
                 std::set<std::string> used;
                 references(scope, localIndex, used);
                 std::size_t lines = 3 + statementLines(statementLines, scope, index != 0);
-                for (const auto& name : used)
+                if (!source.budgetByStatements) for (const auto& name : used)
                     if (!shared.contains(name) && !source.locals[localIndex.at(name)].parameter) ++lines;
                 if (lines <= maxLines) continue;
                 const bool terminal = hasTerminal(scope);
@@ -371,7 +493,7 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
             }
             // Reserve scaffolding and declarations; small batches also split the
             // dispatcher tree on subsequent iterations, including the public root.
-            const std::size_t target = std::max<std::size_t>(1, (maxLines - 4) / 2);
+            const std::size_t target = std::max<std::size_t>(1, (maxLines - 4) / (source.budgetByStatements ? 1 : 2));
             std::vector<Code> replacement;
             std::vector<Part> additions;
             for (std::size_t begin = 0; begin < body.size();) {
@@ -415,7 +537,7 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
         std::vector<Local> fields;
         for (const auto& local : source.locals) if (shared.contains(local.name))
             fields.push_back(local);
-        result.frameDeclaration = writeValueStruct(frameType, fields);
+        result.frameDeclaration = valueStruct(frameType, fields, source.omitProvenLocalInit && source.zeroInitializeLocals);
     }
     std::vector<std::string> localInstances(parts.size());
     for (std::size_t i = 0; i < parts.size(); ++i) if (!localFrameRefs[i].empty()) {
@@ -427,7 +549,7 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
         fields.reserve(indices.size());
         for (const auto index : indices) fields.push_back(source.locals[index]);
         const auto type = "localFrame_" + parts[i].name;
-        result.frameDeclaration += writeValueStruct(type, fields);
+        result.frameDeclaration += valueStruct(type, fields, source.omitProvenLocalInit && source.zeroInitializeLocals);
         auto& instance = localInstances[i];
         instance = "localFrame";
         while (localIndex.contains(instance)) instance += '_';
@@ -466,9 +588,9 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
         function.definition = (i == 0 ? source.result : "void") + " " + std::string(className) + "::" +
             part.name + "(" + parameters + ")" + (source.isConst ? " const" : "") + "\n{\n";
         if (i == 0 && hasFrame) function.definition += "    " + frameType + " chunkFrame" +
-            (source.zeroInitializeLocals || returnControl ? "{}" : "") + ";\n";
+            (!source.omitProvenLocalInit && (source.zeroInitializeLocals || returnControl) ? "{}" : "") + ";\n";
         if (!localFrameRefs[i].empty()) function.definition += "    localFrame_" + part.name + " " +
-            localInstances[i] + (source.zeroInitializeLocals ? "{}" : "") + ";\n";
+            localInstances[i] + (source.zeroInitializeLocals && !source.omitProvenLocalInit ? "{}" : "") + ";\n";
         Replacements names;
         for (const auto index : sharedParameters) if (i == 0) {
             const auto& local = source.locals[index];
@@ -504,7 +626,8 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
         refs[i].clear();
         function.definition += "}\n";
         function.lines = std::count(function.definition.begin(), function.definition.end(), '\n');
-        if (function.lines > maxLines) throw std::logic_error("Generated function line accounting failed: " + part.name);
+        if (!source.budgetByStatements && function.lines > maxLines)
+            throw std::logic_error("Generated function line accounting failed: " + part.name);
         if (!source.comment.empty()) {
             const auto comment = sanitizeComment((i == 0 ? std::string{} : "Extracted chunk of " + source.name + ". ") +
                                                  source.comment);
@@ -518,16 +641,23 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
     return result;
 }
 
-std::string writeValueStruct(std::string_view name, const std::vector<Local>& fields) {
+namespace {
+std::string valueStruct(std::string_view name, const std::vector<Local>& fields,
+                        bool explicitValueInitializers) {
     std::string result = "    struct " + std::string(name) + " {\n";
     // Keep {} as value-initialization instead of expanding one aggregate
     // initializer per scalar field in every containing class/frame.
     result += "        " + std::string(name) + "() = default;\n";
     for (const auto& field : fields)
         result += "        " + field.type + " " + field.name +
-            (field.initializer == "{}" ? "" : field.initializer) +
+            (field.initializer == "{}" && !explicitValueInitializers ? "" : field.initializer) +
             ";" + inlineComment(field.comment) + "\n";
     return result + "    };\n";
+}
+}
+
+std::string writeValueStruct(std::string_view name, const std::vector<Local>& fields) {
+    return valueStruct(name, fields, false);
 }
 
 ValueStructLayout writeDirectValueLayout(std::string_view name, const std::vector<Local>& fields) {

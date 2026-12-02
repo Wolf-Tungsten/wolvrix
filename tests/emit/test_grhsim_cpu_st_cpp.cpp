@@ -530,6 +530,24 @@ void testChunkWriter() {
             assignedWritten.frameDeclaration.find("sum = 0;") != std::string::npos,
             "Assigned locals still cleared the frame or lost an explicit initializer");
 
+    Function proven{"proven"};
+    proven.budgetByStatements = true;
+    proven.omitProvenLocalInit = true;
+    proven.locals = {{"std::uint64_t", "bothArms"}, {"std::uint64_t", "oneArm"},
+                     {"std::uint64_t", "readFirst"}};
+    proven.body.push_back(Code::conditional("condition", {
+        Code::line("@bothArms@ = 1;"), Code::line("@oneArm@ = 2;")
+    }, {Code::line("@bothArms@ = 3;")}));
+    proven.body.push_back(Code::line("@readFirst@ = @readFirst@ + 1;"));
+    for (unsigned i = 0; i < 20; ++i)
+        proven.body.push_back(Code::line("result = @bothArms@ + @oneArm@ + @readFirst@;"));
+    const auto provenWritten = writeFunction(std::move(proven), "ChunkTest", 16);
+    require(provenWritten.frameDeclaration.find("bothArms;") != std::string::npos &&
+            provenWritten.frameDeclaration.find("oneArm{};") != std::string::npos &&
+            provenWritten.frameDeclaration.find("readFirst{};") != std::string::npos &&
+            provenWritten.functions.front().definition.find("chunkFrame_proven chunkFrame;") != std::string::npos,
+            "Frame initialization must follow assignments across both branches and retain potential initial reads");
+
     Function dispatch{"dispatch"};
     for (unsigned i = 0; i < 2048; ++i) {
         const auto ordinal = std::to_string(i);
@@ -1804,6 +1822,117 @@ for (unsigned epoch = 0; epoch < 3; ++epoch) {
     for (const auto budget : {16, 1024}) manualCase(fixture, "dpi-trigger-b" + std::to_string(budget), budget, support, body);
 }
 
+void testSingleClockCompactComputeDispatch() {
+    namespace grh = wolvrix::lib::dialect::grh::op;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    graph.setMetadata("firrtl.version", std::string("3.2.0"));
+    const auto clock = fixture.input("clock"), enable = fixture.input("enable");
+    fixture.input("reset");
+    const auto data = fixture.input("data", 8);
+    const auto idleEnable = fixture.input("idle_enable");
+    const auto first = fixture.compute(grh::bitNot, Fixture::type(8), {data});
+    const auto second = fixture.compute(grh::bitNot, Fixture::type(8), {first});
+    std::vector values{first, second};
+    std::vector<::wolvrix::lib::core::OperationId> idleWriters;
+    for (std::size_t i = 2; i < 192; ++i) {
+        const auto input = fixture.input("idle_" + std::to_string(i), 8);
+        const auto value = fixture.compute(grh::bitNot, Fixture::type(8), {input});
+        const auto state = fixture.state("idle_state_" + std::to_string(i), 8);
+        const auto writer = fixture.write(grh::registerWritePort, state, {idleEnable, value, clock});
+        graph.setAttr(writer, "firrtl.clockOperand", int64_t{2});
+        values.push_back(value);
+        idleWriters.push_back(writer);
+    }
+    const auto last = fixture.compute(grh::bitNot, Fixture::type(8), {second});
+    values.push_back(last);
+    // Exercise forward activations across bytes in one pending word, then
+    // across a batch boundary into the final partial byte.
+    std::swap(values[1], values[8]);
+    const auto state = fixture.state("saved", 8);
+    const auto write = fixture.write(grh::registerWritePort, state, {enable, last, clock});
+    graph.setAttr(write, "firrtl.clockOperand", int64_t(2));
+    graph.bindOutputPort("result", fixture.read(state));
+    run(fixture.design, "event-exemption", fixture.session);
+    fixture.convert();
+    run(fixture.design, "event-free-activity-partition", fixture.session);
+    std::vector<std::string> order;
+    for (const auto value : values) {
+        order.push_back("compact_batch_" + std::to_string(order.size()));
+        graph.setAttr(graph.valueDef(value), sim::kPartition, Owner{"compute", order.back(), "node"});
+    }
+    for (std::size_t i = 0; i < idleWriters.size(); ++i)
+        graph.setAttr(idleWriters[i], sim::kPartition, Owner{"compute", order[i + 2 == 8 ? 1 : i + 2], "writer"});
+    for (const auto op : graph.operations()) {
+        const auto path = owner(graph, op);
+        if (path.empty() || path.front() != "compute" ||
+            std::find(order.begin(), order.end(), path[1]) != order.end())
+            continue;
+        graph.setAttr(op, sim::kPartition, Owner{"compute", order.back(), "node"});
+    }
+    setTestComputeOrder(fixture, std::move(order));
+    const std::string label = "single-clock-compact-compute-dispatch";
+    const std::string support = "#include <fstream>\n";
+    const std::string body = R"CPP(
+assert(setenv("WOLVRIX_GRHSIM_COMPUTE_PROFILE", "compute-activity.tsv", 1) == 0);
+model.init();
+model.set_runtime_profile_enabled(true);
+model.enable = true;
+model.step();
+assert(model.result == 255);
+model.step();
+const auto before = model.perf_counters();
+model.data = 17;
+model.step();
+const auto after = model.perf_counters();
+assert(model.result == 238);
+assert(after.computeBatchExecCount - before.computeBatchExecCount == 3);
+model.step();
+assert(model.perf_counters().computeBatchExecCount == after.computeBatchExecCount);
+model.dump_runtime_profile();
+std::ifstream activity("compute-activity.tsv");
+std::string line;
+assert(std::getline(activity, line) &&
+       line == "compute_pass\tnonzero_bytes\tset_bits_1\tset_bits_2\tset_bits_3\tset_bits_4\tset_bits_5\tset_bits_6\tset_bits_7\tset_bits_8");
+assert(std::getline(activity, line) && std::getline(activity, line));
+assert(std::getline(activity, line) && line == "3\t3\t3\t0\t0\t0\t0\t0\t0\t0");
+assert(std::getline(activity, line) && line == "4\t0\t0\t0\t0\t0\t0\t0\t0\t0");
+assert(!std::getline(activity, line));
+)CPP";
+    const std::map<std::string, std::string> baseline{{"inline-supernodes", "off"},
+        {"compact-compute-dispatch", "on"}, {"max-tu-bytes", "1048576"}};
+    manualCase(fixture.design, fixture.session, label, 1024, support, body, false, baseline, true);
+    const auto model = artifact(label) / "model";
+    const auto stats = readFile(model / "activation-stats.json");
+    require(stats.find("\"guarded_compute_batches\": 2") != std::string::npos &&
+            stats.find("\"colocated_compute_batches\": 2") != std::string::npos,
+            "Both the full Compute batch and its tail need a guard and colocated code");
+    const auto cpp = generatedCpp(model);
+    require(cpp.find("void GrhSIM_top::sn_0(") == std::string::npos &&
+            cpp.find("void GrhSIM_top::sn_100(") != std::string::npos &&
+            cpp.find("if (compute_partition_pending_bits[24])") != std::string::npos,
+            "Compact Compute needs short inlining, a bounded batch, and a safe tail guard");
+
+    for (const auto threshold : {0, 24}) {
+        const auto sparseLabel = label + "-word-inline-" + std::to_string(threshold);
+        auto attributes = baseline;
+        attributes.emplace("sparse-compute-words", "on");
+        attributes.emplace("compute-inline-max-lines", std::to_string(threshold));
+        manualCase(fixture.design, fixture.session, sparseLabel, 1024, support, body, false, attributes, true);
+        const auto sparseModel = artifact(sparseLabel) / "model";
+        const auto sparseStats = readFile(sparseModel / "activation-stats.json");
+        require(sparseStats.find("\"sparse_compute_words\": 3") != std::string::npos,
+                "Complete safe words must use sparse switch dispatch");
+        const auto sparseCpp = generatedCpp(sparseModel);
+        require(sparseCpp.find("case 63:") != std::string::npos &&
+                sparseCpp.find("take_compute_pending_word(24)") == std::string::npos &&
+                sparseCpp.find("std::countr_zero(") != std::string::npos,
+                "Sparse dispatch needs a complete word switch and a safe partial byte");
+        require((sparseCpp.find("void GrhSIM_top::sn_0(") == std::string::npos) == (threshold != 0),
+                "The short-node threshold must apply inside a sparse word");
+    }
+}
+
 void testSingleClockNext() {
     namespace stateOps = ::wolvrix::lib::dialect::grh;
     namespace grh = ::wolvrix::lib::dialect::grh::op;
@@ -1971,6 +2100,11 @@ assert(model.resettable_out == 23);
     manualCase(fixture.design, fixture.session, "single-clock-next", 16, support, body, false, {}, true);
     manualCase(fixture.design, fixture.session, "single-clock-next-no-inline", 64, support, body, false,
                {{"inline-supernodes", "off"}}, true);
+    manualCase(fixture.design, fixture.session, "single-clock-next-grouped", 64, support, body, false,
+               {{"inline-supernodes", "off"}, {"group-scalar-next", "on"}}, true);
+    const auto grouped = generatedCpp(artifact("single-clock-next-grouped") / "model");
+    require(grouped.find("scalar_next_dirty_") != std::string::npos,
+            "Grouped single-clock writes must track their dirty lanes");
     const auto generated = generatedCpp(artifact("single-clock-next") / "model");
     require(generated.find("previous_clock") == std::string::npos,
             "Single-clock model retained clock history");
@@ -1989,6 +2123,86 @@ assert(model.resettable_out == 23);
                 "Single-clock step must call each phase in order exactly once");
         position = next + 1;
     }
+}
+
+void testSingleClockGroupedNextFanout() {
+    namespace grh = ::wolvrix::lib::dialect::grh::op;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    graph.setMetadata("firrtl.version", std::string("3.2.0"));
+    const auto clock = fixture.input("clock");
+    fixture.input("reset");
+    const auto enable = fixture.input("enable");
+    const auto first = fixture.input("first", 8), second = fixture.input("second", 8);
+    const auto q = fixture.state("first_state", 8), r = fixture.state("second_state", 8);
+    const auto writeQ = fixture.write(grh::registerWritePort, q, {enable, first, clock});
+    const auto writeR = fixture.write(grh::registerWritePort, r, {enable, second, clock});
+    for (const auto writer : {writeQ, writeR})
+        graph.setAttr(writer, "firrtl.clockOperand", int64_t{2});
+    const auto oldQ = fixture.read(q), oldR = fixture.read(r);
+    graph.bindOutputPort("first_current", fixture.read(q));
+    graph.bindOutputPort("second_current", fixture.read(r));
+    const auto adderInput = fixture.input("adder_input", 8);
+    const auto captureEnable = fixture.input("capture_enable");
+    std::vector<::wolvrix::lib::core::OperationId> captureWriters;
+    for (unsigned i = 0; i < 80; ++i) {
+        const auto operand = i == 64 || i == 72 ? oldQ : i == 79 ? oldR : adderInput;
+        const auto increment = fixture.input("increment_" + std::to_string(i), 8);
+        const auto output = fixture.compute(grh::add, Fixture::type(8), {operand, increment});
+        const auto captured = fixture.state("captured_" + std::to_string(i), 8);
+        const auto writer = fixture.write(grh::registerWritePort, captured, {captureEnable, output, clock});
+        graph.setAttr(writer, "firrtl.clockOperand", int64_t{2});
+        captureWriters.push_back(writer);
+    }
+    run(fixture.design, "event-exemption", fixture.session);
+    fixture.convert();
+    run(fixture.design, "event-free-activity-partition", fixture.session);
+
+    // Isolate the three readers in bytes 8, 9, and 10 of the activation
+    // bitmap, with the last byte partial. The first two subscribe to q.
+    std::vector<std::string> order{"write"};
+    for (const auto op : graph.operations()) {
+        const auto partition = owner(graph, op);
+        if (partition.size() != 3 || partition.front() != "compute") continue;
+        graph.setAttr(op, sim::kPartition, Owner{"compute", order.front(), partition.back()});
+    }
+    for (std::size_t i = 0; i < captureWriters.size(); ++i) {
+        order.push_back("read_" + std::to_string(i));
+        const auto writer = captureWriters[i];
+        const auto sum = graph.valueDef(graph.opOperands(writer).back());
+        graph.setAttr(sum, sim::kPartition, Owner{"compute", order.back(), "node"});
+        graph.setAttr(writer, sim::kPartition, Owner{"compute", order.back(), "node"});
+    }
+    setTestComputeOrder(fixture, std::move(order));
+    const std::string body = R"CPP(
+model.init();
+model.enable = true;
+model.step();
+assert(model.first_current == 0 && model.second_current == 0);
+const auto before = model.perf_counters();
+model.second = 23;
+model.step();
+const auto afterWrite = model.perf_counters();
+assert(afterWrite.touchedScalarStateCount == before.touchedScalarStateCount + 1);
+assert(model.first_current == 0 && model.second_current == 23);
+model.step();
+assert(model.perf_counters().computeBatchExecCount == afterWrite.computeBatchExecCount + 1);
+model.first = 11;
+model.step();
+const auto afterSecondWrite = model.perf_counters();
+assert(afterSecondWrite.touchedScalarStateCount == afterWrite.touchedScalarStateCount + 1);
+assert(model.first_current == 11 && model.second_current == 23);
+model.step();
+assert(model.perf_counters().computeBatchExecCount == afterSecondWrite.computeBatchExecCount + 2);
+)CPP";
+    const std::string label = "single-clock-grouped-next-fanout";
+    manualCase(fixture.design, fixture.session, label, 64, "", body, false,
+               {{"inline-supernodes", "off"}, {"group-scalar-next", "on"}}, true);
+    const auto generated = generatedCpp(artifact(label) / "model");
+    require(generated.find("activate_next_word(8, static_cast<std::uint16_t>") != std::string::npos,
+            "Grouped writer failed to combine adjacent activation bytes");
+    require(generated.find("copy_next_") == std::string::npos,
+            "Grouped scalar state retained a per-state copy function");
 }
 
 void testSingleClockChangeDrivenTasks() {
@@ -2072,14 +2286,53 @@ void testSingleClockNextAfterDpiException() {
     const auto captureEnable = fixture.input("capture_enable");
     const auto interrupt = fixture.input("interrupt");
     const auto data = fixture.input("data", 8);
+    const auto select = fixture.input("select_array");
+    const auto addr = fixture.input("address", 10);
     const auto state = fixture.state("staged", 8);
     const auto captured = fixture.state("captured", 8);
+    const auto table = fixture.state("staged_table", 8192, {512, 2});
+    const auto direct = fixture.state("direct_table", 64, {8});
+    const auto capturedTable = fixture.state("captured_table", 8);
+    const auto capturedDirect = fixture.state("captured_direct", 8);
+    const auto lastCell = fixture.constant(1, "1'b1");
+    const auto firstCell = fixture.constant(1, "1'b0");
     const auto current = fixture.read(state);
     const auto write = fixture.write(grh::registerWritePort, state, {writeEnable, data, clock});
     const auto capture = fixture.write(grh::registerWritePort, captured, {captureEnable, current, clock});
     for (const auto op : {write, capture}) graph.setAttr(op, "firrtl.clockOperand", int64_t{2});
+    const auto writeCell = fixture.write(grh::registerWriteArrayPort, table,
+                                         {writeEnable, addr, lastCell, data, clock});
+    const auto writeMasked = fixture.write(grh::registerWriteArrayMaskPort, table,
+        {writeEnable, addr, firstCell, data, fixture.constant(8, "8'h0f"), clock});
+    const auto row6 = fixture.constant(9, "9'd6");
+    const auto writeFixedRow = fixture.write(grh::registerWriteArrayPort, table,
+        {writeEnable, row6, lastCell, data, clock});
+    const auto directEnable = fixture.input("direct_enable");
+    const auto directWrite = fixture.write(grh::registerWriteArrayPort, direct, {directEnable, addr, data, clock});
+    const auto row4 = fixture.constant(9, "9'd4");
+    const auto tableRead = fixture.read(table, {row4, lastCell});
+    const auto directRead = fixture.read(direct, {row4});
+    const auto captureTable = fixture.write(grh::registerWritePort, capturedTable,
+        {captureEnable, tableRead, clock});
+    const auto captureDirect = fixture.write(grh::registerWritePort, capturedDirect,
+        {captureEnable, directRead, clock});
+    for (const auto op : {writeCell, writeMasked, writeFixedRow, directWrite, captureTable, captureDirect})
+        graph.setAttr(op, "firrtl.clockOperand", int64_t(graph.opOperands(op).size() - 1));
     graph.bindOutputPort("published", fixture.read(state));
     graph.bindOutputPort("snapshot", fixture.read(captured));
+    graph.bindOutputPort("array_cell", fixture.read(table, {addr, lastCell}));
+    graph.bindOutputPort("masked_cell", fixture.read(table, {addr, firstCell}));
+    graph.bindOutputPort("fixed_row", fixture.read(table, {row6, lastCell}));
+    graph.bindOutputPort("early_row", tableRead);
+    graph.bindOutputPort("direct_row", directRead);
+    graph.bindOutputPort("latched_table", fixture.read(capturedTable));
+    graph.bindOutputPort("latched_direct", fixture.read(capturedDirect));
+    const auto arrayType = Fixture::type(24, {24});
+    const auto leftArray = graph.createValue(graph.internSymbol("left_array"), arrayType);
+    const auto rightArray = graph.createValue(graph.internSymbol("right_array"), arrayType);
+    graph.bindInputPort("left_array", leftArray);
+    graph.bindInputPort("right_array", rightArray);
+    graph.bindOutputPort("selected", fixture.compute(grh::mux, arrayType, {select, leftArray, rightArray}));
 
     constexpr auto callback = "interrupt_single_clock_compute";
     const auto imported = graph.createOperation(grh::dpicImport, graph.internSymbol(callback));
@@ -2097,16 +2350,22 @@ void testSingleClockNextAfterDpiException() {
     run(fixture.design, "event-exemption", fixture.session);
     fixture.convert();
     run(fixture.design, "event-free-activity-partition", fixture.session);
-    // Ensure the callback interrupts Compute between the writer and reader.
+    // The table reads precede the writer, but its writes must remain staged
+    // because the later callback can interrupt Compute before Commit.
     for (const auto op : graph.operations()) {
         const auto path = owner(graph, op);
         if (path.empty() || path.front() != "compute") continue;
         const auto* partition = "capture";
-        if (op == write || graph.opKind(op) == grh::constant) partition = "write";
+        if (op == write || op == writeCell || op == writeMasked || op == writeFixedRow)
+            partition = "write";
         else if (op == dpi) partition = "callback";
+        else if (op == directWrite) partition = "direct_write";
+        else if (op == captureTable || op == captureDirect || op == graph.valueDef(tableRead) ||
+                 op == graph.valueDef(directRead) || graph.opKind(op) == grh::constant)
+            partition = "table_read";
         graph.setAttr(op, sim::kPartition, Owner{"compute", partition, "node"});
     }
-    setTestComputeOrder(fixture, {"write", "callback", "capture"});
+    setTestComputeOrder(fixture, {"table_read", "write", "callback", "direct_write", "capture"});
 
     const std::string support = R"CPP(
 struct CallbackError {};
@@ -2115,18 +2374,26 @@ extern "C" void interrupt_single_clock_compute() { throw CallbackError{}; }
     const std::string body = R"CPP(
 model.init();
 model.capture_enable = true;
+model.left_array[0] = true;
+model.right_array[23] = true;
 model.step();
 assert(model.published == 0 && model.snapshot == 0);
+assert(!model.selected[0] && model.selected[23]);
+model.select_array = true;
 
 model.write_enable = true;
 model.interrupt = true;
 for (unsigned value : {17u, 23u, 91u}) {
     model.data = value;
+    model.address = value == 17 ? 4 : 5;
     try {
         model.step();
         assert(false);
     } catch (const CallbackError&) {
         assert(model.published == 0 && model.snapshot == 0);
+        assert(model.array_cell == 0 && model.masked_cell == 0 && model.early_row == 0);
+        assert(model.fixed_row == 0);
+        assert(model.direct_row == 0 && model.latched_table == 0 && model.latched_direct == 0);
     }
 }
 
@@ -2134,11 +2401,77 @@ model.write_enable = false;
 model.interrupt = false;
 model.step();
 assert(model.published == 91 && model.snapshot == 0);
+assert(model.array_cell == 91 && model.masked_cell == 11 && model.early_row == 17);
+assert(model.fixed_row == 91);
+assert(model.selected[0] && !model.selected[23]);
 model.step();
 assert(model.published == 91 && model.snapshot == 91);
+assert(model.latched_table == 17);
+
+model.address = 513;
+model.write_enable = true;
+model.data = 99;
+model.step();
+assert(model.array_cell == 0 && model.masked_cell == 0 && model.early_row == 17);
+assert(model.fixed_row == 99);
+model.address = 5;
+model.write_enable = false;
+model.step();
+assert(model.array_cell == 91 && model.masked_cell == 11);
+
+// On the resumed Compute, a writer after the callback publishes a new
+// activation. Recovery of earlier staged copies must preserve it.
+model.interrupt = true;
+model.direct_enable = true;
+model.address = 4;
+model.data = 73;
+try {
+    model.step();
+    assert(false);
+} catch (const CallbackError&) {
+    assert(model.direct_row == 0 && model.latched_direct == 0);
+}
+model.interrupt = false;
+model.step();
+assert(model.direct_row == 73 && model.latched_direct == 0);
+model.direct_enable = false;
+model.step();
+assert(model.latched_direct == 73);
+
+model.init();
+model.address = 5;
+model.step();
+assert(model.array_cell == 0 && model.masked_cell == 0 && model.early_row == 0);
 )CPP";
     manualCase(fixture.design, fixture.session, "single-clock-next-after-dpi-exception", 64, support, body, false,
                {{"inline-supernodes", "off"}}, true);
+    const std::string label = "single-clock-compact-next-arrays";
+    manualCase(fixture.design, fixture.session, label, 64, support, body, false,
+               {{"inline-supernodes", "off"}, {"compact-next-arrays", "on"}}, true);
+    manualCase(fixture.design, fixture.session, "single-clock-grouped-next-after-dpi-exception", 64, support, body, false,
+               {{"inline-supernodes", "off"}, {"compact-next-arrays", "on"}, {"group-scalar-next", "on"}}, true);
+    const std::string bitmapLabel = "single-clock-bitmap-next-after-dpi-exception";
+    manualCase(fixture.design, fixture.session, bitmapLabel, 64, support, body, false,
+               {{"inline-supernodes", "off"}, {"compact-next-arrays", "on"},
+                {"small-next-array-bytes", "512"}, {"bitmap-next-array-rows", "on"},
+                {"group-scalar-next", "on"}}, true);
+    const std::string arrayGroupLabel = "single-clock-array-group-after-dpi-exception";
+    manualCase(fixture.design, fixture.session, arrayGroupLabel, 64, support, body, false,
+               {{"inline-supernodes", "off"}, {"compact-next-arrays", "on"},
+                {"small-next-array-bytes", "1024"}, {"group-scalar-next", "on"}}, true);
+    const auto stats = readFile(artifact(label) / "model/commit-stats.json");
+    require(stats.find("\"in_place_next_arrays\": 1") != std::string::npos &&
+            stats.find("\"row_tracked_next_arrays\": 1") != std::string::npos &&
+            stats.find("\"direct_small_array_muxes\": 1") != std::string::npos,
+            "Single-clock array fixture missed the indexed row or direct mux path");
+    const auto bitmapStats = readFile(artifact(bitmapLabel) / "model/commit-stats.json");
+    require(bitmapStats.find("\"bitmap_next_array_states\": 1") != std::string::npos &&
+            bitmapStats.find("\"constant_array_row_marks\": 1") != std::string::npos,
+            "Interrupted array fixture must exercise dynamic and fixed row bitmaps");
+    const auto groupedStats = readFile(artifact(arrayGroupLabel) / "model/commit-stats.json");
+    require(groupedStats.find("\"grouped_array_next_states\": 1") != std::string::npos &&
+            groupedStats.find("\"row_tracked_next_arrays\": 0") != std::string::npos,
+            "The byte threshold must include an array of the same size");
 }
 
 void testSingleClockFirrtlResetAndDivider() {
@@ -3124,6 +3457,238 @@ void bindBatchActivityCounters(const std::string& label, const ::wolvrix::lib::c
     const auto placeholder="static const std::array<unsigned,"+std::to_string(requested.size())+"> batchSites{};";
     const auto position=driver.find(placeholder); require(position!=std::string::npos,"Missing batch activity counter declaration");
     driver.replace(position,placeholder.size(),declaration); std::ofstream(path)<<driver;
+}
+
+void testSingleClockArrayWriteActivation() {
+    namespace grh = ::wolvrix::lib::dialect::grh::op;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    graph.setMetadata("firrtl.version", std::string("6.0.0"));
+    const auto clock = fixture.input("clock");
+    const auto reset = fixture.input("reset");
+    const auto writeEnable = fixture.input("write_enable");
+    const auto row = fixture.input("row_address", 10);
+    const auto smallRow = fixture.input("small_address", 3);
+    const auto data = fixture.input("data", 8);
+    const auto mask = fixture.input("mask", 8);
+    const auto lane0 = fixture.constant(1, "0");
+    const auto lane1 = fixture.constant(1, "1");
+    const auto memory = fixture.state("large_table", 8192, {512, 2});
+    const auto array = fixture.state("small_table", 64, {4, 2});
+    const auto readMemory = fixture.read(memory, {fixture.constant(9, "2"), lane1});
+    const auto readArray = fixture.read(array, {fixture.constant(2, "1"), lane1});
+    const auto readUntouched = fixture.read(array, {fixture.constant(2, "2"), lane0});
+    const auto sample = [&](std::string_view name, auto read) {
+        const auto state = fixture.state(std::string(name) + "_sample", 8);
+        graph.bindOutputPort(name, fixture.read(state));
+        const auto writer = fixture.write(grh::registerWritePort, state, {lane1, read, clock});
+        graph.setAttr(writer, "firrtl.clockOperand", int64_t{2});
+        return writer;
+    };
+    const auto sampleMemory = sample("large_old", readMemory);
+    const auto sampleArray = sample("small_old", readArray);
+    const auto sampleUntouched = sample("untouched_old", readUntouched);
+    const auto directWrite = fixture.write(grh::registerWriteArrayMaskPort, memory,
+        {writeEnable, row, lane1, data, mask, clock});
+    const auto stagedWrite = fixture.write(grh::registerWriteArrayMaskPort, array,
+        {writeEnable, smallRow, lane1, data, mask, clock});
+    const auto fill = fixture.write(grh::registerFillPort, array,
+        {reset, fixture.constant(8, "8'h5a"), clock});
+    for (const auto op : {directWrite, stagedWrite, fill})
+        graph.setAttr(op, "firrtl.clockOperand", int64_t(graph.opOperands(op).size() - 1));
+    graph.setAttr(fill, "firrtl.resetWriter", std::string("sync"));
+
+    run(fixture.design, "event-exemption", fixture.session);
+    fixture.convert();
+    run(fixture.design, "event-free-activity-partition", fixture.session);
+    const auto resetOwner = owner(graph, fill).at(1);
+    graph.setAttr(directWrite, sim::kPartition, Owner{"compute", "write_arrays", "node"});
+    graph.setAttr(stagedWrite, sim::kPartition, Owner{"compute", "write_arrays", "node"});
+    for (const auto op : {graph.valueDef(readMemory), sampleMemory})
+        graph.setAttr(op, sim::kPartition, Owner{"compute", "read_memory", "node"});
+    for (const auto op : {graph.valueDef(readArray), graph.valueDef(readUntouched), sampleArray, sampleUntouched})
+        graph.setAttr(op, sim::kPartition, Owner{"compute", "read_array", "node"});
+    for (const auto op : graph.operations()) {
+        const auto path = owner(graph, op);
+        if (path.size() == 3 && path.front() == "compute" && graph.opKind(op) == grh::constant)
+            graph.setAttr(op, sim::kPartition, Owner{"compute", "read_memory", "node"});
+    }
+    setTestComputeOrder(fixture, {"read_memory", "write_arrays", "read_array", resetOwner});
+
+    const std::string body = R"CPP(
+model.init();
+model.row_address = 2;
+model.small_address = 1;
+model.data = 0xa6;
+model.mask = 0xff;
+model.step();
+assert(model.large_old == 0 && model.small_old == 0 && model.untouched_old == 0);
+
+const auto pulse = [&](bool activateMemory, bool activateArray) {
+    model.write_enable = true;
+    const auto before = batchCounts(model);
+    model.step();
+    assert(batchCounts(model) == before);
+    model.write_enable = false;
+    model.step();
+    const auto after = batchCounts(model);
+    assert(after[0] == before[0] + activateMemory && after[1] == before[1] + activateArray);
+};
+pulse(true, true);
+assert(model.large_old == 0xa6 && model.small_old == 0xa6 && model.untouched_old == 0);
+pulse(true, !compareSmallArray); // Same data always wakes the direct array.
+model.mask = 0;
+pulse(true, !compareSmallArray); // A valid zero-mask write still counts as a touch.
+assert(model.large_old == 0xa6 && model.small_old == 0xa6);
+
+model.row_address = 513;
+model.small_address = 4;
+model.mask = 0xff;
+pulse(false, false);
+assert(model.large_old == 0xa6 && model.small_old == 0xa6);
+
+model.reset = true;
+model.step();
+assert(model.small_old == 0xa6 && model.untouched_old == 0);
+model.step();
+assert(model.small_old == 0x5a && model.untouched_old == 0x5a);
+model.small_address = 1;
+model.write_enable = true;
+model.data = 0xbe;
+model.step();
+model.data = 0xce;
+model.step();
+assert(model.small_old == 0x5a && model.untouched_old == 0x5a); // Asserted reset retains priority.
+model.reset = false;
+model.data = 0xdf;
+model.mask = 0x0f;
+model.step();
+model.write_enable = false;
+model.step();
+assert(model.small_old == 0x5f && model.untouched_old == 0x5a);
+)CPP";
+    const std::string label = "single-clock-array-write-activation";
+    const auto counters = batchActivityCounterSupport(2);
+    manualCase(fixture.design, fixture.session, label, 64, counters + "\nconstexpr bool compareSmallArray = false;\n",
+               body, false, {{"inline-supernodes", "off"}, {"compact-next-arrays", "on"},
+               {"execution-counters", "on"}}, true);
+    bindBatchActivityCounters(label, graph,
+        {{graph.valueDef(readMemory), "operation"}, {graph.valueDef(readArray), "operation"}});
+    const auto stats = readFile(artifact(label) / "model/commit-stats.json");
+    require(stats.find("\"in_place_next_arrays\": 1") != std::string::npos &&
+            stats.find("\"row_tracked_next_arrays\": 1") != std::string::npos &&
+            stats.find("\"whole_write_next_arrays\": 1") != std::string::npos,
+            "Both read-before-write and buffered row plus fill paths must be exercised");
+    const std::string smallLabel = "single-clock-small-array-commit";
+    manualCase(fixture.design, fixture.session, smallLabel, 64, counters + "\nconstexpr bool compareSmallArray = true;\n",
+               body, false,
+               {{"inline-supernodes", "off"}, {"compact-next-arrays", "on"},
+                {"small-next-array-bytes", "512"}, {"execution-counters", "on"}}, true);
+    bindBatchActivityCounters(smallLabel, graph,
+        {{graph.valueDef(readMemory), "operation"}, {graph.valueDef(readArray), "operation"}});
+    const auto smallStats = readFile(artifact(smallLabel) / "model/commit-stats.json");
+    const auto smallHeader = readFile(artifact(smallLabel) / "model/grhsim_top.hpp");
+    require(smallStats.find("\"grouped_array_next_states\": 1") != std::string::npos &&
+            smallStats.find("\"row_tracked_next_arrays\": 0") != std::string::npos &&
+            smallHeader.find("PendingArrayRows") == std::string::npos,
+            "Small arrays should be covered by grouped commits without a row queue");
+}
+
+void testSingleClockArrayWriterPriority() {
+    namespace grh = ::wolvrix::lib::dialect::grh::op;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    graph.setMetadata("firrtl.version", std::string("6.0.0"));
+    const auto clock = fixture.input("clock");
+    (void)fixture.input("reset");
+    const auto high = fixture.input("high"), low = fixture.input("low");
+    const auto maskEnabled = fixture.input("mask_enabled");
+    const auto base = fixture.input("base", 8);
+    const auto dynamic = fixture.input("dynamic_row", 2);
+    const auto byte = Fixture::type(8);
+    const auto zero = fixture.constant(2, "0"), one = fixture.constant(2, "1");
+    const auto two = fixture.constant(2, "2"), lowMask = fixture.constant(8, "8'h0f");
+    const auto fullMask = fixture.constant(8, "8'hff");
+    const auto memory = fixture.state("priority_table", 24, {3});
+    const auto addPort = [&](OperationKind kind, std::initializer_list<::wolvrix::lib::core::ValueId> args) {
+        const auto op = fixture.write(kind, memory, args);
+        graph.setAttr(op, "firrtl.clockOperand", int64_t(args.size() - 1));
+        return op;
+    };
+    const auto lowEnable = fixture.compute(grh::logicNot, Fixture::type(1), {low});
+    const auto lowValue = fixture.compute(grh::bitNot, byte, {base});
+    const auto lowWriter = addPort(grh::registerWriteArrayPort, {lowEnable, zero, lowValue, clock});
+    const auto highValue = fixture.compute(grh::add, byte, {base, base});
+    const auto highWriter = addPort(grh::registerWriteArrayMaskPort, {high, zero, highValue, fullMask, clock});
+    const auto lowRowOne = addPort(grh::registerWriteArrayPort, {high, one, base, clock});
+    const auto maskWriter = addPort(grh::registerWriteArrayMaskPort, {maskEnabled, one, base, lowMask, clock});
+    const auto rowTwo = addPort(grh::registerWriteArrayPort, {high, two, base, clock});
+    const auto dynamicWriter = addPort(grh::registerWriteArrayPort, {maskEnabled, dynamic, base, clock});
+    const auto lastRowTwo = addPort(grh::registerWriteArrayPort, {low, two, fullMask, clock});
+    graph.bindOutputPort("table_data", fixture.read(memory));
+
+    run(fixture.design, "event-exemption", fixture.session);
+    fixture.convert();
+    run(fixture.design, "event-free-activity-partition", fixture.session);
+    for (const auto op : graph.operations()) {
+        const auto path = owner(graph, op);
+        if (path.size() == 3 && path[0] == "compute")
+            graph.setAttr(op, sim::kPartition, Owner{"compute", "array_writer_priority", "node"});
+    }
+    setTestComputeOrder(fixture, {"array_writer_priority"});
+    const auto body = R"CPP(
+model.init();
+model.base = 5;
+model.dynamic_row = 3;
+model.step();
+const auto before = batchCounts(model);
+model.high = model.mask_enabled = true;
+model.step();
+const auto afterHigh = batchCounts(model);
+assert(afterHigh[0] == before[0] && afterHigh[1] == before[1] && afterHigh[2] == before[2]);
+assert(afterHigh[3] > before[3] && afterHigh[4] > before[4]);
+assert(afterHigh[5] > before[5] && afterHigh[6] > before[6]);
+assert(afterHigh[7] > before[7] && afterHigh[8] == before[8] && afterHigh[9] == before[9]);
+assert(model.table_data[0] == 10 && model.table_data[1] == 5 && model.table_data[2] == 5);
+
+model.high = false;
+model.base = 0xa6;
+model.dynamic_row = 2;
+model.step();
+const auto afterLow = batchCounts(model);
+assert(afterLow[0] > afterHigh[0] && afterLow[1] > afterHigh[1] && afterLow[2] > afterHigh[2]);
+assert(afterLow[3] == afterHigh[3] && afterLow[4] == afterHigh[4]);
+assert(model.table_data[0] == 0x59 && model.table_data[1] == 6 && model.table_data[2] == 0xa6);
+
+model.low = true;
+model.step();
+const auto afterDisabled = batchCounts(model);
+assert(afterDisabled[0] > afterLow[0] && afterDisabled[1] == afterLow[1] && afterDisabled[2] == afterLow[2]);
+assert(afterDisabled[8] > afterLow[8] && afterDisabled[9] > afterLow[9]);
+assert(model.table_data[0] == 0x59 && model.table_data[2] == 0xff);
+)CPP";
+    const std::vector<std::pair<::wolvrix::lib::core::OperationId, std::string>> counters{
+        {graph.valueDef(lowEnable), "operation"}, {graph.valueDef(lowValue), "operation"},
+        {lowWriter, "writer-commit"}, {graph.valueDef(highValue), "operation"}, {highWriter, "writer-commit"},
+        {lowRowOne, "writer-commit"}, {maskWriter, "writer-commit"}, {rowTwo, "writer-commit"},
+        {dynamicWriter, "writer-commit"}, {lastRowTwo, "writer-commit"}};
+    for (const bool aligned : {false, true}) {
+        const std::string label = aligned ? "single-clock-array-writer-chunks" : "single-clock-array-writer-priority";
+        const std::map<std::string, std::string> options{
+            {"inline-supernodes", "off"}, {"compact-next-arrays", "on"}, {"execution-counters", "on"},
+            {"prioritize-array-writers", "on"}, {"compact-supernode-expressions", "on"},
+            {"align-array-writer-chunks", aligned ? "on" : "off"}};
+        manualCase(fixture.design, fixture.session, label, aligned ? 38 : 1024,
+                   batchActivityCounterSupport(counters.size()), body, false, options, true);
+        bindBatchActivityCounters(label, graph, counters);
+        const auto directory = artifact(label) / "model";
+        const auto stats = readFile(directory / "activation-stats.json");
+        require(stats.find("\"array_writer_groups\": 1,") != std::string::npos &&
+                stats.find("\"grouped_array_writers\": 2,") != std::string::npos &&
+                stats.find("\"guarded_array_writer_operations\": 3,") != std::string::npos &&
+                stats.find("\"aligned_array_writer_groups\": " + std::string(aligned ? "1" : "0") + "\n") != std::string::npos,
+                "Same-row priority grouping failed or crossed a partial mask/dynamic writer");
+    }
 }
 
 void testComputeClockIsolation() {
@@ -5388,6 +5953,160 @@ for (unsigned step = 0; step < 32; ++step) {
     }
 }
 
+void testSameConditionPrivateMuxRegions() {
+    namespace grh = wolvrix::lib::dialect::grh::op;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    const auto clock = fixture.input("clock");
+    const auto strictSelect = fixture.input("strict_select");
+    const auto promotedSelect = fixture.input("promoted_select");
+    const auto smallSelect = fixture.input("small_select");
+    const auto interleavedSelect = fixture.input("interleaved_select");
+    const auto otherSelect = fixture.input("other_select");
+    const auto a = fixture.input("a", 8), b = fixture.input("b", 8);
+    const auto one = fixture.constant(1, "1");
+    const auto byte = Fixture::type(8);
+    const auto addTwice = [&](auto value, auto increment) {
+        const auto first = fixture.compute(grh::add, byte, {value, increment});
+        return fixture.compute(grh::add, byte, {first, increment});
+    };
+    const auto heavy = [&](auto select, auto yes, auto no) {
+        const auto yesArm = fixture.compute(grh::add, byte, {addTwice(yes, a), a});
+        const auto noArm = fixture.compute(grh::add, byte, {addTwice(no, b), b});
+        return std::pair{fixture.compute(grh::mux, byte, {select, yesArm, noArm}), yesArm};
+    };
+    const auto [strictFirst, strictFirstArm] = heavy(strictSelect, a, b);
+    const auto [strictSecond, strictSecondArm] = heavy(strictSelect, strictFirst, a);
+
+    const auto promotedFirstArm = addTwice(a, b);
+    const auto promotedFirst = fixture.compute(grh::mux, byte, {promotedSelect, promotedFirstArm, b});
+    const auto promotedSecondArm = addTwice(promotedFirst, a);
+    const auto promotedSecond = fixture.compute(grh::mux, byte, {promotedSelect, promotedSecondArm, a});
+
+    const auto smallFirstArm = addTwice(b, a);
+    const auto smallFirst = fixture.compute(grh::mux, byte, {smallSelect, smallFirstArm, a});
+    const auto smallSecondArm = fixture.compute(grh::add, byte, {smallFirst, b});
+    const auto smallSecond = fixture.compute(grh::mux, byte, {smallSelect, smallSecondArm, b});
+
+    const auto interleavedFirstArm = addTwice(a, b);
+    const auto interleavedFirst = fixture.compute(grh::mux, byte, {interleavedSelect, interleavedFirstArm, b});
+    const auto other = fixture.compute(grh::mux, byte, {otherSelect, interleavedFirst, a});
+    const auto interleavedLastArm = addTwice(other, a);
+    const auto interleavedLast = fixture.compute(grh::mux, byte, {interleavedSelect, interleavedLastArm, b});
+    for (const auto value : {interleavedFirst, interleavedLast})
+        graph.setAttr(graph.valueDef(value), "firrtl.when", true);
+
+    for (const auto& [name, value] : std::array{
+             std::pair{"strict_first", strictFirst}, std::pair{"strict_second", strictSecond},
+             std::pair{"promoted_first", promotedFirst}, std::pair{"promoted_second", promotedSecond},
+             std::pair{"small_first", smallFirst}, std::pair{"small_second", smallSecond},
+             std::pair{"interleaved_first", interleavedFirst}, std::pair{"other", other},
+             std::pair{"interleaved_last", interleavedLast}}) {
+        const auto state = fixture.state(std::string("held_") + name, 8);
+        fixture.write(grh::registerWritePort, state, {one, value, clock});
+        graph.bindOutputPort(name, fixture.read(state));
+    }
+    run(fixture.design, "grh-to-grhsim", fixture.session);
+    fixture.split();
+    run(fixture.design, "activity-partition", fixture.session);
+    for (const auto op : graph.operations()) {
+        const auto path = owner(graph, op);
+        if (path.size() == 3 && path[0] == "compute")
+            graph.setAttr(op, sim::kPartition, Owner{"compute", "same_condition_mux", "cone"});
+    }
+    setTestComputeOrder(fixture, {"same_condition_mux"});
+    run(fixture.design, "split-compute-commit", fixture.session);
+
+    const auto body = R"CPP(
+model.init();
+for (unsigned step = 0; step < 32; ++step) {
+    model.strict_select = step & 1;
+    model.promoted_select = step & 2;
+    model.small_select = step & 4;
+    model.interleaved_select = step & 8;
+    model.other_select = step & 16;
+    model.a = step * 17 + 3;
+    model.b = step * 31 + 11;
+    const auto before = batchCounts(model);
+    model.clock = false; model.eval();
+    model.clock = true; model.eval();
+    const auto after = batchCounts(model);
+    const auto byte = [](unsigned value) { return static_cast<std::uint8_t>(value); };
+    const unsigned a = model.a, b = model.b;
+    const auto strictFirst = byte(model.strict_select ? 4 * a : 4 * b);
+    const auto promotedFirst = byte(model.promoted_select ? a + 2 * b : b);
+    const auto smallFirst = byte(model.small_select ? b + 2 * a : a);
+    const auto interleavedFirst = byte(model.interleaved_select ? a + 2 * b : b);
+    const auto other = byte(model.other_select ? interleavedFirst : a);
+    assert(model.strict_first == strictFirst);
+    assert(model.strict_second == byte(model.strict_select ? strictFirst + 3 * a : a + 3 * b));
+    assert(model.promoted_first == promotedFirst);
+    assert(model.promoted_second == byte(model.promoted_select ? promotedFirst + 2 * a : a));
+    assert(model.small_first == smallFirst);
+    assert(model.small_second == byte(model.small_select ? smallFirst + b : b));
+    assert(model.interleaved_first == interleavedFirst);
+    assert(model.other == other);
+    assert(model.interleaved_last == byte(model.interleaved_select ? other + 2 * a : b));
+
+    const auto fired = after[StrictFirst] - before[StrictFirst];
+    assert(fired > 0);
+    for (const auto site : {StrictSecond, PromotedFirst, PromotedSecond})
+        assert(after[site] - before[site] == fired);
+    for (const auto site : {StrictFirstArm, StrictSecondArm})
+        assert(after[site] - before[site] == (model.strict_select ? fired : 0));
+    for (const auto site : {PromotedFirstArm, PromotedSecondArm})
+        assert(after[site] - before[site] == (!checkPromotion || model.promoted_select ? fired : 0));
+    for (const auto site : {SmallFirstArm, SmallSecondArm, InterleavedFirstArm, InterleavedLastArm})
+        assert(after[site] - before[site] == fired);
+}
+)CPP";
+    const auto support = batchActivityCounterSupport(12) + R"CPP(
+enum Counter { StrictFirst, StrictSecond, PromotedFirst, PromotedSecond,
+               StrictFirstArm, StrictSecondArm, PromotedFirstArm, PromotedSecondArm,
+               SmallFirstArm, SmallSecondArm, InterleavedFirstArm, InterleavedLastArm };
+)CPP";
+    const auto callCount = [](const std::string& source, std::string_view text) {
+        std::size_t count = 0;
+        for (auto position = source.find(text); position != std::string::npos;
+             position = source.find(text, position + text.size())) ++count;
+        return count;
+    };
+    const auto checkCase = [&](const std::string& label, std::size_t budget, bool fuse) {
+        manualCase(fixture, label, budget, support +
+            (fuse ? "constexpr bool checkPromotion = true;" : "constexpr bool checkPromotion = false;"),
+            body, false, {{"execution-counters", "on"}, {"fuse-private-mux-regions", fuse ? "on" : "off"},
+                          {"inline-supernodes", "off"}});
+        const auto model = artifact(label) / "model";
+        const auto stats = readFile(model / "private-mux-stats.json");
+        const auto source = generatedCpp(model);
+        const auto stat = [&](std::string_view name, std::size_t value) {
+            const std::string field = "\"" + std::string(name) + "\": " + std::to_string(value);
+            require(stats.find(field + ",") != std::string::npos || stats.find(field + "\n") != std::string::npos,
+                    label + " emitted an unexpected Mux region count for " + std::string(name));
+        };
+        stat("nonempty_regions", 2);
+        if (fuse) {
+            stat("fused_groups", 2);
+            stat("fused_muxes", 4);
+            stat("promoted_groups", 1);
+            stat("promoted_muxes", 2);
+            require(source.find("mux_region_condition") != std::string::npos, "Mux groups lack a cached guard");
+        }
+        // The helper declaration contributes one occurrence.
+        require(callCount(source, "numeric_select(") == (fuse ? 6 : 8),
+                label + " changed the number of branchless scalar Muxes");
+        std::vector<std::pair<::wolvrix::lib::core::OperationId, std::string>> counters;
+        for (const auto value : {strictFirst, strictSecond, promotedFirst, promotedSecond,
+                                 strictFirstArm, strictSecondArm, promotedFirstArm, promotedSecondArm,
+                                 smallFirstArm, smallSecondArm, interleavedFirstArm, interleavedLastArm})
+            counters.emplace_back(graph.valueDef(value), "operation");
+        bindBatchActivityCounters(label, graph, counters);
+    };
+    checkCase("same-condition-private-mux-off", 1024, false);
+    checkCase("same-condition-private-mux-b16", 16, true);
+    checkCase("same-condition-private-mux-b1024", 1024, true);
+}
+
 void testNestedPrivateMuxRegions() {
     namespace grh = wolvrix::lib::dialect::grh::op;
     Fixture fixture;
@@ -5864,10 +6583,14 @@ int main() {
     // Literal-format cases join the same generated-model execution target.
     try { testChunkWriter(); testModels(); testNamedModelStores(); testMultipleComputePartitionActivation(); testLargeStoreConstruction(); testChunkExecution(); testEffectsAndCalls(); testFirrtlLiteralFormats(); testDpiTriggerActivation(); testDpiIntegralAliases(); testDpiMixedTypes(); testArrayViewsAndWide(); testContiguousArrayImages(); testPackedBoolUnpack(); testLargeConcatExpressions(); testArrayViewElision(); testReadmemAndRandomInit(); testNonconvergence(); testMemoryActivationAndCancellation(); testDeferredTasks(); testScalarCancellation(); testWholeArrayWriteActivation(); testWaveformContents(); testExecutionCounters(); generateObservationModels(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-    try { testSingleClockNext(); testSingleClockChangeDrivenTasks(); testSingleClockNextAfterDpiException(); testSingleClockFirrtlResetAndDivider(); testSingleClockMixedWriter(); testDpiEventSample(); testSystemVerilogMonitor(); testUnclockedTaskActivation(); testCombArrayUpdate(); testGuardedWriteArguments(); }
+    try { testSingleClockNext(); testSingleClockGroupedNextFanout(); testSingleClockChangeDrivenTasks(); testSingleClockNextAfterDpiException(); testSingleClockFirrtlResetAndDivider(); testSingleClockMixedWriter(); testDpiEventSample(); testSystemVerilogMonitor(); testUnclockedTaskActivation(); testCombArrayUpdate(); testGuardedWriteArguments(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     try { testSameRoundComputePropagation(); testComputePendingWordGuard(); testComputeBatchGuard();
+          testSingleClockCompactComputeDispatch();
+          testSingleClockArrayWriteActivation(); testSingleClockArrayWriterPriority();
           testComputePendingAfterDpiException(); testEvalPortLifetime(); }
+    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    try { testSameConditionPrivateMuxRegions(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     try { testComputeClockIsolation(); testWriterPriorityAndDerivedEdges(); testShadowCommitAcrossEvents(); testSparseCommitWordBits(); testSplitSiblingMarking(); testCommitOnlyStateRead(); testCommitEnableWords(); testCommitArraySnapshots(); testMaskedViewBits(); testStaticArrayWindows(); testDynamicArrayBits(); testPackedArrayConstants(); testSnapshotIdentityViews(); testLeafAssemblyViews(); testLeafAssemblyEdges(); testLeafAssemblyConstants(); testPrivateMuxRegions(); testNestedPrivateMuxRegions(); testNumericSelects(); testNarrowConstantLogicalShifts(); testIndexedMemoryWake(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

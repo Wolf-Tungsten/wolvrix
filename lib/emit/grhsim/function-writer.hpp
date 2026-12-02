@@ -24,6 +24,8 @@ struct Code {
     std::vector<std::string> sourceOperations;
     std::string suffix;
     std::vector<Code> alternative;
+    // Single pure scalar assignment whose normalized RHS can be substituted.
+    bool foldableAssignment = false;
     static Code line(std::string text, bool terminal = false);
     static Code block(std::string header, std::vector<Code> body);
     static Code conditional(std::string condition, std::vector<Code> yes, std::vector<Code> no);
@@ -72,6 +74,8 @@ struct Function {
     // aggregate; shared/repeated locals retain the source-function lifetime.
     bool localizePrivateNumericSpills = false;
     bool splitByLineBudget = true;
+    bool budgetByStatements = false;
+    bool omitProvenLocalInit = false;
 };
 
 struct WrittenFunction {

@@ -474,6 +474,19 @@ class Session:
         nested_private_mux_regions: bool = False,
         guard_inline_compute_words: bool = False,
         commit_dirty_hints: bool = False,
+        dense_next_arrays: bool = False,
+        sparse_next_commit: bool = False,
+        compact_supernode_expressions: bool = False,
+        compact_next_arrays: bool = False,
+        compact_compute_dispatch: bool = False,
+        group_scalar_next: bool = False,
+        fuse_private_mux_regions: bool = False,
+        small_next_array_bytes: int = 0,
+        bitmap_next_array_rows: bool = False,
+        prioritize_array_writers: bool = False,
+        align_array_writer_chunks: bool = False,
+        sparse_compute_words: bool = False,
+        compute_inline_max_lines: int | None = None,
     ) -> list[dict]:
         """Emit readable C++ for the partitioned design with this session's CommitSchedule."""
         self._ensure_open()
@@ -483,6 +496,13 @@ class Session:
             raise ValueError("private_mux_threshold must be a nonnegative int32")
         if not isinstance(inline_compute_segment_bytes, int) or not 0 <= inline_compute_segment_bytes < 2**64:
             raise ValueError("inline_compute_segment_bytes must be a uint64")
+        if not isinstance(small_next_array_bytes, int) or not 0 <= small_next_array_bytes < 2**64:
+            raise ValueError("small_next_array_bytes must be a uint64")
+        inline_limit = {}
+        if compute_inline_max_lines is not None:
+            if not isinstance(compute_inline_max_lines, int) or not 0 <= compute_inline_max_lines < 2**31:
+                raise ValueError("compute_inline_max_lines must be a nonnegative int32")
+            inline_limit["compute_inline_max_lines"] = compute_inline_max_lines
         success, diagnostics = _native.session_emit_grhsim_cpu_st_cpp(
             self._capsule, design=design, output=output, top=top or [],
             max_function_lines=max_function_lines, max_tu_bytes=max_tu_bytes,
@@ -507,6 +527,19 @@ class Session:
             nested_private_mux_regions=nested_private_mux_regions,
             guard_inline_compute_words=guard_inline_compute_words,
             commit_dirty_hints=commit_dirty_hints,
+            dense_next_arrays=dense_next_arrays,
+            sparse_next_commit=sparse_next_commit,
+            compact_supernode_expressions=compact_supernode_expressions,
+            compact_next_arrays=compact_next_arrays,
+            compact_compute_dispatch=compact_compute_dispatch,
+            group_scalar_next=group_scalar_next,
+            fuse_private_mux_regions=fuse_private_mux_regions,
+            small_next_array_bytes=small_next_array_bytes,
+            bitmap_next_array_rows=bitmap_next_array_rows,
+            prioritize_array_writers=prioritize_array_writers,
+            align_array_writer_chunks=align_array_writer_chunks,
+            sparse_compute_words=sparse_compute_words,
+            **inline_limit,
         )
         return self._complete_action(
             "emit_grhsim_cpu_st_cpp", diagnostics, success=bool(success),

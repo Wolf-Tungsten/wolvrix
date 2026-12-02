@@ -1515,15 +1515,15 @@ private:
         return value;
     }
 
-    Child addChild(NodeSplit& split, Range range, ValueId value)
+    Child addChild(NodeSplit& split, Range range, ValueId value, bool anchor = true)
     {
-        const auto forward = rootForward(split.source, range);
         const auto parentPath = graph_.semanticTree()->node(split.parent).parent;
         const auto name = childName(split.parent, range);
-        const auto child = graph_.addSemanticNode({0, parentPath, name, {}, {value}});
+        const auto child = graph_.addSemanticNode({0, parentPath, name, {},
+                                                  anchor ? std::vector<ValueId>{value} : std::vector<ValueId>{}});
         splitChildIds_.insert(child);
         graph_.recordSemanticNodeBitSlice(split.parent, child, range.low, range.high - range.low);
-        claimCone(value, child, split.parent, forward);
+        if (anchor) claimCone(value, child, split.parent, rootForward(split.source, range));
         split.children.push_back({range, child, value, split.parent});
         return split.children.back();
     }
@@ -1872,6 +1872,7 @@ private:
 
     bool splitRegisters()
     {
+        const bool singleClock = graph_.metadata("grhsim.model") == AttributeValue(std::string("single-clock"));
         std::map<std::string, RegisterFamily> families;
         const std::vector<OperationId> operations(graph_.operations().begin(), graph_.operations().end());
         for (const auto operation : operations) if (graph_.opKind(operation) == ::wolvrix::lib::dialect::grh::op::registerDecl) {
@@ -1940,8 +1941,22 @@ private:
             for (const auto read : family.reads)
                 reads.insert(reads.end(), graph_.opResults(read).begin(), graph_.opResults(read).end());
             auto update = spaceComponent(family.type.width);
-            if (family.writes.size() == 1 && graph_.opKind(family.writes.front()) == ::wolvrix::lib::dialect::grh::op::registerWritePort) {
-                const auto writer = family.writes.front();
+            OperationId writer;
+            if (family.writes.size() == 1) {
+                writer = family.writes.front();
+            } else {
+                // GSIM infers update segments from the NEXT assignment tree.
+                // The separately lowered synchronous reset has its own tree.
+                for (const auto candidate : family.writes) {
+                    if (readAttribute<std::string>(graph_, candidate, "firrtl.resetWriter") == "sync") continue;
+                    if (writer) {
+                        writer = {};
+                        break;
+                    }
+                    writer = candidate;
+                }
+            }
+            if (writer && graph_.opKind(writer) == ::wolvrix::lib::dialect::grh::op::registerWritePort) {
                 const auto operands = graph_.opOperands(writer);
                 const auto owners = graph_.opSemanticIds(writer);
                 if (operands.size() >= 2)
@@ -2078,19 +2093,17 @@ private:
                     for (const auto owner : owners) {
                         auto& split = semanticSplits_.at(owner);
                         auto child = std::find_if(split.children.begin(), split.children.end(), [&](const Child& item) { return item.range == range; });
-                        SemanticId childId = 0;
-                        if (child == split.children.end()) {
-                            const auto added = addChild(split, range, operands[1]);
-                            childId = added.id;
-                            claimOperation(member, added.id);
-                        } else {
-                            childId = child->id;
-                            claimOperation(member, childId);
-                        }
+                        // A single-clock write owns the effect and its input
+                        // references. The shared RHS has a combinational owner.
+                        const auto childId = child == split.children.end()
+                            ? addChild(split, range, operands[1], !singleClock).id : child->id;
+                        claimOperation(member, childId);
                         for (std::size_t slot = 0; slot < operands.size(); ++slot) {
                             if (operands[slot] == arguments[slot])
                                 claimCone(operands[slot], childId, owner, operandOrigin(writer, slot),
                                     member, static_cast<uint32_t>(slot));
+                            else if (singleClock && slot == 1)
+                                claimCone(operands[slot], childId, owner, rootForward(split.source, range), member, 1);
                             else claimCone(operands[slot], childId, owner);
                         }
                     }

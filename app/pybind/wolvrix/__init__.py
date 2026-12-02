@@ -690,7 +690,7 @@ def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tupl
 _GRHSIM_PASS_OPTIONS = {
     "event-exemption": ("top", "clock", "reset"),
     "event-free-activity-partition": ("top", "max_supernode_nodes", "merge_when_size", "merge_trace",
-                                      "isolate_rising_calls"),
+                                      "isolate_rising_calls", "group_next_state", "change_driven_system_tasks"),
     "grh-to-grhsim": ("top", "logic_domain"),
     "split-event-output": ("top",),
     "split-compute-commit": ("top",),

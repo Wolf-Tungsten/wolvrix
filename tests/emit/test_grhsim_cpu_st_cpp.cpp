@@ -1811,12 +1811,13 @@ void testSingleClockNext() {
     auto& graph = fixture.graph;
     graph.setMetadata("firrtl.version", std::string("3.2.0"));
     const auto clock = fixture.input("clock");
-    fixture.input("reset");
+    const auto reset = fixture.input("reset");
     const auto en = fixture.input("en");
     const auto observe = fixture.input("observe");
     const auto restoreRow = fixture.input("restore_row");
     const auto data = fixture.input("data", 8), address = fixture.input("addr", 2);
     const auto q = fixture.state("first", 8), r = fixture.state("second", 8);
+    const auto resettable = fixture.state("resettable", 8);
     const auto mem = fixture.state("table", 32, {4});
     stateOps::setStateInitSpec(graph, mem, {{stateOps::InitKind::Constant, "32'h0000005a"}});
     const auto oldQ = fixture.read(q);
@@ -1835,6 +1836,13 @@ void testSingleClockNext() {
     write(grh::registerWriteArrayMaskPort, mem, {en, address, oldQ, low, clock});
     const auto oldRow = fixture.read(mem, {address});
     write(grh::registerWriteArrayPort, mem, {restoreRow, address, oldRow, clock});
+    // An older checkpoint can carry a normal write that is independent of
+    // reset. The later reset group must win even while its input is stable.
+    write(grh::registerWritePort, resettable, {fixture.input("resettable_en"), data, clock});
+    const auto resetWriter = fixture.write(grh::registerWritePort, resettable, {reset, fixture.constant(8, "8'd0"), clock});
+    graph.setAttr(resetWriter, "firrtl.clockOperand", int64_t(2));
+    graph.setAttr(resetWriter, "firrtl.resetWriter", std::string("sync"));
+    graph.bindOutputPort("resettable_out", fixture.read(resettable));
     graph.bindOutputPort("next_plus_one", fixture.compute(grh::add, Fixture::type(8), {oldQ, inc}));
     graph.bindOutputPort("prior", oldR);
     graph.bindOutputPort("row", oldRow);
@@ -1942,6 +1950,23 @@ const auto afterQuietStep = model.perf_counters();
 // The clocked DPI owner still runs even when observe is disabled.
 assert(afterQuietStep.computeBatchExecCount == afterCancellation.computeBatchExecCount + 1);
 assert(afterQuietStep.touchedWriteCount == afterCancellation.touchedWriteCount);
+
+model.init();
+model.resettable_en = true;
+model.data = 42;
+model.step();
+assert(model.resettable_out == 42);
+model.reset = true;
+model.step();
+assert(model.resettable_out == 0);
+const auto resetWriteCount = model.perf_counters().touchedScalarStateCount;
+model.data = 17;
+model.step();
+assert(model.resettable_out == 0 && model.perf_counters().touchedScalarStateCount == resetWriteCount);
+model.reset = false;
+model.data = 23;
+model.step();
+assert(model.resettable_out == 23);
 )CPP";
     manualCase(fixture.design, fixture.session, "single-clock-next", 16, support, body, false, {}, true);
     manualCase(fixture.design, fixture.session, "single-clock-next-no-inline", 64, support, body, false,
@@ -1964,6 +1989,76 @@ assert(afterQuietStep.touchedWriteCount == afterCancellation.touchedWriteCount);
                 "Single-clock step must call each phase in order exactly once");
         position = next + 1;
     }
+}
+
+void testSingleClockChangeDrivenTasks() {
+    namespace core = ::wolvrix::lib::core;
+    namespace grh = ::wolvrix::lib::dialect::grh::op;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    graph.setMetadata("firrtl.version", std::string("6.0.0"));
+    const auto clock = fixture.input("clock");
+    fixture.input("reset");
+    const auto enable = fixture.input("enable"), data = fixture.input("data", 8);
+    const auto observed = fixture.compute(grh::add, Fixture::type(8), {data, fixture.constant(8, "8'd1")});
+    const auto probe = fixture.input("probe"), arm = fixture.input("arm");
+    const auto failure = fixture.compute(grh::bitAnd, Fixture::type(1), {probe, arm});
+    const auto literal = [&](std::string value) {
+        const auto text = fixture.compute(grh::constant,
+            {core::ValueType::String, 1, false, core::LogicDomain::TwoState, {}}, {});
+        graph.setAttr(graph.valueDef(text), "constValue", std::move(value));
+        return text;
+    };
+    const auto print = fixture.task("write", {enable, literal("%0d\n"), observed, clock}, {"posedge"});
+    graph.setAttr(print, "firrtl.effectKind", std::string("printf"));
+    const auto fatal = fixture.task("fatal",
+        {failure, fixture.constant(32, "32'd0"), literal("expected failure"), clock}, {"posedge"});
+    auto& tree = graph.getOrCreateSemanticTree("source", "top", "top");
+    graph.addSemanticNode({0, tree.root(), "conditions_and_tasks",
+                           {graph.valueDef(observed), graph.valueDef(failure), print, fatal}, {observed, failure}});
+
+    run(fixture.design, "event-exemption", fixture.session);
+    run(fixture.design, "grh-to-grhsim", fixture.session);
+    run(fixture.design, "event-free-activity-partition", fixture.session,
+        {"-change-driven-system-tasks=1"});
+    const auto partition = owner(graph, print).at(1);
+    require(owner(graph, graph.valueDef(observed)).at(1) == partition &&
+            owner(graph, graph.valueDef(failure)).at(1) == partition && owner(graph, fatal).at(1) == partition,
+            "Change-driven tasks and their combinational logic must share a Compute supernode");
+    const std::string support = R"CPP(
+#include <cstdlib>
+#include <sstream>
+static bool expectFatal = false;
+)CPP";
+    const std::string body = R"CPP(
+assert(std::atexit([] { if (!expectFatal) std::abort(); }) == 0);
+model.init();
+std::ostringstream output;
+auto* previous = std::cout.rdbuf(output.rdbuf());
+model.enable = true;
+model.data = 7;
+model.step();
+assert(output.str() == "8\n");
+const auto before = model.perf_counters().computeBatchExecCount;
+model.step();
+assert(output.str() == "8\n" && model.perf_counters().computeBatchExecCount == before);
+model.probe = true;
+model.step();
+assert(output.str() == "8\n8\n");
+model.enable = false;
+model.data = 19;
+model.step();
+assert(output.str() == "8\n8\n");
+model.enable = true;
+model.step();
+assert(output.str() == "8\n8\n20\n");
+std::cout.rdbuf(previous);
+expectFatal = true;
+model.arm = true;
+model.step();
+std::abort();
+)CPP";
+    manualCase(fixture.design, fixture.session, "single-clock-change-driven-tasks", 64, support, body, false, {}, true);
 }
 
 void testSingleClockNextAfterDpiException() {
@@ -2177,6 +2272,28 @@ circuit top :
     run(design, "event-exemption", session);
     run(design, "grh-to-grhsim", session);
     run(design, "event-free-activity-partition", session);
+    const auto& partitioned = *design.findGraph("top");
+    const auto computeOrder = std::get<std::vector<std::string>>(*partitioned.metadata(sim::kComputePartitionOrder));
+    std::unordered_map<core::OperationId, std::size_t, core::OperationIdHash> normalOwners;
+    std::vector<std::pair<core::OperationId, std::size_t>> resetOwners;
+    for (const auto op : partitioned.operations()) {
+        if (!::wolvrix::lib::dialect::grhsim::isWriter(partitioned.opKind(op))) continue;
+        const auto state = ::wolvrix::lib::dialect::grhsim::writerTarget(partitioned, op);
+        const auto partition = owner(partitioned, op).at(1);
+        const auto position = std::ranges::find(computeOrder, partition);
+        require(position != computeOrder.end(), "FIRRTL state writer is missing from Compute order");
+        const auto ordinal = static_cast<std::size_t>(position - computeOrder.begin());
+        if (core::readAttribute<std::string>(partitioned, op, "firrtl.resetWriter")) {
+            require(partition.starts_with(sim::kResetPartitionPrefix), "FIRRTL reset did not enter a reset supernode");
+            resetOwners.emplace_back(state, ordinal);
+        } else {
+            require(!partition.starts_with(sim::kResetPartitionPrefix), "Ordinary write entered a reset supernode");
+            normalOwners.emplace(state, ordinal);
+        }
+    }
+    require(resetOwners.size() == 4, "Expected four separated FIRRTL reset writers");
+    for (const auto& [state, ordinal] : resetOwners)
+        require(normalOwners.at(state) < ordinal, "Reset supernode must follow the ordinary writer");
     core::EmitDiagnostics diagnostics;
     core::EmitOptions options;
     const auto pairingOutput = artifact("single-clock-emitter-pairing");
@@ -5747,7 +5864,7 @@ int main() {
     // Literal-format cases join the same generated-model execution target.
     try { testChunkWriter(); testModels(); testNamedModelStores(); testMultipleComputePartitionActivation(); testLargeStoreConstruction(); testChunkExecution(); testEffectsAndCalls(); testFirrtlLiteralFormats(); testDpiTriggerActivation(); testDpiIntegralAliases(); testDpiMixedTypes(); testArrayViewsAndWide(); testContiguousArrayImages(); testPackedBoolUnpack(); testLargeConcatExpressions(); testArrayViewElision(); testReadmemAndRandomInit(); testNonconvergence(); testMemoryActivationAndCancellation(); testDeferredTasks(); testScalarCancellation(); testWholeArrayWriteActivation(); testWaveformContents(); testExecutionCounters(); generateObservationModels(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-    try { testSingleClockNext(); testSingleClockNextAfterDpiException(); testSingleClockFirrtlResetAndDivider(); testSingleClockMixedWriter(); testDpiEventSample(); testSystemVerilogMonitor(); testUnclockedTaskActivation(); testCombArrayUpdate(); testGuardedWriteArguments(); }
+    try { testSingleClockNext(); testSingleClockChangeDrivenTasks(); testSingleClockNextAfterDpiException(); testSingleClockFirrtlResetAndDivider(); testSingleClockMixedWriter(); testDpiEventSample(); testSystemVerilogMonitor(); testUnclockedTaskActivation(); testCombArrayUpdate(); testGuardedWriteArguments(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     try { testSameRoundComputePropagation(); testComputePendingWordGuard(); testComputeBatchGuard();
           testComputePendingAfterDpiException(); testEvalPortLifetime(); }

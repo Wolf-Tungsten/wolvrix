@@ -1,6 +1,7 @@
 #include "grhsim_oracle.hpp"
 #include "dialect/grh/ops.hpp"
 
+#include "core/attributes.hpp"
 #include "core/wolvrix.hpp"
 #include "transform/pass_factory.hpp"
 #include "transform/semantic_exchange.hpp"
@@ -727,6 +728,7 @@ int main()
         graph.addOperand(mux, packed);
         graph.addOperand(mux, alternate);
         graph.addResult(mux, selected);
+        graph.setAttr(mux, "firrtl.when", true);
         const auto selectedNode = own("selected", selected);
         graph.addSemanticBoundaryUse({packedNode, selectedNode, packed, mux, 1, "data"});
         const auto one = constant(graph, "one", 1, "1'b1");
@@ -738,6 +740,16 @@ int main()
         for (uint64_t input = 0; input < 8; ++input)
             expected.push_back(before.eval({{"data", input >> 1}, {"select", input & 1}}));
         if (!split(graph, design, false)) return fail("mixed array consumers did not split");
+        std::size_t projectedWhens = 0;
+        for (const auto op : graph.operations()) {
+            if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::mux ||
+                graph.opOperands(op).front() != select || graph.valueWidth(graph.opResults(op).front()) != 1)
+                continue;
+            if (!readAttribute<bool>(graph, op, "firrtl.when").value_or(false))
+                return fail("scalar mux lost its FIRRTL when condition");
+            ++projectedWhens;
+        }
+        if (projectedWhens != 2) return fail("expected one projected when mux for each member");
         const auto member = tree.findNode(tree.root(), "packed_0");
         if (!member || graph.semanticNodeAnchors(member).size() != 1)
             return fail("mixed array consumers lost the selected member");

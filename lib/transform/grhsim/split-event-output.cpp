@@ -66,7 +66,9 @@ std::string detail::cycleDiagnostic(const Graph& graph, std::span<const std::siz
 }
 
 void detail::assignPhaseOwners(Graph& graph, bool extractEvents, bool& changed) {
-    const auto include = [&](OperationId op) { return !declaration(graph, op); };
+    const auto include = [&](OperationId op) {
+        return !declaration(graph, op) && (extractEvents || !isStaticFireConstant(graph, op));
+    };
     auto topo = topological(graph, include);
     // Rewrites can append an earlier call's pure producer after a later
     // independent call. Prioritize each call's complete dependency cone,

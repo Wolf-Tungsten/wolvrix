@@ -1,4 +1,5 @@
 #include "transform/split_static_array.hpp"
+#include "core/attributes.hpp"
 #include "core/detail/rewrite_provenance.hpp"
 #include "dialect/grh/ops.hpp"
 #include "input_validation.hpp"
@@ -409,6 +410,20 @@ namespace wolvrix::lib::transform
             {
                 const auto ids = elementIds(original, element);
                 graph_.setOpSemanticIds(operation, ids);
+            }
+
+            void writerInputs(OperationId writer, std::span<const SemanticId> original, int64_t element)
+            {
+                for (const auto parent : original) {
+                    const auto found = members_.find(parent);
+                    if (found == members_.end()) continue;
+                    const auto member = found->second.at(static_cast<std::size_t>(element));
+                    const bool hasIncoming = incoming_.contains(parent);
+                    for (const auto input : graph_.opOperands(writer)) {
+                        buildMemberCone(parent, member, input, hasIncoming);
+                        if (hasIncoming) migrateIncoming(parent, member, input);
+                    }
+                }
             }
 
             SemanticId directScalarSource(SemanticId parent, ValueId value) const
@@ -2001,9 +2016,24 @@ namespace wolvrix::lib::transform
                         if (::wolvrix::lib::dialect::grh::isRegisterWritePortKind(graph_.opKind(
                                 OperationId{operation.index, operation.generation, graph_.id()})))
                             return finish(false, "register_writer_boundary");
+                    const auto type = graph_.valueLogicalType(base);
+                    LogicalType scalar = type;
+                    scalar.width = type.leafWidth();
+                    scalar.shape.clear();
+                    const int64_t elements = scalar.width > 0 ? type.width / scalar.width : 0;
+                    const bool restoreNamedReads = scalar.width == 1 && nodes_.arrayOwners(base).size() == 1 &&
+                        !graph_.valueIsInput(base) && !graph_.valueIsOutput(base) && !graph_.valueIsInout(base) &&
+                        graph_.semanticBindingsForNode(id).empty() && graph_.semanticBindingsForValue(base).empty();
+                    const auto retargetedReads = restoreNamedReads ? nodes_.retargetedReads(id, scalar, elements) :
+                        std::vector<std::pair<int64_t, OperationId>>{};
                     SemanticId consumerBlocker = 0;
-                    if (hasDynamicConsumer(base, nullptr,
-                                           graph_.semanticExchangeObserver() ? &consumerBlocker : nullptr)) {
+                    const bool hasDynamicReads = hasDynamicConsumer(base, nullptr,
+                        graph_.semanticExchangeObserver() ? &consumerBlocker : nullptr);
+                    // A cycle-repaired pack already has independent scalar producers.
+                    // Its dynamic users can keep indexing a pack rebuilt from the members.
+                    const bool rebuildPack = hasDynamicReads && !retargetedReads.empty() &&
+                        hasScalarPack(base, scalar);
+                    if (hasDynamicReads && !rebuildPack) {
                         ++stats_.semanticArrayDynamicSkipped;
                         return finish(false, "dynamic_consumer_index", consumerBlocker);
                     }
@@ -2019,7 +2049,6 @@ namespace wolvrix::lib::transform
                     // A scalar pack can conceal an upstream array from the
                     // structural scan. Build members for its named sources
                     // first so the lane walk can retain an indexed reference.
-                    const auto type = graph_.valueLogicalType(base);
                     for (const auto source : nodes_.namedArraySources(id, type.leafWidth()))
                         self(self, source);
                     SemanticId blocker = 0;
@@ -2035,19 +2064,10 @@ namespace wolvrix::lib::transform
                         return finish(false, "member_name_collision");
                     }
                     const auto preparationFinished = std::chrono::steady_clock::now();
-                    LogicalType scalar = type;
-                    scalar.width = type.leafWidth();
-                    scalar.shape.clear();
-                    const int64_t elements = type.width / scalar.width;
                     // Each scalar read can use its named member even when
                     // other consumers read the packed array.
                     slang::flat_hash_set<int64_t> scalarReads;
-                    std::vector<std::pair<int64_t, OperationId>> retargetedReads;
-                    // A one-bit member cannot change a subsequent bit-split plan.
-                    if (scalar.width == 1 && nodes_.arrayOwners(base).size() == 1 && !graph_.valueIsInput(base) &&
-                        !graph_.valueIsOutput(base) && !graph_.valueIsInout(base) &&
-                        graph_.semanticBindingsForNode(id).empty() && graph_.semanticBindingsForValue(base).empty()) {
-                        retargetedReads = nodes_.retargetedReads(id, scalar, elements);
+                    if (restoreNamedReads) {
                         for (const auto &use : graph_.valueUsers(base)) {
                             const auto read = use.operation;
                             const auto geometry = sliceGeometry(graph_, read);
@@ -2063,6 +2083,7 @@ namespace wolvrix::lib::transform
                                            "; elements=" + std::to_string(elements));
                     double selectionSeconds = 0.0;
                     double anchorSeconds = 0.0;
+                    std::vector<ValueId> packedMembers;
                     for (int64_t element = 0; element < elements; ++element) {
                         if ((element & ((1U << 16) - 1)) == 0 && element != 0)
                             writeSplitProgress("split-semantic-arrays:materialize=" + std::to_string(id) +
@@ -2079,7 +2100,7 @@ namespace wolvrix::lib::transform
                         const bool wholeScalar = graph_.valueLogicalType(member) == scalar;
                         const auto source = sourceMember ? sourceMember :
                             (wholeScalar || scalarReads.contains(offset)) ? nodes_.directScalarSource(id, member) : 0;
-                        if (source) {
+                        if (source || rebuildPack) {
                             const SelectionKey key{base, offset, scalar.width, scalar};
                             if (wholeScalar) {
                                 member = createView(::wolvrix::lib::dialect::grh::op::assign, {member}, key, producer, producer);
@@ -2095,7 +2116,8 @@ namespace wolvrix::lib::transform
                         const auto anchorStarted = std::chrono::steady_clock::now();
                         nodes_.anchor(member, std::span<const SemanticId>(&id, 1), element, source);
                         if (!source) rememberIndexedAssignment(id, base, offset, scalar.width, member);
-                        if (source) for (const auto &[readOffset, read] : retargetedReads) {
+                        if (rebuildPack) packedMembers.push_back(member);
+                        if (source || rebuildPack) for (const auto &[readOffset, read] : retargetedReads) {
                             if (readOffset != offset || graph_.opOperands(read).front() != rhs) continue;
                             nodes_.touch(read);
                             replaceOperands(read, {member});
@@ -2109,6 +2131,13 @@ namespace wolvrix::lib::transform
                                                "; anchor_s=" + std::to_string(anchorSeconds));
                     }
                     clearSemanticProjection();
+                    if (rebuildPack) {
+                        const SelectionKey key{base, 0, type.width, type};
+                        const auto pack = createView(::wolvrix::lib::dialect::grh::op::arrayCreate,
+                                                     packedMembers, key, producer, {});
+                        graph_.setOpSemanticIds(graph_.valueDef(pack), {});
+                        graph_.replaceAllUses(base, pack);
+                    }
                     if (elements >= 256) writeSplitProgress("members:before-finish; id=" + std::to_string(id));
                     const auto finishStarted = std::chrono::steady_clock::now();
                     nodes_.finish(id);
@@ -2165,6 +2194,28 @@ namespace wolvrix::lib::transform
             }
 
         private:
+            bool hasScalarPack(ValueId value, const LogicalType &scalar) const
+            {
+                if (graph_.valueShape(value).size() != 1 || graph_.valueShape(value).front() < 2) return false;
+                const auto width = graph_.valueWidth(value);
+                for (auto operation = graph_.valueDef(value); operation; operation = graph_.valueDef(value)) {
+                    const auto operands = graph_.opOperands(operation);
+                    const auto kind = graph_.opKind(operation);
+                    if (kind == ::wolvrix::lib::dialect::grh::op::concat ||
+                        kind == ::wolvrix::lib::dialect::grh::op::arrayCreate) {
+                        return operands.size() == static_cast<std::size_t>(width / scalar.width) &&
+                            std::ranges::all_of(operands, [&](ValueId operand) {
+                                return graph_.valueLogicalType(operand) == scalar;
+                            });
+                    }
+                    if (kind != ::wolvrix::lib::dialect::grh::op::assign || operands.size() != 1 ||
+                        graph_.valueWidth(operands.front()) != width || !nodes_.arrayOwners(operands.front()).empty())
+                        return false;
+                    value = operands.front();
+                }
+                return false;
+            }
+
             std::pair<SemanticId, ValueId> namedMemberSource(SemanticId target, ValueId base,
                                                            int64_t offset, const LogicalType &type) const
             {
@@ -3012,8 +3063,12 @@ namespace wolvrix::lib::transform
                         {
                             return finish(ValueId::invalid());
                         }
-                        return finish(createView(::wolvrix::lib::dialect::grh::op::mux,
-                                                 {condition, trueValue, falseValue}, key, sourceOp, producer));
+                        const auto selected = createView(::wolvrix::lib::dialect::grh::op::mux,
+                                                         {condition, trueValue, falseValue}, key, sourceOp, producer);
+                        // The projected arms still share the original FIRRTL when condition.
+                        if (core::readAttribute<bool>(graph_, producer, "firrtl.when").value_or(false))
+                            graph_.setAttr(graph_.valueDef(selected), "firrtl.when", true);
+                        return finish(selected);
                     }
                     default:
                         break;
@@ -3190,7 +3245,8 @@ namespace wolvrix::lib::transform
         public:
             StateSplitter(Graph &graph, GraphSplitter &splitter, SplitStaticArrayPass::Stats &stats,
                           bool keepDeclared, SemanticArrayNodes &nodes, GraphEvolutionTrace *trace = nullptr)
-                : graph_(graph), splitter_(splitter), stats_(stats), keepDeclared_(keepDeclared), trace_(trace), nodes_(nodes)
+                : graph_(graph), splitter_(splitter), stats_(stats), keepDeclared_(keepDeclared), trace_(trace), nodes_(nodes),
+                  singleClock_(graph.metadata("grhsim.model") == wolvrix::lib::core::AttributeValue(std::string("single-clock")))
             {
             }
 
@@ -4206,7 +4262,10 @@ namespace wolvrix::lib::transform
                     registerPortsBySymbol_[name].push_back(target);
                     bindMemberWriter(family, port.op, target, data, element, true);
                     nodes_.operation(target, ownerIds, element);
-                    nodes_.anchor(data, ownerIds, element);
+                    // A FIRRTL write Node owns its write operations. A data
+                    // operand can also feed named combinational consumers.
+                    if (singleClock_) nodes_.writerInputs(target, ownerIds, element);
+                    else nodes_.anchor(data, ownerIds, element);
                     if (trace_) trace_->step("rewrite", "static_state_write_selected",
                         {GraphEvolutionTrace::ref(port.op), GraphEvolutionTrace::ref(family.declaration),
                          GraphEvolutionTrace::ref(dataBase)},
@@ -4265,7 +4324,8 @@ namespace wolvrix::lib::transform
                     registerPortsBySymbol_[family.memberNames[static_cast<std::size_t>(i)]].push_back(target);
                     bindMemberWriter(family, op, target, data, i);
                     nodes_.operation(target, semantics, i);
-                    nodes_.anchor(data, semantics, i);
+                    if (singleClock_) nodes_.writerInputs(target, semantics, i);
+                    else nodes_.anchor(data, semantics, i);
                     if (trace_) trace_->step("split", "whole_state_writer_projected",
                         {GraphEvolutionTrace::ref(op), GraphEvolutionTrace::ref(dataBase)},
                         {GraphEvolutionTrace::ref(target), GraphEvolutionTrace::ref(data)},
@@ -4281,6 +4341,7 @@ namespace wolvrix::lib::transform
             bool keepDeclared_ = false;
             GraphEvolutionTrace *trace_ = nullptr;
             SemanticArrayNodes &nodes_;
+            bool singleClock_;
             bool changed_ = false;
             std::vector<StateFamily> families_;
             std::unordered_map<ValueId, std::vector<SemanticBinding>, ValueIdHash> readBindings_;

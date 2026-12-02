@@ -2200,11 +2200,12 @@ void testPublicSelfBoundary() {
     graph.addOperand(writer, value);
     const auto source = graph.addSemanticNode({0, tree.root(), "input", {}, {input}});
     const auto target = graph.addSemanticNode({0, tree.root(), "state$NEXT", {producer, writer}, {value}});
+    graph.addSemanticNode({0, tree.root(), "peer$NEXT", {}, {value}});
     graph.addSemanticBoundaryUse({source, target, input, producer, 0, "data"});
     auto snapshot = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});
     require(snapshot.complete && snapshot.connections.size() == 1 &&
             snapshot.connections.front().source == source && snapshot.connections.front().target == target,
-            "writer consuming its own implementation anchor fabricated a self dependency");
+            "writer consuming its own shared anchor fabricated a dependency on another owner");
     // A true source-language self reference has exact native use evidence.
     graph.addSemanticBoundaryUse({target, target, value, writer, 0, "data"});
     snapshot = ::wolvrix::lib::transform::semanticConnections(graph, {&target, 1});

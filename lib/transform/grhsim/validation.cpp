@@ -1,5 +1,6 @@
 #include "transform/grhsim/validation.hpp"
 
+#include "../constant_index.hpp"
 #include "core/detail/attribute_keys.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
@@ -166,6 +167,34 @@ bool isEventFreeModel(const core::Graph& graph)
     return graph.metadata("grhsim.model") == std::optional<core::AttributeValue>(std::string("single-clock"));
 }
 
+bool isStaticFireConstant(const core::Graph& graph, core::OperationId op)
+{
+    using namespace core;
+    if (graph.opKind(op) != dialect::grh::op::constant) return false;
+    const auto results = graph.opResults(op);
+    if (results.size() != 1) return false;
+    const auto value = results.front();
+    if (graph.valueType(value) != ValueType::Logic || graph.valueWidth(value) != 1 ||
+        graph.valueDomain(value) != LogicDomain::TwoState || !graph.valueShape(value).empty()) return false;
+    const auto users = graph.valueUsers(value);
+    if (users.empty() || !std::ranges::all_of(users, [&](const auto& user) {
+        if (user.operandIndex != 0) return false;
+        const auto kind = graph.opKind(user.operation);
+        return (dialect::grhsim::isWriter(kind) && kind != dialect::grhsim::op::latchWritePort) ||
+               kind == dialect::grhsim::op::systemTask || kind == dialect::grhsim::op::dpicCall;
+    })) return false;
+    const auto opSymbol = graph.operationSymbol(op);
+    const auto valueSymbol = graph.valueSymbol(value);
+    if (graph.isDeclaredSymbol(opSymbol) || graph.isDeclaredSymbol(valueSymbol) || graph.valueIsInput(value) ||
+        graph.valueIsOutput(value) || graph.valueIsInout(value) || !graph.opSemanticIds(op).empty() ||
+        !graph.valueSemanticIds(value).empty() || !graph.semanticBindingsForValue(value).empty() ||
+        !graph.semanticBoundaryUsesForValue(value).empty()) return false;
+    for (const auto& group : graph.generateGroups())
+        if (std::ranges::find(group.symbols, opSymbol) != group.symbols.end() ||
+            std::ranges::find(group.symbols, valueSymbol) != group.symbols.end()) return false;
+    return ::wolvrix::lib::transform::detail::constantIndex(graph, value) == 1;
+}
+
 std::string simulationStage(const core::Graph& graph)
 {
     if (graph.metadata(kExecutionFailed)) throw std::invalid_argument("Incomplete GrhSIM execution transformation");
@@ -203,11 +232,24 @@ std::string verifyGraph(const core::Graph& graph)
     std::set<Owner> leaves;
     std::unordered_map<OperationId, std::unordered_set<int64_t>, OperationIdHash> writerOrders;
     std::unordered_map<OperationId, StringListView, OperationIdHash> stateWriterOwners;
+    struct ResetWriter {
+        std::string_view supernode;
+        int64_t order;
+    };
+    std::unordered_map<OperationId, ResetWriter, OperationIdHash> stateResetWriters;
+    std::unordered_map<std::string_view, std::pair<ValueId, bool>> resetGroupKeys;
     const bool splitCommit = stage == "compute-commit-split" ||
                              stage == "compute-partitioned" || stage == "commit-partitioned";
     const bool singleClock = isEventFreeModel(graph);
     if (singleClock && stage != "converted" && stage != "event-free-activity-partitioned")
         return "Single-clock model has an incompatible partition stage";
+    std::unordered_set<OperationId, OperationIdHash> staticFire;
+    if (stage == "event-free-activity-partitioned") {
+        for (const auto op : graph.operations()) {
+            if (graph.opKind(op) == dialect::grh::op::constant && !ownerAttribute(graph, op) &&
+                isStaticFireConstant(graph, op)) staticFire.insert(op);
+        }
+    }
     const bool activityPartitioned = stage == "event-free-activity-partitioned" || graph.metadata(kActivityPartitioned).has_value();
     const bool partitionedCompute = activityPartitioned || stage == "compute-partitioned" ||
                                     stage == "commit-partitioned";
@@ -250,7 +292,7 @@ std::string verifyGraph(const core::Graph& graph)
         }
         const auto owner = ownerAttribute(graph, op);
         if (stage == "converted" && owner) return "Converted graph already has partition owners";
-        if (stage != "converted" && !declaration && (!owner || owner->empty()))
+        if (stage != "converted" && !declaration && (!owner || owner->empty()) && !staticFire.contains(op))
             return "Partitioned graph has an executable op without an owner";
         if (owner)
         {
@@ -277,7 +319,21 @@ std::string verifyGraph(const core::Graph& graph)
                 return "Commit accepts only design state writes and their constants";
             if (writer && root != (splitCommit ? "commit" : "compute"))
                 return "Design state writer has the wrong phase owner";
-            if (writer && activityPartitioned) {
+            const bool resetGroup = singleClock && activityPartitioned && compute &&
+                                    (*owner)[1].starts_with(kResetPartitionPrefix);
+            if (resetGroup) {
+                const auto reset = core::readAttribute<std::string>(graph, op, "firrtl.resetWriter");
+                if (!writer || (reset != "sync" && reset != "async"))
+                    return "Reset supernode requires a FIRRTL reset writer";
+                const auto target = dialect::grhsim::writerTarget(graph, op);
+                const auto order = core::readAttribute<int64_t>(graph, op, "writerOrder").value();
+                if (!stateResetWriters.try_emplace(target, ResetWriter{(*owner)[1], order}).second)
+                    return "Design state has multiple separated reset writers";
+                const std::pair key{graph.opOperands(op)[1], reset == "async"};
+                const auto [saved, inserted] = resetGroupKeys.try_emplace((*owner)[1], key);
+                if (!inserted && saved->second != key)
+                    return "Reset supernode has inconsistent enable or reset type";
+            } else if (writer && activityPartitioned) {
                 const auto target = dialect::grhsim::writerTarget(graph, op);
                 const auto [first, inserted] = stateWriterOwners.try_emplace(target, *owner);
                 if (!inserted && !sameOwner(first->second, *owner))
@@ -298,6 +354,7 @@ std::string verifyGraph(const core::Graph& graph)
                 const auto producer = graph.valueDef(input);
                 if (!producer) continue;
                 const auto source = pathOf(producer);
+                if (source.empty() && staticFire.contains(producer)) continue;
                 if (source.empty()) return "Executable value depends on an unowned producer";
                 if (source[0] == root) continue;
                 if (source[0] == "event" && dialect::grhsim::isFire(graph, input)) continue;
@@ -330,6 +387,18 @@ std::string verifyGraph(const core::Graph& graph)
         for (const auto& port : graph.inoutPorts())
             if (!validOutput(port.out) || !validOutput(port.oe)) return "Top inout was not extracted to Output";
         if (const auto problem = partitionTopology(graph, partitionedCompute, activityPartitioned); !problem.empty()) return problem;
+        if (!stateResetWriters.empty()) {
+            const auto order = std::get<std::vector<std::string>>(*graph.metadata(kComputePartitionOrder));
+            std::unordered_map<std::string_view, std::size_t> ordinals;
+            for (std::size_t i = 0; i < order.size(); ++i) ordinals.emplace(order[i], i);
+            for (const auto& [state, reset] : stateResetWriters) {
+                if (reset.order != *std::ranges::max_element(writerOrders.at(state)))
+                    return "Separated reset writer must have the last writer priority";
+                if (const auto ordinary = stateWriterOwners.find(state); ordinary != stateWriterOwners.end() &&
+                    ordinals.at(ordinary->second[1]) >= ordinals.at(reset.supernode))
+                    return "Reset supernode must follow the ordinary writers to its state";
+            }
+        }
     }
     return {};
 }

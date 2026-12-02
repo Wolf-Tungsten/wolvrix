@@ -619,7 +619,8 @@ ValueId Lowerer::stateRead(const Driver& driver, std::span<const ExprId> indices
 }
 void Lowerer::stateWrite(const Driver& driver, const Declaration::Register& state, ValueId enable,
                          const std::vector<ValueId>& indices, ValueId data, Range range, bool resetWriter) {
-    SemanticScope scope(currentSemantic_, driver.nextSemantic);
+    const auto owner = resetWriter ? driver.semantic : driver.nextSemantic;
+    SemanticScope scope(currentSemantic_, owner);
     const auto writer = graph_.createTemporaryOperation(indices.empty() ? ::wolvrix::lib::dialect::grh::op::registerWritePort : ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort);
     graph_.addOperand(writer, enable);
     for (const auto value : indices) graph_.addOperand(writer, value);
@@ -638,19 +639,17 @@ void Lowerer::stateWrite(const Driver& driver, const Declaration::Register& stat
     graph_.setAttr(writer, "regSymbol", driver.regSymbol); graph_.setAttr(writer, "eventEdge", edges);
     writerOrder_.assign(graph_, writer, driver.regSymbol);
     graph_.setOpSrcLocView(writer, location(range));
-    // All ordered writers belong to one next-state Node. The real operations
-    // retain enable, indices, event and order; no data operand stands in for
-    // the complete next-state computation.
+    // Ordinary writes implement NEXT. Reset belongs with the current state.
     setOpSemantic(writer);
     for (auto use : graph_.semanticBoundaryUsesForValue(clock)) {
-        if (use.source != 0 && use.target == driver.nextSemantic && use.value == clock && !use.user.valid()) {
+        if (use.source != 0 && use.target == owner && use.value == clock && !use.user.valid()) {
             use.user = writer;
             use.operandIndex = clockOperand;
             use.kind = "clock";
             graph_.addSemanticBoundaryUse(std::move(use));
         }
     }
-    if (driver.nextSemantic && driver.semantic)
+    if (!resetWriter && driver.nextSemantic && driver.semantic)
         graph_.addSemanticBoundaryUse({driver.nextSemantic, driver.semantic, {}, writer,
             std::numeric_limits<uint32_t>::max(), "state_update"});
 }
@@ -840,6 +839,7 @@ void Lowerer::connect(const Connection& connection) {
         const LogicalType bit{core::ValueType::Logic, 1, false};
         if (state.reset) {
             const auto reset = op(::wolvrix::lib::dialect::grh::op::bitNot, bit, {expression(*state.reset)}, connection.range);
+            if (currentSemantic_) graph_.setAttr(graph_.valueDef(reset), "firrtl.resetInhibit", true);
             enable = op(::wolvrix::lib::dialect::grh::op::bitAnd, bit, {enable, reset}, connection.range);
         }
         std::vector<ValueId> indices;
@@ -1700,7 +1700,7 @@ ModuleSignature Lowerer::run() {
         for (const auto& leaf : semantics_.leavesCached(declaration.type)) {
             const auto& driver = findDriver(name, leaf.fields);
             if (!driver.value) continue;
-            SemanticScope scope(currentSemantic_, driver.nextSemantic);
+            SemanticScope scope(currentSemantic_, driver.semantic);
             const auto data = adapt(expression(*declaration.state->initial, leaf.fields), logical(leaf), declaration.range);
             stateWrite(driver, *declaration.state, expression(*declaration.state->reset), {}, data, declaration.range, true);
         }

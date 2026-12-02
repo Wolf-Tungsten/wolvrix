@@ -1817,9 +1817,10 @@ void namedOneBitConcatSource()
         "alias-analysis did not retire the sign-bit child while keeping its named Mux");
 }
 
-void repeatedConcatChildWitnesses(bool slicedUsers, bool stateUsers = false)
+void repeatedConcatChildWitnesses(bool slicedUsers, bool stateUsers = false, bool singleClock = false)
 {
     Fixture f(true);
+    if (singleClock) f.graph.setMetadata("grhsim.model", std::string("single-clock"));
     f.staticReaders = 1;
     const auto high = f.input("h", 128), comparison = f.input("c", 256);
     const auto clock = stateUsers ? f.input("clock", 1) : ValueId{};
@@ -1908,6 +1909,13 @@ void repeatedConcatChildWitnesses(bool slicedUsers, bool stateUsers = false)
                             (connection.source == relation.after || connection.source == f.graph.valueSemanticIds(clock).front());
                     }), "state projection confused independent same-value source siblings");
                 const auto members = f.graph.semanticNodeOperations(stateChild->after);
+                if (singleClock) {
+                    require(f.graph.semanticNodeAnchors(stateChild->after).empty(),
+                        "single-clock write child claimed the shared combinational RHS anchor");
+                    require(std::any_of(members.begin(), members.end(), [&](const auto operation) {
+                        return f.graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::registerWritePort;
+                    }), "single-clock write child lost its register write operation");
+                }
                 require(std::none_of(members.begin(), members.end(), [&](const auto operation) {
                     return f.graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::concat;
                 }), "repeated source state child retained the whole reconstruction");
@@ -3064,6 +3072,64 @@ void unmaterializedStateCutsDoNotPropagate()
     require(f.graph.semanticNodeBitSlices().empty(), "random state unexpectedly acquired split identities");
 }
 
+void synchronousResetPreservesUpdateCuts()
+{
+    Fixture f(true);
+    f.staticReaders = 1;
+    const auto clock = f.input("clock", 1), reset = f.input("reset", 1);
+    const auto high = f.input("high", 64), low = f.input("low", 64);
+    const auto enable = f.constant("1'b1"), zero = f.constant("128'h0");
+    const auto state = f.graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, f.graph.internSymbol("state"));
+    ::wolvrix::lib::dialect::grh::setStateLogicalType(f.graph, state, f.type(128));
+    ::wolvrix::lib::dialect::grh::setStateInitSpec(f.graph, state,
+        {{::wolvrix::lib::dialect::grh::InitKind::Constant, "128'h0"}});
+    const auto read = f.compute(::wolvrix::lib::dialect::grh::op::registerReadPort, f.type(128), {});
+    f.graph.setAttr(f.graph.valueDef(read), "regSymbol", std::string("state"));
+    f.own("state", read, {state, f.graph.valueDef(read)});
+    f.slice("lowOut", read, 0, 64);
+    f.slice("highOut", read, 64, 64);
+    const auto whole = f.compute(::wolvrix::lib::dialect::grh::op::eq, f.type(1), std::array{read, zero});
+    f.own("isZero", whole);
+    f.graph.bindOutputPort("isZero", whole);
+
+    const auto data = f.compute(::wolvrix::lib::dialect::grh::op::concat, f.type(128), std::array{high, low});
+    const auto addWriter = [&](ValueId condition, ValueId value, int64_t order) {
+        const auto writer = f.graph.createOperation(::wolvrix::lib::dialect::grh::op::registerWritePort);
+        for (const auto operand : {condition, value, clock}) f.graph.addOperand(writer, operand);
+        f.graph.setAttr(writer, "regSymbol", std::string("state"));
+        f.graph.setAttr(writer, "writerOrder", order);
+        f.graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge"});
+        return writer;
+    };
+    const auto update = addWriter(enable, data, 0);
+    const auto resetWriter = addWriter(reset, zero, 1);
+    f.graph.setAttr(resetWriter, "firrtl.resetWriter", std::string("sync"));
+    f.own("state$NEXT", data, {f.graph.valueDef(data), update, resetWriter});
+    const auto reference = f.design.clone();
+    run(f);
+    require(!f.graph.findOperation("state") && f.graph.findOperation("state$63_0") &&
+            f.graph.findOperation("state$127_64"),
+        "synchronous reset hid the profitable 64-bit NEXT assignment boundary");
+    std::set<std::string> resetTargets;
+    for (const auto operation : f.graph.operations()) {
+        if (f.graph.opKind(operation) != ::wolvrix::lib::dialect::grh::op::registerWritePort ||
+            readAttribute<std::string>(f.graph, operation, "firrtl.resetWriter") != "sync") continue;
+        const auto symbol = readAttribute<std::string>(f.graph, operation, "regSymbol");
+        require(symbol && f.graph.opOperands(operation).front() == reset &&
+            readAttribute<int64_t>(f.graph, operation, "writerOrder") == 1,
+            "split reset writer lost its target, enable or priority");
+        require(resetTargets.insert(*symbol).second, "split state duplicated a reset writer");
+    }
+    require(resetTargets == std::set<std::string>{"state$63_0", "state$127_64"}, "split state lost a reset writer");
+    compare(*reference.findGraph("top"), f.graph, {
+        {{"clock", 0}, {"high", 13}, {"low", 37}},
+        {{"clock", 1}, {"high", 13}, {"low", 37}},
+        {{"clock", 0}, {"reset", 1}, {"high", 71}, {"low", 23}},
+        {{"clock", 1}, {"reset", 1}, {"high", 71}, {"low", 23}},
+        {{"clock", 0}},
+    });
+}
+
 void deepComponentDag()
 {
     Fixture f(true);
@@ -3092,6 +3158,8 @@ int main()
 {
     try {
         fourStateMuxOracle();
+        activeCase = "synchronous reset preserves the NEXT assignment cut";
+        synchronousResetPreservesUpdateCuts();
         activeCase = "GSIM scalar cut cost and whole reconstruction";
         gsimScalarCutPolicy();
         activeCase = "split child reference to named one-bit concat operand";
@@ -3107,6 +3175,8 @@ int main()
         repeatedConcatChildWitnesses(true);
         activeCase = "same-value split sibling state reconstruction witnesses";
         repeatedConcatChildWitnesses(false, true);
+        activeCase = "single-clock writer keeps projected RHS on the producer";
+        repeatedConcatChildWitnesses(false, true, true);
         activeCase = "co-anchor array static/dynamic reader demand";
         coanchorArrayStaticAndDynamic(false);
         activeCase = "co-anchor four-state array static/dynamic reader demand";

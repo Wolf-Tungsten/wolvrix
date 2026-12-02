@@ -1,6 +1,7 @@
 #include "transform/event_exemption.hpp"
 
 #include "core/attributes.hpp"
+#include "core/detail/attribute_keys.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 
@@ -14,9 +15,58 @@ namespace {
 using namespace core;
 namespace grh = dialect::grh;
 
+const bool registeredClockGateAttribute = [] {
+    constexpr std::string_view keys[]{kFirrtlClockGate};
+    core::detail::registerAttributeKeys(keys);
+    return true;
+}();
+
 bool scalarBit(const Graph& graph, ValueId value) {
     return value && graph.valueType(value) == ValueType::Logic && graph.valueWidth(value) == 1 &&
            graph.valueShape(value).empty();
+}
+
+std::unordered_set<ValueId, ValueIdHash> externalInputBridges(const Graph& graph) {
+    std::unordered_set<ValueId, ValueIdHash> result;
+    const auto metadata = graph.metadata("firrtl.externalInstanceInputPorts");
+    if (!metadata) return result;
+    if (const auto* ports = std::get_if<std::vector<std::string>>(&*metadata)) {
+        for (const auto& port : *ports) {
+            const auto value = graph.findValue(port);
+            if (value) result.insert(value);
+        }
+    }
+    return result;
+}
+
+ValueId bypassInputBridge(const Graph& graph, const std::unordered_set<ValueId, ValueIdHash>& ports, ValueId value) {
+    if (!ports.contains(value)) return value;
+    const auto definition = graph.valueDef(value);
+    if (!definition || graph.opKind(definition) != grh::op::assign) return value;
+    const auto operands = graph.opOperands(definition);
+    if (operands.size() != 1 || !graph.sameValueType(value, operands.front())) return value;
+    return operands.front();
+}
+
+ValueId inlineGateInputs(Graph& graph, const std::unordered_set<ValueId, ValueIdHash>& ports, ValueId gate) {
+    const auto source = bypassInputBridge(graph, ports, gate);
+    if (source != gate) return source;
+    const auto definition = graph.valueDef(gate);
+    if (!definition || !graph.valueSemanticIds(gate).empty()) return gate;
+    const auto kind = graph.opKind(definition);
+    if (kind != grh::op::bitOr && kind != grh::op::logicOr) return gate;
+    const auto operands = graph.opOperands(definition);
+    if (operands.size() != 2) return gate;
+    const auto enable = bypassInputBridge(graph, ports, operands[0]);
+    const auto testEnable = bypassInputBridge(graph, ports, operands[1]);
+    if (enable == operands[0] && testEnable == operands[1]) return gate;
+    const auto combined = graph.createTemporaryOperation(kind);
+    const auto value = graph.createTemporaryValue(graph.valueLogicalType(gate));
+    graph.addOperand(combined, enable);
+    graph.addOperand(combined, testEnable);
+    graph.addResult(combined, value);
+    graph.copyOpSrcLoc(combined, graph, definition);
+    return value;
 }
 
 enum class ClockSource { Unknown, Low, High, Root };
@@ -200,6 +250,8 @@ core::PassResult EventExemptionPass::run() {
         ClockGates gates(*graph, clock);
         ConsumerCounts counts;
         const auto consumers = collectConsumers(*graph, gates, counts);
+        const auto bridgeInputs = externalInputBridges(*graph);
+        std::unordered_map<ValueId, ValueId, ValueIdHash> inlinedGates;
         const auto constantBit = [&](bool bit) {
             const auto literal = graph->createTemporaryOperation(grh::op::constant);
             const auto value = graph->createTemporaryValue({ValueType::Logic, 1, false});
@@ -218,11 +270,17 @@ core::PassResult EventExemptionPass::run() {
                     enable = zero;
                 }
                 for (const auto gate : path.gates) {
+                    // The flattened port copies carried clock inputs across the model boundary.
+                    // The register write can use the parent signals directly.
+                    const auto [input, inserted] = inlinedGates.try_emplace(gate, gate);
+                    if (inserted && !bridgeInputs.empty()) input->second = inlineGateInputs(*graph, bridgeInputs, gate);
                     const auto guard = graph->createTemporaryOperation(grh::op::bitAnd);
                     const auto guarded = graph->createTemporaryValue(graph->valueLogicalType(enable));
                     graph->addOperand(guard, enable);
-                    graph->addOperand(guard, gate);
+                    graph->addOperand(guard, input->second);
                     graph->addResult(guard, guarded);
+                    // Operand 1 is the outer clock condition for partitioning.
+                    graph->setAttr(guard, kFirrtlClockGate, true);
                     graph->copyOpSrcLoc(guard, *graph, op);
                     graph->setOpSemanticIds(guard, graph->opSemanticIds(op));
                     enable = guarded;

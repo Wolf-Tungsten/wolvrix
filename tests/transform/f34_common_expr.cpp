@@ -299,6 +299,39 @@ void namedConsumerCount()
             }
 }
 
+void physicalConsumerCountIgnoresDeadCone()
+{
+    namespace op = ::wolvrix::lib::dialect::grh::op;
+    for (const bool liveConcat : {false, true}) {
+        Fixture f;
+        f.graph.setMetadata("firrtl.nodeAnnotations", true);
+        const auto data = f.input("data", 2);
+        const auto gate = f.input("gate", 2);
+        const auto first = f.compute(op::bitAnd, 2, {data, gate});
+        const auto second = f.compute(op::bitAnd, 2, {data, gate});
+        const auto firstUse = f.compute(op::bitNot, 2, {first});
+        const auto secondUse = f.compute(op::bitXor, 2, {second, gate});
+        const auto result = f.compute(op::bitOr, 2, {firstUse, secondUse});
+        const auto node = f.own("out", result);
+        f.graph.bindOutputPort("out", result);
+        const auto concat = f.compute(op::concat, 4, {first, gate});
+        const auto concatOp = f.graph.valueDef(concat);
+        const auto useOp = f.graph.valueDef(secondUse);
+        for (const auto value : {first, second, firstUse, secondUse, concat})
+            f.graph.setOpSemanticIds(f.graph.valueDef(value), std::span(&node, 1));
+        if (liveConcat) {
+            const auto extra = f.compute(op::assign, 4, {concat});
+            f.own("extra", extra);
+            f.graph.bindOutputPort("extra", extra);
+        }
+
+        f.pass(std::make_unique<transform::CommonExprPass>());
+        require(f.graph.valueDef(concat) == concatOp, "CSE erased the concat before DCE");
+        require(f.graph.opOperands(useOp).front() == (liveConcat ? first : second),
+                "CSE fanout did not distinguish reachable and dead consumers");
+    }
+}
+
 void namedComparisonWithOneConsumer()
 {
     namespace op = ::wolvrix::lib::dialect::grh::op;
@@ -369,7 +402,7 @@ void namedWrappedLogic()
 {
     namespace op = ::wolvrix::lib::dialect::grh::op;
     for (const auto [kind, count] : {std::pair{op::bitAnd, 4}, std::pair{op::bitAnd, 5},
-                                    std::pair{op::eq, 2}, std::pair{op::mux, 2}}) {
+                                    std::pair{op::bitOr, 2}, std::pair{op::eq, 2}, std::pair{op::mux, 2}}) {
         Fixture f;
         f.graph.setMetadata("firrtl.nodeAnnotations", true);
         const auto match = f.input("match", 1);
@@ -414,7 +447,7 @@ void namedWrappedLogic()
             const auto outputs = oracle.eval({{"match", bits & 1}, {"enable", bits >> 1}}).outputs;
             for (const auto& [_, value] : outputs)
                 require(slang::SVInt::fromString(value).as<uint64_t>() ==
-                            uint64_t(bits == 3 || (kind == op::eq && bits == 0)),
+                            uint64_t(kind == op::bitOr ? bits != 0 : bits == 3 || (kind == op::eq && bits == 0)),
                         "CSE changed a wrapped logic result");
         }
     }
@@ -466,7 +499,7 @@ void namedTwoAssignmentNodes()
     }
 }
 
-void namedSliceThroughLocalCopies()
+void namedSliceThroughLocalCopies(bool narrowed)
 {
     namespace op = ::wolvrix::lib::dialect::grh::op;
     Fixture f;
@@ -482,6 +515,8 @@ void namedSliceThroughLocalCopies()
         f.graph.setAttr(slice, "sliceStart", int64_t{0});
         f.graph.setAttr(slice, "sliceEnd", int64_t{1});
         const auto localCopy = f.compute(op::assign, 2, {bits});
+        if (narrowed)
+            f.graph.setAttr(f.graph.valueDef(localCopy), transform::kNarrowedSliceReference, true);
         const auto anchor = f.compute(op::assign, 2, {localCopy});
         const auto node = f.own("tagSlice" + std::to_string(index), anchor);
         f.graph.setOpSemanticIds(slice, std::span(&node, 1));
@@ -955,7 +990,8 @@ void equivalentStaticRegisterArrayReads()
     const auto& graph = *ingested.design->findGraph("Top");
     const auto& tree = *graph.semanticTree();
     const auto find = [&](const std::string& name) { return tree.findNode(tree.root(), name); };
-    constexpr std::array matches{"_w_hit_vec_vmid_hit_T", "_hitVec_hit_vmid_hit_T", "_hitVec_hit_vmid_hit_T_96"};
+    constexpr std::array matches{"_w_hit_vec_vmid_hit_T", "_hitVec_hit_vmid_hit_T", "_hitVec_hit_vmid_hit_T_96",
+                                 "sameIndex3", "sameIndex4"};
     for (const std::string prefix : {"a.", "b."}) {
         for (const auto* name : matches) {
             const auto node = find(prefix + name);
@@ -982,7 +1018,7 @@ void equivalentStaticRegisterArrayReads()
             oracle.eval({{"clock", 0}});
             const auto outputs = oracle.eval({{"clock", 1}, {"tag", tag}, {"index", index}}).outputs;
             const auto expected = [&](uint64_t data) {
-                return ((tag == data) ? 28u : 0u) | ((tag == 52) ? 2u : 0u) |
+                return ((tag == data) ? 124u : 0u) | ((tag == 52) ? 2u : 0u) |
                        (tag == (index == 0 ? data : 52));
             };
             require(slang::SVInt::fromString(outputs.at("left")).as<uint64_t>() == expected(18) &&
@@ -1071,10 +1107,10 @@ void representativeRetiresDuplicateRegisterReadIndex()
     ::wolvrix::lib::dialect::grh::setStateInitSpec(f.graph, storage, {{::wolvrix::lib::dialect::grh::InitKind::Constant, "24'ha76329"}});
     const auto storageNode = f.graph.addSemanticNode({0, f.tree.root(), "state", {storage}, {}});
 
-    std::array<ValueId, 2> indices;
-    std::array<SemanticId, 2> indexNodes;
-    std::array<SemanticId, 2> readNodes;
-    std::array<OperationId, 2> readOps;
+    std::array<ValueId, 5> indices;
+    std::array<SemanticId, 5> indexNodes;
+    std::array<SemanticId, 5> readNodes;
+    std::array<OperationId, 5> readOps;
     for (std::size_t i = 0; i < indices.size(); ++i) {
         const auto slice = f.compute(::wolvrix::lib::dialect::grh::op::sliceStatic, 2, {selector});
         const auto sliceOp = f.graph.valueDef(slice);
@@ -1082,7 +1118,7 @@ void representativeRetiresDuplicateRegisterReadIndex()
         f.graph.setAttr(sliceOp, "sliceEnd", int64_t{1});
         const auto index = f.compute(::wolvrix::lib::dialect::grh::op::assign, 2, {slice});
         indices[i] = index;
-        const auto indexNode = f.own(i == 0 ? "aDuplicate" : "zRepresentative", index);
+        const auto indexNode = f.own(i == 1 ? "zRepresentative" : "duplicate" + std::to_string(i), index);
         indexNodes[i] = indexNode;
         f.graph.setOpSemanticIds(sliceOp, std::span(&indexNode, 1));
         f.graph.addSemanticBoundaryUse({selectorNode, indexNode, selector, sliceOp, 0});
@@ -1099,12 +1135,14 @@ void representativeRetiresDuplicateRegisterReadIndex()
         f.graph.bindOutputPort(output, read);
     }
     std::vector<int64_t> sourceOrder(f.tree.nodeCapacity());
-    sourceOrder[indexNodes[0]] = 2;
+    for (std::size_t i = 0; i < indexNodes.size(); ++i)
+        sourceOrder[indexNodes[i]] = static_cast<int64_t>(i + 2);
     sourceOrder[indexNodes[1]] = 1;
     f.graph.setMetadata("firrtl.commonExprSourceOrder", std::move(sourceOrder));
 
     f.pass(std::make_unique<transform::CommonExprPass>());
-    require(!f.tree.contains(indexNodes[0]) && f.tree.contains(indexNodes[1]),
+    require(f.tree.contains(indexNodes[1]) &&
+                std::ranges::count_if(indexNodes, [&](auto node) { return f.tree.contains(node); }) == 1,
             "CSE did not keep the earlier representative for an indexed register read");
     f.pass(std::make_unique<transform::DeadCodeElimPass>());
     for (std::size_t i = 0; i < readOps.size(); ++i) {
@@ -1161,6 +1199,15 @@ void namedArrayBoundariesKeepIndependentRepresentatives()
         require(find("arrayBit") && find("third"), "CSE retired a distinct array expression or its scalar representative");
         for (const auto name : {"first", "second", "fourth", "fifth"})
             require(!find(name), "CSE kept a duplicate under the same array boundary");
+    }
+    for (const auto* name : {"arrayBit", "third"}) {
+        const auto left = graph.semanticNodeState(tree.findNode(tree.root(), std::string("ld.") + name));
+        const auto right = graph.semanticNodeState(tree.findNode(tree.root(), std::string("st.") + name));
+        require(left.anchors.size() == 1 && right.anchors.size() == 1 && left.anchors != right.anchors,
+                "Physical CSE shared independently retained named anchors");
+        require(std::ranges::none_of(right.operations, [&](OperationId operation) {
+                    return std::ranges::find(left.operations, operation) != left.operations.end();
+                }), "Physical CSE shared operations across independent array boundaries");
     }
     grhsim_test::Oracle oracle(graph);
     for (uint64_t source = 0; source < 4; ++source)
@@ -1703,6 +1750,11 @@ void splitArrayNormalizesIdentityConcatAnchors()
     for (std::size_t index = 0; index < sameOrder.size(); ++index)
         sameOrder[index] = makeNamedConcat("same" + std::to_string(index), false, index % 2 + 1);
     const auto differentOrder = makeNamedConcat("differentOrder", true, 2);
+    const auto [source, packed, anchor] = sameOrder.front();
+    const auto inverted = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, 4, {anchor});
+    const auto invertedNode = f.own("same0Inverted", inverted);
+    f.graph.bindOutputPort("same0Inverted", inverted);
+    f.graph.addSemanticBoundaryUse({source, invertedNode, anchor, f.graph.valueDef(inverted), 0, "data"});
     f.tree.flatten();
 
     f.pass(std::make_unique<transform::SplitStaticArrayPass>());
@@ -1740,6 +1792,8 @@ void splitArrayNormalizesIdentityConcatAnchors()
                     "split-pass anchor normalization changed concat semantics");
         require(slang::SVInt::fromString(outputs.at("differentOrderOut")).as<uint64_t>() == reversed,
                 "split-pass anchor normalization changed concat operand order");
+        require(slang::SVInt::fromString(outputs.at("same0Inverted")).as<uint64_t>() == (expected ^ 15),
+                "split-pass anchor normalization changed inverted concat output");
     }
 }
 
@@ -1856,7 +1910,7 @@ void equivalentConstantSpellings()
     f.graph.setMetadata("firrtl.nodeAnnotations", true);
     const auto input = f.input("request", 3);
     const auto inputNode = f.own("request", input);
-    constexpr std::array literals{"3'b001", "3'h1", "3'd2"};
+    constexpr std::array literals{"3'b001", "3'h1", "3'd1", "3'o1", "3'b01", "3'd2"};
     std::array<SemanticId, literals.size()> comparisons;
     for (std::size_t i = 0; i < literals.size(); ++i) {
         const auto constant = f.compute(::wolvrix::lib::dialect::grh::op::constant, 3, {});
@@ -1874,21 +1928,23 @@ void equivalentConstantSpellings()
         f.graph.bindOutputPort(name, out);
     }
     std::vector<int64_t> ranks(f.tree.nodeCapacity());
-    ranks[comparisons[0]] = 2;
+    for (std::size_t i = 0; i < comparisons.size(); ++i)
+        ranks[comparisons[i]] = static_cast<int64_t>(i + 2);
     ranks[comparisons[1]] = 1;
-    ranks[comparisons[2]] = 3;
     f.graph.setMetadata("firrtl.commonExprSourceOrder", std::move(ranks));
 
     f.pass(std::make_unique<transform::CommonExprPass>());
     f.pass(std::make_unique<transform::DeadCodeElimPass>());
     require(!f.tree.contains(comparisons[0]) && f.tree.contains(comparisons[1]),
             "CSE did not use equal literal bits to select the earlier comparison");
-    require(f.tree.contains(comparisons[2]), "CSE retired a comparison to a different constant");
+    require(f.tree.contains(comparisons.back()) &&
+                std::ranges::count_if(comparisons, [&](auto node) { return f.tree.contains(node); }) == 2,
+            "CSE did not distinguish equal and different constants");
     grhsim_test::Oracle oracle(f.graph);
     for (uint64_t inputValue = 0; inputValue < 8; ++inputValue) {
         const auto outputs = oracle.eval({{"request", inputValue}}).outputs;
         for (std::size_t i = 0; i < comparisons.size(); ++i) {
-            const auto expected = inputValue == (i < 2 ? 1 : 2);
+            const auto expected = inputValue == (i + 1 < comparisons.size() ? 1 : 2);
             require(slang::SVInt::fromString(outputs.at("out" + std::to_string(i))).as<uint64_t>() == expected,
                     "CSE changed the value of a constant comparison");
         }
@@ -1935,6 +1991,28 @@ void constantForwardingKeepsIndependentSources()
     }
 }
 
+void sharedConstantDoesNotInventNamedDependency()
+{
+    Fixture f;
+    const auto literal = f.compute(::wolvrix::lib::dialect::grh::op::constant, 1, {});
+    f.graph.setAttr(f.graph.valueDef(literal), "constValue", std::string("1'h1"));
+    const auto source = f.own("source", literal);
+    const auto shared = f.compute(::wolvrix::lib::dialect::grh::op::assign, 1, {literal});
+    const auto assign = f.graph.valueDef(shared);
+    f.graph.setAttr(assign, "firrtl.constantAssignment", true);
+    const auto explicitConsumer = f.own("explicitConsumer", shared);
+    const auto independent = f.own("independent", shared);
+    f.graph.addSemanticBoundaryUse({source, explicitConsumer, literal, assign, 0, "data"});
+
+    const auto snapshot = transform::semanticConnections(f.graph);
+    require(std::ranges::any_of(snapshot.connections, [&](const auto& edge) {
+        return edge.source == source && edge.target == explicitConsumer && edge.kind == "dependency";
+    }), "the explicit use of a named constant lost its dependency");
+    require(std::ranges::none_of(snapshot.connections, [&](const auto& edge) {
+        return edge.target == independent && edge.kind == "dependency";
+    }), "a shared literal invented a dependency on an independent named constant");
+}
+
 void equivalentArrayCoordinates()
 {
     Fixture f;
@@ -1946,10 +2024,13 @@ void equivalentArrayCoordinates()
     const std::array indices{
         f.compute(::wolvrix::lib::dialect::grh::op::constant, 1, {}),
         f.compute(::wolvrix::lib::dialect::grh::op::constant, 32, {}),
+        f.compute(::wolvrix::lib::dialect::grh::op::constant, 2, {}),
+        f.compute(::wolvrix::lib::dialect::grh::op::constant, 3, {}),
+        f.compute(::wolvrix::lib::dialect::grh::op::constant, 4, {}),
         f.compute(::wolvrix::lib::dialect::grh::op::constant, 1, {}),
         f.compute(::wolvrix::lib::dialect::grh::op::constant, 2, {}),
         dynamicIndex};
-    const std::array literals{"1'b0", "32'b0", "1'b1", "2'b10"};
+    const std::array literals{"1'b0", "32'b0", "2'b0", "3'b0", "4'b0", "1'b1", "2'b10"};
     for (std::size_t i = 0; i < literals.size(); ++i)
         f.graph.setAttr(f.graph.valueDef(indices[i]), "constValue", std::string(literals[i]));
 
@@ -1972,14 +2053,14 @@ void equivalentArrayCoordinates()
 
     f.pass(std::make_unique<transform::CommonExprPass>());
     f.pass(std::make_unique<transform::DeadCodeElimPass>());
-    require(f.tree.contains(reads[0]) != f.tree.contains(reads[1]),
-            "CSE failed to retire a duplicate array read with a differently sized index");
-    for (std::size_t i = 2; i < reads.size(); ++i)
+    require(std::ranges::count_if(std::span(reads).first(5), [&](auto node) { return f.tree.contains(node); }) == 1,
+            "CSE failed to retire duplicate array reads with differently sized indices");
+    for (std::size_t i = 5; i < reads.size(); ++i)
         require(f.tree.contains(reads[i]), "CSE retired an array read at a distinct coordinate");
     grhsim_test::Oracle oracle(f.graph);
     for (uint64_t index = 0; index < 4; ++index) {
         const std::array<uint64_t, reads.size()> expected{
-            0x15, 0x15, 0xa7, 0, index < 2 ? (uint64_t{0xa715} >> (index * 8)) & 0xff : 0};
+            0x15, 0x15, 0x15, 0x15, 0x15, 0xa7, 0, index < 2 ? (uint64_t{0xa715} >> (index * 8)) & 0xff : 0};
         const auto outputs = oracle.eval({{"array", 0xa715}, {"index", index}}).outputs;
         for (std::size_t i = 0; i < expected.size(); ++i)
             require(slang::SVInt::fromString(outputs.at("out" + std::to_string(i))).as<uint64_t>() == expected[i],
@@ -2017,7 +2098,8 @@ void namedAssignmentsWithResolvedInputs()
         }
         const auto extra = f.input("extra", 1);
         f.own("extra", extra);
-        std::vector<SemanticId> nodes(arrayCohort ? 5 : 2);
+        const bool retireDuplicates = inputKind == InputKind::Shared || arrayCohort;
+        std::vector<SemanticId> nodes(retireDuplicates ? 5 : 2);
         for (std::size_t i = 0; i < nodes.size(); ++i) {
             const auto data = i == 0 ? firstInput : secondInput;
             const auto packed = f.compute(::wolvrix::lib::dialect::grh::op::concat, 2, {data, extra});
@@ -2038,7 +2120,6 @@ void namedAssignmentsWithResolvedInputs()
 
         f.pass(std::make_unique<transform::CommonExprPass>());
         require(f.tree.contains(nodes[1]), "CSE retired the earlier ranked representative");
-        const bool retireDuplicates = inputKind == InputKind::Shared || arrayCohort;
         for (const auto node : nodes) {
             if (node != nodes[1])
                 require(f.tree.contains(node) != retireDuplicates,
@@ -2092,10 +2173,12 @@ int main()
         retainedBindings();
         namedExpressionRetirement();
         namedConsumerCount();
+        physicalConsumerCountIgnoresDeadCone();
         namedComparisonWithOneConsumer();
         namedWrappedLogic();
         namedTwoAssignmentNodes();
-        namedSliceThroughLocalCopies();
+        namedSliceThroughLocalCopies(false);
+        namedSliceThroughLocalCopies(true);
         sharedAssignmentCanRepresentDuplicate();
         sharedAssignmentWithSamePhysicalInput();
         sharedMuxRetiresDuplicateLanes();
@@ -2121,6 +2204,7 @@ int main()
         arrayValueIdentity();
         equivalentConstantSpellings();
         constantForwardingKeepsIndependentSources();
+        sharedConstantDoesNotInventNamedDependency();
         equivalentArrayCoordinates();
         namedAssignmentsWithResolvedInputs();
         partitionOwnersAreRejected();

@@ -13,6 +13,8 @@ struct ActivityPartitionOptions {
     uint32_t mergeWhenSize = 5;
     std::filesystem::path trace;
     bool isolateRisingCalls = false;
+    bool groupNextState = true;
+    bool changeDrivenSystemTasks = true;
 };
 
 class ActivityPartitionPass final : public core::Pass {

@@ -115,8 +115,17 @@ void testEventExemption()
     const auto reset = input(graph, "reset", logic(1));
     const auto en = input(graph, "enable", logic(1));
     const auto d = input(graph, "d", logic(1));
+    const auto gateEnable = input(graph, "gateEnable", logic(1));
+    const auto testEnable = input(graph, "testEnable", logic(1));
+    const auto externalEnable = graph.createValue(graph.internSymbol("gate$E"), logic(1));
+    const auto externalTestEnable = graph.createValue(graph.internSymbol("gate$TE"), logic(1));
+    graph.setMetadata("firrtl.externalInstanceInputPorts", std::vector<std::string>{"gate$E", "gate$TE"});
+    operation(graph, op::assign, "modelEnable", {gateEnable}, {externalEnable});
+    operation(graph, op::assign, "modelTestEnable", {testEnable}, {externalTestEnable});
+    const auto gatePredicate = graph.createValue(logic(1));
+    operation(graph, op::bitOr, "modelPredicate", {externalEnable, externalTestEnable}, {gatePredicate});
     const auto gated = graph.createValue(logic(1));
-    operation(graph, op::bitAnd, "gateClock", {clk, en}, {gated});
+    operation(graph, op::bitAnd, "gateClock", {clk, gatePredicate}, {gated});
     state(graph, "q", logic(1));
     const auto normal = operation(graph, op::registerWritePort, "normal", {en, d, gated, reset});
     const auto rst = operation(graph, op::registerWritePort, "rst", {reset, d, gated, reset});
@@ -195,6 +204,13 @@ void testEventExemption()
     require(graph.opOperands(normal).size() == 3 && graph.opOperands(rst).size() == 3 &&
             graph.opOperands(rst)[0] == reset && graph.opOperands(normal)[0] != en,
             "gated normal or ungated async reset write lost its predicate");
+    const auto guard = graph.valueDef(graph.opOperands(normal)[0]);
+    require(guard && graph.opKind(guard) == op::bitAnd && graph.opOperands(guard)[0] == en,
+            "gated writer lost its independent write enable");
+    const auto combined = graph.valueDef(graph.opOperands(guard)[1]);
+    require(combined && graph.opKind(combined) == op::bitOr &&
+            graph.opOperands(combined)[0] == gateEnable && graph.opOperands(combined)[1] == testEnable,
+            "gated writer did not use the source signals for the external enable and test enable");
     require(graph.opOperands(normal).back() == graph.opOperands(rst).back() &&
             graph.opOperands(normal).back() == graph.opOperands(task).back(), "exempt slots differ");
     require(graph.opOperands(downstream)[0] == en && graph.opOperands(dividerWrite)[1] == inverted,

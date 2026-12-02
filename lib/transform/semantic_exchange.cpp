@@ -1,4 +1,5 @@
 #include "transform/semantic_exchange.hpp"
+#include "core/attributes.hpp"
 #include "core/detail/serialization_ids.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
@@ -639,8 +640,23 @@ SemanticConnectionSnapshot semanticConnectionsImpl(const Graph& graph, std::span
                     continue;
                 }
                 const auto operands = graph.opOperands(operation);
-                for (std::size_t i = operands.size(); i-- > 0;)
+                // FIRRTL's synthesized inhibit keeps the ordinary writer from
+                // executing during reset. The reset writer owns that read in
+                // the SemanticTree. Other reads of the same signal still
+                // participate in the ordinary writer's dependencies.
+                if (kind == ::wolvrix::lib::dialect::grh::op::bitNot &&
+                    core::readAttribute<bool>(graph, operation, "firrtl.resetInhibit").value_or(false))
+                    continue;
+                std::optional<int64_t> resetEvent;
+                if (dialect::grh::isRegisterWritePortKind(kind)) {
+                    resetEvent = core::readAttribute<int64_t>(graph, operation, "firrtl.asyncResetOperand");
+                    if (resetEvent && graph.opAttrRange(operation).find("firrtl.resetWriter"))
+                        resetEvent.reset();
+                }
+                for (std::size_t i = operands.size(); i-- > 0;) {
+                    if (resetEvent == static_cast<int64_t>(i)) continue;
                     valueWork.push_back({operands[i], operation, static_cast<uint32_t>(i), false, operationContext.parent});
+                }
                 continue;
             }
             const auto work = valueWork.back();
@@ -709,24 +725,38 @@ SemanticConnectionSnapshot semanticConnectionsImpl(const Graph& graph, std::span
                 continue;
             }
             if (!root) {
+                const auto definition = graph.valueDef(value);
+                if (definition && graph.opKind(definition) == ::wolvrix::lib::dialect::grh::op::constant &&
+                    user && graph.opKind(user) == ::wolvrix::lib::dialect::grh::op::assign &&
+                    core::readAttribute<bool>(graph, user, "firrtl.constantAssignment").value_or(false)) {
+                    // Constant assignments can share one literal across named Nodes.
+                    // The literal's owner only supplies a dependency via a recorded use.
+                    continue;
+                }
                 // Without native use evidence, fallback depends only on this
                 // value and target. Keep root and contextual-reference visits.
                 if (!hasValueReferences && !workspace.markFallbackValue(value.index, epoch)) continue;
                 if (fallbackReads && (!hasValueReferences || workspace.markFallbackRead(value.index, epoch)))
                     fallbackReads->push_back({value.index, target});
-                std::vector<SemanticId> owners;
-                for (const auto id : graph.valueSemanticIds(value))
-                    if (id != target && tree->contains(id)) owners.push_back(id);
-                if (!owners.empty()) {
-                    ConnectionCauseContext cause;
-                    cause.kind = ConnectionCauseKind::fallbackOwner;
-                    cause.value = value;
-                    cause.user = user;
-                    cause.operand = operand;
-                    cause.definition = graph.valueDef(value);
-                    cause.path = currentPath;
-                    emit(std::move(owners), "dependency", {}, cause);
-                    continue;
+                const auto valueOwners = graph.valueSemanticIds(value);
+                // Multiple names can anchor the same computation. An internal
+                // visit to our own anchor follows its producer, just like the
+                // root visit. A recorded boundary above still takes precedence.
+                if (std::ranges::find(valueOwners, target) == valueOwners.end()) {
+                    std::vector<SemanticId> owners;
+                    for (const auto id : valueOwners)
+                        if (tree->contains(id)) owners.push_back(id);
+                    if (!owners.empty()) {
+                        ConnectionCauseContext cause;
+                        cause.kind = ConnectionCauseKind::fallbackOwner;
+                        cause.value = value;
+                        cause.user = user;
+                        cause.operand = operand;
+                        cause.definition = definition;
+                        cause.path = currentPath;
+                        emit(std::move(owners), "dependency", {}, cause);
+                        continue;
+                    }
                 }
             }
             const auto def = graph.valueDef(value);

@@ -2,7 +2,10 @@
 #include "dialect/grh/ops.hpp"
 #include "core/load.hpp"
 #include "core/store.hpp"
+#include "transform/comb_loop_elim.hpp"
 #include "transform/hier_flatten.hpp"
+#include "transform/pass_factory.hpp"
+#include "transform/semantic_exchange.hpp"
 
 #include <fstream>
 #include <unordered_set>
@@ -130,6 +133,7 @@ circuit top :
   public module top :
     input clock : Clock
     input reset : AsyncReset
+    input syncReset : UInt<1>
     input c : UInt<1>
     input d : UInt<1>
     input a : UInt<8>
@@ -139,6 +143,8 @@ circuit top :
     reg rv : UInt<8>[2], clock
     reg idle : UInt<8>, clock
     reg idleArray : UInt<8>[2], clock
+    regreset resetOnly : UInt<8>, clock, syncReset, a
+    regreset resetGuard : UInt<8>, clock, syncReset, a
     node guard_2 = and(c, d)
     connect y, a
     connect z, a
@@ -150,6 +156,8 @@ circuit top :
         connect r, UInt<8>(1)
     when d :
       connect r, UInt<8>(2)
+    when not(syncReset) :
+      connect resetGuard, a
     when UInt<1>(0) :
       skip
     printf(clock, c, "r=%x", r)
@@ -163,15 +171,15 @@ circuit top :
     const auto y = nodeAt(top, {"top", "y"}), z = nodeAt(top, {"top", "z"});
     require(current != next && tree->node(current).parent == tree->node(next).parent,
             "state current/next are not distinct leaf Nodes");
-    require(top.semanticNodeOperations(current).size() == 2 &&
-            membersOfKind(top, current, ::wolvrix::lib::dialect::grh::op::registerDecl) == 1 &&
-            membersOfKind(top, current, ::wolvrix::lib::dialect::grh::op::registerReadPort) == 1,
-            "current-state Node does not own exactly the actual declaration/read");
-    require(membersOfKind(top, next, ::wolvrix::lib::dialect::grh::op::registerWritePort) == 3,
-            "next-state Node omits an ordinary/reset ordered writer");
+    require(membersOfKind(top, current, ::wolvrix::lib::dialect::grh::op::registerDecl) == 1 &&
+            membersOfKind(top, current, ::wolvrix::lib::dialect::grh::op::registerReadPort) == 1 &&
+            membersOfKind(top, current, ::wolvrix::lib::dialect::grh::op::registerWritePort) == 1,
+            "current-state Node must own the declaration, read and reset write");
+    require(membersOfKind(top, next, ::wolvrix::lib::dialect::grh::op::registerWritePort) == 2,
+            "next-state Node must own both ordinary writers");
     require(membersOfKind(top, arrayNext, ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort) == 1,
             "array next-state Node omits the indexed writer");
-    for (const auto& name : {"idle", "idleArray"}) {
+    for (const auto& name : {"idle", "idleArray", "resetOnly"}) {
         const auto heldCurrent = nodeAt(top, {"top", name});
         const auto heldNext = nodeAt(top, {"top", std::string(name) + "$NEXT"});
         const auto currentAnchors = top.semanticNodeAnchors(heldCurrent);
@@ -180,12 +188,33 @@ circuit top :
                 nextAnchors == currentAnchors,
                 "writer-free next Node does not anchor the actual current value hold boundary");
     }
+    for (const auto op : top.semanticNodeOperations(current)) {
+        if (top.opKind(op) != ::wolvrix::lib::dialect::grh::op::registerWritePort) continue;
+        const auto resetKind = top.getOperation(op).attr("firrtl.resetWriter");
+        require(!owns(top, op, next) && resetKind && std::get<std::string>(*resetKind) == "async",
+                "reset write lost its type or acquired next-state membership");
+    }
     for (const auto op : top.semanticNodeOperations(next)) {
         if (top.opKind(op) != ::wolvrix::lib::dialect::grh::op::registerWritePort) continue;
         require(!owns(top, op, current) && top.opOperands(op).size() == 4 &&
                 top.getOperation(op).attr("writerOrder") && top.getOperation(op).attr("eventEdge"),
                 "next-state membership lost actual enable/data/clock/reset/order context");
     }
+    const auto connections = wolvrix::lib::transform::semanticConnections(top);
+    const auto hasDependency = [&](auto source, auto target) {
+        return std::any_of(connections.connections.begin(), connections.connections.end(), [&](const auto& edge) {
+            return edge.source == source && edge.target == target && edge.kind == "dependency";
+        });
+    };
+    const auto reset = nodeAt(top, {"top", "reset"});
+    const auto syncReset = nodeAt(top, {"top", "syncReset"});
+    const auto resetOnly = nodeAt(top, {"top", "resetOnly"});
+    const auto resetGuard = nodeAt(top, {"top", "resetGuard$NEXT"});
+    require(hasDependency(reset, current) && !hasDependency(reset, next),
+            "synthesized reset inputs must resolve to the current state");
+    require(hasDependency(syncReset, resetOnly) && hasDependency(nodeAt(top, {"top", "a"}), resetOnly),
+            "runtime reset condition and value must resolve to the current state");
+    require(hasDependency(syncReset, resetGuard), "explicit next-state read of reset was lost");
     std::size_t shared = 0, effects = 0;
     for (const auto op : top.operations()) {
         if (top.opKind(op) == ::wolvrix::lib::dialect::grh::op::mux && owns(top, op, y) && owns(top, op, z)) {
@@ -363,6 +392,100 @@ circuit top :
     roundtrip(standard);
 }
 
+void checkMixedArrayReadsAfterDce() {
+    auto design = fixture("mixed-array-reads", R"FIR(FIRRTL version 6.0.0
+circuit top :
+  public module top :
+    input clock : Clock
+    input reset : UInt<1>
+    input first : UInt<1>
+    input flip : UInt<1>
+    input index : UInt<2>
+    output selected : UInt<1>
+    output direct : UInt<1>
+    wire boundary : UInt<1>[2]
+    connect boundary[0], first
+    node inverted = xor(boundary[0], flip)
+    node nextBoundary = or(inverted, reset)
+    connect boundary[1], nextBoundary
+    connect selected, boundary[index]
+    connect direct, boundary[1]
+)FIR");
+
+    const auto runPass = [&](std::string_view name, std::initializer_list<std::string_view> options = {}) {
+        std::string error;
+        auto pass = tx::makePass(name, {options.begin(), options.size()}, error);
+        require(bool(pass), error);
+        node_test::run(design, std::move(pass));
+    };
+    runPass("xmr-resolve");
+    runPass("hier-flatten");
+    runPass("event-exemption", {"-top=top", "-clock=clock", "-reset=reset"});
+    runPass("remove-singleton-state-axis");
+    runPass("comb-loop-elim", {"-fail-on-true-loop"});
+    runPass("split-static-array");
+    runPass("dead-code-elim");
+    runPass("expr-opt", {"-semantics=2state"});
+    runPass("used-bits", {"-semantics=2state"});
+    runPass("split-nodes", {"-semantics=2state"});
+    runPass("dead-code-elim");
+    runPass("constant-analysis", {"-semantics=2state"});
+    runPass("dead-code-elim", {"-drop-disabled-firrtl-assertions"});
+    runPass("alias-analysis");
+    runPass("pattern-detect", {"-semantics=2state"});
+    runPass("common-expr");
+    runPass("dead-code-elim");
+
+    namespace core = wolvrix::lib::core;
+    auto& graph = *design.findGraph("top");
+    core::SessionStore session;
+    core::PassManagerOptions managerOptions;
+    managerOptions.session = &session;
+    core::PassManager manager(managerOptions);
+    tx::CombLoopElimOptions loopOptions;
+    loopOptions.fixFalseLoops = false;
+    loopOptions.outputKey = "remaining-loops";
+    manager.addPass(std::make_unique<tx::CombLoopElimPass>(loopOptions));
+    core::PassDiagnostics diagnostics;
+    require(manager.run(design, diagnostics).success && !diagnostics.hasError(), "Value cycle audit failed");
+    const auto& reports = core::requireSessionValue<std::vector<tx::CombLoopReport>>(&session, loopOptions.outputKey);
+    require(reports.empty(), "mixed array reads retained a Value cycle after fourth DCE");
+
+    const auto connections = tx::semanticConnections(graph);
+    require(connections.kindComplete.at("dependency"), "unresolved dependencies in mixed-array fixture");
+    std::map<core::SemanticId, std::vector<core::SemanticId>> consumers;
+    std::map<core::SemanticId, std::size_t> pending;
+    for (const auto node : graph.semanticTree()->nodeIds()) pending.emplace(node, 0);
+    for (const auto& edge : connections.connections) {
+        if (edge.kind != "dependency") continue;
+        require(edge.resolved(), "unresolved dependencies in mixed-array fixture");
+        consumers[*edge.source].push_back(edge.target);
+        ++pending.at(edge.target);
+    }
+    std::vector<core::SemanticId> ready;
+    for (const auto& [node, count] : pending)
+        if (!count) ready.push_back(node);
+    for (std::size_t i = 0; i < ready.size(); ++i)
+        for (const auto consumer : consumers[ready[i]])
+            if (--pending.at(consumer) == 0) ready.push_back(consumer);
+    require(ready.size() == pending.size(), "mixed array reads retained a SemanticNode cycle after fourth DCE");
+
+    Oracle oracle(graph);
+    for (uint64_t bits = 0; bits < 8; ++bits) {
+        const auto first = bits & 1;
+        const auto flip = (bits >> 1) & 1;
+        const auto reset = bits >> 2;
+        const auto next = (first ^ flip) | reset;
+        for (uint64_t index = 0; index < 4; ++index) {
+            const std::map<std::string, uint64_t> inputs{
+                {"clock", 0}, {"first", first}, {"flip", flip}, {"reset", reset}, {"index", index}};
+            const auto expected = index == 0 ? first : index == 1 ? next : 0;
+            require(oracle.output("selected", inputs) == expected, "dynamic array read result changed");
+            require(oracle.output("direct", inputs) == next, "static array read result changed");
+        }
+    }
+}
+
 void checkHierarchy() {
     auto base = fixture("hierarchy", R"FIR(FIRRTL version 6.0.0
 circuit top :
@@ -449,6 +572,7 @@ int main() {
         checkNamedNodesAndPaths();
         checkGuardsStateAndEffects();
         checkMemoryNodes();
+        checkMixedArrayReadsAfterDce();
         checkHierarchy();
         return 0;
     } catch (const std::exception& error) {

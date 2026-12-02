@@ -99,7 +99,8 @@ namespace wolvrix::lib::transform
                                    std::string &error)
     {
         std::string normalized = normalizePassName(name);
-        const bool activity = normalized == "activity-partition" || normalized == "event-free-activity-partition";
+        const bool eventFreeActivity = normalized == "event-free-activity-partition";
+        const bool activity = normalized == "activity-partition" || eventFreeActivity;
         if (normalized == "split-event-output" || activity ||
             normalized == "split-compute-commit")
         {
@@ -117,10 +118,19 @@ namespace wolvrix::lib::transform
                     continue;
                 }
                 if (activity) {
-                    if (normalized == "event-free-activity-partition" && key == "-isolate-rising-calls" &&
-                        (value == "1" || value == "0")) {
-                        computeOptions.isolateRisingCalls = value == "1";
-                        continue;
+                    if (eventFreeActivity && (value == "1" || value == "0")) {
+                        if (key == "-isolate-rising-calls") {
+                            computeOptions.isolateRisingCalls = value == "1";
+                            continue;
+                        }
+                        if (key == "-group-next-state") {
+                            computeOptions.groupNextState = value == "1";
+                            continue;
+                        }
+                        if (key == "-change-driven-system-tasks") {
+                            computeOptions.changeDrivenSystemTasks = value == "1";
+                            continue;
+                        }
                     }
                     if (key == "-merge-trace" && !value.empty()) {
                         computeOptions.trace = value;
@@ -146,8 +156,16 @@ namespace wolvrix::lib::transform
                 return std::make_unique<grhsim::SplitEventOutputPass>(grhsim::SplitEventOutputOptions{computeOptions.top});
             if (normalized == "split-compute-commit")
                 return std::make_unique<grhsim::SplitComputeCommitPass>(grhsim::SplitComputeCommitOptions{computeOptions.top});
-            if (normalized == "event-free-activity-partition")
+            if (eventFreeActivity) {
+                if (computeOptions.isolateRisingCalls) {
+                    if (computeOptions.changeDrivenSystemTasks && seen.contains("-change-driven-system-tasks")) {
+                        error = "Cannot isolate rising calls with change-driven system tasks";
+                        return nullptr;
+                    }
+                    computeOptions.changeDrivenSystemTasks = false;
+                }
                 return std::make_unique<grhsim::EventFreeActivityPartitionPass>(std::move(computeOptions));
+            }
             return std::make_unique<grhsim::ActivityPartitionPass>(std::move(computeOptions));
         }
         if (normalized == "expr-opt" || normalized == "used-bits" || normalized == "split-nodes" || normalized == "constant-analysis" ||

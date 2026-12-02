@@ -4,6 +4,8 @@
 
 namespace wolvrix::lib::transform {
 
+inline constexpr std::string_view kFirrtlClockGate = "firrtl.clockGate";
+
 struct EventExemptionOptions {
     std::string top;
     std::string clockPort = "clock";

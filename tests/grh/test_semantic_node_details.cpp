@@ -306,6 +306,42 @@ void testInactiveBoundaryRows(const std::filesystem::path& directory) {
             "fixture compact unexpectedly remapped inactive boundary references");
     verify("inactive-after-compact");
 }
+void testSharedAnchorDependencies() {
+    namespace op = wolvrix::lib::dialect::grh::op;
+    namespace tx = wolvrix::lib::transform;
+    Design design;
+    auto& graph = design.createGraph("SharedAnchor");
+    auto& tree = graph.getOrCreateSemanticTree("unit", "circuit", "SharedAnchor");
+    const auto inputId = tree.addNode(tree.root(), "input");
+    const auto consumer = tree.addNode(tree.root(), "consumer");
+    const auto aliasA = tree.addNode(tree.root(), "aliasA");
+    const auto aliasB = tree.addNode(tree.root(), "aliasB");
+    const auto input = graph.createValue(graph.internSymbol("input"), 8, false);
+    graph.bindInputPort("input", input);
+    graph.setValueSemanticIds(input, {&inputId, 1});
+    const auto invert = [&](ValueId source) {
+        const auto value = graph.createTemporaryValue(graph.valueLogicalType(source));
+        const auto operation = graph.createTemporaryOperation(op::bitNot);
+        graph.addOperand(operation, source);
+        graph.addResult(operation, value);
+        return value;
+    };
+    const auto shared = invert(input);
+    const auto output = invert(shared);
+    const std::array owners{consumer, aliasA, aliasB};
+    graph.setValueSemanticIds(shared, owners);
+    graph.setValueSemanticIds(output, {&consumer, 1});
+
+    const std::array targets{consumer};
+    auto connections = tx::semanticConnections(graph, targets).connections;
+    require(connections.size() == 1 && connections.front().source == inputId,
+            "shared names generated spurious dependencies on the target's own anchor");
+    graph.addSemanticBoundaryUse({aliasA, consumer, shared, graph.valueDef(output), 0, "data"});
+    connections = tx::semanticConnections(graph, targets).connections;
+    require(connections.size() == 2 && std::ranges::any_of(connections, [&](const auto& edge) {
+        return edge.source == aliasA;
+    }), "shared-anchor fallback interfered with explicit boundary evidence");
+}
 } // namespace
 
 int main() {
@@ -315,6 +351,7 @@ int main() {
         testCurrentRawDetails(directory);
         testInactiveBoundaryRows(directory);
         testSerializationIdentityMap(directory);
+        testSharedAnchorDependencies();
     } catch (const std::exception& error) {
         std::cerr << "[grh-semantic-node-details] " << error.what() << '\n';
         return 1;

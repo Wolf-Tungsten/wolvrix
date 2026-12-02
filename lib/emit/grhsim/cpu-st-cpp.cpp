@@ -318,7 +318,9 @@ private:
     std::vector<OperationId> nextStates_;
     std::unordered_map<OperationId, std::size_t, core::OperationIdHash> nextOrdinals_;
     std::vector<std::size_t> nextWriterCounts_;
+    std::unordered_set<OperationId, core::OperationIdHash> splitNextStates_;
     std::vector<std::vector<OperationId>> sharedNextStates_;
+    std::unordered_map<OperationId, std::size_t, core::OperationIdHash> resetWakeOwners_;
     std::set<std::size_t> risingOwners_;
     void buildNextCommit();
     std::size_t maxLines_, tuBytes_, maxRounds_;
@@ -919,6 +921,7 @@ void CpuStEmitContext::analyze() {
         }
         if (kind == dialect::grh::op::dpicImport) continue;
         const auto& key = executionOwner(op);
+        if (key.empty() && singleClock_ && sim::isStaticFireConstant(graph_, op)) continue;
         if (key.empty()) throw std::invalid_argument("CPU executable op is missing its partition");
         members_[key].push_back(op);
         if (kind == dialect::grhsim::op::edgeDetect) {
@@ -988,6 +991,9 @@ void CpuStEmitContext::analyze() {
     phase("execution-dag-ordered");
     analyzeBoundaries();
     if (singleClock_) {
+        const bool changeDrivenSystemTasks = graph_.metadata(sim::kChangeDrivenSystemTasks) ==
+            std::optional<core::AttributeValue>(true);
+        std::vector<std::size_t> lastNextOwners;
         sharedNextStates_.resize(computeOwners_.size());
         for (std::size_t ordinal = 0; ordinal < computeOwners_.size(); ++ordinal) {
             for (const auto op : members_.at(computeOwners_[ordinal])) {
@@ -1009,14 +1015,61 @@ void CpuStEmitContext::analyze() {
                     if (inserted) {
                         nextStates_.push_back(state);
                         nextWriterCounts_.push_back(0);
+                        lastNextOwners.push_back(computeOwners_.size());
                         field(kNextState, cppType(dialect::grh::stateLogicalType(graph_, state)), state);
                     }
-                    // Validation requires all writers of a state to share an activity owner.
-                    if (++nextWriterCounts_[entry->second] == 2) sharedNextStates_[ordinal].push_back(state);
-                } else if ((kind == dialect::grhsim::op::systemTask || kind == dialect::grhsim::op::dpicCall) &&
+                    ++nextWriterCounts_[entry->second];
+                    auto& lastOwner = lastNextOwners[entry->second];
+                    if (lastOwner != ordinal) {
+                        sharedNextStates_[ordinal].push_back(state);
+                        if (!inserted) splitNextStates_.insert(state);
+                        lastOwner = ordinal;
+                    }
+                } else if ((kind == dialect::grhsim::op::dpicCall ||
+                            (kind == dialect::grhsim::op::systemTask && !changeDrivenSystemTasks)) &&
                            core::readAttribute<bool>(graph_, op, "eventDriven").value_or(false)) {
                     risingOwners_.insert(ordinal);
                 }
+            }
+        }
+        for (auto& states : sharedNextStates_)
+            std::erase_if(states, [&](OperationId state) { return nextWriterCounts_[nextOrdinals_.at(state)] == 1; });
+
+        // A change-driven reset group ordinarily subscribes only to its
+        // expression inputs. A mixed writer can also require it to run when
+        // the group stays asserted and an ordinary write stages a new value.
+        const auto inhibitsReset = [&](ValueId enable, ValueId reset) {
+            std::vector<ValueId> pending{enable};
+            // Ingest can add gate and bounds predicates around the inhibit.
+            // Treat a large or unfamiliar expression conservatively.
+            for (std::size_t inspected = 0; !pending.empty() && inspected < 16; ++inspected) {
+                const auto value = throughAliases(pending.back());
+                pending.pop_back();
+                const auto op = graph_.valueDef(value);
+                if (!op) continue;
+                const auto kind = graph_.opKind(op);
+                const auto args = graph_.opOperands(op);
+                if (kind == dialect::grh::op::bitNot && throughAliases(args.front()) == reset) return true;
+                if (kind == dialect::grh::op::bitAnd) pending.insert(pending.end(), args.begin(), args.end());
+            }
+            return false;
+        };
+        std::unordered_map<OperationId, ValueId, core::OperationIdHash> resetEnables;
+        for (const auto state : splitNextStates_) resetEnables.emplace(state, ValueId{});
+        for (const auto& key : computeOwners_) if (key[1].starts_with(sim::kResetPartitionPrefix)) {
+            for (const auto op : members_.at(key)) {
+                const auto state = dialect::grhsim::writerTarget(graph_, op);
+                if (const auto enable = resetEnables.find(state); enable != resetEnables.end())
+                    enable->second = throughAliases(graph_.opOperands(op)[1]);
+            }
+        }
+        for (const auto& key : computeOwners_) if (!key[1].starts_with(sim::kResetPartitionPrefix)) {
+            for (const auto op : members_.at(key)) {
+                if (!dialect::grhsim::isWriter(graph_.opKind(op))) continue;
+                const auto state = dialect::grhsim::writerTarget(graph_, op);
+                const auto reset = resetEnables.find(state);
+                if (reset != resetEnables.end() && !inhibitsReset(graph_.opOperands(op)[1], reset->second))
+                    resetWakeOwners_.emplace(state, lastNextOwners[nextOrdinals_.at(state)]);
             }
         }
     } else analyzeEventSubscriptions();
@@ -1221,7 +1274,7 @@ void CpuStEmitContext::analyzeBoundaries() {
         const bool traced = waveform_ && graph_.isDeclaredSymbol(graph_.valueSymbol(value));
         const auto kind = producer ? graph_.opKind(producer) : core::OperationKind{};
         if (producer && kind == dialect::grh::op::constant && !traced &&
-            (compactBoundaries_ || isCommitOwner(producer))) {
+            (compactBoundaries_ || isCommitOwner(producer) || (singleClock_ && producerOwner.empty()))) {
             identityElisions_.insert(producer);
             continue;
         }
@@ -2569,7 +2622,7 @@ void CpuStEmitContext::enqueueNextCopy(std::vector<Code>& code, OperationId stat
     code.push_back(Code::line("pending_next_copies_[pending_next_copy_count_++] = &" +
                              class_ + "::copy_next_" + std::to_string(nextOrdinals_.at(state)) + ";"));
     statePublications_.insert(state);
-    activate(code, stateFanout_[state], {}, {}, "next_active_bits");
+    if (!splitNextStates_.contains(state)) activate(code, stateFanout_[state], {}, {}, "next_active_bits");
 }
 
 void CpuStEmitContext::writer(std::vector<Code>& code, OperationId op, bool enableTest,
@@ -2844,6 +2897,8 @@ Function CpuStEmitContext::buildSuperNode(std::size_t ordinal, std::string funct
             // here lets overlapping writes cancel without a separate snapshot.
             std::vector<Code> publish;
             enqueueNextCopy(publish, state);
+            if (const auto reset = resetWakeOwners_.find(state); reset != resetWakeOwners_.end() && ordinal < reset->second)
+                activate(publish, {reset->second}, ordinal);
             code.push_back(Code::block("if (" + nextStateWritten(state) + " && " +
                 nextStateRef(state) + " != " + stateRef(state) + ")", std::move(publish)));
         }
@@ -3188,6 +3243,12 @@ void CpuStEmitContext::buildNextCommit() {
     for (std::size_t slot = 0; slot < nextStates_.size(); ++slot) {
         const auto state = nextStates_[slot];
         Function copyNext{"copy_next_" + std::to_string(slot)};
+        if (splitNextStates_.contains(state)) {
+            // Ordinary writes and the reset group can both queue this state.
+            // Only the final staged value should publish and activate readers.
+            copyNext.body.push_back(Code::line("if (" + nextStateRef(state) + " == " + stateRef(state) + ") return;"));
+            activate(copyNext.body, stateFanout_[state], {}, {}, "next_active_bits");
+        }
         copyNext.body.push_back(Code::line(stateRef(state) + " = " + nextStateRef(state) + ";"));
         if (dialect::grh::stateLogicalType(graph_, state).shape.empty())
             copyNext.body.push_back(Code::line("GRHSIM_PERF_COUNT(touchedScalarStateCount);"));
@@ -4447,7 +4508,7 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     header << "private:\n";
     if (!startupResetWrites_.empty()) header << "    bool first_step_ = true;\n";
     if (singleClock_)
-        header << "    std::array<void (" << class_ << "::*)()," << nextStates_.size()
+        header << "    std::array<void (" << class_ << "::*)()," << nextStates_.size() + splitNextStates_.size()
                << "> pending_next_copies_;\n"
                << "    std::size_t pending_next_copy_count_ = 0;\n"
                << "    bool compute_interrupted_ = false;\n"

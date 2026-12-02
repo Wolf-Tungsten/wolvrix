@@ -278,21 +278,16 @@ public:
           maxLines_(option(options, "max-function-lines", 1024)),
           tuBytes_(option(options, "max-tu-bytes", 1024 * 1024)),
           maxRounds_(option(options, "max-round", 100000)),
-          inlineSupernodes_(toggle(options, "inline-supernodes", true)),
+          inlineSupernodes_(toggle(options, "inline-supernodes", !singleClock)),
           privateMuxRegionsEnabled_(toggle(options, "private-mux-regions", true)),
           nestedPrivateMuxRegions_(privateMuxRegionsEnabled_ && toggle(options, "nested-private-mux-regions", false)),
-          fusePrivateMuxRegions_(privateMuxRegionsEnabled_ && toggle(options, "fuse-private-mux-regions", false)),
           compactBoundaries_(toggle(options, "compact-boundaries", true)),
           privateMuxThreshold_(option(options, "private-mux-threshold", 5, true)),
           guardComputeBatches_(toggle(options, "guard-compute-batches", false)),
           compactComputeDispatch_(singleClock && !inlineSupernodes_ &&
-                                  toggle(options, "compact-compute-dispatch", false)),
-          sparseComputeWords_(singleClock && !inlineSupernodes_ &&
-                              toggle(options, "sparse-compute-words", false)),
+                                  toggle(options, "compact-compute-dispatch", singleClock)),
           computeInlineMaxLines_(option(options, "compute-inline-max-lines", 24, true)),
-          compactSupernodeExpressions_(singleClock && toggle(options, "compact-supernode-expressions", false)),
-          prioritizeArrayWriters_(singleClock && toggle(options, "prioritize-array-writers", false)),
-          alignArrayWriterChunks_(prioritizeArrayWriters_ && toggle(options, "align-array-writer-chunks", false)),
+          compactSupernodeExpressions_(singleClock && toggle(options, "compact-supernode-expressions", singleClock)),
           inlineComputeSegmentBytes_(option(options, "inline-compute-segment-bytes", 0, true)),
           guardInlineComputeWords_(toggle(options, "guard-inline-compute-words", false)),
           shadowCommit_(!singleClock && toggle(options, "shadow-commit", true)),
@@ -306,10 +301,10 @@ public:
           restoreConsumedSiblingBit_(toggle(options, "restore-consumed-sibling-bit", false)),
           preciseScalarShadows_(toggle(options, "precise-scalar-shadows", false)),
           guardWriteArguments_(toggle(options, "guard-write-arguments", false)),
-          compactNextArrays_(singleClock && toggle(options, "compact-next-arrays", false)),
-          smallNextArrayBytes_(compactNextArrays_ ? option(options, "small-next-array-bytes", 0, true) : 0),
-          bitmapNextArrayRows_(compactNextArrays_ && toggle(options, "bitmap-next-array-rows", false)),
-          groupScalarNext_(singleClock && toggle(options, "group-scalar-next", false)),
+          compactNextArrays_(singleClock && toggle(options, "compact-next-arrays", singleClock)),
+          smallNextArrayBytes_(compactNextArrays_ ? option(options, "small-next-array-bytes", singleClock ? 512 : 0, true) : 0),
+          bitmapNextArrayRows_(compactNextArrays_ && toggle(options, "bitmap-next-array-rows", singleClock)),
+          groupScalarNext_(singleClock && toggle(options, "group-scalar-next", singleClock)),
           prefix_("grhsim_" + identifier(graph.symbol())),
           class_("GrhSIM_" + identifier(graph.symbol())), counterSnapshot_(std::move(counterSnapshot)) {
         if (inlineComputeSegmentBytes_ && !inlineSupernodes_)
@@ -359,16 +354,12 @@ private:
     void buildScalarNextCommit(std::vector<Code>& code);
     void buildNextCommit();
     std::size_t maxLines_, tuBytes_, maxRounds_;
-    bool inlineSupernodes_, privateMuxRegionsEnabled_, nestedPrivateMuxRegions_, fusePrivateMuxRegions_, compactBoundaries_;
+    bool inlineSupernodes_, privateMuxRegionsEnabled_, nestedPrivateMuxRegions_, compactBoundaries_;
     std::size_t privateMuxThreshold_;
     bool guardComputeBatches_;
     bool compactComputeDispatch_;
-    bool sparseComputeWords_;
     std::size_t computeInlineMaxLines_;
     bool compactSupernodeExpressions_;
-    bool prioritizeArrayWriters_, alignArrayWriterChunks_;
-    std::size_t arrayWriterGroups_ = 0, groupedArrayWriters_ = 0;
-    std::size_t guardedArrayWriterOperations_ = 0, alignedArrayWriterGroups_ = 0;
     std::size_t inlineComputeSegmentBytes_;
     bool guardInlineComputeWords_;
     bool shadowCommit_, commitDirtyHints_, branchlessPublications_, inspectionArtifacts_, splitSiblingMarking_;
@@ -400,7 +391,6 @@ private:
     std::vector<Key> computeOwners_;
     std::vector<std::string> computeFunctionNames_;
     std::size_t sparseComputeByteCount_ = 0;
-    std::size_t sparseComputeWordCount_ = 0;
     std::size_t guardedComputeBatchCount_ = 0;
     std::size_t inlinedTinyComputeNodes_ = 0;
     std::size_t colocatedComputeBatches_ = 0;
@@ -447,8 +437,6 @@ private:
     std::size_t commitEnableSegments_ = 0, commitSharedEnableGroups_ = 0;
     std::size_t publicationAggregationGroups_ = 0, publicationAggregationSites_ = 0;
     std::size_t privateMuxRegions_ = 0, privateMuxGuardedOps_ = 0, privateMuxMaxNodes_ = 0;
-    std::size_t fusedPrivateMuxGroups_ = 0, fusedPrivateMuxes_ = 0;
-    std::size_t promotedPrivateMuxGroups_ = 0, promotedPrivateMuxes_ = 0;
     std::size_t directArrayMuxes_ = 0;
     std::unordered_set<ValueId, core::ValueIdHash> changePublications_, pulsePublications_;
     std::unordered_set<OperationId, core::OperationIdHash> statePublications_;
@@ -483,7 +471,6 @@ private:
     Function* function_ = nullptr;
     Key owner_;
     std::string computeActivationFlags_;
-    std::size_t computeActivationBytes_ = 1;
     bool usesComputeActivationFlags_ = false;
     struct PublicationGroup {
         std::size_t expected = 0;
@@ -662,28 +649,13 @@ private:
         OperationId task;
         std::vector<OperationId> arguments;
     };
-    struct ArrayWriterGroup {
-        struct Writer {
-            OperationId op;
-            std::vector<OperationId> enable;
-            std::vector<OperationId> data;
-        };
-        OperationId state;
-        std::vector<uint64_t> indices;
-        std::vector<Writer> writers;
-        std::size_t begin = 0;
-    };
     using GuardedOperations = std::unordered_set<OperationId, core::OperationIdHash>;
     GuardedWrite planGuardedWrite(const std::vector<OperationId>& ops) const;
-    std::unordered_map<OperationId, ArrayWriterGroup, core::OperationIdHash>
-        planArrayWriterGroups(const std::vector<OperationId>& ops, GuardedOperations& guarded);
-    void emitArrayWriterGroup(std::vector<Code>& code, const ArrayWriterGroup& group);
     void operation(std::vector<Code>& code, OperationId op,
                    std::span<const OperationId> guardedArguments = {});
     void emitComputeOperations(std::vector<Code>& code, const std::vector<OperationId>& ops,
                                const GuardedWrite& guardedWrite);
-    Function buildSuperNode(std::size_t ordinal, std::string functionName, std::string activationFlags,
-                            std::size_t activationBytes);
+    Function buildSuperNode(std::size_t ordinal, std::string functionName, std::string activationFlags);
     std::string writerEnable(OperationId op);
     void writer(std::vector<Code>& code, OperationId op, bool enableTest = true,
                 std::optional<std::size_t> shadow = {}, std::span<const uint64_t> constantIndices = {});
@@ -1822,25 +1794,19 @@ void CpuStEmitContext::activate(std::vector<Code>& code, const Destinations& des
                                std::optional<std::size_t> current, const std::string& changed,
                                std::string_view activity) {
     std::map<std::size_t, std::uint32_t> masks;
-    std::uint64_t localMask = 0;
     for (const auto target : destinations) {
         if (current && target <= *current) throw std::logic_error("CPU activation contradicts Compute topological order");
-        const auto localBits = computeActivationBytes_ * 8;
-        if (current && !computeActivationFlags_.empty() && target / localBits == *current / localBits)
-            localMask |= std::uint64_t{1} << (target % localBits);
-        else masks[target / 8] |= std::uint32_t{1} << (target % 8);
-    }
-    if (localMask) {
-        usesComputeActivationFlags_ = true;
-        const auto width = std::to_string(computeActivationBytes_ * 8);
-        const auto bits = "UINT" + width + "_C(" + std::to_string(localMask) + ")";
-        const auto value = changed.empty() ? bits : "static_cast<std::uint" + width + "_t>(-" + changed + ") & " + bits;
-        code.push_back(Code::line(computeActivationFlags_ + " |= " + value + ";"));
+        masks[target / 8] |= std::uint32_t{1} << (target % 8);
     }
     for (const auto& [word, mask] : masks) {
         const auto bits = "UINT8_C(" + std::to_string(mask) + ")";
         const auto value = changed.empty() ? bits : "static_cast<std::uint8_t>(-" + changed + ") & " + bits;
-        code.push_back(Code::line(std::string(activity) + "[" + std::to_string(word) + "] |= " + value + ";"));
+        if (current && word == *current / 8 && !computeActivationFlags_.empty()) {
+            usesComputeActivationFlags_ = true;
+            code.push_back(Code::line(computeActivationFlags_ + " |= " + value + ";"));
+        } else {
+            code.push_back(Code::line(std::string(activity) + "[" + std::to_string(word) + "] |= " + value + ";"));
+        }
     }
 }
 
@@ -2464,145 +2430,11 @@ CpuStEmitContext::GuardedWrite CpuStEmitContext::planGuardedWrite(const std::vec
     return plan;
 }
 
-std::unordered_map<OperationId, CpuStEmitContext::ArrayWriterGroup, core::OperationIdHash>
-CpuStEmitContext::planArrayWriterGroups(const std::vector<OperationId>& ops, GuardedOperations& guarded) {
-    std::unordered_map<OperationId, ArrayWriterGroup, core::OperationIdHash> groups;
-    if (!prioritizeArrayWriters_) return groups;
-    const auto indexFor = [&](OperationId op) {
-        const auto kind = graph_.opKind(op);
-        const bool masked = kind == dialect::grhsim::op::registerWriteArrayMaskPort;
-        if (kind != dialect::grhsim::op::registerWriteArrayPort && !masked) return ArrayWriterGroup{};
-        const auto args = graph_.opOperands(op);
-        const auto state = dialect::grhsim::writerTarget(graph_, op);
-        const auto type = dialect::grh::stateLogicalType(graph_, state);
-        const auto dataIndex = args.size() - (masked ? 2 : 1);
-        ArrayWriterGroup row;
-        row.state = state;
-        int64_t width = type.width;
-        for (std::size_t axis = 0; axis < dataIndex - 2; ++axis) {
-            const auto value = boundedSimulationConstantIndex(graph_, args[2 + axis]);
-            if (!value || *value >= static_cast<uint64_t>(type.shape[axis])) return ArrayWriterGroup{};
-            row.indices.push_back(*value);
-            width /= type.shape[axis];
-        }
-        if (row.indices.empty()) return ArrayWriterGroup{};
-        if (masked) {
-            const auto mask = args.back();
-            const auto def = graph_.valueDef(mask);
-            if (!def || graph_.opKind(def) != dialect::grh::op::constant ||
-                graph_.valueWidth(mask) != width || !graph_.valueShape(mask).empty() ||
-                bits(attr(def, "constValue"), width, graph_.valueSigned(mask)).countOnes() != width)
-                return ArrayWriterGroup{};
-        }
-        return row;
-    };
-    std::unordered_map<OperationId, std::size_t, core::OperationIdHash> position;
-    position.reserve(ops.size());
-    ArrayWriterGroup row;
-    std::size_t nextBegin = 0;
-    const auto finish = [&] {
-        if (row.writers.size() >= 2) {
-            const auto last = row.writers.back().op;
-            // topological() orders all writers of this state by writerOrder.
-            std::reverse(row.writers.begin(), row.writers.end());
-            groups.emplace(last, std::move(row));
-        }
-        row = {};
-    };
-    for (std::size_t i = 0; i < ops.size(); ++i) {
-        const auto op = ops[i];
-        position.emplace(op, i);
-        const auto effect = core::operationEffect(graph_, op);
-        const bool explicitOrder = core::readAttribute<int64_t>(graph_, op, "grhsim.effectOrder").has_value();
-        if (effect != core::OpEffect::Pure || mayInterruptCompute(op) || explicitOrder) {
-            auto candidate = explicitOrder ? ArrayWriterGroup{} : indexFor(op);
-            if (!candidate.state || candidate.state != row.state || candidate.indices != row.indices) {
-                finish();
-                candidate.begin = nextBegin;
-                row = std::move(candidate);
-            }
-            if (row.state) row.writers.push_back({op, {}, {}});
-            nextBegin = i + 1;
-        }
-    }
-    finish();
-    if (groups.empty()) return groups;
-
-    const auto scalar = [&](ValueId id) {
-        const auto type = graph_.valueLogicalType(id);
-        return type.kind == core::ValueType::Logic && type.shape.empty();
-    };
-    const auto collect = [&](ValueId root, OperationId writer, std::size_t begin,
-                             std::vector<OperationId>& cone) {
-        std::vector<std::pair<ValueId, OperationId>> pending{{root, writer}};
-        while (!pending.empty()) {
-            const auto [value, consumer] = pending.back();
-            pending.pop_back();
-            const auto producer = graph_.valueDef(value);
-            const auto found = position.find(producer);
-            if (found == position.end() || found->second < begin || guarded.contains(producer) ||
-                core::operationEffect(graph_, producer) != core::OpEffect::Pure ||
-                graph_.opKind(producer) == dialect::grh::op::constant ||
-                graph_.opKind(producer) == dialect::grhsim::op::systemFunction ||
-                graph_.opResults(producer).size() != 1 || operationIsElided(producer) ||
-                core::readAttribute<int64_t>(graph_, producer, "grhsim.effectOrder") ||
-                storage_.contains(value) || snapshotViews_.contains(value) || graph_.valueIsOutput(value) ||
-                monitorSubscribers_.contains(value) || !scalar(value))
-                continue;
-            const auto users = graph_.valueUsers(value);
-            if (users.size() != 1 || users.front().operation != consumer) continue;
-            const auto args = graph_.opOperands(producer);
-            if (!std::ranges::all_of(args, scalar)) continue;
-            cone.push_back(producer);
-            for (const auto input : args) pending.emplace_back(input, producer);
-        }
-        std::ranges::sort(cone, {}, [&](OperationId op) { return position.at(op); });
-        guarded.insert(cone.begin(), cone.end());
-    };
-    for (auto& [anchor, group] : groups) {
-        ++arrayWriterGroups_;
-        groupedArrayWriters_ += group.writers.size();
-        for (auto& writer : group.writers) {
-            const auto args = graph_.opOperands(writer.op);
-            const auto masked = graph_.opKind(writer.op) == dialect::grhsim::op::registerWriteArrayMaskPort;
-            // A bitmapped enable is already published by an eager producer.
-            if (!writerEnableOrdinal_.contains(writer.op)) collect(args[1], writer.op, group.begin, writer.enable);
-            collect(args[args.size() - (masked ? 2 : 1)], writer.op, group.begin, writer.data);
-            guardedArrayWriterOperations_ += writer.enable.size() + writer.data.size();
-            if (writer.op != anchor) guarded.insert(writer.op);
-        }
-    }
-    return groups;
-}
-
-void CpuStEmitContext::emitArrayWriterGroup(std::vector<Code>& code, const ArrayWriterGroup& group) {
-    std::vector<Code> chain;
-    for (auto it = group.writers.rbegin(); it != group.writers.rend(); ++it) {
-        const auto& entry = *it;
-        std::vector<Code> selected, test;
-        for (const auto op : entry.data) operation(selected, op);
-        writer(selected, entry.op, false, {}, group.indices);
-        for (const auto op : entry.enable) operation(test, op);
-        test.push_back(Code::conditional(writerEnable(entry.op), std::move(selected), std::move(chain)));
-        chain = std::move(test);
-    }
-    if (alignArrayWriterChunks_) {
-        ++alignedArrayWriterGroups_;
-        function_->omitProvenLocalInit = true;
-        code.push_back(Code::block("", std::move(chain)));
-    } else {
-        code.insert(code.end(), std::make_move_iterator(chain.begin()), std::make_move_iterator(chain.end()));
-    }
-}
-
 void CpuStEmitContext::emitComputeOperations(std::vector<Code>& code, const std::vector<OperationId>& ops,
                                             const GuardedWrite& guardedWrite) {
     GuardedOperations guarded(guardedWrite.arguments.begin(), guardedWrite.arguments.end());
-    const auto arrayWriters = planArrayWriterGroups(ops, guarded);
     const auto emit = [&](OperationId op) {
-        if (const auto group = arrayWriters.find(op); group != arrayWriters.end())
-            emitArrayWriterGroup(code, group->second);
-        else if (op == guardedWrite.task) operation(code, op, guardedWrite.arguments);
+        if (op == guardedWrite.task) operation(code, op, guardedWrite.arguments);
         else operation(code, op);
     };
     if (!privateMuxRegionsEnabled_) {
@@ -2659,7 +2491,7 @@ void CpuStEmitContext::emitComputeOperations(std::vector<Code>& code, const std:
                     continue;
                 const bool nestedMux = graph_.opKind(producer) == dialect::grh::op::mux;
                 if (nestedMux && (!nestedPrivateMuxRegions_ || promoting)) continue;
-                if ((nestedPrivateMuxRegions_ || promoting || !arrayWriters.empty()) &&
+                if ((nestedPrivateMuxRegions_ || promoting) &&
                     (guarded.contains(producer) || leafPlans_.contains(producer) ||
                      monitorSubscribers_.contains(value)))
                     continue;
@@ -2728,149 +2560,10 @@ void CpuStEmitContext::emitComputeOperations(std::vector<Code>& code, const std:
         if (storage_.contains(id)) publish(code, id, destination);
     };
     const auto emitTopLevel = [&](OperationId op) {
-        if (op == guardedWrite.task || arrayWriters.contains(op)) emit(op);
+        if (op == guardedWrite.task) emit(op);
         else emitRegion(emitRegion, code, op);
     };
-    if (!fusePrivateMuxRegions_) {
-        for (const auto op : ops) if (!guarded.contains(op)) emitTopLevel(op);
-        return;
-    }
-
-    // Keep the baseline regions intact. Inspect additional arm producers
-    // speculatively, and only suppress eager emission for an accepted group.
-    std::vector<OperationId> ordered;
-    for (const auto op : ops)
-        if (!guarded.contains(op) &&
-            (dialect::grhsim::isWriter(graph_.opKind(op)) || !operationIsElided(op)))
-            ordered.push_back(op);
-    std::unordered_map<OperationId, std::size_t, core::OperationIdHash> positions;
-    positions.reserve(ordered.size());
-    for (std::size_t i = 0; i < ordered.size(); ++i) positions.emplace(ordered[i], i);
-
-    std::vector<ValueId> conditions(ordered.size());
-    std::vector<std::size_t> anchors(ordered.size(), ordered.size());
-    std::unordered_map<OperationId, MuxArms, core::OperationIdHash> trialArms;
-    for (std::size_t i = 0; i < ordered.size(); ++i) {
-        const auto mux = ordered[i];
-        if (!scalarMux(mux) || core::readAttribute<int64_t>(graph_, mux, "grhsim.effectOrder")) continue;
-        conditions[i] = graph_.opOperands(mux).front();
-        anchors[i] = i;
-        if (regions.contains(mux)) continue;
-        auto arms = collectArms(mux, true);
-        for (auto& arm : arms) {
-            std::ranges::sort(arm, {}, [&](OperationId op) { return positions.at(op); });
-            for (const auto producer : arm) anchors[positions.at(producer)] = i;
-        }
-        trialArms.emplace(mux, std::move(arms));
-    }
-
-    // A group occupies one interval in the original order. Going backward
-    // makes a producer a barrier if its Mux falls beyond the nearest barrier.
-    // Other operations, effects and a change of condition all end an interval.
-    std::vector<std::size_t> groupEnds(ordered.size());
-    std::size_t groupEnd = ordered.size();
-    for (std::size_t i = ordered.size(); i-- > 0;) {
-        if (i + 1 < ordered.size() && conditions[anchors[i] == ordered.size() ? i : anchors[i]] !=
-            conditions[anchors[i + 1] == ordered.size() ? i + 1 : anchors[i + 1]])
-            groupEnd = i + 1;
-        if (anchors[i] < groupEnd) groupEnds[i] = groupEnd;
-        else groupEnd = i;
-    }
-
-    struct GroupMember {
-        OperationId mux;
-        std::array<std::span<const OperationId>, 2> arms;
-    };
-    const auto emitGroup = [&](ValueId condition, const std::vector<GroupMember>& members) {
-        const auto guard = temporary("bool", "mux_region_condition", condition);
-        code.push_back(Code::line(guard + " = static_cast<bool>(" + readSource(condition) + ");"));
-        std::array<std::vector<Code>, 2> branches;
-        for (const auto& member : members) {
-            const auto mux = member.mux;
-            OperationScope origin(currentOperation_, mux);
-            const auto args = graph_.opOperands(mux);
-            const auto result = graph_.opResults(mux).front();
-            const auto type = graph_.valueLogicalType(result);
-            const auto destination = storage_.contains(result) ? temporary(cppType(type), "computed", result) : read(result);
-            std::vector<Code> count, publication;
-            countOperation(count, mux);
-            if (storage_.contains(result)) publish(publication, result, destination);
-            for (std::size_t arm = 0; arm < branches.size(); ++arm) {
-                auto& branch = branches[arm];
-                CodeOrigin annotation{branch, branch.size(), "o" + std::to_string(mux.index), operationDescription(mux)};
-                branch.insert(branch.end(), count.begin(), count.end());
-                for (const auto producer : member.arms[arm]) emitRegion(emitRegion, branch, producer);
-                const auto source = args[arm + 1];
-                branch.push_back(Code::line(destination + " = " +
-                    convert(readSource(source), graph_.valueLogicalType(source), type) + ";"));
-                // A later Mux in the same arm may read this result. Register
-                // the publication once, and emit it at that point in both arms.
-                branch.insert(branch.end(), publication.begin(), publication.end());
-            }
-        }
-        code.push_back(Code::conditional(guard, std::move(branches[0]), std::move(branches[1])));
-        ++fusedPrivateMuxGroups_;
-        fusedPrivateMuxes_ += members.size();
-    };
-
-    constexpr std::size_t minGroupSize = 2;
-    std::vector<GroupMember> group;
-    for (std::size_t begin = 0; begin < ordered.size();) {
-        const auto end = groupEnds[begin];
-        if (end == 0) {
-            emitTopLevel(ordered[begin++]);
-            continue;
-        }
-        std::size_t promoted = 0, cost = 0;
-        group.clear();
-        for (std::size_t i = begin; i < end; ++i) {
-            if (anchors[i] != i) continue;
-            const auto mux = ordered[i];
-            if (const auto existing = regions.find(mux); existing != regions.end()) {
-                const auto& arms = existing->second;
-                group.push_back({mux, {arms[0], arms[1]}});
-                cost += 1 + arms[0].size() + arms[1].size();
-                continue;
-            }
-            const auto& arms = trialArms.at(mux);
-            GroupMember member{mux, {}};
-            for (std::size_t arm = 0; arm < arms.size(); ++arm) {
-                const auto localStart = std::ranges::lower_bound(arms[arm], begin, {},
-                    [&](OperationId op) { return positions.at(op); });
-                member.arms[arm] = std::span(localStart, arms[arm].end());
-            }
-            cost += 1 + member.arms[0].size() + member.arms[1].size();
-            ++promoted;
-            group.push_back(member);
-        }
-        if (group.size() >= minGroupSize && (promoted == 0 || cost > privateMuxThreshold_)) {
-            emitGroup(graph_.opOperands(group.front().mux).front(), group);
-            promotedPrivateMuxGroups_ += promoted != 0;
-            promotedPrivateMuxes_ += promoted;
-        } else {
-            // Rejected light Muxes and their producers keep normal emission.
-            // Adjacent existing regions are still safe to fuse on their own.
-            for (std::size_t i = begin; i < end;) {
-                group.clear();
-                auto next = i;
-                while (next < end) {
-                    const auto mux = ordered[next];
-                    const auto existing = regions.find(mux);
-                    if (existing == regions.end()) break;
-                    const auto& arms = existing->second;
-                    group.push_back({mux, {arms[0], arms[1]}});
-                    ++next;
-                }
-                if (group.size() >= minGroupSize) {
-                    emitGroup(conditions[i], group);
-                    i = next;
-                } else {
-                    emitTopLevel(ordered[i++]);
-                }
-            }
-        }
-        begin = end;
-    }
+    for (const auto op : ops) if (!guarded.contains(op)) emitTopLevel(op);
 }
 
 std::string CpuStEmitContext::privateMuxStats() const {
@@ -2880,11 +2573,6 @@ std::string CpuStEmitContext::privateMuxStats() const {
         << ",\n  \"guarded_operations\": " << privateMuxGuardedOps_
         << ",\n  \"max_region_operations\": " << privateMuxMaxNodes_
         << ",\n  \"when_to_mux_bound\": " << privateMuxThreshold_;
-    if (fusePrivateMuxRegions_)
-        out << ",\n  \"fused_groups\": " << fusedPrivateMuxGroups_
-            << ",\n  \"fused_muxes\": " << fusedPrivateMuxes_
-            << ",\n  \"promoted_groups\": " << promotedPrivateMuxGroups_
-            << ",\n  \"promoted_muxes\": " << promotedPrivateMuxes_;
     out << "\n}\n";
     return out.str();
 }
@@ -3430,13 +3118,11 @@ void CpuStEmitContext::emitTaskCall(std::vector<Code>& code, OperationId op) {
     code.push_back(Code::line(call + "});"));
 }
 
-Function CpuStEmitContext::buildSuperNode(std::size_t ordinal, std::string functionName, std::string activationFlags,
-                                         std::size_t activationBytes) {
+Function CpuStEmitContext::buildSuperNode(std::size_t ordinal, std::string functionName, std::string activationFlags) {
     const auto& key = computeOwners_[ordinal];
     Function function{std::move(functionName)};
     function.budgetByStatements = compactSupernodeExpressions_;
     computeActivationFlags_ = std::move(activationFlags);
-    computeActivationBytes_ = activationBytes;
     usesComputeActivationFlags_ = false;
     inFunction(function, key, [&](auto& code) {
         const auto time = local("std::uint64_t", "start");
@@ -3496,9 +3182,8 @@ Function CpuStEmitContext::buildSuperNode(std::size_t ordinal, std::string funct
     });
     computeActivationFlags_.clear();
     if (!inlineSupernodes_ && usesComputeActivationFlags_) {
-        const auto type = "std::uint" + std::to_string(activationBytes * 8) + "_t*";
-        function.parameters = type + " compute_active_flags";
-        function.locals.push_back({type, "compute_active_flags", "{}", true});
+        function.parameters = "std::uint8_t* compute_active_flags";
+        function.locals.push_back({"std::uint8_t*", "compute_active_flags", "{}", true});
     }
     return function;
 }
@@ -3658,51 +3343,40 @@ void CpuStEmitContext::buildPhases() {
         }
         return true;
     };
-    for (std::size_t word = 0; word < wordCount;) {
+    for (std::size_t word = 0; word < wordCount; ++word) {
         const auto begin = word * 8;
-        // Leave room for the complete loop, the switch, and its locals. The
-        // function writer can split batches between complete dispatch groups.
-        constexpr std::size_t wideBits = wordsPerGroup * 8;
-        constexpr std::size_t wideDispatchLines = 22 + 4 * wideBits;
-        const bool sparseWord = sparseComputeWords_ && word % wordsPerGroup == 0 &&
-            begin + wideBits <= computeOwners_.size() && wideDispatchLines <= maxLines_ &&
-            safeLocalFlags(begin, begin + wideBits);
-        const std::size_t pendingBytes = sparseWord ? wordsPerGroup : 1;
-        const auto end = std::min(begin + pendingBytes * 8, computeOwners_.size());
+        const auto end = std::min(begin + 8, computeOwners_.size());
         if (timing_.enabled() && begin % 4096 == 0) {
             timing_.mark("compute-progress", {{"ordinal", begin}, {"total", computeOwners_.size()}});
             phase("compute-function-totals");
         }
         // If a callback can reenter or throw, leave the unvisited bits in
         // the model. String operations can also unwind while allocating.
-        const bool useLocalFlags = sparseWord || safeLocalFlags(begin, end);
+        const bool useLocalFlags = safeLocalFlags(begin, end);
         const auto pending = pendingByte(word);
         const auto flagsName = "compute_active_flags_" + std::to_string(word);
         const auto flags = "@" + flagsName + "@";
         const auto& dispatchBits = useLocalFlags ? flags : pending;
         // A switch and its loop must stay in the same generated function.
         const auto sparseLines = 14 + 4 * (end - begin) + (end - begin == 8 ? 1 : 0);
-        const bool sparse = !sparseWord && !inlineSupernodes_ && useLocalFlags && end - begin > 1 &&
+        const bool sparse = !inlineSupernodes_ && useLocalFlags && end - begin > 1 &&
             !sparseComputeBytes.empty() && sparseComputeBytes[word] && sparseLines <= maxLines_;
         std::vector<Code> wordBody;
         std::vector<Code> cases;
-        if (!sparseWord) {
-            wordBody.push_back(Code::line("if constexpr (WOLVRIX_GRHSIM_SN_TIMING) if (computeActivityEnabled_) record_compute_byte(" +
-                                          pending + ");"));
-        }
-        if (!sparseWord && useLocalFlags) {
+        wordBody.push_back(Code::line("if constexpr (WOLVRIX_GRHSIM_SN_TIMING) if (computeActivityEnabled_) record_compute_byte(" +
+                                      pending + ");"));
+        if (useLocalFlags) {
             wordBody.push_back(Code::line(flags + " = std::exchange(" + pending + ", 0);"));
         }
         const auto counterBegin = counterSites_.size();
         std::vector<Local> wordLocals;
-        if (useLocalFlags) wordLocals.push_back({sparseWord ? "std::uint64_t" : "std::uint8_t", flagsName});
-        std::size_t wideInlinedLines = 0;
+        if (useLocalFlags) wordLocals.push_back({"std::uint8_t", flagsName});
         bool localizeSpills = true;
         for (auto ordinal = begin; ordinal < end; ++ordinal) {
             const auto bit = std::to_string(std::uint32_t{1} << (ordinal % 8));
             const auto activateFlags = useLocalFlags ? (inlineSupernodes_ ? flags : "(*@compute_active_flags@)") : "";
             auto node = buildSuperNode(ordinal, inlineSupernodes_ ? active.name : "sn_" + std::to_string(ordinal),
-                                       activateFlags, pendingBytes);
+                                       activateFlags);
             std::vector<Code> body;
             if (!useLocalFlags)
                 body.push_back(Code::line(pending + " &= static_cast<std::uint8_t>(~UINT8_C(" + bit + "));"));
@@ -3717,8 +3391,7 @@ void CpuStEmitContext::buildPhases() {
                 nodeLines = std::accumulate(node.body.begin(), node.body.end(), node.locals.size(),
                     [](std::size_t lines, const Code& statement) { return lines + statement.lines(); });
             }
-            if (nodeLines && nodeLines <= computeInlineMaxLines_ && inlinedLines + nodeLines <= inlineBudget &&
-                (!sparseWord || wideDispatchLines + wideInlinedLines + nodeLines <= maxLines_)) {
+            if (nodeLines && nodeLines <= computeInlineMaxLines_ && inlinedLines + nodeLines <= inlineBudget) {
                 // The activation pointer's only use is an OR into the
                 // dispatcher's current pending mask.
                 constexpr std::string_view parameter = "(*@compute_active_flags@)";
@@ -3738,7 +3411,6 @@ void CpuStEmitContext::buildPhases() {
                 body.insert(body.end(), std::make_move_iterator(node.body.begin()), std::make_move_iterator(node.body.end()));
                 computeFunctionNames_.push_back(active.name);
                 inlinedLines += nodeLines;
-                wideInlinedLines += nodeLines;
                 ++inlinedTinyComputeNodes_;
             } else if (inlineSupernodes_) {
                 localizeSpills &= node.localizePrivateNumericSpills;
@@ -3750,33 +3422,12 @@ void CpuStEmitContext::buildPhases() {
                 computeFunctionNames_.push_back(node.name);
                 addFunction(std::move(node));
             }
-            if (sparse || sparseWord) {
+            if (sparse) {
                 body.push_back(Code::line("break;"));
                 cases.push_back(Code::block("case " + std::to_string(ordinal - begin) + ":", std::move(body)));
             } else {
                 wordBody.push_back(Code::block("if (" + dispatchBits + " & UINT8_C(" + bit + "))", std::move(body)));
             }
-        }
-        if (sparseWord) {
-            // A supernode may add only later bits. Reading the local word on
-            // each iteration discovers them without revisiting earlier owners.
-            cases.push_back(Code::line("default: __builtin_unreachable();"));
-            std::vector<Code> dispatch{
-                Code::line("const auto bit = std::countr_zero(" + flags + ");"),
-                Code::line("if constexpr (WOLVRIX_GRHSIM_SN_TIMING) if (computeActivityEnabled_) record_compute_word_byte(" + flags + ", bit, previous_byte);"),
-                Code::line(flags + " &= " + flags + " - 1;"),
-                Code::block("switch (bit)", std::move(cases))
-            };
-            active.locals.push_back(std::move(wordLocals.front()));
-            active.body.push_back(Code::line(flags + " = take_compute_pending_word(" + std::to_string(word) + ");"));
-            active.body.push_back(Code::block("if (" + flags + ")", {
-                Code::line("[[maybe_unused]] unsigned previous_byte = 8;"),
-                Code::doWhile(std::move(dispatch), flags)
-            }));
-            ++sparseComputeWordCount_;
-            word += pendingBytes;
-            if (word % activeBatchWords == 0) finishBatch(word);
-            continue;
         }
         if (sparse) {
             // Every bit in a full byte names a valid ordinal. Clang can omit
@@ -3828,8 +3479,7 @@ void CpuStEmitContext::buildPhases() {
                                  std::make_move_iterator(wordLocals.end()));
             appendGuardedPendingByte(word, std::move(guarded));
         }
-        ++word;
-        if (!inlineComputeSegmentBytes_ && word % activeBatchWords == 0) finishBatch(word);
+        if (!inlineComputeSegmentBytes_ && (word + 1) % activeBatchWords == 0) finishBatch(word + 1);
     }
     finishBatch(wordCount);
     compute.body.push_back(Code::line("if constexpr (WOLVRIX_GRHSIM_SN_TIMING) if (computeActivityEnabled_) computeActivitySteps_.push_back(computeActivityBins_);"));
@@ -5183,18 +4833,12 @@ std::string CpuStEmitContext::activationStats() const {
         << ",\n  \"event_pulse_sources\": " << pulsePublications_.size()
         << ",\n  \"state_publication_sources\": " << statePublications_.size();
     if (sparseComputeByteCount_) out << ",\n  \"sparse_compute_bytes\": " << sparseComputeByteCount_;
-    if (sparseComputeWords_) out << ",\n  \"sparse_compute_words\": " << sparseComputeWordCount_;
     if (guardedComputeBatchCount_) out << ",\n  \"guarded_compute_batches\": " << guardedComputeBatchCount_;
     if (compactComputeDispatch_)
         out << ",\n  \"compute_inline_max_lines\": " << computeInlineMaxLines_
             << ",\n  \"inlined_tiny_compute_nodes\": " << inlinedTinyComputeNodes_
             << ",\n  \"colocated_compute_batches\": " << colocatedComputeBatches_;
     if (guardedInlineComputeWordCount_) out << ",\n  \"guarded_inline_compute_words\": " << guardedInlineComputeWordCount_;
-    if (prioritizeArrayWriters_)
-        out << ",\n  \"array_writer_groups\": " << arrayWriterGroups_
-            << ",\n  \"grouped_array_writers\": " << groupedArrayWriters_
-            << ",\n  \"guarded_array_writer_operations\": " << guardedArrayWriterOperations_
-            << ",\n  \"aligned_array_writer_groups\": " << alignedArrayWriterGroups_;
     out << "\n}\n";
     return out.str();
 }
@@ -5273,7 +4917,6 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     std::set<std::string> memberNames{class_, "PerfCounters", "TaskArg", "compute_partition_pending_bits", "perf_", "profileEnabled_", "snTimeTicks_", "snTimeFires_", "numeric_select"};
     memberNames.insert({"computeActivityEnabled_", "computeActivityBins_", "computeActivitySteps_",
                         "record_compute_byte", "dump_compute_activity"});
-    if (sparseComputeWordCount_) memberNames.insert({"take_compute_pending_word", "record_compute_word_byte"});
     if (singleClock_)
         memberNames.insert({"next_active_bits", "pending_next_copies_", "pending_next_copy_count_", "compute_interrupted_"});
     if (rowNextStates_.size() != bitmapNextArrays_.size()) memberNames.insert("PendingArrayRows");
@@ -5447,22 +5090,7 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
             << "        std::memcpy(&pending, compute_partition_pending_bits.data() + first, sizeof(pending));\n"
             << "        return pending != 0;\n"
             << "    }\n";
-    if (sparseComputeWordCount_) header << R"CPP(
-    std::uint64_t take_compute_pending_word(std::size_t first) noexcept {
-        std::uint64_t pending;
-        auto* bytes = compute_partition_pending_bits.data() + first;
-        std::memcpy(&pending, bytes, sizeof(pending));
-        std::memset(bytes, 0, sizeof(pending));
-        return pending;
-    }
 
-    void record_compute_word_byte(std::uint64_t pending, unsigned bit, unsigned& previous_byte) noexcept {
-        const auto byte = bit / 8;
-        if (byte == previous_byte) return;
-        previous_byte = byte;
-        record_compute_byte(static_cast<std::uint8_t>(pending >> (byte * 8)));
-    }
-)CPP";
     if (!writerEnableOrdinal_.empty())
         header << "    std::array<std::uint64_t," << (writerEnableOrdinal_.size() + 63) / 64 << "> writer_enable_words{};\n";
     if (!commitStateSamples_.empty())
@@ -5569,14 +5197,10 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     if (guardInlineComputeWords_) manifest << ",\n  \"guard_inline_compute_words\": true";
     if (commitDirtyHints_) manifest << ",\n  \"commit_dirty_hints\": true";
     if (nestedPrivateMuxRegions_) manifest << ",\n  \"nested_private_mux_regions\": true";
-    if (fusePrivateMuxRegions_) manifest << ",\n  \"fuse_private_mux_regions\": true";
-    if (prioritizeArrayWriters_) manifest << ",\n  \"prioritize_array_writers\": true";
-    if (alignArrayWriterChunks_) manifest << ",\n  \"align_array_writer_chunks\": true";
     if (compactSupernodeExpressions_) manifest << ",\n  \"compact_supernode_expressions\": true";
     if (smallNextArrayBytes_) manifest << ",\n  \"small_next_array_bytes\": " << smallNextArrayBytes_;
     if (bitmapNextArrayRows_) manifest << ",\n  \"bitmap_next_array_rows\": true";
     if (compactComputeDispatch_) manifest << ",\n  \"compact_compute_dispatch\": true";
-    if (sparseComputeWords_) manifest << ",\n  \"sparse_compute_words\": true";
     manifest
         << ",\n  \"array_view_elisions\": " << std::count_if(viewOnly_.begin(), viewOnly_.end(), [](const auto& entry) { return entry.second; })
         << ",\n  \"functions\": [\n";

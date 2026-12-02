@@ -480,12 +480,8 @@ class Session:
         compact_next_arrays: bool = False,
         compact_compute_dispatch: bool = False,
         group_scalar_next: bool = False,
-        fuse_private_mux_regions: bool = False,
         small_next_array_bytes: int = 0,
         bitmap_next_array_rows: bool = False,
-        prioritize_array_writers: bool = False,
-        align_array_writer_chunks: bool = False,
-        sparse_compute_words: bool = False,
         compute_inline_max_lines: int | None = None,
     ) -> list[dict]:
         """Emit readable C++ for the partitioned design with this session's CommitSchedule."""
@@ -533,12 +529,8 @@ class Session:
             compact_next_arrays=compact_next_arrays,
             compact_compute_dispatch=compact_compute_dispatch,
             group_scalar_next=group_scalar_next,
-            fuse_private_mux_regions=fuse_private_mux_regions,
             small_next_array_bytes=small_next_array_bytes,
             bitmap_next_array_rows=bitmap_next_array_rows,
-            prioritize_array_writers=prioritize_array_writers,
-            align_array_writer_chunks=align_array_writer_chunks,
-            sparse_compute_words=sparse_compute_words,
             **inline_limit,
         )
         return self._complete_action(

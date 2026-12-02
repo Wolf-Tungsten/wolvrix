@@ -27,7 +27,7 @@ namespace wolvrix::app::pybind
         int traceUnderscore = 0;
         int executionCounters = 0;
         unsigned long long maxOutputFileBytes = 4ULL * 1024 * 1024 * 1024;
-        int shadowCommit = 1, inlineSupernodes = 1, branchlessPublications = 1;
+        int shadowCommit = 1, inlineSupernodes = 0, branchlessPublications = 1;
         int privateMuxRegions = 1, compactBoundaries = 1, privateMuxThreshold = 5;
         int inspectionArtifacts = 1;
         int splitSiblingMarking = 0;
@@ -47,13 +47,11 @@ namespace wolvrix::app::pybind
         int denseNextArrays = 0;
         int sparseNextCommit = 0;
         int compactSupernodeExpressions = 0;
-        int fusePrivateMuxRegions = 0;
         int compactNextArrays = 0;
         int compactComputeDispatch = 0;
         int groupScalarNext = 0;
         unsigned long long smallNextArrayBytes = 0;
-        int bitmapNextArrayRows = 0, prioritizeArrayWriters = 0, alignArrayWriterChunks = 0;
-        int sparseComputeWords = 0;
+        int bitmapNextArrayRows = 0;
         int computeInlineMaxLines = -1;
         static const char *kwlist[] = {"session", "design", "output", "top", "max_function_lines", "max_tu_bytes",
                                       "max_round", "waveform", "trace_underscore_values", "execution_counters",
@@ -67,10 +65,9 @@ namespace wolvrix::app::pybind
                                       "guard_inline_compute_words", "commit_dirty_hints", "dense_next_arrays",
                                       "sparse_next_commit", "compact_supernode_expressions",
                                       "compact_next_arrays", "compact_compute_dispatch", "group_scalar_next",
-                                      "fuse_private_mux_regions", "small_next_array_bytes", "bitmap_next_array_rows",
-                                      "prioritize_array_writers", "align_array_writer_chunks", "sparse_compute_words",
+                                      "small_next_array_bytes", "bitmap_next_array_rows",
                                       "compute_inline_max_lines", nullptr};
-        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|OKKKpppKpppppippspsppppppKppppppppppKppppi", const_cast<char **>(kwlist),
+        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|OKKKpppKpppppippspsppppppKpppppppppKpi", const_cast<char **>(kwlist),
                 &sessionObj, &designKey, &output, &topObj, &maxFunctionLines, &maxTuBytes, &maxRound,
                 &waveform, &traceUnderscore, &executionCounters, &maxOutputFileBytes,
                 &shadowCommit, &inlineSupernodes, &branchlessPublications, &privateMuxRegions, &compactBoundaries,
@@ -79,9 +76,8 @@ namespace wolvrix::app::pybind
                 &unrollSiblingMarking, &preciseScalarShadows, &restoreConsumedSiblingBit, &guardWriteArguments,
                 &inlineComputeSegmentBytes, &nestedPrivateMuxRegions, &guardInlineComputeWords,
                 &commitDirtyHints, &denseNextArrays, &sparseNextCommit, &compactSupernodeExpressions,
-                &compactNextArrays, &compactComputeDispatch, &groupScalarNext, &fusePrivateMuxRegions,
-                &smallNextArrayBytes, &bitmapNextArrayRows, &prioritizeArrayWriters, &alignArrayWriterChunks,
-                &sparseComputeWords, &computeInlineMaxLines)) return nullptr;
+                &compactNextArrays, &compactComputeDispatch, &groupScalarNext,
+                &smallNextArrayBytes, &bitmapNextArrayRows, &computeInlineMaxLines)) return nullptr;
         if (!maxOutputFileBytes) { PyErr_SetString(PyExc_ValueError, "max_output_file_bytes must be positive"); return nullptr; }
         if (privateMuxThreshold < 0) { PyErr_SetString(PyExc_ValueError, "private_mux_threshold must be nonnegative"); return nullptr; }
         SessionHandle *session = getSessionHandle(sessionObj);
@@ -124,16 +120,12 @@ namespace wolvrix::app::pybind
         if (denseNextArrays) options.attributes["dense-next-arrays"] = "on";
         if (sparseNextCommit) options.attributes["sparse-next-commit"] = "on";
         if (compactSupernodeExpressions) options.attributes["compact-supernode-expressions"] = "on";
-        if (fusePrivateMuxRegions) options.attributes["fuse-private-mux-regions"] = "on";
         if (compactNextArrays) options.attributes["compact-next-arrays"] = "on";
         if (compactComputeDispatch) options.attributes["compact-compute-dispatch"] = "on";
         if (groupScalarNext) options.attributes["group-scalar-next"] = "on";
         if (smallNextArrayBytes)
             options.attributes["small-next-array-bytes"] = std::to_string(smallNextArrayBytes);
         if (bitmapNextArrayRows) options.attributes["bitmap-next-array-rows"] = "on";
-        if (prioritizeArrayWriters) options.attributes["prioritize-array-writers"] = "on";
-        if (alignArrayWriterChunks) options.attributes["align-array-writer-chunks"] = "on";
-        if (sparseComputeWords) options.attributes["sparse-compute-words"] = "on";
         if (computeInlineMaxLines >= 0)
             options.attributes["compute-inline-max-lines"] = std::to_string(computeInlineMaxLines);
         if (inlineComputeSegmentBytes)

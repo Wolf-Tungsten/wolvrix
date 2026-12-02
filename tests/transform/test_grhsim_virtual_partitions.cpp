@@ -1,10 +1,12 @@
 #include "grhsim_partition_fixture.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
+#include "ingest/firrtl.hpp"
 #include "transform/pass_factory.hpp"
 #include "transform/grhsim/validation.hpp"
 
 #include <algorithm>
+#include <sstream>
 
 namespace {
 using namespace partition_test;
@@ -289,6 +291,10 @@ void testEventFreePartition(bool isolateRisingCalls = false) {
     graph.addSemanticNode({0, tree.root(), "producer_and_tasks", {graph.valueDef(next), task, secondTask}, {next}});
     run(fixture.design, "event-exemption", fixture.session);
     run(fixture.design, "grh-to-grhsim", fixture.session);
+    const auto fire = graph.opOperands(first).front();
+    const auto fireOp = graph.valueDef(fire);
+    require(fire != one && graph.opKind(fireOp) == op::constant && graph.valueUsers(fire).size() == 5,
+            "Single-clock conversion did not share the static fire literal");
     require(!run(fixture.design, "split-event-output", fixture.session, {}, false),
             "Single-clock graph entered general Event split");
     if (isolateRisingCalls) {
@@ -298,6 +304,9 @@ void testEventFreePartition(bool isolateRisingCalls = false) {
     }
     const auto owners = owner(graph, first);
     require(sim::simulationStage(graph) == "event-free-activity-partitioned", "Wrong F42 stage");
+    require(owner(graph, fireOp).empty() && graph.valueUsers(fire).size() == 5,
+            "Static fire literal acquired a partition owner or lost a consumer");
+    require(!owner(graph, graph.valueDef(one)).empty(), "Data literal lost its partition owner");
     require(owners.size() == 3 && owners[0] == "compute" && owner(graph, second) == owners,
             "F42 writes to a shared NEXT slot must share a Compute node");
     require(owner(graph, task).at(0) == "compute" && count(graph, op::bitNot, {"output"}) == 1,
@@ -358,6 +367,549 @@ void testEventFreeCycleDiagnostic() {
     rejectCycle({aName, bName});
 }
 
+enum class SharedWriteCondition { Plain, ResetInhibit, ClockGate };
+
+void testEventFreeSharedWriteCondition(SharedWriteCondition condition = SharedWriteCondition::Plain) {
+    using namespace ::wolvrix::lib::core;
+    using namespace ::wolvrix::lib::dialect::grh;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    graph.setMetadata("firrtl.version", std::string("4.0.0"));
+    const auto clock = fixture.input("clock"), reset = fixture.input("reset");
+    const auto a = fixture.input("a"), b = fixture.input("b");
+    const auto data = fixture.input("data", 8), other = fixture.input("other", 8);
+    const auto guard = fixture.compute(op::bitAnd, Fixture::type(1), {a, b});
+    const auto inverse = fixture.compute(op::bitNot, Fixture::type(1), {guard});
+    const bool resetInhibit = condition == SharedWriteCondition::ResetInhibit;
+    const bool clockGate = condition == SharedWriteCondition::ClockGate;
+    const auto gatedClock = clockGate ? fixture.compute(op::bitAnd, Fixture::type(1), {clock, guard}) : clock;
+    auto& tree = graph.getOrCreateSemanticTree("shared-write-condition.fir", "top", "top");
+    graph.addSemanticNode({0, tree.root(), "guard", {graph.valueDef(guard)}, {guard}});
+    graph.addSemanticNode({0, tree.root(), "inverse", {graph.valueDef(inverse)}, {inverse}});
+    ValueId resetAllowed;
+    if (resetInhibit) {
+        resetAllowed = fixture.compute(op::bitNot, Fixture::type(1), {reset});
+        graph.setAttr(graph.valueDef(resetAllowed), "firrtl.resetInhibit", true);
+        graph.addSemanticNode({0, tree.root(), "reset_allowed", {graph.valueDef(resetAllowed)}, {resetAllowed}});
+    }
+
+    const auto write = [&](OperationId state, ValueId enable, ValueId value, ValueId writeClock = {}) {
+        const auto writer = fixture.write(op::registerWritePort, state, {enable, value, writeClock ? writeClock : clock});
+        graph.setAttr(writer, "firrtl.clockOperand", int64_t{2});
+        return writer;
+    };
+    std::vector<OperationId> writers;
+    std::vector<std::string> probes;
+    for (unsigned i = 0; i < 6; ++i) {
+        const auto name = "saved" + std::to_string(i);
+        const auto state = fixture.state(name, 8);
+        auto enable = guard;
+        if (clockGate) enable = fixture.input("local_enable" + std::to_string(i));
+        if (resetInhibit && i >= 3) {
+            enable = fixture.compute(op::bitAnd, Fixture::type(1), {guard, resetAllowed});
+        }
+        const auto writer = write(state, enable, data, gatedClock);
+        if (enable == guard || clockGate) {
+            graph.addSemanticNode({0, tree.root(), name + "$NEXT", {writer}, {}});
+        } else {
+            graph.addSemanticNode({0, tree.root(), name + "$NEXT", {graph.valueDef(enable), writer}, {}});
+            const auto resetWriter = write(state, reset, fixture.constant(8, "8'h0"));
+            graph.setAttr(resetWriter, "firrtl.resetWriter", std::string("sync"));
+        }
+        writers.push_back(writer);
+        probes.push_back(name);
+    }
+    const auto opposite = write(fixture.state("opposite", 8), inverse, other);
+    graph.addSemanticNode({0, tree.root(), "opposite$NEXT", {opposite}, {}});
+    const auto multi = fixture.state("multi", 8);
+    // Even two writes with the same enable do not meet the single-writer rule.
+    const auto first = write(multi, guard, data);
+    const auto second = write(multi, guard, data);
+    graph.addSemanticNode({0, tree.root(), "multi$NEXT", {first, second}, {}});
+    probes.insert(probes.end(), {"opposite", "multi"});
+    OperationId gated;
+    if (resetInhibit) {
+        const auto userCondition = fixture.compute(op::bitNot, Fixture::type(1), {reset});
+        const auto enable = fixture.compute(op::bitAnd, Fixture::type(1), {guard, userCondition});
+        gated = write(fixture.state("gated", 8), enable, data);
+        graph.addSemanticNode({0, tree.root(), "gated$NEXT", {graph.valueDef(userCondition), graph.valueDef(enable), gated}, {}});
+        probes.push_back("gated");
+    }
+
+    run(fixture.design, "event-exemption", fixture.session);
+    run(fixture.design, "grh-to-grhsim", fixture.session);
+    const auto reference = fixture.design.clone();
+    std::string label = "shared-write-condition";
+    if (resetInhibit) label = "shared-write-reset-inhibit";
+    if (clockGate) label = "shared-write-clock-gate";
+    const auto tracePath = artifact(label + ".tsv");
+    const auto traceOption = "-merge-trace=" + tracePath.string();
+    run(fixture.design, "event-free-activity-partition", fixture.session,
+        {"-max-supernode-nodes=15", traceOption});
+
+    std::ifstream trace(tracePath);
+    require(trace.is_open(), "Shared write condition trace missing");
+    std::map<uint32_t, uint32_t> writerNodes, conditionGroups;
+    std::string line;
+    while (std::getline(trace, line)) {
+        std::istringstream columns(line);
+        std::string kind;
+        columns >> kind;
+        if (kind == "operation") {
+            uint32_t node, operation;
+            columns >> node >> operation;
+            writerNodes.emplace(operation, node);
+        } else if (kind == "super") {
+            std::string stage;
+            columns >> stage;
+            if (stage != "mergeWhenNodes") continue;
+            uint32_t ordinal, group, special;
+            std::string members;
+            columns >> ordinal >> group >> special >> members;
+            std::istringstream list(members);
+            std::string node;
+            while (std::getline(list, node, ','))
+                conditionGroups.emplace(std::stoul(node), group);
+        }
+    }
+    const auto nodeOf = [&](OperationId writer) { return writerNodes.at(writer.index); };
+    const auto groupOf = [&](OperationId writer) { return conditionGroups.at(nodeOf(writer)); };
+    const auto group = groupOf(writers.front());
+    std::set<uint32_t> nodes;
+    for (const auto writer : writers) {
+        require(groupOf(writer) == group, "Shared register write guard did not merge at mergeWhenNodes");
+        nodes.insert(nodeOf(writer));
+    }
+    require(nodes.size() == writers.size(), "Distinct NEXT nodes lost their identities");
+    require(groupOf(opposite) != group && groupOf(first) != group,
+            "Ineligible write merged with the shared guard group");
+    if (gated)
+        require(groupOf(gated) != group, "Unmarked condition was treated as reset inhibition");
+    require(nodeOf(first) == nodeOf(second), "Multiple writers to one state were split");
+
+    std::vector<std::map<std::string, uint64_t>> inputs;
+    for (unsigned i = 0; i < 32; ++i) {
+        inputs.push_back({{"a", i & 1}, {"b", (i >> 1) & 1}, {"reset", (i >> 2) & 1},
+                          {"data", i * 3}, {"other", i * 7}});
+        if (clockGate)
+            for (unsigned writer = 0; writer < writers.size(); ++writer)
+                inputs.back().emplace("local_enable" + std::to_string(writer), (i >> (writer % 5)) & 1);
+    }
+    compare(reference, fixture.design, probes, inputs, label);
+}
+
+void testEventFreeSharedForwardedWriteConditions() {
+    using namespace ::wolvrix::lib::core;
+    using namespace ::wolvrix::lib::dialect::grh;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    graph.setMetadata("firrtl.version", std::string("4.0.0"));
+    const auto clock = fixture.input("clock"), reset = fixture.input("reset");
+    const auto a = fixture.input("a"), b = fixture.input("b"), c = fixture.input("c");
+    const auto data = fixture.input("data", 8);
+    const auto resetAllowed = fixture.compute(op::bitNot, Fixture::type(1), {reset});
+    graph.setAttr(graph.valueDef(resetAllowed), "firrtl.resetInhibit", true);
+    const auto resetData = fixture.constant(8, "8'h0");
+    auto& tree = graph.getOrCreateSemanticTree("forwarded-write-conditions.fir", "top", "top");
+    graph.addSemanticNode({0, tree.root(), "reset_allowed", {graph.valueDef(resetAllowed)}, {resetAllowed}});
+    const auto first = fixture.compute(op::bitAnd, Fixture::type(1), {a, c});
+    const auto second = fixture.compute(op::bitAnd, Fixture::type(1), {b, c});
+    const auto firstForward = fixture.compute(op::assign, Fixture::type(1), {first});
+    const auto secondForward = fixture.compute(op::assign, Fixture::type(1), {second});
+    graph.addSemanticNode({0, tree.root(), "first", {graph.valueDef(first)}, {first}});
+    graph.addSemanticNode({0, tree.root(), "second", {graph.valueDef(second)}, {second}});
+    const std::vector shared{graph.valueDef(firstForward), graph.valueDef(secondForward)};
+    graph.addSemanticNode({0, tree.root(), "array_field_a$NEXT", shared, {}});
+    graph.addSemanticNode({0, tree.root(), "array_field_b$NEXT", shared, {}});
+
+    const auto write = [&](OperationId state, ValueId enable, ValueId value) {
+        const auto writer = fixture.write(op::registerWritePort, state, {enable, value, clock});
+        graph.setAttr(writer, "firrtl.clockOperand", int64_t{2});
+        return writer;
+    };
+    std::vector<std::string> probes;
+    std::vector<OperationId> writers;
+    constexpr unsigned fields = 6;
+    for (const auto guard : {firstForward, secondForward}) {
+        for (unsigned field = 0; field < fields; ++field) {
+            const auto name = "q" + std::to_string(writers.size());
+            const auto state = fixture.state(name, 8);
+            const auto enable = fixture.compute(op::bitAnd, Fixture::type(1), {guard, resetAllowed});
+            const auto writer = write(state, enable, data);
+            graph.addSemanticNode({0, tree.root(), name + "$NEXT", {graph.valueDef(enable), writer}, {}});
+            graph.setAttr(write(state, reset, resetData), "firrtl.resetWriter", std::string("sync"));
+            writers.push_back(writer);
+            probes.push_back(name);
+        }
+    }
+
+    run(fixture.design, "event-exemption", fixture.session);
+    run(fixture.design, "grh-to-grhsim", fixture.session);
+    const auto reference = fixture.design.clone();
+    const auto tracePath = artifact("forwarded-write-conditions.tsv");
+    run(fixture.design, "event-free-activity-partition", fixture.session,
+        {"-max-supernode-nodes=15", "-merge-trace=" + tracePath.string()});
+
+    std::ifstream trace(tracePath);
+    require(trace.is_open(), "Forwarded write condition trace missing");
+    std::map<uint32_t, uint32_t> computeNodes, conditionGroups;
+    std::string line;
+    while (std::getline(trace, line)) {
+        std::istringstream columns(line);
+        std::string kind;
+        columns >> kind;
+        if (kind == "operation") {
+            uint32_t node, operation;
+            columns >> node >> operation;
+            computeNodes.emplace(operation, node);
+        } else if (kind == "super") {
+            std::string stage;
+            columns >> stage;
+            if (stage != "mergeWhenNodes") continue;
+            uint32_t ordinal, group, special;
+            std::string members;
+            columns >> ordinal >> group >> special >> members;
+            std::istringstream list(members);
+            std::string node;
+            while (std::getline(list, node, ','))
+                conditionGroups.emplace(std::stoul(node), group);
+        }
+    }
+    const auto nodeOf = [&](OperationId op) { return computeNodes.at(op.index); };
+    const auto groupOf = [&](OperationId op) { return conditionGroups.at(nodeOf(op)); };
+    require(nodeOf(graph.valueDef(firstForward)) == nodeOf(graph.valueDef(first)) &&
+                nodeOf(graph.valueDef(secondForward)) == nodeOf(graph.valueDef(second)),
+            "Forwarded write conditions did not follow their own producers");
+    require(groupOf(writers.front()) != groupOf(writers.back()), "Independent write conditions merged together");
+    for (std::size_t i = 0; i < writers.size(); ++i)
+        require(groupOf(writers[i]) == groupOf(writers[i / fields * fields]),
+                "Writes sharing a forwarded condition did not merge together");
+
+    std::vector<std::map<std::string, uint64_t>> inputs;
+    for (unsigned i = 0; i < 32; ++i)
+        inputs.push_back({{"a", i & 1}, {"b", (i >> 1) & 1}, {"c", (i >> 2) & 1},
+                          {"reset", (i >> 3) & 1}, {"data", i * 11}});
+    compare(reference, fixture.design, probes, inputs, "forwarded-write-conditions");
+}
+
+void testEventFreeComputeOwnership() {
+    using namespace ::wolvrix::lib::core;
+    using namespace ::wolvrix::lib::dialect::grh;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    graph.setMetadata("firrtl.version", std::string("4.0.0"));
+    const auto clock = fixture.input("clock");
+    fixture.input("reset");
+    const auto a = fixture.input("a"), b = fixture.input("b"), select = fixture.input("select");
+    const auto one = fixture.constant(1, "1'h1");
+    const auto guard = fixture.compute(op::bitAnd, Fixture::type(1), {a, b});
+    const auto forwarded = fixture.compute(op::assign, Fixture::type(1), {guard});
+    const auto firstLane = fixture.compute(op::mux, Fixture::type(1), {select, a, b});
+    const auto secondLane = fixture.compute(op::mux, Fixture::type(1), {forwarded, firstLane, a});
+    const auto other = fixture.compute(op::mux, Fixture::type(1), {forwarded, b, one});
+    const auto guardOp = graph.valueDef(guard), forwardOp = graph.valueDef(forwarded);
+    const auto firstOp = graph.valueDef(firstLane), secondOp = graph.valueDef(secondLane);
+    graph.setAttr(firstOp, "firrtl.when", true);
+    graph.setAttr(secondOp, "firrtl.when", true);
+    graph.setAttr(graph.valueDef(other), "firrtl.when", true);
+    auto& tree = graph.getOrCreateSemanticTree("compute-ownership.fir", "top", "top");
+    const auto guardId = graph.addSemanticNode({0, tree.root(), "guard", {guardOp}, {guard}});
+    const auto firstId = graph.addSemanticNode({0, tree.root(), "first_lane", {firstOp}, {firstLane}});
+    const auto secondId = graph.addSemanticNode({0, tree.root(), "second_lane", {firstOp, secondOp, forwardOp}, {secondLane}});
+    const auto otherId = graph.addSemanticNode({0, tree.root(), "other", {graph.valueDef(other), forwardOp}, {other}});
+    const auto write = [&](std::string_view name, ValueId data) {
+        const auto writer = fixture.write(op::registerWritePort, fixture.state(name, 1), {one, data, clock});
+        graph.setAttr(writer, "firrtl.clockOperand", int64_t{2});
+        return writer;
+    };
+    const auto firstWrite = write("q_first", firstLane);
+    write("q_second", secondLane);
+    write("q_other", other);
+    graph.bindOutputPort("out", other);
+
+    run(fixture.design, "event-exemption", fixture.session);
+    run(fixture.design, "grh-to-grhsim", fixture.session);
+    const auto reference = fixture.design.clone();
+    const auto tracePath = artifact("compute-ownership.tsv");
+    const auto traceOption = "-merge-trace=" + tracePath.string();
+    run(fixture.design, "event-free-activity-partition", fixture.session, {traceOption});
+
+    std::ifstream trace(tracePath);
+    require(trace.is_open(), "Compute ownership trace missing");
+    std::map<uint32_t, uint32_t> operations;
+    std::map<SemanticId, uint32_t> semantics;
+    std::set<std::pair<uint32_t, uint32_t>> dataEdges;
+    std::string line;
+    while (std::getline(trace, line)) {
+        std::istringstream columns(line);
+        std::string kind;
+        columns >> kind;
+        if (kind == "operation") {
+            uint32_t node, operation;
+            columns >> node >> operation;
+            operations.emplace(operation, node);
+        } else if (kind == "semantic") {
+            uint32_t node;
+            SemanticId semantic;
+            columns >> node >> semantic;
+            semantics.emplace(semantic, node);
+        } else if (kind == "edge") {
+            std::string stage, type;
+            uint32_t from, to;
+            columns >> stage >> from >> to >> type;
+            if (stage == "entry" && type == "data") dataEdges.emplace(from, to);
+        }
+    }
+    const auto nodeOf = [&](OperationId op) { return operations.at(op.index); };
+    require(semantics.contains(firstId) && nodeOf(firstOp) == semantics.at(firstId),
+            "Mixed-ownership calculation did not follow its sole result anchor");
+    require(nodeOf(forwardOp) == nodeOf(guardOp) && nodeOf(guardOp) == semantics.at(guardId),
+            "Shared forwarding did not follow its anchored producer");
+    require(dataEdges.contains({nodeOf(firstOp), semantics.at(secondId)}) &&
+            dataEdges.contains({nodeOf(firstOp), nodeOf(firstWrite)}) &&
+            dataEdges.contains({nodeOf(guardOp), semantics.at(secondId)}) &&
+            dataEdges.contains({nodeOf(guardOp), semantics.at(otherId)}),
+            "Compute ownership lost a cross-node data dependency");
+
+    std::vector<std::map<std::string, uint64_t>> inputs;
+    for (unsigned i = 0; i < 8; ++i)
+        inputs.push_back({{"a", i & 1}, {"b", (i >> 1) & 1}, {"select", (i >> 2) & 1}});
+    compare(reference, fixture.design, {"q_first", "q_second", "q_other"}, inputs, "compute-ownership");
+}
+
+void testEventFreeInitialPartitionOrder() {
+    using namespace ::wolvrix::lib::core;
+    using namespace ::wolvrix::lib::dialect::grh;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    graph.setMetadata("firrtl.version", std::string("4.0.0"));
+    const auto clock = fixture.input("clock"), reset = fixture.input("reset");
+    const auto resetData = fixture.input("reset_data");
+    const auto write = [&](OperationId state, ValueId active, ValueId data) {
+        const auto writer = fixture.write(op::registerWritePort, state, {active, data, clock});
+        graph.setAttr(writer, "firrtl.clockOperand", int64_t{2});
+        return writer;
+    };
+    const std::vector<std::string> probes{"a", "b", "c"};
+    std::vector<ValueId> signals;
+    for (const auto& name : probes)
+        signals.push_back(fixture.compute(op::bitNot, Fixture::type(1), {fixture.input("data_" + name)}));
+    // Each signal feeds two writers, and each writer has a distinct input set.
+    for (std::size_t i = 0; i < probes.size(); ++i) {
+        const auto state = fixture.state(probes[i], 1);
+        const auto next = signals[(i + 1) % signals.size()];
+        write(state, signals[i], next);
+        const auto resetWriter = write(state, reset, resetData);
+        graph.setAttr(resetWriter, "firrtl.resetWriter", std::string("sync"));
+        // After two signal groups run, LIFO can visit this group before another ready root.
+        const auto observation = fixture.compute(op::bitXor, Fixture::type(1), {signals[i], next});
+        const auto symbol = graph.internSymbol("observed_" + probes[i]);
+        graph.setValueSymbol(observation, symbol);
+        graph.addDeclaredSymbol(symbol);
+    }
+    run(fixture.design, "event-exemption", fixture.session);
+    run(fixture.design, "grh-to-grhsim", fixture.session);
+    const auto reference = fixture.design.clone();
+    const auto tracePath = artifact("initial-partition-order.tsv");
+    const auto traceOption = "-merge-trace=" + tracePath.string();
+    run(fixture.design, "event-free-activity-partition", fixture.session,
+        {"-max-supernode-nodes=1", traceOption});
+
+    std::ifstream trace(tracePath);
+    require(trace.is_open(), "Initial partition order trace missing");
+    std::vector<uint32_t> coarseOrder, finalOrder;
+    std::set<uint32_t> coarseSuccessors;
+    std::set<std::pair<uint32_t, uint32_t>> coarseOrderEdges, finalOrderEdges;
+    std::string line;
+    while (std::getline(trace, line)) {
+        std::istringstream columns(line);
+        std::string kind, stage;
+        columns >> kind >> stage;
+        if (kind == "super") {
+            uint32_t ordinal, group;
+            columns >> ordinal >> group;
+            if (stage == "mergeSublings") coarseOrder.push_back(group);
+            if (stage == "graphInitPartition") finalOrder.push_back(group);
+        } else if (kind == "edge") {
+            uint32_t from, to;
+            std::string type;
+            columns >> from >> to >> type;
+            if (stage == "mergeSublings") {
+                coarseSuccessors.insert(to);
+                if (type == "order") coarseOrderEdges.emplace(from, to);
+            }
+            if (stage == "graphInitPartition" && type == "order") finalOrderEdges.emplace(from, to);
+        }
+    }
+    std::vector<uint32_t> roots;
+    for (const auto group : coarseOrder)
+        if (!coarseSuccessors.contains(group)) roots.push_back(group);
+    require(finalOrder.size() == coarseOrder.size() && roots.size() >= 2 && roots.size() < coarseOrder.size(),
+            "FIFO fixture requires independent roots and unchanged groups at capacity one");
+    require(!std::equal(roots.begin(), roots.end(), coarseOrder.begin()) &&
+            std::equal(roots.begin(), roots.end(), finalOrder.begin()),
+            "FIFO initial partition did not visit all initially ready groups first in queue order");
+    require(coarseOrderEdges.size() == probes.size() && finalOrderEdges == coarseOrderEdges,
+            "Initial partition lost a write-to-reset order dependency");
+    for (const auto& [from, to] : finalOrderEdges)
+        require(std::ranges::find(finalOrder, from) < std::ranges::find(finalOrder, to),
+                "Initial partition placed a reset before its ordinary write");
+
+    std::vector<std::map<std::string, uint64_t>> inputs;
+    for (unsigned i = 0; i < 32; ++i)
+        inputs.push_back({{"reset", i & 1}, {"reset_data", (i >> 1) & 1},
+                          {"data_a", i & 1 ? 1 : (i >> 2) & 1},
+                          {"data_b", i & 1 ? 1 : (i >> 3) & 1},
+                          {"data_c", i & 1 ? 1 : (i >> 4) & 1}});
+    compare(reference, fixture.design, probes, inputs, "initial-partition-order");
+}
+
+void testEventFreeIndependentWindows() {
+    using namespace ::wolvrix::lib::core;
+    using namespace ::wolvrix::lib::dialect::grh;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    graph.setMetadata("firrtl.version", std::string("4.0.0"));
+    auto& tree = graph.getOrCreateSemanticTree("independent-windows.fir", "top", "top");
+    const auto clock = fixture.input("clock");
+    fixture.input("reset");
+    std::vector<std::string> probes;
+    std::vector<OperationId> writers;
+    std::vector<std::string> inputNames;
+    for (unsigned branch = 0; branch < 2; ++branch) {
+        std::array<ValueId, 2> sources;
+        for (unsigned i = 0; i < sources.size(); ++i) {
+            const auto index = std::to_string(branch * sources.size() + i);
+            inputNames.push_back("data_" + index);
+            auto value = fixture.input(inputNames.back());
+            // Each producer chain fills one partition after mergeOut1.
+            for (unsigned stage = 0; stage < 4; ++stage) {
+                value = fixture.compute(op::bitNot, Fixture::type(1), {value});
+                const auto name = "source_" + index + "_" + std::to_string(stage);
+                graph.addSemanticNode({0, tree.root(), name, {graph.valueDef(value)}, {value}});
+            }
+            sources[i] = value;
+        }
+        for (unsigned i = 0; i < sources.size(); ++i) {
+            const auto name = "state_" + std::to_string(branch * sources.size() + i);
+            const auto state = fixture.state(name, 1);
+            const auto data = sources[(i + 1) % sources.size()];
+            const auto writer = fixture.write(op::registerWritePort, state, {sources[i], data, clock});
+            graph.setAttr(writer, "firrtl.clockOperand", int64_t{2});
+            graph.addSemanticNode({0, tree.root(), name + "$NEXT", {writer}, {}});
+            probes.push_back(name);
+            writers.push_back(writer);
+        }
+    }
+
+    run(fixture.design, "event-exemption", fixture.session);
+    run(fixture.design, "grh-to-grhsim", fixture.session);
+    auto reference = fixture.design.clone();
+    const auto traceOption = "-merge-trace=" + artifact("independent-windows.tsv").string();
+    run(fixture.design, "event-free-activity-partition", fixture.session, {"-max-supernode-nodes=4", traceOption});
+    const auto groupOf = [&](unsigned i) { return owner(graph, writers[i]).at(1); };
+    require(groupOf(0) == groupOf(1) && groupOf(2) == groupOf(3) && groupOf(0) != groupOf(2),
+            "Initial partition must split independently triggered writers and keep shared predecessors together");
+    const auto dataEdges = graph.metadata(sim::kActivityDataEdges);
+    require(dataEdges && std::get<std::vector<int64_t>>(*dataEdges).size() == 8 &&
+            graph.metadata(sim::kActivityDependencyEdges) == dataEdges,
+            "Splitting independent writers must preserve the four edges from their producer groups");
+
+    std::vector<std::map<std::string, uint64_t>> inputs;
+    for (unsigned step = 0; step < (1u << inputNames.size()); ++step) {
+        std::map<std::string, uint64_t> input;
+        for (unsigned bit = 0; bit < inputNames.size(); ++bit)
+            input.emplace(inputNames[bit], (step >> bit) & 1);
+        inputs.push_back(std::move(input));
+    }
+    compare(reference, fixture.design, probes, inputs, "independent-windows");
+}
+
+void testEventFreeAdjacentWindows() {
+    namespace ingest = ::wolvrix::lib::ingest;
+    // Distinct writer inputs survive sibling contraction. Some writer groups
+    // on opposite sides of a DP cut can share a predecessor after a re-cut.
+    const std::vector<std::vector<unsigned>> writerSources{
+        {2, 4, 6, 8}, {2, 4, 5}, {1, 4, 5, 8}, {4, 5}, {0, 2, 6, 8}, {1, 4, 7, 8},
+        {0, 1, 5}, {1, 6}, {1, 5}, {2, 3}, {5, 8}, {0, 2, 4, 8}, {0, 3, 7, 8},
+        {0, 7}, {1, 4}, {1, 5, 6}, {1, 4, 8}, {1, 8}, {2, 3, 4, 6}, {1, 2, 3, 5},
+        {0, 2, 6, 7}, {4, 5, 6, 8}, {0, 5}, {1, 7}
+    };
+    constexpr unsigned sourceCount = 9;
+    std::ostringstream fir;
+    fir << "FIRRTL version 6.0.0\ncircuit top :\n  public module top :\n"
+           "    input clock : Clock\n    input reset : UInt<1>\n";
+    for (unsigned i = 0; i < sourceCount; ++i) fir << "    input input_" << i << " : UInt<1>\n";
+    for (unsigned i = 0; i < writerSources.size(); ++i) fir << "    output out_" << i << " : UInt<1>\n";
+    std::array<std::string, sourceCount> sources;
+    for (unsigned i = 0; i < sourceCount; ++i) {
+        auto value = "input_" + std::to_string(i);
+        for (unsigned stage = 0; stage < 4; ++stage) {
+            const auto name = "src_" + std::to_string(i) + "_" + std::to_string(stage);
+            fir << "    node " << name << " = not(" << value << ")\n";
+            value = name;
+        }
+        sources[i] = value;
+    }
+    std::vector<std::string> probes;
+    for (unsigned i = 0; i < writerSources.size(); ++i) {
+        const auto state = "q_" + std::to_string(i);
+        const auto& inputs = writerSources[i];
+        auto value = sources[inputs.front()];
+        for (unsigned input : std::span(inputs).subspan(1))
+            value = "xor(" + value + ", " + sources[input] + ")";
+        fir << "    reg " << state << " : UInt<1>, clock\n"
+            << "    connect " << state << ", " << value << '\n'
+            << "    connect out_" << i << ", " << state << '\n';
+        probes.push_back(state);
+    }
+    const auto source = artifact("adjacent-windows.fir");
+    std::ofstream(source) << fir.str();
+    ingest::IngestRequest request;
+    request.sources.push_back({ingest::SourceLanguage::Firrtl, source, "test"});
+    request.tops = {"top"};
+    request.firrtl.nodeAnnotations = true;
+    request.firrtl.initPolicy = ingest::FirrtlInitPolicy::Zero;
+    auto parsed = ingest::readSources(request);
+    require(parsed.success(), "Could not ingest adjacent window fixture");
+    auto& design = *parsed.design;
+    ::wolvrix::lib::core::SessionStore session;
+    for (std::string_view pass : {"hier-flatten", "event-exemption", "grh-to-grhsim"})
+        run(design, pass, session);
+    const auto reference = design.clone();
+    const auto tracePath = artifact("adjacent-windows.tsv");
+    const auto traceOption = "-merge-trace=" + tracePath.string();
+    run(design, "event-free-activity-partition", session,
+        {"-max-supernode-nodes=4", "-group-next-state=1", traceOption});
+
+    const auto& graph = *design.findGraph("top");
+    const auto partitions = std::get<std::vector<std::string>>(*graph.metadata(sim::kComputePartitionOrder));
+    const auto edges = std::get<std::vector<int64_t>>(*graph.metadata(sim::kActivityDataEdges));
+    require(partitions.size() == 17 && edges.size() == 102 &&
+            graph.metadata(sim::kActivityDependencyEdges) == graph.metadata(sim::kActivityDataEdges),
+            "Adjacent re-cut must add a group and reduce distinct data edges to 51");
+    std::map<std::string, Owner> writers;
+    for (const auto op : graph.operations()) {
+        if (graph.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::registerWritePort)
+            writers.emplace(*::wolvrix::lib::core::readAttribute<std::string>(graph, op, "regSymbol"), owner(graph, op));
+    }
+    const auto group = [&](std::string_view state) -> const std::string& {
+        return writers.at(std::string(state)).at(1);
+    };
+    require(group("q_23") != group("q_0") && group("q_0") == group("q_18") &&
+            group("q_18") != group("q_3") && group("q_3") == group("q_21"),
+            "Adjacent re-cut did not move the intended writer between windows");
+
+    std::vector<std::map<std::string, uint64_t>> inputs;
+    for (unsigned bits = 0; bits < (1U << sourceCount); ++bits) {
+        std::map<std::string, uint64_t> input;
+        for (unsigned i = 0; i < sourceCount; ++i)
+            input.emplace("input_" + std::to_string(i), (bits >> i) & 1);
+        inputs.push_back(std::move(input));
+    }
+    compare(reference, design, probes, inputs, "adjacent-windows");
+}
+
 void testPulseOutputAndFourStateTaskArguments() {
     Fixture pulse;
     const auto clock = pulse.input("clock"), enable = pulse.input("enable"), data = pulse.input("data");
@@ -398,7 +950,13 @@ int main() {
         testEventOutputDemand(); testConesAndRestart(); testCommitBoundaryAndFailures(); testActivityAndCloneIsolation();
         testEffectSampling(); testActivityWeightsAndQuotientValidation();
         testPulseOutputAndFourStateTaskArguments(); testEventFreePartition(); testEventFreePartition(true);
-        testEventFreeCycleDiagnostic();
+        testEventFreeCycleDiagnostic(); testEventFreeSharedWriteCondition(); testEventFreeComputeOwnership();
+        testEventFreeSharedWriteCondition(SharedWriteCondition::ResetInhibit);
+        testEventFreeSharedWriteCondition(SharedWriteCondition::ClockGate);
+        testEventFreeSharedForwardedWriteConditions();
+        testEventFreeInitialPartitionOrder();
+        testEventFreeIndependentWindows();
+        testEventFreeAdjacentWindows();
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

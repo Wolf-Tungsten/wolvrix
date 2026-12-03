@@ -3,12 +3,12 @@
 
 // Test-only logical observations. No emitter layout, optimizer evaluator or
 // SessionStore artifact is used by the unpartitioned reference. The candidate
-// interpreter separately consumes ownership and the published Commit schedule.
+// interpreter separately consumes ownership and the published NBA schedule.
 #include "core/wolvrix.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grhsim/ops.hpp"
-#include "transform/grhsim/commit-schedule.hpp"
+#include "transform/grhsim/nba-schedule.hpp"
 #include "transform/grhsim/validation.hpp"
 #include "slang/numeric/SVInt.h"
 
@@ -40,7 +40,7 @@ struct Observation {
 
 class Oracle {
 public:
-    explicit Oracle(const ::wolvrix::lib::core::Graph& graph, std::vector<std::string> probes = {}, const sim::CommitSchedule* schedule = nullptr,
+    explicit Oracle(const ::wolvrix::lib::core::Graph& graph, std::vector<std::string> probes = {}, const sim::NbaSchedule* schedule = nullptr,
                     bool preserveUnknowns = false)
         : graph_(graph), probes_(std::move(probes)), schedule_(schedule), preserveUnknowns_(preserveUnknowns) { init(); }
 
@@ -148,7 +148,7 @@ private:
     }
     Observation partitionEval() {
         if (schedule_ && !schedule_->stamp.matches(graph_))
-            throw std::runtime_error("Oracle received a stale Commit schedule");
+            throw std::runtime_error("Oracle received a stale NBA schedule");
         Observation observation;
         for (uint32_t round = 0; round < 64; ++round) {
             cache_.clear(); executed_.clear(); pendingHistory_.clear(); pulses_.clear(); phase_ = "event"; samplingEvents_ = true;
@@ -188,17 +188,12 @@ private:
             observeMonitor();
             auto next = state_;
             std::vector<::wolvrix::lib::core::OperationId> writers;
-            if (schedule_) {
-                for (const auto& block : schedule_->blocks)
-                    writers.insert(writers.end(), block.writers.begin(), block.writers.end());
-            } else {
-                for (const auto op : graph_.operations()) if (::wolvrix::lib::dialect::grhsim::isWriter(graph_.opKind(op))) writers.push_back(op);
-                std::sort(writers.begin(), writers.end(), [&](auto a, auto b) {
-                    const auto left = ::wolvrix::lib::core::readAttribute<int64_t>(graph_, a, "writerOrder").value();
-                    const auto right = ::wolvrix::lib::core::readAttribute<int64_t>(graph_, b, "writerOrder").value();
-                    return left != right ? left < right : a.index < b.index;
-                });
-            }
+            for (const auto op : graph_.operations()) if (::wolvrix::lib::dialect::grhsim::isWriter(graph_.opKind(op))) writers.push_back(op);
+            std::sort(writers.begin(), writers.end(), [&](auto a, auto b) {
+                const auto left = ::wolvrix::lib::core::readAttribute<int64_t>(graph_, a, "writerOrder").value();
+                const auto right = ::wolvrix::lib::core::readAttribute<int64_t>(graph_, b, "writerOrder").value();
+                return left != right ? left < right : a.index < b.index;
+            });
             for (const auto op : writers) {
                 for (const auto input : graph_.opOperands(op)) {
                     const auto source = graph_.valueDef(input);
@@ -536,7 +531,7 @@ private:
     std::map<std::string, bool> history_, pendingHistory_;
     std::map<std::string, SVInt> samples_;
     std::map<std::string, SVInt> heldSamples_;
-    const sim::CommitSchedule* schedule_ = nullptr;
+    const sim::NbaSchedule* schedule_ = nullptr;
     bool preserveUnknowns_ = false;
     std::string phase_;
     bool samplingEvents_ = false;

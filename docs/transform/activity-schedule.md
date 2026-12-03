@@ -19,7 +19,7 @@
 
 历史运行时映射见 [旧 GrhSIM Scheduling](../emit/grhsim-scheduling.md)。
 当前生产仿真使用 [GrhSIM transforms](grhsim-transforms.md) 与独立的 typed
-CommitSchedule，由 `split-compute-commit` 写入仿真 session。
+NbaSchedule，由 `split-compute-nba` 写入仿真 session。
 
 ## 路径语义
 

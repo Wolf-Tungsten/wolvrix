@@ -23,7 +23,7 @@ dead-code-elim (keep_declared_symbols=false)
   → grh-to-grhsim
   → split-event-output
   → activity-partition
-  → split-compute-commit
+  → split-compute-nba
   → emit/grhsim/cpu-st-cpp.cpp
 ```
 
@@ -38,8 +38,8 @@ dead-code-elim (keep_declared_symbols=false)
 | `pattern-detect` | `-top`, `-semantics=2state|4state` | the unique top, 4state, declaration anchors off |
 | `common-expr` | `-top` | the unique top; declaration anchors off |
 | `split-event-output` | `-top` | the unique top |
-| `activity-partition` | `-top`, `-max-supernode-nodes`, `-merge-when-size`, `-merge-trace` | the unique top, 35, 5, no trace |
-| `split-compute-commit` | `-top` | the unique top |
+| `activity-partition` | `-top`, `-max-supernode-nodes`, `-merge-when-size`, `-merge-trace`, `-absorb-state-reads` | the unique top, 35, 5, no trace, 1 |
+| `split-compute-nba` | `-top` | the unique top |
 
 Factory arguments use `-key=value`, as with other ordinary passes. An explicitly selected top must
 exist; without `-top` there must be exactly one top. Reports are diagnostics,
@@ -372,29 +372,31 @@ roots. It moves exclusive computations and makes copies for shared pure/read
 dependencies. State declarations and external call identities remain shared.
 Compute owns system calls, including the scheduling of deferred output.
 `activity-partition` uses SemanticTree membership and anchors to build the Node
-graph. Every scalar or array state contributes one node for all of its writers,
-with weight one. The pass combines nodes into SuperNodes using the GSIM
-coarsening and initial partition steps and records the topological order and
-edges in the graph. The optional
-`-merge-trace` TSV records semantic members, dependency edges, decisions,
-dynamic-programming windows and stage snapshots. Output and Event owners keep
-one-component paths. Compute operations and state writers use
-`[compute,supernode,node]` at this stage.
+graph. Writers to one state with an equivalent normalized event gate belong to
+one write node. A gate is either unconditional or the disjunction of a sorted,
+deduplicated list of edge detector pulses. Distinct gates within one state
+follow `writerOrder`. If a gate recurs in nonadjacent writer groups, all
+writers to the state move to NBA.
 
-`split-compute-commit` moves the writers to `[commit,supernode,node]` and clones
-their constant operands into Commit. The graph retains the Activity partition
-order and edges. The pass ranks each target's writers by `writerOrder`.
-Consecutive array writes with statically disjoint ranges may share a rank.
-It groups writers by rank and normalized edge-detector list. Writers of one
-SuperNode in one clocked block form its shadow partition. Each priority level
-completes before the next begins. Level-sensitive blocks are handled separately
-from clocked blocks with empty edge lists, which cannot fire. The pass
-publishes a revision-local `CommitSchedule` in the session.
+Compute supernodes use one gate each. A write or void call supernode exposes no
+results. A result call supernode may expose the held DPI results. Shared
+computations stay in combination supernodes. A private predecessor can join
+the event supernode that consumes it. The optional `-merge-trace` TSV records
+semantic members, dependency edges, contractions, and order.
+
+`split-compute-nba` adds ordering constraints from each Compute state read to
+every in-place write to that state in a different supernode. It uses strongly
+connected components to identify conflicting states and moves their writers
+to NBA. NBA consumes published Compute operands and local constants. Writers
+to overlapping parts of the same state follow `writerOrder`. The final Compute
+order schedules each ready write supernode as soon as its dependencies permit.
 
 ## Checkpoints and validation
 
-Wolvrix IR JSON preserves phase owners and the Activity graph. After loading a
-completed checkpoint, run `split-compute-commit` in the current session to resolve
-writer and detector IDs. A changed graph revision invalidates the resolved
-schedule. Passes report malformed local contracts, missing owners, illegal
-cross-phase dependencies or cyclic execution graphs before the emitter runs.
+Wolvrix IR JSON preserves phase owners, event gate membership, and the Activity
+graph. Compute paths have the form `[compute, supernode, node]`. Event, Output,
+and NBA each use a single-component path. After loading an `nba-partitioned`
+checkpoint, run `split-compute-nba` to rebuild the current session's
+`NbaSchedule`. A changed graph revision invalidates the resolved schedule.
+Validation checks operation ownership, published values, event gates, writer
+order and acyclic execution dependencies.

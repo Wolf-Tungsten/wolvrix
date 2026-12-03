@@ -15,6 +15,7 @@ struct ActivityPartitionOptions {
     bool isolateRisingCalls = false;
     bool groupNextState = true;
     bool changeDrivenSystemTasks = true;
+    bool absorbStateReads = true;
 };
 
 class ActivityPartitionPass final : public core::Pass {

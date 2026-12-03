@@ -128,12 +128,12 @@ struct Fixture {
         run(design, "grh-to-grhsim", session);
     }
     void split() { run(design, "split-event-output", session); }
-    void partition() { run(design, "activity-partition", session); run(design, "split-compute-commit", session); }
+    void partition() { run(design, "activity-partition", session); run(design, "split-compute-nba", session); }
 };
 
 inline void compare(const ::wolvrix::lib::core::Design& reference, const ::wolvrix::lib::core::Design& candidate,
                     const std::vector<std::string>& probes, const std::vector<std::map<std::string, uint64_t>>& inputs,
-                    std::string_view label, const sim::CommitSchedule* schedule = nullptr) {
+                    std::string_view label, const sim::NbaSchedule* schedule = nullptr) {
     grhsim_test::Oracle before(*reference.findGraph("top"), probes);
     grhsim_test::Oracle after(*candidate.findGraph("top"), probes, schedule);
     checkpoint(reference, std::string(label) + "-reference");

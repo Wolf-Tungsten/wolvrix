@@ -129,17 +129,17 @@ void testConesAndRestart() {
     const auto activity = json(candidate);
     partition_test::checkpoint(candidate, "activity-partitioned");
     candidate = ::wolvrix::lib::core::Design::fromJsonString(activity);
-    run(candidate, "split-compute-commit", fixture.session);
-    const auto& schedule = sim::requireCommitSchedule(&fixture.session, *candidate.findGraph("top"));
+    run(candidate, "split-compute-nba", fixture.session);
+    const auto& schedule = sim::requireNbaSchedule(&fixture.session, *candidate.findGraph("top"));
     compare(reference, candidate, {"memory", "q"}, inputs, "commit-schedule", &schedule);
     auto reloaded = ::wolvrix::lib::core::Design::fromJsonString(json(candidate));
-    rejects([&] { sim::requireCommitSchedule(&fixture.session, *reloaded.findGraph("top")); }, "load reused resolved schedule");
-    run(reloaded, "split-compute-commit", fixture.session);
-    const auto& rebuilt = sim::requireCommitSchedule(&fixture.session, *reloaded.findGraph("top"));
+    rejects([&] { sim::requireNbaSchedule(&fixture.session, *reloaded.findGraph("top")); }, "load reused resolved schedule");
+    run(reloaded, "split-compute-nba", fixture.session);
+    const auto& rebuilt = sim::requireNbaSchedule(&fixture.session, *reloaded.findGraph("top"));
     compare(reference, reloaded, {"memory", "q"}, inputs, "commit-restart", &rebuilt);
 }
 
-void testCommitBoundaryAndFailures() {
+void testNbaBoundaryAndFailures() {
     Fixture fixture;
     const auto clk = fixture.input("clk"), enable = fixture.input("enable");
     const auto small = fixture.state("smallArray", 32, {4});
@@ -153,24 +153,24 @@ void testCommitBoundaryAndFailures() {
     const auto before = json(fixture.design);
     require(!run(fixture.design, "activity-partition", fixture.session, {}, false) && before == json(fixture.design), "out-of-order pass mutated the graph");
     fixture.split();
-    require(!run(fixture.design, "split-compute-commit", fixture.session, {}, false) &&
+    require(!run(fixture.design, "split-compute-nba", fixture.session, {}, false) &&
                 owner(fixture.graph, smallWrite) == Owner{"compute"},
-            "Commit split before Activity changed writer ownership");
+            "NBA split before Activity changed writer ownership");
     fixture.partition();
     const auto smallOwner = owner(fixture.graph, smallWrite);
-    require(smallOwner.size() == 3 && smallOwner.front() == "commit" &&
-            owner(fixture.graph, largeWrite).front() == "commit",
-            "Array and scalar writers must use the same Commit phase");
+    require(smallOwner.size() == 3 && smallOwner.front() == "compute" &&
+            owner(fixture.graph, largeWrite).front() == "compute",
+            "Independent array and scalar writes must stay in Compute");
     auto& graph = fixture.graph;
-    graph.setAttr(smallWrite, sim::kPartition, Owner{"compute", smallOwner[1], smallOwner[2]});
-    require(!sim::verifyGraph(graph).empty(), "Compute accepted a split state writer");
+    graph.setAttr(smallWrite, sim::kPartition, Owner{"output"});
+    require(!sim::verifyGraph(graph).empty(), "Output accepted an in-place state writer");
     graph.setAttr(smallWrite, sim::kPartition, smallOwner);
     const auto input = graph.opOperands(largeWrite)[2];
     const auto def = graph.valueDef(input);
     require(def.valid(), "large data has no computation");
     graph.setAttr(def, sim::kPartition, Owner{"output"});
-    require(!sim::verifyGraph(graph).empty(), "ordinary Output-to-Commit dependency accepted");
-    for (const std::string_view name : {"split-event-output", "activity-partition", "split-compute-commit"}) {
+    require(!sim::verifyGraph(graph).empty(), "ordinary Output-to-Compute dependency accepted");
+    for (const std::string_view name : {"split-event-output", "activity-partition", "split-compute-nba"}) {
         std::string error;
         const std::array<std::string_view, 1> lines{"-max-function-lines=4"};
         require(!tx::makePass(name, lines, error), "chunk parameter accepted by partition pass");
@@ -196,8 +196,8 @@ void testActivityAndCloneIsolation() {
     }
     require(nots == 1 && owners.size() == 1, "clone introduced an unavailable input activation");
     require(count(fixture.graph, ::wolvrix::lib::dialect::grh::op::bitNot) == 1, "partition simplify changed bounded sharing");
-    run(fixture.design, "split-compute-commit", fixture.session);
-    const auto& schedule = sim::requireCommitSchedule(&fixture.session, fixture.graph);
+    run(fixture.design, "split-compute-nba", fixture.session);
+    const auto& schedule = sim::requireNbaSchedule(&fixture.session, fixture.graph);
     std::vector<std::map<std::string, uint64_t>> inputs;
     for (unsigned i = 0; i < 128; ++i) inputs.push_back({{"x", i}, {"a", i * 17}, {"b", i * 11}});
     compare(reference, fixture.design, {}, inputs, "activity-clones", &schedule);
@@ -221,7 +221,7 @@ void testEffectSampling() {
     fixture.graph.bindOutputPort("random", random);
     fixture.convert(); const auto reference = fixture.design.clone(); fixture.split(); fixture.partition();
     require(count(fixture.graph, ::wolvrix::lib::dialect::grhsim::op::dpicCall) == 1 && count(fixture.graph, ::wolvrix::lib::dialect::grhsim::op::systemFunction) == 1, "effectful call/sample cloned for Output");
-    const auto& schedule = sim::requireCommitSchedule(&fixture.session, fixture.graph);
+    const auto& schedule = sim::requireNbaSchedule(&fixture.session, fixture.graph);
     compare(reference, fixture.design, {}, {{{"input", 0}}, {{"input", 1}}, {{"input", 1}}, {{"input", 255}}}, "effect-sampling", &schedule);
 }
 
@@ -252,20 +252,22 @@ void testActivityWeightsAndQuotientValidation() {
     run(fixture.design, "activity-partition", fixture.session);
     graph.setMetadata(sim::kActivityDataEdges, std::vector<int64_t>{});
     graph.setMetadata(sim::kActivityDependencyEdges, std::vector<int64_t>{});
-    graph.setAttr(w0, sim::kPartition, Owner{"compute", "s0", "w0"});
-    graph.setAttr(w1, sim::kPartition, Owner{"compute", "s0", "w1"});
+    graph.setAttr(w0, sim::kPartition, Owner{"compute", "s3", "w0"});
+    graph.setAttr(w1, sim::kPartition, Owner{"compute", "s4", "w1"});
     graph.setAttr(graph.valueDef(a), sim::kPartition, Owner{"compute", "s0", "n0"});
     graph.setAttr(graph.valueDef(b), sim::kPartition, Owner{"compute", "s1", "n1"});
     graph.setAttr(graph.valueDef(c), sim::kPartition, Owner{"compute", "s0", "n0"});
     require(sim::verifyGraph(graph).find("Cyclic virtual partition") != std::string::npos, "cyclic leaf quotient accepted");
     graph.setAttr(graph.valueDef(c), sim::kPartition, Owner{"compute", "s0", "n2"});
-    graph.setMetadata(sim::kComputePartitionOrder, std::vector<std::string>{"s0", "s1"});
+    graph.setMetadata(sim::kComputePartitionOrder, std::vector<std::string>{"s0", "s1", "s3", "s4"});
     require(sim::verifyGraph(graph).find("contradicts a dependency") != std::string::npos,
             "cyclic supernode quotient accepted");
     graph.setAttr(graph.valueDef(c), sim::kPartition, Owner{"compute", "s2", "n2"});
-    graph.setMetadata(sim::kComputePartitionOrder, std::vector<std::string>{"s0", "s1", "s2"});
+    graph.setMetadata(sim::kComputePartitionOrder, std::vector<std::string>{"s0", "s1", "s2", "s3", "s4"});
+    graph.setMetadata(sim::kComputePartitionKinds, std::vector<std::string>{"combination", "combination", "combination", "write", "write"});
+    graph.setMetadata(sim::kComputePartitionGates, std::vector<std::string>{"", "", "", "s3", "s4"});
     require(sim::verifyGraph(graph).empty(), "Compute partition order rejected a dependency chain");
-    graph.setMetadata(sim::kComputePartitionOrder, std::vector<std::string>{"s1", "s0", "s2"});
+    graph.setMetadata(sim::kComputePartitionOrder, std::vector<std::string>{"s1", "s0", "s2", "s3", "s4"});
     require(sim::verifyGraph(graph).find("contradicts a dependency") != std::string::npos,
             "Compute partition order accepted an inverted dependency");
 }
@@ -327,7 +329,7 @@ void testEventFreePartition(bool isolateRisingCalls = false) {
     const auto frozen = json(restored);
     run(restored, "event-free-activity-partition", fixture.session);
     require(json(restored) == frozen, "F42 checkpoint restart changed the frozen partition");
-    require(!run(restored, "split-compute-commit", fixture.session, {}, false), "F42 graph entered generic Commit");
+    require(!run(restored, "split-compute-nba", fixture.session, {}, false), "F42 graph entered generic Commit");
 }
 
 void testEventFreeCycleDiagnostic() {
@@ -920,7 +922,7 @@ void testPulseOutputAndFourStateTaskArguments() {
         pulse.graph.bindOutputPort("pulse", pulse.graph.opResults(op)[0]);
     const auto reference = pulse.design.clone();
     pulse.split(); pulse.partition();
-    const auto& schedule = sim::requireCommitSchedule(&pulse.session, pulse.graph);
+    const auto& schedule = sim::requireNbaSchedule(&pulse.session, pulse.graph);
     compare(reference, pulse.design, {"q"}, {{{"clock", 1}, {"enable", 1}, {"data", 1}},
         {{"clock", 0}}, {{"clock", 1}}, {{"clock", 1}}}, "pulse-output", &schedule);
 
@@ -941,13 +943,13 @@ void testPulseOutputAndFourStateTaskArguments() {
             "Monitor introduced design state");
     require(fourState.graph.valueDomain(x) == ::wolvrix::lib::core::LogicDomain::FourState, "partitioning projected four-state values");
     auto restored = ::wolvrix::lib::core::Design::fromJsonString(json(fourState.design));
-    run(restored, "split-compute-commit", fourState.session);
+    run(restored, "split-compute-nba", fourState.session);
 }
 }
 
 int main() {
     try {
-        testEventOutputDemand(); testConesAndRestart(); testCommitBoundaryAndFailures(); testActivityAndCloneIsolation();
+        testEventOutputDemand(); testConesAndRestart(); testNbaBoundaryAndFailures(); testActivityAndCloneIsolation();
         testEffectSampling(); testActivityWeightsAndQuotientValidation();
         testPulseOutputAndFourStateTaskArguments(); testEventFreePartition(); testEventFreePartition(true);
         testEventFreeCycleDiagnostic(); testEventFreeSharedWriteCondition(); testEventFreeComputeOwnership();

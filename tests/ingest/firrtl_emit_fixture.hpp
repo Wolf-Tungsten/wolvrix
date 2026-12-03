@@ -46,7 +46,7 @@ inline void generate(::wolvrix::lib::core::Design& design, const std::filesystem
     for (const auto name : {"grh-to-grhsim", "split-event-output"})
         pass(design, session, name);
     pass(design, session, "activity-partition", partitionOptions);
-    pass(design, session, "split-compute-commit");
+    pass(design, session, "split-compute-nba");
     valid(design);
     std::filesystem::remove_all(path); std::filesystem::create_directories(path);
     namespace emit = wolvrix::lib::emit;

@@ -1,42 +1,27 @@
 # GRHSIM single-thread CPU emitter
 
 `grhsim-cpu-st-cpp` consumes a flattened Wolvrix IR graph at
-`commit-partitioned` and the current session's `CommitSchedule`.
+`nba-partitioned` and the current session's `NbaSchedule`.
 [Simulation workflow](../grhsim.md) · [GRHSIM dialect](../grh/grhsim-dialect.md)
 
 ## Five-phase runtime
 
-- Input samples public ports once. Changed inputs activate Compute readers and
-  dirty the shadow partitions that read them as writer operands.
-- Event executes every round, samples detector inputs and publishes edge pulses.
-- Compute visits active SuperNodes in topological order. It loads and clears
-  each active pending byte once. An activation within the current byte updates
-  the local flags, and an activation in a later byte updates the model bitmap.
-  Groups with external calls or string operations use the live byte so pending
-  work remains visible if execution reenters or unwinds. With inlining, batch
-  entry checks read the pending bytes owned by the batch. With separate
-  SuperNode functions, batches skip empty groups of 64 pending bits before
-  scanning their bytes. Cross-owner operand changes mark the consuming shadows
-  directly, and an executing SuperNode dirties its own shadows.
-- Commit visits blocks in global priority order. A clocked block checks its
-  edge list and consumes dirty shadows, clearing each bit before executing its
-  writers. Writers with the same enable share a check within a shadow.
-  Writers read the round's pre-commit operands and update targets in place.
-  A scalar change or valid array write dirties the other shadows of that
-  target, activates its Compute readers, and schedules another round. A
-  statically indexed array write skips readers with a provably disjoint index
-  on any common dimension.
-  Whole-array and dynamic writes use the array's full reader set. Compute
-  owners with external effects also retain their existing wakeups. Latch
-  blocks check their level-sensitive writers every round.
-- Output reads the converged graph for ports. It reports monitored values and
-  executes queued strobes with final Compute boundary values.
+- Input samples public ports once and activates Compute readers when a value changes.
+- Event samples every detector and computes the active edge gates for this round.
+- Compute visits supernodes in dependency order. A combination supernode executes
+  when active. A write or call supernode consumes its active bit when its gate
+  opens. A closed event gate preserves the bit. Writers change state in place
+  and activate its readers and other writer supernodes. Edge-driven calls rearm
+  their owner after execution. Their published results remain valid between calls.
+- NBA visits deferred writer blocks in priority order. It checks each block's event
+  gate and each writer's enable. Writers use operands published by Compute.
+  Both an actual scalar change and an effective array write request another round.
+- Output publishes final ports and evaluates deferred monitor and strobe arguments.
 
-With compact boundaries, scalar state readers in Compute use the committed
-state directly. Before the Commit blocks, the emitter refreshes the saved
-operands of writers whose scalar source state was written in the previous
-round. It publishes those changes to their shadows without scheduling the
-state-read SuperNode. Initialization marks all shadow and sample bits.
+Compute bytes that contain gated or potentially interrupting work retain live
+activity. Other bytes load and clear pending bits at entry. A same-round update
+can activate an unvisited reader; state updates preserve the activity of readers
+already visited for the next round.
 
 For a top-level inout port `bus`, the caller writes `bus_in` before `eval()`
 and reads `bus_out` and `bus_oe` after it returns. Input samples the incoming
@@ -67,19 +52,14 @@ A FIRRTL printf with `grhsim.literalFormat` borrows the stored format literal.
 The existing fire and call-condition guard encloses payload preparation and
 the call. String operands and literal formats share the task formatter.
 
-The readable graph lists Compute ownership and ordered Commit blocks. The
-manifest exposes `compute_functions`, their operation membership, and phase
-profiles. Optional execution counters map visits back to operation identities.
-`commit-stats.json` reports block, writer, shadow and shared enable group
-counts. With `WOLVRIX_GRHSIM_PERF` enabled, `commitShadowExecCount` counts
-consumed shadows and `commitEnableWordSkips` counts skipped legacy bitmap
-segments. The legacy bitmap is available when branchless publications are
-disabled.
+The readable graph reports Compute ownership, event gates and ordered NBA blocks.
+The manifest exposes `compute_functions`, operation membership and phase profiles.
+Optional counters map executed operations to graph identities. The event model
+writes `nba-stats.json` with in-place and deferred writer counts.
 
-The emitter options `shadow-commit`, `inline-supernodes`,
-`branchless-publications`, `private-mux-regions` and `compact-boundaries`
-default to `on`. Each option accepts `off` independently. In the playground
-Make workflows, pass the corresponding names in `GRHSIM_CPP_DISABLE`.
+The options `inline-supernodes`, `branchless-publications`, `private-mux-regions`
+and `compact-boundaries` default to `on`. In the playground Make workflows,
+pass the corresponding names in `GRHSIM_CPP_DISABLE` to disable them.
 
 The single-clock emitter keeps complete NEXT storage for each written state.
 Compute applies enabled writes in writer order, using NEXT for masked merges
@@ -99,20 +79,6 @@ and stops at shared values and published boundaries. A nested mux with an
 existing private region keeps its own arm guards. The option defaults to
 `off` and applies when `private-mux-regions` is enabled. In the playground,
 pass `GRHSIM_CPP_ENABLE=nested-private-mux-regions`.
-
-`sparse-commit-words` accepts comma-separated global dirty-word indices and
-inclusive ranges such as `0,6,26-30`. The selected words can use increasing-bit
-dispatch when the emitter proves a writer cannot dirty another shadow in that
-word and the dispatcher fits the function budget. `commit-stats.json` reports
-the words that used this path. In the playground, set
-`GRHSIM_CPP_SPARSE_COMMIT_WORDS` to pass the selection.
-
-`commit-dirty-hints` tells the compiler that the dirty probes for shadow
-Commit blocks, words and individual shadows usually return false. A block
-with an event guard tests the event before evaluating the hinted dirty
-probe. The option defaults to `off` and applies when `shadow-commit` is
-enabled. The manifest records `commit_dirty_hints` when the option applies.
-In the playground, pass `GRHSIM_CPP_ENABLE=commit-dirty-hints`.
 
 `sparse-compute-bytes` selects Compute pending bytes by index, inclusive range,
 or `all`. The out-of-line dispatcher consumes selected bytes in increasing
@@ -149,28 +115,6 @@ computations up to 64 bits inside an existing `$write` guard. It applies when
 the Compute owner contains only one external effect and every use of the
 moved values is inside that task's argument computation. The option defaults
 to `off`. In the playground, pass `GRHSIM_CPP_ENABLE=guard-write-arguments`.
-
-`split-sibling-marking` uses the emitted index of the current shadow's table
-entry to split the large-table OR loop. It applies to tables of at least 400
-words when the helper fits the function budget. In the playground, pass
-`GRHSIM_CPP_ENABLE=split-sibling-marking`.
-
-`restore-consumed-sibling-bit` applies to the generic sibling table loop.
-It saves the current bit before publishing siblings and restores it before
-returning. This moves the per-entry exclusion check out of the loop. The
-number of tables using this path is recorded as `restored_sibling_states`
-in `commit-stats.json`. In the playground, pass
-`GRHSIM_CPP_ENABLE=restore-consumed-sibling-bit`.
-
-`precise-scalar-shadows` marks eligible shadows when a writer's sampled
-enable or payload changes. Eligibility requires plain two-state scalar
-writers up to 64 bits in logic-only Compute owners with pure operations or
-state reads. Initialization and sibling writes still publish dirty bits.
-The existing publication strategy handles array writes, which can request
-another round even when the stored value matches. This option uses compact
-boundaries and branchless publications. Enable it in the playground with
-`GRHSIM_CPP_ENABLE=precise-scalar-shadows`. The number of qualifying shadows
-is recorded as `precise_scalar_shadows` in `commit-stats.json`.
 
 ## Types, arrays and external ABI
 

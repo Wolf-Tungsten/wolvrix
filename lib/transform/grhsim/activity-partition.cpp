@@ -1,7 +1,7 @@
 #include "transform/grhsim/activity-partition.hpp"
 
 #include "dialect/grh/ops.hpp"
-#include "partition-internal.hpp"
+#include "event-partition.hpp"
 #include "transform/event_exemption.hpp"
 
 #include <compare>
@@ -28,6 +28,7 @@ struct ComputeNode {
     std::string_view special;
     bool state = false;
     bool hasEffects = false;
+    std::optional<std::size_t> gate;
 };
 
 struct Edge {
@@ -63,6 +64,7 @@ public:
 
     std::vector<Supernode> nodes;
     std::vector<SuperId> order;
+
 
     bool sort(bool fifo = false) {
         std::vector<std::size_t> remaining(nodes.size());
@@ -257,9 +259,10 @@ std::vector<bool> cyclicNodes(const Supergraph& graph) {
 class NodeBuilder {
 public:
     NodeBuilder(const Graph& graph, std::span<const OperationId> topo, bool isolateRisingCalls,
-                bool groupNextState, bool changeDrivenSystemTasks, bool singleClock)
+                bool groupNextState, bool changeDrivenSystemTasks, bool singleClock,
+                const EventOperations* events)
         : graph_(graph), topo_(topo), tree_(graph.semanticTree()), isolateRisingCalls_(isolateRisingCalls),
-          changeDrivenSystemTasks_(changeDrivenSystemTasks), singleClock_(singleClock) {
+          changeDrivenSystemTasks_(changeDrivenSystemTasks), singleClock_(singleClock), events_(events) {
         uint32_t last = 0;
         for (const auto op : topo) last = std::max(last, op.index);
         nodeOf_.resize(static_cast<std::size_t>(last) + 1, absent);
@@ -300,6 +303,7 @@ private:
     bool isolateRisingCalls_;
     bool changeDrivenSystemTasks_;
     bool singleClock_;
+    const EventOperations* events_;
     std::unordered_map<OperationId, SemanticId, OperationIdHash> nextStateSemantics_;
     std::unordered_set<OperationId, OperationIdHash> resetWriters_;
     std::vector<NodeId> nodeOf_;
@@ -410,6 +414,7 @@ private:
         std::fill(primary_.begin(), primary_.end(), absent);
         std::vector<SemanticId> ids;
         std::unordered_map<OperationId, NodeId, OperationIdHash> stateNodes;
+        std::map<std::pair<uint32_t, std::size_t>, NodeId> eventStateNodes;
         std::map<std::pair<uint32_t, bool>, NodeId> resetGroups;
         for (uint32_t i = 0; i < topo_.size(); ++i) {
             const auto op = topo_[i];
@@ -424,6 +429,22 @@ private:
             }
             if (dialect::grhsim::isWriter(graph_.opKind(op))) {
                 const auto target = dialect::grhsim::writerTarget(graph_, op);
+                if (events_) {
+                    const auto gate = events_->gateOf.at(op);
+                    const auto [entry, inserted] = eventStateNodes.try_emplace(
+                        std::pair{target.index, gate}, result.nodes.size());
+                    if (inserted) {
+                        collectSemantics(target, ids);
+                        const auto semantic = ids.size() == 1 ? ids.front() : SemanticId{};
+                        auto& node = result.nodes.emplace_back();
+                        node.semantic = semantic;
+                        node.special = "event-write";
+                        node.state = true;
+                        node.gate = gate;
+                    }
+                    nodeOf_[op.index] = entry->second;
+                    continue;
+                }
                 const auto [entry, inserted] = stateNodes.try_emplace(target, result.nodes.size());
                 if (inserted) {
                     const auto next = nextStateSemantics_.find(target);
@@ -447,7 +468,8 @@ private:
             }
             collectComputeSemantics(op, ids);
             const bool external = requiresOwnNode(op);
-            const auto special = callPartitionKind(op);
+            const bool event = events_ && events_->gateOf.contains(op);
+            const auto special = event ? std::string_view{"event-call"} : callPartitionKind(op);
             const SemanticId semantic = ids.size() == 1 || (external && !ids.empty()) ? ids.front() : 0;
             auto id = static_cast<NodeId>(result.nodes.size());
             if (semantic && !external && special != "rising-system-task" && (split.empty() || !split[i])) {
@@ -455,8 +477,12 @@ private:
                 if (primary == absent) primary = id;
                 id = primary;
             }
-            if (id == result.nodes.size())
+            if (id == result.nodes.size()) {
                 result.nodes.push_back({{}, semantic, std::nullopt, special});
+                if (event) {
+                    result.nodes.back().gate = events_->gateOf.at(op);
+                }
+            }
             nodeOf_[op.index] = id;
         }
 
@@ -482,6 +508,15 @@ private:
         for (const auto& [order, node] : effects) {
             if (prior) add(*prior, node, false);
             prior = node;
+        }
+        if (events_) for (const auto& [index, state] : events_->states) {
+            if (events_->interleaved.contains(state.first)) continue;
+            std::optional<NodeId> previous;
+            for (const auto& writer : state.second) {
+                const auto node = *owner(writer.op);
+                if (previous) add(*previous, node, false);
+                previous = node;
+            }
         }
         std::sort(result.edges.begin(), result.edges.end());
         result.edges.erase(std::unique(result.edges.begin(), result.edges.end()), result.edges.end());
@@ -634,6 +669,7 @@ private:
             const auto id = static_cast<NodeId>(result.nodes.size());
             const auto& node = provisional.nodes[group];
             result.nodes.push_back({{}, node.semantic, std::nullopt, node.special, node.state});
+            result.nodes.back().gate = node.gate;
             for (const auto member : graph.nodes[group].members) {
                 compact[member] = id;
                 result.nodes[id].hasEffects |= provisional.nodes[member].hasEffects;
@@ -1065,6 +1101,114 @@ void initialPartition(Supergraph& graph, const ComputeGraph& compute, uint32_t l
     graph.compact();
 }
 
+void mergeEventSupernodes(const Graph& ir, const ComputeGraph& compute, Supergraph& graph,
+                          const ActivityPartitionOptions& options, Trace& trace) {
+    struct Attributes {
+        std::optional<std::size_t> gate;
+        bool call = false;
+        bool absorbable = true;
+    };
+    std::vector<Attributes> attributes(graph.nodes.size());
+    for (const auto id : graph.order) {
+        auto& info = attributes[id];
+        for (const auto member : graph.nodes[id].members) {
+            const auto& node = compute.nodes[member];
+            if (node.gate) {
+                info.gate = node.gate;
+                info.call = node.special == "event-call";
+                continue;
+            }
+            for (const auto op : node.operations) {
+                const auto effect = operationEffect(ir, op);
+                if ((effect != OpEffect::Pure && effect != OpEffect::ReadState) ||
+                    (!options.absorbStateReads && effect == OpEffect::ReadState))
+                    info.absorbable = false;
+                for (const auto value : ir.opResults(op)) {
+                    if (ir.valueIsOutput(value) || ir.valueIsInout(value)) info.absorbable = false;
+                    for (const auto& use : ir.valueUsers(value)) {
+                        const auto path = ownerView(ir, use.operation);
+                        if (path[0] != "compute" || (use.operandIndex >= 2 && isDelayedTask(ir, use.operation)))
+                            info.absorbable = false;
+                    }
+                }
+            }
+        }
+    }
+    const auto canMerge = [&](SuperId source, SuperId target) {
+        const auto& from = graph.nodes[source];
+        const auto& into = graph.nodes[target];
+        const auto& left = attributes[source];
+        const auto& right = attributes[target];
+        if (!right.gate || from.members.size() + into.members.size() > options.maxSupernodeNodes)
+            return false;
+        // Keep effect-order edges out of write supernodes. These edges can
+        // otherwise connect a write back to a reader through a result call.
+        if (left.gate) return left.gate == right.gate && !left.call && !right.call;
+        return left.absorbable && from.depNext.size() == 1 && from.depNext.contains(target);
+    };
+    const auto absorb = [&] {
+        bool changed = false;
+        for (auto it = graph.order.rbegin(); it != graph.order.rend(); ++it) {
+            const auto source = *it;
+            const auto& next = graph.nodes[source].depNext;
+            if (attributes[source].gate || next.size() != 1 || graph.nodes[source].next.empty()) continue;
+            const auto target = *next.begin();
+            if (!canMerge(source, target)) continue;
+            trace.decision("mergeEventPrivate", graph, source, target, "merge", true);
+            graph.merge(source, target, true);
+            changed = true;
+        }
+        graph.compact();
+        return changed;
+    };
+    const auto siblings = [&] {
+        bool changed = false;
+        std::map<std::pair<std::size_t, std::vector<SuperId>>, SuperId> groups;
+        for (const auto source : graph.order) {
+            const auto& info = attributes[source];
+            if (!info.gate || info.call) continue;
+            const auto& parents = graph.nodes[source].depPrev;
+            const auto [entry, inserted] = groups.try_emplace(
+                std::pair{*info.gate, std::vector<SuperId>(parents.begin(), parents.end())}, source);
+            if (inserted) continue;
+            const auto target = entry->second;
+            if (!canMerge(source, target)) {
+                entry->second = source;
+                continue;
+            }
+            trace.decision("mergeEventSiblings", graph, source, target, "merge");
+            graph.merge(source, target);
+            changed = true;
+        }
+        graph.compact();
+        if (changed) sortOrThrow(graph);
+        return changed;
+    };
+    const auto adjacent = [&] {
+        bool changed = false;
+        std::optional<SuperId> target;
+        for (const auto source : graph.order) {
+            if (attributes[source].gate && target && canMerge(source, *target)) {
+                trace.decision("mergeEventAdjacent", graph, source, *target, "merge");
+                graph.merge(source, *target);
+                changed = true;
+            } else {
+                target = source;
+            }
+        }
+        graph.compact();
+        return changed;
+    };
+    absorb();
+    while (true) {
+        const bool mergedSiblings = siblings();
+        const bool mergedAdjacent = adjacent();
+        if (!mergedSiblings && !mergedAdjacent) break;
+        absorb();
+    }
+    trace.snapshot("mergeEventSupernodes", graph);
+}
+
 std::string traceName(const SemanticTree& tree, SemanticId id) {
     const auto path = tree.path(id);
     std::string name;
@@ -1115,8 +1259,22 @@ void identifyNodes(Trace& trace, const Graph& graph, const ComputeGraph& compute
 std::string partitionActivity(Graph& graph, const ActivityPartitionOptions& options, bool& changed,
                               bool singleClock = false) {
     constexpr std::array<std::string_view, 1> computeOwner{"compute"};
+    std::optional<EventOperations> events;
+    if (!singleClock) {
+        events.emplace(graph);
+        std::vector<OperationId> writers;
+        for (const auto& [index, state] : events->states) {
+            if (!events->interleaved.contains(state.first)) continue;
+            for (const auto& writer : state.second) writers.push_back(writer.op);
+        }
+        if (!writers.empty()) {
+            changed = true;
+            moveWritersToNba(graph, writers);
+        }
+    }
     const auto topo = topological(graph, [&](OperationId op) {
-        return sameOwner(ownerView(graph, op), computeOwner) || dialect::grhsim::isWriter(graph.opKind(op));
+        return sameOwner(ownerView(graph, op), computeOwner) ||
+            (!events && dialect::grhsim::isWriter(graph.opKind(op)));
     });
     Trace trace(options.trace);
     trace.row("graph", Trace::escaped(graph.symbol()),
@@ -1139,7 +1297,8 @@ std::string partitionActivity(Graph& graph, const ActivityPartitionOptions& opti
     }
     auto [compute, clusters] = NodeBuilder(graph, topo, options.isolateRisingCalls,
                                           singleClock && options.groupNextState,
-                                          singleClock && options.changeDrivenSystemTasks, singleClock).build(trace);
+                                          singleClock && options.changeDrivenSystemTasks, singleClock,
+                                          events ? &*events : nullptr).build(trace);
     identifyNodes(trace, graph, compute);
     trace.snapshot("entry", clusters);
     // Single-clock reset groups are already in the entry graph as special Nodes.
@@ -1159,6 +1318,7 @@ std::string partitionActivity(Graph& graph, const ActivityPartitionOptions& opti
     }
     initialPartition(clusters, compute, options.maxSupernodeNodes, trace, singleClock);
     trace.snapshot("graphInitPartition", clusters);
+    if (events) mergeEventSupernodes(graph, compute, clusters, options, trace);
     trace.finish();
 
     std::vector<std::string> executionOrder;
@@ -1189,6 +1349,10 @@ std::string partitionActivity(Graph& graph, const ActivityPartitionOptions& opti
     graph.setMetadata(kComputePartitionOrder, std::move(executionOrder));
     graph.setMetadata(kActivityDataEdges, std::move(dataEdges));
     graph.setMetadata(kActivityDependencyEdges, std::move(dependencyEdges));
+    if (events) {
+        graph.setMetadata(kEventActivity, true);
+        recordEventPartitions(graph);
+    }
     return "compute_nodes=" + std::to_string(compute.nodes.size()) +
            " supernodes=" + std::to_string(clusters.order.size());
 }
@@ -1206,11 +1370,10 @@ core::PassResult ActivityPartitionPass::run() {
         if (!options_.maxSupernodeNodes) throw std::invalid_argument("Compute supernode capacity must be positive");
         graph = &partitionGraph(design(), options_.top);
         const auto stage = simulationStage(*graph);
-        if (stage != "event-output-split" && stage != "compute-commit-split")
+        if (stage != "event-output-split")
             throw std::invalid_argument("Activity partitioning requires split-event-output");
 
         const auto summary = partitionActivity(*graph, options_, result.changed);
-        graph->eraseMetadata("grhsim.computeCommitSplit");
         graph->setMetadata(kActivityPartitioned, true);
         verifyPartitionResult(*graph);
         logInfo(summary);

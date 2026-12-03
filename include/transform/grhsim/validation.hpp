@@ -11,7 +11,10 @@ inline constexpr std::string_view kResetPartitionPrefix = "reset_";
 inline constexpr std::string_view kActivityPartitioned = "grhsim.activityPartitioned";
 inline constexpr std::string_view kEventFreeActivityPartitioned = "grhsim.eventFreeActivityPartitioned";
 inline constexpr std::string_view kChangeDrivenSystemTasks = "grhsim.changeDrivenSystemTasks";
-inline constexpr std::string_view kCommitPartitioned = "grhsim.commitPartitioned";
+inline constexpr std::string_view kEventActivity = "grhsim.eventActivity";
+inline constexpr std::string_view kNbaPartitioned = "grhsim.nbaPartitioned";
+inline constexpr std::string_view kComputePartitionKinds = "grhsim.computePartitionKinds";
+inline constexpr std::string_view kComputePartitionGates = "grhsim.computePartitionGates";
 inline constexpr std::string_view kActivityDataEdges = "grhsim.activityDataEdges";
 inline constexpr std::string_view kActivityDependencyEdges = "grhsim.activityDependencyEdges";
 

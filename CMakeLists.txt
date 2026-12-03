@@ -161,7 +161,8 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/used_bits.cpp
     lib/transform/split_nodes.cpp
     lib/transform/grhsim/split-event-output.cpp
-    lib/transform/grhsim/split-compute-commit.cpp
+    lib/transform/grhsim/event-partition.cpp
+    lib/transform/grhsim/split-compute-nba.cpp
     lib/transform/grhsim/activity-partition.cpp
     lib/transform/demo_stats.cpp
     lib/transform/const_fold.cpp
@@ -485,11 +486,12 @@ target_compile_definitions(grhsim-firrtl-nodes PRIVATE
     WOLVRIX_GRHSIM_PARTITION_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partitions/firrtl")
 register_test_exe(grhsim-firrtl-nodes)
 
-add_executable(grhsim-commit-schedule-tests tests/transform/test_grhsim_commit_schedule.cpp)
-target_link_libraries(grhsim-commit-schedule-tests PRIVATE wolvrix-lib)
-target_compile_definitions(grhsim-commit-schedule-tests PRIVATE
-    WOLVRIX_GRHSIM_PARTITION_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partitions/commit")
-register_test_exe(grhsim-commit-schedule-tests)
+
+add_executable(grhsim-nba-schedule-tests tests/transform/test_grhsim_nba_schedule.cpp)
+target_link_libraries(grhsim-nba-schedule-tests PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-nba-schedule-tests PRIVATE
+    WOLVRIX_GRHSIM_PARTITION_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partitions/nba")
+register_test_exe(grhsim-nba-schedule-tests)
 
 add_executable(grhsim-cpu-st-cpp-tests tests/emit/test_grhsim_cpu_st_cpp.cpp)
 target_link_libraries(grhsim-cpu-st-cpp-tests PRIVATE wolvrix-lib)

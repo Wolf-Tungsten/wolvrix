@@ -55,7 +55,7 @@ with wolvrix.Session() as sess:
 | [`common-expr`](grhsim-transforms.md#common-expr) | share repeated pure scalar expression trees | before the final explicit DCE and conversion |
 | [`split-event-output`](grhsim-transforms.md#phase-extraction-and-partitioning) | extract Event and Output cones | phase owners |
 | [`activity-partition`](grhsim-transforms.md#phase-extraction-and-partitioning) | group SemanticTree nodes and state writer nodes into SuperNodes | activation and execution order |
-| [`split-compute-commit`](grhsim-transforms.md#phase-extraction-and-partitioning) | move state writers to shadows and group by priority and edges | Compute and Commit owners and CommitSchedule for CPU emission |
+| [`split-compute-nba`](grhsim-transforms.md#phase-extraction-and-partitioning) | schedule in-place state updates and group deferred writers by priority and event gate | Compute and NBA owners and NbaSchedule for CPU emission |
 | [`stats`](stats.md) | collect design statistics | analysis and debugging |
 
 ## Internal Passes Used By `simplify`

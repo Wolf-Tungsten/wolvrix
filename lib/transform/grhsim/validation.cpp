@@ -4,6 +4,7 @@
 #include "core/detail/attribute_keys.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "event-partition.hpp"
 
 #include <algorithm>
 #include <map>
@@ -80,8 +81,7 @@ namespace {
                 const auto source = positions[producer.index];
                 // Cross-phase pulses and held samples are protocol boundaries,
                 // not same-round combinational dependencies.
-                if (!owners[source].empty() && (owners[source][0] == owners[target][0] ||
-                    (activityPartitioned && owners[source][0] == "compute" && owners[target][0] == "commit")))
+                if (!owners[source].empty() && owners[source][0] == owners[target][0])
                     edges.emplace_back(source, target);
             }
         }
@@ -130,8 +130,7 @@ namespace {
         const auto noOrdinal = order->size();
         std::vector<std::size_t> opOrdinals(owners.size(), noOrdinal);
         for (std::size_t i = 0; i < owners.size(); ++i) {
-            if (owners[i].size() != 3 || (owners[i][0] != "compute" &&
-                !(activityPartitioned && owners[i][0] == "commit"))) continue;
+            if (owners[i].size() != 3 || owners[i][0] != "compute") continue;
             const auto found = ordinals.find(owners[i][1]);
             if (found == ordinals.end())
                 return "Compute supernode missing from partition order: " + std::string(owners[i][1]);
@@ -198,17 +197,19 @@ bool isStaticFireConstant(const core::Graph& graph, core::OperationId op)
 std::string simulationStage(const core::Graph& graph)
 {
     if (graph.metadata(kExecutionFailed)) throw std::invalid_argument("Incomplete GrhSIM execution transformation");
+    if (graph.metadata("grhsim.commitPartitioned") || graph.metadata("grhsim.computeCommitSplit") ||
+        graph.metadata("grhsim.computePartitioned") ||
+        (graph.metadata(kActivityPartitioned) && !graph.metadata(kEventActivity)))
+        throw std::invalid_argument("Legacy event checkpoint requires regeneration from pre_partition");
     if (graph.metadata(kEventFreeActivityPartitioned)) {
-        if (!isEventFreeModel(graph) || graph.metadata(kActivityPartitioned) || graph.metadata(kCommitPartitioned) ||
-            graph.metadata("grhsim.eventOutputSplit") || graph.metadata("grhsim.computeCommitSplit") ||
-            graph.metadata("grhsim.computePartitioned") || !graph.metadata("grhsim.logicDomain"))
+        if (!isEventFreeModel(graph) || graph.metadata(kActivityPartitioned) ||
+            graph.metadata(kNbaPartitioned) || graph.metadata(kEventActivity) ||
+            graph.metadata("grhsim.eventOutputSplit") || !graph.metadata("grhsim.logicDomain"))
             throw std::invalid_argument("Invalid event-free activity partition checkpoint");
         return "event-free-activity-partitioned";
     }
-    if (graph.metadata(kCommitPartitioned)) return "commit-partitioned";
+    if (graph.metadata(kNbaPartitioned)) return "nba-partitioned";
     if (graph.metadata(kActivityPartitioned)) return "activity-partitioned";
-    if (graph.metadata("grhsim.computePartitioned")) return "compute-partitioned";
-    if (graph.metadata("grhsim.computeCommitSplit")) return "compute-commit-split";
     if (graph.metadata("grhsim.eventOutputSplit")) return "event-output-split";
     if (graph.metadata("grhsim.logicDomain")) return "converted";
     return {};
@@ -238,8 +239,11 @@ std::string verifyGraph(const core::Graph& graph)
     };
     std::unordered_map<OperationId, ResetWriter, OperationIdHash> stateResetWriters;
     std::unordered_map<std::string_view, std::pair<ValueId, bool>> resetGroupKeys;
-    const bool splitCommit = stage == "compute-commit-split" ||
-                             stage == "compute-partitioned" || stage == "commit-partitioned";
+    const bool eventActivity = graph.metadata(kEventActivity).has_value();
+    if (eventActivity && stage != "activity-partitioned" && stage != "nba-partitioned")
+        return "Event Activity graph has an incompatible partition stage";
+    if (stage == "nba-partitioned" && !eventActivity)
+        return "NBA partition requires event Activity partitioning";
     const bool singleClock = isEventFreeModel(graph);
     if (singleClock && stage != "converted" && stage != "event-free-activity-partitioned")
         return "Single-clock model has an incompatible partition stage";
@@ -251,8 +255,7 @@ std::string verifyGraph(const core::Graph& graph)
         }
     }
     const bool activityPartitioned = stage == "event-free-activity-partitioned" || graph.metadata(kActivityPartitioned).has_value();
-    const bool partitionedCompute = activityPartitioned || stage == "compute-partitioned" ||
-                                    stage == "commit-partitioned";
+    const bool partitionedCompute = activityPartitioned;
     std::set<int64_t> effectOrders;
     const auto pathOf = [&](OperationId op) {
         return ownerAttribute(graph, op).value_or(StringListView{});
@@ -301,10 +304,9 @@ std::string verifyGraph(const core::Graph& graph)
             const bool compute = root == "compute";
             if (singleClock && !compute && root != "output")
                 return "Single-clock model has an Event or Commit partition owner";
-            if (!compute && root != "event" && root != "output" && root != "commit")
+            if (!compute && root != "event" && root != "output" && root != "nba")
                 return "Unknown virtual partition root";
-            const std::size_t ownerSize = (compute && partitionedCompute) ||
-                                          (root == "commit" && activityPartitioned) ? 3 : 1;
+            const std::size_t ownerSize = compute && partitionedCompute ? 3 : 1;
             if (owner->size() != ownerSize)
                 return "Invalid partition owner depth";
             for (const auto component : *owner)
@@ -314,10 +316,9 @@ std::string verifyGraph(const core::Graph& graph)
             if (kind == dialect::grhsim::op::edgeDetect && root != "event")
                 return "edgeDetect must belong to Event";
             const bool writer = dialect::grhsim::isWriter(kind);
-            if (root == "commit" && (!splitCommit || (!writer &&
-                !(activityPartitioned && kind == dialect::grh::op::constant))))
-                return "Commit accepts only design state writes and their constants";
-            if (writer && root != (splitCommit ? "commit" : "compute"))
+            if (root == "nba" && (!eventActivity || (!writer && kind != dialect::grh::op::constant)))
+                return "NBA accepts only design state writes and their constants";
+            if (writer && !compute && root != "nba")
                 return "Design state writer has the wrong phase owner";
             const bool resetGroup = singleClock && activityPartitioned && compute &&
                                     (*owner)[1].starts_with(kResetPartitionPrefix);
@@ -333,7 +334,7 @@ std::string verifyGraph(const core::Graph& graph)
                 const auto [saved, inserted] = resetGroupKeys.try_emplace((*owner)[1], key);
                 if (!inserted && saved->second != key)
                     return "Reset supernode has inconsistent enable or reset type";
-            } else if (writer && activityPartitioned) {
+            } else if (writer && activityPartitioned && !eventActivity) {
                 const auto target = dialect::grhsim::writerTarget(graph, op);
                 const auto [first, inserted] = stateWriterOwners.try_emplace(target, *owner);
                 if (!inserted && !sameOwner(first->second, *owner))
@@ -358,7 +359,7 @@ std::string verifyGraph(const core::Graph& graph)
                 if (source.empty()) return "Executable value depends on an unowned producer";
                 if (source[0] == root) continue;
                 if (source[0] == "event" && dialect::grhsim::isFire(graph, input)) continue;
-                if (source[0] == "compute" && root == "commit") continue;
+                if (source[0] == "compute" && root == "nba") continue;
                 if (source[0] == "compute" &&
                     core::readAttribute<bool>(graph, producer, "grhsim.sampleBoundary").value_or(false))
                     continue;
@@ -387,6 +388,8 @@ std::string verifyGraph(const core::Graph& graph)
         for (const auto& port : graph.inoutPorts())
             if (!validOutput(port.out) || !validOutput(port.oe)) return "Top inout was not extracted to Output";
         if (const auto problem = partitionTopology(graph, partitionedCompute, activityPartitioned); !problem.empty()) return problem;
+        if (eventActivity)
+            if (const auto problem = detail::verifyEventPartitions(graph); !problem.empty()) return problem;
         if (!stateResetWriters.empty()) {
             const auto order = std::get<std::vector<std::string>>(*graph.metadata(kComputePartitionOrder));
             std::unordered_map<std::string_view, std::size_t> ordinals;

@@ -110,19 +110,17 @@ void testReadableSnapshot() {
     run(design, session, "grh-to-grhsim");
     run(design, session, "split-event-output");
     run(design, session, "activity-partition", {"-max-supernode-nodes=4"});
-    run(design, session, "split-compute-commit");
+    run(design, session, "split-compute-nba");
     wolvrix::lib::emit::GrhsimReadableStore readable(nullptr, &session);
     const auto snapshot = readable.storeToString(design);
     require(snapshot.has_value(), "partitioned export failed");
     contains(*snapshot, "five-phase-model:");
-    contains(*snapshot, "workflow-stage: \"commit-partitioned\"");
-    contains(*snapshot, "commit-schedule:");
-    contains(*snapshot, "block[0] priority=0 event=[");
-    require(snapshot->find("block[1]") == std::string::npos, "Equal priority and edge lists split into separate blocks");
+    contains(*snapshot, "workflow-stage: \"nba-partitioned\"");
+    contains(*snapshot, "nba-schedule:");
+    require(snapshot->find("block[0]") == std::string::npos, "In-place writes appeared in the NBA schedule");
     contains(*snapshot, "logical-partition-tree:");
     contains(*snapshot, "execution-owners:");
     contains(*snapshot, "logical-owner=[\"compute\",");
-    contains(*snapshot, "logical-owner=[\"commit\", \"sn_");
     contains(*snapshot, "origin-set[");
     contains(*snapshot, "CoreTop$core$shared");
     contains(*snapshot, "kind=grhsim.registerWritePort");
@@ -147,7 +145,7 @@ void testReadableSnapshot() {
     graph.setMetadata("test.invalidate", true);
     const auto stale = readable.storeToString(design);
     require(stale.has_value(), "stale session should not block graph inspection");
-    contains(*stale, "Commit schedule is stale.");
+    contains(*stale, "NBA schedule is stale.");
     require(stale->find("block[0]") == std::string::npos, "Stale schedule exported as valid");
 
     ::wolvrix::lib::core::Design noTop;

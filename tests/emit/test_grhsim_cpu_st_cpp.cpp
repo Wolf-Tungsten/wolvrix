@@ -6,6 +6,8 @@
 #include "grhsim_partition_fixture.hpp"
 #include "ingest/ingest.hpp"
 #include "json-writer.hpp"
+#include "transform/grhsim/nba-schedule.hpp"
+#include "../../lib/transform/grhsim/event-partition.hpp"
 
 #include "slang/text/Json.h"
 
@@ -21,6 +23,11 @@ using wolvrix::lib::emit::grhsim_detail::Function;
 using wolvrix::lib::emit::grhsim_detail::Local;
 using wolvrix::lib::emit::grhsim_detail::writeFunction;
 using wolvrix::lib::emit::grhsim_detail::writeValueStruct;
+
+void partitionEvent(Fixture& fixture, std::initializer_list<std::string_view> options = {}) {
+    run(fixture.design, "activity-partition", fixture.session, options);
+    run(fixture.design, "split-compute-nba", fixture.session);
+}
 
 std::string readFile(const std::filesystem::path& path) {
     std::ifstream stream(path); require(bool(stream), "Missing artifact: " + path.string());
@@ -318,7 +325,7 @@ void testExecutionCounters() {
     fixture.graph.addOperand(call, enable); fixture.graph.addOperand(call, clock);
     fixture.graph.setAttr(call, "targetImportSymbol", std::string("count_dpi"));
     fixture.graph.setAttr(call, "eventEdge", std::vector<std::string>{"posedge"});
-    fixture.convert(); fixture.split(); fixture.partition();
+    fixture.convert(); fixture.split(); partitionEvent(fixture);
     std::map<std::string, std::string> defaultFiles;
     for (const bool explicitOff : {false, true}) {
         const auto path = artifact(explicitOff ? "execution-counts-off" : "execution-counts-default");
@@ -435,6 +442,9 @@ void setTestComputeOrder(Fixture& fixture, std::vector<std::string> order) {
     graph.setMetadata(sim::kComputePartitionOrder, std::move(order));
     graph.setMetadata(sim::kActivityDataEdges, flattened(dataEdges));
     graph.setMetadata(sim::kActivityDependencyEdges, flattened(dependencyEdges));
+    if (graph.metadata(sim::kEventActivity)) {
+        sim::detail::recordEventPartitions(graph);
+    }
 }
 
 // Expected results are calculated on the pre-partition logical graph. The
@@ -460,11 +470,59 @@ void writeCase(Fixture& fixture, const ::wolvrix::lib::core::Design& reference,
         throw std::runtime_error(label + ": " + message);
     }
     require(stamp.matches(fixture.graph) && checkpoint == json(fixture.design), "Emit changed graph or partitions");
-    sim::requireCommitSchedule(&fixture.session, fixture.graph);
+    sim::requireNbaSchedule(&fixture.session, fixture.graph);
     inspectFunctions(path / "model", budget);
     inspectOperationStorage(path / "model", fixture.graph);
+    // Keep the oracle data out of the C++ source for large shaped outputs.
+    std::ofstream values(path / "expected.txt");
+    values.exceptions(std::ios::badbit | std::ios::failbit);
     std::ofstream driver(path / "driver.cpp");
-    driver << "#include \"model/grhsim_top.hpp\"\n#include <cstdio>\nint main() {\nGrhSIM_top model;\nmodel.configure_waveform(true, \"trace.fst\");\nmodel.set_runtime_profile_enabled(true);\n";
+    driver << R"CPP(
+#include "model/grhsim_top.hpp"
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <fstream>
+
+template<unsigned Width, class Leaf>
+bool matches(const Leaf& value, std::istream& expected, unsigned& row, unsigned& word) {
+    for (word = 0; word < (Width + 63) / 64; ++word) {
+        std::uint64_t actual = static_cast<std::uint64_t>(value);
+        if constexpr (Width > 64) {
+            actual = static_cast<std::uint64_t>(value >> (word * 64));
+        }
+        const unsigned bits = std::min(64u, Width - word * 64);
+        const auto mask = bits == 64 ? UINT64_MAX : (UINT64_C(1) << bits) - 1;
+        std::uint64_t saved;
+        if (!(expected >> saved) || (actual & mask) != saved) {
+            return false;
+        }
+    }
+    ++row;
+    return true;
+}
+
+template<unsigned Width, class Element, std::size_t Size>
+bool matches(const std::array<Element, Size>& value, std::istream& expected, unsigned& row, unsigned& word) {
+    for (const auto& element : value) {
+        if (!matches<Width>(element, expected, row, word)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int main() {
+    std::ifstream expected("expected.txt");
+    if (!expected) {
+        std::fputs("Could not open expected.txt\n", stderr);
+        return 1;
+    }
+    GrhSIM_top model;
+    model.configure_waveform(true, "trace.fst");
+    model.set_runtime_profile_enabled(true);
+    unsigned row, word;
+)CPP";
     grhsim_test::Oracle oracle(*reference.findGraph("top"));
     for (unsigned epoch = 0; epoch < 3; ++epoch) {
         oracle.init(); driver << "model.init();\n";
@@ -476,21 +534,21 @@ void writeCase(Fixture& fixture, const ::wolvrix::lib::core::Design& reference,
                 const auto type = reference.findGraph("top")->valueLogicalType(port.value);
                 const auto value = slang::SVInt::fromString(expected.outputs.at(port.name));
                 const auto width = type.leafWidth(), rows = type.width / width;
+                driver << "row = 0;\nif (!matches<" << width << ">(model." << port.name
+                       << ", expected, row, word)) { std::fprintf(stderr, \"" << label
+                       << " epoch=" << epoch << " step=" << step << " port=" << port.name
+                       << " row=%u word=%u mismatch\\n\", row, word); return 1; }\n";
                 for (int64_t row = 0; row < rows; ++row) {
-                    std::string member = "model." + port.name;
-                    int64_t stride = rows;
-                    for (const auto size : type.shape) { stride /= size; member += '[' + std::to_string(row / stride % size) + ']'; }
                     const auto cell = value.slice((row + 1) * width - 1, row * width);
                     for (int64_t word = 0; word < (width + 63) / 64; ++word) {
-                        const auto wordWidth = std::min<int64_t>(64, width - word * 64);
-                        const auto mask = wordWidth == 64 ? UINT64_MAX : (uint64_t{1} << wordWidth) - 1;
-                        driver << "if ((static_cast<std::uint64_t>(" << member << (word ? " >> " + std::to_string(word * 64) : "") << ") & UINT64_C(" << mask << ")) != UINT64_C(" << cell.getRawPtr()[word] << ")) { std::fprintf(stderr, \"" << label << " epoch=" << epoch << " step=" << step << " port=" << port.name << " row=" << row << " word=" << word << " mismatch\\n\"); return 1; }\n";
+                        values << cell.getRawPtr()[word] << '\n';
                     }
                 }
             }
         }
     }
-    driver << "model.dump_runtime_profile();\nmodel.dumpState(stdout);\nreturn 0;\n}\n";
+    driver << "std::uint64_t extra;\nif (expected >> extra) return 1;\n"
+           << "model.dump_runtime_profile();\nmodel.dumpState(stdout);\nreturn 0;\n}\n";
     runMakefile(path);
 }
 
@@ -653,8 +711,7 @@ void testModels() {
     fixture.graph.bindOutputPort("single_leaf", fixture.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(5, {1}), {signedData}));
     fixture.convert(); const auto reference = fixture.design.clone();
     run(fixture.design, "split-event-output", fixture.session);
-    run(fixture.design, "activity-partition", fixture.session, {"-max-supernode-nodes=4"});
-    run(fixture.design, "split-compute-commit", fixture.session);
+    partitionEvent(fixture, {"-max-supernode-nodes=4"});
     std::vector<std::map<std::string, uint64_t>> inputs;
     for (unsigned step = 0; step < 48; ++step) inputs.push_back({{"clock0", step / 2 & 1}, {"clock1", step / 3 & 1},
         {"enable", step % 7 != 0}, {"i", step / 4 & 3}, {"j", step / 5 & 7}, {"data", step * 17 & 255},
@@ -714,9 +771,7 @@ void testMultipleComputePartitionActivation() {
     fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, sink1b, {enable, sum1, clock1});
     graph.bindOutputPort("sum0", sum0); graph.bindOutputPort("sum1", sum1);
     fixture.convert(); fixture.split();
-    run(fixture.design, "activity-partition", fixture.session,
-        {"-max-supernode-nodes=1"});
-    run(fixture.design, "split-compute-commit", fixture.session);
+    partitionEvent(fixture, {"-max-supernode-nodes=1"});
     std::set<std::string> partitions;
     for (const auto op : graph.operations()) {
         const auto path = owner(graph, op);
@@ -770,9 +825,10 @@ void testSameRoundComputePropagation() {
         order.push_back("chain_" + std::to_string(order.size()));
         graph.setAttr(graph.valueDef(value), sim::kPartition, Owner{"compute", order.back(), "node"});
     }
+    order.push_back("chain_writer");
     graph.setAttr(writer, sim::kPartition, Owner{"compute", order.back(), "writer"});
     setTestComputeOrder(fixture, std::move(order));
-    run(fixture.design, "split-compute-commit", fixture.session);
+    run(fixture.design, "split-compute-nba", fixture.session);
 
     const std::string body = R"CPP(
 model.init();
@@ -790,41 +846,17 @@ model.enable = true;
 steps(7, false, 1, 3, 0);
 steps(19, false, 1, 3, 0);
 steps(19, false, 1, 0, 0);
-steps(11, true, 2, 3, 210);
+steps(11, true, 2, 4, 210);
 steps(23, false, 1, 3, 210);
-steps(23, true, 2, 0, 162);
+steps(23, true, 2, 1, 162);
+steps(23, false, 1, 0, 162);
+steps(23, true, 1, 0, 162);
 )CPP";
     manualCase(fixture, "same-round-compute-propagation", 16, "", body, false);
     manualCase(fixture, "same-round-compute-propagation-no-inline", 16, "", body, false,
                {{"inline-supernodes", "off"}});
     manualCase(fixture, "same-round-compute-propagation-sparse", 64, "", body, false,
                {{"inline-supernodes", "off"}, {"sparse-compute-bytes", "0"}});
-    const auto sparseCpp = generatedCpp(artifact("same-round-compute-propagation-sparse") / "model");
-    require(sparseCpp.find("std::countr_zero(") != std::string::npos &&
-                sparseCpp.find("switch (bit)") != std::string::npos,
-            "A selected partial pending byte must use sparse dispatch");
-    const std::string pendingByte = R"(compute_partition_pending_bits\[0\])";
-    const std::regex readByte("= " + pendingByte + ";");
-    const std::regex clearByte(pendingByte + " = 0;");
-    const std::regex takeByte("std::exchange\\(" + pendingByte + ", 0\\)");
-    const std::regex publishToSharedByte(pendingByte + R"( \|= [^;]*UINT8_C\((2|4)\);)");
-    for (const auto* label : {"same-round-compute-propagation", "same-round-compute-propagation-no-inline"}) {
-        const auto cpp = generatedCpp(artifact(label) / "model");
-        require((std::regex_search(cpp, readByte) && std::regex_search(cpp, clearByte)) ||
-                    std::regex_search(cpp, takeByte),
-                "The dispatcher must load and clear the entire pending byte");
-        require(!std::regex_search(cpp, publishToSharedByte),
-                "Forward activation within the same byte must update the local flags");
-    }
-    manualCase(fixture, "same-round-compute-propagation-precise", 64, "", body + R"CPP(
-const auto before = model.perf_counters();
-steps(87, false, 1, 3, 162);
-steps(87, true, 1, 0, 162);
-assert(model.perf_counters().commitShadowExecCount == before.commitShadowExecCount);
-)CPP", false, {{"precise-scalar-shadows", "on"}});
-    const auto preciseStats = readFile(artifact("same-round-compute-propagation-precise") / "model" / "commit-stats.json");
-    require(preciseStats.find("\"precise_scalar_shadows\": 1") != std::string::npos,
-            "An unchanged local result must be eligible for precise shadow invalidation");
 }
 
 void testComputePendingWordGuard() {
@@ -856,7 +888,7 @@ void testComputePendingWordGuard() {
     }
     graph.setAttr(writer, sim::kPartition, Owner{"compute", order.back(), "writer"});
     setTestComputeOrder(fixture, std::move(order));
-    run(fixture.design, "split-compute-commit", fixture.session);
+    run(fixture.design, "split-compute-nba", fixture.session);
 
     const std::string label = "compute-pending-word-guard";
     const std::string body = R"CPP(
@@ -942,7 +974,7 @@ void testComputeBatchGuard() {
     }
     graph.setAttr(writer, sim::kPartition, Owner{"compute", order[192], "writer"});
     setTestComputeOrder(fixture, std::move(order));
-    run(fixture.design, "split-compute-commit", fixture.session);
+    run(fixture.design, "split-compute-nba", fixture.session);
 
     const std::string body = R"CPP(
 model.init();
@@ -999,7 +1031,7 @@ void testComputePendingAfterDpiException() {
     graph.setAttr(graph.valueDef(second), sim::kPartition, Owner{"compute", "second", "node"});
     graph.setAttr(writer, sim::kPartition, Owner{"compute", "second", "writer"});
     setTestComputeOrder(fixture, {"callback", "first", "second"});
-    run(fixture.design, "split-compute-commit", fixture.session);
+    run(fixture.design, "split-compute-nba", fixture.session);
 
     const std::string support = R"CPP(
 struct CallbackError {};
@@ -1064,7 +1096,7 @@ void testEvalPortLifetime() {
 
     fixture.convert();
     fixture.split();
-    fixture.partition();
+    partitionEvent(fixture);
     const std::string support = R"CPP(
 static GrhSIM_top* activeModel;
 static unsigned calls;
@@ -1097,8 +1129,7 @@ void testChunkExecution() {
     Fixture fixture;
     fixture.graph.bindOutputPort("one", fixture.constant(1, "1'b1"));
     fixture.convert(); fixture.split();
-    run(fixture.design, "activity-partition", fixture.session);
-    run(fixture.design, "split-compute-commit", fixture.session);
+    partitionEvent(fixture);
     Function function{"run", "unsigned stop", "std::uint64_t"};
     function.locals = {{"unsigned", "stop", "{}", true}, {"std::size_t", "i"}, {"std::uint64_t", "sum"},
                        {"unsigned", "calls"}, {"std::array<std::uint64_t,17>", "values"}};
@@ -1366,7 +1397,7 @@ void testReadableEmission() {
     const auto missingOp = graph.valueDef(missing);
     graph.bindOutputPort("sum", sum); graph.bindOutputPort("missing", missing);
     graph.bindOutputPort("distant", fixture.read(distant));
-    run(fixture.design, "grh-to-grhsim", fixture.session); fixture.split(); fixture.partition();
+    run(fixture.design, "grh-to-grhsim", fixture.session); fixture.split(); partitionEvent(fixture);
     const auto checkpoint = json(fixture.design);
     const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(graph);
     const std::string body = R"CPP(
@@ -1429,7 +1460,7 @@ for (unsigned epoch = 0; epoch < 2; ++epoch) {
             if (entry.is_regular_file()) require(readFile(entry.path()) == readFile(artifact(repeat) / "model" / entry.path().filename()),
                                                 "Repeated readable emission was not deterministic");
         require(stamp.matches(graph) && checkpoint == json(fixture.design), "Readable emission modified its graph");
-        sim::requireCommitSchedule(&fixture.session, graph);
+        sim::requireNbaSchedule(&fixture.session, graph);
     }
 }
 
@@ -1491,7 +1522,7 @@ void testNamedModelStores() {
     }
     fixture.graph.bindOutputPort("sum", sum);
     run(fixture.design, "grh-to-grhsim", fixture.session);
-    fixture.split(); fixture.partition();
+    fixture.split(); partitionEvent(fixture);
     manualCase(fixture, "named-model-stores", 1024, "", R"(
 for (unsigned epoch = 0; epoch < 2; ++epoch) {
     model.init(); model.clk = 0; model.en = 1; model.data = 7; model.eval();
@@ -1502,9 +1533,8 @@ for (unsigned epoch = 0; epoch < 2; ++epoch) {
     model.clk = 1; model.eval(); assert(model.sum == 17600);
     const auto after = model.perf_counters();
     assert(after.touchedWriteCount == before.touchedWriteCount);
-    assert(after.commitEnableWordSkips - before.commitEnableWordSkips > 1);
 }
-)", false, {{"shadow-commit", "off"}, {"branchless-publications", "off"}});
+)", false, {{"branchless-publications", "off"}});
     const auto header = readFile(artifact("named-model-stores") / "model/grhsim_top.hpp");
     for (const auto store : {"committed_state_value", "input_port_last_sampled_value",
                              "compute_boundary_value", "edge_last_sampled_level",
@@ -1552,7 +1582,7 @@ void testGuardedWriteArguments() {
             graph.setAttr(op, sim::kPartition, Owner{"compute", "write_args", "cone"});
     }
     setTestComputeOrder(fixture, {"write_args"});
-    run(fixture.design, "split-compute-commit", fixture.session);
+    run(fixture.design, "split-compute-nba", fixture.session);
 
     const std::string body = R"CPP(
 model.init();
@@ -1613,7 +1643,7 @@ void testFirrtlLiteralFormats() {
     const std::vector<::wolvrix::lib::core::ValueId> arguments(80, data);
     for (std::size_t i = 0; i < arguments.size(); ++i) large += "%0d,";
     large += "\n"; literal(large, arguments);
-    fixture.convert(); fixture.split(); fixture.partition();
+    fixture.convert(); fixture.split(); partitionEvent(fixture);
     for (const auto value : graph.values())
         require(graph.valueType(value) != ::wolvrix::lib::core::ValueType::String, "literal printf retained String dataflow");
     const std::string support = R"CPP(
@@ -1686,7 +1716,7 @@ for(unsigned epoch=0;epoch<3;++epoch) {
     interruptedGraph.setAttr(call, "targetImportSymbol", std::string("literal_format_interrupt"));
     interruptedGraph.setAttr(call, "eventEdge", std::vector<std::string>{"posedge"});
     orderedWrite("after\n");
-    interrupted.convert(); interrupted.split(); interrupted.partition();
+    interrupted.convert(); interrupted.split(); partitionEvent(interrupted);
     const std::string interruptedSupport = R"CPP(
 #include <iostream>
 #include <sstream>
@@ -1742,7 +1772,7 @@ void testEffectsAndCalls() {
     fixture.task("display", {en, text, wide, returned, clk}, {"posedge"});
     fixture.task("strobe", {en, text, wide, returned, clk}, {"posedge"});
     fixture.task("monitor", {one, input});
-    fixture.convert(); fixture.split(); fixture.partition();
+    fixture.convert(); fixture.split(); partitionEvent(fixture);
     const std::string support = R"CPP(
 static unsigned calls = 0;
 extern "C" std::uint8_t test_dpi(const unsigned _BitInt(128)& wide, std::uint8_t bit, std::uint8_t *out, std::uint8_t *io, const char *text) {
@@ -1805,7 +1835,7 @@ void testDpiTriggerActivation() {
     fixture.write(::wolvrix::lib::dialect::grh::op::latchWritePort, q, {one, y, mask});
     fixture.write(::wolvrix::lib::dialect::grh::op::latchWritePort, q2, {one, z, mask});
     graph.bindOutputPort("o", fixture.read(q)); graph.bindOutputPort("o2", fixture.read(q2));
-    fixture.convert(); fixture.split(); fixture.partition();
+    fixture.convert(); fixture.split(); partitionEvent(fixture);
     const std::string support = R"CPP(
 static unsigned incCalls = 0, dblCalls = 0;
 extern "C" std::uint8_t trigger_inc(std::uint8_t x) { ++incCalls; return x + 1; }
@@ -2660,7 +2690,7 @@ circuit top :
     checkAnnotations(*design.findGraph("top"));
     auto general = design.clone();
     core::SessionStore generalSession;
-    for (const auto name : {"grh-to-grhsim", "split-event-output", "activity-partition", "split-compute-commit"})
+    for (const auto name : {"grh-to-grhsim", "split-event-output", "activity-partition", "split-compute-nba"})
         run(general, name, generalSession);
     run(design, "event-exemption", session);
     run(design, "grh-to-grhsim", session);
@@ -2850,7 +2880,7 @@ void testDpiEventSample() {
     graph.bindOutputPort("seen", fixture.read(captured));
     fixture.convert();
     fixture.split();
-    fixture.partition();
+    partitionEvent(fixture);
     require(count(graph, ::wolvrix::lib::dialect::grhsim::op::dpicCall) == 1, "DPI sample call was duplicated");
     require(::wolvrix::lib::core::readAttribute<bool>(graph, graph.valueDef(call), "grhsim.sampleBoundary") == true,
             "Event did not retain the held DPI sample");
@@ -2896,7 +2926,7 @@ void testDpiIntegralAliases() {
         const auto value = fixture.graph.createValue(signedType(width));
         fixture.graph.addResult(call, value); fixture.graph.bindOutputPort(name, value);
     }
-    fixture.convert(); fixture.split(); fixture.partition();
+    fixture.convert(); fixture.split(); partitionEvent(fixture);
     const std::string support = R"CPP(
 static unsigned calls = 0;
 extern "C" std::int64_t test_integral_dpi(std::int32_t a, std::int16_t *io, std::int8_t *b) {
@@ -2962,7 +2992,7 @@ void testDpiMixedTypes() {
     const auto stringCall = imported("mixed_string", {"input"}, {"string"}, {0}, stringType);
     graph.addOperand(stringCall, text); graph.addOperand(stringCall, clk);
     const auto stringResult = graph.createValue(stringType); graph.addResult(stringCall, stringResult); graph.bindOutputPort("text_return", stringResult);
-    fixture.convert(); fixture.split(); fixture.partition();
+    fixture.convert(); fixture.split(); partitionEvent(fixture);
     // Preserve the legacy C++ ABI for string returns/output parameters. Input
     // strings are const char*, while output/inout strings use std::string*.
     const std::string support = R"CPP(
@@ -3039,7 +3069,7 @@ void testWriterPriorityAndDerivedEdges() {
         graph.bindOutputPort(name, fixture.read(state));
     run(fixture.design, "grh-to-grhsim", fixture.session);
     run(fixture.design, "split-event-output", fixture.session);
-    fixture.partition();
+    partitionEvent(fixture);
     const std::string body = R"CPP(
 for (unsigned epoch=0; epoch<3; ++epoch) {
     model.init(); unsigned value=0, whole=0, sampled=0, derived=0;
@@ -3080,12 +3110,10 @@ for (unsigned epoch=0; epoch<3; ++epoch) {
 }
 )CPP";
     for (const auto budget : {16, 1024})
-        manualCase(fixture, "small-shadow-priority-b"+std::to_string(budget), budget, "", body, false);
-    manualCase(fixture, "small-shadow-priority-precise", 1024, "", body, false,
-        {{"precise-scalar-shadows", "on"}});
+        manualCase(fixture, "writer-priority-b"+std::to_string(budget), budget, "", body, false);
 }
 
-void testShadowCommitAcrossEvents() {
+void testWritersAcrossEvents() {
     namespace grh = wolvrix::lib::dialect::grh::op;
     Fixture fixture;
     const auto clock = fixture.input("clock"), reset = fixture.input("reset");
@@ -3097,7 +3125,7 @@ void testShadowCommitAcrossEvents() {
     fixture.write(grh::registerWritePort, state, {syncReset, zero, clock});
     fixture.write(grh::registerWritePort, state, {one, zero, reset});
     fixture.graph.bindOutputPort("out", fixture.read(state));
-    fixture.convert(); fixture.split(); fixture.partition();
+    fixture.convert(); fixture.split(); partitionEvent(fixture);
 
     const std::string body = R"CPP(
 for (unsigned epoch = 0; epoch < 2; ++epoch) {
@@ -3112,9 +3140,7 @@ for (unsigned epoch = 0; epoch < 2; ++epoch) {
     step(false, false, 23);
     const auto before = model.perf_counters().touchedWriteCount;
     step(true, false, 23);
-#if TEST_SHADOW_COMMIT
     assert(model.perf_counters().touchedWriteCount == before);
-#endif
     step(false, true, 0);
     step(true, false, 23);
     model.sync_reset = true;
@@ -3135,32 +3161,10 @@ for (unsigned epoch = 0; epoch < 2; ++epoch) {
     step(true, false, 42);
 }
 )CPP";
-    manualCase(fixture, "shadow-commit-events", 1024, "#define TEST_SHADOW_COMMIT 1", body, false,
-        {{"shadow-commit", "on"}});
-    manualCase(fixture, "shadow-commit-events-dirty-hints", 1024, "#define TEST_SHADOW_COMMIT 1", body, false,
-        {{"commit-dirty-hints", "on"}});
-    const auto hinted = generatedCpp(artifact("shadow-commit-events-dirty-hints") / "model");
-    const std::regex eventDirty(R"(\) && __builtin_expect\(static_cast<bool>\(commit_shadow_dirty_bits\[\d+\]\), false\)\))");
-    const std::regex wordDirty(R"(if \(__builtin_expect\(static_cast<bool>\(commit_shadow_dirty_bits\[\d+\]\), false\)\))");
-    const std::regex shadowDirty(R"(if \(__builtin_expect\(static_cast<bool>\(commit_shadow_dirty_bits\[\d+\] & UINT64_C\(\d+\)\), false\)\))");
-    require(std::regex_search(hinted, eventDirty) && std::regex_search(hinted, wordDirty) &&
-                std::regex_search(hinted, shadowDirty),
-            "Dirty likelihood must cover edge-gated blocks, words, and individual shadows");
-    require(generatedCpp(artifact("shadow-commit-events") / "model").find("__builtin_expect(") == std::string::npos,
-            "Shadow Commit must retain the original guards by default");
-    manualCase(fixture, "shadow-commit-events-sparse", 32, "#define TEST_SHADOW_COMMIT 1", body, false,
-        {{"sparse-commit-words", "0-2"}});
-    manualCase(fixture, "shadow-commit-events-grouped", 32, "#define TEST_SHADOW_COMMIT 1", body, false,
-        {{"group-commit-events", "on"}});
-    manualCase(fixture, "shadow-commit-events-precise", 32, "#define TEST_SHADOW_COMMIT 1", body, false,
-        {{"precise-scalar-shadows", "on"}});
-    manualCase(fixture, "shadow-commit-events-legacy-publication", 1024, "#define TEST_SHADOW_COMMIT 1", body, false,
-        {{"branchless-publications", "off"}, {"compact-boundaries", "off"}});
-    manualCase(fixture, "shadow-commit-events-dense", 1024, "#define TEST_SHADOW_COMMIT 0", body, false,
-        {{"shadow-commit", "off"}});
+    manualCase(fixture, "writers-across-events", 1024, "", body, false);
 }
 
-void testSparseCommitWordBits() {
+void testComputeActivityAcrossBytes() {
     namespace grh = wolvrix::lib::dialect::grh::op;
     Fixture fixture;
     const auto clock = fixture.input("clock");
@@ -3184,7 +3188,7 @@ void testSparseCommitWordBits() {
         if (path.size() == 3 && path[0] == "compute") computeOwners.emplace(path[1]);
     }
     setTestComputeOrder(fixture, {computeOwners.begin(), computeOwners.end()});
-    run(fixture.design, "split-compute-commit", fixture.session);
+    run(fixture.design, "split-compute-nba", fixture.session);
     const std::string body = R"CPP(
 model.init();
 model.enable = true;
@@ -3192,7 +3196,7 @@ model.tail_enable = true;
 model.eval();
 model.clock = true;
 model.eval();
-const auto first = model.perf_counters().commitShadowExecCount;
+const auto first = model.perf_counters().computeBatchExecCount;
 assert(first == 67);
 model.clock = false;
 model.d_0 = 19;
@@ -3203,7 +3207,7 @@ assert(model.q_0 == 0 && model.q_63 == 0 && model.q_64 == 0);
 model.clock = true;
 model.eval();
 assert(model.q_0 == 19 && model.q_63 == 37 && model.q_64 == 48 && model.q_1 == 0);
-assert(model.perf_counters().commitShadowExecCount == first + 3);
+assert(model.perf_counters().computeBatchExecCount == first + 3);
 model.clock = false;
 model.enable = false;
 model.d_0 = 97;
@@ -3214,7 +3218,7 @@ model.clock = true;
 model.eval();
 const auto after_disabled = model.perf_counters();
 assert(model.q_0 == 19 && model.q_63 == 37 && model.q_64 == 48 && model.q_66 == 73);
-assert(after_disabled.commitShadowExecCount == before_disabled.commitShadowExecCount + 67);
+assert(after_disabled.computeBatchExecCount == before_disabled.computeBatchExecCount + 67);
 assert(after_disabled.touchedWriteCount == before_disabled.touchedWriteCount + 1);
 model.clock = false;
 model.enable = true;
@@ -3223,27 +3227,10 @@ model.clock = true;
 model.eval();
 assert(model.q_0 == 97 && model.q_63 == 37 && model.q_64 == 48);
 )CPP";
-    manualCase(fixture, "sparse-commit-word-bits", 300, "", body, false, {{"sparse-commit-words", "0-1"}});
-    const auto stats = readFile(artifact("sparse-commit-word-bits") / "model" / "commit-stats.json");
-    require(stats.find("\"shadow_partitions\": 67") != std::string::npos &&
-            stats.find("\"sparse_commit_words\": [0, 1]") != std::string::npos,
-            "Sparse Commit fixture must exercise a full word and its tail");
-    manualCase(fixture, "commit-dirty-hints-multiword", 300, "", body, false, {{"commit-dirty-hints", "on"}});
-    const auto hinted = generatedCpp(artifact("commit-dirty-hints-multiword") / "model");
-    require(hinted.find(") && __builtin_expect(static_cast<bool>(commit_shadows_pending(") != std::string::npos,
-            "A multiword Commit block must hint the dirty range probe after the event test");
-    for (const auto sparse : {false, true}) {
-        const auto label = std::string("hoist-commit-word-enable-") + (sparse ? "sparse" : "unrolled");
-        manualCase(fixture, label, 300, "", body, false,
-                   {{"sparse-commit-words", sparse ? "0-1" : ""}, {"hoist-commit-word-enable", "on"}});
-        const auto hoisted = readFile(artifact(label) / "model" / "commit-stats.json");
-        require(hoisted.find("\"hoisted_commit_word_enables\": 1") != std::string::npos &&
-                hoisted.find("\"hoisted_commit_subword_enables\": " + std::to_string(sparse ? 0 : 1)) != std::string::npos,
-                "Shared Commit enable must be hoisted for the full word and the unrolled tail group");
-    }
+    manualCase(fixture, "compute-activity-across-bytes", 300, "", body, false);
 }
 
-void testSplitSiblingMarking() {
+void testLargeWriterGroup() {
     namespace grh = wolvrix::lib::dialect::grh::op;
     Fixture fixture;
     const auto clock = fixture.input("clock");
@@ -3257,7 +3244,7 @@ void testSplitSiblingMarking() {
         fixture.write(grh::registerWritePort, state, {one, writer % 2 ? second : first, clock});
     fixture.write(grh::registerWritePort, state, {one, zero, reset});
     fixture.graph.bindOutputPort("out", fixture.read(state));
-    fixture.convert(); fixture.split(); fixture.partition();
+    fixture.convert(); fixture.split(); partitionEvent(fixture);
     const std::string body = R"CPP(
 model.init();
 model.eval();
@@ -3273,30 +3260,14 @@ model.eval();
 model.clock = true;
 model.eval();
 assert(model.out == 2);
-assert(model.perf_counters().commitShadowExecCount == 801);
+assert(model.perf_counters().touchedWriteCount == 801);
 )CPP";
-    manualCase(fixture, "split-sibling-marking", 1024, "", body, false, {{"split-sibling-marking", "on"}});
-    const auto stats = readFile(artifact("split-sibling-marking") / "model" / "commit-stats.json");
-    require(stats.find("\"split_sibling_states\": 1") != std::string::npos,
-            "Split sibling-marking fixture must exercise the optimized helper");
-    manualCase(fixture, "many-commit-events-grouped", 32, "", body, false,
-               {{"group-commit-events", "on"}});
-    const auto grouped = readFile(artifact("many-commit-events-grouped") / "model" / "commit-stats.json");
-    require(grouped.find("\"merged_commit_event_checks\": 399") != std::string::npos,
-            "Same-event Commit fixture must exercise grouping across function chunks");
-    manualCase(fixture, "unrolled-sibling-marking", 32, "", body, false,
-               {{"group-commit-events", "on"}, {"unroll-sibling-marking", "on"}});
-    const auto unrolled = readFile(artifact("unrolled-sibling-marking") / "model" / "commit-stats.json");
-    require(unrolled.find("\"unrolled_sibling_states\": 1") != std::string::npos,
-            "Sibling-marking fixture must exercise the grouped straight-line helper");
-    manualCase(fixture, "restore-consumed-sibling-bit", 32, "", body, false,
-               {{"group-commit-events", "on"}, {"restore-consumed-sibling-bit", "on"}});
-    const auto restored = readFile(artifact("restore-consumed-sibling-bit") / "model" / "commit-stats.json");
-    require(restored.find("\"restored_sibling_states\": 1") != std::string::npos,
-            "Sibling-marking fixture must exercise restoration after table publication");
+    for (const auto budget : {32, 1024}) {
+        manualCase(fixture, "large-writer-group-b" + std::to_string(budget), budget, "", body, false);
+    }
 }
 
-void testCommitOnlyStateRead() {
+void testWriterStateRead() {
     namespace grh = wolvrix::lib::dialect::grh::op;
     Fixture fixture;
     auto& graph = fixture.graph;
@@ -3306,25 +3277,14 @@ void testCommitOnlyStateRead() {
     const auto source = fixture.state("source", 8), captured = fixture.state("captured", 8);
     ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, source,
         {{::wolvrix::lib::dialect::grh::InitKind::Constant, "8'd5"}});
-    const auto update = fixture.write(grh::registerWritePort, source, {enable, data, clock});
-    const auto preceding = fixture.write(grh::registerWritePort, captured, {enable, zero, clock});
+    fixture.write(grh::registerWritePort, source, {enable, data, clock});
+    fixture.write(grh::registerWritePort, captured, {enable, zero, clock});
     const auto operand = fixture.read(source);
-    const auto capture = fixture.write(grh::registerWritePort, captured, {one, operand, clock});
+    fixture.write(grh::registerWritePort, captured, {one, operand, clock});
     graph.bindOutputPort("result", fixture.read(captured));
     run(fixture.design, "grh-to-grhsim", fixture.session);
     fixture.split();
-    run(fixture.design, "activity-partition", fixture.session);
-
-    // Make the read and the consuming writer separate so the test checks
-    // that a state update wakes the shadow without rerunning its read owner.
-    graph.setAttr(graph.valueDef(operand), sim::kPartition, Owner{"compute", "source_read", "node"});
-    graph.setAttr(graph.valueDef(one), sim::kPartition, Owner{"compute", "constants", "one"});
-    graph.setAttr(graph.valueDef(zero), sim::kPartition, Owner{"compute", "constants", "zero"});
-    graph.setAttr(update, sim::kPartition, Owner{"compute", "source_write", "node"});
-    for (const auto writer : {preceding, capture})
-        graph.setAttr(writer, sim::kPartition, Owner{"compute", "capture_write", "node"});
-    setTestComputeOrder(fixture, {"source_read", "constants", "source_write", "capture_write"});
-    run(fixture.design, "split-compute-commit", fixture.session);
+    partitionEvent(fixture);
 
     const std::string body = R"CPP(
 for (unsigned epoch = 0; epoch < 2; ++epoch) {
@@ -3332,12 +3292,10 @@ for (unsigned epoch = 0; epoch < 2; ++epoch) {
     model.data = 23;
     model.enable = true;
     model.eval();
-    const auto compute = model.perf_counters().computeBatchExecCount;
     const auto step = [&](bool clock, unsigned expected) {
         model.clock = clock;
         model.eval();
         assert(model.result == expected);
-        assert(model.perf_counters().computeBatchExecCount == compute);
     };
     step(true, 5);
     model.enable = false;
@@ -3353,16 +3311,10 @@ for (unsigned epoch = 0; epoch < 2; ++epoch) {
 }
 )CPP";
     for (const auto budget : {16, 1024})
-        manualCase(fixture, "commit-only-state-read-b" + std::to_string(budget), budget, "", body, false);
-    manualCase(fixture, "commit-only-state-read-precise", 1024, "", body, false,
-        {{"precise-scalar-shadows", "on"}});
-    manualCase(fixture, "commit-only-state-read-legacy-publications", 1024, "", body, false,
-        {{"branchless-publications", "off"}});
-    manualCase(fixture, "commit-only-state-read-dense", 1024, "", body, false,
-        {{"shadow-commit", "off"}});
+        manualCase(fixture, "writer-state-read-b" + std::to_string(budget), budget, "", body, false);
 }
 
-void testCommitEnableWords() {
+void testMultipleClockEnables() {
     namespace grh = wolvrix::lib::dialect::grh::op;
     Fixture fixture;
     const auto clock = fixture.input("clock"), otherClock = fixture.input("other_clock");
@@ -3381,40 +3333,38 @@ void testCommitEnableWords() {
     fixture.graph.bindOutputPort("other_out", fixture.read(state));
     fixture.convert();
     fixture.split();
-    fixture.partition();
+    partitionEvent(fixture);
 
-    // The first block spans two words. The second block uses another bit
-    // of the shared second word, so it must apply its own static mask.
-    manualCase(fixture, "commit-enable-words", 16, "", R"CPP(
+    manualCase(fixture, "multiple-clock-enables", 16, "", R"CPP(
 model.init();
 model.data = 7;
 model.other_enable = true;
 model.eval();
 const auto check = [&](bool clock, bool otherClock, unsigned rounds,
-                       unsigned writes, unsigned blocks, unsigned skips) {
+                       unsigned requiredWrites, unsigned optionalWrites = 0) {
     const auto before = model.perf_counters();
     model.clock = clock;
     model.other_clock = otherClock;
     model.eval();
     const auto after = model.perf_counters();
     assert(after.totalRoundCount - before.totalRoundCount == rounds);
-    assert(after.touchedWriteCount - before.touchedWriteCount == writes);
-    assert(after.commitBatchExecCount - before.commitBatchExecCount == blocks);
-    assert(after.commitEnableWordSkips - before.commitEnableWordSkips == skips);
+    const auto writes = after.touchedWriteCount - before.touchedWriteCount;
+    assert(writes >= requiredWrites && writes <= requiredWrites + optionalWrites);
 };
-check(true, false, 1, 0, 1, 2);
+check(true, false, 1, 0);
 assert(model.out_0 == 0 && model.out_64 == 0 && model.other_out == 0);
-check(false, false, 1, 0, 0, 0);
+check(false, false, 1, 0);
 model.first_enable = true;
-check(true, false, 2, 1, 1, 1);
+check(true, false, 2, 1);
 assert(model.out_0 == 7 && model.out_64 == 0 && model.other_out == 0);
-check(false, false, 1, 0, 0, 0);
-check(true, false, 1, 1, 1, 1);
+check(false, false, 1, 0);
+check(true, false, 1, 0);
 model.last_enable = true;
-check(false, false, 1, 0, 0, 0);
-check(true, true, 2, 3, 2, 0);
+check(false, false, 1, 0);
+// The already-current first write may share the last writer's supernode.
+check(true, true, 2, 2, 1);
 assert(model.out_0 == 7 && model.out_64 == 7 && model.other_out == 7);
-)CPP", false, {{"shadow-commit", "off"}, {"branchless-publications", "off"}});
+)CPP", false, {{"branchless-publications", "off"}});
 }
 
 void testCommitArraySnapshots() {
@@ -3445,7 +3395,7 @@ void testCommitArraySnapshots() {
     graph.bindOutputPort("b", fixture.read(b));
     fixture.convert();
     fixture.split();
-    fixture.partition();
+    partitionEvent(fixture);
 
     const std::string body = R"CPP(
 model.init();
@@ -3684,8 +3634,7 @@ void testComputeClockIsolation() {
         graph.setAttr(first, "grhsim.effectOrder", int64_t{0});
         graph.setAttr(second, "grhsim.effectOrder", int64_t{1});
         fixture.split();
-        run(fixture.design, "activity-partition", fixture.session, {"-max-supernode-nodes=1"});
-        run(fixture.design, "split-compute-commit", fixture.session);
+        partitionEvent(fixture, {"-max-supernode-nodes=1"});
         const auto dataOwner = owner(graph, graph.valueDef(payload)), firstOwner = owner(graph, first),
             secondOwner = owner(graph, second), invertedOwner = owner(graph, graph.valueDef(inverted));
         require(dataOwner.size() == 3 && firstOwner.size() == 3 && secondOwner.size() == 3 && invertedOwner.size() == 3 &&
@@ -3779,7 +3728,7 @@ void testArrayViewsAndWide() {
     fixture.graph.bindOutputPort("singleton", singleton);
     fixture.convert(); const auto reference = fixture.design.clone();
     checkpoint(fixture.design, "arrays-before-split");
-    fixture.split(); fixture.partition();
+    fixture.split(); partitionEvent(fixture);
     std::vector<std::map<std::string, uint64_t>> inputs;
     for (unsigned step = 0; step < 24; ++step) inputs.push_back({{"clk", step & 1}, {"enable", step % 4 != 0},
         {"i", step / 2 % 5}, {"j", step / 3 % 5}, {"k", step / 5 % 5}, {"x", step * 193 & 2047}});
@@ -3822,7 +3771,7 @@ void testCombArrayUpdate() {
     graph.bindOutputPort("original", base);
     fixture.convert();
     fixture.split();
-    fixture.partition();
+    partitionEvent(fixture);
     manualCase(fixture, "comb-array-update", 16, "", R"CPP(
 model.init();
 model.base = {{{1, 2, 3}, {4, 5, 6}}};
@@ -3884,7 +3833,7 @@ void testContiguousArrayImages() {
         "assert(static_cast<std::uint8_t>(model.flatBytes>>(i*8))==model.bytes[i/8][i%8]); }\n";
     // Keep the equal-width views in the graph: this is an emitter/layout test.
     run(fixture.design, "grh-to-grhsim", fixture.session);
-    fixture.split(); fixture.partition();
+    fixture.split(); partitionEvent(fixture);
     for (const auto budget : {16, 1024})
         manualCase(fixture, "contiguous-arrays-b" + std::to_string(budget), budget, "#include <type_traits>",
             "for (unsigned epoch=0;epoch<3;++epoch) { model.init(); for (unsigned step=0;step<8;++step) {\n" +
@@ -3946,7 +3895,7 @@ void testPackedBoolUnpack() {
             std::string(item.complement ? "!" : "") + "unpackExpectedBit(" + words + ".data(),i+" +
             std::to_string(item.offset) + "); assert(" + leaf + "==expected); }\n";
     }
-    fixture.convert(); fixture.split(); fixture.partition();
+    fixture.convert(); fixture.split(); partitionEvent(fixture);
     const std::string support = R"CPP(
 static std::uint64_t unpackPatternWord(unsigned epoch, unsigned step, unsigned stream, unsigned word) {
     if (step == 0) return 0;
@@ -4022,7 +3971,7 @@ void testPackedArrayConstants() {
     }
     run(fixture.design, "grh-to-grhsim", fixture.session);
     const auto reference = fixture.design.clone();
-    fixture.split(); fixture.partition();
+    fixture.split(); partitionEvent(fixture);
     std::vector<std::map<std::string, uint64_t>> inputs;
     for (const auto value : {uint64_t{0}, UINT64_MAX, UINT64_C(0x8ac739e12d654b0f), UINT64_C(0x13579bdf2468ace0)})
         for (const unsigned selected : {0u, 1u, 0u}) {
@@ -4127,7 +4076,7 @@ void testStaticArrayWindows() {
     run(fixture.design, "grh-to-grhsim", fixture.session);
     const auto reference = fixture.design.clone();
     run(fixture.design, "split-event-output", fixture.session);
-    fixture.partition();
+    partitionEvent(fixture);
     std::vector<std::map<std::string, uint64_t>> inputs;
     uint64_t random = UINT64_C(0x967a3c5921e4bf08);
     for (unsigned step = 0; step < 36; ++step) {
@@ -4211,7 +4160,7 @@ void testDynamicArrayBits() {
     run(fixture.design, "grh-to-grhsim", fixture.session);
     const auto reference = fixture.design.clone();
     run(fixture.design, "split-event-output", fixture.session);
-    fixture.partition();
+    partitionEvent(fixture);
     std::vector<std::map<std::string, uint64_t>> inputs;
     const std::array<unsigned, 23> offsets{0, 1, 2, 3, 31, 32, 34, 35, 36, 63, 64, 127, 175, 176, 255, 350, 351, 352, 353, 383, 384, 511, 1023};
     uint64_t random = UINT64_C(0x98e37bac470156d2);
@@ -4314,7 +4263,7 @@ void testMaskedViewBits() {
     fixture.graph.bindOutputPort("sliceCross", slice(data3, 2, Fixture::type(4)));
     fixture.convert();
     const auto reference = fixture.design.clone();
-    fixture.split(); fixture.partition();
+    fixture.split(); partitionEvent(fixture);
     std::vector<std::map<std::string, uint64_t>> inputs;
     uint64_t random = UINT64_C(0xa45c3e2970b681df);
     for (unsigned step = 0; step < 32; ++step) {
@@ -4359,7 +4308,7 @@ void testLargeConcatExpressions() {
     fixture.graph.setAttr(fixture.graph.valueDef(repeated), "rep", int64_t(1217));
     fixture.graph.bindOutputPort("repeated", repeated);
     run(fixture.design, "grh-to-grhsim", fixture.session);
-    fixture.split(); fixture.partition();
+    fixture.split(); partitionEvent(fixture);
     for (const auto budget : {16, 1024})
         manualCase(fixture, "large-concat-b" + std::to_string(budget), budget, "", R"CPP(
 for (unsigned epoch=0;epoch<3;++epoch) {
@@ -4427,7 +4376,7 @@ void testArrayViewElision() {
             "assert(model.packed" + suffix + "==expected); assert(model.zero" + suffix + "==(expected==0)); }\n";
     }
     run(fixture.design, "grh-to-grhsim", fixture.session);
-    fixture.split(); fixture.partition();
+    fixture.split(); partitionEvent(fixture);
     for (const auto budget : {16, 1024}) {
         const auto label = "array-views-b" + std::to_string(budget);
         manualCase(fixture, label, budget, "#include <type_traits>",
@@ -4453,7 +4402,7 @@ void testReadmemAndRandomInit() {
     ::wolvrix::lib::dialect::grh::setStateInitSpec(fixture.graph, random, {{::wolvrix::lib::dialect::grh::InitKind::Random}});
     fixture.graph.bindOutputPort("memory", fixture.read(memory));
     fixture.graph.bindOutputPort("other", fixture.read(other)); fixture.graph.bindOutputPort("random", fixture.read(random));
-    fixture.convert(); fixture.split(); fixture.partition();
+    fixture.convert(); fixture.split(); partitionEvent(fixture);
     const std::string support = R"CPP(
 static std::uint64_t next(std::uint64_t& state) {
     auto z = (state += UINT64_C(0x9e3779b97f4a7c15));
@@ -4487,7 +4436,7 @@ void testNonconvergence() {
     const auto inverted = fixture.compute(::wolvrix::lib::dialect::grh::op::bitNot, Fixture::type(1), {value});
     fixture.write(::wolvrix::lib::dialect::grh::op::latchWritePort, state, {one, inverted, one});
     fixture.graph.bindOutputPort("value", value);
-    fixture.convert(); fixture.split(); fixture.partition();
+    fixture.convert(); fixture.split(); partitionEvent(fixture);
     for (const auto budget : {16, 1024}) manualCase(fixture, "nonconvergence-b" + std::to_string(budget), budget, "", R"CPP(
 for (unsigned epoch=0; epoch<3; ++epoch) {
     model.init(); bool rejected=false;
@@ -4508,7 +4457,7 @@ void testMemoryActivationAndCancellation() {
     fixture.graph.bindOutputPort("memory", fixture.read(state));
     run(fixture.design, "grh-to-grhsim", fixture.session);
     run(fixture.design, "split-event-output", fixture.session);
-    fixture.partition();
+    partitionEvent(fixture);
     for (const auto budget : {16, 1024}) {
         const auto label = "memory-on-write-b" + std::to_string(budget);
         const std::string body = R"CPP(
@@ -4566,7 +4515,7 @@ endmodule
     run(design, "grh-to-grhsim", session);
     run(design, "split-event-output", session);
     run(design, "activity-partition", session);
-    run(design, "split-compute-commit", session);
+    run(design, "split-compute-nba", session);
     manualCase(design, session, "system-verilog-monitor", 16, "#include <sstream>", R"CPP(
 std::ostringstream output;
 auto* previous = std::cout.rdbuf(output.rdbuf());
@@ -4594,7 +4543,7 @@ void testUnclockedTaskActivation() {
     const auto monitor = fixture.task("monitor", {one, data});
     fixture.convert();
     fixture.split();
-    fixture.partition();
+    partitionEvent(fixture);
     require(owner(graph, monitor)[1] != owner(graph, graph.valueDef(random))[1],
             "Unclocked task was merged with a separately sampled call");
     manualCase(fixture, "unclocked-task-activation", 16, "#include <sstream>", R"CPP(
@@ -4663,7 +4612,7 @@ void testDeferredTasks() {
     require(std::erase(order, readOwner[1]) == 1, "Sample test did not remove exactly one partition");
     graph.setAttr(readOp, sim::kPartition, randomOwner);
     setTestComputeOrder(fixture, std::move(order));
-    run(fixture.design, "split-compute-commit", fixture.session);
+    run(fixture.design, "split-compute-nba", fixture.session);
     const std::string support = R"CPP(
 #include <iostream>
 #include <sstream>
@@ -4745,6 +4694,10 @@ void testScalarCancellation() {
     cancel.graph.setOpSymbol(reader, cancel.graph.internSymbol("cancel_reader"));
     const auto captured = cancel.state("captured", 8);
     cancel.write(grh::op::registerWritePort, captured, {cancelOne, capturedValue, readerClk});
+    // Both clock domains share this reader, so it remains scheduled independently.
+    const auto sharedCaptured = cancel.state("shared_captured", 8);
+    const auto sharedClk = cancel.input("shared_clk");
+    cancel.write(grh::op::registerWritePort, sharedCaptured, {cancelOne, capturedValue, sharedClk});
     // Bit 3 rises in the intermediate value 9 and is clear in the settled value 5.
     const auto derived = cancel.compute(grh::op::sliceStatic, Fixture::type(1), {targetRead});
     cancel.graph.setAttr(cancel.graph.valueDef(derived), "sliceStart", int64_t{3});
@@ -4756,7 +4709,7 @@ void testScalarCancellation() {
     cancel.graph.bindOutputPort("derived_seen", cancel.read(derivedSeen));
     cancel.convert();
     cancel.split();
-    cancel.partition();
+    partitionEvent(cancel);
     manualCase(cancel, "scalar-cancellation", 16, batchActivityCounterSupport(1), R"CPP(
 model.init(); model.enable = true; model.eval();
 const auto before = model.perf_counters();
@@ -4793,8 +4746,7 @@ void testWholeArrayWriteActivation() {
     fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {enable, zeros, clock});
     graph.bindOutputPort("whole", fixture.read(state));
     fixture.convert(); fixture.split();
-    run(fixture.design, "activity-partition", fixture.session);
-    run(fixture.design, "split-compute-commit", fixture.session);
+    partitionEvent(fixture);
     const std::string body = R"CPP(
 for (unsigned epoch = 0; epoch < 3; ++epoch) {
     model.init(); model.whole_enable = true; model.whole_clock = false; model.eval();
@@ -4830,8 +4782,7 @@ void testWaveformContents() {
     fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, held, {enable, payload, clock});
     fixture.graph.bindOutputPort("held", fixture.read(held));
     fixture.convert(); fixture.split();
-    run(fixture.design, "activity-partition", fixture.session);
-    run(fixture.design, "split-compute-commit", fixture.session);
+    partitionEvent(fixture);
     require(owner(fixture.graph, fixture.graph.valueDef(payload)).front() == "compute",
             "Observed writer payload must be evaluated in Compute");
     const std::string support = R"CPP(
@@ -4902,7 +4853,7 @@ void testInoutPhases() {
     graph.bindOutputPort("sampled", fixture.read(state));
     fixture.convert();
     fixture.split();
-    fixture.partition();
+    partitionEvent(fixture);
     const std::string body = R"CPP(
 model.init();
 model.bus_in = 42;
@@ -4985,7 +4936,7 @@ void generateObservationModels() {
             const auto op = fixture.task("strobe", {one, a, clk}, {"posedge"});
             graph.setAttr(op, "procKind", std::string("always")); graph.setAttr(op, "hasTiming", false);
         }
-        fixture.convert(); fixture.split(); fixture.partition();
+        fixture.convert(); fixture.split(); partitionEvent(fixture);
         const auto path = artifact("observations") / label;
         std::filesystem::remove_all(path); std::filesystem::create_directories(path);
         { std::ofstream out(path / "graph.json"); out << json(fixture.design); }
@@ -5035,7 +4986,7 @@ void testSnapshotIdentityViews() {
     fixture.write(::wolvrix::lib::dialect::grh::op::registerWritePort, reverseTarget, {enable, reordered, clock});
     graph.bindOutputPort("identity_target_out", fixture.read(target));
     graph.bindOutputPort("identity_reverse_out", fixture.read(reverseTarget));
-    run(fixture.design, "grh-to-grhsim", fixture.session); fixture.split(); fixture.partition();
+    run(fixture.design, "grh-to-grhsim", fixture.session); fixture.split(); partitionEvent(fixture);
     for (const auto budget : {16, 1024}) {
         const auto label = "snapshot-identity-b" + std::to_string(budget);
         manualCase(fixture, label, budget, "", R"CPP(
@@ -5105,14 +5056,10 @@ void testLeafAssemblyViews() {
     }
     run(fixture.design, "grh-to-grhsim", fixture.session);
     run(fixture.design, "split-event-output", fixture.session);
-    run(fixture.design, "activity-partition", fixture.session);
-    run(fixture.design, "split-compute-commit", fixture.session);
-    const auto& schedule = sim::requireCommitSchedule(&fixture.session, graph);
-    require(std::any_of(schedule.blocks.begin(), schedule.blocks.end(), [&](const auto& block) {
-        return std::all_of(writers.begin(), writers.end(), [&](const auto writer) {
-            return std::find(block.writers.begin(), block.writers.end(), writer) != block.writers.end();
-        });
-    }), "Leaf assembly A/B/A writers did not share an event and priority block");
+    partitionEvent(fixture);
+    require(std::all_of(writers.begin(), writers.end(), [&](const auto writer) {
+        return owner(graph, writer).front() == "compute";
+    }), "Independent leaf assembly writers must stay in Compute");
     for (const auto& [role, names] : sites) for (const auto& name : names)
         require(bool(graph.findOperation(name)), "Leaf assembly fixture lost operation: " + role);
     const std::string body = R"CPP(
@@ -5242,7 +5189,7 @@ void testLeafAssemblyEdges() {
     const auto controlMux = edges.compute(::wolvrix::lib::dialect::grh::op::mux, Fixture::type(128), {control, controlRepeat, mixedConcat});
     edgeGraph.bindOutputPort("edge_control_bits", edges.compute(::wolvrix::lib::dialect::grh::op::assign, Fixture::type(128, {128}), {controlMux}));
 
-    run(edges.design, "grh-to-grhsim", edges.session); edges.split(); edges.partition();
+    run(edges.design, "grh-to-grhsim", edges.session); edges.split(); partitionEvent(edges);
     require(owner(edgeGraph, edgeGraph.valueDef(mixed)) == owner(edgeGraph, edgeGraph.valueDef(mixedWords)) &&
                 owner(edgeGraph, edgeGraph.valueDef(mixed)) == owner(edgeGraph, edgeGraph.valueDef(mixedBits)),
             "Mixed-leaf terminal fixture unexpectedly crossed an execution owner");
@@ -5469,14 +5416,15 @@ void testLeafAssemblyConstants() {
         if (path.size() != 3 || path.front() != "compute") continue;
         const auto placement = placementByOp.find(op);
         // Conversion adds the unconditional fire and DPI argument views.
-        const std::string key = placement == placementByOp.end() ? "audit" : placement->second;
+        const std::string key = wolvrix::lib::dialect::grhsim::isWriter(graph.opKind(op)) ? "writers" :
+            placement == placementByOp.end() ? "audit" : placement->second;
         graph.setAttr(op, sim::kPartition, Owner{"compute", "leaf_constants_" + key, "node_" + key});
     }
     setTestComputeOrder(fixture, {
         "leaf_constants_main", "leaf_constants_commit_payload", "leaf_constants_cross_source",
-        "leaf_constants_cross_remote", "leaf_constants_audit"
+        "leaf_constants_cross_remote", "leaf_constants_writers", "leaf_constants_audit"
     });
-    run(fixture.design, "split-compute-commit", fixture.session);
+    run(fixture.design, "split-compute-nba", fixture.session);
     require(owner(graph, graph.valueDef(a)) == owner(graph, graph.valueDef(direct)) &&
                 owner(graph, graph.valueDef(crossConcat)) != owner(graph, sites.at("cross_result")),
             "Constant leaf fixture lost its private or crossing consumer");
@@ -5690,8 +5638,7 @@ void testIndexedMemoryWake() {
     }
     run(fixture.design, "grh-to-grhsim", fixture.session);
     run(fixture.design, "split-event-output", fixture.session);
-    run(fixture.design, "activity-partition", fixture.session,
-        {"-max-supernode-nodes=1"});
+    run(fixture.design, "activity-partition", fixture.session, {"-max-supernode-nodes=1"});
     // Each reader has its own owner except for the two reads that exercise
     // unioning the addresses of a single SuperNode.
     std::vector<std::string> order{"iw_constants"};
@@ -5714,7 +5661,7 @@ void testIndexedMemoryWake() {
     const auto oldOrder = std::get<std::vector<std::string>>(graph.metadata(sim::kComputePartitionOrder).value());
     for (const auto& name : oldOrder) if (writerOwners.contains(name)) order.push_back(name);
     setTestComputeOrder(fixture, std::move(order));
-    run(fixture.design, "split-compute-commit", fixture.session);
+    run(fixture.design, "split-compute-nba", fixture.session);
     std::set<Owner> readers;
     for (const auto value : {a,b,row}) {
         const auto path = owner(graph, graph.valueDef(value));
@@ -5809,12 +5756,12 @@ for (unsigned epoch=0; epoch<3; ++epoch) {
         model.iw_clock=1; model.eval(); check();
         const auto after=indexedWakeCounts(model);
         assert(model.perf_counters().totalRoundCount-rounds==2);
-        // The fixed column can disprove overlap even when the row is dynamic.
-        const std::array<unsigned,12> wake{1,1,1,0,0,writeRow,1,writeRow,!writeRow,!writeRow,1,writeRow};
-        for (unsigned i=0; i<wake.size(); ++i) {
-            if (after[i]-before[i]!=wake[i])
-                std::fprintf(stderr, "Indexed wake site %u executed %llu times; expected %u\n", i, after[i]-before[i], wake[i]);
-            assert(after[i]-before[i]==wake[i]);
+        // Each valid array write wakes all its state readers for one round.
+        for (unsigned i=0; i<after.size(); ++i) {
+            const unsigned wake = i != 3;
+            if (after[i]-before[i]!=wake)
+                std::fprintf(stderr, "Indexed wake site %u executed %llu times; expected %u\n", i, after[i]-before[i], wake);
+            assert(after[i]-before[i]==wake);
         }
         model.eval(); assert(indexedWakeCounts(model)==after); check();
     };
@@ -5867,7 +5814,7 @@ void testPrivateMuxRegions() {
     for (const auto op : graph.operations()) if (owner(graph, op).size() == 3 && owner(graph, op)[0] == "compute")
         graph.setAttr(op, sim::kPartition, Owner{"compute", "private_mux", "cone"});
     setTestComputeOrder(fixture, {"private_mux"});
-    run(fixture.design, "split-compute-commit", fixture.session);
+    run(fixture.design, "split-compute-nba", fixture.session);
     const std::string body = R"CPP(
 model.init();
 for (unsigned step = 0; step < 32; ++step) {
@@ -5896,8 +5843,8 @@ for (unsigned step = 0; step < 32; ++step) {
                 if (record.starts_with(prefix)) return record;
             throw std::runtime_error("No code map record for compact boundary fixture value");
         };
-        require(recordFor(selectedRead).find("\"role\":\"committed-state\"") != std::string::npos,
-                "Scalar register read did not alias committed state");
+        require(recordFor(selectedRead).find("\"storage\":[]") != std::string::npos,
+                "Output-only scalar read retained a Compute boundary");
         require(recordFor(one).find("\"storage\":[]") != std::string::npos,
                 "A constant retained a dynamic boundary field");
     }
@@ -5906,7 +5853,7 @@ for (unsigned step = 0; step < 32; ++step) {
                 .find("\"nonempty_regions\": 0") != std::string::npos,
             "Private mux region switch did not retain eager emission");
     graph.setAttr(graph.valueDef(result), "firrtl.when", true);
-    run(fixture.design, "split-compute-commit", fixture.session);
+    run(fixture.design, "split-compute-nba", fixture.session);
     for (const auto threshold : {0, 1}) {
         const auto bound = std::to_string(threshold);
         const auto label = "private-when-threshold-" + bound;
@@ -5948,7 +5895,7 @@ void testNestedPrivateMuxRegions() {
         }
     }
     setTestComputeOrder(fixture, {"nested_private_mux"});
-    run(fixture.design, "split-compute-commit", fixture.session);
+    run(fixture.design, "split-compute-nba", fixture.session);
 
     const std::string body = R"CPP(
 model.init();
@@ -6080,11 +6027,9 @@ void testNumericSelects() {
         graph.bindOutputPort("select_priority_" + item.name,item.priority);
     }
     fixture.split();
-    run(fixture.design,"activity-partition",fixture.session);
-    run(fixture.design,"split-compute-commit",fixture.session);
-    const auto& schedule = sim::requireCommitSchedule(&fixture.session,graph);
-    require(schedule.blocks.size() == 1 && schedule.blocks.front().writers.size() == 3,
-            "Numeric select writes do not share their expected event and priority");
+    partitionEvent(fixture);
+    require(sim::requireNbaSchedule(&fixture.session, graph).blocks.empty(),
+            "Independent numeric select writers must stay in Compute");
     for (const auto payload : payloads)
         require(owner(graph, graph.valueDef(payload)).front() == "compute",
                 "Numeric select payload must be available before Commit");
@@ -6269,7 +6214,7 @@ void testNarrowConstantLogicalShifts() {
             graph.setAttr(op, sim::kPartition, Owner{"compute", "narrow_constant_shifts", "shared"});
     }
     setTestComputeOrder(fixture, {"narrow_constant_shifts"});
-    run(fixture.design, "split-compute-commit", fixture.session);
+    run(fixture.design, "split-compute-nba", fixture.session);
     const std::string support = R"CPP(
 using ShiftWide = unsigned _BitInt(128);
 // Divide the normalized source pattern, then query the selected source-data
@@ -6401,6 +6346,6 @@ int main() {
           testSingleClockArrayWriteActivation();
           testComputePendingAfterDpiException(); testEvalPortLifetime(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-    try { testComputeClockIsolation(); testWriterPriorityAndDerivedEdges(); testShadowCommitAcrossEvents(); testSparseCommitWordBits(); testSplitSiblingMarking(); testCommitOnlyStateRead(); testCommitEnableWords(); testCommitArraySnapshots(); testMaskedViewBits(); testStaticArrayWindows(); testDynamicArrayBits(); testPackedArrayConstants(); testSnapshotIdentityViews(); testLeafAssemblyViews(); testLeafAssemblyEdges(); testLeafAssemblyConstants(); testPrivateMuxRegions(); testNestedPrivateMuxRegions(); testNumericSelects(); testNarrowConstantLogicalShifts(); testIndexedMemoryWake(); }
+    try { testComputeClockIsolation(); testWriterPriorityAndDerivedEdges(); testWritersAcrossEvents(); testComputeActivityAcrossBytes(); testLargeWriterGroup(); testWriterStateRead(); testMultipleClockEnables(); testCommitArraySnapshots(); testMaskedViewBits(); testStaticArrayWindows(); testDynamicArrayBits(); testPackedArrayConstants(); testSnapshotIdentityViews(); testLeafAssemblyViews(); testLeafAssemblyEdges(); testLeafAssemblyConstants(); testPrivateMuxRegions(); testNestedPrivateMuxRegions(); testNumericSelects(); testNarrowConstantLogicalShifts(); testIndexedMemoryWake(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

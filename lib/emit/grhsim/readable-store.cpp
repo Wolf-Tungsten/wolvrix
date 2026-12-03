@@ -5,7 +5,7 @@
 #include "dialect/grh/ops.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grhsim/ops.hpp"
-#include "transform/grhsim/commit-schedule.hpp"
+#include "transform/grhsim/nba-schedule.hpp"
 #include "transform/grhsim/validation.hpp"
 
 #include <algorithm>
@@ -195,11 +195,11 @@ GrhsimReadableStore::GrhsimReadableStore(core::StoreDiagnostics* diagnostics,
 
 void GrhsimReadableStore::writePrelude(std::ostream& out) {
     out << "five-phase-model:\n";
-    out << "  Input: sample public inputs once per eval and activate their readers on change.\n";
-    out << "  Repeat Event, Compute and Commit while Commit requests another round.\n";
-    out << "    Event: sample event cones and publish round edge pulses.\n";
-    out << "    Compute: execute active supernodes and publish boundary values.\n";
-    out << "    Commit: execute write blocks in priority order and activate their readers.\n";
+    out << "  Input: sample public inputs and activate changed readers once per eval.\n";
+    out << "  Repeat Event, Compute and NBA while a state changes or an array is written.\n";
+    out << "    Event: sample event cones and compute this round's event gates.\n";
+    out << "    Compute: run active supernodes, apply in-place writes and publish boundary values.\n";
+    out << "    NBA: apply deferred writes in priority order.\n";
     out << "  Output: publish final port values and run deferred system tasks.\n\n";
 }
 
@@ -247,33 +247,52 @@ std::string GrhsimReadableStore::operandRole(const core::Graph& graph, core::Ope
 }
 
 void GrhsimReadableStore::writeSchedule(std::ostream& out, const core::Graph& graph) const {
-    out << "  commit-schedule:\n";
-    const sim::CommitSchedule* schedule;
-    try {
-        schedule = &sim::requireCommitSchedule(session_, graph);
-    } catch (const std::exception& error) {
-        out << "    status: unavailable ("; writeQuoted(out, error.what()); out << ")\n";
-        return;
-    }
-    for (std::size_t i = 0; i < schedule->blocks.size(); ++i) {
-        const auto& block = schedule->blocks[i];
-        out << "    block[" << i << "] priority=" << block.priority << " event=";
-        if (block.levelSensitive) out << "level-sensitive";
-        else if (block.edges.empty()) out << "never";
+    const auto writeGate = [&](bool unconditional, std::span<const core::ValueId> edges) {
+        if (unconditional) out << "level-sensitive";
+        else if (edges.empty()) out << "never";
         else {
             out << '[';
-            for (std::size_t edge = 0; edge < block.edges.size(); ++edge) {
+            for (std::size_t edge = 0; edge < edges.size(); ++edge) {
                 if (edge) out << ", ";
-                writeValueRef(out, graph, block.edges[edge]);
+                writeValueRef(out, graph, edges[edge]);
             }
             out << ']';
         }
-        out << '\n';
-        for (const auto writer : block.writers) {
-            out << "      writer "; writeOpRef(out, graph, writer);
-            out << " target="; writeOpRef(out, graph, dialect::grhsim::writerTarget(graph, writer));
+    };
+    const auto writeBlocks = [&](std::span<const sim::NbaBlock> blocks) {
+        for (std::size_t i = 0; i < blocks.size(); ++i) {
+            const auto& block = blocks[i];
+            out << "    block[" << i << "] priority=" << block.priority << " event=";
+            writeGate(block.levelSensitive, block.edges);
+            out << '\n';
+            for (const auto writer : block.writers) {
+                out << "      writer "; writeOpRef(out, graph, writer);
+                out << " target="; writeOpRef(out, graph, dialect::grhsim::writerTarget(graph, writer));
+                out << '\n';
+            }
+        }
+    };
+    out << "  nba-schedule:\n";
+    try {
+        const auto& schedule = sim::requireNbaSchedule(session_, graph);
+        for (std::size_t i = 0; i < schedule.compute.size(); ++i) {
+            const auto& node = schedule.compute[i];
+            out << "    compute[" << i << "] owner=";
+            writeQuoted(out, node.owner);
+            switch (node.kind) {
+            case sim::ComputeKind::Combination: out << " kind=combination"; break;
+            case sim::ComputeKind::Write: out << " kind=write"; break;
+            case sim::ComputeKind::Call: out << " kind=call"; break;
+            }
+            if (node.gate) {
+                out << " event=";
+                writeGate(node.gate->unconditional, node.gate->edges);
+            }
             out << '\n';
         }
+        writeBlocks(schedule.blocks);
+    } catch (const std::exception& error) {
+        out << "    status: unavailable ("; writeQuoted(out, error.what()); out << ")\n";
     }
 }
 

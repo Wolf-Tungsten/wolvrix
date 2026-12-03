@@ -134,17 +134,17 @@ The split/partition passes assign string-vector `grhsim.partition` owner paths:
 | --- | --- |
 | `converted` | none |
 | `event-output-split` | `[compute]`, `[event]`, `[output]` |
-| `activity-partitioned` | Compute ops and state writers gain `[compute,supernodeKey,nodeKey]`. The graph records the ordered SuperNode DAG. |
-| `commit-partitioned` | Writer paths become `[commit,supernodeKey,nodeKey]`. Cloned constants use the same path. `split-compute-commit` publishes ordered blocks and shadow membership in the transformation session. |
+| `activity-partitioned` | Compute ops gain `[compute,supernodeKey,nodeKey]`. Writers with interleaved event gates move to `[nba]`. The graph records the ordered supernode DAG and its event gates. |
+| `nba-partitioned` | Writers selected to break read/write cycles move to `[nba]` with their constant operands. `split-compute-nba` publishes the final Compute order and NBA blocks in the session. |
 
 Event and Output each form a single owner. Design state declarations and DPI
 imports remain shared. Every executable op belongs to one owner. Event provides
-edge pulses, Compute provides ordinary values and held samples, and Commit
-consumes its pre-commit operands. Output executes delayed effects using the
+edge pulses, Compute provides ordinary values and held samples, and NBA
+consumes operands published by Compute. Output executes delayed effects using the
 final Compute values. Same-phase dependency graphs include effect-order arcs
 and must be acyclic.
 
 Store/load preserves string owner paths, types and graph attributes. The
-resolved operation IDs in a Commit schedule belong to the current graph
-instance and revision. Run `split-compute-commit` after loading a completed
+resolved operation IDs in an NBA schedule belong to the current graph
+instance and revision. Run `split-compute-nba` after loading a completed
 checkpoint to get a schedule for that instance.

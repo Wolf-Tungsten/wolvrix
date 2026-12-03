@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
             const std::string capacity = "-max-supernode-nodes=" + std::string(argv[4]);
             const std::string trace = "-merge-trace=" + std::string(argv[3]) + ".merge.tsv";
             execute("activity-partition", {capacity, trace});
-            execute("split-compute-commit");
+            execute("split-compute-nba");
             // Save the actual schedule/IR checkpoint for review and CPU reemit.
             const auto final = wolvrix::lib::core::StoreJson{}.storeToString(design);
             if (!final) throw std::invalid_argument("partition checkpoint store failed");

@@ -27,24 +27,16 @@ namespace wolvrix::app::pybind
         int traceUnderscore = 0;
         int executionCounters = 0;
         unsigned long long maxOutputFileBytes = 4ULL * 1024 * 1024 * 1024;
-        int shadowCommit = 1, inlineSupernodes = 0, branchlessPublications = 1;
+        int inlineSupernodes = 0, branchlessPublications = 1;
         int privateMuxRegions = Emitter::defaultPrivateMuxRegions, compactBoundaries = 1;
         int privateMuxThreshold = Emitter::defaultPrivateMuxThreshold;
         int inspectionArtifacts = 1;
-        int splitSiblingMarking = 0;
-        int hoistCommitWordEnable = 0;
-        int groupCommitEvents = 0;
-        const char *sparseCommitWords = "";
         const char *sparseComputeBytes = "";
         int guardComputeBatches = 0;
-        int unrollSiblingMarking = 0;
-        int preciseScalarShadows = 0;
-        int restoreConsumedSiblingBit = 0;
         int guardWriteArguments = 0;
         int nestedPrivateMuxRegions = 0;
         unsigned long long inlineComputeSegmentBytes = 0;
         int guardInlineComputeWords = 0;
-        int commitDirtyHints = 0;
         int denseNextArrays = 0;
         int sparseNextCommit = 0;
         int compactSupernodeExpressions = 0;
@@ -56,27 +48,24 @@ namespace wolvrix::app::pybind
         int computeInlineMaxLines = -1;
         static const char *kwlist[] = {"session", "design", "output", "top", "max_function_lines", "max_tu_bytes",
                                       "max_round", "waveform", "trace_underscore_values", "execution_counters",
-                                      "max_output_file_bytes", "shadow_commit", "inline_supernodes", "branchless_publications",
+                                      "max_output_file_bytes", "inline_supernodes", "branchless_publications",
                                       "private_mux_regions", "compact_boundaries", "private_mux_threshold",
-                                      "inspection_artifacts", "split_sibling_marking", "sparse_commit_words",
-                                      "hoist_commit_word_enable", "sparse_compute_bytes", "group_commit_events",
-                                      "guard_compute_batches", "unroll_sibling_marking", "precise_scalar_shadows",
-                                      "restore_consumed_sibling_bit", "guard_write_arguments",
+                                      "inspection_artifacts", "sparse_compute_bytes",
+                                      "guard_compute_batches", "guard_write_arguments",
                                       "inline_compute_segment_bytes", "nested_private_mux_regions",
-                                      "guard_inline_compute_words", "commit_dirty_hints", "dense_next_arrays",
+                                      "guard_inline_compute_words", "dense_next_arrays",
                                       "sparse_next_commit", "compact_supernode_expressions",
                                       "compact_next_arrays", "compact_compute_dispatch", "group_scalar_next",
                                       "small_next_array_bytes", "bitmap_next_array_rows",
                                       "compute_inline_max_lines", nullptr};
-        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|OKKKpppKpppppippspsppppppKpppppppppKpi", const_cast<char **>(kwlist),
+        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|OKKKpppKppppipsppKppppppppKpi", const_cast<char **>(kwlist),
                 &sessionObj, &designKey, &output, &topObj, &maxFunctionLines, &maxTuBytes, &maxRound,
                 &waveform, &traceUnderscore, &executionCounters, &maxOutputFileBytes,
-                &shadowCommit, &inlineSupernodes, &branchlessPublications, &privateMuxRegions, &compactBoundaries,
-                &privateMuxThreshold, &inspectionArtifacts, &splitSiblingMarking, &sparseCommitWords,
-                &hoistCommitWordEnable, &sparseComputeBytes, &groupCommitEvents, &guardComputeBatches,
-                &unrollSiblingMarking, &preciseScalarShadows, &restoreConsumedSiblingBit, &guardWriteArguments,
+                &inlineSupernodes, &branchlessPublications, &privateMuxRegions, &compactBoundaries,
+                &privateMuxThreshold, &inspectionArtifacts, &sparseComputeBytes,
+                &guardComputeBatches, &guardWriteArguments,
                 &inlineComputeSegmentBytes, &nestedPrivateMuxRegions, &guardInlineComputeWords,
-                &commitDirtyHints, &denseNextArrays, &sparseNextCommit, &compactSupernodeExpressions,
+                &denseNextArrays, &sparseNextCommit, &compactSupernodeExpressions,
                 &compactNextArrays, &compactComputeDispatch, &groupScalarNext,
                 &smallNextArrayBytes, &bitmapNextArrayRows, &computeInlineMaxLines)) return nullptr;
         if (!maxOutputFileBytes) { PyErr_SetString(PyExc_ValueError, "max_output_file_bytes must be positive"); return nullptr; }
@@ -97,7 +86,6 @@ namespace wolvrix::app::pybind
         options.attributes = {{"max-function-lines", std::to_string(maxFunctionLines)},
                               {"max-tu-bytes", std::to_string(maxTuBytes)}, {"max-round", std::to_string(maxRound)},
                               {"waveform", waveform ? "declared-symbols" : "none"},
-                              {"shadow-commit", shadowCommit ? "on" : "off"},
                               {"inline-supernodes", inlineSupernodes ? "on" : "off"},
                               {"branchless-publications", branchlessPublications ? "on" : "off"},
                               {"private-mux-regions", privateMuxRegions ? "on" : "off"},
@@ -105,19 +93,11 @@ namespace wolvrix::app::pybind
                               {"inspection-artifacts", inspectionArtifacts ? "on" : "off"},
                               {"private-mux-threshold", std::to_string(privateMuxThreshold)}};
         if (executionCounters) options.attributes["execution-counters"] = "on";
-        if (splitSiblingMarking) options.attributes["split-sibling-marking"] = "on";
-        if (*sparseCommitWords) options.attributes["sparse-commit-words"] = sparseCommitWords;
-        if (hoistCommitWordEnable) options.attributes["hoist-commit-word-enable"] = "on";
         if (*sparseComputeBytes) options.attributes["sparse-compute-bytes"] = sparseComputeBytes;
-        if (groupCommitEvents) options.attributes["group-commit-events"] = "on";
         if (guardComputeBatches) options.attributes["guard-compute-batches"] = "on";
-        if (unrollSiblingMarking) options.attributes["unroll-sibling-marking"] = "on";
-        if (preciseScalarShadows) options.attributes["precise-scalar-shadows"] = "on";
-        if (restoreConsumedSiblingBit) options.attributes["restore-consumed-sibling-bit"] = "on";
         if (guardWriteArguments) options.attributes["guard-write-arguments"] = "on";
         if (nestedPrivateMuxRegions) options.attributes["nested-private-mux-regions"] = "on";
         if (guardInlineComputeWords) options.attributes["guard-inline-compute-words"] = "on";
-        if (commitDirtyHints) options.attributes["commit-dirty-hints"] = "on";
         if (denseNextArrays) options.attributes["dense-next-arrays"] = "on";
         if (sparseNextCommit) options.attributes["sparse-next-commit"] = "on";
         if (compactSupernodeExpressions) options.attributes["compact-supernode-expressions"] = "on";

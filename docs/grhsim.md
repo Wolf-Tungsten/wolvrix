@@ -19,8 +19,8 @@ GRH optimizations.
 | --- | --- |
 | `grh-to-grhsim` | Explicit edge detectors and same-named simulation writers and calls |
 | `split-event-output` | Event and Output dependency cones, with surviving Compute owners |
-| `activity-partition` | SemanticTree Nodes and state writer nodes in an ordered SuperNode DAG |
-| `split-compute-commit` | Design-state writes moved to shadows and grouped into prioritized blocks in the session's `CommitSchedule` |
+| `activity-partition` | SemanticTree Nodes and event-gated write and call supernodes |
+| `split-compute-nba` | Compute order with state reads before in-place writes and prioritized blocks for deferred writes in the session's `NbaSchedule` |
 | `emit_grhsim_cpu_st_cpp` | C++ sources, header, Makefile and manifest |
 
 See [GRHSIM transforms](transform/grhsim-transforms.md) for pass options.
@@ -28,31 +28,35 @@ See [GRHSIM transforms](transform/grhsim-transforms.md) for pass options.
 ## Python and checkpoints
 
 Simulation uses an ordinary design session key. Load a completed graph and
-rebuild its revision-local Commit schedule before emission.
+rebuild its revision-local NBA schedule before emission.
 
 ```python
 import wolvrix
 
 with wolvrix.Session() as session:
     session.read_json_file("ptmp/model.json", out_design="design.main")
-    session.run_pass("split-compute-commit", design="design.main", top="top")
+    session.run_pass("split-compute-nba", design="design.main", top="top")
     session.emit_grhsim_cpu_st_cpp(design="design.main", top=["top"],
                                   output="ptmp/model", max_function_lines=1024)
 ```
 
 Use `make reemit_grhsim` to resume earlier checkpoints and emit. JSON preserves
 ownership and the Activity partition order and edges. The session resolves
-current graph IDs.
+current graph IDs. Regenerate frozen legacy event models from the checkpoint
+after `split-event-output`.
 [Wolvrix IR JSON specification](grh/grh-json-spec.md)
 
 ## Execution and supported boundaries
 
-Each eval captures inputs once, iterates Event → Compute → Commit while
-Commit requests another round, then publishes Output once. Each clocked block
-consumes dirty shadows when one of its events fires. Every writer reads its
-pre-commit operands. A scalar change or valid array write activates state
-readers and dirties other shadows of the target. The next round sees the state
-after all priority blocks finish. Monitor reports and strobe
+Each eval captures inputs once, iterates Event → Compute → NBA while a state
+change or valid array write requests another round, then publishes Output
+once. A write or call supernode runs when its activity bit and event gate
+are both set. A closed gate preserves the activity bit. Compute reads the
+round-start state before applying in-place writes. NBA receives published
+operands and applies writes whose event gates interleave or whose read order
+would introduce a cycle. A state update activates its Compute readers and
+other in-place writer supernodes for the same state. An executed edge-driven
+call rearms its supernode for the next edge. Monitor reports and strobe
 requests use the converged boundary values in Output.
 [Emitter specification](emit/grhsim-cpu-st-cpp.md)
 

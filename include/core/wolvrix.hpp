@@ -1586,6 +1586,11 @@ public:
     bool eraseOp(OperationId op);
     bool eraseOp(OperationId op, std::span<const ValueId> replacementResults);
     bool eraseOpUnchecked(OperationId op);
+    // Between these calls, erased ops retain their SemanticTree memberships.
+    // Callers may inspect the physical graph, then must finish before reading
+    // reverse memberships or editing semantic operation ownership.
+    bool eraseOpDeferringSemanticRemoval(OperationId op, std::vector<OperationId>& pending);
+    void finishErasedOpSemanticRemoval(std::span<const OperationId> pending);
     bool eraseValue(ValueId value);
     bool eraseValueUnchecked(ValueId value);
     void setAttr(OperationId op, std::string_view key, AttributeValue value);
@@ -1674,6 +1679,7 @@ public:
 private:
     friend class Design;
     friend class Value;
+    bool eraseOpUncheckedImpl(OperationId op, std::vector<OperationId>* pending);
 
     GraphStore& mutableStore(bool affectsLocalCycles = true);
     GraphPayload::RecordId importSrcLoc(const Graph& source, GraphPayload::RecordId id,

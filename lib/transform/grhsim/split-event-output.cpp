@@ -187,13 +187,13 @@ core::PassResult SplitEventOutputPass::run() {
     core::PassResult result;
     Graph* graph = nullptr;
     try {
-        graph = &partitionGraph(design(), options_.top);
+        graph = &partitionGraph(design(), options_.top, session());
         const auto phase = simulationStage(*graph);
         if (phase != "converted" || isEventFreeModel(*graph))
             throw std::invalid_argument("Event/Output extraction requires a converted general-event model");
         assignPhaseOwners(*graph, true, result.changed);
         graph->setMetadata("grhsim.eventOutputSplit", true);
-        verifyPartitionResult(*graph);
+        verifyPartitionResult(*graph, session());
     } catch (const std::exception& exception) {
         if (graph && result.changed) markExecutionFailed(*graph, id());
         error(exception.what(), graph ? graph->symbol() : std::string{});

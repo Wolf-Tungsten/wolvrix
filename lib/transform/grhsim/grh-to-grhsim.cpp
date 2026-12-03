@@ -1,4 +1,5 @@
 #include "transform/grhsim/grh-to-grhsim.hpp"
+#include "partition-internal.hpp"
 #include "core/detail/rewrite_provenance.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
@@ -944,6 +945,9 @@ core::PassResult GrhToGrhsimPass::run()
         phase("symbol-materialization-start");
         graph->materializeInternalSymbols();
         phase("symbol-materialization-done");
+        // Adding previously missing, collision-free names preserves resolved
+        // writer targets and the other converted-graph validation results.
+        detail::rememberPartitionValidation(*graph, session(), false);
         logInfo("converted operations=" + std::to_string(conversions.size()) + " states=" + std::to_string(states.size()));
     }
     catch (const std::exception& exception)

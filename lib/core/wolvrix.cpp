@@ -6823,22 +6823,37 @@ namespace wolvrix::lib::core
 
     bool Graph::eraseOpUnchecked(OperationId op)
     {
+        return eraseOpUncheckedImpl(op, nullptr);
+    }
+
+    bool Graph::eraseOpDeferringSemanticRemoval(OperationId op, std::vector<OperationId>& pending)
+    {
+        return eraseOpUncheckedImpl(op, !semanticNodeObserver_ && !semanticExchangeObserver_ ? &pending : nullptr);
+    }
+
+    bool Graph::eraseOpUncheckedImpl(OperationId op, std::vector<OperationId>* pending)
+    {
         observeSemanticErase(op);
         GraphStore &builder = mutableStore();
         SymbolId declaredSymbol;
+        bool deferred = false;
         if (builder.opAlive(op))
         {
             const std::size_t opIdx = builder.opIndex(op);
             declaredSymbol = builder.operations_[opIdx].symbol;
             if (semanticExchangeObserver_)
                 semanticExchangeObserver_->operationRemovalPreparing(op, opSemanticIds(op));
+            if (pending && !opSemanticIds(op).empty()) {
+                pending->push_back(op);
+                deferred = true;
+            }
         }
         bool result = builder.eraseOpUnchecked(op);
         if (result)
         {
             if (semanticExchangeObserver_)
                 semanticExchangeObserver_->operationRemoved(op, opSemanticIds(op));
-            setOpSemanticIds(op, {});
+            if (!deferred) setOpSemanticIds(op, {});
             eraseSemanticBindings(op);
             if (declaredSymbol.valid() && isDeclaredSymbol(declaredSymbol))
             {
@@ -6848,6 +6863,34 @@ namespace wolvrix::lib::core
 
         }
         return result;
+    }
+
+    void Graph::finishErasedOpSemanticRemoval(std::span<const OperationId> pending)
+    {
+        if (pending.empty()) return;
+        auto& tree = *semanticTree_;
+        auto& operations = store_->operations_;
+        slang::flat_hash_map<SemanticId, std::size_t> largeNodes;
+        for (const auto operation : pending) {
+            for (const auto id : opSemanticIds(operation)) {
+                const auto count = tree.operations(id).size();
+                if (count >= 64) ++largeNodes[id];
+                else tree.removeOperation(id, {operation.index, operation.generation});
+            }
+        }
+        for (auto& [id, count] : largeNodes) {
+            if (count >= 8 && count >= tree.operations(id).size() / 8) {
+                tree.pruneErasedOperations(id, operations.alive_, count);
+                count = 0;
+            }
+        }
+        for (const auto operation : pending) {
+            for (const auto id : opSemanticIds(operation)) {
+                if (const auto entry = largeNodes.find(id); entry != largeNodes.end() && entry->second)
+                    tree.removeOperation(id, {operation.index, operation.generation});
+            }
+            operations.semantics_[store_->opIndex(operation)] = {};
+        }
     }
 
     bool Graph::eraseValue(ValueId value)

@@ -48,13 +48,21 @@ namespace {
         return true;
     }
 
-    Owner copyOwner(StringListView path)
-    {
-        Owner result;
-        result.reserve(path.size());
-        for (const auto component : path) result.emplace_back(component);
-        return result;
-    }
+    struct OwnerHash {
+        std::size_t operator()(StringListView path) const
+        {
+            std::size_t hash = 0;
+            for (const auto component : path) slang::hash_combine(hash, component);
+            return hash;
+        }
+    };
+
+    struct OwnerEqual {
+        bool operator()(StringListView left, StringListView right) const
+        {
+            return sameOwner(left, right);
+        }
+    };
 
     std::string partitionTopology(const Graph& graph, bool partitionedCompute, bool activityPartitioned)
     {
@@ -90,33 +98,41 @@ namespace {
             if (previous) edges.emplace_back(*previous, current);
             previous = current;
         }
-        const auto acyclic = [](std::size_t count, const auto& links) {
+        const auto acyclic = [&](std::size_t count, bool quotient, const auto& nodeOf) {
             // Count repeated operand edges on both sides rather than
             // allocating a tree node for every distinct graph edge.
             std::vector<std::size_t> offsets(count + 1), degree(count), ready;
             ready.reserve(count);
-            for (const auto& [source, target] : links) { ++offsets[source + 1]; ++degree[target]; }
+            for (const auto& [source, target] : edges) {
+                const auto from = nodeOf(source), to = nodeOf(target);
+                if (quotient && from == to) continue;
+                ++offsets[from + 1];
+                ++degree[to];
+            }
             for (std::size_t i = 1; i < offsets.size(); ++i) offsets[i] += offsets[i - 1];
             auto cursor = offsets;
-            std::vector<std::size_t> successors(links.size());
-            for (const auto& [source, target] : links) successors[cursor[source]++] = target;
+            std::vector<std::size_t> successors(offsets.back());
+            for (const auto& [source, target] : edges) {
+                const auto from = nodeOf(source), to = nodeOf(target);
+                if (quotient && from == to) continue;
+                successors[cursor[from]++] = to;
+            }
             for (std::size_t i = 0; i < count; ++i) if (!degree[i]) ready.push_back(i);
             for (std::size_t i = 0; i < ready.size(); ++i)
                 for (auto edge = offsets[ready[i]]; edge < offsets[ready[i] + 1]; ++edge)
                     if (--degree[successors[edge]] == 0) ready.push_back(successors[edge]);
             return ready.size() == count;
         };
-        if (!acyclic(owners.size(), edges)) return "Cyclic computation or effect-order dependencies";
+        if (!acyclic(owners.size(), false, [](std::size_t op) { return op; }))
+            return "Cyclic computation or effect-order dependencies";
         if (!partitionedCompute) return {};
 
-        std::map<Owner, std::size_t> indices;
+        slang::flat_hash_map<StringListView, std::size_t, OwnerHash, OwnerEqual> indices;
         std::vector<std::size_t> quotient(owners.size());
         for (std::size_t i = 0; i < owners.size(); ++i)
-            quotient[i] = indices.emplace(copyOwner(owners[i]), indices.size()).first->second;
-        std::vector<std::pair<std::size_t, std::size_t>> links;
-        for (const auto& [source, target] : edges)
-            if (quotient[source] != quotient[target]) links.emplace_back(quotient[source], quotient[target]);
-        if (!acyclic(indices.size(), links)) return "Cyclic virtual partition dependencies";
+            quotient[i] = indices.try_emplace(owners[i], indices.size()).first->second;
+        if (!acyclic(indices.size(), true, [&](std::size_t op) { return quotient[op]; }))
+            return "Cyclic virtual partition dependencies";
 
         const auto metadata = graph.metadata(kComputePartitionOrder);
         const auto* order = metadata ? std::get_if<std::vector<std::string>>(&*metadata) : nullptr;
@@ -220,7 +236,7 @@ void markExecutionFailed(core::Graph& graph, std::string_view pass)
     graph.setMetadata(kExecutionFailed, std::string(pass));
 }
 
-std::string verifyGraph(const core::Graph& graph)
+std::string detail::verifyGraph(const core::Graph& graph, bool eventPartitionsRecorded)
 {
     using namespace core;
     std::string stage;
@@ -230,7 +246,8 @@ std::string verifyGraph(const core::Graph& graph)
         return error.what();
     }
     if (stage.empty()) return "Run grh-to-grhsim before simulation optimizations";
-    std::set<Owner> leaves;
+    // Only a root owner can also be a container under the depth rules below.
+    bool hasComputeRoot = false;
     std::unordered_map<OperationId, std::unordered_set<int64_t>, OperationIdHash> writerOrders;
     std::unordered_map<OperationId, StringListView, OperationIdHash> stateWriterOwners;
     struct ResetWriter {
@@ -311,7 +328,7 @@ std::string verifyGraph(const core::Graph& graph)
                 return "Invalid partition owner depth";
             for (const auto component : *owner)
                 if (component.empty()) return "Empty virtual partition key";
-            leaves.insert(copyOwner(*owner));
+            if (compute && owner->size() == 1) hasComputeRoot = true;
 
             if (kind == dialect::grhsim::op::edgeDetect && root != "event")
                 return "edgeDetect must belong to Event";
@@ -371,13 +388,11 @@ std::string verifyGraph(const core::Graph& graph)
                 if (has(op, key)) return "Converted op retains a raw event/trigger annotation";
     }
     if (stage != "converted") {
-        for (const auto& leaf : leaves) {
-            auto parent = leaf;
-            while (parent.size() > 1) {
-                parent.pop_back();
-                if (leaves.contains(parent)) return "Partition container also directly owns executable operations";
-            }
-        }
+        // Owner shape above allows only Compute leaves to have parents.
+        // Their depth is uniform, so only a depth-one Compute owner could
+        // also be a container for another executable operation.
+        if (partitionedCompute && hasComputeRoot)
+            return "Partition container also directly owns executable operations";
         const auto validOutput = [&](ValueId value) {
             const auto op = graph.valueDef(value);
             return !op || sameOwner(pathOf(op), Owner{"output"}) ||
@@ -388,7 +403,7 @@ std::string verifyGraph(const core::Graph& graph)
         for (const auto& port : graph.inoutPorts())
             if (!validOutput(port.out) || !validOutput(port.oe)) return "Top inout was not extracted to Output";
         if (const auto problem = partitionTopology(graph, partitionedCompute, activityPartitioned); !problem.empty()) return problem;
-        if (eventActivity)
+        if (eventActivity && !eventPartitionsRecorded)
             if (const auto problem = detail::verifyEventPartitions(graph); !problem.empty()) return problem;
         if (!stateResetWriters.empty()) {
             const auto order = std::get<std::vector<std::string>>(*graph.metadata(kComputePartitionOrder));
@@ -404,6 +419,11 @@ std::string verifyGraph(const core::Graph& graph)
         }
     }
     return {};
+}
+
+std::string verifyGraph(const core::Graph& graph)
+{
+    return detail::verifyGraph(graph, false);
 }
 
 } // namespace wolvrix::lib::transform::grhsim

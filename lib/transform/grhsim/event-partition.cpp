@@ -7,6 +7,17 @@
 
 namespace wolvrix::lib::transform::grhsim::detail {
 
+namespace {
+
+constexpr auto kEventOperationsCache = "grhsim.eventOperations";
+
+struct CachedEventOperations {
+    core::DesignStamp stamp;
+    EventOperations events;
+};
+
+} // namespace
+
 bool pulseLess(ValueId left, ValueId right) {
     return std::tie(left.index, left.generation) < std::tie(right.index, right.generation);
 }
@@ -126,6 +137,21 @@ EventOperations::EventOperations(const Graph& graph) {
     }
 }
 
+void cacheEventOperations(core::SessionStore& session, const Graph& graph, EventOperations events) {
+    session.insert_or_assign(kEventOperationsCache,
+        std::make_unique<core::SessionSlotValue<CachedEventOperations>>(
+            CachedEventOperations{core::DesignStamp::capture(graph), std::move(events)}));
+}
+
+EventOperations takeEventOperations(core::SessionStore& session, const Graph& graph) {
+    auto cached = session.extract(kEventOperationsCache);
+    if (!cached.empty()) {
+        auto* slot = dynamic_cast<core::SessionSlotValue<CachedEventOperations>*>(cached.mapped().get());
+        if (slot && slot->value.stamp.matches(graph)) return std::move(slot->value.events);
+    }
+    return EventOperations(graph);
+}
+
 void moveWritersToNba(Graph& graph, std::span<const OperationId> writers) {
     std::unordered_map<ValueId, ValueId, ValueIdHash> constants;
     std::unordered_map<ValueId, ValueId, ValueIdHash> heldSnapshots;
@@ -134,6 +160,7 @@ void moveWritersToNba(Graph& graph, std::span<const OperationId> writers) {
         const Owner path{"nba"};
         const auto inputs = graph.opOperands(writer);
         std::vector<ValueId> replacements(inputs.begin(), inputs.end());
+        // Keep the event fire operand unchanged so the collected gates remain valid.
         const auto begin = graph.opKind(writer) == dialect::grhsim::op::latchWritePort ? 0u : 1u;
         for (std::size_t slot = begin; slot < replacements.size(); ++slot) {
             const auto input = replacements[slot];
@@ -186,10 +213,11 @@ struct Members {
     bool voidCall = false;
 };
 
-std::string inspectPartitions(const Graph& graph, std::vector<std::string>& kinds,
-                              std::vector<std::string>& gates) {
+std::string inspectPartitions(const Graph& graph, const EventOperations* cachedEvents,
+                              std::vector<std::string>& kinds, std::vector<std::string>& gates) {
     const auto order = std::get<std::vector<std::string>>(*graph.metadata(kComputePartitionOrder));
-    const EventOperations events(graph);
+    std::optional<EventOperations> collectedEvents;
+    const auto& events = cachedEvents ? *cachedEvents : collectedEvents.emplace(graph);
     const auto invalid = order.size();
     std::unordered_map<std::string_view, std::size_t> ordinal;
     for (std::size_t i = 0; i < order.size(); ++i) ordinal.emplace(order[i], i);
@@ -283,7 +311,7 @@ std::string inspectPartitions(const Graph& graph, std::vector<std::string>& kind
 
 std::string verifyEventPartitions(const Graph& graph) {
     std::vector<std::string> kinds, gates;
-    if (auto problem = inspectPartitions(graph, kinds, gates); !problem.empty()) return problem;
+    if (auto problem = inspectPartitions(graph, nullptr, kinds, gates); !problem.empty()) return problem;
     if (graph.metadata(kComputePartitionKinds) != std::optional<AttributeValue>(std::move(kinds)) ||
         graph.metadata(kComputePartitionGates) != std::optional<AttributeValue>(std::move(gates)))
         return "Compute event partition metadata contradicts its members";
@@ -291,8 +319,12 @@ std::string verifyEventPartitions(const Graph& graph) {
 }
 
 void recordEventPartitions(Graph& graph) {
+    recordEventPartitions(graph, EventOperations(graph));
+}
+
+void recordEventPartitions(Graph& graph, const EventOperations& events) {
     std::vector<std::string> kinds, gates;
-    if (auto problem = inspectPartitions(graph, kinds, gates); !problem.empty())
+    if (auto problem = inspectPartitions(graph, &events, kinds, gates); !problem.empty())
         throw std::invalid_argument(problem);
     graph.setMetadata(kComputePartitionKinds, std::move(kinds));
     graph.setMetadata(kComputePartitionGates, std::move(gates));

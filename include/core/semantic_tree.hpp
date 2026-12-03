@@ -155,6 +155,9 @@ public:
     void removeAnchor(SemanticId id, SemanticEntityRef value);
 
 private:
+    friend class Graph;
+    void pruneErasedOperations(SemanticId id, std::span<const uint8_t> liveOperations,
+                               std::size_t expected);
     uint32_t storeName(std::string_view name);
     static std::size_t pathHash(SemanticPathId parent, std::string_view name);
     void rebuildPathIndex();

@@ -370,11 +370,11 @@ core::PassResult SplitComputeNbaPass::run() {
     Graph* graph = nullptr;
     try {
         if (!session()) throw std::invalid_argument("Compute/NBA split requires a session");
-        graph = &partitionGraph(design(), top_);
+        graph = &partitionGraph(design(), top_, session());
         const auto stage = simulationStage(*graph);
         if ((stage != "activity-partitioned" && stage != "nba-partitioned") || !graph->metadata(kEventActivity))
             throw std::invalid_argument("Compute/NBA split requires event activity-partition");
-        const EventOperations events(*graph);
+        const auto events = takeEventOperations(*session(), *graph);
         if (stage == "activity-partitioned") {
             result.changed = true;
             const Topology topology(*graph, events);
@@ -383,8 +383,8 @@ core::PassResult SplitComputeNbaPass::run() {
             if (separated.empty()) reorder(*graph, topology);
             else reorder(*graph, Topology(*graph, events));
             graph->setMetadata(kNbaPartitioned, true);
-            recordEventPartitions(*graph);
-            verifyPartitionResult(*graph);
+            recordEventPartitions(*graph, events);
+            verifyPartitionResult(*graph, session(), /*eventPartitionsRecorded=*/true);
             logInfo("NBA read/write cycle states=" + std::to_string(separated.size()) +
                     " interleaved writer states=" + std::to_string(events.interleaved.size()));
         }

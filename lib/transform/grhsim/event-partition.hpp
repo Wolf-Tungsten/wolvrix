@@ -32,6 +32,9 @@ struct EventOperations {
 
 std::string verifyEventPartitions(const Graph& graph);
 void recordEventPartitions(Graph& graph);
+void recordEventPartitions(Graph& graph, const EventOperations& events);
+void cacheEventOperations(core::SessionStore& session, const Graph& graph, EventOperations events);
+EventOperations takeEventOperations(core::SessionStore& session, const Graph& graph);
 void moveWritersToNba(Graph& graph, std::span<const OperationId> writers);
 
 } // namespace wolvrix::lib::transform::grhsim::detail

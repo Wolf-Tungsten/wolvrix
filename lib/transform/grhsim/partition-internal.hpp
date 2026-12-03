@@ -23,7 +23,23 @@ inline bool declaration(const Graph& graph, OperationId op) {
     return operationEffect(graph, op) == OpEffect::Declaration;
 }
 
-inline Graph& partitionGraph(Design& design, std::string_view top) {
+std::string verifyGraph(const Graph& graph, bool eventPartitionsRecorded);
+
+inline const std::string kPartitionValidation = "grhsim.partitionValidation";
+
+struct PartitionValidation {
+    core::DesignStamp stamp;
+    bool bindings;
+};
+
+inline void rememberPartitionValidation(const Graph& graph, core::SessionStore* session, bool bindings) {
+    if (session)
+        session->insert_or_assign(kPartitionValidation,
+            std::make_unique<core::SessionSlotValue<PartitionValidation>>(
+                PartitionValidation{core::DesignStamp::capture(graph), bindings}));
+}
+
+inline Graph& partitionGraph(Design& design, std::string_view top, core::SessionStore* session) {
     Graph& graph = selectGraph(design, top);
     core::PassManager verifier;
     verifier.addPass(std::make_unique<GrhVerifyPass>());
@@ -33,16 +49,39 @@ inline Graph& partitionGraph(Design& design, std::string_view top) {
         for (const auto& diagnostic : diagnostics.messages()) message += "; " + diagnostic.message;
         throw std::invalid_argument(message);
     }
-    if (const auto problem = verifyGraph(graph); !problem.empty()) throw std::invalid_argument(problem);
-    if (const auto errors = graph.validateSemanticBindings(); !errors.empty()) throw std::invalid_argument(errors.front());
+    const PartitionValidation* previous = nullptr;
+    if (session) {
+        const auto entry = session->find(kPartitionValidation);
+        if (entry != session->end()) {
+            const auto* slot = dynamic_cast<const core::SessionSlotValue<PartitionValidation>*>(entry->second.get());
+            if (slot && slot->value.stamp.matches(graph)) previous = &slot->value;
+        }
+    }
+    if (!previous) {
+        if (const auto problem = ::wolvrix::lib::transform::grhsim::verifyGraph(graph); !problem.empty())
+            throw std::invalid_argument(problem);
+    }
+    // A mutable SemanticTree is available independently of the design
+    // revision. Its source-node liveness is the only tree data bindings use.
+    const auto* tree = graph.semanticTree();
+    const auto bindings = graph.semanticBindings();
+    if (!previous || !previous->bindings || !std::ranges::all_of(bindings, [&](const auto& binding) {
+            return tree && tree->contains(binding.semantic);
+        })) {
+        if (const auto errors = graph.validateSemanticBindings(); !errors.empty())
+            throw std::invalid_argument(errors.front());
+    }
     return graph;
 }
 
-inline void verifyPartitionResult(const Graph& graph) {
-    if (const auto problem = verifyGraph(graph); !problem.empty()) throw std::logic_error(problem);
+inline void verifyPartitionResult(const Graph& graph, core::SessionStore* session,
+                                  bool eventPartitionsRecorded = false) {
+    if (const auto problem = verifyGraph(graph, eventPartitionsRecorded); !problem.empty())
+        throw std::logic_error(problem);
     for (const auto op : graph.operations())
         if (const auto problem = verifyOpDefinition(graph, op); !problem.empty()) throw std::logic_error(problem);
     if (const auto errors = graph.validateSemanticBindings(); !errors.empty()) throw std::logic_error(errors.front());
+    rememberPartitionValidation(graph, session, true);
 }
 
 // IDs are local tie breakers only; persisted keys are independent text attrs.

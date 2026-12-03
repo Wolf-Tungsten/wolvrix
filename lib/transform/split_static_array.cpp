@@ -962,6 +962,7 @@ namespace wolvrix::lib::transform
                     });
                 }
                 slang::flat_hash_set<SemanticId> affectedParents;
+                std::vector<OperationId> erasedOperations;
                 bool changed = false;
                 while (!pending.empty()) {
                     const auto operation = pending.back();
@@ -995,7 +996,7 @@ namespace wolvrix::lib::transform
                     }
                     for (const auto owner : graph_.opSemanticIds(operation))
                         if (members_.contains(owner)) affectedParents.insert(owner);
-                    graph_.eraseOpUnchecked(operation);
+                    graph_.eraseOpDeferringSemanticRemoval(operation, erasedOperations);
                     for (const auto value : removedValues) {
                         graph_.eraseValueUnchecked(value);
                     }
@@ -1003,6 +1004,7 @@ namespace wolvrix::lib::transform
                     pending.insert(pending.end(), predecessors.begin(), predecessors.end());
                     changed = true;
                 }
+                graph_.finishErasedOpSemanticRemoval(erasedOperations);
                 for (const auto parent : affectedParents)
                     if (graph_.semanticTree()->contains(parent) && graph_.semanticTree()->operations(parent).empty()) {
                         // The old packed value may still serve an unsplit

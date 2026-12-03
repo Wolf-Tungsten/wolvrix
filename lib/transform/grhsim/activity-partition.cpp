@@ -1257,11 +1257,10 @@ void identifyNodes(Trace& trace, const Graph& graph, const ComputeGraph& compute
 }
 
 std::string partitionActivity(Graph& graph, const ActivityPartitionOptions& options, bool& changed,
-                              bool singleClock = false) {
+                              const EventOperations* events) {
     constexpr std::array<std::string_view, 1> computeOwner{"compute"};
-    std::optional<EventOperations> events;
-    if (!singleClock) {
-        events.emplace(graph);
+    const bool singleClock = !events;
+    if (events) {
         std::vector<OperationId> writers;
         for (const auto& [index, state] : events->states) {
             if (!events->interleaved.contains(state.first)) continue;
@@ -1298,7 +1297,7 @@ std::string partitionActivity(Graph& graph, const ActivityPartitionOptions& opti
     auto [compute, clusters] = NodeBuilder(graph, topo, options.isolateRisingCalls,
                                           singleClock && options.groupNextState,
                                           singleClock && options.changeDrivenSystemTasks, singleClock,
-                                          events ? &*events : nullptr).build(trace);
+                                          events).build(trace);
     identifyNodes(trace, graph, compute);
     trace.snapshot("entry", clusters);
     // Single-clock reset groups are already in the entry graph as special Nodes.
@@ -1351,7 +1350,7 @@ std::string partitionActivity(Graph& graph, const ActivityPartitionOptions& opti
     graph.setMetadata(kActivityDependencyEdges, std::move(dependencyEdges));
     if (events) {
         graph.setMetadata(kEventActivity, true);
-        recordEventPartitions(graph);
+        recordEventPartitions(graph, *events);
     }
     return "compute_nodes=" + std::to_string(compute.nodes.size()) +
            " supernodes=" + std::to_string(clusters.order.size());
@@ -1368,14 +1367,16 @@ core::PassResult ActivityPartitionPass::run() {
     Graph* graph = nullptr;
     try {
         if (!options_.maxSupernodeNodes) throw std::invalid_argument("Compute supernode capacity must be positive");
-        graph = &partitionGraph(design(), options_.top);
+        graph = &partitionGraph(design(), options_.top, session());
         const auto stage = simulationStage(*graph);
         if (stage != "event-output-split")
             throw std::invalid_argument("Activity partitioning requires split-event-output");
 
-        const auto summary = partitionActivity(*graph, options_, result.changed);
+        EventOperations events(*graph);
+        const auto summary = partitionActivity(*graph, options_, result.changed, &events);
         graph->setMetadata(kActivityPartitioned, true);
-        verifyPartitionResult(*graph);
+        verifyPartitionResult(*graph, session(), /*eventPartitionsRecorded=*/true);
+        if (auto* store = session()) cacheEventOperations(*store, *graph, std::move(events));
         logInfo(summary);
     } catch (const std::exception& exception) {
         if (graph && result.changed) markExecutionFailed(*graph, id());
@@ -1394,16 +1395,16 @@ core::PassResult EventFreeActivityPartitionPass::run() {
     Graph* graph = nullptr;
     try {
         if (!options_.maxSupernodeNodes) throw std::invalid_argument("Compute supernode capacity must be positive");
-        graph = &partitionGraph(design(), options_.top);
+        graph = &partitionGraph(design(), options_.top, session());
         const auto stage = simulationStage(*graph);
         if (stage == "event-free-activity-partitioned") return result; // Frozen topology is self-contained.
         if (stage != "converted" || !isEventFreeModel(*graph))
             throw std::invalid_argument("event-free-activity-partition requires a converted single-clock model");
         assignPhaseOwners(*graph, false, result.changed);
-        const auto summary = partitionActivity(*graph, options_, result.changed, true);
+        const auto summary = partitionActivity(*graph, options_, result.changed, nullptr);
         if (options_.changeDrivenSystemTasks) graph->setMetadata(kChangeDrivenSystemTasks, true);
         graph->setMetadata(kEventFreeActivityPartitioned, true);
-        verifyPartitionResult(*graph);
+        verifyPartitionResult(*graph, session());
         logInfo(summary);
     } catch (const std::exception& exception) {
         if (graph && result.changed) markExecutionFailed(*graph, id());

@@ -498,6 +498,30 @@ void SemanticTree::removeOperation(SemanticId id, SemanticEntityRef entity) {
     index.links.erase(entry);
     if (!item.operationCount) operationMemberIndexes_.erase(found);
 }
+
+void SemanticTree::pruneErasedOperations(SemanticId id, std::span<const uint8_t> liveOperations,
+                                         std::size_t expected) {
+    node(id);
+    auto& item = nodes_[id];
+    operationMemberIndexes_.erase(id);
+    uint32_t* link = &item.operationHead;
+    while (*link && expected) {
+        const auto slot = *link;
+        const auto ref = members_[slot].entity;
+        if (ref.index && ref.index <= liveOperations.size() && !ref.generation &&
+            !liveOperations[ref.index - 1]) {
+            *link = members_[slot].next;
+            members_[slot].next = freeMember_;
+            freeMember_ = slot;
+            --item.operationCount;
+            --expected;
+        } else {
+            link = &members_[slot].next;
+        }
+    }
+    if (expected) throw std::logic_error("Semantic Node reverse membership is missing");
+}
+
 void SemanticTree::addAnchor(SemanticId id, SemanticEntityRef entity) {
     node(id); auto& item = nodes_[id]; appendMember(item.anchorHead, item.anchorCount, entity);
 }

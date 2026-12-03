@@ -23,6 +23,7 @@
 #include <exception>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -70,44 +71,102 @@ namespace wolvrix::lib::transform
         // present in an overwritten slice.
         struct LiveRegion
         {
-            bool all = false;
-            std::vector<std::pair<int64_t, int64_t>> ranges;
+            using Range = std::pair<int64_t, int64_t>;
 
-            static LiveRegion allBits() { return {.all = true}; }
+            LiveRegion() = default;
+            LiveRegion(const LiveRegion &other) : first_(other.first_)
+            {
+                if (other.ranges_) ranges_ = std::make_unique<std::vector<Range>>(*other.ranges_);
+            }
+            LiveRegion(LiveRegion &&) noexcept = default;
+            LiveRegion &operator=(LiveRegion &&) noexcept = default;
 
-            bool empty() const noexcept { return !all && ranges.empty(); }
+            static LiveRegion allBits()
+            {
+                LiveRegion result;
+                result.first_ = {1, 0};
+                return result;
+            }
+
+            bool all() const noexcept { return first_.first > first_.second; }
+            bool empty() const noexcept { return first_.first == first_.second; }
+
+            std::span<const Range> ranges() const noexcept
+            {
+                if (ranges_) return *ranges_;
+                if (first_.first < first_.second) return {&first_, 1};
+                return {};
+            }
+
+            // Used by ordered range mappings and by the general merge below.
+            void append(int64_t begin, int64_t end)
+            {
+                if (begin >= end) return;
+                if (empty()) {
+                    first_ = {begin, end};
+                } else if (ranges_) {
+                    if (begin <= ranges_->back().second)
+                        ranges_->back().second = std::max(ranges_->back().second, end);
+                    else
+                        ranges_->emplace_back(begin, end);
+                } else if (begin <= first_.second) {
+                    first_.second = std::max(first_.second, end);
+                } else {
+                    ranges_ = std::make_unique<std::vector<Range>>();
+                    ranges_->reserve(2);
+                    ranges_->push_back(first_);
+                    ranges_->emplace_back(begin, end);
+                }
+            }
 
             bool merge(const LiveRegion &other)
             {
-                if (all) return false;
-                if (other.all) {
-                    all = true;
-                    ranges.clear();
+                if (all() || other.empty()) return false;
+                if (other.all()) {
+                    *this = allBits();
                     return true;
                 }
-                const auto before = ranges;
-                for (const auto [begin, end] : other.ranges) {
-                    if (begin >= end) continue;
-                    ranges.push_back({begin, end});
+                if (!ranges_ && !other.ranges_) {
+                    if (empty()) {
+                        first_ = other.first_;
+                    } else if (first_.first <= other.first_.second && other.first_.first <= first_.second) {
+                        const Range merged{std::min(first_.first, other.first_.first),
+                                           std::max(first_.second, other.first_.second)};
+                        if (merged == first_) return false;
+                        first_ = merged;
+                    } else {
+                        const auto [begin, end] = std::minmax(first_, other.first_);
+                        ranges_ = std::make_unique<std::vector<Range>>(std::initializer_list<Range>{begin, end});
+                    }
+                    return true;
                 }
-                if (ranges == before) return false;
-                std::sort(ranges.begin(), ranges.end());
-                std::vector<std::pair<int64_t, int64_t>> merged;
-                merged.reserve(ranges.size());
-                for (const auto [begin, end] : ranges) {
-                    if (merged.empty() || begin > merged.back().second) merged.push_back({begin, end});
-                    else merged.back().second = std::max(merged.back().second, end);
+                auto left = ranges();
+                auto right = other.ranges();
+                LiveRegion merged;
+                while (!left.empty() && !right.empty()) {
+                    auto &next = left.front() < right.front() ? left : right;
+                    merged.append(next.front().first, next.front().second);
+                    next = next.subspan(1);
                 }
-                ranges.swap(merged);
-                return ranges != before;
+                for (const auto [begin, end] : left) merged.append(begin, end);
+                for (const auto [begin, end] : right) merged.append(begin, end);
+                if (std::ranges::equal(ranges(), merged.ranges())) return false;
+                *this = std::move(merged);
+                return true;
             }
 
             static LiveRegion interval(int64_t begin, int64_t end)
             {
                 LiveRegion result;
-                if (begin < end) result.ranges.push_back({begin, end});
+                if (begin < end) result.first_ = {begin, end};
                 return result;
             }
+
+        private:
+            // Equal endpoints denote empty demand, reversed endpoints denote all bits.
+            // Disjoint intervals are uncommon and spill out of line.
+            Range first_{};
+            std::unique_ptr<std::vector<Range>> ranges_;
         };
 
         struct StorageInfo
@@ -337,23 +396,24 @@ namespace wolvrix::lib::transform
         LiveRegion clampRegion(const LiveRegion &region, int64_t width)
         {
             if (width <= 0) return {};
-            if (region.all) return LiveRegion::allBits();
+            if (region.all()) return LiveRegion::allBits();
             LiveRegion result;
-            for (const auto [begin, end] : region.ranges)
-                result.merge(LiveRegion::interval(std::max<int64_t>(0, begin), std::min(width, end)));
-            if (result.ranges.size() == 1 && result.ranges.front() == std::pair<int64_t, int64_t>{0, width})
+            for (const auto [begin, end] : region.ranges())
+                result.append(std::max<int64_t>(0, begin), std::min(width, end));
+            const auto ranges = result.ranges();
+            if (ranges.size() == 1 && ranges.front() == LiveRegion::Range{0, width})
                 return LiveRegion::allBits();
             return result;
         }
 
         LiveRegion mapSliceRegion(const LiveRegion &resultRegion, int64_t offset, int64_t width)
         {
-            if (resultRegion.all) return LiveRegion::interval(offset, offset + width);
+            if (resultRegion.all()) return LiveRegion::interval(offset, offset + width);
             LiveRegion result;
-            for (const auto [begin, end] : resultRegion.ranges) {
+            for (const auto [begin, end] : resultRegion.ranges()) {
                 const auto lo = std::max<int64_t>(0, begin);
                 const auto hi = std::min(width, end);
-                if (lo < hi) result.merge(LiveRegion::interval(offset + lo, offset + hi));
+                if (lo < hi) result.append(offset + lo, offset + hi);
             }
             return result;
         }
@@ -365,12 +425,12 @@ namespace wolvrix::lib::transform
             // result. Intersect demand there, then subtract its low-bit offset
             // to recover operand-local coordinates. Concat computes offsets
             // in reverse operand order; ArrayCreate computes them forwards.
-            if (resultRegion.all) return LiveRegion::allBits();
+            if (resultRegion.all()) return LiveRegion::allBits();
             LiveRegion result;
-            for (const auto [begin, end] : resultRegion.ranges) {
+            for (const auto [begin, end] : resultRegion.ranges()) {
                 const auto lo = std::max<int64_t>(begin, offset);
                 const auto hi = std::min<int64_t>(end, offset + width);
-                if (lo < hi) result.merge(LiveRegion::interval(lo - offset, hi - offset));
+                if (lo < hi) result.append(lo - offset, hi - offset);
             }
             return result;
         }
@@ -554,12 +614,12 @@ namespace wolvrix::lib::transform
             LiveRegion result;
             const auto subtract = [&](int64_t begin, int64_t end) {
                 if (begin < offset)
-                    result.ranges.emplace_back(begin, std::min(end, offset));
+                    result.append(begin, std::min(end, offset));
                 if (end > offset + targetWidth)
-                    result.ranges.emplace_back(std::max(begin, offset + targetWidth), end);
+                    result.append(std::max(begin, offset + targetWidth), end);
             };
-            if (region.all) subtract(0, width);
-            else for (const auto [begin, end] : region.ranges) subtract(begin, end);
+            if (region.all()) subtract(0, width);
+            else for (const auto [begin, end] : region.ranges()) subtract(begin, end);
             return result;
         }
 
@@ -1015,14 +1075,7 @@ namespace wolvrix::lib::transform
             };
             std::unordered_set<IncomingPortUseKey, IncomingPortUseHash> liveIncomingPortUses;
 
-            const auto fullRegion = [&](ValueId value) {
-                // Most dependencies demand the whole value. Keep that common
-                // case inline instead of allocating one interval per edge.
-                return value.valid() && graph.valueWidth(value) > 0 ? LiveRegion::allBits() : LiveRegion{};
-            };
-            const auto normalizeRegion = [&](ValueId value, const LiveRegion &region) {
-                return clampRegion(region, graph.valueWidth(value));
-            };
+            const auto fullRegion = LiveRegion::allBits();
             auto markValueLive = [&](ValueId valueId, uint32_t mask, const LiveRegion &region,
                                      std::deque<ValueWorkItem> &worklist,
                                      OperationId demandedBy = OperationId::invalid(),
@@ -1031,11 +1084,12 @@ namespace wolvrix::lib::transform
                 {
                     return;
                 }
-                const auto normalized = normalizeRegion(valueId, region);
+                const auto width = graph.valueWidth(valueId);
+                auto normalized = clampRegion(region, width);
                 // An empty demand on a positive-width value carries no data
                 // dependency. Preserve the historical structural treatment of
                 // zero-width roots until their IR contract changes.
-                if (normalized.empty() && graph.valueWidth(valueId) > 0) return;
+                if (normalized.empty() && width > 0) return;
                 if (provenanceObserver && demandedBy.valid() && demandedBy.index < liveOpMask.size() &&
                     liveOpMask[demandedBy.index] != 0)
                     emitProvenanceEdge(EdgeKind::OperationOperand, demandedBy.index, demandedBy.generation,
@@ -1056,11 +1110,9 @@ namespace wolvrix::lib::transform
                 const bool regionChanged = liveValueRegion[valueId.index].merge(normalized);
                 if (deltaMask == 0 && !regionChanged) return;
                 liveValueMask[valueId.index] = prevMask | deltaMask;
-                // New bits can reach operands not touched by the previous
-                // region. They inherit every reason already reaching this
-                // value even when no new root-mask bit arrived this time.
+                // Newly demanded bits inherit all of the value's root reasons.
                 const uint32_t propagationMask = regionChanged ? liveValueMask[valueId.index] : deltaMask;
-                worklist.push_back({valueId, propagationMask, normalized});
+                worklist.push_back({valueId, propagationMask, std::move(normalized)});
             };
             auto markOpLive = [&](OperationId opId, uint32_t mask, const LiveRegion &region,
                                   std::deque<OpWorkItem> &worklist) {
@@ -1145,13 +1197,13 @@ namespace wolvrix::lib::transform
                 {
                     if (provenanceObserver)
                         emitRoot(RootKind::OutputPort, valueId.index, valueId.generation);
-                    markValueLive(valueId, kRootPort, fullRegion(valueId), liveValueWorklist);
+                    markValueLive(valueId, kRootPort, fullRegion, liveValueWorklist);
                 }
                 if (valueId.index < isDeclaredValue.size() && isDeclaredValue[valueId.index] != 0)
                 {
                     if (provenanceObserver)
                         emitRoot(RootKind::DeclaredValue, valueId.index, valueId.generation);
-                    markValueLive(valueId, kRootDeclaredValue, fullRegion(valueId), liveValueWorklist);
+                    markValueLive(valueId, kRootDeclaredValue, fullRegion, liveValueWorklist);
                 }
             }
 
@@ -1262,7 +1314,7 @@ namespace wolvrix::lib::transform
                     };
                     const auto markAllOperands = [&]() {
                         for (std::size_t i = 0; i < info.operands.size(); ++i)
-                            markOperand(i, fullRegion(info.operands[i]));
+                            markOperand(i, fullRegion);
                     };
 
                     // Storage demand uses whole-state coordinates; indexed
@@ -1283,7 +1335,7 @@ namespace wolvrix::lib::transform
                     if (isStateWriteOp(info.kind) && !info.operands.empty()) {
                         constexpr std::size_t dataIndex = 1;
                         for (std::size_t i = 0; i < info.operands.size(); ++i)
-                            markOperand(i, i == dataIndex ? item.region : fullRegion(info.operands[i]));
+                            markOperand(i, i == dataIndex ? item.region : fullRegion);
                         continue;
                     }
 
@@ -1292,7 +1344,7 @@ namespace wolvrix::lib::transform
                         markOperand(0, item.region);
                         break;
                     case ::wolvrix::lib::dialect::grh::op::concat: {
-                        if (item.region.all) {
+                        if (item.region.all()) {
                             markAllOperands();
                             break;
                         }
@@ -1329,7 +1381,7 @@ namespace wolvrix::lib::transform
                                                   graph.valueWidth(info.results[0]);
                         markOperand(0, mapArraySliceRegion(item.region, info.operands, graph, resultWidth));
                         for (std::size_t i = 1; i < info.operands.size(); ++i)
-                            markOperand(i, fullRegion(info.operands[i]));
+                            markOperand(i, fullRegion);
                         break;
                     }
                     case ::wolvrix::lib::dialect::grh::op::combArrayUpdate: {
@@ -1342,7 +1394,7 @@ namespace wolvrix::lib::transform
                         break;
                     }
                     case ::wolvrix::lib::dialect::grh::op::mux:
-                        markOperand(0, fullRegion(info.operands[0]));
+                        markOperand(0, fullRegion);
                         markOperand(1, item.region);
                         markOperand(2, item.region);
                         break;
@@ -2621,8 +2673,8 @@ namespace wolvrix::lib::transform
                     observer && !diagnosticOperationRemovalOnly && !ownerIds.empty())
                 {
                     std::string reason = "array_update_group_pruning;demand=";
-                    if (liveOpRegion[opIndex].all) reason += "all";
-                    else for (const auto [begin, end] : liveOpRegion[opIndex].ranges)
+                    if (liveOpRegion[opIndex].all()) reason += "all";
+                    else for (const auto [begin, end] : liveOpRegion[opIndex].ranges())
                         reason += "[" + std::to_string(begin) + "," + std::to_string(end) + ")";
                     if (needsDefinedBase) reason += ";base=defined_zero";
                     else if (demand.firstGroup != 0)

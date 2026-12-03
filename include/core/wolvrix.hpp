@@ -1417,6 +1417,8 @@ public:
     std::vector<SemanticBoundaryUse> semanticBoundaryUsesForNode(SemanticId target) const;
     std::vector<SemanticBoundaryUse> semanticBoundaryUsesForOperation(OperationId operation) const;
     std::vector<SemanticBoundaryUse> semanticBoundaryUsesForValue(ValueId value) const;
+    std::vector<SemanticBoundaryUse> unboundSemanticBoundaryUsesForValue(ValueId value,
+                                                                       SemanticId target) const;
     void reserveSemanticBoundaryUses(std::size_t count);
     void addSemanticBoundaryUse(SemanticBoundaryUse use);
     void replaceSemanticBoundaryUsesForNode(SemanticId target, std::span<const SemanticBoundaryUse> uses);

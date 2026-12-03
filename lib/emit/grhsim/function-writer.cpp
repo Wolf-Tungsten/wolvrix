@@ -308,7 +308,8 @@ void controlReferences(const std::vector<Code>& body, bool helper, bool returnsV
 }
 }
 
-WrittenFunctions writeFunction(Function source, std::string_view className, std::size_t maxLines) {
+WrittenFunctions writeFunction(Function source, std::string_view className, std::size_t maxLines,
+                               bool inspectionArtifacts) {
     if (maxLines < 8) throw std::invalid_argument("max-function-lines must be at least 8 (function/frame/call scaffolding)");
     if (source.budgetByStatements) {
         std::map<std::string, std::size_t, std::less<>> uses;
@@ -581,9 +582,11 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
         const std::string signature = (i == 0 ? source.result : "void") + " " + part.name + "(" + parameters + ")" + (source.isConst ? " const" : "");
         WrittenFunction function;
         function.name = part.name;
-        auto operations = std::move(part.sourceOperations);
-        operationReferences(part.body, operations);
-        function.operations.assign(operations.begin(), operations.end());
+        if (inspectionArtifacts) {
+            auto operations = std::move(part.sourceOperations);
+            operationReferences(part.body, operations);
+            function.operations.assign(operations.begin(), operations.end());
+        }
         function.declaration = "    " + signature + ";\n";
         function.definition = (i == 0 ? source.result : "void") + " " + std::string(className) + "::" +
             part.name + "(" + parameters + ")" + (source.isConst ? " const" : "") + "\n{\n";
@@ -615,10 +618,12 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
         std::set<std::string> controls;
         controlReferences(part.body, i != 0, returnsValue, returnControl, controls);
         for (const auto& name : controls) names[name] = "chunkFrame." + name;
-        for (const auto& [name, reference] : names)
-            function.localTypes.emplace(name, source.locals[localIndex.at(name)].type);
         render(part.body, function.definition, 4, names, i != 0, returnsValue, returnControl);
-        function.localReferences = std::move(names);
+        if (inspectionArtifacts) {
+            for (const auto& [name, reference] : names)
+                function.localTypes.emplace(name, source.locals[localIndex.at(name)].type);
+            function.localReferences = std::move(names);
+        }
         // Rendering has consumed this part's structured text. Release it before
         // retaining the rendered definition and proceeding to the next chunk.
         std::vector<Code>().swap(part.body);

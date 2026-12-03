@@ -190,6 +190,7 @@ private:
     void finishGuardSemantics();
     void boundaryReference(core::SemanticId source, ValueId value,
                            core::OperationId user = {}, uint32_t operand = std::numeric_limits<uint32_t>::max());
+    void bindClockReferences(ValueId clock, core::OperationId user, uint32_t operand);
     Driver* rootDriver(std::string_view name) const;
     Driver& findDriver(std::string_view name, std::span<const std::string> fields);
     const Driver& findDriver(std::string_view name, std::span<const std::string> fields) const;
@@ -641,14 +642,7 @@ void Lowerer::stateWrite(const Driver& driver, const Declaration::Register& stat
     graph_.setOpSrcLocView(writer, location(range));
     // Ordinary writes implement NEXT. Reset belongs with the current state.
     setOpSemantic(writer);
-    for (auto use : graph_.semanticBoundaryUsesForValue(clock)) {
-        if (use.source != 0 && use.target == owner && use.value == clock && !use.user.valid()) {
-            use.user = writer;
-            use.operandIndex = clockOperand;
-            use.kind = "clock";
-            graph_.addSemanticBoundaryUse(std::move(use));
-        }
-    }
+    bindClockReferences(clock, writer, clockOperand);
     if (!resetWriter && driver.nextSemantic && driver.semantic)
         graph_.addSemanticBoundaryUse({driver.nextSemantic, driver.semantic, {}, writer,
             std::numeric_limits<uint32_t>::max(), "state_update"});
@@ -661,6 +655,15 @@ void Lowerer::boundaryReference(core::SemanticId source, ValueId value,
     core::SemanticBoundaryUse use{source, currentSemantic_, value, user, operand, "data"};
     if (currentSemantic_) graph_.addSemanticBoundaryUse(std::move(use));
     else if (currentGuard_ >= 0) guards_.at(currentGuard_).references.push_back(std::move(use));
+}
+
+void Lowerer::bindClockReferences(ValueId clock, core::OperationId user, uint32_t operand) {
+    for (auto& use : graph_.unboundSemanticBoundaryUsesForValue(clock, currentSemantic_)) {
+        use.user = user;
+        use.operandIndex = operand;
+        use.kind = "clock";
+        graph_.addSemanticBoundaryUse(std::move(use));
+    }
 }
 
 ValueId Lowerer::guard(int id, Range range) {
@@ -1329,14 +1332,7 @@ void Lowerer::memories() {
                     writerOrder_.assign(graph_, writer, symbol);
                     graph_.setOpSrcLocView(writer, location(range));
                     setOpSemantic(writer);
-                    for (auto use : graph_.semanticBoundaryUsesForValue(port.clock)) {
-                        if (use.source != 0 && use.target == port.semantic && use.value == port.clock && !use.user.valid()) {
-                            use.user = writer;
-                            use.operandIndex = clockOperand;
-                            use.kind = "clock";
-                            graph_.addSemanticBoundaryUse(std::move(use));
-                        }
-                    }
+                    bindClockReferences(port.clock, writer, clockOperand);
                     if (storageSemantic && port.semantic) graph_.addSemanticBoundaryUse({port.semantic, storageSemantic,
                         {}, writer, std::numeric_limits<uint32_t>::max(), "storage_write"});
                 };
@@ -1471,14 +1467,7 @@ void Lowerer::effects() {
         const auto taskOperands = graph_.opOperands(task);
         if (!taskOperands.empty()) {
             const auto clockOperand = static_cast<uint32_t>(taskOperands.size() - 1);
-            for (auto use : graph_.semanticBoundaryUsesForValue(clock)) {
-                if (use.source != 0 && use.target == currentSemantic_ && use.value == clock && !use.user.valid()) {
-                    use.user = task;
-                    use.operandIndex = clockOperand;
-                    use.kind = "clock";
-                    graph_.addSemanticBoundaryUse(std::move(use));
-                }
-            }
+            bindClockReferences(clock, task, clockOperand);
         }
     }
 }

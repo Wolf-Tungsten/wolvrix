@@ -98,7 +98,7 @@ struct WrittenFunctions {
 // shared/local frame field after splitting and liveness reach a fixpoint.
 // Pass an owned function with std::move to consume its potentially large body.
 WrittenFunctions writeFunction(Function function, std::string_view className,
-                               std::size_t maxLines);
+                               std::size_t maxLines, bool inspectionArtifacts = true);
 
 }
 #endif

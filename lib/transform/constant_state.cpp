@@ -64,6 +64,33 @@ bool hasKnownBits(const SVInt& bits)
     return !bits.hasUnknown() || bits.countXs() + bits.countZs() < bits.getBitWidth();
 }
 
+void updatePartialInvariant(SVInt& invariant, uint32_t offset, const SVInt& region)
+{
+    // Both values have unknown bits. SVInt stores the value and unknown
+    // words in consecutive planes. This merge only loses known bits, so
+    // set()'s scan for an empty unknown plane cannot change the storage.
+    auto* values = const_cast<uint64_t*>(invariant.getRawPtr());
+    auto* unknowns = values + invariant.getNumWords() / 2;
+    const auto* regionValues = region.getRawPtr();
+    const auto* regionUnknowns = regionValues + region.getNumWords() / 2;
+    uint32_t remaining = region.getBitWidth();
+    for (uint32_t word = 0; remaining; ++word) {
+        const uint32_t width = std::min(remaining, 64u);
+        const uint32_t shift = offset % 64;
+        const uint32_t index = offset / 64;
+        const uint64_t mask = UINT64_MAX >> (64 - width);
+        values[index] = (values[index] & ~(mask << shift)) | (regionValues[word] << shift);
+        unknowns[index] = (unknowns[index] & ~(mask << shift)) | (regionUnknowns[word] << shift);
+        if (width > 64 - shift) {
+            const auto carry = 64 - shift;
+            values[index + 1] = (values[index + 1] & ~(mask >> carry)) | (regionValues[word] >> carry);
+            unknowns[index + 1] = (unknowns[index + 1] & ~(mask >> carry)) | (regionUnknowns[word] >> carry);
+        }
+        remaining -= width;
+        offset += width;
+    }
+}
+
 Bits initialBits(const Graph& graph, OperationId declaration, const LogicalType& type, bool twoState)
 {
     if (type.kind != ValueType::Logic) return {};
@@ -456,7 +483,7 @@ private:
                 auto surviving = SVInt::conditional(SVInt::createFillX(1, false), original, payload);
                 if (!exactlyEqual(surviving, original)) {
                     if (state.invariant->hasUnknown()) {
-                        state.invariant->set(low + width - 1, low, surviving);
+                        updatePartialInvariant(*state.invariant, low, surviving);
                     } else {
                         // Assemble the first partial value because set()
                         // adding X to a known SVInt can corrupt other words.

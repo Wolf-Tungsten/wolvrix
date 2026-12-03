@@ -3640,6 +3640,27 @@ namespace wolvrix::lib::core
         return result;
     }
 
+    std::vector<SemanticBoundaryUse> Graph::unboundSemanticBoundaryUsesForValue(ValueId value,
+                                                                               SemanticId target) const
+    {
+        if (!target) return {};
+        value.assertGraph(id());
+        indexSemanticBoundaryUses(BoundaryTargetIndex | BoundaryValueIndex);
+        if (target >= semanticBoundaryTargets_.size()) return {};
+
+        slang::SmallVector<std::size_t, 4> matches;
+        for (const auto row : semanticBoundaryTargets_[target]) {
+            const auto& use = semanticBoundaryUses_[row];
+            if (use.source && use.value == value && !use.user) matches.push_back(row);
+        }
+        // Match the value lookup's order even after swap-remove in either index.
+        std::ranges::sort(matches, {}, [this](std::size_t row) { return semanticBoundaryValueSlots_[row]; });
+        std::vector<SemanticBoundaryUse> result;
+        result.reserve(matches.size());
+        for (const auto row : matches) result.push_back(semanticBoundaryUses_[row]);
+        return result;
+    }
+
     void Graph::eraseSemanticBoundaryUse(std::size_t index)
     {
         auto &use = semanticBoundaryUses_.at(index);

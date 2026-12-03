@@ -6,6 +6,7 @@
 #include "reset-write-guards.hpp"
 #include "../../transform/constant_index.hpp"
 #include "emit/readmem.hpp"
+#include "core/detail/block_executor.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/comb_array_update.hpp"
@@ -24,8 +25,10 @@
 #include <compare>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iomanip>
 #include <initializer_list>
 #include <iterator>
@@ -188,7 +191,8 @@ struct CodeOrigin {
                 for (auto& child : statement.body) self(self, child);
                 for (auto& child : statement.alternative) self(self, child);
             };
-            for (std::size_t i = first; i < code.size(); ++i) tag(tag, code[i]);
+            if (!operation.empty())
+                for (std::size_t i = first; i < code.size(); ++i) tag(tag, code[i]);
             code[first].comment = std::move(comment);
         }
     }
@@ -2351,7 +2355,8 @@ void CpuStEmitContext::emitComputeOperations(std::vector<Code>& code, const std:
             return;
         }
         OperationScope origin(currentOperation_, op);
-        CodeOrigin annotation{code, code.size(), "o" + std::to_string(op.index), operationDescription(op)};
+        CodeOrigin annotation{code, code.size(), inspectionArtifacts_ ? "o" + std::to_string(op.index) : "",
+                              operationDescription(op)};
         countOperation(code, op);
         const auto args = graph_.opOperands(op);
         const auto id = graph_.opResults(op).front();
@@ -2388,7 +2393,8 @@ std::string CpuStEmitContext::privateMuxStats() const {
 void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op,
                                 std::span<const OperationId> guardedArguments) {
     OperationScope origin(currentOperation_, op);
-    CodeOrigin annotation{code, code.size(), "o" + std::to_string(op.index), operationDescription(op)};
+    CodeOrigin annotation{code, code.size(), inspectionArtifacts_ ? "o" + std::to_string(op.index) : "",
+                          operationDescription(op)};
     const auto kind = graph_.opKind(op);
     const auto args = graph_.opOperands(op), results = graph_.opResults(op);
     if (dialect::grhsim::isWriter(kind)) {
@@ -3531,7 +3537,6 @@ void CpuStEmitContext::buildPhases() {
         code.push_back(Code::line("p_output();"));
         if (waveform_) code.push_back(Code::line("dump_waveform();"));
     }); addFunction(std::move(eval), true);
-    phase("build-phases-done");
 }
 
 void CpuStEmitContext::buildStartupReset() {
@@ -4672,14 +4677,43 @@ std::string CpuStEmitContext::activationStats() const {
 
 std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path& staging) {
     phase("generate-start");
-    // Consume each source function as it is built. The large structured bodies
-    // and rendered definitions never accumulate alongside the whole model.
+    // Spool rendered definitions in construction order, retaining only a
+    // bounded number of structured bodies or definitions at a time.
     struct Definition { std::uint64_t bytes; };
     std::vector<Definition> definitions;
     std::vector<WrittenFunctions> written;
     const auto bodyPath = staging / ".function-bodies";
     std::ofstream bodies(bodyPath, std::ios::binary);
     bodies.exceptions(std::ios::badbit | std::ios::failbit);
+    const auto renderFunction = [&](Function function) {
+        const auto maxLines = function.splitByLineBudget ? maxLines_ : std::numeric_limits<std::size_t>::max();
+        return writeFunction(std::move(function), class_, maxLines, inspectionArtifacts_);
+    };
+    const auto spoolFunction = [&](WrittenFunctions group) {
+        for (auto& emitted : group.functions) {
+            definitions.push_back({emitted.definition.size()});
+            if (timing_.enabled()) { ++writtenFunctions_; writtenBytes_ += emitted.definition.size(); }
+            bodies << emitted.definition;
+            std::string().swap(emitted.definition);
+        }
+        written.push_back(std::move(group));
+    };
+    std::deque<std::future<WrittenFunctions>> pending;
+    std::optional<core::detail::BlockExecutor> renderer;
+    bool spoolFailed = false;
+    const auto spoolNext = [&] {
+        auto result = std::move(pending.front());
+        pending.pop_front();
+        try {
+            spoolFunction(result.get());
+        } catch (...) {
+            spoolFailed = true;
+            throw;
+        }
+    };
+    const auto drain = [&] {
+        while (!pending.empty()) spoolNext();
+    };
     writeFunction_ = [&](Function function) {
         if (timing_.enabled()) {
             const auto count = [&](auto&& self, const std::vector<Code>& code) -> std::size_t {
@@ -4691,22 +4725,35 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
             codeNodes_ += count(count, function.body);
             if (functionNames_.size() <= 4) phase("function-write-start");
         }
-        const auto maxLines = function.splitByLineBudget ? maxLines_ : std::numeric_limits<std::size_t>::max();
-        auto group = writeFunction(std::move(function), class_, maxLines);
-        for (auto& emitted : group.functions) {
-            definitions.push_back({emitted.definition.size()});
-            if (timing_.enabled()) { ++writtenFunctions_; writtenBytes_ += emitted.definition.size(); }
-            bodies << emitted.definition;
-            std::string().swap(emitted.definition);
+        if (renderer) {
+            if (pending.size() == renderer->threadCount()) spoolNext();
+            using RenderTask = std::packaged_task<WrittenFunctions()>;
+            auto task = std::make_shared<RenderTask>(
+                [&, source = std::move(function)]() mutable { return renderFunction(std::move(source)); });
+            auto result = task->get_future();
+            renderer->submit([task = std::move(task)] { (*task)(); });
+            pending.push_back(std::move(result));
+        } else {
+            spoolFunction(renderFunction(std::move(function)));
         }
-        written.push_back(std::move(group));
         if (timing_.enabled() && (functionNames_.size() <= 4 || functionNames_.size() % 4096 == 0))
             phase("function-write-progress");
     };
     analyze();
     buildConstantSources();
     phase("constant-source-functions");
-    buildPhases();
+    const auto workers = std::min(8u, std::thread::hardware_concurrency());
+    if (workers > 1 && computeOwners_.size() >= 128) renderer.emplace(workers);
+    try {
+        buildPhases();
+    } catch (...) {
+        // A previously submitted function can fail before the current one.
+        if (!spoolFailed) drain();
+        throw;
+    }
+    drain();
+    renderer.reset();
+    phase("build-phases-done");
     buildInit();
     phase("init-functions");
     for (auto& [store, layout] : fieldLayouts_) std::vector<Local>().swap(layout.physicalFields);
@@ -5005,7 +5052,7 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
             unitPath = prefix_ + "_tu" + std::to_string(sources.size()) + ".cpp";
             unit.open(staging / unitPath, std::ios::binary); unit << preamble;
         }
-        functionSources.emplace(function.name, prefix_ + "_tu" + std::to_string(sources.size()) + ".cpp");
+        if (inspectionArtifacts_) functionSources.emplace(function.name, unitPath);
         auto remaining = bytes;
         char buffer[65536];
         while (remaining) {

@@ -25,6 +25,7 @@
 #include <sstream>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -263,7 +264,45 @@ private:
         std::vector<Reference> references;
         bool distinctMember = false;
     };
-    using Component = std::vector<Element>; // high element first
+    using Component = slang::SmallVector<Element, 2>; // high element first
+
+    class FocusedDependencies {
+    public:
+        void clear()
+        {
+            for (const auto word : touched_) words_[word] = 0;
+            touched_.clear();
+            overflow_.clear();
+        }
+
+        bool insert(ValueId value)
+        {
+            const auto word = value.index / 64;
+            if (word >= wordLimit) return overflow_.insert(value).second;
+            if (word >= words_.size()) words_.resize(word + 1);
+            auto& bits = words_[word];
+            const auto mask = uint64_t{1} << (value.index % 64);
+            if (bits & mask) return false;
+            if (!bits) touched_.push_back(word);
+            bits |= mask;
+            return true;
+        }
+
+        bool contains(ValueId value) const
+        {
+            const auto word = value.index / 64;
+            if (word >= wordLimit) return overflow_.contains(value);
+            return word < words_.size() && (words_[word] & (uint64_t{1} << (value.index % 64)));
+        }
+
+    private:
+        // A closure contains live values from one graph and is reset before
+        // the next consumer. The dense prefix has a bounded footprint.
+        static constexpr uint32_t wordLimit = 1u << 19;
+        std::vector<uint64_t> words_;
+        std::vector<uint32_t> touched_;
+        slang::flat_hash_set<ValueId, ValueIdHash> overflow_;
+    };
 
     struct ProducerKey {
         ValueId value;
@@ -292,6 +331,35 @@ private:
         TargetDependencies targets;
     };
 
+    struct ReferenceKey : ProducerKey {
+        OperationId user;
+        uint32_t slot;
+        bool operator==(const ReferenceKey&) const = default;
+    };
+    struct ReferenceHash {
+        std::size_t operator()(const ReferenceKey& key) const noexcept {
+            return ProducerHash{}(key) * 1315423911u + OperationIdHash{}(key.user) * 17 + key.slot;
+        }
+    };
+
+    template <typename Key, typename Hash>
+    struct ComponentTraversal {
+        slang::flat_hash_map<Key, ProducerEntry, Hash> completed;
+        slang::flat_hash_set<Key, Hash> active;
+        slang::SmallVector<std::pair<Key, bool>, 16> pending;
+
+        void reset()
+        {
+            // Clear small tables in place. An unusually large expression
+            // must not make every later traversal clear the same huge table.
+            if (completed.bucket_count() > 4096) completed = decltype(completed){};
+            else completed.clear();
+            if (active.bucket_count() > 4096) active = decltype(active){};
+            else active.clear();
+            if (pending.capacity() > 4096) pending = decltype(pending){};
+        }
+    };
+
     void clearProducerComponents()
     {
         producerComponents_.clear();
@@ -305,14 +373,14 @@ private:
         });
     }
 
-    static bool constantComponent(const Component& component)
+    static bool constantComponent(std::span<const Element> component)
     {
         return component.size() == 1 && component.front().kind == ElementKind::Constant;
     }
 
-    static void appendComponent(Component& target, Component source)
+    static void appendComponent(Component& target, std::span<const Element> source)
     {
-        for (auto& element : source) {
+        for (const auto& element : source) {
             if (!element.width) continue;
             if (!target.empty()) {
                 auto& previous = target.back();
@@ -327,7 +395,7 @@ private:
                     continue;
                 }
             }
-            target.push_back(std::move(element));
+            target.push_back(element);
         }
     }
 
@@ -345,7 +413,13 @@ private:
         }), references.end());
     }
 
-    static Component spaceComponent(int64_t width, std::span<const Component> operands = {})
+    static Component spaceComponent(int64_t width)
+    {
+        return {{ElementKind::Space, width}};
+    }
+
+    template <typename Operands>
+    static Component spaceComponent(int64_t width, const Operands& operands)
     {
         Element element{ElementKind::Space, width};
         for (const auto& operand : operands) for (const auto& part : operand) {
@@ -354,10 +428,12 @@ private:
             else element.references.insert(element.references.end(), part.references.begin(), part.references.end());
         }
         uniqueReferences(element.references);
-        return {std::move(element)};
+        Component result;
+        result.push_back(std::move(element));
+        return result;
     }
 
-    static Component projectComponent(const Component& source, int64_t low, int64_t width)
+    static Component projectComponent(std::span<const Element> source, int64_t low, int64_t width)
     {
         Component result;
         int64_t offset = 0;
@@ -388,36 +464,29 @@ private:
 
     // Infer either GSIM's producer elements or its direct reference elements.
     // The explicit stack bounds native stack usage on long forward/Assign DAGs.
-    Component component(ValueId root, SemanticId target, bool direct, SemanticId focusOwner = 0,
+    template <bool direct>
+    Component component(ValueId root, SemanticId target, SemanticId focusOwner = 0,
                         ValueId focusValue = {}, bool forceRoot = false, OperationId rootUser = {},
                         uint32_t rootSlot = std::numeric_limits<uint32_t>::max(),
-                        const std::unordered_set<ValueId, ValueIdHash>* focusedDependencies = nullptr,
+                        const FocusedDependencies* focusedDependencies = nullptr,
                         const ProjectedSources* projectedSources = nullptr,
                         const std::unordered_set<ValueId, ValueIdHash>* registerReadSources = nullptr)
     {
-        struct Key {
-            ValueId value;
-            bool expand;
-            OperationId user;
-            uint32_t slot = std::numeric_limits<uint32_t>::max();
-            bool operator==(const Key&) const = default;
-        };
-        struct Hash {
-            std::size_t operator()(const Key& key) const noexcept {
-                return (ValueIdHash{}(key.value) * 2 + key.expand) * 1315423911u +
-                    OperationIdHash{}(key.user) * 17 + key.slot;
-            }
-        };
+        using Key = std::conditional_t<direct, ReferenceKey, ProducerKey>;
         const auto keyFor = [&](ValueId value, bool expand, OperationId user = {},
                                 uint32_t slot = std::numeric_limits<uint32_t>::max()) {
             // Producer inference is independent of the use site. Direct
             // reference inference still needs each actual boundary slot.
-            return Key{value, expand, direct ? user : OperationId{},
-                direct ? slot : std::numeric_limits<uint32_t>::max()};
+            if constexpr (direct) return Key{{value, expand}, user, slot};
+            else return Key{value, expand};
         };
         const auto source = [&](ValueId value) -> Component {
             const auto width = graph_.valueWidth(value);
-            return {{ElementKind::Source, width, value, 0, {{value, {0, width}}}}};
+            if constexpr (direct) {
+                return {{ElementKind::Source, width, value, 0, {{value, {0, width}}}}};
+            } else {
+                return {{ElementKind::Source, width, value}};
+            }
         };
         const auto boundary = [&](ValueId value) {
             if (!graph_.semanticTree()) return true;
@@ -437,7 +506,11 @@ private:
         }
         if (!direct && (producerCacheRevision_ != graph_.owner().revision() || producerComponents_.size() > 262144))
             clearProducerComponents();
-        slang::flat_hash_map<Key, ProducerEntry, Hash> completed;
+        auto& traversal = [&]() -> auto& {
+            if constexpr (direct) return referenceTraversal_;
+            else return producerTraversal_;
+        }();
+        auto& [completed, active, pending] = traversal;
         const auto save = [&](Key key, Component parts, TargetDependencies targets = {}) {
             if (!direct && !key.expand) {
                 const auto owners = graph_.valueSemanticIds(key.value);
@@ -446,8 +519,7 @@ private:
             completed.emplace(key, ProducerEntry{std::move(parts), targets});
         };
         bool cycle = false;
-        slang::flat_hash_set<Key, Hash> active;
-        std::vector<std::pair<Key, bool>> pending{{start, false}};
+        pending.emplace_back(start, false);
         while (!pending.empty()) {
             const auto [key, ready] = pending.back();
             pending.pop_back();
@@ -486,7 +558,7 @@ private:
             }
             const auto operation = graph_.valueDef(key.value);
             if (!key.expand) {
-                if (direct && focusOwner && key.value == focusValue) {
+                if constexpr (direct) if (focusOwner && key.value == focusValue) {
                     bool known = false, selected = false;
                     for (const auto row : incoming) {
                         ++focusedBoundaryVisits_;
@@ -521,7 +593,8 @@ private:
                         continue;
                     }
                 }
-                const auto expanded = keyFor(key.value, true, key.user, key.slot);
+                auto expanded = key;
+                expanded.expand = true;
                 if (!ready) {
                     pending.emplace_back(key, true);
                     pending.emplace_back(expanded, false);
@@ -569,49 +642,59 @@ private:
                 continue;
             }
             active.erase(key);
-            std::vector<Component> inputs;
+            slang::SmallVector<std::span<const Element>, 4> inputs;
+            std::vector<Component> fallbackInputs;
             TargetDependencies targets;
             for (std::size_t slot = 0; slot < operands.size(); ++slot) {
                 const auto found = completed.find(keyFor(operands[slot], false, operation, static_cast<uint32_t>(slot)));
-                inputs.push_back(found == completed.end() ? source(operands[slot]) : found->second.parts);
-                if (found != completed.end()) targets.merge(found->second.targets);
+                if (found == completed.end()) {
+                    if (fallbackInputs.empty()) fallbackInputs.reserve(operands.size());
+                    inputs.push_back(fallbackInputs.emplace_back(source(operands[slot])));
+                } else {
+                    inputs.push_back(found->second.parts);
+                    if constexpr (!direct) targets.merge(found->second.targets);
+                }
             }
             Component result;
             if (kind == ::wolvrix::lib::dialect::grh::op::constant) result = {{ElementKind::Constant, width}};
             else if (kind == ::wolvrix::lib::dialect::grh::op::assign && inputs.size() == 1 &&
-                     graph_.valueWidth(operands[0]) == width) result = std::move(inputs.front());
+                     graph_.valueWidth(operands[0]) == width) result.append_range(inputs.front());
             else if (kind == ::wolvrix::lib::dialect::grh::op::concat) {
-                for (auto& input : inputs) appendComponent(result, std::move(input));
+                for (const auto input : inputs) appendComponent(result, input);
             } else if (kind == ::wolvrix::lib::dialect::grh::op::sliceStatic && inputs.size() == 1) {
                 if (const auto range = staticSlice(graph_, operation, operands.front()))
                     result = projectComponent(inputs.front(), range->low, range->high - range->low);
             } else if (kind == ::wolvrix::lib::dialect::grh::op::bitNot && inputs.size() == 1) {
-                result = std::move(inputs.front());
+                result.append_range(inputs.front());
                 if (!direct) for (auto& part : result) { part.kind = ElementKind::Space; part.source = {}; }
             } else if ((kind == ::wolvrix::lib::dialect::grh::op::bitAnd || kind == ::wolvrix::lib::dialect::grh::op::bitOr || kind == ::wolvrix::lib::dialect::grh::op::bitXor ||
                         kind == ::wolvrix::lib::dialect::grh::op::bitXnor || kind == ::wolvrix::lib::dialect::grh::op::mux) && inputs.size() >= 2) {
                 const auto first = kind == ::wolvrix::lib::dialect::grh::op::mux ? std::size_t(1) : std::size_t(0);
                 auto& left = inputs[first];
                 auto& right = inputs[first + 1];
-                if (direct) result = spaceComponent(width, std::span<const Component>(inputs).subspan(first, 2));
+                if constexpr (direct) result = spaceComponent(width, std::span(inputs).subspan(first, 2));
                 else {
                     bool same = left.size() == right.size();
                     for (std::size_t index = 0; same && index < left.size(); ++index)
                         same = left[index].width == right[index].width;
-                    if (constantComponent(left)) result = std::move(right);
-                    else if (constantComponent(right) || same) result = std::move(left);
+                    if (constantComponent(left)) result.append_range(right);
+                    else if (constantComponent(right) || same) result.append_range(left);
                     else result = spaceComponent(width);
                     for (auto& part : result) { part.kind = ElementKind::Space; part.source = {}; }
                 }
             }
-            if (result.empty()) result = spaceComponent(width, direct ? std::span<const Component>(inputs) :
-                                                                       std::span<const Component>{});
+            if (result.empty()) {
+                if constexpr (direct) result = spaceComponent(width, inputs);
+                else result = spaceComponent(width);
+            }
             save(key, std::move(result), targets);
         }
-        if (!direct && !cycle)
+        if constexpr (!direct) if (!cycle)
             for (const auto& [key, entry] : completed)
-                if (entry.targets.independent(target)) producerComponents_.try_emplace(ProducerKey{key.value, key.expand}, entry);
-        return std::move(completed.at(start).parts);
+                if (entry.targets.independent(target)) producerComponents_.try_emplace(key, entry);
+        auto result = std::move(completed.at(start).parts);
+        traversal.reset();
+        return result;
     }
 
     std::vector<Range> referenceRanges(std::span<const ValueId> sources, SemanticId selectedOwner = 0,
@@ -667,29 +750,29 @@ private:
             // This closure is shared by this consumer's roots only while the
             // graph is read-only. Value ownership, not operation membership,
             // defines the same boundary leaves as component().
-            std::unordered_set<ValueId, ValueIdHash> dependencies;
             const bool focused = selectedOwner && sources.size() == 1;
             if (focused) {
-                dependencies.insert(sources.front());
-                std::vector<ValueId> pending{sources.front()};
-                while (!pending.empty()) {
-                    const auto value = pending.back();
-                    pending.pop_back();
+                focusedDependencies_.clear();
+                focusedDependencies_.insert(sources.front());
+                dependencyPending_.push_back(sources.front());
+                while (!dependencyPending_.empty()) {
+                    const auto value = dependencyPending_.back();
+                    dependencyPending_.pop_back();
                     for (const auto use : graph_.valueUsers(value)) {
                         ++focusedDependencyVisits_;
                         if (graph_.opKind(use.operation) == ::wolvrix::lib::dialect::grh::op::registerReadPort) continue;
                         for (const auto result : graph_.opResults(use.operation)) {
-                            if (!dependencies.insert(result).second) continue;
+                            if (!focusedDependencies_.insert(result)) continue;
                             const auto owners = graph_.valueSemanticIds(result);
                             if (std::none_of(owners.begin(), owners.end(),
-                                [&](SemanticId owner) { return owner != consumer; })) pending.push_back(result);
+                                [&](SemanticId owner) { return owner != consumer; })) dependencyPending_.push_back(result);
                         }
                     }
                 }
             }
             const auto infer = [&](ValueId root, OperationId user = {}, uint32_t slot = std::numeric_limits<uint32_t>::max()) {
-                return component(root, consumer, true, selectedOwner, sources.size() == 1 ? sources.front() : ValueId{},
-                    false, user, slot, focused ? &dependencies : nullptr, projectedSources,
+                return component<true>(root, consumer, selectedOwner, sources.size() == 1 ? sources.front() : ValueId{},
+                    false, user, slot, focused ? &focusedDependencies_ : nullptr, projectedSources,
                     fromRegisterReads ? &sourceSet : nullptr);
             };
             if (!anchors.empty()) for (const auto anchor : anchors) collect(infer(anchor));
@@ -713,9 +796,9 @@ private:
         for (const auto operation : physicalConsumers) {
             ++referenceConsumerVisits_;
             const auto results = graph_.opResults(operation);
-            if (results.size() == 1) collect(component(results.front(), 0, true));
+            if (results.size() == 1) collect(component<true>(results.front(), 0));
             else if (::wolvrix::lib::dialect::grh::isRegisterWritePortKind(graph_.opKind(operation)) && graph_.opOperands(operation).size() >= 2)
-                collect(component(graph_.opOperands(operation)[1], 0, true));
+                collect(component<true>(graph_.opOperands(operation)[1], 0));
         }
         return ranges;
     }
@@ -913,7 +996,7 @@ private:
                 auto ranges = retryAliases ? request->second : array ? demandedRanges(result, selected) :
                     greedyPlan(graph_.valueWidth(result), referenceRanges(std::span<const ValueId>(&result, 1),
                         target, consumers, projectedSources.empty() ? nullptr : &projectedSources),
-                        component(result, target, false, 0, {}, true));
+                        component<false>(result, target, 0, {}, true));
                 plans.push_back({target, std::move(ranges), std::move(selected)});
             }
             for (const auto& plan : plans) {
@@ -1621,7 +1704,7 @@ private:
         // Reuse producer boundaries to connect matching alias children. A
         // downstream alias can have enough users to split without making the
         // same cut profitable in a whole-value upstream computation.
-        const auto parts = component(input, owner, false, 0, {}, true);
+        const auto parts = component<false>(input, owner, 0, {}, true);
         auto requested = ranges.rbegin();
         auto boundary = graph_.valueWidth(input);
         for (const auto& part : parts) {
@@ -1960,7 +2043,7 @@ private:
                 const auto operands = graph_.opOperands(writer);
                 const auto owners = graph_.opSemanticIds(writer);
                 if (operands.size() >= 2)
-                    update = component(operands[1], owners.empty() ? SemanticId{} : owners.front(), false);
+                    update = component<false>(operands[1], owners.empty() ? SemanticId{} : owners.front());
             }
             const auto references = referenceRanges(reads, 0, nullptr, nullptr, /*fromRegisterReads=*/true);
             const auto ranges = greedyPlan(family.type.width, references, update);
@@ -2496,6 +2579,10 @@ private:
     std::size_t focusedBoundaryVisits_ = 0;
     std::size_t directComponentVisits_ = 0;
     std::size_t focusedDependencyVisits_ = 0;
+    FocusedDependencies focusedDependencies_;
+    std::vector<ValueId> dependencyPending_;
+    ComponentTraversal<ProducerKey, ProducerHash> producerTraversal_;
+    ComponentTraversal<ReferenceKey, ReferenceHash> referenceTraversal_;
     std::unordered_map<ProducerKey, ProducerEntry, ProducerHash> producerComponents_;
     uint64_t producerCacheRevision_ = 0;
     std::size_t producerComponentCacheHits_ = 0;

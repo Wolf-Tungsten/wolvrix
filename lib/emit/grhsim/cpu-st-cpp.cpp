@@ -306,7 +306,10 @@ public:
           guardInlineComputeWords_(toggle(options, "guard-inline-compute-words", false)),
           branchlessPublications_(toggle(options, "branchless-publications", true)),
           inspectionArtifacts_(toggle(options, "inspection-artifacts", true)),
+          tableStateDump_(toggle(options, "table-state-dump", !singleClock_)),
           guardWriteArguments_(toggle(options, "guard-write-arguments", false)),
+          mergeWriteCallGuards_(!singleClock_ && maxLines_ >= 64 &&
+                                toggle(options, "merge-write-call-guards", true)),
           gateActivityWords_(!singleClock_ && toggle(options, "event-gate-activity-words", true)),
           computePrefetchLines_(singleClock_ || inlineSupernodes_ ? 0 :
                                 option(options, "compute-prefetch-lines", 16, true)),
@@ -411,8 +414,15 @@ private:
     bool compactSupernodeExpressions_;
     std::size_t inlineComputeSegmentBytes_;
     bool guardInlineComputeWords_;
-    bool branchlessPublications_, inspectionArtifacts_;
-    bool guardWriteArguments_, gateActivityWords_;
+    bool branchlessPublications_, inspectionArtifacts_, tableStateDump_;
+    std::size_t stateDumpShards_ = 0;
+    std::map<std::string, std::string> stateDumpTables_;
+    bool guardWriteArguments_, mergeWriteCallGuards_, gateActivityWords_;
+    struct EffectGuardCounts {
+        std::size_t writers = 0, calls = 0, guards = 0;
+        std::size_t mergedWriters = 0, mergedCalls = 0, writeGuards = 0;
+        std::size_t writeSupernodes = 0, earlyReturns = 0;
+    } effectGuardCounts_;
     std::size_t computePrefetchLines_, computePrefetchLookahead_;
     void writeComputePrefetch(std::ostream& out) const;
     bool compactNextArrays_;
@@ -677,17 +687,22 @@ private:
         std::vector<OperationId> arguments;
     };
     using GuardedOperations = std::unordered_set<OperationId, core::OperationIdHash>;
+    bool isGuardableArgumentProducer(OperationId op) const;
     GuardedWrite planGuardedWrite(const std::vector<OperationId>& ops) const;
     void operation(std::vector<Code>& code, OperationId op,
-                   std::span<const OperationId> guardedArguments = {});
-    void emitComputeOperations(std::vector<Code>& code, const std::vector<OperationId>& ops,
-                               const GuardedWrite& guardedWrite);
+                   std::span<const OperationId> guardedArguments = {}, bool enableTest = true);
+    std::optional<std::size_t> emitComputeOperations(std::vector<Code>& code, const std::vector<OperationId>& ops,
+                                                    const GuardedWrite& guardedWrite, bool writeSupernode);
+    std::optional<std::size_t> emitMergedGuards(
+        std::vector<Code>& code, const std::vector<OperationId>& ops, const GuardedWrite& guardedWrite,
+        const GuardedOperations& guarded, bool writeSupernode, const std::function<void(OperationId)>& emitOrdinary);
     ValueId writerEnableValue(OperationId op) const;
     Function buildSuperNode(std::size_t ordinal, std::string functionName, std::string activationFlags);
     std::string writerEnable(OperationId op);
     void writer(std::vector<Code>& code, OperationId op, bool enableTest = true);
-    void dpi(std::vector<Code>& code, OperationId op);
-    void task(std::vector<Code>& code, OperationId op, std::span<const OperationId> guardedArguments);
+    void dpi(std::vector<Code>& code, OperationId op, bool enableTest);
+    void task(std::vector<Code>& code, OperationId op, std::span<const OperationId> guardedArguments,
+              bool enableTest);
     void rearmEventCall(std::vector<Code>& code, OperationId op);
     void emitTaskCall(std::vector<Code>& code, OperationId op);
     static std::string outputTaskName(OperationId op) { return "output_task_" + std::to_string(op.index); }
@@ -698,6 +713,8 @@ private:
     void buildOutput();
     void buildInit();
     void buildConstantSources();
+    void buildTableStateDump();
+    void buildLegacyStateDump();
     void buildObservers();
     void buildRuntime();
     void addFunction(Function function, bool publicFunction = false) {
@@ -2253,6 +2270,24 @@ std::string CpuStEmitContext::expression(OperationId op, ValueId result, std::ve
     throw std::invalid_argument("CPU operation is not implemented: " + std::string(core::toString(kind)) + " at " + std::string(graph_.getOperation(op).symbolText()));
 }
 
+bool CpuStEmitContext::isGuardableArgumentProducer(OperationId op) const {
+    const auto narrowLogic = [&](ValueId id) {
+        const auto type = graph_.valueLogicalType(id);
+        return type.kind == core::ValueType::Logic && type.domain == core::LogicDomain::TwoState &&
+            type.shape.empty() && type.width <= 64;
+    };
+    const auto kind = graph_.opKind(op);
+    const auto results = graph_.opResults(op);
+    if (results.size() != 1 || core::operationEffect(graph_, op) != core::OpEffect::Pure ||
+        kind == dialect::grh::op::constant || kind == dialect::grhsim::op::systemFunction ||
+        operationIsElided(op) || leafPlans_.contains(op))
+        return false;
+    const auto result = results.front();
+    return !storage_.contains(result) && !graph_.valueIsOutput(result) && !snapshotViews_.contains(result) &&
+        !monitorSubscribers_.contains(result) && narrowLogic(result) &&
+        std::ranges::all_of(graph_.opOperands(op), narrowLogic);
+}
+
 CpuStEmitContext::GuardedWrite CpuStEmitContext::planGuardedWrite(const std::vector<OperationId>& ops) const {
     if (!guardWriteArguments_) return {};
     GuardedWrite plan;
@@ -2264,27 +2299,13 @@ CpuStEmitContext::GuardedWrite CpuStEmitContext::planGuardedWrite(const std::vec
     }
     if (!plan.task) return {};
 
-    const auto narrowLogic = [&](ValueId id) {
-        const auto type = graph_.valueLogicalType(id);
-        return type.kind == core::ValueType::Logic && type.domain == core::LogicDomain::TwoState &&
-            type.shape.empty() && type.width <= 64;
-    };
     std::unordered_set<OperationId, core::OperationIdHash> selected;
     // The reverse topological walk encounters every potential consumer first.
     // Include a producer only when every use can move into the same guard.
     for (auto it = ops.rbegin(); it != ops.rend(); ++it) {
         const auto op = *it;
-        const auto kind = graph_.opKind(op);
-        const auto results = graph_.opResults(op);
-        if (results.size() != 1 || core::operationEffect(graph_, op) != core::OpEffect::Pure ||
-            kind == dialect::grh::op::constant || kind == dialect::grhsim::op::systemFunction ||
-            operationIsElided(op) || leafPlans_.contains(op))
-            continue;
-        const auto result = results.front();
-        if (storage_.contains(result) || graph_.valueIsOutput(result) || snapshotViews_.contains(result) ||
-            monitorSubscribers_.contains(result) ||
-            !narrowLogic(result) || !std::ranges::all_of(graph_.opOperands(op), narrowLogic))
-            continue;
+        if (!isGuardableArgumentProducer(op)) continue;
+        const auto result = graph_.opResults(op).front();
         const auto users = graph_.valueUsers(result);
         if (users.empty() || !std::ranges::all_of(users, [&](const auto& user) {
                 return user.operation == plan.task ? user.operandIndex >= 2 : selected.contains(user.operation);
@@ -2296,8 +2317,165 @@ CpuStEmitContext::GuardedWrite CpuStEmitContext::planGuardedWrite(const std::vec
     return plan;
 }
 
-void CpuStEmitContext::emitComputeOperations(std::vector<Code>& code, const std::vector<OperationId>& ops,
-                                            const GuardedWrite& guardedWrite) {
+std::optional<std::size_t> CpuStEmitContext::emitMergedGuards(
+    std::vector<Code>& code, const std::vector<OperationId>& ops, const GuardedWrite& guardedWrite,
+    const GuardedOperations& guarded, bool writeSupernode, const std::function<void(OperationId)>& emitOrdinary) {
+    auto& counts = effectGuardCounts_;
+    counts.writeSupernodes += writeSupernode;
+    const auto isWriter = [&](OperationId op) { return dialect::grhsim::isWriter(graph_.opKind(op)); };
+    const auto isCall = [&](OperationId op) {
+        const auto kind = graph_.opKind(op);
+        return kind == dialect::grhsim::op::systemTask || kind == dialect::grhsim::op::dpicCall;
+    };
+    const auto enableOf = [&](OperationId op) -> ValueId {
+        if (isWriter(op)) return writerEnableValue(op);
+        if (!isCall(op)) return {};
+        // An initial system task also tests and updates its own once bit.
+        if (graph_.opKind(op) == dialect::grhsim::op::systemTask && attr(op, "procKind") == "initial") return {};
+        return graph_.opOperands(op)[1];
+    };
+    const auto omitted = [&](OperationId op) {
+        return !isWriter(op) && (guarded.contains(op) || operationIsElided(op));
+    };
+    const auto payload = [&](const auto& user) {
+        const auto firstPayload = graph_.opKind(user.operation) == dialect::grhsim::op::latchWritePort ? 1u : 2u;
+        return user.operandIndex >= firstPayload;
+    };
+    const auto payloadOnly = [&](std::size_t begin, std::size_t end) {
+        if (privateMuxRegionsEnabled_) return false;
+        const auto consumer = ops[end];
+        GuardedOperations producers;
+        for (auto i = end; i-- > begin;) {
+            const auto op = ops[i];
+            if (omitted(op)) continue;
+            if (!isGuardableArgumentProducer(op)) return false;
+            const auto users = graph_.valueUsers(graph_.opResults(op).front());
+            if (users.empty() || !std::ranges::all_of(users, [&](const auto& user) {
+                    return (user.operation == consumer && payload(user)) || producers.contains(user.operation);
+                }))
+                return false;
+            producers.insert(op);
+        }
+        return true;
+    };
+    std::optional<std::size_t> earlyReturn;
+    const auto firstStatement = code.size();
+    std::vector<std::size_t> statementStarts(ops.size());
+    std::size_t prefixBegin = 0;
+    bool earlierEffect = false;
+    for (std::size_t i = 0; i < ops.size();) {
+        statementStarts[i] = code.size();
+        const auto first = ops[i];
+        const auto enable = enableOf(first);
+        if (!enable) {
+            if (!guarded.contains(first)) emitOrdinary(first);
+            if (isCall(first)) {
+                ++counts.calls;
+                ++counts.guards;
+                earlierEffect = true;
+            }
+            ++i;
+            continue;
+        }
+        // F50's validated write supernodes have no outgoing data edges.
+        // Their writes update committed state and activity, never the boundary
+        // holding the enable. An opaque callback can reenter and publish a
+        // different boundary value, so only a private local survives it.
+        const bool localEnable = !storage_.contains(enable) && !snapshotViews_.contains(enable) &&
+            !directStates_.contains(enable);
+        auto end = i + 1, scan = end;
+        auto last = first;
+        std::size_t writers = isWriter(first), calls = isCall(first);
+        while (scan < ops.size()) {
+            const auto op = ops[scan];
+            if (!isWriter(op) && !isCall(op)) {
+                ++scan;
+                continue;
+            }
+            const bool monitor = graph_.opKind(last) == dialect::grhsim::op::systemTask && attr(last, "name") == "monitor";
+            if (enableOf(op) != enable || (!localEnable && !monitor && mayInterruptCompute(last)) ||
+                (!std::all_of(ops.begin() + end, ops.begin() + scan, omitted) && !payloadOnly(end, scan)))
+                break;
+            writers += isWriter(op);
+            calls += isCall(op);
+            last = op;
+            end = ++scan;
+        }
+        counts.writers += writers;
+        counts.calls += calls;
+        ++counts.guards;
+        counts.writeGuards += writers != 0;
+        const bool returnIfDisabled = !inlineSupernodes_ && writeSupernode && !earlierEffect && !calls &&
+            std::all_of(ops.begin() + end, ops.end(), omitted);
+        earlierEffect = true;
+        if (writers + calls == 1 && !returnIfDisabled) {
+            emitOrdinary(first);
+            prefixBegin = ++i;
+            continue;
+        }
+        if (writers + calls > 1) {
+            counts.mergedWriters += writers;
+            counts.mergedCalls += calls;
+        }
+        const auto cached = "write_enable_" + std::to_string(first.index);
+        const auto declaration = "if (const bool " + cached + " = static_cast<bool>(" + readSource(enable) + "); ";
+        const auto emitBody = [&](std::vector<Code>& destination) {
+            for (; i < end; ++i) {
+                const auto op = ops[i];
+                if (omitted(op)) continue;
+                const auto arguments = op == guardedWrite.task ? std::span<const OperationId>{guardedWrite.arguments} :
+                    std::span<const OperationId>{};
+                operation(destination, op, arguments, !isWriter(op) && !isCall(op));
+            }
+        };
+        if (returnIfDisabled) {
+            const auto producer = graph_.valueDef(enable);
+            const bool incomingEnable = !producer || executionOwner(producer) != owner_;
+            const bool privatePrefix = incomingEnable && counterSnapshot_.empty() &&
+                std::all_of(ops.begin(), ops.begin() + i, [&](OperationId op) {
+                    return omitted(op) || isGuardableArgumentProducer(op);
+                });
+            earlyReturn = privatePrefix ? firstStatement : code.size();
+            ++counts.earlyReturns;
+            code.insert(code.begin() + *earlyReturn, Code::block(declaration + "!" + cached + ")", {}));
+            emitBody(code);
+        } else {
+            std::vector<Code> body;
+            if (calls > 1 && !privateMuxRegionsEnabled_ && counterSnapshot_.empty()) {
+                GuardedOperations arguments, effects;
+                for (auto k = i; k < end; ++k) {
+                    if (isCall(ops[k]) || isWriter(ops[k])) effects.insert(ops[k]);
+                    else if (!omitted(ops[k])) arguments.insert(ops[k]);
+                }
+                auto start = i;
+                while (start > prefixBegin) {
+                    const auto op = ops[start - 1];
+                    if (!omitted(op)) {
+                        if (!isGuardableArgumentProducer(op)) break;
+                        const auto users = graph_.valueUsers(graph_.opResults(op).front());
+                        if (users.empty() || !std::ranges::all_of(users, [&](const auto& user) {
+                                return arguments.contains(user.operation) ||
+                                    (effects.contains(user.operation) && payload(user));
+                            }))
+                            break;
+                        arguments.insert(op);
+                    }
+                    --start;
+                }
+                const auto firstArgument = code.begin() + statementStarts[start];
+                body.insert(body.end(), std::make_move_iterator(firstArgument), std::make_move_iterator(code.end()));
+                code.erase(firstArgument, code.end());
+            }
+            emitBody(body);
+            code.push_back(Code::block(declaration + cached + ")", std::move(body)));
+        }
+        prefixBegin = i;
+    }
+    return earlyReturn;
+}
+
+std::optional<std::size_t> CpuStEmitContext::emitComputeOperations(
+    std::vector<Code>& code, const std::vector<OperationId>& ops, const GuardedWrite& guardedWrite, bool writeSupernode) {
     GuardedOperations guarded(guardedWrite.arguments.begin(), guardedWrite.arguments.end());
     const auto emit = [&](OperationId op) {
         if (op == guardedWrite.task) operation(code, op, guardedWrite.arguments);
@@ -2354,6 +2532,8 @@ void CpuStEmitContext::emitComputeOperations(std::vector<Code>& code, const std:
         }
     }
     const auto emitOrdered = [&](const auto& emitOrdinary) {
+        if (mergeWriteCallGuards_ && (writeSupernode || nba_->compute[ordinal_.at(owner_)].kind == sim::ComputeKind::Call))
+            return emitMergedGuards(code, ops, guardedWrite, guarded, writeSupernode, emitOrdinary);
         auto reset = resetWrites.begin();
         ValueId lastGuard;
         std::size_t guardEnd = 0, writersInGuard = 0;
@@ -2376,11 +2556,9 @@ void CpuStEmitContext::emitComputeOperations(std::vector<Code>& code, const std:
             writer(body, op, false);
             ++reset;
         }
+        return std::optional<std::size_t>{};
     };
-    if (!privateMuxRegionsEnabled_) {
-        emitOrdered(emit);
-        return;
-    }
+    if (!privateMuxRegionsEnabled_) return emitOrdered(emit);
     const auto numericScalar = [&](ValueId value) {
         const auto type = graph_.valueLogicalType(value);
         return type.kind == core::ValueType::Logic && type.shape.empty();
@@ -2504,7 +2682,7 @@ void CpuStEmitContext::emitComputeOperations(std::vector<Code>& code, const std:
         if (op == guardedWrite.task) emit(op);
         else emitRegion(emitRegion, code, op);
     };
-    emitOrdered(emitTopLevel);
+    return emitOrdered(emitTopLevel);
 }
 
 std::string CpuStEmitContext::privateMuxStats() const {
@@ -2519,20 +2697,20 @@ std::string CpuStEmitContext::privateMuxStats() const {
 }
 
 void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op,
-                                std::span<const OperationId> guardedArguments) {
+                                std::span<const OperationId> guardedArguments, bool enableTest) {
     OperationScope origin(currentOperation_, op);
     CodeOrigin annotation{code, code.size(), inspectionArtifacts_ ? "o" + std::to_string(op.index) : "",
                           operationDescription(op)};
     const auto kind = graph_.opKind(op);
     const auto args = graph_.opOperands(op), results = graph_.opResults(op);
     if (dialect::grhsim::isWriter(kind)) {
-        writer(code, op);
+        writer(code, op, enableTest);
         return;
     }
     if (operationIsElided(op)) return;
     countOperation(code, op);
-    if (kind == ::wolvrix::lib::dialect::grhsim::op::systemTask) { task(code, op, guardedArguments); return; }
-    if (kind == ::wolvrix::lib::dialect::grhsim::op::dpicCall) { dpi(code, op); return; }
+    if (kind == ::wolvrix::lib::dialect::grhsim::op::systemTask) { task(code, op, guardedArguments, enableTest); return; }
+    if (kind == ::wolvrix::lib::dialect::grhsim::op::dpicCall) { dpi(code, op, enableTest); return; }
     if (results.size() != 1) throw std::invalid_argument("CPU expects one result for compute/read operation");
     const auto id = results[0]; const auto type = graph_.valueLogicalType(id);
     if (const auto source = constantStrings_.find(id); source != constantStrings_.end()) {
@@ -3117,7 +3295,7 @@ void CpuStEmitContext::writer(std::vector<Code>& code, OperationId op, bool enab
     append();
 }
 
-void CpuStEmitContext::dpi(std::vector<Code>& code, OperationId op) {
+void CpuStEmitContext::dpi(std::vector<Code>& code, OperationId op, bool enableTest) {
     const auto imported = graph_.findOperation(attr(op, "targetImportSymbol"));
     const auto directions = ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph_, imported, "argsDirection").value();
     const auto widths = ::wolvrix::lib::core::readAttribute<std::vector<int64_t>>(graph_, imported, "argsWidth").value();
@@ -3171,18 +3349,23 @@ void CpuStEmitContext::dpi(std::vector<Code>& code, OperationId op) {
     }
     if (!scheduleEffect_.empty()) body.push_back(scheduleCount(scheduleEffect_ + " = true;"));
     rearmEventCall(body, op);
-    const auto condition = nba_ ? readSource(args[1]) : fireExpression(args[0]) + " && " + readSource(args[1]);
-    code.push_back(Code::block("if (" + condition + ")", std::move(body)));
+    if (enableTest) {
+        const auto condition = nba_ ? readSource(args[1]) : fireExpression(args[0]) + " && " + readSource(args[1]);
+        code.push_back(Code::block("if (" + condition + ")", std::move(body)));
+    } else {
+        code.insert(code.end(), std::make_move_iterator(body.begin()), std::make_move_iterator(body.end()));
+    }
 }
 
 void CpuStEmitContext::task(std::vector<Code>& code, OperationId op,
-                           std::span<const OperationId> guardedArguments) {
+                           std::span<const OperationId> guardedArguments, bool enableTest) {
     const auto name = attr(op, "name");
     static const std::set<std::string> supported{"display", "write", "strobe", "monitor", "fdisplay", "fwrite", "info", "warning", "error", "fatal", "finish", "stop"};
     if (!supported.contains(name) || attr(op, "procKind") == "final")
         throw std::invalid_argument("CPU system task is not implemented: " + name);
     const auto args = graph_.opOperands(op);
-    std::string condition = nba_ ? readSource(args[1]) : fireExpression(args[0]) + " && " + readSource(args[1]);
+    std::string condition;
+    if (enableTest) condition = nba_ ? readSource(args[1]) : fireExpression(args[0]) + " && " + readSource(args[1]);
     const bool once = attr(op, "procKind") == "initial";
     if (once) condition += " && !" + fieldRef(kSystemState, this->name(op));
     std::vector<Code> body;
@@ -3207,7 +3390,8 @@ void CpuStEmitContext::task(std::vector<Code>& code, OperationId op,
     if (!scheduleEffect_.empty()) body.push_back(scheduleCount(scheduleEffect_ + " = true;"));
     if (!scheduleChanged_.empty() && (once || name == "strobe"))
         body.push_back(scheduleCount(scheduleChanged_ + " = true;"));
-    code.push_back(Code::block("if (" + condition + ")", std::move(body)));
+    if (!condition.empty()) code.push_back(Code::block("if (" + condition + ")", std::move(body)));
+    else code.insert(code.end(), std::make_move_iterator(body.begin()), std::make_move_iterator(body.end()));
 }
 
 void CpuStEmitContext::rearmEventCall(std::vector<Code>& code, OperationId op) {
@@ -3404,7 +3588,8 @@ void CpuStEmitContext::writeScheduleCounters(std::ostream& header) const {
 Function CpuStEmitContext::buildSuperNode(std::size_t ordinal, std::string functionName, std::string activationFlags) {
     const auto& key = computeOwners_[ordinal];
     Function function{std::move(functionName)};
-    if (nba_ && !inlineSupernodes_ && nba_->compute[ordinal].kind == sim::ComputeKind::Write) {
+    const bool writeSupernode = nba_ && nba_->compute[ordinal].kind == sim::ComputeKind::Write;
+    if (writeSupernode && !inlineSupernodes_) {
         function.parameters = "bool* needs_next_round";
         function.locals.push_back({"bool*", "needs_next_round", "{}", true});
     }
@@ -3469,7 +3654,7 @@ Function CpuStEmitContext::buildSuperNode(std::size_t ordinal, std::string funct
         if (singleClock_) for (const auto state : sharedNextStates_[ordinal])
             if (!scalarNextSlots_.contains(state) || resetWakeOwners_.contains(state))
                 code.push_back(Code::line(nextStateWritten(state) + " = false;"));
-        emitComputeOperations(code, ops, planGuardedWrite(ops));
+        const auto earlyReturn = emitComputeOperations(code, ops, planGuardedWrite(ops), writeSupernode);
         if (singleClock_) for (const auto state : sharedNextStates_[ordinal]) {
             // CUR still contains the value that NEXT held at entry. Using it
             // here lets overlapping writes cancel without a separate snapshot.
@@ -3490,6 +3675,7 @@ Function CpuStEmitContext::buildSuperNode(std::size_t ordinal, std::string funct
             code.push_back(Code::block("if (" + nextStateWritten(state) + " && " +
                 nextStateRef(state) + " != " + stateRef(state) + ")", std::move(publish)));
         }
+        const auto epilogue = code.size();
         finishPublications(code);
         if (!scheduleClock_.empty()) {
             for (const auto& [state, before] : snapshots)
@@ -3507,6 +3693,12 @@ Function CpuStEmitContext::buildSuperNode(std::size_t ordinal, std::string funct
             })
         }));
         code.push_back(Code::line("GRHSIM_PERF_COUNT(computeBatchExecCount);"));
+        if (earlyReturn) {
+            // A disabled write still completes the supernode and its counters.
+            auto& disabled = code[*earlyReturn].body;
+            disabled.assign(code.begin() + epilogue, code.end());
+            disabled.push_back(Code::line("return;", true));
+        }
     });
     computeActivationFlags_.clear();
     if (!inlineSupernodes_ && usesComputeActivationFlags_) {
@@ -4574,22 +4766,94 @@ void CpuStEmitContext::buildRuntime() {
     }; addFunction(std::move(driver));
 }
 
-void CpuStEmitContext::buildObservers() {
-    if (!counterSnapshot_.empty()) {
-        Function counts{"dump_execution_counts", "std::FILE *stream", "void", true};
-        counts.locals = {{"std::FILE*", "stream", "{}", true}, {"std::size_t", "i"}, {"std::uint64_t", "total"}};
-        counts.body = {Code::block("if (@stream@)", {
-            Code::line("std::fputs(" + quote("grhsim-execution-counts.v1\t__GRHSIM_EXECUTION_BINDING__\n") + ", @stream@);"),
-            Code::line("std::fprintf(@stream@, \"evals\\t%llu\\n\", static_cast<unsigned long long>(opExecEvals_));"),
-            Code::line("@total@ = 0;"),
-            Code::block("for (@i@ = 0; @i@ < opExecCounts_.size(); ++@i@)", {
-                Code::line("std::fprintf(@stream@, \"%llu\\t%llu\\n\", static_cast<unsigned long long>(@i@), static_cast<unsigned long long>(opExecCounts_[@i@]));"),
-                Code::line("@total@ += opExecCounts_[@i@];")
-            }),
-            Code::line("std::fprintf(@stream@, \"total\\t%llu\\nend\\t%llu\\n\", static_cast<unsigned long long>(@total@), static_cast<unsigned long long>(opExecCounts_.size()));")
-        })};
-        addFunction(std::move(counts), true);
-    }
+void CpuStEmitContext::buildTableStateDump() {
+    Function print{"dumpStateFields", "std::FILE *stream, const char* labels, std::span<const StateDumpField> fields", "void", true};
+    print.locals = {{"std::FILE*", "stream", "{}", true}, {"const char*", "labels", "{}", true},
+        {"std::span<const StateDumpField>", "fields", "{}", true}, {"std::size_t", "i"},
+        {"const StateDumpField*", "field"}, {"const unsigned char*", "data"}, {"const unsigned char*", "cell"},
+        {"std::size_t", "row"}, {"std::size_t", "word"}, {"std::uint64_t", "bits"}};
+    const auto line = [](std::string text) { return Code::line(std::move(text)); };
+    const auto block = Code::block;
+    print.body = {block("for (@i@ = 0; @i@ < @fields@.size(); ++@i@)", {
+        line("@field@ = &@fields@[@i@];"),
+        line("@data@ = reinterpret_cast<const unsigned char*>(this) + @field@->offset;"),
+        line("std::fputs(@labels@ + @field@->label, @stream@);"),
+        Code::conditional("@field@->kind == StateDumpKind::String", {
+            line("std::fputs(reinterpret_cast<const std::string*>(@data@)->c_str(), @stream@);")
+        }, {
+            block("for (@row@ = @field@->rows; @row@ > 0; --@row@)", {
+                line("@cell@ = @data@ + (@row@ - 1) * @field@->bytes;"),
+                Code::conditional("@field@->kind == StateDumpKind::Bit", {
+                    line("std::fprintf(@stream@, \"%u\", *reinterpret_cast<const bool*>(@cell@) ? 1u : 0u);")
+                }, {
+                    Code::conditional("@field@->width <= 64", {
+                        line("@bits@ = 0;"),
+                        line("std::memcpy(&@bits@, @cell@, @field@->bytes);"),
+                        line("std::fprintf(@stream@, \"%0*llx\", int(@field@->bytes * 2), static_cast<unsigned long long>(@bits@));")
+                    }, {
+                        block("for (@word@ = @field@->bytes / 8; @word@ > 0; --@word@)", {
+                            line("std::memcpy(&@bits@, @cell@ + (@word@ - 1) * 8, sizeof(@bits@));"),
+                            line("std::fprintf(@stream@, \"%016llx\", static_cast<unsigned long long>(@bits@));")
+                        })
+                    })
+                })
+            })
+        }),
+        line("std::fputc('\\n', @stream@);")
+    })};
+    addFunction(std::move(print));
+
+    Function dump{"dumpState", "std::FILE *stream", "void", true};
+    dump.locals.push_back({"std::FILE*", "stream", "{}", true});
+    std::vector<Code> calls;
+    std::string labels, descriptors;
+    std::size_t labelBytes = 0, fields = 0;
+    const auto flushShard = [&] {
+        if (!fields) return;
+        const auto suffix = std::to_string(stateDumpShards_++);
+        const auto table = "state_dump_fields_" + suffix;
+        const auto pool = "state_dump_labels_" + suffix;
+        Function shard{"dumpState_shard_" + suffix, "std::FILE *stream", "void", true};
+        // Clang provides the layout even for classes with both public and
+        // private fields. Keep the diagnostic suppression local to the table.
+        stateDumpTables_.emplace(shard.name,
+            "static constexpr char " + pool + "[] =\n" + labels + ";\n"
+            "#pragma clang diagnostic push\n#pragma clang diagnostic ignored \"-Winvalid-offsetof\"\n"
+            "const " + class_ + "::StateDumpField " + class_ + "::" + table + "[] = {\n" +
+            descriptors + "};\n#pragma clang diagnostic pop\n\n");
+        shard.body.push_back(Code::line("dumpStateFields(stream, ::" + pool + ", " + table + ");"));
+        calls.push_back(Code::line(shard.name + "(@stream@);"));
+        addFunction(std::move(shard));
+        labels.clear(); descriptors.clear();
+        labelBytes = fields = 0;
+    };
+    const auto field = [&](std::string label, const std::string& member, const LogicalType& type) {
+        const bool string = type.kind == core::ValueType::String;
+        const bool real = type.kind == core::ValueType::Real;
+        const auto width = string ? 0 : real ? 64 : type.leafWidth();
+        const auto rows = string || real ? 1 : type.width / width;
+        const auto bytes = string ? 0 : nativeLogicBytes(width);
+        const char* kind = string ? "String" : real ? "Real" : width == 1 && !type.isSigned ? "Bit" : "Logic";
+        label += '=';
+        label += '\0';
+        labels += "    " + quote(label) + '\n';
+        descriptors += "    {__builtin_offsetof(" + class_ + ", " + member + "), " +
+            std::to_string(rows) + ", " + std::to_string(labelBytes) + ", " + std::to_string(width) + ", " +
+            std::to_string(bytes) + ", StateDumpKind::" + kind + "},\n";
+        labelBytes += label.size();
+        // Bound the amount of initializer work and source text in one shard.
+        if (++fields == 2048 || labels.size() + descriptors.size() >= tuBytes_ / 2) flushShard();
+    };
+    for (const auto& port : inputs_) field("input/" + port.name, identifier(port.name), graph_.valueLogicalType(port.value));
+    for (const auto& port : outputs_) field("output/" + port.name, identifier(port.name), graph_.valueLogicalType(port.value));
+    for (const auto state : states_) field("state/" + std::string(graph_.getOperation(state).symbolText()),
+        stateRef(state), dialect::grh::stateLogicalType(graph_, state));
+    flushShard();
+    dump.body.push_back(Code::block("if (@stream@)", std::move(calls)));
+    addFunction(std::move(dump), true);
+}
+
+void CpuStEmitContext::buildLegacyStateDump() {
     Function dump{"dumpState", "std::FILE *stream", "void", true};
     dump.locals.push_back({"std::FILE*", "stream", "{}", true});
     inFunction(dump, {}, [&](auto& code) {
@@ -4624,6 +4888,26 @@ void CpuStEmitContext::buildObservers() {
         for (const auto state : states_) dumpValue("state/" + std::string(graph_.getOperation(state).symbolText()), stateRef(state), dialect::grh::stateLogicalType(graph_, state));
         code.push_back(Code::block("if (@stream@)", std::move(body)));
     }); addFunction(std::move(dump), true);
+}
+
+void CpuStEmitContext::buildObservers() {
+    if (!counterSnapshot_.empty()) {
+        Function counts{"dump_execution_counts", "std::FILE *stream", "void", true};
+        counts.locals = {{"std::FILE*", "stream", "{}", true}, {"std::size_t", "i"}, {"std::uint64_t", "total"}};
+        counts.body = {Code::block("if (@stream@)", {
+            Code::line("std::fputs(" + quote("grhsim-execution-counts.v1\t__GRHSIM_EXECUTION_BINDING__\n") + ", @stream@);"),
+            Code::line("std::fprintf(@stream@, \"evals\\t%llu\\n\", static_cast<unsigned long long>(opExecEvals_));"),
+            Code::line("@total@ = 0;"),
+            Code::block("for (@i@ = 0; @i@ < opExecCounts_.size(); ++@i@)", {
+                Code::line("std::fprintf(@stream@, \"%llu\\t%llu\\n\", static_cast<unsigned long long>(@i@), static_cast<unsigned long long>(opExecCounts_[@i@]));"),
+                Code::line("@total@ += opExecCounts_[@i@];")
+            }),
+            Code::line("std::fprintf(@stream@, \"total\\t%llu\\nend\\t%llu\\n\", static_cast<unsigned long long>(@total@), static_cast<unsigned long long>(opExecCounts_.size()));")
+        })};
+        addFunction(std::move(counts), true);
+    }
+    if (tableStateDump_) buildTableStateDump();
+    else buildLegacyStateDump();
     Function counters{"perf_counters", "", class_ + "::PerfCounters", true};
     counters.body = {Code::line("return perf_;", true)}; addFunction(std::move(counters), true);
     Function enableProfile{"set_runtime_profile_enabled", "bool enabled"};
@@ -5105,6 +5389,8 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     };
     const auto spoolFunction = [&](WrittenFunctions group) {
         for (auto& emitted : group.functions) {
+            if (auto table = stateDumpTables_.extract(emitted.name); !table.empty())
+                emitted.definition.insert(0, std::move(table.mapped()));
             definitions.push_back({emitted.definition.size()});
             if (timing_.enabled()) { ++writtenFunctions_; writtenBytes_ += emitted.definition.size(); }
             bodies << emitted.definition;
@@ -5226,6 +5512,11 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     if (hasBlockedActivity()) memberNames.insert({"compute_blocked_words_", "compute_blocked_byte"});
     if (!deferredTasks_.empty()) memberNames.insert("OutputTask");
     if (!counterSnapshot_.empty()) { memberNames.insert("opExecCounts_"); memberNames.insert("opExecEvals_"); }
+    if (tableStateDump_) {
+        memberNames.insert({"StateDumpKind", "StateDumpField"});
+        for (std::size_t shard = 0; shard < stateDumpShards_; ++shard)
+            memberNames.insert("state_dump_fields_" + std::to_string(shard));
+    }
     for (const auto& [store, fields] : fields_) memberNames.insert(store);
     for (const auto& name : functionNames_) memberNames.insert(name);
     const auto port = [&](const core::Port& port) {
@@ -5241,6 +5532,16 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
         << "    struct PerfCounters {\n        std::uint64_t evalCount=0, round1Count=0, round2Count=0, totalRoundCount=0, computeBatchExecCount=0, commitBatchExecCount=0, touchedScalarStateCount=0, touchedWriteCount=0, commitEnableWordSkips=0, commitShadowExecCount=0;\n    };\n";
     for (std::size_t i = 0; i < functionNames_.size(); ++i) if (publicFunctions_.contains(functionNames_[i])) header << written[i].functions[0].declaration;
     header << "private:\n";
+    if (tableStateDump_) {
+        header << "    enum class StateDumpKind : std::uint8_t { Bit, Logic, Real, String };\n"
+                  "    struct StateDumpField {\n"
+                  "        std::size_t offset, rows;\n"
+                  "        std::uint32_t label, width, bytes;\n"
+                  "        StateDumpKind kind;\n"
+                  "    };\n";
+        for (std::size_t shard = 0; shard < stateDumpShards_; ++shard)
+            header << "    static const StateDumpField state_dump_fields_" << shard << "[];\n";
+    }
     if (rowNextStates_.size() != bitmapNextArrays_.size()) header << R"CPP(
     template<std::size_t RowCount, class Index, bool TrackRows, bool TrackFull> struct PendingArrayRows {
         std::array<std::uint64_t, TrackRows ? (RowCount + 63) / 64 : 0> dirty{};
@@ -5477,6 +5778,18 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     if (computePrefetchLines_)
         manifest << ",\n  \"compute_prefetch_lines\": " << computePrefetchLines_
                  << ",\n  \"compute_prefetch_lookahead\": " << computePrefetchLookahead_;
+    if (mergeWriteCallGuards_) {
+        const auto& counts = effectGuardCounts_;
+        manifest << ",\n  \"effect_guards\": {\"write_sites\": " << counts.writers
+                 << ", \"call_sites\": " << counts.calls
+                 << ", \"guards_before\": " << counts.writers + counts.calls
+                 << ", \"guards_after\": " << counts.guards
+                 << ", \"write_guards_after\": " << counts.writeGuards
+                 << ", \"merged_write_sites\": " << counts.mergedWriters
+                 << ", \"merged_call_sites\": " << counts.mergedCalls
+                 << ", \"write_supernodes\": " << counts.writeSupernodes
+                 << ", \"early_returns\": " << counts.earlyReturns << '}';
+    }
     if (nestedPrivateMuxRegions_) manifest << ",\n  \"nested_private_mux_regions\": true";
     if (compactSupernodeExpressions_) manifest << ",\n  \"compact_supernode_expressions\": true";
     if (smallNextArrayBytes_) manifest << ",\n  \"small_next_array_bytes\": " << smallNextArrayBytes_;

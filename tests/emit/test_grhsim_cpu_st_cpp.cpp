@@ -403,6 +403,55 @@ void manualCase(Fixture& fixture, std::string label, std::size_t budget,
     manualCase(fixture.design, fixture.session, std::move(label), budget, support, body, waveform, attributes);
 }
 
+void testTableStateDump() {
+    namespace core = ::wolvrix::lib::core;
+    namespace grh = ::wolvrix::lib::dialect::grh;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    fixture.input("bit_value");
+    fixture.input("wide", 137);
+    const auto input = [&](std::string_view name, const core::LogicalType& type) {
+        const auto value = graph.createValue(graph.internSymbol(name), type);
+        graph.bindInputPort(name, value);
+    };
+    auto signedType = Fixture::type(13);
+    signedType.isSigned = true;
+    input("signed_value", signedType);
+    input("real_value", {core::ValueType::Real, 64, false, core::LogicDomain::TwoState, {}});
+    input("text", {core::ValueType::String, 0, false, core::LogicDomain::TwoState, {}});
+    input("rows", Fixture::type(144, {2, 3}));
+    input("wide_rows", Fixture::type(130, {2}));
+    const auto state = fixture.state("reg_q", 12);
+    grh::setStateInitSpec(graph, state, {{grh::InitKind::Constant, "12'h6ab"}});
+    graph.bindOutputPort("receipt", fixture.read(state));
+    fixture.convert();
+    fixture.split();
+    partitionEvent(fixture);
+
+    const std::string driver = R"CPP(
+model.init();
+model.bit_value = true;
+model.signed_value = -2;
+model.wide = (static_cast<unsigned _BitInt(192)>(0x1ab) << 128) | 0x12345u;
+model.real_value = -0.0;
+model.text = std::string("saved\0suffix", 12);
+model.rows = {{{0x120001u, 0x340002u, 0x560003u}, {0x780004u, 0x9a0005u, 0xbc0006u}}};
+model.wide_rows = {static_cast<unsigned _BitInt(128)>(1) << 64, 0xabcdefu};
+model.eval();
+assert(model.receipt == 0x6ab);
+model.dumpState(nullptr);
+model.dumpState(stdout);
+)CPP";
+    for (const auto* mode : {"off", "on"}) {
+        const auto label = std::string("state-dump-") + mode;
+        manualCase(fixture, label, 16, "", driver, false, {{"table-state-dump", mode}});
+    }
+    std::ofstream make(artifact("Makefile"), std::ios::app);
+    make << "\n.PHONY: compare-state-dump\nrun: compare-state-dump\n"
+         << "compare-state-dump: state-dump-off state-dump-on\n"
+         << "\tcmp state-dump-off/observations.txt state-dump-on/observations.txt\n";
+}
+
 // A few emitter regressions replace the partitioner's result to exercise a
 // particular schedule. Freeze the synthetic partition dependencies as well.
 void setTestComputeOrder(Fixture& fixture, std::vector<std::string> order) {
@@ -1615,6 +1664,126 @@ std::cout.rdbuf(previous);
             require(guard != std::string::npos && division != std::string::npos && taskCall != std::string::npos &&
                         division < taskCall && sharedCalculation < guard,
                     "Private divide did not move into the write argument guard");
+        }
+    }
+}
+
+void testMergedWriteCallGuards() {
+    namespace grh = wolvrix::lib::dialect::grh::op;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    const auto clock = fixture.input("clock"), enable = fixture.input("enable");
+    const auto overrideEnable = fixture.input("override_enable"), index = fixture.input("index", 2);
+    const auto data = fixture.input("data", 8), mask = fixture.input("mask", 8);
+    const auto callEnable = fixture.compute(grh::bitAnd, Fixture::type(1), {enable, fixture.input("call_gate")});
+    const auto value = fixture.state("value", 8), array = fixture.state("cells", 16, {2});
+    const auto sampled = fixture.state("sampled", 8);
+    const auto replacement = fixture.constant(8, "8'ha5");
+    const auto oldValue = fixture.read(value);
+    const auto capture = fixture.write(grh::registerWritePort, sampled, {enable, oldValue, clock});
+    const std::array writes{
+        fixture.write(grh::registerWritePort, value, {enable, data, clock}),
+        fixture.write(grh::registerWriteArrayPort, array, {enable, index, data, clock}),
+        fixture.write(grh::registerWritePort, value, {overrideEnable, replacement, clock}),
+        fixture.write(grh::registerWriteMaskPort, value, {enable, data, mask, clock}),
+        fixture.write(grh::registerWriteArrayMaskPort, array, {enable, index, replacement, mask, clock}),
+    };
+    graph.bindOutputPort("scalar_out", oldValue);
+    graph.bindOutputPort("array_out", fixture.read(array));
+    graph.bindOutputPort("sampled_out", fixture.read(sampled));
+
+    const auto quotient = fixture.compute(grh::div, Fixture::type(8), {data, fixture.constant(8, "8'd7")});
+    const auto print = [&](std::string format, auto argument) {
+        const auto literal = fixture.compute(grh::constant,
+            {wolvrix::lib::core::ValueType::String, 1, false, wolvrix::lib::core::LogicDomain::TwoState, {}}, {});
+        graph.setAttr(graph.valueDef(literal), "constValue", std::move(format));
+        const auto call = fixture.task("write", {callEnable, literal, argument, clock}, {"posedge"});
+        graph.setAttr(call, "firrtl.effectKind", std::string("printf"));
+        return call;
+    };
+    const auto first = print("A=%0d ", quotient);
+    const auto imported = graph.createOperation(grh::dpicImport, graph.internSymbol("guard_test_callback"));
+    graph.setAttr(imported, "argsName", std::vector<std::string>{"data"});
+    graph.setAttr(imported, "argsDirection", std::vector<std::string>{"input"});
+    graph.setAttr(imported, "argsWidth", std::vector<int64_t>{8});
+    graph.setAttr(imported, "argsSigned", std::vector<bool>{false});
+    graph.setAttr(imported, "hasReturn", false);
+    const auto callback = graph.createOperation(grh::dpicCall);
+    graph.setAttr(callback, "targetImportSymbol", std::string("guard_test_callback"));
+    graph.setAttr(callback, "eventEdge", std::vector<std::string>{"posedge"});
+    for (const auto operand : {callEnable, data, clock}) graph.addOperand(callback, operand);
+    const auto flipped = fixture.compute(grh::bitXor, Fixture::type(8), {data, fixture.constant(8, "8'd15")});
+    const auto last = print("B=%0d\n", flipped);
+
+    fixture.convert();
+    fixture.split();
+    run(fixture.design, "activity-partition", fixture.session);
+    // Exercise multiple void calls in a single same-edge supernode.
+    for (const auto op : graph.operations()) {
+        const auto path = owner(graph, op);
+        if (path.size() == 3 && path[0] == "compute")
+            graph.setAttr(op, sim::kPartition, Owner{"compute", "prepare", "node"});
+    }
+    for (const auto op : writes) graph.setAttr(op, sim::kPartition, Owner{"compute", "writes", "writer"});
+    graph.setAttr(capture, sim::kPartition, Owner{"compute", "capture", "writer"});
+    for (const auto op : {first, callback, last, graph.valueDef(callEnable), graph.valueDef(quotient), graph.valueDef(flipped)})
+        graph.setAttr(op, sim::kPartition, Owner{"compute", "calls", "node"});
+    setTestComputeOrder(fixture, {"prepare", "capture", "writes", "calls"});
+    run(fixture.design, "split-compute-nba", fixture.session);
+
+    const std::string support = R"CPP(
+#include <iostream>
+#include <sstream>
+extern "C" void guard_test_callback(std::uint8_t data) { std::cout << "D=" << unsigned(data) << ' '; }
+)CPP";
+    const std::string body = R"CPP(
+model.init();
+model.call_gate = true;
+std::ostringstream output;
+auto* previous = std::cout.rdbuf(output.rdbuf());
+const auto pulse = [&](bool enable, bool overrideEnable, unsigned index, unsigned data, unsigned mask) {
+    model.enable = enable;
+    model.override_enable = overrideEnable;
+    model.index = index;
+    model.data = data;
+    model.mask = mask;
+    model.clock = false;
+    model.eval();
+    model.clock = true;
+    model.eval();
+    const auto writes = model.perf_counters().touchedWriteCount;
+    model.eval();
+    assert(model.perf_counters().touchedWriteCount == writes);
+};
+pulse(false, true, 0, 99, 0xff);
+assert(model.scalar_out == 0xa5 && model.sampled_out == 0 && model.array_out[0] == 0);
+assert(model.perf_counters().touchedWriteCount == 1);
+assert(output.str().empty());
+pulse(true, true, 0, 63, 0x0f);
+assert(model.scalar_out == 0xaf && model.sampled_out == 0xa5 && model.array_out[0] == 0x35);
+assert(model.perf_counters().touchedWriteCount == 7);
+assert(output.str() == "A=9 D=63 B=48\n");
+pulse(true, false, 3, 21, 0xff);
+assert(model.scalar_out == 21 && model.sampled_out == 0xaf);
+assert(model.array_out[0] == 0x35 && model.array_out[1] == 0);
+assert(model.perf_counters().touchedWriteCount == 10);
+pulse(false, false, 1, 0, 0xff);
+assert(model.scalar_out == 21 && model.sampled_out == 0xaf && model.array_out[1] == 0);
+assert(model.perf_counters().touchedWriteCount == 10);
+assert(output.str() == "A=9 D=63 B=48\nA=3 D=21 B=26\n");
+std::cout.rdbuf(previous);
+)CPP";
+    for (const auto& [mode, budget] : {std::pair{"off", 1024}, {"on", 1024}, {"off", 16}, {"on", 16}}) {
+        const auto label = std::string("merged-write-call-guards-") + mode + "-b" + std::to_string(budget);
+        manualCase(fixture, label, budget, support, body, false,
+                   {{"merge-write-call-guards", mode}, {"guard-write-arguments", "on"},
+                    {"inline-supernodes", "off"}, {"private-mux-regions", "off"}});
+        if (std::string_view(mode) == "on" && budget == 1024) {
+            const auto manifest = readFile(artifact(label) / "model" / "manifest.json");
+            require(std::regex_search(manifest, std::regex(R"("merged_write_sites":\s*[1-9])")),
+                    "Same-ValueId writes did not share a guard");
+            require(std::regex_search(manifest, std::regex(R"("merged_call_sites":\s*3\b)")),
+                    "Same-ValueId system task and DPI calls did not share a guard");
         }
     }
 }
@@ -6340,9 +6509,11 @@ int main() {
     // Literal-format cases join the same generated-model execution target.
     try { testChunkWriter(); testModels(); testNamedModelStores(); testMultipleComputePartitionActivation(); testLargeStoreConstruction(); testChunkExecution(); testEffectsAndCalls(); testFirrtlLiteralFormats(); testDpiTriggerActivation(); testDpiIntegralAliases(); testDpiMixedTypes(); testArrayViewsAndWide(); testContiguousArrayImages(); testPackedBoolUnpack(); testLargeConcatExpressions(); testArrayViewElision(); testReadmemAndRandomInit(); testNonconvergence(); testMemoryActivationAndCancellation(); testDeferredTasks(); testScalarCancellation(); testWholeArrayWriteActivation(); testWaveformContents(); testExecutionCounters(); generateObservationModels(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    try { testTableStateDump(); }
+    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     try { testSingleClockNext(); testSingleClockGroupedNextFanout(); testSingleClockChangeDrivenTasks(); testSingleClockNextAfterDpiException(); testSingleClockFirrtlResetAndDivider(); testSingleClockMixedWriter(); testDpiEventSample(); testSystemVerilogMonitor(); testUnclockedTaskActivation(); testCombArrayUpdate(); testGuardedWriteArguments(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-    try { testSameRoundComputePropagation(); testComputePendingWordGuard(); testComputeBatchGuard();
+    try { testMergedWriteCallGuards(); testSameRoundComputePropagation(); testComputePendingWordGuard(); testComputeBatchGuard();
           testSingleClockCompactComputeDispatch();
           testSingleClockArrayWriteActivation();
           testComputePendingAfterDpiException(); testEvalPortLifetime(); }

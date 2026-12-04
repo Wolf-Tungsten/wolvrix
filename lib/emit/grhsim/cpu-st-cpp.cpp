@@ -232,6 +232,9 @@ std::string mask(int64_t width) {
     const int64_t container = (width + 63) / 64 * 64;
     return "((~(" + unsignedType(width) + ")0)>>" + std::to_string(container - width) + ")";
 }
+std::string logicCast(const std::string& text, const LogicalType& type) {
+    return "static_cast<" + cppType(scalarType(type)) + ">(" + text + ")";
+}
 std::string clean(std::string text, const LogicalType& type) {
     if (type.kind != core::ValueType::Logic) return text;
     const auto scalar = scalarType(type);
@@ -294,6 +297,7 @@ public:
               : GrhSimCpuStCpp::defaultPrivateMuxRegions)),
           nestedPrivateMuxRegions_(privateMuxRegionsEnabled_ && toggle(options, "nested-private-mux-regions", false)),
           compactBoundaries_(toggle(options, "compact-boundaries", true)),
+          elideRedundantMasks_(!singleClock_ && toggle(options, "elide-redundant-masks", true)),
           privateMuxThreshold_(option(options, "private-mux-threshold", singleClock_
               ? GrhSimSingleClockCpuStCpp::defaultPrivateMuxThreshold
               : GrhSimCpuStCpp::defaultPrivateMuxThreshold, true)),
@@ -324,6 +328,13 @@ public:
             throw std::invalid_argument("inline-compute-segment-bytes requires inline-supernodes");
         if (guardInlineComputeWords_ && !inlineComputeSegmentBytes_)
             throw std::invalid_argument("guard-inline-compute-words requires inline-compute-segment-bytes");
+        if (!singleClock_ && !options.attributes.contains("elide-redundant-masks")) {
+            if (const auto* setting = std::getenv("WOLVRIX_GRHSIM_ELIDE_REDUNDANT_MASKS"); setting && *setting) {
+                auto configured = options;
+                configured.attributes.emplace("elide-redundant-masks", setting);
+                elideRedundantMasks_ = toggle(configured, "elide-redundant-masks", true);
+            }
+        }
         if (!singleClock_ && !inlineSupernodes_) {
             // The frozen-checkpoint workflow selects experimental attributes without a CLI change.
             if (const auto* experiment = std::getenv("WOLVRIX_GRHSIM_EMIT_PREFETCH"); experiment && *experiment) {
@@ -407,6 +418,7 @@ private:
     void buildNextCommit();
     std::size_t maxLines_, tuBytes_, maxRounds_;
     bool inlineSupernodes_, privateMuxRegionsEnabled_, nestedPrivateMuxRegions_, compactBoundaries_;
+    bool elideRedundantMasks_;
     std::size_t privateMuxThreshold_;
     bool guardComputeBatches_;
     bool compactComputeDispatch_;
@@ -681,6 +693,8 @@ private:
     void finishPublications(std::vector<Code>& code);
     void publish(std::vector<Code>& code, ValueId value, const std::string& source);
     std::string fireExpression(ValueId value);
+    std::string convertPacked(const std::string& text, const LogicalType& source, const LogicalType& target) const;
+    bool expressionFits(OperationId op, const LogicalType& type) const;
     std::string expression(OperationId op, ValueId result, std::vector<Code>& code);
     struct GuardedWrite {
         OperationId task;
@@ -2083,13 +2097,58 @@ void CpuStEmitContext::copy(std::vector<Code>& code, const std::string& destinat
     unpack(code, destination, target, scalar, sourceType.width);
 }
 
+std::string CpuStEmitContext::convertPacked(const std::string& text, const LogicalType& source,
+                                            const LogicalType& target) const {
+    if (elideRedundantMasks_ && source.kind == core::ValueType::Logic &&
+        target.kind == core::ValueType::Logic && !source.isSigned && source.width <= target.width)
+        return logicCast(text, target);
+    return convert(text, source, target);
+}
+
+bool CpuStEmitContext::expressionFits(OperationId op, const LogicalType& type) const {
+    if (!elideRedundantMasks_ || type.kind != core::ValueType::Logic) return false;
+    namespace grh = dialect::grh::op;
+    const auto kind = graph_.opKind(op);
+    // Widening signed native operands for binary operators can introduce
+    // sign bits. With a padded host type the canonical pattern is positive.
+    if (kind == grh::bitAnd || kind == grh::bitOr || kind == grh::bitXor)
+        return !type.isSigned || type.width >= 64 || type.width != nativeLogicBytes(type.width) * 8;
+    if (kind == grh::mux || (kind == grh::lShr && !type.isSigned))
+        return true;
+    if (kind == grh::logicAnd || kind == grh::logicOr || kind == grh::logicNot ||
+        (kind >= grh::reduceAnd && kind <= grh::reduceXnor) ||
+        kind == grh::eq || kind == grh::ne || kind == grh::caseEq || kind == grh::caseNe ||
+        kind == grh::wildcardEq || kind == grh::wildcardNe ||
+        kind == grh::lt || kind == grh::le || kind == grh::gt || kind == grh::ge)
+        return true;
+    const auto args = graph_.opOperands(op);
+    if (kind == grh::concat) {
+        auto remaining = type.width;
+        for (const auto arg : args) {
+            const auto source = graph_.valueLogicalType(arg);
+            if (source.kind != core::ValueType::Logic || source.isSigned || source.width > remaining)
+                return false;
+            remaining -= source.width;
+        }
+        return true;
+    }
+    if (kind == grh::sliceStatic || kind == grh::sliceDynamic) {
+        const auto source = graph_.valueLogicalType(args.front());
+        if (source.isSigned || !source.shape.empty()) return false;
+        const auto offset = kind == grh::sliceStatic
+            ? core::readAttribute<int64_t>(graph_, op, "sliceStart").value() : 0;
+        return offset >= 0 && source.width - offset <= type.width;
+    }
+    return false;
+}
+
 std::string CpuStEmitContext::expression(OperationId op, ValueId result, std::vector<Code>& code) {
     const auto kind = graph_.opKind(op);
     const auto args = graph_.opOperands(op);
     const auto type = scalarType(graph_.valueLogicalType(result));
     const auto a = [&](std::size_t i) { return packed(args[i], code); };
     const auto t = [&](std::size_t i) { return scalarType(graph_.valueLogicalType(args[i])); };
-    const auto c = [&](std::size_t i) { return convert(a(i), t(i), type); };
+    const auto c = [&](std::size_t i) { return convertPacked(a(i), t(i), type); };
     const auto number = [&](std::string_view name) { return ::wolvrix::lib::core::readAttribute<int64_t>(graph_, op, name).value(); };
     const auto staticSlice = [&](ValueId value, int64_t offset, int64_t width) -> std::optional<std::string> {
         const auto sourceType = graph_.valueLogicalType(value);
@@ -2170,7 +2229,7 @@ std::string CpuStEmitContext::expression(OperationId op, ValueId result, std::ve
         const auto width = std::max(t(0).width, t(1).width);
         auto target = t(0); target.width = width; target.isSigned = t(0).isSigned && t(1).isSigned;
         const auto extend = [&](std::size_t i) {
-            const auto text = convert(a(i), t(i), target);
+            const auto text = convertPacked(a(i), t(i), target);
             return target.isSigned ? signedValue(text, width) : "static_cast<" + unsignedType(width) + ">(" + text + ")";
         };
         return "(" + extend(0) + found->second + extend(1) + ")";
@@ -2192,7 +2251,7 @@ std::string CpuStEmitContext::expression(OperationId op, ValueId result, std::ve
     if (kind == ::wolvrix::lib::dialect::grh::op::shl || kind == ::wolvrix::lib::dialect::grh::op::lShr || kind == ::wolvrix::lib::dialect::grh::op::aShr) {
         const auto amount = "static_cast<" + unsignedType(t(1).width) + ">(" + a(1) + ")";
         const auto source = a(0);
-        const auto converted = convert(source, t(0), type);
+        const auto converted = convertPacked(source, t(0), type);
         const auto shifted = kind == ::wolvrix::lib::dialect::grh::op::aShr ? signedValue(converted, type.width) :
             "static_cast<" + unsignedType(std::max(type.width, 64)) + ">(" + converted + ")";
         const auto overflow = kind == ::wolvrix::lib::dialect::grh::op::aShr ? "(" + shifted + "<0 ? " + mask(type.width) + " : 0)" : "0";
@@ -2859,7 +2918,10 @@ void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op,
         return;
     } else {
         const auto text = expression(op, id, code);
-        if (type.shape.empty()) code.push_back(Code::line(destination + " = " + clean(text, type) + ";"));
+        if (type.shape.empty()) {
+            const auto rhs = expressionFits(op, type) ? logicCast(text, type) : clean(text, type);
+            code.push_back(Code::line(destination + " = " + rhs + ";"));
+        }
         else {
             const auto scalar = temporary(unsignedType(type.width), "packed_bits");
             code.push_back(Code::line(scalar + " = " + clean(text, scalarType(type)) + ";"));

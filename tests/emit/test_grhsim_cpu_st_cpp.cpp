@@ -6435,6 +6435,75 @@ for (unsigned epoch=0; epoch<2; ++epoch) {
         manualCase(fixture,"numeric-selects-b" + std::to_string(budget),budget,support,body,false);
 }
 
+void testRedundantMaskElision() {
+    namespace grh = wolvrix::lib::dialect::grh::op;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    const auto a = fixture.input("mask_a", 7);
+    const auto b = fixture.input("mask_b", 8);
+    const auto wide = fixture.input("mask_wide", 65);
+    const auto word = fixture.input("mask_word", 64);
+    const auto amount = fixture.input("mask_amount", 8);
+    auto signedType = Fixture::type(8);
+    signedType.isSigned = true;
+    const auto signedByte = graph.createValue(graph.internSymbol("mask_signed"), signedType);
+    graph.bindInputPort("mask_signed", signedByte);
+    const auto result = [&](const char* name, auto kind, unsigned width,
+                            std::initializer_list<wolvrix::lib::core::ValueId> args) {
+        const auto value = fixture.compute(kind, Fixture::type(width), args);
+        graph.bindOutputPort(name, value);
+        return value;
+    };
+    result("mask_mixed", grh::bitOr, 8, {a, b});
+    result("mask_extension", grh::bitXor, 9, {signedByte, a});
+    result("mask_word_result", grh::bitOr, 64, {word, a});
+    const auto comparison = result("mask_cmp", grh::lt, 1, {a, b});
+    result("mask_select", grh::mux, 65, {comparison, wide, word});
+    result("mask_shift", grh::lShr, 65, {wide, amount});
+    const auto joined = result("mask_concat", grh::concat, 72, {wide, a});
+    const auto upper = result("mask_upper", grh::sliceStatic, 65, {joined});
+    graph.setAttr(graph.valueDef(upper), "sliceStart", int64_t{7});
+    graph.setAttr(graph.valueDef(upper), "sliceEnd", int64_t{71});
+    fixture.convert();
+    fixture.split();
+    partitionEvent(fixture);
+    const std::string body = R"CPP(
+using Wide = unsigned _BitInt(128);
+model.init();
+for (unsigned i = 0; i < 256; ++i) {
+    model.mask_a = static_cast<std::uint8_t>(i);
+    model.mask_b = static_cast<std::uint8_t>(255 - i);
+    model.mask_signed = static_cast<std::int8_t>(i);
+    model.mask_word = UINT64_C(0xfedcba9876543210) ^ i;
+    const Wide wide = (Wide(1) << 64) | Wide(model.mask_word);
+    model.mask_wide = wide | (Wide(1) << 100);
+    model.mask_amount = static_cast<std::uint8_t>(i);
+    model.eval();
+    const auto a = i & 127u, b = 255 - i;
+    const auto extended = i < 128 ? i : i + 256;
+    assert(model.mask_mixed == (a | b));
+    assert(model.mask_extension == (extended ^ a));
+    assert(model.mask_word_result == (model.mask_word | a));
+    assert(model.mask_cmp == (a < b));
+    assert(model.mask_select == (a < b ? wide : Wide(model.mask_word)));
+    assert(model.mask_shift == (i < 65 ? wide >> i : Wide(0)));
+    assert(model.mask_concat == ((wide << 7) | a));
+    assert(model.mask_upper == wide);
+}
+)CPP";
+    manualCase(fixture, "redundant-masks-off", 1024, "", body, false, {{"elide-redundant-masks", "off"}});
+    manualCase(fixture, "redundant-masks-on", 1024, "", body, false, {{"elide-redundant-masks", "on"}});
+    const auto off = generatedCpp(artifact("redundant-masks-off") / "model");
+    const auto on = generatedCpp(artifact("redundant-masks-on") / "model");
+    const auto count = [](const std::string& source) {
+        std::size_t found = 0;
+        for (auto at = source.find("&UINT64_C("); at != std::string::npos;
+             at = source.find("&UINT64_C(", at + 1)) ++found;
+        return found;
+    };
+    require(count(on) < count(off), "Redundant mask fixture did not exercise the emitter switch");
+}
+
 void testNarrowConstantLogicalShifts() {
     Fixture fixture; auto& graph = fixture.graph;
     const auto data = fixture.input("shift_data", 128);
@@ -6693,7 +6762,7 @@ int main() {
           testSameRoundComputePropagation(); testComputePendingWordGuard(); testComputeBatchGuard();
           testSingleClockCompactComputeDispatch();
           testSingleClockArrayWriteActivation();
-          testComputePendingAfterDpiException(); testEvalPortLifetime(); }
+          testComputePendingAfterDpiException(); testEvalPortLifetime(); testRedundantMaskElision(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     try { testComputeClockIsolation(); testWriterPriorityAndDerivedEdges(); testWritersAcrossEvents(); testComputeActivityAcrossBytes(); testLargeWriterGroup(); testWriterStateRead(); testMultipleClockEnables(); testCommitArraySnapshots(); testMaskedViewBits(); testStaticArrayWindows(); testDynamicArrayBits(); testPackedArrayConstants(); testSnapshotIdentityViews(); testLeafAssemblyViews(); testLeafAssemblyEdges(); testLeafAssemblyConstants(); testPrivateMuxRegions(); testNestedPrivateMuxRegions(); testNumericSelects(); testNarrowConstantLogicalShifts(); testIndexedMemoryWake(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

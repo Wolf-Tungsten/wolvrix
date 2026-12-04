@@ -308,6 +308,10 @@ public:
           inspectionArtifacts_(toggle(options, "inspection-artifacts", true)),
           guardWriteArguments_(toggle(options, "guard-write-arguments", false)),
           gateActivityWords_(!singleClock_ && toggle(options, "event-gate-activity-words", true)),
+          computePrefetchLines_(singleClock_ || inlineSupernodes_ ? 0 :
+                                option(options, "compute-prefetch-lines", 16, true)),
+          computePrefetchLookahead_(computePrefetchLines_ ?
+                                    option(options, "compute-prefetch-lookahead", 0, true) : 0),
           compactNextArrays_(singleClock_ && toggle(options, "compact-next-arrays", singleClock_)),
           smallNextArrayBytes_(compactNextArrays_ ? option(options, "small-next-array-bytes", 512, true) : 0),
           bitmapNextArrayRows_(compactNextArrays_ && toggle(options, "bitmap-next-array-rows", singleClock_)),
@@ -317,6 +321,23 @@ public:
             throw std::invalid_argument("inline-compute-segment-bytes requires inline-supernodes");
         if (guardInlineComputeWords_ && !inlineComputeSegmentBytes_)
             throw std::invalid_argument("guard-inline-compute-words requires inline-compute-segment-bytes");
+        if (!singleClock_ && !inlineSupernodes_) {
+            // The frozen-checkpoint workflow selects experimental attributes without a CLI change.
+            if (const auto* experiment = std::getenv("WOLVRIX_GRHSIM_EMIT_PREFETCH"); experiment && *experiment) {
+                auto configured = options;
+                const std::string_view selection(experiment);
+                const auto comma = selection.find(',');
+                if (comma == std::string_view::npos)
+                    throw std::invalid_argument("WOLVRIX_GRHSIM_EMIT_PREFETCH requires lines,lookahead");
+                configured.attributes.try_emplace("compute-prefetch-lines", selection.substr(0, comma));
+                configured.attributes.try_emplace("compute-prefetch-lookahead", selection.substr(comma + 1));
+                computePrefetchLines_ = option(configured, "compute-prefetch-lines", 0, true);
+                computePrefetchLookahead_ = computePrefetchLines_ ?
+                    option(configured, "compute-prefetch-lookahead", 0, true) : 0;
+            }
+        }
+        if (computePrefetchLines_ > 32 || computePrefetchLookahead_ > 2)
+            throw std::invalid_argument("Compute prefetch requires at most 32 lines and 2 lookahead bytes");
         phase("constructed");
     }
 
@@ -392,6 +413,8 @@ private:
     bool guardInlineComputeWords_;
     bool branchlessPublications_, inspectionArtifacts_;
     bool guardWriteArguments_, gateActivityWords_;
+    std::size_t computePrefetchLines_, computePrefetchLookahead_;
+    void writeComputePrefetch(std::ostream& out) const;
     bool compactNextArrays_;
     std::size_t smallNextArrayBytes_;
     bool bitmapNextArrayRows_;
@@ -1306,6 +1329,41 @@ void CpuStEmitContext::writeActivityGateMasks(std::ostream& out) const {
         out << ", " << offset;
     }
     out << "};\n}\n\n";
+}
+
+void CpuStEmitContext::writeComputePrefetch(std::ostream& out) const {
+    out << "#if defined(__x86_64__) && defined(__ELF__)\n"
+        << "[[gnu::noinline]] void " << class_ << "::prefetch_compute(std::size_t first, unsigned bits) {\n"
+        << R"CPP(    // The Itanium x86-64 ABI stores the address of a non-virtual member first.
+    using Model = )CPP" << class_ << R"CPP(;
+    union Entry {
+        void (Model::*plain)();
+        void (Model::*write)(bool*);
+        void (Model::*publish)(std::uint8_t*);
+        void (Model::*write_publish)(bool*, std::uint8_t*);
+        constexpr Entry(decltype(plain) ptr) : plain(ptr) {}
+        constexpr Entry(decltype(write) ptr) : write(ptr) {}
+        constexpr Entry(decltype(publish) ptr) : publish(ptr) {}
+        constexpr Entry(decltype(write_publish) ptr) : write_publish(ptr) {}
+    };
+    static_assert(sizeof(Entry) == 2 * sizeof(std::uintptr_t));
+    static constexpr Entry addresses[]{
+)CPP";
+    for (std::size_t ordinal = 0; ordinal < computeOwners_.size(); ++ordinal) {
+        if (ordinal % 6 == 0) out << "        ";
+        out << "&Model::sn_" << ordinal << ',';
+        out << (ordinal % 6 == 5 || ordinal + 1 == computeOwners_.size() ? '\n' : ' ');
+    }
+    out << "    };\n"
+        << "    while (bits) {\n"
+        << "        std::uintptr_t address;\n"
+        << "        std::memcpy(&address, &addresses[first + std::countr_zero(bits)], sizeof(address));\n"
+        << "        bits &= bits - 1;\n"
+        << "        for (unsigned line = 0; line < " << computePrefetchLines_ << "; ++line)\n"
+        << "            __builtin_prefetch(reinterpret_cast<const void*>(address + 64 * line), 0, 2);\n"
+        << "    }\n"
+        << "}\n"
+        << "#endif\n";
 }
 
 void CpuStEmitContext::analyzeBoundaries() {
@@ -3699,6 +3757,14 @@ void CpuStEmitContext::buildPhases() {
                 wordBody.push_back(Code::line(pending + " &= " + blocked + ";"));
             }
         }
+        if (computePrefetchLines_) {
+            const auto target = word + computePrefetchLookahead_;
+            if (target < wordCount) {
+                const auto bits = target == word && useLocalFlags ? flags : visibleByte(target);
+                const auto pendingAhead = target == word ? "(" + bits + " & (" + bits + " - 1))" : bits;
+                wordBody.push_back(Code::line("prefetch_compute(" + std::to_string(target * 8) + ", " + pendingAhead + ");"));
+            }
+        }
         const auto counterBegin = counterSites_.size();
         std::vector<Local> wordLocals;
         if (useLocalFlags) wordLocals.push_back({"std::uint8_t", flagsName});
@@ -5329,6 +5395,10 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
         header << "        return pending != 0;\n"
             << "    }\n";
     }
+    if (computePrefetchLines_ && !computeOwners_.empty())
+        header << "#if defined(__x86_64__) && defined(__ELF__)\n"
+               << "    static void prefetch_compute(std::size_t first, unsigned bits);\n"
+               << "#else\n    static void prefetch_compute(std::size_t, unsigned) {}\n#endif\n";
 
     header << "    PerfCounters perf_{};\n    bool profileEnabled_ = WOLVRIX_GRHSIM_SN_TIMING;\n"
         << "    std::array<std::uint64_t,(WOLVRIX_GRHSIM_SN_TIMING ? " << computeOwners_.size() << " : 0)> snTimeTicks_{}, snTimeFires_{};\n";
@@ -5404,6 +5474,9 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
         << ",\n  \"max_function_lines\": " << maxLines_ << ",\n  \"max_tu_bytes\": " << tuBytes_;
     if (inlineComputeSegmentBytes_) manifest << ",\n  \"inline_compute_segment_bytes\": " << inlineComputeSegmentBytes_;
     if (guardInlineComputeWords_) manifest << ",\n  \"guard_inline_compute_words\": true";
+    if (computePrefetchLines_)
+        manifest << ",\n  \"compute_prefetch_lines\": " << computePrefetchLines_
+                 << ",\n  \"compute_prefetch_lookahead\": " << computePrefetchLookahead_;
     if (nestedPrivateMuxRegions_) manifest << ",\n  \"nested_private_mux_regions\": true";
     if (compactSupernodeExpressions_) manifest << ",\n  \"compact_supernode_expressions\": true";
     if (smallNextArrayBytes_) manifest << ",\n  \"small_next_array_bytes\": " << smallNextArrayBytes_;
@@ -5462,6 +5535,15 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
         if (activityGateGroup) flush();
     }
     flush();
+    if (computePrefetchLines_ && !computeOwners_.empty()) {
+        const auto path = prefix_ + "_compute_prefetch.cpp";
+        unit.open(staging / path, std::ios::binary);
+        unit << preamble;
+        writeComputePrefetch(unit);
+        unit.close();
+        finished(path);
+        sources.push_back(path);
+    }
     timing_.mark("translation-units-written", {{"units", sources.size()}, {"definitions", definitions.size()}, {"body_bytes", writtenBytes_}});
     bodyInput.close(); std::filesystem::remove(bodyPath);
     if (inspectionArtifacts_) {

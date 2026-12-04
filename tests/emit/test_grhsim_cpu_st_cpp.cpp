@@ -919,9 +919,10 @@ assert(model.perf_counters().computeBatchExecCount == after.computeBatchExecCoun
                {{"inline-compute-segment-bytes", "1048576"}, {"guard-inline-compute-words", "on"}});
     const auto guardedSegmentCpp = generatedCpp(artifact(guardedSegmentLabel) / "model");
     const auto guardedSegmentStats = readFile(artifact(guardedSegmentLabel) / "model" / "activation-stats.json");
+    const auto trailingGuard = "    if ((compute_partition_pending_bits[8] & ~compute_blocked_byte(8))) {";
     require(guardedSegmentCpp.find("if (compute_pending_word(0))") != std::string::npos &&
                 guardedSegmentCpp.find("if (compute_pending_word(8))") == std::string::npos &&
-                guardedSegmentCpp.find("    if (compute_partition_pending_bits[8]) {") != std::string::npos &&
+                guardedSegmentCpp.find(trailingGuard) != std::string::npos &&
                 guardedSegmentStats.find("\"guarded_inline_compute_words\": 1") != std::string::npos,
             "An inline segment must guard a full group and dispatch a trailing byte directly");
     const std::string guardedSplitLabel = "compute-pending-word-guard-inline-split";
@@ -930,7 +931,7 @@ assert(model.perf_counters().computeBatchExecCount == after.computeBatchExecCoun
     const auto guardedSplitCpp = generatedCpp(artifact(guardedSplitLabel) / "model");
     require(guardedSplitCpp.find("    compute_active_batch_0();\n    compute_active_batch_1();") != std::string::npos &&
                 guardedSplitCpp.find("compute_pending_word(") == std::string::npos &&
-                guardedSplitCpp.find("    if (compute_partition_pending_bits[8]) {") != std::string::npos,
+                guardedSplitCpp.find(trailingGuard) != std::string::npos,
             "Wide guards must never span the boundary between inline Compute segments");
     for (const auto budget : {47u, 1024u}) {
         const auto sparseLabel = "compute-pending-word-guard-sparse-b" + std::to_string(budget);

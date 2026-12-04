@@ -20,6 +20,7 @@ struct Stimulus {
     std::uint8_t data = 0;
     unsigned addr = 0;
     unsigned arrayMode = 0;
+    bool resetPulseBeforeEval = false;
 };
 
 struct Observation {
@@ -179,6 +180,10 @@ std::string evaluate(GrhSIM_top& model) {
 
 void step(GrhSIM_top& model, Reference& reference, const Stimulus& in,
           unsigned epoch, unsigned index, unsigned instance) {
+    if (in.resetPulseBeforeEval) {
+        model.rst = true;
+        model.rst = false;
+    }
     model.clk = in.clk;
     model.rst = in.rst;
     model.gate_enable = in.gate;
@@ -223,6 +228,8 @@ std::vector<Stimulus> stimuli(std::uint32_t seed) {
         {.clk = true, .gate = true, .call = true, .write = true, .data = 42, .arrayMode = 3},
         // Change the clock-gate enable while the clock is high.
         {.clk = true, .call = true, .write = true, .data = 42, .arrayMode = 3},
+        // A complete reset pulse between samples leaves the nonzero async state intact.
+        {.clk = true, .call = true, .write = true, .data = 42, .arrayMode = 3, .resetPulseBeforeEval = true},
         {.call = true, .write = true, .data = 42, .arrayMode = 3},
         {.clk = true, .call = true, .write = true, .data = 42, .arrayMode = 3},
         {.call = true, .write = true, .data = 42, .arrayMode = 3},

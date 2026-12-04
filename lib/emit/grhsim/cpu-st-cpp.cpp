@@ -307,6 +307,7 @@ public:
           branchlessPublications_(toggle(options, "branchless-publications", true)),
           inspectionArtifacts_(toggle(options, "inspection-artifacts", true)),
           guardWriteArguments_(toggle(options, "guard-write-arguments", false)),
+          gateActivityWords_(!singleClock_ && toggle(options, "event-gate-activity-words", true)),
           compactNextArrays_(singleClock_ && toggle(options, "compact-next-arrays", singleClock_)),
           smallNextArrayBytes_(compactNextArrays_ ? option(options, "small-next-array-bytes", 512, true) : 0),
           bitmapNextArrayRows_(compactNextArrays_ && toggle(options, "bitmap-next-array-rows", singleClock_)),
@@ -386,7 +387,7 @@ private:
     std::size_t inlineComputeSegmentBytes_;
     bool guardInlineComputeWords_;
     bool branchlessPublications_, inspectionArtifacts_;
-    bool guardWriteArguments_;
+    bool guardWriteArguments_, gateActivityWords_;
     bool compactNextArrays_;
     std::size_t smallNextArrayBytes_;
     bool bitmapNextArrayRows_;
@@ -419,6 +420,13 @@ private:
         }
     };
     std::map<std::vector<ValueId>, std::size_t, EventGateEdgesLess> eventGates_;
+    // Activity bytes are packed into little-endian 64-bit words for gate updates.
+    using ActivityWordMasks = std::map<std::size_t, std::uint64_t>;
+    std::vector<ActivityWordMasks> gateActivityMasks_;
+    ActivityWordMasks initiallyBlocked_;
+    std::vector<std::uint8_t> gatedActivityBytes_;
+    bool hasBlockedActivity() const { return !initiallyBlocked_.empty(); }
+    void writeActivityGateMasks(std::ostream& out) const;
     std::vector<std::string> computeFunctionNames_;
     std::size_t sparseComputeByteCount_ = 0;
     std::size_t guardedComputeBatchCount_ = 0;
@@ -1230,20 +1238,32 @@ void CpuStEmitContext::analyze() {
 }
 
 void CpuStEmitContext::analyzeEventGates() {
-    const auto condition = [&](bool unconditional, const std::vector<ValueId>& edges) -> std::string {
+    const auto condition = [&](bool unconditional, const std::vector<ValueId>& edges,
+                               std::optional<std::size_t> owner = {}) -> std::string {
         if (unconditional) return {};
+        if (gateActivityWords_ && owner) {
+            const auto word = *owner / 64;
+            const auto mask = std::uint64_t{1} << (*owner % 64);
+            initiallyBlocked_[word] |= mask;
+            gatedActivityBytes_[*owner / 8] |= std::uint8_t{1} << (*owner % 8);
+        }
         if (edges.empty()) return "false";
         const auto gate = eventGates_.try_emplace(edges, eventGates_.size()).first->second;
+        if (gateActivityWords_ && owner) {
+            gateActivityMasks_.resize(eventGates_.size());
+            gateActivityMasks_[gate][*owner / 64] |= std::uint64_t{1} << (*owner % 64);
+        }
         return "event_gate_open_[" + std::to_string(gate) + "]";
     };
     if (nba_->compute.size() != computeOwners_.size())
         throw std::invalid_argument("CPU NBA schedule has a different Compute owner count");
+    if (gateActivityWords_) gatedActivityBytes_.resize((computeOwners_.size() + 7) / 8);
     computeGateConditions_.reserve(computeOwners_.size());
     for (std::size_t i = 0; i < nba_->compute.size(); ++i) {
         const auto& node = nba_->compute[i];
         if (node.owner != computeOwners_[i][1])
             throw std::invalid_argument("CPU NBA schedule has a different Compute order");
-        computeGateConditions_.push_back(node.gate ? condition(node.gate->unconditional, node.gate->edges) : "");
+        computeGateConditions_.push_back(node.gate ? condition(node.gate->unconditional, node.gate->edges, i) : "");
         if (node.kind == sim::ComputeKind::Write) {
             for (const auto op : members_.at(computeOwners_[i])) {
                 if (!dialect::grhsim::isWriter(graph_.opKind(op))) continue;
@@ -1254,6 +1274,25 @@ void CpuStEmitContext::analyzeEventGates() {
     nbaGateConditions_.reserve(nba_->blocks.size());
     for (const auto& block : nba_->blocks)
         nbaGateConditions_.push_back(condition(block.levelSensitive, block.edges));
+}
+
+void CpuStEmitContext::writeActivityGateMasks(std::ostream& out) const {
+    out << "namespace {\n"
+        << "struct ActivityGateMask { std::size_t word; std::uint64_t mask; };\n"
+        << "constexpr std::array<ActivityGateMask, "
+        << std::accumulate(gateActivityMasks_.begin(), gateActivityMasks_.end(), std::size_t{0},
+                           [](std::size_t count, const auto& masks) { return count + masks.size(); })
+        << "> activity_gate_masks{{\n";
+    for (const auto& masks : gateActivityMasks_)
+        for (const auto& [word, mask] : masks)
+            out << "    {" << word << ", UINT64_C(" << mask << ")},\n";
+    out << "}};\nconstexpr std::size_t activity_gate_offsets[]{0";
+    std::size_t offset = 0;
+    for (const auto& masks : gateActivityMasks_) {
+        offset += masks.size();
+        out << ", " << offset;
+    }
+    out << "};\n}\n\n";
 }
 
 void CpuStEmitContext::analyzeBoundaries() {
@@ -1677,7 +1716,14 @@ void CpuStEmitContext::activate(std::vector<Code>& code, const Destinations& des
         const auto value = changed.empty() ? bits : "static_cast<std::uint8_t>(-" + changed + ") & " + bits;
         if (localFlags) {
             usesComputeActivationFlags_ = true;
-            code.push_back(Code::line(computeActivationFlags_ + " |= " + value + ";"));
+            if (hasBlockedActivity() && (gatedActivityBytes_[word] & mask)) {
+                const auto blocked = "compute_blocked_byte(" + std::to_string(word) + ")";
+                code.push_back(Code::line(std::string(activity) + "[" + std::to_string(word) + "] |= " +
+                                          value + " & " + blocked + ";"));
+                code.push_back(Code::line(computeActivationFlags_ + " |= " + value + " & ~" + blocked + ";"));
+            } else {
+                code.push_back(Code::line(computeActivationFlags_ + " |= " + value + ";"));
+            }
         } else {
             code.push_back(Code::line(std::string(activity) + "[" + std::to_string(word) + "] |= " + value + ";"));
         }
@@ -3227,10 +3273,25 @@ void CpuStEmitContext::buildPhases() {
                     if (!condition.empty()) condition += " || ";
                     condition += fireExpression(edge);
                 }
-                code.push_back(Code::line("event_gate_open_[" + std::to_string(gate) + "] = " + condition + ";"));
+                if (gate < gateActivityMasks_.size())
+                    code.push_back(Code::line("update_event_gate_activity(" + std::to_string(gate) + ", " + condition + ");"));
+                else
+                    code.push_back(Code::line("event_gate_open_[" + std::to_string(gate) + "] = " + condition + ";"));
             }
         });
         addFunction(std::move(event));
+        if (!gateActivityMasks_.empty()) {
+            Function update{"update_event_gate_activity", "std::size_t gate, bool open"};
+            update.body = {
+                Code::line("if (event_gate_open_[gate] == open) return;"),
+                Code::line("event_gate_open_[gate] = open;"),
+                Code::block("for (auto i = activity_gate_offsets[gate]; i < activity_gate_offsets[gate + 1]; ++i)", {
+                    Code::line("const auto& entry = activity_gate_masks[i];"),
+                    Code::line("compute_blocked_words_[entry.word] ^= entry.mask;")
+                })
+            };
+            addFunction(std::move(update));
+        }
         phase("phase-event");
     }
 
@@ -3266,6 +3327,14 @@ void CpuStEmitContext::buildPhases() {
     const auto pendingByte = [](std::size_t word) {
         return "compute_partition_pending_bits[" + std::to_string(word) + "]";
     };
+    const auto blockedByte = [&](std::size_t word) -> std::string {
+        if (!hasBlockedActivity() || !gatedActivityBytes_[word]) return {};
+        return "compute_blocked_byte(" + std::to_string(word) + ")";
+    };
+    const auto visibleByte = [&](std::size_t word) {
+        const auto blocked = blockedByte(word);
+        return blocked.empty() ? pendingByte(word) : "(" + pendingByte(word) + " & ~" + blocked + ")";
+    };
     const auto appendGuardedPendingByte = [&](std::size_t word, Code guardedByte) {
         wordGroup.push_back(std::move(guardedByte));
         if (wordGroup.size() == wordsPerGroup) {
@@ -3293,7 +3362,7 @@ void CpuStEmitContext::buildPhases() {
             std::string pending;
             for (auto word = batchBegin; word < end; ++word) {
                 if (!pending.empty()) pending += " | ";
-                pending += pendingByte(word);
+                pending += visibleByte(word);
             }
             compute.body.push_back(Code::block("if (" + pending + ")", {std::move(call)}));
         } else if (compactComputeDispatch_ || (guardComputeBatches_ && end - batchBegin == activeBatchWords)) {
@@ -3305,7 +3374,7 @@ void CpuStEmitContext::buildPhases() {
             }
             for (; first < end; ++first) {
                 if (!pending.empty()) pending += " | ";
-                pending += pendingByte(first);
+                pending += visibleByte(first);
             }
             compute.body.push_back(Code::block("if (" + pending + ")", {std::move(call)}));
             ++guardedComputeBatchCount_;
@@ -3330,7 +3399,7 @@ void CpuStEmitContext::buildPhases() {
     const auto sparseComputeBytes = selectIndices(options_, "sparse-compute-bytes", wordCount, true);
     const auto safeLocalFlags = [&](std::size_t begin, std::size_t end) {
         for (auto ordinal = begin; ordinal < end; ++ordinal) {
-            if (nba_ && !computeGateConditions_[ordinal].empty()) return false;
+            if (!gateActivityWords_ && nba_ && !computeGateConditions_[ordinal].empty()) return false;
             if (std::ranges::any_of(members_.at(computeOwners_[ordinal]),
                                     [&](OperationId op) { return mayInterruptCompute(op); }))
                 return false;
@@ -3348,9 +3417,11 @@ void CpuStEmitContext::buildPhases() {
         // the model. String operations can also unwind while allocating.
         const bool useLocalFlags = safeLocalFlags(begin, end);
         const auto pending = pendingByte(word);
+        const auto blocked = blockedByte(word);
+        const auto visible = visibleByte(word);
         const auto flagsName = "compute_active_flags_" + std::to_string(word);
         const auto flags = "@" + flagsName + "@";
-        const auto& dispatchBits = useLocalFlags ? flags : pending;
+        const auto& dispatchBits = useLocalFlags ? flags : visible;
         // A switch and its loop must stay in the same generated function.
         const auto sparseLines = 14 + 4 * (end - begin) + (end - begin == 8 ? 1 : 0);
         const bool sparse = !inlineSupernodes_ && useLocalFlags && end - begin > 1 &&
@@ -3358,9 +3429,14 @@ void CpuStEmitContext::buildPhases() {
         std::vector<Code> wordBody;
         std::vector<Code> cases;
         wordBody.push_back(Code::line("if constexpr (WOLVRIX_GRHSIM_SN_TIMING) if (computeActivityEnabled_) record_compute_byte(" +
-                                      pending + ");"));
+                                      visible + ");"));
         if (useLocalFlags) {
-            wordBody.push_back(Code::line(flags + " = std::exchange(" + pending + ", 0);"));
+            if (blocked.empty()) {
+                wordBody.push_back(Code::line(flags + " = std::exchange(" + pending + ", 0);"));
+            } else {
+                wordBody.push_back(Code::line(flags + " = " + visible + ";"));
+                wordBody.push_back(Code::line(pending + " &= " + blocked + ";"));
+            }
         }
         const auto counterBegin = counterSites_.size();
         std::vector<Local> wordLocals;
@@ -3429,9 +3505,12 @@ void CpuStEmitContext::buildPhases() {
                 body.push_back(Code::line("break;"));
                 cases.push_back(Code::block("case " + std::to_string(ordinal - begin) + ":", std::move(body)));
             } else {
-                if (nba_ && !computeGateConditions_[ordinal].empty())
+                if (!gateActivityWords_ && nba_ && !computeGateConditions_[ordinal].empty())
                     body = {Code::block("if (" + computeGateConditions_[ordinal] + ")", std::move(body))};
-                wordBody.push_back(Code::block("if (" + dispatchBits + " & UINT8_C(" + bit + "))", std::move(body)));
+                // Callback and string bytes keep per-bit consumption in the model.
+                const auto& bits = !useLocalFlags && hasBlockedActivity() &&
+                    !(gatedActivityBytes_[word] & (std::uint8_t{1} << (ordinal % 8))) ? pending : dispatchBits;
+                wordBody.push_back(Code::block("if (" + bits + " & UINT8_C(" + bit + "))", std::move(body)));
             }
         }
         if (sparse) {
@@ -3445,7 +3524,7 @@ void CpuStEmitContext::buildPhases() {
             }, flags));
             ++sparseComputeByteCount_;
         }
-        auto guarded = Code::block("if (" + pending + ")", std::move(wordBody));
+        auto guarded = Code::block("if (" + visible + ")", std::move(wordBody));
         if (inlineSupernodes_) {
             // Split between pending bytes so a byte's local flags and all of
             // its forward activations remain in the same function.
@@ -4804,6 +4883,7 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     const bool emitsPendingWord = (!inlineSupernodes_ && activeWords >= 8) || guardedInlineComputeWordCount_ != 0;
     if (emitsPendingWord) memberNames.insert("compute_pending_word");
     if (!eventGates_.empty()) memberNames.insert("event_gate_open_");
+    if (hasBlockedActivity()) memberNames.insert({"compute_blocked_words_", "compute_blocked_byte"});
     if (!deferredTasks_.empty()) memberNames.insert("OutputTask");
     if (!counterSnapshot_.empty()) { memberNames.insert("opExecCounts_"); memberNames.insert("opExecEvals_"); }
     for (const auto& [store, fields] : fields_) memberNames.insert(store);
@@ -4951,12 +5031,30 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     header << "    std::array<std::uint8_t," << activeWords << "> compute_partition_pending_bits{};\n";
     if (!eventGates_.empty())
         header << "    std::array<bool," << eventGates_.size() << "> event_gate_open_{};\n";
-    if (emitsPendingWord)
+    if (hasBlockedActivity()) {
+        header << "    std::array<std::uint64_t," << (activeWords + 7) / 8 << "> compute_blocked_words_{{\n";
+        std::size_t word = 0;
+        for (const auto& [index, mask] : initiallyBlocked_) {
+            for (; word < index; ++word) header << "        0,\n";
+            header << "        UINT64_C(" << mask << "),\n";
+            ++word;
+        }
+        header << "    }};\n"
+            << "    std::uint8_t compute_blocked_byte(std::size_t byte) const noexcept {\n"
+            << "        return reinterpret_cast<const unsigned char*>(compute_blocked_words_.data())[byte];\n"
+            << "    }\n";
+    }
+    if (emitsPendingWord) {
         header << "    bool compute_pending_word(std::size_t first) const noexcept {\n"
             << "        std::uint64_t pending;\n"
-            << "        std::memcpy(&pending, compute_partition_pending_bits.data() + first, sizeof(pending));\n"
-            << "        return pending != 0;\n"
+            << "        std::memcpy(&pending, compute_partition_pending_bits.data() + first, sizeof(pending));\n";
+        if (hasBlockedActivity())
+            header << "        std::uint64_t blocked;\n"
+                << "        std::memcpy(&blocked, reinterpret_cast<const unsigned char*>(compute_blocked_words_.data()) + first, sizeof(blocked));\n"
+                << "        pending &= ~blocked;\n";
+        header << "        return pending != 0;\n"
             << "    }\n";
+    }
 
     header << "    PerfCounters perf_{};\n    bool profileEnabled_ = WOLVRIX_GRHSIM_SN_TIMING;\n"
         << "    std::array<std::uint64_t,(WOLVRIX_GRHSIM_SN_TIMING ? " << computeOwners_.size() << " : 0)> snTimeTicks_{}, snTimeFires_{};\n";
@@ -5047,7 +5145,7 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     std::size_t definitionIndex = 0;
     const auto writeDefinition = [&](const WrittenFunction& function) {
         const auto bytes = definitions.at(definitionIndex++).bytes;
-        if (unitBytes + bytes + compactComputeDispatch_ > tuBytes_) flush();
+        if (unitBytes > preamble.size() && unitBytes + bytes + compactComputeDispatch_ > tuBytes_) flush();
         if (!unit.is_open()) {
             unitPath = prefix_ + "_tu" + std::to_string(sources.size()) + ".cpp";
             unit.open(staging / unitPath, std::ios::binary); unit << preamble;
@@ -5066,6 +5164,14 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
         manifest << "    {\"name\":" << quote(function.name) << ",\"lines\":" << function.lines << "}";
     };
     for (std::size_t groupIndex = 0; groupIndex < written.size(); ++groupIndex) {
+        const bool activityGateGroup = functionNames_[groupIndex] == "update_event_gate_activity";
+        if (activityGateGroup) {
+            flush();
+            unitPath = prefix_ + "_activity_gate_masks.cpp";
+            unit.open(staging / unitPath, std::ios::binary);
+            unit << preamble << '\n';
+            writeActivityGateMasks(unit);
+        }
         if (const auto batch = computeBatchFunctionEnds_.find(groupIndex); batch != computeBatchFunctionEnds_.end()) {
             std::uint64_t batchBytes = 0;
             auto index = definitionIndex;
@@ -5078,6 +5184,7 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
             }
         }
         for (const auto& function : written[groupIndex].functions) writeDefinition(function);
+        if (activityGateGroup) flush();
     }
     flush();
     timing_.mark("translation-units-written", {{"units", sources.size()}, {"definitions", definitions.size()}, {"body_bytes", writtenBytes_}});

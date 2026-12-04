@@ -243,7 +243,7 @@ void inspectOperationStorage(const std::filesystem::path& directory, const ::wol
 }
 
 void inspectFunctions(const std::filesystem::path& directory, std::size_t budget,
-                      bool byteSizedComputeSegments = false) {
+                      bool byteSizedComputeSegments = false, std::size_t standaloneBudget = 0) {
     static const std::regex prefetchAddressRow(R"(        &Model::sn_[0-9]+,(?: &Model::sn_[0-9]+,){0,5})");
     std::size_t functions = 0;
     std::ofstream report(directory.parent_path() / "function-lines.tsv");
@@ -270,13 +270,15 @@ void inspectFunctions(const std::filesystem::path& directory, std::size_t budget
                 const bool computeSegment = byteSizedComputeSegments &&
                     signature.starts_with("void GrhSIM_top::compute_active_batch_");
                 const bool scalarCommit = signature.starts_with("void GrhSIM_top::p_commit_scalars()");
+                const auto functionBudget = standaloneBudget && signature.starts_with("void GrhSIM_top::sn_")
+                    ? standaloneBudget : budget;
                 if (prefetchHelper) {
                     // The separate runtime helper is outside the manifest's graph functions.
                     // Its address data grows with the model, but its executable body stays small.
                     require(addressRows != 0 && count - addressRows <= 32,
                             "Compute prefetch helper must have an address table and bounded code");
                 } else {
-                    require(computeSegment || scalarCommit || count <= budget,
+                    require(computeSegment || scalarCommit || count <= functionBudget,
                             "Function actually exceeds budget: " + signature);
                     ++functions;
                 }
@@ -405,7 +407,13 @@ void manualCase(const ::wolvrix::lib::core::Design& design, ::wolvrix::lib::core
         throw std::runtime_error(label + ": " + message);
     }
     const auto segmentBytes = attributes.find("inline-compute-segment-bytes");
-    inspectFunctions(path / "model", budget, segmentBytes != attributes.end() && segmentBytes->second != "0");
+    const auto standaloneBudget = attributes.find("standalone-supernode-max-lines");
+    const auto inlineNodes = attributes.find("inline-supernodes");
+    const bool standaloneEvent = !singleClock && inlineNodes != attributes.end() && inlineNodes->second == "off";
+    const auto standaloneLines = standaloneBudget != attributes.end() ? std::stoull(standaloneBudget->second)
+        : standaloneEvent && budget == emit::GrhSimCpuStCpp::defaultMaxFunctionLines ? 4096 : 0;
+    inspectFunctions(path / "model", budget, segmentBytes != attributes.end() && segmentBytes->second != "0",
+                     standaloneLines);
     inspectOperationStorage(path / "model", *design.findGraph("top"));
     std::ofstream driver(path / "driver.cpp");
     driver << "#include \"model/grhsim_top.hpp\"\n#include <cassert>\n" << support << "\nint main() {\nGrhSIM_top model;\n" << body << "\nreturn 0;\n}\n";
@@ -6743,6 +6751,13 @@ for (unsigned epoch=0; epoch<3; ++epoch) {
                     "Signed-result LShr regression no longer uses a true constant producer");
         }
     }
+    manualCase(fixture, "narrow-constant-lshr-standalone-budget", 16, support, body, false,
+        {{"inline-supernodes", "off"}, {"compact-boundaries", "off"}, {"standalone-supernode-max-lines", "4096"}});
+    const auto split = generatedCpp(artifact("narrow-constant-lshr-b16") / "model");
+    const auto enlarged = generatedCpp(artifact("narrow-constant-lshr-standalone-budget") / "model");
+    const std::regex chunk(R"(GrhSIM_top::sn_[0-9]+_chunk[0-9]+\()");
+    require(std::regex_search(split, chunk) && !std::regex_search(enlarged, chunk),
+            "Standalone line budget did not keep the wide shift producer and consumers in one function");
 }
 }
 

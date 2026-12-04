@@ -289,6 +289,7 @@ public:
           maxLines_(option(options, "max-function-lines", singleClock_
               ? GrhSimSingleClockCpuStCpp::defaultMaxFunctionLines
               : GrhSimCpuStCpp::defaultMaxFunctionLines)),
+          standaloneSupernodeMaxLines_(0),
           tuBytes_(option(options, "max-tu-bytes", 1024 * 1024)),
           maxRounds_(option(options, "max-round", 100000)),
           inlineSupernodes_(toggle(options, "inline-supernodes", !singleClock_)),
@@ -324,6 +325,20 @@ public:
           bitmapNextArrayRows_(compactNextArrays_ && toggle(options, "bitmap-next-array-rows", singleClock_)),
           prefix_("grhsim_" + identifier(graph.symbol())),
           class_("GrhSIM_" + identifier(graph.symbol())), counterSnapshot_(std::move(counterSnapshot)) {
+        if (!singleClock_ && !inlineSupernodes_) {
+            constexpr std::string_view name = "standalone-supernode-max-lines";
+            const auto defaultLines = maxLines_ == GrhSimCpuStCpp::defaultMaxFunctionLines ? 4096 : 0;
+            standaloneSupernodeMaxLines_ = option(options, name, defaultLines, true);
+            if (!options.attributes.contains(name)) {
+                if (const auto* setting = std::getenv("WOLVRIX_GRHSIM_STANDALONE_SUPERNODE_MAX_LINES"); setting && *setting) {
+                    core::EmitOptions configured;
+                    configured.attributes.emplace(name, setting);
+                    standaloneSupernodeMaxLines_ = option(configured, name, defaultLines, true);
+                }
+            }
+            if (standaloneSupernodeMaxLines_ && standaloneSupernodeMaxLines_ < 8)
+                throw std::invalid_argument("standalone-supernode-max-lines must be 0 or at least 8");
+        }
         if (inlineComputeSegmentBytes_ && !inlineSupernodes_)
             throw std::invalid_argument("inline-compute-segment-bytes requires inline-supernodes");
         if (guardInlineComputeWords_ && !inlineComputeSegmentBytes_)
@@ -416,7 +431,7 @@ private:
     std::string scalarNextChanged(OperationId state) const;
     void buildScalarNextCommit(std::vector<Code>& code);
     void buildNextCommit();
-    std::size_t maxLines_, tuBytes_, maxRounds_;
+    std::size_t maxLines_, standaloneSupernodeMaxLines_, tuBytes_, maxRounds_;
     bool inlineSupernodes_, privateMuxRegionsEnabled_, nestedPrivateMuxRegions_, compactBoundaries_;
     bool elideRedundantMasks_;
     std::size_t privateMuxThreshold_;
@@ -4080,6 +4095,8 @@ void CpuStEmitContext::buildPhases() {
                                   std::make_move_iterator(node.locals.end()));
                 body.insert(body.end(), std::make_move_iterator(node.body.begin()), std::make_move_iterator(node.body.end()));
             } else {
+                // Keep supernode locals together without changing dispatch batches.
+                node.maxLines = standaloneSupernodeMaxLines_;
                 std::string arguments;
                 if (writes) arguments += "@needs_next_round@";
                 if (usesComputeActivationFlags_) {
@@ -5454,7 +5471,8 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     std::ofstream bodies(bodyPath, std::ios::binary);
     bodies.exceptions(std::ios::badbit | std::ios::failbit);
     const auto renderFunction = [&](Function function) {
-        const auto maxLines = function.splitByLineBudget ? maxLines_ : std::numeric_limits<std::size_t>::max();
+        const auto maxLines = function.splitByLineBudget ?
+            (function.maxLines ? function.maxLines : maxLines_) : std::numeric_limits<std::size_t>::max();
         return writeFunction(std::move(function), class_, maxLines, inspectionArtifacts_);
     };
     const auto spoolFunction = [&](WrittenFunctions group) {

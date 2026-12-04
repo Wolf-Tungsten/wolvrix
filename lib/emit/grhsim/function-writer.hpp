@@ -76,6 +76,7 @@ struct Function {
     bool splitByLineBudget = true;
     bool budgetByStatements = false;
     bool omitProvenLocalInit = false;
+    std::size_t maxLines = 0;
 };
 
 struct WrittenFunction {

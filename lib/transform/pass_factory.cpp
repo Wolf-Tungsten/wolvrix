@@ -105,6 +105,7 @@ namespace wolvrix::lib::transform
             normalized == "split-compute-nba")
         {
             grhsim::ActivityPartitionOptions computeOptions;
+            bool foldScalarWrites = true;
             std::unordered_set<std::string_view> seen;
             for (const auto argument : args)
             {
@@ -115,6 +116,11 @@ namespace wolvrix::lib::transform
                 if (!seen.emplace(key).second) { error = "Duplicate partition option"; return nullptr; }
                 if (key == "-top" && !value.empty()) {
                     computeOptions.top = value;
+                    continue;
+                }
+                if (normalized == "split-compute-nba" && key == "-fold-scalar-writes" &&
+                    (value == "0" || value == "1")) {
+                    foldScalarWrites = value == "1";
                     continue;
                 }
                 if (activity) {
@@ -161,7 +167,7 @@ namespace wolvrix::lib::transform
             if (normalized == "split-event-output")
                 return std::make_unique<grhsim::SplitEventOutputPass>(grhsim::SplitEventOutputOptions{computeOptions.top});
             if (normalized == "split-compute-nba")
-                return std::make_unique<grhsim::SplitComputeNbaPass>(computeOptions.top);
+                return std::make_unique<grhsim::SplitComputeNbaPass>(computeOptions.top, foldScalarWrites);
             if (eventFreeActivity) {
                 if (computeOptions.isolateRisingCalls) {
                     if (computeOptions.changeDrivenSystemTasks && seen.contains("-change-driven-system-tasks")) {

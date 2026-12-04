@@ -8,11 +8,12 @@ using wolvrix::lib::core::OperationId;
 using wolvrix::lib::core::SessionStore;
 namespace grh = wolvrix::lib::dialect::grh::op;
 
-void schedule(Fixture& fixture, std::string_view capacity = "-max-supernode-nodes=2") {
+void schedule(Fixture& fixture, std::string_view capacity = "-max-supernode-nodes=2",
+              std::string_view scalarWrites = "-fold-scalar-writes=0") {
     fixture.convert();
     fixture.split();
     run(fixture.design, "activity-partition", fixture.session, {capacity});
-    run(fixture.design, "split-compute-nba", fixture.session);
+    run(fixture.design, "split-compute-nba", fixture.session, {scalarWrites});
 }
 
 std::size_t position(Fixture& fixture, OperationId op) {
@@ -55,7 +56,7 @@ void interleavedGates() {
     const auto b = fixture.write(grh::registerWritePort, state, {enable, x, bClock});
     const auto a1 = fixture.write(grh::registerWritePort, state, {enable, fixture.constant(8, "8'h0"), aClock});
     const auto r = fixture.write(grh::registerWritePort, other, {enable, sum, bClock});
-    schedule(fixture);
+    schedule(fixture, "-max-supernode-nodes=2", "-fold-scalar-writes=1");
     const auto& nba = sim::requireNbaSchedule(&fixture.session, fixture.graph);
     require(nba.blocks.size() == 3, "Interleaved gates need three ordered NBA layers");
     const std::array writes{a0, b, a1};
@@ -121,9 +122,12 @@ void writerSegments() {
     const auto a = fixture.write(grh::registerWritePort, state, {enable, data, clock});
     const auto a2 = fixture.write(grh::registerWritePort, state, {enable, data, clock});
     const auto b = fixture.write(grh::registerWritePort, state, {enable, data, reset});
-    schedule(fixture, "-max-supernode-nodes=1");
+    schedule(fixture, "-max-supernode-nodes=1", "-fold-scalar-writes=1");
     const auto& nba = sim::requireNbaSchedule(&fixture.session, fixture.graph);
     require(nba.blocks.empty(), "Contiguous event gates need no NBA");
+    const auto writers = fixture.graph.operations();
+    for (const auto op : {a, a2, b})
+        require(std::ranges::find(writers, op) != writers.end(), "A state with multiple event gates was folded");
     require(position(fixture, a) == position(fixture, a2) && position(fixture, a2) < position(fixture, b),
             "State writers must remain in ordered event gate groups");
     fixture.graph.setAttr(a2, sim::kPartition, owner(fixture.graph, b));

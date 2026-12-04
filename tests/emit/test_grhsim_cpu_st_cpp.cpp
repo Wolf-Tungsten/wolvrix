@@ -1729,7 +1729,7 @@ void testMergedWriteCallGuards() {
     for (const auto op : {first, callback, last, graph.valueDef(callEnable), graph.valueDef(quotient), graph.valueDef(flipped)})
         graph.setAttr(op, sim::kPartition, Owner{"compute", "calls", "node"});
     setTestComputeOrder(fixture, {"prepare", "capture", "writes", "calls"});
-    run(fixture.design, "split-compute-nba", fixture.session);
+    run(fixture.design, "split-compute-nba", fixture.session, {"-fold-scalar-writes=0"});
 
     const std::string support = R"CPP(
 #include <iostream>
@@ -3281,6 +3281,156 @@ for (unsigned epoch=0; epoch<3; ++epoch) {
 )CPP";
     for (const auto budget : {16, 1024})
         manualCase(fixture, "writer-priority-b"+std::to_string(budget), budget, "", body, false);
+}
+
+void requireFoldedScalarWriter(const ::wolvrix::lib::core::Graph& graph,
+                               ::wolvrix::lib::core::OperationId state) {
+    namespace core = ::wolvrix::lib::core;
+    namespace grhsim = ::wolvrix::lib::dialect::grhsim;
+    namespace grh = ::wolvrix::lib::dialect::grh::op;
+    std::vector<core::OperationId> writers;
+    for (const auto op : graph.operations()) {
+        if (grhsim::isWriter(graph.opKind(op)) && grhsim::writerTarget(graph, op) == state) {
+            writers.push_back(op);
+        }
+    }
+    require(writers.size() == 1 && graph.opKind(writers.front()) == grhsim::op::registerWritePort,
+            "Folded state must have one unmasked writer");
+    const auto writer = writers.front();
+    const auto operands = graph.opOperands(writer);
+    const auto enableOp = graph.valueDef(operands[1]);
+    require(enableOp && graph.opKind(enableOp) == grh::constant,
+            "Folded scalar writer must have a constant enable");
+    const auto enable = core::readAttribute<std::string>(graph, enableOp, "constValue");
+    require(enable == "1'b1" || enable == "1" || enable == "1'h1",
+            "Folded scalar writer must have a true enable");
+    const auto next = graph.valueDef(operands.back());
+    require(next && graph.opKind(next) == grh::mux && owner(graph, next) == owner(graph, writer),
+            "Folded next value must remain private to the write supernode");
+    require(std::ranges::all_of(graph.valueUsers(operands.back()), [&](const auto& user) {
+        return owner(graph, user.operation) == owner(graph, writer);
+    }), "Folded next value escaped its write supernode");
+}
+
+void testFoldScalarWrites() {
+    namespace grh = ::wolvrix::lib::dialect::grh::op;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    const auto clock = fixture.input("clock");
+    const auto first = fixture.input("first"), second = fixture.input("second");
+    const auto data = fixture.input("data", 8), replacement = fixture.input("replacement", 8);
+    const auto mask = fixture.input("mask", 8);
+    const auto q = fixture.state("q", 8), sampled = fixture.state("sampled", 8);
+    const auto counter = fixture.state("counter", 8);
+    const auto one = fixture.constant(1, "1'b1");
+    const auto increment = fixture.constant(8, "8'd1");
+    const auto high = fixture.write(grh::registerWriteMaskPort, q, {second, replacement, mask, clock});
+    const auto low = fixture.write(grh::registerWritePort, q, {first, data, clock});
+    graph.setAttr(high, "writerOrder", int64_t{1});
+    graph.setAttr(low, "writerOrder", int64_t{0});
+    fixture.write(grh::registerWritePort, sampled, {one, fixture.read(q), clock});
+    const auto nextCount = fixture.compute(grh::add, Fixture::type(8), {fixture.read(counter), increment});
+    fixture.write(grh::registerWritePort, counter, {one, nextCount, clock});
+    fixture.write(grh::registerWritePort, counter, {second, replacement, clock});
+    graph.bindOutputPort("q_out", fixture.read(q));
+    graph.bindOutputPort("sampled_out", fixture.read(sampled));
+    graph.bindOutputPort("counter_out", fixture.read(counter));
+    fixture.convert();
+    fixture.split();
+    run(fixture.design, "activity-partition", fixture.session);
+    run(fixture.design, "split-compute-nba", fixture.session, {"-fold-scalar-writes=1"});
+    requireFoldedScalarWriter(graph, q);
+    requireFoldedScalarWriter(graph, counter);
+
+    manualCase(fixture, "fold-scalar-writes", 1024, "", R"CPP(
+for (unsigned epoch = 0; epoch < 2; ++epoch) {
+    model.init();
+    unsigned value = 0, sampled = 0, counter = 0;
+    const auto check = [&] {
+        assert(model.q_out == value && model.sampled_out == sampled && model.counter_out == counter);
+    };
+    const auto pulse = [&](bool first, bool second, unsigned data, unsigned replacement, unsigned mask) {
+        model.clock = 0;
+        model.first = first;
+        model.second = second;
+        model.data = data;
+        model.replacement = replacement;
+        model.mask = mask;
+        model.eval();
+        check();
+        sampled = value;
+        if (first) value = data;
+        if (second) value = (value & ~mask) | (replacement & mask);
+        counter = second ? replacement : (counter + 1) & 255;
+        model.clock = 1;
+        model.eval();
+        check();
+        model.eval();
+        check();
+    };
+    pulse(false, false, 0x22, 0x33, 0xff);
+    pulse(true, false, 0xaf, 0, 0xff);
+    pulse(true, true, 0x7f, 4, 0x0f);
+    pulse(false, true, 0, 0xc0, 0xf0);
+    pulse(false, true, 0, 0xff, 0);
+    pulse(false, false, 0, 0, 0);
+    pulse(false, false, 0, 0, 0);
+}
+)CPP", false);
+}
+
+void testFoldFirrtlAsyncReset() {
+    namespace core = ::wolvrix::lib::core;
+    namespace ingest = ::wolvrix::lib::ingest;
+    const auto source = artifact("fold-firrtl-async-reset.fir");
+    std::ofstream(source) << R"FIR(FIRRTL version 6.0.0
+circuit top :
+  public module top :
+    input clock : Clock
+    input reset : UInt<1>
+    input data : UInt<8>
+    output q_out : UInt<8>
+    regreset q : UInt<8>, clock, asAsyncReset(reset), UInt<8>(37)
+    connect q, data
+    connect q_out, q
+)FIR";
+    ingest::IngestRequest request;
+    request.sources = {{ingest::SourceLanguage::Firrtl, source, "firrtl"}};
+    request.tops = {"top"};
+    request.firrtl.invalidPolicy = ingest::FirrtlInvalidPolicy::Zero;
+    request.firrtl.initPolicy = ingest::FirrtlInitPolicy::Zero;
+    auto parsed = ingest::readSources(request);
+    require(parsed.success(), "FIRRTL asynchronous reset fixture ingest failed");
+    auto& design = *parsed.design;
+    core::SessionStore session;
+    for (const auto name : {"hier-flatten", "grh-to-grhsim", "split-event-output", "activity-partition"}) {
+        run(design, name, session);
+    }
+    run(design, "split-compute-nba", session, {"-fold-scalar-writes=1"});
+    const auto& graph = *design.findGraph("top");
+    requireFoldedScalarWriter(graph, graph.findOperation("q"));
+    manualCase(design, session, "fold-firrtl-async-reset", 1024, "", R"CPP(
+for (unsigned epoch = 0; epoch < 2; ++epoch) {
+    model.init();
+    const auto step = [&](bool clock, bool reset, unsigned data, unsigned expected) {
+        model.clock = clock;
+        model.reset = reset;
+        model.data = data;
+        model.eval();
+        assert(model.q_out == expected);
+    };
+    step(false, false, 12, 0);
+    step(true, false, 12, 12);
+    step(true, true, 99, 37);
+    step(true, false, 61, 37);
+    step(false, false, 61, 37);
+    step(true, true, 61, 37);
+    step(false, true, 73, 37);
+    step(true, true, 73, 37);
+    step(false, false, 83, 37);
+    step(true, false, 83, 83);
+}
+)CPP", false, {});
 }
 
 void testWritersAcrossEvents() {
@@ -6513,7 +6663,8 @@ int main() {
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     try { testSingleClockNext(); testSingleClockGroupedNextFanout(); testSingleClockChangeDrivenTasks(); testSingleClockNextAfterDpiException(); testSingleClockFirrtlResetAndDivider(); testSingleClockMixedWriter(); testDpiEventSample(); testSystemVerilogMonitor(); testUnclockedTaskActivation(); testCombArrayUpdate(); testGuardedWriteArguments(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-    try { testMergedWriteCallGuards(); testSameRoundComputePropagation(); testComputePendingWordGuard(); testComputeBatchGuard();
+    try { testMergedWriteCallGuards(); testFoldScalarWrites(); testFoldFirrtlAsyncReset();
+          testSameRoundComputePropagation(); testComputePendingWordGuard(); testComputeBatchGuard();
           testSingleClockCompactComputeDispatch();
           testSingleClockArrayWriteActivation();
           testComputePendingAfterDpiException(); testEvalPortLifetime(); }

@@ -1465,6 +1465,7 @@ void CpuStEmitContext::analyzeBoundaries() {
         const auto state = graph_.findOperation(attr(op, kind == dialect::grh::op::latchReadPort ? "latchSymbol" : "regSymbol"));
         if (!state) throw std::invalid_argument("CPU state read target is missing");
         if (const auto found = ordinal_.find(executionOwner(op)); found != ordinal_.end()) {
+            if (nba_ && core::readAttribute<bool>(graph_, op, "grhsim.writeHoldRead").value_or(false)) continue;
             stateFanout_[state].insert(found->second);
         } else if (singleClock_ && compactNextArrays_ && executionOwner(op) != Key{"output"}) {
             // Output readers run after Commit and observe the same new state.
@@ -2328,7 +2329,10 @@ std::optional<std::size_t> CpuStEmitContext::emitMergedGuards(
         return kind == dialect::grhsim::op::systemTask || kind == dialect::grhsim::op::dpicCall;
     };
     const auto enableOf = [&](OperationId op) -> ValueId {
-        if (isWriter(op)) return writerEnableValue(op);
+        if (isWriter(op)) {
+            if (core::readAttribute<bool>(graph_, op, "grhsim.foldedWrite").value_or(false)) return {};
+            return writerEnableValue(op);
+        }
         if (!isCall(op)) return {};
         // An initial system task also tests and updates its own once bit.
         if (graph_.opKind(op) == dialect::grhsim::op::systemTask && attr(op, "procKind") == "initial") return {};
@@ -2704,7 +2708,8 @@ void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op,
     const auto kind = graph_.opKind(op);
     const auto args = graph_.opOperands(op), results = graph_.opResults(op);
     if (dialect::grhsim::isWriter(kind)) {
-        writer(code, op, enableTest);
+        writer(code, op, enableTest &&
+            !core::readAttribute<bool>(graph_, op, "grhsim.foldedWrite").value_or(false));
         return;
     }
     if (operationIsElided(op)) return;
@@ -2877,6 +2882,7 @@ ValueId CpuStEmitContext::writerEnableValue(OperationId op) const {
 }
 
 std::string CpuStEmitContext::writerEnable(OperationId op) {
+    if (nba_ && core::readAttribute<bool>(graph_, op, "grhsim.foldedWrite").value_or(false)) return {};
     return readSource(writerEnableValue(op));
 }
 
@@ -3020,6 +3026,8 @@ void CpuStEmitContext::writer(std::vector<Code>& code, OperationId op, bool enab
     const auto dataType = graph_.valueLogicalType(args[dataIndex]);
     const auto value = [&](std::size_t i) { return readSource(args[i]); };
     auto condition = enableTest ? writerEnable(op) : std::string{};
+    if (nba_ && core::readAttribute<bool>(graph_, op, "grhsim.foldedWrite").value_or(false))
+        condition.clear();
 
     if (singleClock_) {
         const bool array = !type.shape.empty();

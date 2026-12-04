@@ -235,6 +235,136 @@ void separate(Graph& graph, const EventOperations& events, const Topology& topol
     graph.setMetadata(kComputePartitionOrder, std::move(names));
 }
 
+struct ScalarWriteFolds {
+    std::size_t states = 0, removed = 0, alreadyUnconditional = 0;
+    std::size_t arrays = 0, latches = 0, multipleGates = 0, nba = 0, effects = 0, otherTypes = 0;
+};
+
+ScalarWriteFolds foldScalarWrites(Graph& graph, EventOperations& events) {
+    namespace grh = dialect::grh;
+    namespace sim = dialect::grhsim;
+    ScalarWriteFolds counts;
+    std::unordered_set<std::string> effectNodes;
+    std::unordered_set<OperationId, OperationIdHash> effectDependent;
+    std::vector<OperationId> pending;
+    for (const auto op : graph.operations()) {
+        if (operationEffect(graph, op) != OpEffect::External) continue;
+        const auto path = ownerView(graph, op);
+        if (path.size() == 3 && path[0] == "compute") effectNodes.emplace(path[1]);
+        pending.push_back(op);
+        effectDependent.insert(op);
+    }
+    for (std::size_t i = 0; i < pending.size(); ++i)
+        for (const auto result : graph.opResults(pending[i]))
+            for (const auto& use : graph.valueUsers(result))
+                if (effectDependent.insert(use.operation).second) pending.push_back(use.operation);
+
+    for (auto& [index, entry] : events.states) {
+        auto& [state, writers] = entry;
+        const auto first = writers.front();
+        const auto last = writers.back();
+        const auto type = grh::stateLogicalType(graph, state);
+        if (graph.opKind(state) == grh::op::latch) { ++counts.latches; continue; }
+        if (!type.shape.empty()) { ++counts.arrays; continue; }
+        const auto path = owner(graph, last.op);
+        if (path.front() == "nba") { ++counts.nba; continue; }
+        if (std::ranges::any_of(writers, [&](const auto& writer) { return writer.gate != first.gate; })) {
+            ++counts.multipleGates;
+            continue;
+        }
+        if (effectNodes.contains(path[1]) ||
+            std::ranges::any_of(writers, [&](const auto& writer) { return effectDependent.contains(writer.op); })) {
+            ++counts.effects;
+            continue;
+        }
+        if (type.kind != ValueType::Logic || type.domain != LogicDomain::TwoState ||
+            std::ranges::any_of(writers, [&](const auto& writer) {
+                const auto args = graph.opOperands(writer.op);
+                return std::ranges::any_of(args.subspan(1), [&](auto value) {
+                    return graph.valueDomain(value) != LogicDomain::TwoState || !graph.valueShape(value).empty();
+                });
+            })) {
+            ++counts.otherTypes;
+            continue;
+        }
+        const auto constantEnable = [&](ValueId enable) -> std::optional<bool> {
+            const auto bits = constantBits(graph, enable);
+            if (!bits || bits->hasUnknown()) return std::nullopt;
+            return !transform::detail::isZero(*bits);
+        };
+
+        // A full, unconditional write supersedes all the earlier writes.
+        std::size_t begin = 0;
+        ValueId next;
+        for (std::size_t i = writers.size(); i-- > 0;) {
+            const auto op = writers[i].op;
+            const auto args = graph.opOperands(op);
+            if (graph.opKind(op) == sim::op::registerWritePort && constantEnable(args[1]) == true) {
+                next = args[2];
+                begin = i + 1;
+                break;
+            }
+        }
+        if (writers.size() == 1 && begin == 1) {
+            ++counts.alreadyUnconditional;
+            continue;
+        }
+        const auto make = [&](OperationKind kind, const LogicalType& resultType, std::span<const ValueId> operands) {
+            return makeOperation(graph, last.op, kind, resultType, operands, "split-compute-nba");
+        };
+        const auto regSymbol = readAttribute<std::string>(graph, last.op, "regSymbol").value();
+        if (!next) {
+            next = make(grh::op::registerReadPort, type, {});
+            const auto read = graph.valueDef(next);
+            graph.setAttr(read, "regSymbol", regSymbol);
+            // This hold dependency observes the same state as the writer's comparison.
+            graph.setAttr(read, "grhsim.writeHoldRead", true);
+        }
+        for (std::size_t i = begin; i < writers.size(); ++i) {
+            const auto op = writers[i].op;
+            const auto operands = graph.opOperands(op);
+            const auto enable = operands[1];
+            const auto enabled = constantEnable(enable);
+            if (enabled == false) continue;
+            auto data = operands[2];
+            if (graph.opKind(op) == sim::op::registerWriteMaskPort) {
+                const auto mask = operands[3];
+                const auto inv = make(grh::op::bitNot, type, std::array{mask});
+                const auto keep = make(grh::op::bitAnd, type, std::array{next, inv});
+                const auto take = make(grh::op::bitAnd, type, std::array{data, mask});
+                data = make(grh::op::bitOr, type, std::array{keep, take});
+            }
+            next = enabled == true ? data : make(grh::op::mux, type, std::array{enable, data, next});
+        }
+
+        const auto fire = graph.opOperands(last.op)[0];
+        const auto enable = make(grh::op::constant, LogicalType{ValueType::Logic, 1, false, LogicDomain::TwoState, {}}, {});
+        graph.setAttr(graph.valueDef(enable), "constValue", std::string("1'b1"));
+        if (graph.opKind(last.op) == sim::op::registerWriteMaskPort) {
+            graph.eraseOperand(last.op, 3);
+            graph.setOpKind(last.op, sim::op::registerWritePort);
+        }
+        rewirePartitionOperands(graph, last.op, std::array{fire, enable, next});
+        // The original FIRRTL reset writer now supplies a mux arm.
+        graph.eraseAttr(last.op, "firrtl.resetWriter");
+        graph.setAttr(last.op, "grhsim.foldedWrite", true);
+        for (const auto& writer : std::span(writers).first(writers.size() - 1)) {
+            graph.mergeOpSemanticIds(last.op, writer.op);
+            for (auto binding : graph.semanticBindingsForOperation(writer.op)) {
+                binding.operation = last.op;
+                if (binding.role == SemanticBindingRole::RegisterNext) binding.value = next;
+                graph.addSemanticBinding(std::move(binding));
+            }
+            events.gateOf.erase(writer.op);
+            graph.eraseOp(writer.op);
+            ++counts.removed;
+        }
+        writers.assign(1, last);
+        ++counts.states;
+    }
+    return counts;
+}
+
 void reorder(Graph& graph, const Topology& topology) {
     const auto count = topology.names.size();
     std::vector<std::size_t> degree(count);
@@ -361,9 +491,9 @@ const NbaSchedule& requireNbaSchedule(const core::SessionStore* session, const c
     return *schedule;
 }
 
-SplitComputeNbaPass::SplitComputeNbaPass(std::string top)
+SplitComputeNbaPass::SplitComputeNbaPass(std::string top, bool foldScalarWrites)
     : core::Pass("split-compute-nba", "split-compute-nba", "Schedule in-place writes and NBA publication"),
-      top_(std::move(top)) {}
+      top_(std::move(top)), foldScalarWrites_(foldScalarWrites) {}
 
 core::PassResult SplitComputeNbaPass::run() {
     core::PassResult result;
@@ -374,13 +504,22 @@ core::PassResult SplitComputeNbaPass::run() {
         const auto stage = simulationStage(*graph);
         if ((stage != "activity-partitioned" && stage != "nba-partitioned") || !graph->metadata(kEventActivity))
             throw std::invalid_argument("Compute/NBA split requires event activity-partition");
-        const auto events = takeEventOperations(*session(), *graph);
+        auto events = takeEventOperations(*session(), *graph);
         if (stage == "activity-partitioned") {
             result.changed = true;
             const Topology topology(*graph, events);
             const auto separated = chooseNbaStates(*graph, topology);
             separate(*graph, events, topology, separated);
-            if (separated.empty()) reorder(*graph, topology);
+            if (foldScalarWrites_) {
+                const auto folds = foldScalarWrites(*graph, events);
+                logInfo("Scalar write folds: states=" + std::to_string(folds.states) +
+                        " removed=" + std::to_string(folds.removed) +
+                        " alreadyUnconditional=" + std::to_string(folds.alreadyUnconditional) +
+                        " arrays=" + std::to_string(folds.arrays) + " latches=" + std::to_string(folds.latches) +
+                        " multipleGates=" + std::to_string(folds.multipleGates) + " nba=" + std::to_string(folds.nba) +
+                        " effects=" + std::to_string(folds.effects) + " otherTypes=" + std::to_string(folds.otherTypes));
+            }
+            if (separated.empty() && !foldScalarWrites_) reorder(*graph, topology);
             else reorder(*graph, Topology(*graph, events));
             graph->setMetadata(kNbaPartitioned, true);
             recordEventPartitions(*graph, events);

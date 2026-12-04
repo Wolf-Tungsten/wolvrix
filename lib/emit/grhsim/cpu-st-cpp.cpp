@@ -327,6 +327,10 @@ private:
     const core::EmitOptions& options_;
     bool singleClock_;
     std::string rootClockSample_;
+    std::string scheduleClock_, scheduleChanged_, scheduleEffect_;
+    std::unordered_set<OperationId, core::OperationIdHash> scheduleSnapshotStates_;
+    void writeScheduleCounters(std::ostream& header) const;
+    static Code scheduleCount(std::string statement);
     ValueId startupResetPort_;
     std::optional<ResetWriteGuards> resetWriteGuards_;
     std::vector<std::pair<OperationId, ValueId>> startupResetWrites_;
@@ -888,6 +892,15 @@ void CpuStEmitContext::analyze() {
     phase("analyze-start");
     analyzeNames();
     ValueId rootClock;
+    if (!singleClock_) {
+        if (const auto* port = std::getenv("WOLVRIX_GRHSIM_EMIT_SCHEDULE_COUNTS"); port && *port) {
+            const auto clock = graph_.inputPortValue(port);
+            if (!clock || graph_.valueType(clock) != core::ValueType::Logic ||
+                graph_.valueWidth(clock) != 1 || !graph_.valueShape(clock).empty())
+                throw std::invalid_argument("Schedule counting requires a one-bit root clock input");
+            scheduleClock_ = port;
+        }
+    }
     if (singleClock_) {
         const auto clock = graph_.metadata("grhsim.clockPort");
         if (!clock || !std::holds_alternative<std::string>(*clock))
@@ -1844,21 +1857,32 @@ void CpuStEmitContext::publish(std::vector<Code>& code, ValueId id, const std::s
             // Compare before the original-position copy, then flush once at
             // the end of this nonthrowing Compute supernode.
             code.push_back(Code::line(group.dirty + " |= " + compare() + ";"));
+            if (!scheduleChanged_.empty())
+                code.push_back(scheduleCount(scheduleChanged_ + " |= " + compare() + ";"));
             copy(code, destination, type, source, type);
             return;
         }
     }
     if (branchlessPublications_ && type.kind != core::ValueType::String && !monitorSubscribers_.contains(id)) {
         if (!hasReaders) {
+            if (!scheduleChanged_.empty())
+                code.push_back(scheduleCount(scheduleChanged_ + " |= schedule_value_changed(" +
+                    destination + ", " + source + ");"));
             copy(code, destination, type, source, type);
             return;
         }
         const auto changed = temporary("bool", "boundary_changed", id);
         code.push_back(Code::line(changed + " = " + (scalarPublication(id) ? compare() : destination + " != " + source) + ";"));
+        if (!scheduleChanged_.empty())
+            code.push_back(scheduleCount(scheduleChanged_ + " |= " +
+                (type.kind == core::ValueType::Real ? "schedule_value_changed(" + destination + ", " + source + ")" : changed) + ";"));
         copy(code, destination, type, source, type);
         publishActivations(code, id, changed);
         return;
     }
+    if (!scheduleChanged_.empty())
+        code.push_back(scheduleCount(scheduleChanged_ + " |= schedule_value_changed(" +
+            destination + ", " + source + ");"));
     std::vector<Code> changed;
     copy(changed, destination, graph_.valueLogicalType(id), source, graph_.valueLogicalType(id));
     notifyMonitors(changed, id);
@@ -2588,6 +2612,7 @@ void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op,
         sample.push_back(Code::line(destination + " = " +
             clean("random_next(" + fieldRef(kSystemState, "random_generator") + ")", type) + ";"));
         publish(sample, id, destination);
+        if (!scheduleChanged_.empty()) sample.push_back(scheduleCount(scheduleChanged_ + " = true;"));
         sample.push_back(Code::line(fieldRef(kSystemState, this->name(op)) + " = true;"));
         code.push_back(Code::block("if (!" + fieldRef(kSystemState, this->name(op)) + ")", std::move(sample)));
         return;
@@ -3016,13 +3041,19 @@ void CpuStEmitContext::writer(std::vector<Code>& code, OperationId op, bool enab
         const auto next = temporary(cppType(element), "written_value");
         body.push_back(Code::line(next + " = " + replacement + ";"));
         std::vector<Code> changed{Code::line(destination + " = " + next + ";")};
+        if (!scheduleChanged_.empty() && !scheduleSnapshotStates_.contains(state))
+            changed.push_back(scheduleCount(scheduleChanged_ + " = true;"));
         changed.push_back(Code::line("GRHSIM_PERF_COUNT(touchedScalarStateCount);"));
         notify(changed);
         body.push_back(Code::block("if (" + next + " != " + destination + ")", std::move(changed)));
     } else {
-        auto write = Code::line(destination + " = " + replacement + ";");
-        if (count == 1) body.push_back(std::move(write));
-        else body.push_back(Code::block("for (" + i + " = 0; " + i + " < " + std::to_string(count) + "; ++" + i + ")", {std::move(write)}));
+        std::vector<Code> writes;
+        if (!scheduleChanged_.empty() && !scheduleSnapshotStates_.contains(state))
+            writes.push_back(scheduleCount(scheduleChanged_ + " |= " + destination + " != (" + replacement + ");"));
+        writes.push_back(Code::line(destination + " = " + replacement + ";"));
+        if (count == 1)
+            body.insert(body.end(), std::make_move_iterator(writes.begin()), std::make_move_iterator(writes.end()));
+        else body.push_back(Code::block("for (" + i + " = 0; " + i + " < " + std::to_string(count) + "; ++" + i + ")", std::move(writes)));
         notify(body);
     }
     append();
@@ -3080,6 +3111,7 @@ void CpuStEmitContext::dpi(std::vector<Code>& code, OperationId op) {
         body.push_back(Code::line(normalized + " = " + clean(source, graph_.valueLogicalType(result)) + ";"));
         publish(body, result, normalized);
     }
+    if (!scheduleEffect_.empty()) body.push_back(scheduleCount(scheduleEffect_ + " = true;"));
     rearmEventCall(body, op);
     const auto condition = nba_ ? readSource(args[1]) : fireExpression(args[0]) + " && " + readSource(args[1]);
     code.push_back(Code::block("if (" + condition + ")", std::move(body)));
@@ -3098,8 +3130,14 @@ void CpuStEmitContext::task(std::vector<Code>& code, OperationId op,
     std::vector<Code> body;
     countOperation(body, op, "effect");
     if (name == "monitor") {
-        body.push_back(Code::line(fieldRef(kSystemState, "active_monitor_site") + " = " + outputTaskAddress(op) + ";"));
-        body.push_back(Code::line(fieldRef(kSystemState, "monitor_report_pending") + " = true;"));
+        const auto active = fieldRef(kSystemState, "active_monitor_site");
+        const auto pending = fieldRef(kSystemState, "monitor_report_pending");
+        const auto site = outputTaskAddress(op);
+        if (!scheduleChanged_.empty())
+            body.push_back(scheduleCount(scheduleChanged_ + " |= " + active + " != " + site + " || !" +
+                pending + ";"));
+        body.push_back(Code::line(active + " = " + site + ";"));
+        body.push_back(Code::line(pending + " = true;"));
     } else if (name == "strobe") {
         body.push_back(Code::line(fieldRef(kSystemState, "pending_strobe_calls") + ".push_back(" + outputTaskAddress(op) + ");"));
     } else {
@@ -3108,6 +3146,9 @@ void CpuStEmitContext::task(std::vector<Code>& code, OperationId op,
     }
     if (once) body.push_back(Code::line(fieldRef(kSystemState, this->name(op)) + " = true;"));
     else rearmEventCall(body, op);
+    if (!scheduleEffect_.empty()) body.push_back(scheduleCount(scheduleEffect_ + " = true;"));
+    if (!scheduleChanged_.empty() && (once || name == "strobe"))
+        body.push_back(scheduleCount(scheduleChanged_ + " = true;"));
     code.push_back(Code::block("if (" + condition + ")", std::move(body)));
 }
 
@@ -3133,6 +3174,173 @@ void CpuStEmitContext::emitTaskCall(std::vector<Code>& code, OperationId op) {
             "', &" + source + ", sizeof(" + source + "), " + std::to_string(type.width) + ", " + (type.isSigned ? "true" : "false") + "}";
     }
     code.push_back(Code::line(call + "});"));
+}
+
+Code CpuStEmitContext::scheduleCount(std::string statement) {
+    return Code::line("GRHSIM_SCHEDULE_COUNT(" + std::move(statement) + ");");
+}
+
+void CpuStEmitContext::writeScheduleCounters(std::ostream& header) const {
+    header << R"CPP(
+#if WOLVRIX_GRHSIM_PERF || WOLVRIX_GRHSIM_SN_TIMING
+    struct ScheduleNodeCounts {
+        std::uint64_t executions[9]{}, effective[9]{}, effects[9]{};
+        std::uint64_t no_change_no_effect[9]{};
+        std::uint64_t cycle_histogram[4]{};
+        std::uint64_t repeat_eval{}, repeat_falling{}, repeat_round2{}, repeat_later_round{};
+        std::uint64_t repeat_same_round{}, repeat_other_eval{}, repeat_no_change{}, falling_no_change{};
+        std::uint64_t repeat_no_change_no_effect{}, falling_no_change_no_effect{};
+        std::uint64_t last_eval{}, last_round{}, last_cycle{};
+        unsigned executions_this_cycle{};
+    };
+    struct ScheduleRoundCounts {
+        std::uint64_t evals{}, rounds{}, event_rounds{}, blocked_bits{}, skipped_batch_blocked_bits{};
+    };
+    std::vector<ScheduleNodeCounts> schedule_nodes_;
+    std::vector<std::size_t> schedule_cycle_nodes_;
+    std::array<ScheduleRoundCounts, 9> schedule_rounds_{};
+    std::uint64_t schedule_eval_ = 0, schedule_round_ = 0, schedule_cycle_ = 1;
+    unsigned schedule_edge_ = 2, schedule_bin_ = 6, schedule_round_number_ = 1;
+
+    template<class T> static bool schedule_value_changed(const T& before, const T& after) {
+        return before != after;
+    }
+    static bool schedule_value_changed(double before, double after) noexcept {
+        return std::bit_cast<std::uint64_t>(before) != std::bit_cast<std::uint64_t>(after);
+    }
+
+    void schedule_reset() {
+        schedule_nodes_.assign()CPP" << computeOwners_.size() << R"CPP(, {});
+        schedule_cycle_nodes_.clear();
+        schedule_cycle_nodes_.reserve(schedule_nodes_.size());
+        schedule_rounds_ = {};
+        schedule_eval_ = schedule_round_ = 0;
+        schedule_cycle_ = 1;
+    }
+
+    void schedule_begin_eval(bool previous, bool sampled) {
+        ++schedule_eval_;
+        schedule_edge_ = sampled == previous ? 2 : sampled ? 0 : 1;
+        ++schedule_rounds_[schedule_edge_ * 3].evals;
+        if (schedule_edge_ != 0) return;
+        for (const auto ordinal : schedule_cycle_nodes_) {
+            auto& node = schedule_nodes_[ordinal];
+            ++node.cycle_histogram[node.executions_this_cycle - 1];
+        }
+        schedule_cycle_nodes_.clear();
+        ++schedule_cycle_;
+    }
+
+    void schedule_begin_round(std::size_t number, bool has_event) {
+        ++schedule_round_;
+        schedule_round_number_ = static_cast<unsigned>(std::min<std::size_t>(number, 3));
+        schedule_bin_ = schedule_edge_ * 3 + schedule_round_number_ - 1;
+        auto& counts = schedule_rounds_[schedule_bin_];
+        ++counts.rounds;
+        counts.event_rounds += has_event;
+    }
+
+    [[gnu::noinline]] void schedule_record_node(std::size_t ordinal, bool changed, bool effect) {
+        auto& node = schedule_nodes_[ordinal];
+        ++node.executions[schedule_bin_];
+        node.effective[schedule_bin_] += changed;
+        node.effects[schedule_bin_] += effect;
+        node.no_change_no_effect[schedule_bin_] += !changed && !effect;
+        const bool repeat_eval = node.last_eval == schedule_eval_;
+        const bool repeat_round = node.last_round == schedule_round_;
+        node.repeat_eval += repeat_eval;
+        node.falling_no_change += schedule_edge_ == 1 && !changed;
+        node.falling_no_change_no_effect += schedule_edge_ == 1 && !changed && !effect;
+        if (node.last_cycle == schedule_cycle_) {
+            node.executions_this_cycle = std::min(node.executions_this_cycle + 1, 4u);
+            if (repeat_round) ++node.repeat_same_round;
+            else if (repeat_eval && schedule_round_number_ == 2) ++node.repeat_round2;
+            else if (repeat_eval) ++node.repeat_later_round;
+            else if (schedule_edge_ == 1) ++node.repeat_falling;
+            else ++node.repeat_other_eval;
+            node.repeat_no_change += !changed;
+            node.repeat_no_change_no_effect += !changed && !effect;
+        } else {
+            node.last_cycle = schedule_cycle_;
+            node.executions_this_cycle = 1;
+            schedule_cycle_nodes_.push_back(ordinal);
+        }
+        node.last_eval = schedule_eval_;
+        node.last_round = schedule_round_;
+    }
+)CPP";
+    if (hasBlockedActivity()) header << R"CPP(
+    [[gnu::noinline]] void schedule_count_blocked(std::size_t begin, std::size_t end, bool entered) {
+        std::uint64_t bits = 0;
+        const auto* pending = compute_partition_pending_bits.data();
+        const auto* blocked = reinterpret_cast<const unsigned char*>(compute_blocked_words_.data());
+        for (; begin + 8 <= end; begin += 8) {
+            std::uint64_t p, b;
+            std::memcpy(&p, pending + begin, sizeof(p));
+            std::memcpy(&b, blocked + begin, sizeof(b));
+            bits += std::popcount(p & b);
+        }
+        for (; begin < end; ++begin)
+            bits += std::popcount(static_cast<unsigned>(pending[begin] & blocked[begin]));
+        auto& counts = schedule_rounds_[schedule_bin_];
+        counts.blocked_bits += bits;
+        if (!entered) counts.skipped_batch_blocked_bits += bits;
+    }
+)CPP";
+    header << R"CPP(
+    void schedule_dump() const {
+        const auto* prefix = std::getenv("WOLVRIX_GRHSIM_SCHEDULE_PREFIX");
+        if (!prefix || !*prefix) return;
+        const auto open = [prefix](const char* suffix) {
+            auto* file = std::fopen((std::string(prefix) + suffix).c_str(), "w");
+            if (!file) throw std::runtime_error("cannot open schedule counter output");
+            return file;
+        };
+        const auto write = [](std::FILE* out, auto... values) {
+            ((std::fprintf(out, "\t%llu", static_cast<unsigned long long>(values))), ...);
+        };
+        const auto finish = [](std::FILE* out) {
+            const bool failed = std::ferror(out) != 0;
+            if (std::fclose(out) != 0 || failed)
+                throw std::runtime_error("cannot write schedule counter output");
+        };
+        auto* out = open(".nodes.tsv");
+        std::fputs("ordinal", out);
+        for (const auto* group : {"exec", "effective", "effects", "no_change_no_effect"})
+            for (unsigned bin = 0; bin < 9; ++bin) std::fprintf(out, "\t%s_%u", group, bin);
+        std::fputs("\trepeat_eval\tcycle_1\tcycle_2\tcycle_3\tcycle_4plus"
+                   "\trepeat_falling\trepeat_round2\trepeat_later_round\trepeat_same_round\trepeat_other_eval"
+                   "\trepeat_no_change\tfalling_no_change\trepeat_no_change_no_effect\tfalling_no_change_no_effect\n", out);
+        for (std::size_t ordinal = 0; ordinal < schedule_nodes_.size(); ++ordinal) {
+            const auto& node = schedule_nodes_[ordinal];
+            std::fprintf(out, "%zu", ordinal);
+            for (const auto count : node.executions) write(out, count);
+            for (const auto count : node.effective) write(out, count);
+            for (const auto count : node.effects) write(out, count);
+            for (const auto count : node.no_change_no_effect) write(out, count);
+            write(out, node.repeat_eval);
+            for (unsigned bucket = 0; bucket < 4; ++bucket)
+                write(out, node.cycle_histogram[bucket] +
+                    (node.last_cycle == schedule_cycle_ && node.executions_this_cycle == bucket + 1));
+            write(out, node.repeat_falling, node.repeat_round2, node.repeat_later_round, node.repeat_same_round,
+                node.repeat_other_eval, node.repeat_no_change, node.falling_no_change,
+                node.repeat_no_change_no_effect, node.falling_no_change_no_effect);
+            std::fputc('\n', out);
+        }
+        finish(out);
+        out = open(".rounds.tsv");
+        std::fputs("edge\tround\tevals\trounds\tevent_rounds\tblocked_bits\tskipped_batch_blocked_bits\n", out);
+        for (unsigned bin = 0; bin < schedule_rounds_.size(); ++bin) {
+            const auto& counts = schedule_rounds_[bin];
+            std::fprintf(out, "%u", bin / 3);
+            write(out, bin % 3 + 1, counts.evals, counts.rounds, counts.event_rounds,
+                counts.blocked_bits, counts.skipped_batch_blocked_bits);
+            std::fputc('\n', out);
+        }
+        finish(out);
+    }
+#endif
+)CPP";
 }
 
 Function CpuStEmitContext::buildSuperNode(std::size_t ordinal, std::string functionName, std::string activationFlags) {
@@ -3166,6 +3374,39 @@ Function CpuStEmitContext::buildSuperNode(std::size_t ordinal, std::string funct
                 if (graph_.valueLogicalType(value).kind != core::ValueType::Logic) nonthrowingPrefix = false;
         }
         function.localizePrivateNumericSpills = nonthrowingPrefix;
+        std::vector<std::pair<OperationId, std::string>> snapshots;
+        if (!scheduleClock_.empty()) {
+            scheduleChanged_ = temporary("bool", "schedule_changed");
+            scheduleEffect_ = temporary("bool", "schedule_effect");
+            code.push_back(scheduleCount(scheduleChanged_ + " = false;"));
+            code.push_back(scheduleCount(scheduleEffect_ + " = false;"));
+            const auto byIndex = [](OperationId left, OperationId right) {
+                return left.index < right.index;
+            };
+            std::map<OperationId, std::size_t, decltype(byIndex)> writerCounts;
+            for (const auto op : ops) {
+                const auto kind = graph_.opKind(op);
+                if (!dialect::grhsim::isWriter(kind)) continue;
+                const auto state = dialect::grhsim::writerTarget(graph_, op);
+                ++writerCounts[state];
+                const auto type = dialect::grh::stateLogicalType(graph_, state);
+                const auto args = graph_.opOperands(op);
+                if (!type.shape.empty() && kind != dialect::grhsim::op::latchWritePort &&
+                    kind != dialect::grhsim::op::registerWriteMaskPort &&
+                    kind != dialect::grhsim::op::registerWriteArrayPort &&
+                    kind != dialect::grhsim::op::registerWriteArrayMaskPort &&
+                    graph_.valueWidth(args.back()) == type.width)
+                    scheduleSnapshotStates_.insert(state);
+            }
+            for (const auto& [state, count] : writerCounts) {
+                if (count > 1) scheduleSnapshotStates_.insert(state);
+                if (!scheduleSnapshotStates_.contains(state)) continue;
+                const auto type = dialect::grh::stateLogicalType(graph_, state);
+                const auto before = temporary(cppType(type), "schedule_state_before");
+                code.push_back(scheduleCount(before + " = " + stateRef(state) + ";"));
+                snapshots.emplace_back(state, before);
+            }
+        }
         beginPublications(code, ops);
         if (singleClock_) for (const auto state : sharedNextStates_[ordinal])
             if (!scalarNextSlots_.contains(state) || resetWakeOwners_.contains(state))
@@ -3192,6 +3433,15 @@ Function CpuStEmitContext::buildSuperNode(std::size_t ordinal, std::string funct
                 nextStateRef(state) + " != " + stateRef(state) + ")", std::move(publish)));
         }
         finishPublications(code);
+        if (!scheduleClock_.empty()) {
+            for (const auto& [state, before] : snapshots)
+                code.push_back(scheduleCount(scheduleChanged_ + " |= " + before + " != " + stateRef(state) + ";"));
+            code.push_back(scheduleCount("schedule_record_node(" + std::to_string(ordinal) + ", " +
+                scheduleChanged_ + ", " + scheduleEffect_ + ");"));
+            scheduleChanged_.clear();
+            scheduleEffect_.clear();
+            scheduleSnapshotStates_.clear();
+        }
         code.push_back(Code::block("if constexpr (WOLVRIX_GRHSIM_SN_TIMING)", {
             Code::block("if (profileEnabled_)", {
                 Code::line("snTimeTicks_[" + std::to_string(ordinal) + "] += profile_clock() - " + time + ";"),
@@ -3231,6 +3481,8 @@ void CpuStEmitContext::buildPhases() {
             if (type.shape.empty()) {
                 const auto incoming = temporary(cppType(type), "input_sample", port.value);
                 code.push_back(Code::line(incoming + " = " + clean(inputValue, type) + ";"));
+                if (port.name == scheduleClock_)
+                    code.push_back(scheduleCount("schedule_begin_eval(" + snapshot + ", " + incoming + ");"));
                 condition = snapshot + " != " + incoming;
                 changed.push_back(Code::line(snapshot + " = " + incoming + ";"));
             } else {
@@ -3356,7 +3608,13 @@ void CpuStEmitContext::buildPhases() {
             active.locals.push_back({"bool*", "needs_next_round", "{}", true});
         }
         auto call = Code::line(active.name + (batchNeedsNextRound ? "(&@nextRound@);" : "();"));
+        const auto countBlocked = [&](const std::string& enterBatch) {
+            if (!scheduleClock_.empty() && hasBlockedActivity())
+                compute.body.push_back(scheduleCount("schedule_count_blocked(" + std::to_string(batchBegin) +
+                    ", " + std::to_string(end) + ", " + enterBatch + ");"));
+        };
         if (inlineComputeSegmentBytes_) {
+            countBlocked("true");
             compute.body.push_back(std::move(call));
         } else if (inlineSupernodes_) {
             std::string pending;
@@ -3364,6 +3622,7 @@ void CpuStEmitContext::buildPhases() {
                 if (!pending.empty()) pending += " | ";
                 pending += visibleByte(word);
             }
+            countBlocked("(" + pending + ") != 0");
             compute.body.push_back(Code::block("if (" + pending + ")", {std::move(call)}));
         } else if (compactComputeDispatch_ || (guardComputeBatches_ && end - batchBegin == activeBatchWords)) {
             std::string pending;
@@ -3376,9 +3635,11 @@ void CpuStEmitContext::buildPhases() {
                 if (!pending.empty()) pending += " | ";
                 pending += visibleByte(first);
             }
+            countBlocked("(" + pending + ") != 0");
             compute.body.push_back(Code::block("if (" + pending + ")", {std::move(call)}));
             ++guardedComputeBatchCount_;
         } else {
+            countBlocked("true");
             compute.body.push_back(std::move(call));
         }
         addFunction(std::move(active));
@@ -3607,6 +3868,11 @@ void CpuStEmitContext::buildPhases() {
             Code::line("p_event();")
         };
         const auto again = local("bool", "again");
+        if (!scheduleClock_.empty())
+            roundBody.push_back(scheduleCount("schedule_begin_round(" + round + ", " +
+                (eventGates_.empty() ? "false" :
+                    "std::any_of(event_gate_open_.begin(), event_gate_open_.end(), [](bool open) { return open; })") +
+                ");"));
         roundBody.push_back(Code::line(again + " = p_compute();"));
         roundBody.push_back(Code::line(again + " |= p_nba();"));
         roundBody.push_back(Code::line("GRHSIM_PERF_COUNT(totalRoundCount);"));
@@ -3958,6 +4224,8 @@ void CpuStEmitContext::buildInit() {
             if (!scalarNextGroups_.empty()) code.push_back(Code::line("scalar_next_dirty_.fill(0);"));
         }
         code.push_back(Code::line("perf_ = {};"));
+        if (!scheduleClock_.empty())
+            code.push_back(scheduleCount("schedule_reset();"));
         code.push_back(Code::line("snTimeTicks_.fill(0);"));
         code.push_back(Code::line("snTimeFires_.fill(0);"));
         code.push_back(Code::line("if constexpr (WOLVRIX_GRHSIM_SN_TIMING) computeActivitySteps_.clear();"));
@@ -4312,6 +4580,7 @@ void CpuStEmitContext::buildObservers() {
         Code::line("if (computeActivityEnabled_) dump_compute_activity();")
     };
     profile.body = {Code::block("if constexpr (WOLVRIX_GRHSIM_SN_TIMING)", std::move(profile.body))};
+    if (!scheduleClock_.empty()) profile.body.push_back(scheduleCount("schedule_dump();"));
     addFunction(std::move(profile), true);
     Function configureDefault{"configure_waveform", "bool enabled"};
     configureDefault.body = {Code::line("configure_waveform(enabled, \"grhsim.fst\");")}; addFunction(std::move(configureDefault), true);
@@ -4857,6 +5126,11 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     header.exceptions(std::ios::badbit | std::ios::failbit);
     header << "#pragma once\n#include <algorithm>\n#include <array>\n#include <chrono>\n#include <cctype>\n#include <cstdint>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <functional>\n#include <initializer_list>\n#include <iostream>\n#include <map>\n#include <span>\n#include <sstream>\n#include <stdexcept>\n#include <string>\n#include <string_view>\n#include <vector>\n";
     header << "#include <bit>\n#include <utility>\n";
+    if (!scheduleClock_.empty())
+        header << "#if (defined(WOLVRIX_GRHSIM_PERF) && WOLVRIX_GRHSIM_PERF) || "
+                  "(defined(WOLVRIX_GRHSIM_SN_TIMING) && WOLVRIX_GRHSIM_SN_TIMING)\n"
+               << "#define GRHSIM_SCHEDULE_COUNT(...) do { __VA_ARGS__ } while (false)\n"
+               << "#else\n#define GRHSIM_SCHEDULE_COUNT(...) ((void)0)\n#endif\n";
     if (scalarCommitGroupCount_) header << "#include <cstddef>\n";
     if (waveform_) header << "#include \"fstapi.h\"\n";
     header << "#if !defined(__clang__) || !defined(__BITINT_MAXWIDTH__)\n#error \"grhsim CPU requires clang with unsigned _BitInt support\"\n#endif\n"
@@ -5058,6 +5332,7 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
 
     header << "    PerfCounters perf_{};\n    bool profileEnabled_ = WOLVRIX_GRHSIM_SN_TIMING;\n"
         << "    std::array<std::uint64_t,(WOLVRIX_GRHSIM_SN_TIMING ? " << computeOwners_.size() << " : 0)> snTimeTicks_{}, snTimeFires_{};\n";
+    if (!scheduleClock_.empty()) writeScheduleCounters(header);
     header << R"CPP(
     bool computeActivityEnabled_ = false;
     std::array<std::uint64_t, 8> computeActivityBins_{};

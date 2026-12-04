@@ -3,31 +3,9 @@
 
 #include "transform/pass_factory.hpp"
 #include "firrtl_test_fixture.hpp"
-#include "dialect/grh/ops.hpp"
 #include "emit/grhsim/cpu-st-cpp.hpp"
 
 namespace firrtl_test {
-inline void requireCombArrayUpdateConversionRejected(::wolvrix::lib::core::Design& design, std::string_view name) {
-    require(count(*design.findGraph("top"), ::wolvrix::lib::dialect::grh::op::combArrayUpdate) > 0,
-            std::string(name) + " no longer exercises the F30 operation boundary");
-    const auto before = wolvrix::lib::core::StoreJson{}.storeToString(design);
-    require(before.has_value(), "F30 conversion preflight snapshot failed");
-    ::wolvrix::lib::core::PassManager manager;
-    std::string error;
-    auto conversion = tx::makePass("grh-to-grhsim", {}, error);
-    require(bool(conversion), error);
-    manager.addPass(std::move(conversion));
-    ::wolvrix::lib::core::PassDiagnostics rejected;
-    const auto outcome = manager.run(design, rejected);
-    require(!outcome.success && !outcome.changed && outcome.stages.empty(),
-            "F30 conversion did not fail before executing the unsupported pass");
-    require(std::any_of(rejected.messages().begin(), rejected.messages().end(), [](const auto& entry) {
-        return entry.passName == "grh-to-grhsim" && entry.message.find("grh.combArrayUpdate") != std::string::npos;
-    }), "F30 conversion failed without the explicit preflight diagnostic");
-    require(wolvrix::lib::core::StoreJson{}.storeToString(design) == before,
-            "F30 conversion preflight changed the graph");
-}
-
 inline void pass(::wolvrix::lib::core::Design& design, ::wolvrix::lib::core::SessionStore& session, std::string_view name,
                  std::initializer_list<std::string_view> arguments = {}) {
     ::wolvrix::lib::core::PassManagerOptions options; options.session = &session;

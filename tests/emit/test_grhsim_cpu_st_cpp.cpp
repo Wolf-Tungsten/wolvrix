@@ -244,6 +244,7 @@ void inspectOperationStorage(const std::filesystem::path& directory, const ::wol
 
 void inspectFunctions(const std::filesystem::path& directory, std::size_t budget,
                       bool byteSizedComputeSegments = false) {
+    static const std::regex prefetchAddressRow(R"(        &Model::sn_[0-9]+,(?: &Model::sn_[0-9]+,){0,5})");
     std::size_t functions = 0;
     std::ofstream report(directory.parent_path() / "function-lines.tsv");
     report << "source\tfunction\tactual_lines\n";
@@ -251,20 +252,36 @@ void inspectFunctions(const std::filesystem::path& directory, std::size_t budget
         if (entry.path().extension() != ".cpp") continue;
         std::istringstream stream(readFile(entry.path()));
         std::string line, signature; std::size_t count = 0;
+        bool prefetchHelper = false;
+        std::size_t addressRows = 0;
         while (std::getline(stream, line)) {
             if (!count && line.find("GrhSIM_top::") != std::string::npos && line.find('(') != std::string::npos) {
-                count = 1; signature = line; continue;
+                count = 1;
+                signature = line;
+                prefetchHelper = entry.path().filename() == "grhsim_top_compute_prefetch.cpp" &&
+                    signature.starts_with("[[gnu::noinline]] void GrhSIM_top::prefetch_compute(");
+                addressRows = 0;
+                continue;
             }
             if (!count) continue;
             ++count;
+            if (prefetchHelper && std::regex_match(line, prefetchAddressRow)) ++addressRows;
             if (line == "}") {
                 const bool computeSegment = byteSizedComputeSegments &&
                     signature.starts_with("void GrhSIM_top::compute_active_batch_");
                 const bool scalarCommit = signature.starts_with("void GrhSIM_top::p_commit_scalars()");
-                require(computeSegment || scalarCommit || count <= budget,
-                        "Function actually exceeds budget: " + signature);
+                if (prefetchHelper) {
+                    // The separate runtime helper is outside the manifest's graph functions.
+                    // Its address data grows with the model, but its executable body stays small.
+                    require(addressRows != 0 && count - addressRows <= 32,
+                            "Compute prefetch helper must have an address table and bounded code");
+                } else {
+                    require(computeSegment || scalarCommit || count <= budget,
+                            "Function actually exceeds budget: " + signature);
+                    ++functions;
+                }
                 report << entry.path().filename().string() << '\t' << signature << '\t' << count << '\n';
-                ++functions; count = 0;
+                count = 0;
             }
         }
         require(count == 0, "Generated function did not end at its own scope");
@@ -1118,7 +1135,10 @@ assert(model.perf_counters().computeBatchExecCount - before == 2);
     const std::string sparseLabel = "compute-pending-after-dpi-exception-sparse";
     manualCase(fixture, sparseLabel, 64, support, body, false,
                {{"inline-supernodes", "off"}, {"sparse-compute-bytes", "all"}});
-    require(generatedCpp(artifact(sparseLabel) / "model").find("std::countr_zero(") == std::string::npos,
+    const auto cpp = generatedCpp(artifact(sparseLabel) / "model");
+    require(cpp.find("switch (bit)") == std::string::npos &&
+                cpp.find("if (compute_partition_pending_bits[0] & UINT8_C(2))") != std::string::npos &&
+                cpp.find("compute_partition_pending_bits[0] &= static_cast<std::uint8_t>(~UINT8_C(2));") != std::string::npos,
             "A pending byte with a DPI callback must retain per-bit dispatch");
 }
 
@@ -1582,7 +1602,9 @@ for (unsigned epoch = 0; epoch < 2; ++epoch) {
     const auto before = model.perf_counters();
     model.clk = 1; model.eval(); assert(model.sum == 17600);
     const auto after = model.perf_counters();
-    assert(after.touchedWriteCount == before.touchedWriteCount);
+    // Each folded scalar writer selects its current value. The array writes remain gated.
+    assert(after.touchedWriteCount - before.touchedWriteCount == 1100);
+    assert(after.touchedScalarStateCount == before.touchedScalarStateCount);
 }
 )", false, {{"branchless-publications", "off"}});
     const auto header = readFile(artifact("named-model-stores") / "model/grhsim_top.hpp");
@@ -3539,7 +3561,9 @@ model.eval();
 const auto after_disabled = model.perf_counters();
 assert(model.q_0 == 19 && model.q_63 == 37 && model.q_64 == 48 && model.q_66 == 73);
 assert(after_disabled.computeBatchExecCount == before_disabled.computeBatchExecCount + 67);
-assert(after_disabled.touchedWriteCount == before_disabled.touchedWriteCount + 1);
+// The 66 disabled folded writers select their current values. Only the tail changes.
+assert(after_disabled.touchedWriteCount - before_disabled.touchedWriteCount == 67);
+assert(after_disabled.touchedScalarStateCount - before_disabled.touchedScalarStateCount == 1);
 model.clock = false;
 model.enable = true;
 model.eval();
@@ -3653,25 +3677,24 @@ void testMultipleClockEnables() {
     fixture.graph.bindOutputPort("other_out", fixture.read(state));
     fixture.convert();
     fixture.split();
-    partitionEvent(fixture);
+    partitionEvent(fixture, {"-max-supernode-nodes=1"});
 
     manualCase(fixture, "multiple-clock-enables", 16, "", R"CPP(
 model.init();
 model.data = 7;
 model.other_enable = true;
 model.eval();
-const auto check = [&](bool clock, bool otherClock, unsigned rounds,
-                       unsigned requiredWrites, unsigned optionalWrites = 0) {
+const auto check = [&](bool clock, bool otherClock, unsigned rounds, unsigned writes) {
     const auto before = model.perf_counters();
     model.clock = clock;
     model.other_clock = otherClock;
     model.eval();
     const auto after = model.perf_counters();
     assert(after.totalRoundCount - before.totalRoundCount == rounds);
-    const auto writes = after.touchedWriteCount - before.touchedWriteCount;
-    assert(writes >= requiredWrites && writes <= requiredWrites + optionalWrites);
+    assert(after.touchedWriteCount - before.touchedWriteCount == writes);
 };
-check(true, false, 1, 0);
+// All 65 initially pending writers run on their own clock and retain their old values.
+check(true, false, 1, 65);
 assert(model.out_0 == 0 && model.out_64 == 0 && model.other_out == 0);
 check(false, false, 1, 0);
 model.first_enable = true;
@@ -3681,8 +3704,7 @@ check(false, false, 1, 0);
 check(true, false, 1, 0);
 model.last_enable = true;
 check(false, false, 1, 0);
-// The already-current first write may share the last writer's supernode.
-check(true, true, 2, 2, 1);
+check(true, true, 2, 2);
 assert(model.out_0 == 7 && model.out_64 == 7 && model.other_out == 7);
 )CPP", false, {{"branchless-publications", "off"}});
 }
@@ -3743,7 +3765,10 @@ assert((model.memory == std::array<std::uint8_t, 4>{0x55, 0x55, 0x55, 0x55}));
 model.clock = false;
 model.enable = model.fill = false;
 model.eval();
-check(0, 1);
+// The two disabled scalar writers retain their snapshots while the array writers skip.
+check(2, 1);
+assert(model.a == 0x23 && model.b == 0x23);
+assert((model.memory == std::array<std::uint8_t, 4>{0x55, 0x55, 0x55, 0x55}));
 )CPP";
     for (const auto budget : {16, 1024})
         manualCase(fixture, "commit-array-snapshots-b" + std::to_string(budget), budget, "", body, false);
@@ -5037,10 +5062,11 @@ const auto reads = batchCounts(model)[0];
 model.clk = true; model.eval();
 const auto after = model.perf_counters();
 assert(model.result == 5 && !model.derived_seen);
-assert(after.totalRoundCount - before.totalRoundCount == 2);
-assert(after.touchedWriteCount - before.touchedWriteCount == 2);
-assert(after.touchedScalarStateCount - before.touchedScalarStateCount == 2);
-assert(batchCounts(model)[0] == reads + 1);
+// The folded writer publishes the final value directly without activating the reader.
+assert(after.totalRoundCount - before.totalRoundCount == 1);
+assert(after.touchedWriteCount - before.touchedWriteCount == 1);
+assert(after.touchedScalarStateCount == before.touchedScalarStateCount);
+assert(batchCounts(model)[0] == reads);
 model.reader_clk = true;
 model.eval();
 assert(model.captured == (5 ^ 3) && !model.derived_seen);

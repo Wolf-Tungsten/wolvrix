@@ -30,17 +30,21 @@ bool unsupported(const IngestResult& result) {
 }
 
 std::string diagnosticFile(const SourcePosition& position, bool normalizeGenerated) {
-    auto file = position.file.generic_string();
+    if (!normalizeGenerated || position.file.empty()) {
+        return position.file.generic_string();
+    }
+    // Slang can report paths relative to the test's working directory.
+    auto file = std::filesystem::absolute(position.file).lexically_normal().generic_string();
     constexpr std::string_view transactions = "/ptmp/firrtl-ingest/transactions/";
-    if (normalizeGenerated) {
-        const auto start = file.find(transactions);
-        if (start != std::string::npos) {
-            const auto begin = start + transactions.size();
-            const auto end = file.find('/', begin);
-            if (end != std::string::npos) file.replace(begin, end - begin, "<transaction>");
+    const auto start = file.find(transactions);
+    if (start != std::string::npos) {
+        const auto begin = start + transactions.size();
+        const auto end = file.find('/', begin);
+        if (end != std::string::npos) {
+            return file.replace(begin, end - begin, "<transaction>");
         }
     }
-    return file;
+    return position.file.generic_string();
 }
 
 bool sameDiagnostics(const IngestResult& left, const IngestResult& right,

@@ -1,5 +1,6 @@
 #include "firrtl_emit_fixture.hpp"
 #include "dialect/grh/ops.hpp"
+#include "transform/grhsim/validation.hpp"
 #include "../transform/grhsim_oracle.hpp"
 
 #include <tuple>
@@ -314,8 +315,25 @@ void test() {
     checkAggregate(*aggregate.findGraph("top"));
     auto aggregateRestored = roundTrip(aggregate);
     valid(aggregateRestored);
-    checkAggregate(*aggregateRestored.findGraph("top"));
-    requireCombArrayUpdateConversionRejected(aggregateRestored, "aggregate");
+    const auto& aggregateGraph = *aggregateRestored.findGraph("top");
+    checkAggregate(aggregateGraph);
+    const auto arrayUpdates = [&] {
+        std::vector<::wolvrix::lib::core::OperationId> updates;
+        for (const auto op : aggregateGraph.operations()) {
+            if (aggregateGraph.opKind(op) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate) {
+                updates.push_back(op);
+            }
+        }
+        return updates;
+    };
+    const auto updates = arrayUpdates();
+    require(!updates.empty(), "aggregate fixture has no combinational array updates");
+    ::wolvrix::lib::core::SessionStore session;
+    pass(aggregateRestored, session, "grh-to-grhsim");
+    require(tx::grhsim::simulationStage(aggregateGraph) == "converted",
+            "aggregate graph did not reach the converted stage");
+    require(arrayUpdates() == updates, "GRHSIM conversion changed the aggregate array update operations");
+    checkAggregate(aggregateGraph);
     auto signedArithmetic = design(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR)/"comb/signed.fir", false);
     generate(signedArithmetic, output/"signed", signedDriver);
     std::ofstream(output/"run.mk", std::ios::app) << "\n.PHONY: signed\nrun: signed\nsigned:\n\t$(MAKE) -C $@ -f run.mk run\n";

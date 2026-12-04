@@ -71,6 +71,7 @@ void testConesAndRestart() {
     const auto monitor = fixture.task("monitor", {one, loaded});
     fixture.task("strobe", {enable, loaded, gated}, {"posedge"});
     fixture.convert();
+    require(!sim::findNbaSchedule(&fixture.session, graph), "Conversion published an NBA schedule");
     const auto read = graph.valueDef(loaded);
     auto& tree = graph.getOrCreateSemanticTree("source", "top", "top");
     const auto addressNode = graph.addSemanticNode({0, tree.root(), "address", {}, {address}});
@@ -86,7 +87,6 @@ void testConesAndRestart() {
     graph.addSemanticBinding(readBinding);
     const auto reference = fixture.design.clone();
     const auto detectors = count(graph, ::wolvrix::lib::dialect::grhsim::op::edgeDetect);
-    require(fixture.session.empty(), "conversion/simplify published a plan");
     run(fixture.design, "split-event-output", fixture.session);
     require(count(graph, ::wolvrix::lib::dialect::grh::op::registerReadArrayPort) == 3, "dynamic-address read cone not extracted into all three regions");
     require(count(graph, ::wolvrix::lib::dialect::grhsim::op::edgeDetect) == detectors && count(graph, ::wolvrix::lib::dialect::grhsim::op::edgeDetect, {"event"}) == detectors, "detector/history was copied");
@@ -125,7 +125,8 @@ void testConesAndRestart() {
     inputs.push_back(inputs.back()); inputs.push_back(inputs.back());
     compare(reference, candidate, {"memory", "q"}, inputs, "event-output");
     run(candidate, "activity-partition", fixture.session, {"-max-supernode-nodes=4"});
-    require(fixture.session.empty(), "activity cutter published an extra plan");
+    require(!sim::findNbaSchedule(&fixture.session, *candidate.findGraph("top")),
+            "Activity partitioning published an NBA schedule");
     const auto activity = json(candidate);
     partition_test::checkpoint(candidate, "activity-partitioned");
     candidate = ::wolvrix::lib::core::Design::fromJsonString(activity);

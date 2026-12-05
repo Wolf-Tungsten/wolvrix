@@ -579,6 +579,7 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
     for (std::size_t i = 0; i < parts.size(); ++i) {
         auto& part = parts[i];
         const std::string parameters = i == 0 ? source.parameters : (hasFrame ? frameType + " &chunkFrame" : "");
+        const auto attributes = i == 0 && !source.attributes.empty() ? source.attributes + " " : "";
         const std::string signature = (i == 0 ? source.result : "void") + " " + part.name + "(" + parameters + ")" + (source.isConst ? " const" : "");
         WrittenFunction function;
         function.name = part.name;
@@ -587,8 +588,8 @@ WrittenFunctions writeFunction(Function source, std::string_view className, std:
             operationReferences(part.body, operations);
             function.operations.assign(operations.begin(), operations.end());
         }
-        function.declaration = "    " + signature + ";\n";
-        function.definition = (i == 0 ? source.result : "void") + " " + std::string(className) + "::" +
+        function.declaration = "    " + attributes + signature + ";\n";
+        function.definition = attributes + (i == 0 ? source.result : "void") + " " + std::string(className) + "::" +
             part.name + "(" + parameters + ")" + (source.isConst ? " const" : "") + "\n{\n";
         if (i == 0 && hasFrame) function.definition += "    " + frameType + " chunkFrame" +
             (!source.omitProvenLocalInit && (source.zeroInitializeLocals || returnControl) ? "{}" : "") + ";\n";

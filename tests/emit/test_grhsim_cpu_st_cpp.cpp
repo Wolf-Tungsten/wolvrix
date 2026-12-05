@@ -933,7 +933,7 @@ steps(23, true, 1, 0, 162);
                {{"inline-supernodes", "off"}, {"sparse-compute-bytes", "0"}});
 }
 
-void testComputePendingWordGuard() {
+void testComputePendingWordGuard(bool shared = false) {
     namespace grh = wolvrix::lib::dialect::grh::op;
     Fixture fixture;
     auto& graph = fixture.graph;
@@ -941,7 +941,7 @@ void testComputePendingWordGuard() {
     const auto idle = fixture.input("idle", 8), enable = fixture.input("enable");
     std::vector<::wolvrix::lib::core::ValueId> values;
     const auto first = values.emplace_back(fixture.compute(grh::add, Fixture::type(8), {data, data}));
-    for (unsigned i = 1; i < 63; ++i) {
+    for (unsigned i = 1; i < (shared ? 62u : 63u); ++i) {
         const auto value = values.emplace_back(fixture.compute(grh::bitNot, Fixture::type(8), {idle}));
         const auto symbol = graph.internSymbol("idle_value_" + std::to_string(i));
         graph.setValueSymbol(value, symbol);
@@ -952,6 +952,14 @@ void testComputePendingWordGuard() {
     const auto state = fixture.state("saved", 8);
     const auto writer = fixture.write(grh::registerWritePort, state, {enable, last, clock});
     graph.bindOutputPort("result", fixture.read(state));
+    std::vector<::wolvrix::lib::core::ValueId> sharedFillers;
+    if (shared)
+        for (unsigned i = 0; i < 8; ++i) {
+            const auto value = sharedFillers.emplace_back(fixture.compute(grh::bitNot, Fixture::type(8), {idle}));
+            const auto symbol = graph.internSymbol("shared_idle_value_" + std::to_string(i));
+            graph.setValueSymbol(value, symbol);
+            graph.addDeclaredSymbol(symbol);
+        }
     run(fixture.design, "grh-to-grhsim", fixture.session);
     fixture.split();
     run(fixture.design, "activity-partition", fixture.session);
@@ -960,7 +968,17 @@ void testComputePendingWordGuard() {
         order.push_back("guard_" + std::to_string(order.size()));
         graph.setAttr(graph.valueDef(value), sim::kPartition, Owner{"compute", order.back(), "node"});
     }
-    graph.setAttr(writer, sim::kPartition, Owner{"compute", order.back(), "writer"});
+    if (shared) {
+        order.push_back("guard_writer");
+        graph.setAttr(writer, sim::kPartition, Owner{"compute", order.back(), "writer"});
+        for (const auto value : sharedFillers) {
+            const auto i = order.size();
+            order.push_back("shared_idle_" + std::to_string(i));
+            graph.setAttr(graph.valueDef(value), sim::kPartition, Owner{"compute", order.back(), "node"});
+        }
+    } else {
+        graph.setAttr(writer, sim::kPartition, Owner{"compute", order.back(), "writer"});
+    }
     setTestComputeOrder(fixture, std::move(order));
     run(fixture.design, "split-compute-nba", fixture.session);
 
@@ -975,21 +993,49 @@ model.eval();
 const auto after = model.perf_counters();
 assert(model.result == 34);
 assert(after.totalRoundCount - before.totalRoundCount == 2);
-assert(after.computeBatchExecCount - before.computeBatchExecCount == 3);
+assert(after.computeBatchExecCount - before.computeBatchExecCount == expectedPartitions);
 model.eval();
 assert(model.perf_counters().computeBatchExecCount == after.computeBatchExecCount);
 )CPP";
-    manualCase(fixture, label, 16, "", body, false, {{"inline-supernodes", "off"}});
-    manualCase(fixture, "compute-pending-word-guard-inline", 256, "", body, false);
+    if (shared) {
+        const auto sharedLabel = "compute-pending-word-guard-shared";
+        const auto sharedBody = body + R"CPP(
+model.data = 29;
+model.clock = false;
+model.eval();
+assert(model.result == 34);
+const auto blocked = model.perf_counters();
+model.eval();
+assert(model.perf_counters().computeBatchExecCount == blocked.computeBatchExecCount);
+model.clock = true;
+model.eval();
+assert(model.result == 58);
+assert(model.perf_counters().totalRoundCount - blocked.totalRoundCount == 3);
+)CPP";
+        const std::string support = "static constexpr unsigned expectedPartitions = 4;";
+        manualCase(fixture, "compute-pending-word-guard-shared-control", 1024, support, sharedBody, false,
+                   {{"inline-supernodes", "off"}});
+        manualCase(fixture, sharedLabel, 1024, support, sharedBody, false,
+                   {{"inline-supernodes", "off"}, {"shared-compute-bytes", "all"}});
+        const auto sharedCpp = generatedCpp(artifact(sharedLabel) / "model");
+        require(sharedCpp.find("dispatch_compute_byte(7, compute_active_flags_7, nullptr);") != std::string::npos &&
+                    sharedCpp.find("dispatch_compute_byte(8, compute_active_flags_8, needs_next_round);") != std::string::npos &&
+                    sharedCpp.find("dispatch_compute_byte(9,") == std::string::npos,
+                "Shared dispatch needs a full byte and must pass the round flag to writers");
+        return;
+    }
+    const std::string support = "static constexpr unsigned expectedPartitions = 3;";
+    manualCase(fixture, label, 16, support, body, false, {{"inline-supernodes", "off"}});
+    manualCase(fixture, "compute-pending-word-guard-inline", 256, support, body, false);
     const std::string segmentedLabel = "compute-pending-word-guard-segmented";
-    manualCase(fixture, segmentedLabel, 16, "", body, false,
+    manualCase(fixture, segmentedLabel, 16, support, body, false,
                {{"inline-compute-segment-bytes", "1"}});
     const auto segmentedCpp = generatedCpp(artifact(segmentedLabel) / "model");
     require(segmentedCpp.find("    compute_active_batch_0();\n    compute_active_batch_1();") != std::string::npos &&
                 !std::regex_search(segmentedCpp, std::regex(R"(compute_active_batch_[0-9]+_chunk)")),
             "Byte-sized Compute segments must run in order without line-based splitting");
     const std::string guardedSegmentLabel = "compute-pending-word-guard-inline-segment";
-    manualCase(fixture, guardedSegmentLabel, 16, "", body, false,
+    manualCase(fixture, guardedSegmentLabel, 16, support, body, false,
                {{"inline-compute-segment-bytes", "1048576"}, {"guard-inline-compute-words", "on"}});
     const auto guardedSegmentCpp = generatedCpp(artifact(guardedSegmentLabel) / "model");
     const auto guardedSegmentStats = readFile(artifact(guardedSegmentLabel) / "model" / "activation-stats.json");
@@ -1000,7 +1046,7 @@ assert(model.perf_counters().computeBatchExecCount == after.computeBatchExecCoun
                 guardedSegmentStats.find("\"guarded_inline_compute_words\": 1") != std::string::npos,
             "An inline segment must guard a full group and dispatch a trailing byte directly");
     const std::string guardedSplitLabel = "compute-pending-word-guard-inline-split";
-    manualCase(fixture, guardedSplitLabel, 16, "", body, false,
+    manualCase(fixture, guardedSplitLabel, 16, support, body, false,
                {{"inline-compute-segment-bytes", "1"}, {"guard-inline-compute-words", "on"}});
     const auto guardedSplitCpp = generatedCpp(artifact(guardedSplitLabel) / "model");
     require(guardedSplitCpp.find("    compute_active_batch_0();\n    compute_active_batch_1();") != std::string::npos &&
@@ -1009,7 +1055,7 @@ assert(model.perf_counters().computeBatchExecCount == after.computeBatchExecCoun
             "Wide guards must never span the boundary between inline Compute segments");
     for (const auto budget : {47u, 1024u}) {
         const auto sparseLabel = "compute-pending-word-guard-sparse-b" + std::to_string(budget);
-        manualCase(fixture, sparseLabel, budget, "", body, false,
+        manualCase(fixture, sparseLabel, budget, support, body, false,
                    {{"inline-supernodes", "off"}, {"sparse-compute-bytes", "0-8"}});
         const auto sparseCpp = generatedCpp(artifact(sparseLabel) / "model");
         require(sparseCpp.find("default: __builtin_unreachable();") != std::string::npos,
@@ -1079,7 +1125,7 @@ void testComputePendingAfterDpiException() {
     Fixture fixture;
     auto& graph = fixture.graph;
     const auto data = fixture.input("data", 8), clock = fixture.input("clock");
-    const auto enable = fixture.input("enable");
+    const auto enable = fixture.input("enable"), idle = fixture.input("idle", 8);
     const auto imported = graph.createOperation(grh::dpicImport, graph.internSymbol("throw_from_compute"));
     graph.setAttr(imported, "argsName", std::vector<std::string>{"data"});
     graph.setAttr(imported, "argsDirection", std::vector<std::string>{"input"});
@@ -1095,6 +1141,13 @@ void testComputePendingAfterDpiException() {
     const auto state = fixture.state("saved", 8);
     const auto writer = fixture.write(grh::registerWritePort, state, {enable, second, clock});
     graph.bindOutputPort("result", fixture.read(state));
+    std::vector<::wolvrix::lib::core::ValueId> fillers;
+    for (unsigned i = 0; i < 5; ++i) {
+        const auto value = fillers.emplace_back(fixture.compute(grh::bitNot, Fixture::type(8), {idle}));
+        const auto symbol = graph.internSymbol("callback_padding_value_" + std::to_string(i));
+        graph.setValueSymbol(value, symbol);
+        graph.addDeclaredSymbol(symbol);
+    }
     fixture.convert();
     fixture.split();
     run(fixture.design, "activity-partition", fixture.session);
@@ -1105,24 +1158,37 @@ void testComputePendingAfterDpiException() {
     graph.setAttr(graph.valueDef(first), sim::kPartition, Owner{"compute", "first", "node"});
     graph.setAttr(graph.valueDef(second), sim::kPartition, Owner{"compute", "second", "node"});
     graph.setAttr(writer, sim::kPartition, Owner{"compute", "second", "writer"});
-    setTestComputeOrder(fixture, {"callback", "first", "second"});
+    std::vector<std::string> order{"callback", "first", "second"};
+    for (const auto filler : fillers) {
+        order.push_back("callback_padding_" + std::to_string(order.size()));
+        graph.setAttr(graph.valueDef(filler), sim::kPartition, Owner{"compute", order.back(), "node"});
+    }
+    setTestComputeOrder(fixture, std::move(order));
     run(fixture.design, "split-compute-nba", fixture.session);
 
     const std::string support = R"CPP(
 struct CallbackError {};
 static unsigned calls;
+static GrhSIM_top* activeModel;
 extern "C" void throw_from_compute(std::uint8_t data) {
     ++calls;
     if (data == 17) throw CallbackError{};
+    if (data == 23) {
+        activeModel->clock = true;
+        activeModel->eval();
+        assert(activeModel->result == 209);
+    }
 }
 )CPP";
     const std::string body = R"CPP(
 model.init();
+activeModel = &model;
 model.enable = true;
 model.eval();
 assert(calls == 1 && model.result == 0);
 const auto before = model.perf_counters().computeBatchExecCount;
 model.data = 17;
+model.idle = 1;
 try {
     model.eval();
     assert(false);
@@ -1130,10 +1196,25 @@ try {
 }
 assert(calls == 2);
 assert(model.perf_counters().computeBatchExecCount == before);
+// Resume the producer and the five padding nodes with the writer still blocked.
+model.eval();
+assert(calls == 2 && model.result == 0);
+const auto resumed = model.perf_counters().computeBatchExecCount;
+assert(resumed - before == 6);
+model.eval();
+assert(model.perf_counters().computeBatchExecCount == resumed);
 model.clock = true;
 model.eval();
 assert(calls == 2 && model.result == 221);
-assert(model.perf_counters().computeBatchExecCount - before == 2);
+assert(model.perf_counters().computeBatchExecCount - resumed == 1);
+
+model.clock = false;
+model.eval();
+const auto beforeReentry = model.perf_counters().computeBatchExecCount;
+model.data = 23;
+model.eval();
+assert(calls == 3 && model.result == 209);
+assert(model.perf_counters().computeBatchExecCount - beforeReentry == 3);
 )CPP";
     manualCase(fixture, "compute-pending-after-dpi-exception", 16, support, body, false);
     manualCase(fixture, "compute-pending-after-dpi-exception-segmented", 16, support, body, false,
@@ -1148,6 +1229,29 @@ assert(model.perf_counters().computeBatchExecCount - before == 2);
                 cpp.find("if (compute_partition_pending_bits[0] & UINT8_C(2))") != std::string::npos &&
                 cpp.find("compute_partition_pending_bits[0] &= static_cast<std::uint8_t>(~UINT8_C(2));") != std::string::npos,
             "A pending byte with a DPI callback must retain per-bit dispatch");
+    const auto sharedLabel = "compute-pending-after-dpi-exception-shared";
+    manualCase(fixture, sharedLabel, 64, support, body, false,
+               {{"inline-supernodes", "off"}, {"shared-compute-bytes", "all"}});
+    const auto sharedCpp = generatedCpp(artifact(sharedLabel) / "model");
+    require(sharedCpp.find("dispatch_compute_byte(") == std::string::npos &&
+                sharedCpp.find("compute_partition_pending_bits[0] &= static_cast<std::uint8_t>(~UINT8_C(2));") != std::string::npos,
+            "A pending byte with a DPI callback must preserve the unvisited bits");
+    const std::regex pendingCall(R"(\bdispatch_pending_compute_byte\([0-9]+,)");
+    for (const auto* gateActivity : {"on", "off"}) {
+        const bool useSharedPending = std::string_view(gateActivity) == "on";
+        const auto label = useSharedPending ? "compute-pending-after-dpi-exception-shared-pending" :
+                                             "compute-pending-after-dpi-exception-shared-pending-gates-off";
+        manualCase(fixture, label, 64, support, body, false,
+                   {{"inline-supernodes", "off"}, {"shared-pending-compute-bytes", "all"},
+                    {"event-gate-activity-words", gateActivity}});
+        const auto pendingCpp = generatedCpp(artifact(label) / "model");
+        require(std::regex_search(pendingCpp, pendingCall) == useSharedPending,
+                "Shared pending dispatch must match the event gate activity mode");
+        if (!useSharedPending)
+            require(pendingCpp.find("compute_partition_pending_bits[0] &= static_cast<std::uint8_t>(~UINT8_C(2));") !=
+                        std::string::npos,
+                    "Per-bit dispatch must consume the producer bit before invoking it");
+    }
 }
 
 void testEvalPortLifetime() {
@@ -1941,6 +2045,132 @@ for(unsigned epoch=0;epoch<3;++epoch) {
     for (const auto budget : {16, 1024})
         manualCase(interrupted, "firrtl-literal-interrupted-b" + std::to_string(budget), budget,
                    interruptedSupport, interruptedBody, false);
+}
+
+void testConstantTaskFormats() {
+    namespace core = ::wolvrix::lib::core;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    const auto clock = fixture.input("clock");
+    const auto writeEnable = fixture.input("write_enable"), fatalEnable = fixture.input("fatal_enable");
+    const auto literalFatalEnable = fixture.input("literal_fatal_enable");
+    const auto invalidFatalEnable = fixture.input("invalid_fatal_enable");
+    const auto data = fixture.input("data", 8);
+    const auto handle = fixture.constant(32, "32'h80000001");
+    const auto stderrHandle = fixture.constant(32, "32'h80000002");
+    const auto exitCode = fixture.constant(32, "32'd7");
+    const auto literalExitCode = fixture.constant(32, "32'd1");
+    const auto constant = [&](std::string text) {
+        const auto value = fixture.compute(::wolvrix::lib::dialect::grh::op::constant,
+            {core::ValueType::String, 1, false, core::LogicDomain::TwoState, {}}, {});
+        graph.setAttr(graph.valueDef(value), "constValue", std::move(text));
+        return value;
+    };
+    constexpr char format[] = "formatted=%04h|%c\0hidden";
+    const auto eligible = constant(std::string(format, sizeof(format) - 1));
+    const auto shared = constant("shared");
+    fixture.task("fwrite", {writeEnable, handle, eligible, data, data, clock}, {"posedge"});
+    fixture.task("fwrite", {writeEnable, stderrHandle, shared, clock}, {"posedge"});
+    fixture.task("fwrite", {writeEnable, stderrHandle, constant("|%s"), shared, clock}, {"posedge"});
+    fixture.task("fatal", {fatalEnable, exitCode, constant("fatal=%0d"), data, clock}, {"posedge"});
+    constexpr char literalFatal[] = "literal %% %m %0d\0hidden";
+    fixture.task("fatal", {literalFatalEnable, literalExitCode,
+        constant(std::string(literalFatal, sizeof(literalFatal) - 1)), clock}, {"posedge"});
+    fixture.task("fatal", {invalidFatalEnable, literalExitCode, constant("%99999999d"), clock}, {"posedge"});
+    fixture.convert(); fixture.split(); partitionEvent(fixture);
+
+    manualCase(fixture, "constant-task-formats", 1024, R"CPP(
+#include <iostream>
+#include <sstream>
+#include <sys/wait.h>
+#include <unistd.h>
+)CPP", R"CPP(
+std::ostringstream output, error;
+auto* previousOut = std::cout.rdbuf(output.rdbuf());
+auto* previousErr = std::cerr.rdbuf(error.rdbuf());
+model.init();
+model.clock = false;
+model.write_enable = true;
+model.fatal_enable = false;
+model.literal_fatal_enable = false;
+model.invalid_fatal_enable = false;
+model.data = 'Z';
+model.eval();
+model.clock = true;
+model.eval();
+std::cout.rdbuf(previousOut);
+std::cerr.rdbuf(previousErr);
+assert(output.str() == "formatted=005a|Z");
+assert(error.str() == "shared|shared");
+const auto checkFatal = [&](bool literal, int expectedCode, std::string_view expectedOutput) {
+    int pipefd[2];
+    assert(pipe(pipefd) == 0);
+    const auto child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        close(pipefd[0]);
+        if (dup2(pipefd[1], STDERR_FILENO) == -1) _exit(100);
+        close(pipefd[1]);
+        model.clock = false;
+        model.write_enable = false;
+        model.fatal_enable = !literal;
+        model.literal_fatal_enable = literal;
+        model.eval();
+        model.clock = true;
+        model.eval();
+        _exit(101);
+    }
+    close(pipefd[1]);
+    std::string fatalOutput;
+    char buffer[64];
+    ssize_t bytes;
+    while ((bytes = read(pipefd[0], buffer, sizeof(buffer))) > 0) fatalOutput.append(buffer, bytes);
+    assert(bytes == 0);
+    close(pipefd[0]);
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == expectedCode);
+    assert(fatalOutput == expectedOutput);
+};
+checkFatal(false, 7, "[fatal] fatal=90\n");
+checkFatal(true, 1, "[fatal] literal % top %d\n");
+
+model.write_enable = false;
+model.invalid_fatal_enable = true;
+model.clock = false;
+model.eval();
+model.clock = true;
+bool caught = false;
+try {
+    model.eval();
+} catch (const std::runtime_error& error) {
+    caught = std::string_view(error.what()) == "task format width/precision exceeds limit";
+}
+assert(caught);
+model.invalid_fatal_enable = false;
+model.write_enable = true;
+model.clock = false;
+model.eval();
+output.str("");
+error.str("");
+previousOut = std::cout.rdbuf(output.rdbuf());
+previousErr = std::cerr.rdbuf(error.rdbuf());
+model.clock = true;
+model.eval();
+std::cout.rdbuf(previousOut);
+std::cerr.rdbuf(previousErr);
+assert(output.str() == "formatted=005a|Z");
+assert(error.str() == "shared|shared");
+)CPP", false);
+    const auto cpp = generatedCpp(artifact("constant-task-formats") / "model");
+    require(cpp.find("TaskArg{'f', \"formatted=%04h|%c\\000hidden\", 17, 0, false}") != std::string::npos &&
+            cpp.find("TaskArg{'f', \"fatal=%0d\", 9, 0, false}") != std::string::npos &&
+            cpp.find("system_fatal_literal(\"literal %% %m %0d\\000hidden\", 17);") != std::string::npos &&
+            cpp.find("system_fatal_literal(\"%99999999d\", 10);") != std::string::npos &&
+            cpp.find("static const std::string value(\"shared\");") != std::string::npos &&
+            cpp.find("static const std::string value(\"formatted=") == std::string::npos &&
+            cpp.find("static const std::string value(\"fatal=") == std::string::npos,
+            "Runtime format literals and mixed-use string constants were not lowered correctly");
 }
 
 void testEffectsAndCalls() {
@@ -3512,6 +3742,115 @@ for (unsigned epoch = 0; epoch < 2; ++epoch) {
 }
 )CPP";
     manualCase(fixture, "writers-across-events", 1024, "", body, false);
+}
+
+void testSharedScalarWrites() {
+    namespace grh = wolvrix::lib::dialect::grh::op;
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    const auto clock = fixture.input("clock");
+    const auto overrideClock = fixture.input("override_clock");
+    const auto enable = fixture.input("enable");
+    const auto first = fixture.input("first", 8);
+    const auto last = fixture.input("last", 8);
+    const auto wordData = fixture.input("word_data", 16);
+    const auto bitData = fixture.input("bit_data");
+    const auto state = fixture.state("state", 8);
+    const auto word = fixture.state("word", 16);
+    const auto bit = fixture.state("bit", 1);
+    const auto sampled = fixture.state("sampled", 8);
+    const auto readsState = fixture.read(state);
+    const auto one = fixture.constant(1, "1'b1");
+    const auto alternate = fixture.constant(8, "8'h33");
+    const auto sampleWrite = fixture.write(grh::registerWritePort, sampled, {one, readsState, clock});
+    const auto overrideWrite = fixture.write(grh::registerWritePort, state, {one, alternate, overrideClock});
+    const std::array writes{
+        fixture.write(grh::registerWritePort, state, {enable, first, clock}),
+        fixture.write(grh::registerWritePort, word, {enable, wordData, clock}),
+        fixture.write(grh::registerWritePort, bit, {enable, bitData, clock}),
+        fixture.write(grh::registerWritePort, state, {enable, last, clock}),
+    };
+    graph.bindOutputPort("out", readsState);
+    graph.bindOutputPort("word_out", fixture.read(word));
+    graph.bindOutputPort("bit_out", fixture.read(bit));
+    graph.bindOutputPort("sampled_out", fixture.read(sampled));
+
+    fixture.convert();
+    fixture.split();
+    run(fixture.design, "activity-partition", fixture.session);
+    for (const auto op : graph.operations()) {
+        const auto path = owner(graph, op);
+        if (path.size() == 3 && path[0] == "compute")
+            graph.setAttr(op, sim::kPartition, Owner{"compute", "prepare", "node"});
+    }
+    graph.setAttr(sampleWrite, sim::kPartition, Owner{"compute", "sample", "writer"});
+    for (const auto op : writes) graph.setAttr(op, sim::kPartition, Owner{"compute", "group", "writer"});
+    graph.setAttr(overrideWrite, sim::kPartition, Owner{"compute", "override", "writer"});
+    setTestComputeOrder(fixture, {"prepare", "sample", "override", "group"});
+    run(fixture.design, "split-compute-nba", fixture.session, {"-fold-scalar-writes=0"});
+
+    const std::string body = R"CPP(
+model.init();
+const auto check = [&](unsigned value, unsigned word, bool bit) {
+    assert(model.out == value && model.word_out == word && model.bit_out == bit);
+};
+const auto pulse = [&](bool enabled, unsigned first, unsigned last, unsigned word, bool bit,
+                       unsigned groupChanges, unsigned rounds) {
+    model.clock = false;
+    model.enable = enabled;
+    model.first = first;
+    model.last = last;
+    model.word_data = word;
+    model.bit_data = bit;
+    model.eval();
+    const auto before = model.perf_counters();
+    const auto sampled = model.out;
+    const auto sampleChanges = unsigned(model.sampled_out != sampled);
+    model.clock = true;
+    model.eval();
+    const auto after = model.perf_counters();
+    assert(model.sampled_out == sampled);
+    const auto writes = after.touchedWriteCount - before.touchedWriteCount;
+    assert(writes >= (enabled ? 4u : 0u));
+    assert(after.touchedScalarStateCount - before.touchedScalarStateCount == groupChanges + sampleChanges);
+    assert(after.totalRoundCount - before.totalRoundCount == (sampleChanges ? 2 : rounds));
+    std::cout << writes << ' ' << after.computeBatchExecCount - before.computeBatchExecCount << '\n';
+};
+model.eval();
+check(0, 0, false);
+pulse(false, 7, 12, 450, true, 0, 1);
+check(0, 0, false);
+pulse(true, 7, 12, 450, true, 4, 2);
+check(12, 450, true);
+pulse(true, 99, 12, 450, true, 2, 2);
+check(12, 450, true);
+pulse(true, 12, 12, 450, true, 0, 1);
+check(12, 450, true);
+model.override_clock = true;
+model.eval();
+check(0x33, 450, true);
+model.override_clock = false;
+model.eval();
+pulse(true, 14, 17, 65530, false, 4, 2);
+check(17, 65530, false);
+model.override_clock = true;
+model.eval();
+check(0x33, 65530, false);
+)CPP";
+    for (const auto* mode : {"off", "on"}) {
+        const bool shared = std::string_view(mode) == "on";
+        const auto label = std::string("shared-scalar-writes-") + mode;
+        manualCase(fixture, label, 1024, "#include <iostream>", body, false,
+                   {{"inline-supernodes", "off"}, {"merge-write-call-guards", "on"},
+                    {"shared-scalar-writers", shared ? "all" : ""}});
+        const auto cpp = generatedCpp(artifact(label) / "model");
+        const bool emittedRun = std::regex_search(cpp, std::regex(R"(write_scalar_run\(0, 4, )"));
+        require(emittedRun == shared, "Generated scalar writer disagrees with sharing selection");
+    }
+    std::ofstream make(artifact("Makefile"), std::ios::app);
+    make << "\n.PHONY: compare-shared-scalar-writes\nrun: compare-shared-scalar-writes\n"
+         << "compare-shared-scalar-writes: shared-scalar-writes-off shared-scalar-writes-on\n"
+         << "\tcmp shared-scalar-writes-off/observations.txt shared-scalar-writes-on/observations.txt\n";
 }
 
 void testComputeActivityAcrossBytes() {
@@ -6769,12 +7108,12 @@ int main() {
     // Literal-format cases join the same generated-model execution target.
     try { testChunkWriter(); testModels(); testNamedModelStores(); testMultipleComputePartitionActivation(); testLargeStoreConstruction(); testChunkExecution(); testEffectsAndCalls(); testFirrtlLiteralFormats(); testDpiTriggerActivation(); testDpiIntegralAliases(); testDpiMixedTypes(); testArrayViewsAndWide(); testContiguousArrayImages(); testPackedBoolUnpack(); testLargeConcatExpressions(); testArrayViewElision(); testReadmemAndRandomInit(); testNonconvergence(); testMemoryActivationAndCancellation(); testDeferredTasks(); testScalarCancellation(); testWholeArrayWriteActivation(); testWaveformContents(); testExecutionCounters(); generateObservationModels(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-    try { testTableStateDump(); }
+    try { testTableStateDump(); testConstantTaskFormats(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     try { testSingleClockNext(); testSingleClockGroupedNextFanout(); testSingleClockChangeDrivenTasks(); testSingleClockNextAfterDpiException(); testSingleClockFirrtlResetAndDivider(); testSingleClockMixedWriter(); testDpiEventSample(); testSystemVerilogMonitor(); testUnclockedTaskActivation(); testCombArrayUpdate(); testGuardedWriteArguments(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-    try { testMergedWriteCallGuards(); testFoldScalarWrites(); testFoldFirrtlAsyncReset();
-          testSameRoundComputePropagation(); testComputePendingWordGuard(); testComputeBatchGuard();
+    try { testMergedWriteCallGuards(); testSharedScalarWrites(); testFoldScalarWrites(); testFoldFirrtlAsyncReset();
+          testSameRoundComputePropagation(); testComputePendingWordGuard(); testComputePendingWordGuard(true); testComputeBatchGuard();
           testSingleClockCompactComputeDispatch();
           testSingleClockArrayWriteActivation();
           testComputePendingAfterDpiException(); testEvalPortLifetime(); testRedundantMaskElision(); }

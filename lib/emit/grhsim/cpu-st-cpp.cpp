@@ -112,6 +112,12 @@ std::string quote(std::string_view text) {
     }
     return out.str() + '"';
 }
+std::string taskFormatArguments(std::string_view format) {
+    // The length matches construction of a string from a C string.
+    const auto nul = format.find('\0');
+    const auto length = nul == std::string_view::npos ? format.size() : nul;
+    return quote(format) + ", " + std::to_string(length);
+}
 std::size_t option(const core::EmitOptions& options, std::string_view name, std::size_t fallback,
                    bool allowZero = false) {
     const auto found = options.attributes.find(name);
@@ -130,13 +136,16 @@ bool toggle(const core::EmitOptions& options, std::string_view name, bool fallba
     throw std::invalid_argument("Invalid emit option " + std::string(name) + ": " + found->second);
 }
 std::vector<bool> selectIndices(const core::EmitOptions& options, std::string_view name, std::size_t count,
-                                bool allowAll = false) {
+                                bool allowAll = false, const char* environment = nullptr) {
     const auto option = options.attributes.find(name);
-    if (option == options.attributes.end() || option->second.empty()) return {};
-    if (allowAll && option->second == "all") return std::vector<bool>(count, true);
+    const auto* setting = environment ? std::getenv(environment) : nullptr;
+    const std::string_view selection = option == options.attributes.end() ?
+        std::string_view(setting ? setting : "") : std::string_view(option->second);
+    if (selection.empty()) return {};
+    if (allowAll && selection == "all") return std::vector<bool>(count, true);
     std::vector<bool> selected(count);
     const auto invalid = [&] {
-        return std::invalid_argument("Invalid emit option " + std::string(name) + ": " + option->second);
+        return std::invalid_argument("Invalid emit option " + std::string(name) + ": " + std::string(selection));
     };
     const auto parse = [&](std::string_view text) {
         std::size_t index = 0;
@@ -144,7 +153,7 @@ std::vector<bool> selectIndices(const core::EmitOptions& options, std::string_vi
         if (error != std::errc{} || end != text.data() + text.size() || index >= count) throw invalid();
         return index;
     };
-    std::string_view remaining = option->second;
+    auto remaining = selection;
     for (;;) {
         const auto comma = remaining.find(',');
         const auto token = remaining.substr(0, comma);
@@ -452,6 +461,10 @@ private:
     } effectGuardCounts_;
     std::size_t computePrefetchLines_, computePrefetchLookahead_;
     void writeComputePrefetch(std::ostream& out) const;
+    void writeSharedComputeNodes(std::ostream& out, std::span<const std::size_t> words,
+                                 std::string_view table) const;
+    void buildSharedComputeDispatch();
+    void buildSharedPendingComputeDispatch();
     bool compactNextArrays_;
     std::size_t smallNextArrayBytes_;
     bool bitmapNextArrayRows_;
@@ -492,6 +505,16 @@ private:
     bool hasBlockedActivity() const { return !initiallyBlocked_.empty(); }
     void writeActivityGateMasks(std::ostream& out) const;
     std::vector<std::string> computeFunctionNames_;
+    std::vector<std::size_t> sharedComputeWords_;
+    std::vector<std::size_t> sharedPendingComputeWords_;
+    std::vector<bool> sharedScalarWriterOwners_;
+    struct SharedScalarWriter {
+        OperationId state;
+        std::size_t byte = 0;
+        std::uint8_t mask = 0;
+    };
+    std::vector<SharedScalarWriter> sharedScalarWriters_;
+    std::size_t sharedScalarWriterRuns_ = 0;
     std::size_t sparseComputeByteCount_ = 0;
     std::size_t guardedComputeBatchCount_ = 0;
     std::size_t inlinedTinyComputeNodes_ = 0;
@@ -519,6 +542,7 @@ private:
     std::unordered_map<ValueId, bool, core::ValueIdHash> viewOnly_;
     std::unordered_map<ValueId, ValueId, core::ValueIdHash> snapshotViews_;
     std::unordered_map<ValueId, std::string, core::ValueIdHash> constantSources_;
+    std::unordered_set<ValueId, core::ValueIdHash> constantTaskFormats_;
     std::unordered_map<ValueId, std::string, core::ValueIdHash> constantStrings_;
     std::unordered_map<ValueId, std::string, core::ValueIdHash> constantArrays_;
     std::unordered_set<ValueId, core::ValueIdHash> publishedConstants_;
@@ -571,6 +595,7 @@ private:
     mutable std::unordered_map<ValueId, std::string, core::ValueIdHash> valueNames_;
     bool waveform_ = false;
     bool hasTasks_ = false;
+    bool hasLiteralFatal_ = false;
     bool hasMonitor_ = false;
     bool hasStrobe_ = false;
     bool hasRandomState_ = false;
@@ -633,6 +658,7 @@ private:
     void analyzeEventGates();
     void analyzeBoundaries();
     void activateState(std::vector<Code>& code, OperationId state);
+    Destinations stateActivationDestinations(OperationId state);
     void analyzeSnapshotViews();
     void analyzeLeafPlans();
     void emitLeaves(std::vector<Code>& code, const std::string& destination, const LogicalType& target,
@@ -729,11 +755,17 @@ private:
     Function buildSuperNode(std::size_t ordinal, std::string functionName, std::string activationFlags);
     std::string writerEnable(OperationId op);
     void writer(std::vector<Code>& code, OperationId op, bool enableTest = true);
+    std::size_t emitSharedScalarWriters(std::vector<Code>& code, std::span<const OperationId> ops,
+                                       bool underGuard);
+    void buildSharedScalarWriter();
+    void writeSharedScalarWriterTable(std::ostream& out) const;
     void dpi(std::vector<Code>& code, OperationId op, bool enableTest);
     void task(std::vector<Code>& code, OperationId op, std::span<const OperationId> guardedArguments,
               bool enableTest);
     void rearmEventCall(std::vector<Code>& code, OperationId op);
     void emitTaskCall(std::vector<Code>& code, OperationId op);
+    bool isConstantTaskFormat(ValueId value) const;
+    bool isLiteralFatalExitCode(ValueId value) const;
     static std::string outputTaskName(OperationId op) { return "output_task_" + std::to_string(op.index); }
     std::string outputTaskAddress(OperationId op) const { return "&" + class_ + "::" + outputTaskName(op); }
     void buildPhases();
@@ -1290,9 +1322,10 @@ void CpuStEmitContext::analyze() {
         const auto id = graph_.opResults(op)[0];
         const auto type = graph_.valueLogicalType(id);
         const bool inlineConstant = compactBoundaries_ || isDeferredWriterOwner(op);
-        if (type.kind == core::ValueType::String)
-            constantStrings_.emplace(id, "constant_" + valueName(id));
-        else if (type.kind == core::ValueType::Logic && type.shape.empty()) {
+        if (type.kind == core::ValueType::String) {
+            if (!singleClock_ && isConstantTaskFormat(id)) constantTaskFormats_.insert(id);
+            else constantStrings_.emplace(id, "constant_" + valueName(id));
+        } else if (type.kind == core::ValueType::Logic && type.shape.empty()) {
             auto text = literal(bits(attr(op, "constValue"), type.width, type.isSigned), type);
             if (inlineConstant || type.width <= 64) constantSources_.emplace(id, std::move(text));
         } else if (inlineConstant && type.kind == core::ValueType::Logic && !storage_.contains(id)) {
@@ -1410,6 +1443,60 @@ void CpuStEmitContext::writeComputePrefetch(std::ostream& out) const {
         << "    }\n"
         << "}\n"
         << "#endif\n";
+}
+
+void CpuStEmitContext::writeSharedComputeNodes(std::ostream& out, std::span<const std::size_t> words,
+                                               std::string_view table) const {
+    out << "const " << class_ << "::SharedComputeNode " << class_ << "::" << table << "[]{\n";
+    for (const auto word : words) {
+        out << "        ";
+        for (std::size_t bit = 0; bit < 8; ++bit)
+            out << '&' << class_ << "::sn_" << word * 8 + bit << ',';
+        out << '\n';
+    }
+    out << "};\n\n";
+}
+
+void CpuStEmitContext::buildSharedComputeDispatch() {
+    Function dispatch{"dispatch_compute_byte", "std::size_t entry, std::uint8_t flags, bool* needs_next_round"};
+    dispatch.body.push_back(Code::doWhile({
+        Code::line("const auto bit = std::countr_zero(flags);"),
+        Code::line("flags &= flags - 1;"),
+        Code::line("const auto& node = shared_compute_nodes_[entry * 8 + bit];"),
+        Code::block("switch (node.kind)", {
+            Code::line("case SharedComputeNode::Kind::Plain: (this->*node.plain)(); break;"),
+            Code::line("case SharedComputeNode::Kind::Write: (this->*node.write)(needs_next_round); break;"),
+            Code::line("case SharedComputeNode::Kind::Publish: (this->*node.publish)(&flags); break;"),
+            Code::line("case SharedComputeNode::Kind::WritePublish: (this->*node.write_publish)(needs_next_round, &flags); break;")
+        })
+    }, "flags"));
+    addFunction(std::move(dispatch));
+}
+
+void CpuStEmitContext::buildSharedPendingComputeDispatch() {
+    Function dispatch{"dispatch_pending_compute_byte", "std::size_t entry, std::size_t word, bool* needs_next_round"};
+    std::string available = "pending & remaining";
+    if (hasBlockedActivity()) available += " & ~compute_blocked_byte(word)";
+    dispatch.body = {
+        Code::line("auto& pending = compute_partition_pending_bits[word];"),
+        Code::line("unsigned remaining = 0xffu;"),
+        Code::block("while (remaining)", {
+            Code::line("const auto available = " + available + ";"),
+            Code::line("if (!available) break;"),
+            Code::line("const auto bit = std::countr_zero(available);"),
+            Code::line("pending &= static_cast<std::uint8_t>(~(1u << bit));"),
+            // A callback may change pending bits or open a gate. Only consider
+            // higher bits when we reload the model after the callback returns.
+            Code::line("remaining &= 0xffu << (bit + 1);"),
+            Code::line("const auto& node = shared_pending_compute_nodes_[entry * 8 + bit];"),
+            Code::conditional("node.kind == SharedComputeNode::Kind::Write", {
+                Code::line("(this->*node.write)(needs_next_round);")
+            }, {
+                Code::line("(this->*node.plain)();")
+            })
+        })
+    };
+    addFunction(std::move(dispatch));
 }
 
 void CpuStEmitContext::analyzeBoundaries() {
@@ -1856,15 +1943,20 @@ void CpuStEmitContext::publishActivations(std::vector<Code>& code, ValueId id, c
     }
 }
 
-void CpuStEmitContext::activateState(std::vector<Code>& code, OperationId state) {
-    statePublications_.insert(state);
+CpuStEmitContext::Destinations CpuStEmitContext::stateActivationDestinations(OperationId state) {
     const auto owner = ordinal_.find(owner_);
     auto readers = stateFanout_[state];
     if (owner != ordinal_.end()) {
         for (const auto writer : stateWriterOwners_.at(state))
             if (writer != owner->second) readers.insert(writer);
     }
-    activate(code, readers, owner == ordinal_.end() ? std::nullopt : std::optional(owner->second),
+    return readers;
+}
+
+void CpuStEmitContext::activateState(std::vector<Code>& code, OperationId state) {
+    statePublications_.insert(state);
+    const auto owner = ordinal_.find(owner_);
+    activate(code, stateActivationDestinations(state), owner == ordinal_.end() ? std::nullopt : std::optional(owner->second),
              {}, "compute_partition_pending_bits", true);
 }
 
@@ -2446,6 +2538,11 @@ std::optional<std::size_t> CpuStEmitContext::emitMergedGuards(
         const auto first = ops[i];
         const auto enable = enableOf(first);
         if (!enable) {
+            if (const auto count = emitSharedScalarWriters(code, std::span(ops).subspan(i), false)) {
+                i += count;
+                earlierEffect = true;
+                continue;
+            }
             if (!guarded.contains(first)) emitOrdinary(first);
             if (isCall(first)) {
                 ++counts.calls;
@@ -2498,8 +2595,12 @@ std::optional<std::size_t> CpuStEmitContext::emitMergedGuards(
         const auto cached = "write_enable_" + std::to_string(first.index);
         const auto declaration = "if (const bool " + cached + " = static_cast<bool>(" + readSource(enable) + "); ";
         const auto emitBody = [&](std::vector<Code>& destination) {
-            for (; i < end; ++i) {
-                const auto op = ops[i];
+            while (i < end) {
+                if (const auto count = emitSharedScalarWriters(destination, std::span(ops).subspan(i, end - i), true)) {
+                    i += count;
+                    continue;
+                }
+                const auto op = ops[i++];
                 if (omitted(op)) continue;
                 const auto arguments = op == guardedWrite.task ? std::span<const OperationId>{guardedWrite.arguments} :
                     std::span<const OperationId>{};
@@ -2617,6 +2718,10 @@ std::optional<std::size_t> CpuStEmitContext::emitComputeOperations(
         std::size_t guardEnd = 0, writersInGuard = 0;
         for (std::size_t i = 0; i < ops.size(); ++i) {
             if (reset == resetWrites.end() || i != reset->first) {
+                if (const auto count = emitSharedScalarWriters(code, std::span(ops).subspan(i), false)) {
+                    i += count - 1;
+                    continue;
+                }
                 if (!guarded.contains(ops[i])) emitOrdinary(ops[i]);
                 continue;
             }
@@ -2792,6 +2897,7 @@ void CpuStEmitContext::operation(std::vector<Code>& code, OperationId op,
     if (kind == ::wolvrix::lib::dialect::grhsim::op::dpicCall) { dpi(code, op, enableTest); return; }
     if (results.size() != 1) throw std::invalid_argument("CPU expects one result for compute/read operation");
     const auto id = results[0]; const auto type = graph_.valueLogicalType(id);
+    if (constantTaskFormats_.contains(id)) return;
     if (const auto source = constantStrings_.find(id); source != constantStrings_.end()) {
         // Call at the original operation, not in hoisted local/frame initializers.
         // Each instance still publishes into its resettable boundary fields.
@@ -3081,6 +3187,105 @@ std::string CpuStEmitContext::scalarNextDirty(std::size_t group) const {
 std::string CpuStEmitContext::scalarNextChanged(OperationId state) const {
     const auto& slot = scalarNextSlots_.at(state);
     return "(" + scalarNextDirty(slot.group) + " & UINT8_C(" + std::to_string(slot.mask) + "))";
+}
+
+std::size_t CpuStEmitContext::emitSharedScalarWriters(std::vector<Code>& code,
+                                                    std::span<const OperationId> ops, bool underGuard) {
+    constexpr std::size_t minimumRun = 4;
+    constexpr std::size_t maximumRun = 64;
+    if (sharedScalarWriterOwners_.empty() || ops.size() < minimumRun) return 0;
+    const auto ordinal = ordinal_.at(owner_);
+    if (!sharedScalarWriterOwners_[ordinal] || nba_->compute[ordinal].kind != sim::ComputeKind::Write) return 0;
+    std::vector<SharedScalarWriter> run;
+    for (const auto op : ops.first(std::min(ops.size(), maximumRun))) {
+        if (graph_.opKind(op) != dialect::grhsim::op::registerWritePort) break;
+        if (!underGuard && !core::readAttribute<bool>(graph_, op, "grhsim.foldedWrite").value_or(false)) break;
+        const auto state = dialect::grhsim::writerTarget(graph_, op);
+        const auto type = dialect::grh::stateLogicalType(graph_, state);
+        const auto value = graph_.opOperands(op).back();
+        const auto source = graph_.valueLogicalType(value);
+        if (type.kind != core::ValueType::Logic || type.domain != core::LogicDomain::TwoState ||
+            type.isSigned || type.width > 64 || !type.shape.empty() || source.kind != core::ValueType::Logic ||
+            !source.shape.empty() || source.width > 64 || directStates_.contains(value) || snapshotViews_.contains(value) ||
+            scheduleSnapshotStates_.contains(state)) break;
+        SharedScalarWriter writer{state};
+        const auto readers = stateActivationDestinations(state);
+        if (!readers.empty()) {
+            writer.byte = *readers.begin() / 8;
+            if (*readers.rbegin() / 8 != writer.byte) break;
+            // Forward readers in the current activity byte can use local flags.
+            if (writer.byte == ordinal / 8 && *readers.rbegin() > ordinal &&
+                !computeActivationFlags_.empty()) break;
+            for (const auto reader : readers)
+                writer.mask |= std::uint8_t{1} << (reader % 8);
+        }
+        run.push_back(writer);
+    }
+    if (run.size() < minimumRun) return 0;
+
+    const auto values = temporary("std::array<std::uint64_t," + std::to_string(run.size()) + ">",
+                                  "scalar_write_values");
+    for (std::size_t i = 0; i < run.size(); ++i) {
+        const auto type = dialect::grh::stateLogicalType(graph_, run[i].state);
+        const auto op = ops[i];
+        OperationScope origin(currentOperation_, op);
+        CodeOrigin annotation{code, code.size(), inspectionArtifacts_ ? "o" + std::to_string(op.index) : "",
+                              "compute writer; " + operationDescription(op)};
+        countOperation(code, op, "writer-compute");
+        const auto source = readSource(graph_.opOperands(op).back());
+        code.push_back(Code::line(values + "[" + std::to_string(i) + "] = " + clean(source, type) + ";"));
+        statePublications_.insert(run[i].state);
+    }
+    const auto call = "write_scalar_run(" + std::to_string(sharedScalarWriters_.size()) + ", " +
+        std::to_string(run.size()) + ", " + values + ".data(), @needs_next_round@)";
+    if (scheduleChanged_.empty()) code.push_back(Code::line(call + ";"));
+    else {
+        const auto changed = temporary("bool", "scalar_write_changed");
+        code.push_back(Code::line(changed + " = " + call + ";"));
+        code.push_back(scheduleCount(scheduleChanged_ + " |= " + changed + ";"));
+    }
+    sharedScalarWriters_.insert(sharedScalarWriters_.end(), run.begin(), run.end());
+    ++sharedScalarWriterRuns_;
+    return run.size();
+}
+
+void CpuStEmitContext::buildSharedScalarWriter() {
+    Function writer{"write_scalar_run",
+                    "std::size_t first, std::size_t count, const std::uint64_t* values, bool* needs_next_round",
+                    "bool"};
+    writer.attributes = "[[gnu::noinline]]";
+    writer.body = {
+        Code::line("auto* model = reinterpret_cast<unsigned char*>(this);"),
+        Code::line("bool changed = false;"),
+        Code::block("for (std::size_t i = 0; i < count; ++i)", {
+            Code::line("const auto& entry = shared_scalar_writer_table_[first + i];"),
+            Code::line("auto* destination = model + entry.offset;"),
+            Code::line("std::uint64_t previous = 0;"),
+            Code::line("std::memcpy(&previous, destination, entry.bytes);"),
+            Code::line("GRHSIM_PERF_COUNT(touchedWriteCount);"),
+            Code::block("if (previous != values[i])", {
+                Code::line("std::memcpy(destination, values + i, entry.bytes);"),
+                Code::line("GRHSIM_PERF_COUNT(touchedScalarStateCount);"),
+                Code::line("compute_partition_pending_bits[entry.byte] |= entry.mask;"),
+                Code::line("changed = true;")
+            })
+        }),
+        Code::line("if (changed) *needs_next_round = true;"),
+        Code::line("return changed;", true)
+    };
+    addFunction(std::move(writer));
+}
+
+void CpuStEmitContext::writeSharedScalarWriterTable(std::ostream& out) const {
+    out << "#pragma clang diagnostic push\n#pragma clang diagnostic ignored \"-Winvalid-offsetof\"\n"
+        << "const " << class_ << "::SharedScalarWriterEntry " << class_ << "::shared_scalar_writer_table_[]{\n";
+    for (const auto& entry : sharedScalarWriters_) {
+        const auto member = stateRef(entry.state);
+        out << "    {__builtin_offsetof(" << class_ << ", " << member << "), "
+            << entry.byte << ", sizeof(" << class_ << "::" << member << "), "
+            << std::uint32_t(entry.mask) << "},\n";
+    }
+    out << "};\n#pragma clang diagnostic pop\n\n";
 }
 
 void CpuStEmitContext::writer(std::vector<Code>& code, OperationId op, bool enableTest) {
@@ -3484,17 +3689,52 @@ void CpuStEmitContext::rearmEventCall(std::vector<Code>& code, OperationId op) {
         activate(code, {ordinal_.at(owner_)});
 }
 
+bool CpuStEmitContext::isConstantTaskFormat(ValueId value) const {
+    if (storage_.contains(value) || graph_.valueIsInput(value) ||
+        graph_.valueIsOutput(value) || graph_.valueIsInout(value)) return false;
+    const auto users = graph_.valueUsers(value);
+    return !users.empty() && std::ranges::all_of(users, [&](const auto& user) {
+        const auto op = user.operation;
+        if (user.operandIndex != 3 || graph_.opKind(op) != dialect::grhsim::op::systemTask ||
+            graph_.opAttrRange(op).find(dialect::grhsim::kLiteralFormat)) return false;
+        const auto taskName = attr(op, "name");
+        if (taskName != "fatal" && taskName != "fwrite") return false;
+        // The runtime consumes the scalar exit code or file handle before reading the format.
+        const auto leading = graph_.opOperands(op)[2];
+        return graph_.valueType(leading) == core::ValueType::Logic && graph_.valueShape(leading).empty();
+    });
+}
+
+bool CpuStEmitContext::isLiteralFatalExitCode(ValueId value) const {
+    if (!compactBoundaries_ || storage_.contains(value) || !constantSources_.contains(value)) return false;
+    const auto type = graph_.valueLogicalType(value);
+    if (type.kind != core::ValueType::Logic || type.domain != core::LogicDomain::TwoState ||
+        type.width != 32 || type.isSigned || !type.shape.empty()) return false;
+    return bits(attr(graph_.valueDef(value), "constValue"), 32, false).getRawPtr()[0] == 1;
+}
+
 void CpuStEmitContext::emitTaskCall(std::vector<Code>& code, OperationId op) {
     const auto args = graph_.opOperands(op);
-    std::string call = "system_task(" + quote(attr(op, "name")) + ", {";
-    const auto literalFormat = core::readAttribute<std::string>(graph_, op, dialect::grhsim::kLiteralFormat);
-    if (literalFormat) {
-        const auto nul = literalFormat->find('\0');
-        const auto length = nul == std::string::npos ? literalFormat->size() : nul;
-        call += "TaskArg{'f', " + quote(*literalFormat) + ", " + std::to_string(length) + ", 0, false}";
+    const auto taskName = attr(op, "name");
+    if (taskName == "fatal" && args.size() == 4 && constantTaskFormats_.contains(args[3]) &&
+        isLiteralFatalExitCode(args[2])) {
+        const auto format = attr(graph_.valueDef(args[3]), "constValue");
+        code.push_back(Code::line("system_fatal_literal(" + taskFormatArguments(format) + ");"));
+        hasLiteralFatal_ = true;
+        return;
     }
+    std::string call = "system_task(" + quote(taskName) + ", {";
+    const auto appendFormat = [&](std::string_view format) {
+        call += "TaskArg{'f', " + taskFormatArguments(format) + ", 0, false}";
+    };
+    const auto literalFormat = core::readAttribute<std::string>(graph_, op, dialect::grhsim::kLiteralFormat);
+    if (literalFormat) appendFormat(*literalFormat);
     for (std::size_t i = 2; i < args.size(); ++i) {
         if (i != 2 || literalFormat) call += ",";
+        if (constantTaskFormats_.contains(args[i])) {
+            appendFormat(attr(graph_.valueDef(args[i]), "constValue"));
+            continue;
+        }
         const auto type = scalarType(graph_.valueLogicalType(args[i]));
         const auto source = packed(args[i], code, true);
         call += "TaskArg{'" + std::string(type.kind == core::ValueType::Logic ? "l" : type.kind == core::ValueType::Real ? "r" : "s") +
@@ -3993,6 +4233,18 @@ void CpuStEmitContext::buildPhases() {
     };
     const auto wordCount = (computeOwners_.size() + 7) / 8;
     const auto sparseComputeBytes = selectIndices(options_, "sparse-compute-bytes", wordCount, true);
+    std::vector<bool> sharedComputeBytes;
+    std::vector<bool> sharedPendingComputeBytes;
+    if (nba_ && !inlineSupernodes_) {
+        sharedComputeBytes = selectIndices(options_, "shared-compute-bytes", wordCount, true,
+                                          "WOLVRIX_GRHSIM_SHARED_COMPUTE_BYTES");
+        if (gateActivityWords_)
+            sharedPendingComputeBytes = selectIndices(options_, "shared-pending-compute-bytes", wordCount, true,
+                                                      "WOLVRIX_GRHSIM_SHARED_PENDING_COMPUTE_BYTES");
+        if (maxLines_ >= 24)
+            sharedScalarWriterOwners_ = selectIndices(options_, "shared-scalar-writers", computeOwners_.size(), true,
+                                                     "WOLVRIX_GRHSIM_SHARED_SCALAR_WRITERS");
+    }
     const auto safeLocalFlags = [&](std::size_t begin, std::size_t end) {
         for (auto ordinal = begin; ordinal < end; ++ordinal) {
             if (!gateActivityWords_ && nba_ && !computeGateConditions_[ordinal].empty()) return false;
@@ -4018,9 +4270,16 @@ void CpuStEmitContext::buildPhases() {
         const auto flagsName = "compute_active_flags_" + std::to_string(word);
         const auto flags = "@" + flagsName + "@";
         const auto& dispatchBits = useLocalFlags ? flags : visible;
+        // The switch and its loop need to fit in one function.
+        constexpr std::size_t sharedDispatchLines = 16;
+        constexpr std::size_t sharedPendingDispatchLines = 18;
+        const bool shared = nba_ && !inlineSupernodes_ && useLocalFlags && end - begin == 8 && maxLines_ >= sharedDispatchLines &&
+            !sharedComputeBytes.empty() && sharedComputeBytes[word];
+        const bool sharedPending = !useLocalFlags && end - begin == 8 && maxLines_ >= sharedPendingDispatchLines &&
+            !sharedPendingComputeBytes.empty() && sharedPendingComputeBytes[word];
         // A switch and its loop must stay in the same generated function.
         const auto sparseLines = 14 + 4 * (end - begin) + (end - begin == 8 ? 1 : 0);
-        const bool sparse = !inlineSupernodes_ && useLocalFlags && end - begin > 1 &&
+        const bool sparse = !shared && !inlineSupernodes_ && useLocalFlags && end - begin > 1 &&
             !sparseComputeBytes.empty() && sparseComputeBytes[word] && sparseLines <= maxLines_;
         std::vector<Code> wordBody;
         std::vector<Code> cases;
@@ -4055,7 +4314,7 @@ void CpuStEmitContext::buildPhases() {
             const bool writes = nba_ && nba_->compute[ordinal].kind == sim::ComputeKind::Write;
             wordNeedsNextRound |= writes;
             std::vector<Code> body;
-            if (!useLocalFlags)
+            if (!useLocalFlags && !sharedPending)
                 body.push_back(Code::line(pending + " &= static_cast<std::uint8_t>(~UINT8_C(" + bit + "));"));
             std::size_t nodeLines = 0;
             if (compactComputeDispatch_ && useLocalFlags && !sparse &&
@@ -4097,16 +4356,19 @@ void CpuStEmitContext::buildPhases() {
             } else {
                 // Keep supernode locals together without changing dispatch batches.
                 node.maxLines = standaloneSupernodeMaxLines_;
-                std::string arguments;
-                if (writes) arguments += "@needs_next_round@";
-                if (usesComputeActivationFlags_) {
-                    if (!arguments.empty()) arguments += ", ";
-                    arguments += "&" + flags;
+                if (!shared && !sharedPending) {
+                    std::string arguments;
+                    if (writes) arguments += "@needs_next_round@";
+                    if (usesComputeActivationFlags_) {
+                        if (!arguments.empty()) arguments += ", ";
+                        arguments += "&" + flags;
+                    }
+                    body.push_back(Code::line(node.name + "(" + arguments + ");"));
                 }
-                body.push_back(Code::line(node.name + "(" + arguments + ");"));
                 computeFunctionNames_.push_back(node.name);
                 addFunction(std::move(node));
             }
+            if (shared || sharedPending) continue;
             if (sparse) {
                 body.push_back(Code::line("break;"));
                 cases.push_back(Code::block("case " + std::to_string(ordinal - begin) + ":", std::move(body)));
@@ -4119,7 +4381,18 @@ void CpuStEmitContext::buildPhases() {
                 wordBody.push_back(Code::block("if (" + bits + " & UINT8_C(" + bit + "))", std::move(body)));
             }
         }
-        if (sparse) {
+        if (shared) {
+            const auto needsNextRound = wordNeedsNextRound ? "@needs_next_round@" : "nullptr";
+            wordBody.push_back(Code::line("dispatch_compute_byte(" + std::to_string(sharedComputeWords_.size()) +
+                ", " + flags + ", " + needsNextRound + ");"));
+            sharedComputeWords_.push_back(word);
+        } else if (sharedPending) {
+            const auto needsNextRound = wordNeedsNextRound ? "@needs_next_round@" : "nullptr";
+            wordBody.push_back(Code::line("dispatch_pending_compute_byte(" +
+                std::to_string(sharedPendingComputeWords_.size()) + ", " + std::to_string(word) +
+                ", " + needsNextRound + ");"));
+            sharedPendingComputeWords_.push_back(word);
+        } else if (sparse) {
             // Every bit in a full byte names a valid ordinal. Clang can omit
             // the switch bounds check when it cannot infer the range of ctz.
             if (end - begin == 8) cases.push_back(Code::line("default: __builtin_unreachable();"));
@@ -4177,6 +4450,9 @@ void CpuStEmitContext::buildPhases() {
     if (nba_) compute.body.push_back(Code::line("return @nextRound@;", true));
     phase("phase-active-dispatch");
     addFunction(std::move(compute));
+    if (!sharedComputeWords_.empty()) buildSharedComputeDispatch();
+    if (!sharedPendingComputeWords_.empty()) buildSharedPendingComputeDispatch();
+    if (!sharedScalarWriters_.empty()) buildSharedScalarWriter();
     if (singleClock_) buildNextCommit();
     else buildNba();
     buildOutput();
@@ -4851,6 +5127,18 @@ void CpuStEmitContext::buildRuntime() {
         }),
         block("if (@terminal@)", {line("std::cout.flush();"), line("std::cerr.flush();"), line("std::exit(@exitCode@);")})
     }; addFunction(std::move(driver));
+    if (hasLiteralFatal_) {
+        Function fatal{"system_fatal_literal", "const char* format, std::size_t length"};
+        fatal.attributes = "[[noreturn, gnu::cold]]";
+        fatal.locals = {{"const char*", "format", "{}", true}, {"std::size_t", "length", "{}", true},
+            {"const std::uint32_t", "exitCode", "{1}"}};
+        fatal.body = {
+            line("system_task(\"fatal\", {TaskArg{'l', &@exitCode@, sizeof(@exitCode@), 32, false}, "
+                "TaskArg{'f', @format@, @length@, 0, false}});"),
+            line("__builtin_unreachable();")
+        };
+        addFunction(std::move(fatal));
+    }
 }
 
 void CpuStEmitContext::buildTableStateDump() {
@@ -5450,6 +5738,9 @@ std::string CpuStEmitContext::activationStats() const {
         << ",\n  \"event_pulse_sources\": 0"
         << ",\n  \"state_publication_sources\": " << statePublications_.size();
     if (sparseComputeByteCount_) out << ",\n  \"sparse_compute_bytes\": " << sparseComputeByteCount_;
+    if (!sharedComputeWords_.empty()) out << ",\n  \"shared_compute_bytes\": " << sharedComputeWords_.size();
+    if (!sharedPendingComputeWords_.empty())
+        out << ",\n  \"shared_pending_compute_bytes\": " << sharedPendingComputeWords_.size();
     if (guardedComputeBatchCount_) out << ",\n  \"guarded_compute_batches\": " << guardedComputeBatchCount_;
     if (compactComputeDispatch_)
         out << ",\n  \"compute_inline_max_lines\": " << computeInlineMaxLines_
@@ -5599,6 +5890,11 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     if (!eventGates_.empty()) memberNames.insert("event_gate_open_");
     if (hasBlockedActivity()) memberNames.insert({"compute_blocked_words_", "compute_blocked_byte"});
     if (!deferredTasks_.empty()) memberNames.insert("OutputTask");
+    if (!sharedComputeWords_.empty() || !sharedPendingComputeWords_.empty()) memberNames.insert("SharedComputeNode");
+    if (!sharedComputeWords_.empty()) memberNames.insert("shared_compute_nodes_");
+    if (!sharedPendingComputeWords_.empty()) memberNames.insert("shared_pending_compute_nodes_");
+    if (!sharedScalarWriters_.empty())
+        memberNames.insert({"SharedScalarWriterEntry", "shared_scalar_writer_table_"});
     if (!counterSnapshot_.empty()) { memberNames.insert("opExecCounts_"); memberNames.insert("opExecEvals_"); }
     if (tableStateDump_) {
         memberNames.insert({"StateDumpKind", "StateDumpField"});
@@ -5620,6 +5916,9 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
         << "    struct PerfCounters {\n        std::uint64_t evalCount=0, round1Count=0, round2Count=0, totalRoundCount=0, computeBatchExecCount=0, commitBatchExecCount=0, touchedScalarStateCount=0, touchedWriteCount=0, commitEnableWordSkips=0, commitShadowExecCount=0;\n    };\n";
     for (std::size_t i = 0; i < functionNames_.size(); ++i) if (publicFunctions_.contains(functionNames_[i])) header << written[i].functions[0].declaration;
     header << "private:\n";
+    if (!sharedScalarWriters_.empty())
+        header << "    struct SharedScalarWriterEntry { std::size_t offset, byte; std::uint8_t bytes, mask; };\n"
+                  "    static const SharedScalarWriterEntry shared_scalar_writer_table_[];\n";
     if (tableStateDump_) {
         header << "    enum class StateDumpKind : std::uint8_t { Bit, Logic, Real, String };\n"
                   "    struct StateDumpField {\n"
@@ -5788,6 +6087,28 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
         header << "#if defined(__x86_64__) && defined(__ELF__)\n"
                << "    static void prefetch_compute(std::size_t first, unsigned bits);\n"
                << "#else\n    static void prefetch_compute(std::size_t, unsigned) {}\n#endif\n";
+    if (!sharedComputeWords_.empty() || !sharedPendingComputeWords_.empty())
+        header << "    struct SharedComputeNode {\n"
+               << "        using Plain = void (" << class_ << "::*)();\n"
+               << "        using Write = void (" << class_ << "::*)(bool*);\n"
+               << "        using Publish = void (" << class_ << "::*)(std::uint8_t*);\n"
+               << "        using WritePublish = void (" << class_ << "::*)(bool*, std::uint8_t*);\n"
+               << R"CPP(        enum class Kind : std::uint8_t { Plain, Write, Publish, WritePublish };
+        union {
+            Plain plain;
+            Write write;
+            Publish publish;
+            WritePublish write_publish;
+        };
+        Kind kind;
+        constexpr SharedComputeNode(Plain fn) : plain(fn), kind(Kind::Plain) {}
+        constexpr SharedComputeNode(Write fn) : write(fn), kind(Kind::Write) {}
+        constexpr SharedComputeNode(Publish fn) : publish(fn), kind(Kind::Publish) {}
+        constexpr SharedComputeNode(WritePublish fn) : write_publish(fn), kind(Kind::WritePublish) {}
+    };
+)CPP";
+    if (!sharedComputeWords_.empty()) header << "    static const SharedComputeNode shared_compute_nodes_[];\n";
+    if (!sharedPendingComputeWords_.empty()) header << "    static const SharedComputeNode shared_pending_compute_nodes_[];\n";
 
     header << "    PerfCounters perf_{};\n    bool profileEnabled_ = WOLVRIX_GRHSIM_SN_TIMING;\n"
         << "    std::array<std::uint64_t,(WOLVRIX_GRHSIM_SN_TIMING ? " << computeOwners_.size() << " : 0)> snTimeTicks_{}, snTimeFires_{};\n";
@@ -5866,6 +6187,13 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     if (computePrefetchLines_)
         manifest << ",\n  \"compute_prefetch_lines\": " << computePrefetchLines_
                  << ",\n  \"compute_prefetch_lookahead\": " << computePrefetchLookahead_;
+    if (!sharedComputeWords_.empty())
+        manifest << ",\n  \"shared_compute_bytes\": " << sharedComputeWords_.size();
+    if (!sharedPendingComputeWords_.empty())
+        manifest << ",\n  \"shared_pending_compute_bytes\": " << sharedPendingComputeWords_.size();
+    if (!sharedScalarWriters_.empty())
+        manifest << ",\n  \"shared_scalar_writer_runs\": " << sharedScalarWriterRuns_
+                 << ",\n  \"shared_scalar_writer_sites\": " << sharedScalarWriters_.size();
     if (mergeWriteCallGuards_) {
         const auto& counts = effectGuardCounts_;
         manifest << ",\n  \"effect_guards\": {\"write_sites\": " << counts.writers
@@ -5914,12 +6242,36 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
     };
     for (std::size_t groupIndex = 0; groupIndex < written.size(); ++groupIndex) {
         const bool activityGateGroup = functionNames_[groupIndex] == "update_event_gate_activity";
+        const bool sharedDispatch = functionNames_[groupIndex] == "dispatch_compute_byte";
+        const bool sharedPendingDispatch = functionNames_[groupIndex] == "dispatch_pending_compute_byte";
+        const bool sharedScalarWriter = functionNames_[groupIndex] == "write_scalar_run";
         if (activityGateGroup) {
             flush();
             unitPath = prefix_ + "_activity_gate_masks.cpp";
             unit.open(staging / unitPath, std::ios::binary);
             unit << preamble << '\n';
             writeActivityGateMasks(unit);
+        }
+        if (sharedDispatch) {
+            flush();
+            unitPath = prefix_ + "_compute_dispatch.cpp";
+            unit.open(staging / unitPath, std::ios::binary);
+            unit << preamble << '\n';
+            writeSharedComputeNodes(unit, sharedComputeWords_, "shared_compute_nodes_");
+        }
+        if (sharedPendingDispatch) {
+            flush();
+            unitPath = prefix_ + "_pending_compute_dispatch.cpp";
+            unit.open(staging / unitPath, std::ios::binary);
+            unit << preamble << '\n';
+            writeSharedComputeNodes(unit, sharedPendingComputeWords_, "shared_pending_compute_nodes_");
+        }
+        if (sharedScalarWriter) {
+            flush();
+            unitPath = prefix_ + "_scalar_writers.cpp";
+            unit.open(staging / unitPath, std::ios::binary);
+            unit << preamble << '\n';
+            writeSharedScalarWriterTable(unit);
         }
         if (const auto batch = computeBatchFunctionEnds_.find(groupIndex); batch != computeBatchFunctionEnds_.end()) {
             std::uint64_t batchBytes = 0;
@@ -5933,7 +6285,7 @@ std::vector<std::string> CpuStEmitContext::generate(const std::filesystem::path&
             }
         }
         for (const auto& function : written[groupIndex].functions) writeDefinition(function);
-        if (activityGateGroup) flush();
+        if (activityGateGroup || sharedDispatch || sharedPendingDispatch || sharedScalarWriter) flush();
     }
     flush();
     if (computePrefetchLines_ && !computeOwners_.empty()) {

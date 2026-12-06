@@ -4,6 +4,8 @@
 #include "grhsim_oracle.hpp"
 #include "transform/grhsim-stage2/stage2.hpp"
 
+#include <unordered_set>
+
 namespace grhsim_test {
 namespace staged = wolvrix::lib::transform::stage2;
 namespace grh = wolvrix::lib::dialect::grh;
@@ -14,11 +16,33 @@ class ScheduleInterpreter : private Oracle {
 public:
     using Oracle::setDpiCallback;
 
+    enum class RepeatPolicy { Publications, StateChanges };
+
+    struct RoundActivity {
+        std::size_t executions = 0;
+        std::size_t forwardStateReaders = 0;
+        std::size_t forwardStateWriters = 0;
+        std::size_t forwardCombinationalToWrite = 0;
+        std::size_t backwardStateReaders = 0;
+        std::size_t backwardStateWriters = 0;
+        std::size_t backwardCombinationalToWrite = 0;
+        std::size_t backwardOther = 0;
+        bool stateChanged = false;
+        bool eventResample = false;
+        bool nbaChanged = false;
+
+        bool backward() const {
+            return backwardStateReaders || backwardStateWriters || backwardCombinationalToWrite || backwardOther;
+        }
+    };
+
     ScheduleInterpreter(const core::Design& design, const core::Graph& graph,
                         const staged::Schedule& schedule, std::vector<std::string> probes,
-                        bool preserveUnknowns = true, std::size_t fixedPointLimit = 256)
+                        bool preserveUnknowns = true, std::size_t fixedPointLimit = 256,
+                        RepeatPolicy repeatPolicy = RepeatPolicy::StateChanges)
         : Oracle(graph, std::move(probes), nullptr, preserveUnknowns, &design, fixedPointLimit),
-          schedule_(schedule), activity_(schedule.nodes.size(), true), executionCounts_(schedule.nodes.size()) {
+          schedule_(schedule), activity_(schedule.nodes.size(), true), executionCounts_(schedule.nodes.size()),
+          positions_(schedule.nodes.size(), staged::noNode), repeatPolicy_(repeatPolicy) {
         strictOperands_ = true;
         for (const auto& state : schedule_.states) states_.emplace(state.declaration, &state);
         for (const auto& boundary : schedule_.boundaries) {
@@ -26,7 +50,20 @@ public:
             for (const auto node : boundary.consumers)
                 if (readsForActivity(schedule_.nodes.at(node), boundary.value)) readers.push_back(node);
         }
-        for (const auto node : schedule_.compute) {
+        const std::unordered_set<OperationId, core::OperationIdHash> eventOperations(
+            schedule_.cones.event.begin(), schedule_.cones.event.end());
+        for (const auto operation : schedule_.cones.event) {
+            if (staged::isRead(graph_.opKind(operation)))
+                eventStates_.insert(staged::stateDeclaration(graph_, operation));
+            for (const auto operand : graph_.opOperands(operation)) {
+                const auto producer = graph_.valueDef(operand);
+                if (producer && !eventOperations.contains(producer))
+                    eventInputs_.insert(operand);
+            }
+        }
+        for (std::size_t slot = 0; slot < schedule_.compute.size(); ++slot) {
+            const auto node = schedule_.compute[slot];
+            positions_.at(node) = slot;
             for (const auto operation : schedule_.nodes.at(node).members) {
                 const auto kind = graph_.opKind(operation);
                 if (kind == dialect::op::dpicCall)
@@ -41,20 +78,24 @@ public:
     }
 
     Observation eval(const std::map<std::string, uint64_t>& inputs) {
+        roundActivity_.clear();
         pInput(inputs);
         Observation observation;
         exitStatus_.reset();
         for (std::size_t round = 0; round < 256; ++round) {
+            auto& activity = roundActivity_.emplace_back();
             pEvent();
-            const bool computeChanged = pCompute();
+            pCompute(activity);
             if (exitStatus_) {
                 observation.states = project();
                 observation.effects = effects_;
                 return observation;
             }
-            const bool nbaChanged = pNba();
+            activity.nbaChanged = pNba();
             observation.rounds.push_back(project());
-            if (!computeChanged && !nbaChanged) {
+            const bool computeAgain = repeatPolicy_ == RepeatPolicy::StateChanges
+                ? activity.stateChanged : activity.backward() || activity.eventResample;
+            if (!computeAgain && !activity.nbaChanged) {
                 pOutput(observation);
                 return observation;
             }
@@ -78,8 +119,11 @@ public:
 
     std::size_t executions(staged::NodeId node) const { return executionCounts_.at(node); }
     std::optional<int> exitStatus() const { return exitStatus_; }
+    const std::vector<RoundActivity>& roundActivity() const { return roundActivity_; }
 
 private:
+    enum class Source { Value, StateReader, StateWriter };
+
     bool readsForActivity(const staged::Node& node, ValueId value) const {
         for (const auto operation : node.members) {
             const auto kind = graph_.opKind(operation);
@@ -91,9 +135,26 @@ private:
         return false;
     }
 
-    void activateReaders(ValueId value) {
+    void activate(staged::NodeId target, staged::NodeId source, RoundActivity* round, Source kind) {
+        if (activity_.at(target)) return;
+        activity_.at(target) = true;
+        if (!round) return;
+        const bool backward = positions_.at(target) <= positions_.at(source);
+        if (kind == Source::StateReader) {
+            ++(backward ? round->backwardStateReaders : round->forwardStateReaders);
+        } else if (kind == Source::StateWriter) {
+            ++(backward ? round->backwardStateWriters : round->forwardStateWriters);
+        } else if (schedule_.nodes.at(source).kind == staged::NodeKind::Combinational &&
+                   schedule_.nodes.at(target).kind == staged::NodeKind::Write) {
+            ++(backward ? round->backwardCombinationalToWrite : round->forwardCombinationalToWrite);
+        } else if (backward) {
+            ++round->backwardOther;
+        }
+    }
+
+    void activateReaders(ValueId value, staged::NodeId source = staged::noNode, RoundActivity* round = nullptr) {
         if (const auto found = readers_.find(value); found != readers_.end())
-            for (const auto node : found->second) activity_.at(node) = true;
+            for (const auto node : found->second) activate(node, source, round, Source::Value);
     }
 
     void sampleInput(ValueId value, std::string_view name, const std::map<std::string, uint64_t>& inputs) {
@@ -157,29 +218,33 @@ private:
         });
     }
 
-    bool applyWriter(OperationId operation, staged::NodeId writer = staged::noNode) {
+    bool applyWriter(OperationId operation, staged::NodeId writer = staged::noNode, RoundActivity* round = nullptr) {
         if (!write(operation, state_, true)) return false;
         const auto declaration = staged::stateDeclaration(graph_, operation);
         const auto& state = *states_.at(declaration);
-        for (const auto reader : state.readers) activity_.at(reader) = true;
+        if (round) {
+            round->stateChanged = true;
+            round->eventResample |= eventStates_.contains(declaration);
+        }
+        for (const auto reader : state.readers) activate(reader, writer, round, Source::StateReader);
         for (const auto other : state.writers)
-            if (other != writer) activity_.at(other) = true;
+            if (other != writer) activate(other, writer, round, Source::StateWriter);
         return true;
     }
 
-    bool pCompute() {
+    void pCompute(RoundActivity& round) {
         phase_ = "compute";
         executed_.clear();
-        bool changed = false;
         for (const auto id : schedule_.compute) {
             const auto& node = schedule_.nodes.at(id);
             if (!activity_.at(id) || !gateOpen(node.gate)) continue;
             activity_.at(id) = false;
             ++executionCounts_.at(id);
+            ++round.executions;
             for (const auto operation : node.members) {
                 const auto kind = graph_.opKind(operation);
                 if (staged::isWrite(kind)) {
-                    changed |= applyWriter(operation, id);
+                    applyWriter(operation, id, &round);
                     continue;
                 }
                 const auto results = graph_.opResults(operation);
@@ -192,13 +257,17 @@ private:
                 if (kind == dialect::op::systemTask) called = stagedTask(operation, true, &exitStatus_);
                 else if (kind == dialect::op::dpicCall) called = stagedCall(operation, true);
                 else evaluateData(operation);
-                if (exitStatus_) return changed;
-                if (called && !node.gate.empty()) activity_.at(id) = true;
-                for (std::size_t slot = 0; slot < results.size(); ++slot)
-                    if (!before[slot] || !exactlyEqual(*before[slot], cache_.at(results[slot]))) activateReaders(results[slot]);
+                if (exitStatus_) return;
+                if (called && !node.gate.empty()) activate(id, id, &round, Source::Value);
+                for (std::size_t slot = 0; slot < results.size(); ++slot) {
+                    const auto result = results[slot];
+                    if (!before[slot] || !exactlyEqual(*before[slot], cache_.at(result))) {
+                        activateReaders(result, id, &round);
+                        round.eventResample |= eventInputs_.contains(result);
+                    }
+                }
             }
         }
-        return changed;
     }
 
     bool pNba() {
@@ -228,6 +297,11 @@ private:
     const staged::Schedule& schedule_;
     std::vector<bool> activity_;
     std::vector<std::size_t> executionCounts_;
+    std::vector<staged::NodeId> positions_;
+    RepeatPolicy repeatPolicy_;
+    std::vector<RoundActivity> roundActivity_;
+    std::unordered_set<OperationId, core::OperationIdHash> eventStates_;
+    std::unordered_set<ValueId, core::ValueIdHash> eventInputs_;
     std::unordered_map<ValueId, std::vector<staged::NodeId>, core::ValueIdHash> readers_;
     std::unordered_map<OperationId, const staged::State*, core::OperationIdHash> states_;
     std::vector<staged::NodeId> sampledNodes_;

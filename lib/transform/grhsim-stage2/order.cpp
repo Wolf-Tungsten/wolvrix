@@ -1101,6 +1101,23 @@ PartitionImprovement optimizeOrderedGraph(const Graph& graph, Schedule& schedule
     buildBoundaries(graph, schedule, threads);
     stats.finalNodes = schedule.nodes.size();
     stats.finalEdges = edgeCount();
+
+    // A combinational reader of an in-place state must still sample it at
+    // round entry, so every write-to-reader wake edge must point backward.
+    std::vector<bool> blockedWrites(schedule.nodes.size());
+    for (const auto& state : schedule.states) {
+        if (state.writers.empty())
+            continue;
+        const auto readers = std::ranges::count_if(state.readers, [&](NodeId reader) {
+            return schedule.nodes[reader].kind == NodeKind::Combinational;
+        });
+        if (readers == 0)
+            continue;
+        stats.readBeforeWriteWakeEdges += readers * state.writers.size();
+        for (const auto writer : state.writers)
+            blockedWrites[writer] = true;
+    }
+    stats.readBeforeWriteNodes = std::ranges::count(blockedWrites, true);
     return stats;
 }
 

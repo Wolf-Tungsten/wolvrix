@@ -11,10 +11,21 @@ namespace wolvrix::lib::transform::stage3 {
 inline constexpr std::size_t activityWordBits = 64;
 inline constexpr std::size_t inlineActivityWords = 8;
 
+struct PublicationStats {
+    std::size_t forwardSites = 0; // Sites with both directions count in both.
+    std::size_t backwardSites = 0;
+    std::size_t forwardTargets = 0;
+    std::size_t backwardTargets = 0;
+    std::size_t eventResampleSites = 0;
+    std::size_t backwardStateSites = 0;
+    std::size_t rearmSites = 0;
+};
+
 struct ActivityPlan {
     struct WordMask {
         std::size_t word = 0;
         std::uint64_t mask = 0;
+        std::uint64_t backward = 0;
 
         bool operator==(const WordMask&) const = default;
     };
@@ -22,6 +33,7 @@ struct ActivityPlan {
         std::vector<WordMask> words;
         std::size_t fallback = stage2::noNode;
         bool readsProducer = false;
+        bool eventResample = false;
     };
     struct StateWordMask {
         std::size_t word = 0;
@@ -32,6 +44,7 @@ struct ActivityPlan {
         std::size_t begin = 0;
         std::size_t count = 0;
         std::size_t tableBegin = stage2::noNode;
+        bool eventResample = false;
     };
 
     std::vector<std::size_t> slots; // Compute position by stage-two node.
@@ -40,17 +53,24 @@ struct ActivityPlan {
     std::vector<StateWordMask> stateWords; // Sorted word masks within each state row.
     std::size_t stateTableEntries = 0;
     std::vector<std::vector<WordMask>> valueFallbacks;
+    PublicationStats publications;
+    bool preciseRoundContinuation = false;
+    bool observableEventPulses = false;
     bool dynamicCounts = false;
 
     std::string markActive(std::string_view word, std::string_view mask) const;
+    std::string markComputeActive(std::size_t word, std::string_view mask,
+                                  std::uint64_t backward) const;
     std::string valueChanged(std::size_t boundary) const;
     std::string valueTableChanged(std::size_t row) const;
+    std::span<const WordMask> valueMasks(std::size_t boundary) const;
     std::span<const StateWordMask> stateMasks(std::size_t state) const;
+    WordMask stateMask(const StateWordMask& word, std::size_t writerSlot) const;
     std::string stateChanged(std::size_t state, std::size_t writerSlot) const;
 };
 
 ActivityPlan buildActivityPlan(const core::Graph& graph, const stage2::Schedule& schedule,
-                               std::size_t threads);
+                               std::size_t threads, bool preciseRoundContinuation = false);
 
 struct Statement {
     core::OperationId operation; // Empty for port and runtime scaffolding.
@@ -106,7 +126,7 @@ struct Shape {
 Shape buildShape(const core::Design& design, const core::Graph& graph,
                  const stage2::Schedule& schedule, std::size_t threads,
                  std::size_t maxFunctionOps = 64, bool dynamicCounts = false,
-                 const LocalPlan* local = nullptr);
+                 const LocalPlan* local = nullptr, bool preciseRoundContinuation = false);
 
 } // namespace wolvrix::lib::transform::stage3
 

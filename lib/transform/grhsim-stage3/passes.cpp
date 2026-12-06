@@ -35,6 +35,7 @@ struct Options {
     std::filesystem::path output;
     SkeletonOptions skeleton;
     LocalOptions local;
+    bool preciseRoundContinuation = false;
 };
 
 struct Plan {
@@ -75,6 +76,27 @@ Model evaluateModel(const stage2::Schedule& schedule, const LocalPlan& local)
     return model;
 }
 
+void writeLocalStats(std::ostream& output, const LocalStats& stats)
+{
+    output << "{"
+           << "\n    \"width_elisions\": " << stats.maskElisions
+           << ",\n    \"cse\": " << stats.cse
+           << ",\n    \"copies\": " << stats.copy
+           << ",\n    \"dead\": " << stats.dead
+           << ",\n    \"load_elisions\": " << stats.loadElisions
+           << ",\n    \"condition_elisions\": " << stats.conditionElisions
+           << ",\n    \"select_logic\": " << stats.selectLogic
+           << ",\n    \"select_chains\": " << stats.selectChains
+           << ",\n    \"known_masks\": " << stats.knownMasks
+           << ",\n    \"known_constants\": " << stats.knownConstants
+           << ",\n    \"known_identities\": " << stats.knownIdentities
+           << ",\n    \"known_selects\": " << stats.knownSelects
+           << ",\n    \"wide_slices\": " << stats.wideSlices
+           << ",\n    \"aggregate_reads\": " << stats.aggregateReads
+           << ",\n    \"aggregate_writes\": " << stats.aggregateWrites
+           << "\n  }";
+}
+
 void writeModelRecord(const std::filesystem::path& path, const Model& model,
                       const Shape::Rewrites& rewrites, const LocalPlan& local)
 {
@@ -93,17 +115,15 @@ void writeModelRecord(const std::filesystem::path& path, const Model& model,
            << ",\n  \"estimated_instructions\": " << model.after
            << ",\n  \"estimated_instructions_before\": " << model.before
            << ",\n  \"estimated_instructions_after\": " << model.after
-           << ",\n  \"local_rewrites\": {"
-           << "\n    \"width_elisions\": " << local.stats.maskElisions
-           << ",\n    \"cse\": " << local.stats.cse
-           << ",\n    \"copies\": " << local.stats.copy
-           << ",\n    \"dead\": " << local.stats.dead
-           << ",\n    \"load_elisions\": " << local.stats.loadElisions
-           << ",\n    \"condition_elisions\": " << local.stats.conditionElisions
-           << ",\n    \"select_logic\": " << local.stats.selectLogic
-           << ",\n    \"select_chains\": " << local.stats.selectChains
-           << "\n  }"
-           << ",\n  \"rewrites\": {"
+           << ",\n  \"local_rewrites\": ";
+    writeLocalStats(output, local.stats);
+    output << ",\n  \"local_rewrites_by_kind\": {";
+    constexpr std::array kinds{"combinational", "write", "call"};
+    for (std::size_t i = 0; i < kinds.size(); ++i) {
+        output << (i ? ",\n    \"" : "\n    \"") << kinds[i] << "\": ";
+        writeLocalStats(output, local.byKind[i]);
+    }
+    output << "\n  },\n  \"rewrites\": {"
            << "\n    \"element_concats\": " << rewrites.elementConcats
            << ",\n    \"element_conversions\": " << rewrites.elementConversions
            << ",\n    \"guarded_values\": " << rewrites.guardedValues
@@ -243,7 +263,8 @@ public:
                 } else {
                     plan->shape = buildShape(design(), graph, plan->schedule, options_.threads,
                                              options_.skeleton.maxFunctionOps, options_.skeleton.dynamicCounts,
-                                             plan->local ? &*plan->local : nullptr);
+                                             plan->local ? &*plan->local : nullptr,
+                                             options_.preciseRoundContinuation);
                 }
                 return result;
             }
@@ -281,7 +302,8 @@ public:
                 throw std::invalid_argument("Run grhsim-stage3-verify in this session first");
             if (options_.step == Step::Model) {
                 const auto withoutLocal = plan->local ? LocalPlan{} : buildLocalPlan(
-                    graph, plan->schedule, LocalOptions{false, false, false, false, false}, options_.threads);
+                    graph, plan->schedule, LocalOptions{false, false, false, false, false,
+                                                       false, false, false, false}, options_.threads);
                 const auto& local = plan->local ? *plan->local : withoutLocal;
                 const auto model = evaluateModel(plan->schedule, local);
                 info(graph, std::string(modelVersion) + " I_op=" + std::to_string(model.perOperation(model.before)) +
@@ -362,6 +384,10 @@ bool applyOption(Options& options, std::string_view key, std::string_view value)
         if (key == "-dead") setting = &options.local.dead;
         if (key == "-selects") setting = &options.local.selects;
         if (key == "-loads") setting = &options.local.loads;
+        if (key == "-known-bits") setting = &options.local.knownBits;
+        if (key == "-wide-slices") setting = &options.local.wideSlices;
+        if (key == "-aggregates") setting = &options.local.aggregates;
+        if (key == "-effect-nodes") setting = &options.local.effectNodes;
         if (!setting) return false;
         *setting = value == "1";
         return true;
@@ -380,6 +406,10 @@ bool applyOption(Options& options, std::string_view key, std::string_view value)
     }
     if (key == "-max-function-ops" && (options.step == Step::Shape || options.step == Step::Skeleton))
         return positive(value, options.skeleton.maxFunctionOps);
+    if (key == "-round-continuation" && options.step == Step::Shape) {
+        options.preciseRoundContinuation = value == "precise";
+        return value == "legacy" || value == "precise";
+    }
     if (key == "-dynamic-counts" &&
         (options.step == Step::Shape || options.step == Step::Skeleton || options.step == Step::Emit)) {
         options.skeleton.dynamicCounts = value == "1";

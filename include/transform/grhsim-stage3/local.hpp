@@ -11,11 +11,34 @@ struct LocalOptions {
     bool dead = true;
     bool selects = true;
     bool loads = true;
+    bool knownBits = true;
+    bool wideSlices = true;
+    bool aggregates = true;
+    bool effectNodes = true;
 };
 
 // Binary forms use selectTrue as the data operand. AndNot and OrNot negate
 // the condition before combining it with the data operand.
 enum class LocalSelect : std::uint8_t { None, And, Or, AndNot, OrNot, Condition, NotCondition };
+
+struct LocalProjection {
+    core::ValueId value;
+    std::int32_t low = 0;
+    std::int32_t width = 0;
+
+    bool operator==(const LocalProjection&) const = default;
+};
+
+struct LocalExpression {
+    core::OperationKind kind;
+    // Constant rewrites store an explicitly sized unsigned GRH literal.
+    std::string literal;
+    core::ValueId condition;
+    std::vector<LocalProjection> parts;
+    core::OperationId state;
+
+    bool operator==(const LocalExpression&) const = default;
+};
 
 struct LocalMember {
     core::ValueId replacement;
@@ -23,8 +46,10 @@ struct LocalMember {
     core::ValueId selectFalse;
     // Bound on the unnormalized emitted expression, or -1 if unknown.
     std::int32_t expressionWidth = -1;
+    std::int32_t expression = -1;
     LocalSelect select = LocalSelect::None;
     bool omit = false;
+    bool directArrayWrite = false;
 
     bool operator==(const LocalMember&) const = default;
 };
@@ -32,15 +57,41 @@ struct LocalMember {
 struct LocalCache {
     core::ValueId value;
     std::size_t member = 0;
+    std::size_t guard = stage2::noNode;
 
     bool operator==(const LocalCache&) const = default;
 };
 
+using LocalValues = std::unordered_set<core::ValueId, core::ValueIdHash>;
+
+struct WriteGroupRun {
+    std::size_t begin;
+    std::size_t end;
+    int64_t id;
+    core::ValueId enable;
+    std::vector<std::size_t> producers;
+
+    bool operator==(const WriteGroupRun&) const = default;
+};
+
+struct GuardedWrites {
+    std::unordered_map<core::OperationId, std::vector<std::size_t>, core::OperationIdHash> producers;
+    std::vector<WriteGroupRun> runs;
+    LocalValues deferred;
+
+    bool operator==(const GuardedWrites&) const = default;
+};
+
+GuardedWrites planGuardedWrites(const core::Graph& graph, const stage2::Node& node,
+                               const LocalValues& persistent);
+
 struct LocalNode {
     std::vector<LocalMember> members;
+    std::vector<LocalExpression> expressions;
     std::unordered_map<core::ValueId, core::ValueId, core::ValueIdHash> aliases;
     std::vector<LocalCache> loads;
     std::vector<LocalCache> conditions;
+    std::shared_ptr<const GuardedWrites> guards;
     std::size_t estimatedBefore = 0;
     std::size_t estimatedAfter = 0;
 
@@ -49,7 +100,16 @@ struct LocalNode {
         return found != aliases.end() ? found->second : value;
     }
 
-    bool operator==(const LocalNode&) const = default;
+    const LocalExpression* expression(const LocalMember& member) const {
+        return member.expression >= 0 ? &expressions.at(member.expression) : nullptr;
+    }
+
+    bool operator==(const LocalNode& rhs) const {
+        return members == rhs.members && expressions == rhs.expressions && aliases == rhs.aliases &&
+               loads == rhs.loads && conditions == rhs.conditions &&
+               ((!guards && !rhs.guards) || (guards && rhs.guards && *guards == *rhs.guards)) &&
+               estimatedBefore == rhs.estimatedBefore && estimatedAfter == rhs.estimatedAfter;
+    }
 };
 
 struct LocalStats {
@@ -62,6 +122,13 @@ struct LocalStats {
     std::size_t conditionElisions = 0;
     std::size_t selectLogic = 0;
     std::size_t selectChains = 0;
+    std::size_t knownConstants = 0;
+    std::size_t knownMasks = 0;
+    std::size_t knownIdentities = 0;
+    std::size_t knownSelects = 0;
+    std::size_t wideSlices = 0;
+    std::size_t aggregateReads = 0;
+    std::size_t aggregateWrites = 0;
     std::size_t estimatedBefore = 0;
     std::size_t estimatedAfter = 0;
 
@@ -73,6 +140,7 @@ struct LocalPlan {
     LocalOptions options;
     std::vector<LocalNode> nodes;
     LocalStats stats;
+    std::array<LocalStats, 3> byKind;
 };
 
 LocalPlan buildLocalPlan(const core::Graph& graph, const stage2::Schedule& schedule,

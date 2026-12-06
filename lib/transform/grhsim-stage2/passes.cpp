@@ -212,6 +212,10 @@ public:
                                 std::to_string(improvement.finalNodes) + " E=" +
                                 std::to_string(improvement.privateEdges) + "->" +
                                 std::to_string(improvement.finalEdges));
+                    info(graph, "stage-two write wake order: moved_write_nodes=0 blocked_write_nodes=" +
+                                std::to_string(improvement.readBeforeWriteNodes) +
+                                " blocked_state_wake_edges=" +
+                                std::to_string(improvement.readBeforeWriteWakeEdges));
                     break;
                 }
                 case Step::Verify:

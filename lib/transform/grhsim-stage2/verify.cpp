@@ -365,6 +365,18 @@ void checkNbaAndActivation(const Facts& facts, Issues& nbaIssues, Issues& activa
         };
         check(readers, row.readers, "reader");
         check(uses.writers, row.writers, "writer");
+        // A state reader is a backward or self wake from every in-place
+        // writer. The ordinary dependency check also handles member order.
+        std::size_t firstWriter = noNode;
+        for (const auto writer : uses.writers)
+            firstWriter = std::min(firstWriter, facts.positions[writer]);
+        if (firstWriter != noNode) {
+            for (const auto& [reader, op] : uses.reads) {
+                if (facts.positions[reader] != noNode && facts.positions[reader] > firstWriter)
+                    activationIssues.push_back("wake direction: " + facts.describe(op) +
+                                               " is a forward reader of in-place state " + stateName);
+            }
+        }
         if (!row.nba.empty()) {
             std::vector<OperationId> expected;
             for (const auto& write : uses.writes) expected.push_back(write.operation);
@@ -541,8 +553,18 @@ void checkBoundaries(const Facts& facts, Issues& issues)
         const auto& entry = *row->second;
         const std::set<NodeId> recorded(entry.consumers.begin(), entry.consumers.end());
         if (!needsBoundary || entry.producer != producer || recorded != consumers ||
-            recorded.size() != entry.consumers.size() || entry.event != event || entry.output != output || entry.nba != nba)
+            recorded.size() != entry.consumers.size() || entry.event != event || entry.output != output || entry.nba != nba) {
             report(" has incorrect producers, consumers or phase flags");
+            continue;
+        }
+        // Same-node operation uses are not boundary consumers. Publications
+        // between Compute nodes must all point forward in the scan order.
+        if (producer != noNode && facts.positions[producer] != noNode) {
+            for (const auto consumer : recorded) {
+                if (facts.positions[consumer] != noNode && facts.positions[consumer] <= facts.positions[producer])
+                    report(" has a backward wake to node " + std::to_string(consumer));
+            }
+        }
     }
 }
 

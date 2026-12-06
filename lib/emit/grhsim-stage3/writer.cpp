@@ -348,8 +348,17 @@ void renderManifest(std::ostream& out, const Skeleton& model, std::string_view a
         out << "\n    \"" << file.path << '"';
         count(file);
     }
-    out << "\n  ],\n"
-        << "  \"cpp_lines\": " << lines << ",\n"
+    out << "\n  ],\n";
+    if (model.preciseRoundContinuation) out
+        << "  \"compute_publications\": {\n"
+        << "    \"forward_sites\": " << model.publications.forwardSites << ",\n"
+        << "    \"backward_sites\": " << model.publications.backwardSites << ",\n"
+        << "    \"forward_targets\": " << model.publications.forwardTargets << ",\n"
+        << "    \"backward_targets\": " << model.publications.backwardTargets << ",\n"
+        << "    \"event_resample_sites\": " << model.publications.eventResampleSites << ",\n"
+        << "    \"backward_state_sites\": " << model.publications.backwardStateSites << ",\n"
+        << "    \"rearm_sites\": " << model.publications.rearmSites << "\n  },\n";
+    out << "  \"cpp_lines\": " << lines << ",\n"
         << "  \"cpp_bytes\": " << bytes << ",\n"
         << "  \"cpp_files\": " << sources.size() + headers.size() << "\n}\n";
 }

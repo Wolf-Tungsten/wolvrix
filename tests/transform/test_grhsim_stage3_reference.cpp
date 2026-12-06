@@ -578,6 +578,49 @@ void writeScheduleFixture(Design& design, Graph& graph, const std::filesystem::p
     store(design, path);
 }
 
+void writeRoundTraceFixture(const std::filesystem::path& path, bool eventClock) {
+    Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const auto clock = input(graph, "clk");
+    const auto data = input(graph, "data", 8);
+    const auto one = constant(graph, "enable", 1, "1'b1");
+    const auto transformed = compute(graph, grh::op::bitNot, "transform", logic(8), {data});
+    graph.bindOutputPort("transformed", transformed);
+    for (const std::string_view name : {"r0", "r1", "r2"})
+        state(graph, name, logic(8), "8'h00");
+    const auto r0 = read(graph, "r0", logic(8));
+    const auto r1 = read(graph, "r1", logic(8));
+    graph.bindOutputPort("r0_out", r0);
+    graph.bindOutputPort("r1_out", r1);
+    graph.bindOutputPort("out", read(graph, "r2", logic(8)));
+    write(graph, "write_r0", "r0", 0, {one, transformed, clock});
+    if (eventClock) {
+        const auto event = slice(graph, "derived_clock", r0, 0, 1);
+        const auto seven = constant(graph, "seven", 8, "8'h07");
+        write(graph, "write_r1", "r1", 0, {one, seven, event});
+        write(graph, "write_r2", "r2", 0, {one, seven, event});
+    } else {
+        write(graph, "write_r1", "r1", 0, {one, r0, clock});
+        write(graph, "write_r2", "r2", 0, {one, r1, clock});
+    }
+
+    namespace stage1 = wolvrix::lib::transform::stage1;
+    stage1::importGraph(graph, 1);
+    stage1::normalizeGraph(graph, 1);
+    stage1::annotateActivity(graph, 1);
+    stage2::Schedule schedule;
+    schedule.capacity = 1;
+    schedule.cones = stage2::classifyCones(graph, 1);
+    stage2::coarsenGraph(graph, schedule, 1);
+    stage2::partitionGraph(graph, schedule, 1);
+    stage2::orderGraph(graph, schedule, 1);
+    const auto issues = stage2::verifySchedule(graph, schedule, 1);
+    require(issues.empty(), issues.empty() ? "" : issues.front());
+    stage2::publishSchedule(graph, schedule);
+    store(design, path);
+}
+
 void writeRoundTripFixture(const std::filesystem::path& dir) {
     Design design;
     auto& graph = design.createGraph("top");
@@ -819,6 +862,157 @@ void writeLocalRewritesFixture(const std::filesystem::path& path) {
     store(design, path);
 }
 
+void writeLocalCoverageFixture(const std::filesystem::path& path) {
+    namespace stage1 = wolvrix::lib::transform::stage1;
+    Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const auto clock = input(graph, "clk");
+    const auto enable = input(graph, "en");
+    const auto otherEnable = input(graph, "other_en");
+    const auto data = input(graph, "data", 8);
+    const auto salt = input(graph, "salt", 8);
+    const auto index = input(graph, "index", 2);
+    const auto left = input(graph, "left", 130);
+    const auto right = input(graph, "right", 130);
+    const auto high = input(graph, "high", 64);
+    const auto low = input(graph, "low", 64);
+    const auto one = constant(graph, "one", 1, "1'b1");
+
+    std::vector<OperationId> writes;
+    const auto writeValue = [&](ValueId value) {
+        writes.push_back(graph.valueDef(value));
+        return value;
+    };
+    for (const std::string_view name : {"source", "first_sample", "second_sample", "guarded", "outside"}) {
+        state(graph, name, logic(8), name == "source" ? "8'h12" : "8'h0");
+        if (name != "source")
+            graph.bindOutputPort(std::string(name) + "_out", read(graph, name, logic(8)));
+    }
+    const auto earlyRead = writeValue(read(graph, "source", logic(8)));
+    const auto lateRead = graph.createTemporaryValue(logic(8));
+    const auto lateReadOp = operation(graph, grh::op::registerReadPort, "source_read_late", {}, {lateRead});
+    graph.setAttr(lateReadOp, "regSymbol", std::string("source"));
+    writeValue(lateRead);
+    const auto outside = writeValue(compute(graph, grh::op::bitXor, "outside_xor", logic(8), {data, salt}));
+    const auto guarded = writeValue(compute(graph, grh::op::bitXor, "guarded_xor", logic(8), {data, salt}));
+    const auto duplicate = writeValue(compute(graph, grh::op::bitXor, "guarded_duplicate", logic(8), {data, salt}));
+    const auto late = writeValue(compute(graph, grh::op::add, "late_sum", logic(8), {lateRead, duplicate}));
+    const auto firstWrite = write(graph, "source_write", "source", 0, {enable, outside, clock});
+    const auto firstSample = write(graph, "first_sample_write", "first_sample", 1, {enable, earlyRead, clock});
+    const auto secondSample = write(graph, "second_sample_write", "second_sample", 2, {otherEnable, late, clock});
+    const auto guardedWrite = write(graph, "guarded_write", "guarded", 3, {otherEnable, guarded, clock});
+    const auto outsideWrite = write(graph, "outside_write", "outside", 4, {one, outside, clock});
+    writes.insert(writes.end(), {firstWrite, firstSample, secondSample, guardedWrite, outsideWrite});
+
+    const auto call = [&](std::string_view name, ValueId condition, ValueId argument) {
+        const auto imported = operation(graph, grh::op::dpicImport, name);
+        graph.setAttr(imported, "argsName", std::vector<std::string>{"data"});
+        graph.setAttr(imported, "argsDirection", std::vector<std::string>{"input"});
+        graph.setAttr(imported, "argsWidth", std::vector<int64_t>{8});
+        graph.setAttr(imported, "argsSigned", std::vector<bool>{false});
+        graph.setAttr(imported, "hasReturn", true);
+        graph.setAttr(imported, "returnWidth", int64_t{8});
+        const auto held = compute(graph, grh::op::dpicCall, std::string(name) + "_call", logic(8),
+                                  {condition, argument, clock});
+        const auto op = graph.valueDef(held);
+        graph.setAttr(op, "targetImportSymbol", std::string(name));
+        graph.setAttr(op, "eventEdge", std::vector<std::string>{"posedge"});
+        graph.bindOutputPort(std::string(name) + "_held", held);
+        return held;
+    };
+    const auto firstBase = compute(graph, grh::op::bitXor, "first_base", logic(8), {data, salt});
+    const auto secondBase = compute(graph, grh::op::bitXor, "second_base", logic(8), {data, salt});
+    const auto firstArg = compute(graph, grh::op::add, "first_arg", logic(8), {firstBase, secondBase});
+    const auto firstHeld = call("first_dpi", enable, firstArg);
+    const auto secondArg = compute(graph, grh::op::add, "second_arg", logic(8), {secondBase, firstHeld});
+    const auto secondHeld = call("second_dpi", otherEnable, secondArg);
+    std::vector calls{graph.valueDef(firstBase), graph.valueDef(secondBase), graph.valueDef(firstArg),
+                      graph.valueDef(firstHeld), graph.valueDef(secondArg), graph.valueDef(secondHeld)};
+
+    std::vector<OperationId> combination;
+    const auto local = [&](ValueId value) {
+        combination.push_back(graph.valueDef(value));
+        return value;
+    };
+    const auto xorWide = local(compute(graph, grh::op::bitXor, "wide_xor", logic(130), {left, right}));
+    const auto xorPart = local(slice(graph, "wide_xor_part", xorWide, 0, 17));
+    const auto muxWide = local(compute(graph, grh::op::mux, "wide_select", logic(130), {enable, left, right}));
+    const auto muxPart = local(slice(graph, "wide_select_part", muxWide, 0, 11));
+    const auto assembled = local(compute(graph, grh::op::concat, "wide_assembled", logic(136), {salt, high, low}));
+    const auto assembledPart = local(slice(graph, "wide_assembled_part", assembled, 70, 8));
+    const auto inverted = local(compute(graph, grh::op::bitNot, "wide_inverted", logic(130), {left}));
+    const auto invertedPart = local(slice(graph, "wide_inverted_part", inverted, 29, 8));
+
+    const auto mask = local(constant(graph, "and_mask", 8, "8'h3c"));
+    const auto superset = local(constant(graph, "superset", 8, "8'h7d"));
+    const auto ones = local(constant(graph, "or_mask", 8, "8'h81"));
+    const auto highOne = local(constant(graph, "high_one", 8, "8'h80"));
+    const auto zeroByte = local(constant(graph, "zero_byte", 8, "8'h0"));
+    const auto two = local(constant(graph, "two", 2, "2'b10"));
+    const auto zeroPair = local(constant(graph, "zero_pair", 2, "2'b00"));
+    const auto leftMask = local(constant(graph, "left_mask", 8, "8'h5f"));
+    const auto rightMask = local(constant(graph, "right_mask", 8, "8'haf"));
+    const auto maskedData = local(compute(graph, grh::op::bitAnd, "masked_data", logic(8), {data, leftMask}));
+    const auto maskedSalt = local(compute(graph, grh::op::bitAnd, "masked_salt", logic(8), {salt, rightMask}));
+    const auto nibble = local(compute(graph, grh::op::bitAnd, "known_high_zero", logic(4), {maskedData, maskedSalt}));
+    const auto masked = local(compute(graph, grh::op::bitAnd, "masked", logic(8), {data, mask}));
+    const auto narrowed = local(compute(graph, grh::op::bitAnd, "redundant_and", logic(8), {masked, superset}));
+    const auto set = local(compute(graph, grh::op::bitOr, "set_bits", logic(8), {narrowed, ones}));
+    const auto redundantOr = local(compute(graph, grh::op::bitOr, "redundant_or", logic(8), {set, highOne}));
+    const auto alwaysFalse = local(compute(graph, grh::op::eq, "known_false", logic(), {redundantOr, zeroByte}));
+    const auto shifted = local(compute(graph, grh::op::shl, "shift_known", logic(8), {redundantOr, two}));
+    const auto bottom = local(slice(graph, "shifted_bottom", shifted, 0, 2));
+    const auto shiftZero = local(compute(graph, grh::op::eq, "shift_zero", logic(), {bottom, zeroPair}));
+    auto signedByte = logic(8);
+    signedByte.isSigned = true;
+    const auto negative = local(compute(graph, grh::op::assign, "known_negative", signedByte, {redundantOr}));
+    const auto signShift = local(compute(graph, grh::op::aShr, "sign_shift", signedByte, {negative, two}));
+    const auto signBits = local(slice(graph, "sign_bits", signShift, 6, 2));
+    const auto allOnes = local(constant(graph, "all_ones", 2, "2'b11"));
+    const auto signOnes = local(compute(graph, grh::op::eq, "sign_ones", logic(), {signBits, allOnes}));
+    const auto alwaysTrue = local(compute(graph, grh::op::bitAnd, "known_true", logic(), {shiftZero, signOnes}));
+    const auto selectFalse = local(compute(graph, grh::op::mux, "choose_false", logic(8), {alwaysFalse, data, salt}));
+    const auto selectTrue = local(compute(graph, grh::op::mux, "choose_true", logic(8), {alwaysTrue, data, salt}));
+    const auto array = local(compute(graph, grh::op::arrayCreate, "private_array", logic(32, {4}),
+                                     {data, salt, selectTrue, redundantOr}));
+    const auto element = local(compute(graph, grh::op::sliceArray, "private_array_element", logic(8), {array, two}));
+    const auto payload = local(compute(graph, grh::op::concat, "local_payload", logic(64),
+                                       {xorPart, muxPart, assembledPart, invertedPart, selectFalse, element, nibble}));
+    state(graph, "payloads", logic(192, {3}), "192'h0");
+    write(graph, "payload_write", "payloads", 0, {one, index, payload, clock}, grh::op::registerWriteArrayPort);
+    graph.bindOutputPort("payload_out", read(graph, "payloads", logic(64), false, {index}));
+
+    stage1::importGraph(graph, 1);
+    stage1::normalizeGraph(graph, 1);
+    graph.setAttr(firstWrite, stage1::writeGroupAttr, int64_t{1});
+    graph.setAttr(firstSample, stage1::writeGroupAttr, int64_t{1});
+    graph.setAttr(secondSample, stage1::writeGroupAttr, int64_t{2});
+    graph.setAttr(guardedWrite, stage1::writeGroupAttr, int64_t{2});
+    stage1::annotateActivity(graph, 1);
+    stage2::Schedule schedule;
+    schedule.cones = stage2::classifyCones(graph, 1);
+    stage2::coarsenGraph(graph, schedule, 1);
+    stage2::partitionGraph(graph, schedule, 1);
+    // Isolate the relevant cases from partition scoring and private sinking.
+    for (auto& node : schedule.nodes) {
+        std::erase_if(node.members, [&](OperationId op) {
+            return std::ranges::find(writes, op) != writes.end() ||
+                   std::ranges::find(calls, op) != calls.end() ||
+                   std::ranges::find(combination, op) != combination.end();
+        });
+    }
+    std::erase_if(schedule.nodes, [](const auto& node) { return node.members.empty(); });
+    schedule.nodes.push_back({stage2::NodeKind::Write, stage2::eventGate(graph, firstWrite), std::move(writes)});
+    schedule.nodes.push_back({stage2::NodeKind::Call, stage2::eventGate(graph, graph.valueDef(firstHeld)), std::move(calls)});
+    schedule.nodes.push_back({stage2::NodeKind::Combinational, {}, std::move(combination)});
+    stage2::orderGraph(graph, schedule, 1);
+    const auto issues = stage2::verifySchedule(graph, schedule, 1);
+    require(issues.empty(), issues.empty() ? "" : issues.front());
+    stage2::publishSchedule(graph, schedule);
+    store(design, path);
+}
+
 void writeFixtures(const std::filesystem::path& dir) {
     std::filesystem::create_directories(dir);
     writeLargeTaskFixture(dir / "large-task.json");
@@ -830,8 +1024,11 @@ void writeFixtures(const std::filesystem::path& dir) {
     writeRoundTripFixture(dir);
     writeGuardedConstructionFixture(dir / "guarded-construction.json");
     writeStateChangeFixture(dir / "state-write-change.json");
+    writeRoundTraceFixture(dir / "round-register-chain.json", false);
+    writeRoundTraceFixture(dir / "round-event-chain.json", true);
     writeSharedGuardFixture(dir / "shared-write-guards.json");
     writeLocalRewritesFixture(dir / "local-rewrites.json");
+    writeLocalCoverageFixture(dir / "local-coverage.json");
     {
         Design design;
         auto& graph = design.createGraph("top");
@@ -1227,17 +1424,55 @@ constexpr std::array<PublishMaskCase, 12> publishMaskCases{{
 
 struct WordDispatchCase {
     unsigned clock, data;
-    std::size_t rounds, executions;
+    std::size_t stateChangeRounds, publicationRounds, executions;
 };
 
 constexpr std::array<WordDispatchCase, 6> wordDispatchCases{{
-    {0, 0x00, 1, dispatchWordNodes - 1},
-    {1, 0x00, 1, 1},
-    {1, 0x00, 1, 0},  // The activity word is empty after initialization.
-    {1, 0x5a, 1, dispatchWordNodes - 3},  // One changed input traverses the chain in this round.
-    {0, 0x5a, 1, 0},
-    {1, 0x5a, 3, dispatchWordNodes},  // The write wakes the reader, then the mirror changes next round.
+    {0, 0x00, 1, 1, dispatchWordNodes - 1},
+    {1, 0x00, 1, 1, 1},
+    {1, 0x00, 1, 1, 0},  // The activity word is empty after initialization.
+    {1, 0x5a, 1, 1, dispatchWordNodes - 3},  // One changed input traverses the chain in this round.
+    {0, 0x5a, 1, 1, 0},
+    {1, 0x5a, 3, 2, dispatchWordNodes},  // The backward wakeup propagates to the mirror in the second round.
 }};
+
+struct RoundChainCase {
+    unsigned clock, data, output;
+    std::size_t stateChangeRounds, publicationRounds;
+};
+
+constexpr std::array<RoundChainCase, 9> registerChainCases{{
+    {0, 0xff, 0x00, 1, 1},
+    {1, 0xff, 0x00, 1, 1},
+    {0, 0xff, 0x00, 1, 1},
+    {1, 0xc2, 0x00, 2, 2},
+    {0, 0xc2, 0x00, 1, 1},
+    {1, 0xc2, 0x00, 2, 2},
+    {0, 0xc2, 0x00, 1, 1},
+    {1, 0xc2, 0x3d, 2, 1},
+    {0, 0xc2, 0x3d, 1, 1},
+}};
+
+constexpr std::array<RoundChainCase, 5> eventChainCases{{
+    {0, 0xff, 0x00, 1, 1},
+    {1, 0xff, 0x00, 1, 1},
+    {0, 0xff, 0x00, 1, 1},
+    {1, 0xc2, 0x07, 3, 2},
+    {0, 0xc2, 0x07, 1, 1},
+}};
+
+void writeRoundActivity(std::ostream& out, std::string_view policy, std::size_t step,
+                        std::string_view edge, const ScheduleInterpreter& interpreter) {
+    const auto& rounds = interpreter.roundActivity();
+    for (std::size_t i = 0; i < rounds.size(); ++i) {
+        const auto& row = rounds[i];
+        out << policy << '\t' << step << '\t' << edge << '\t' << i + 1 << '\t' << row.executions << '\t'
+            << row.forwardStateReaders << '\t' << row.forwardStateWriters << '\t' << row.forwardCombinationalToWrite << '\t'
+            << row.backwardStateReaders << '\t' << row.backwardStateWriters << '\t'
+            << row.backwardCombinationalToWrite << '\t' << row.backwardOther << '\t'
+            << row.stateChanged << '\t' << row.eventResample << '\t' << row.nbaChanged << '\n';
+    }
+}
 
 void checkLocalRewrites(const Graph& graph, const stage2::Schedule& schedule) {
     auto optimized = stage3::buildLocalPlan(graph, schedule, {}, 4);
@@ -1286,8 +1521,67 @@ void checkLocalRewrites(const Graph& graph, const stage2::Schedule& schedule) {
     throw std::runtime_error("Local fixture has no producer for the published result");
 }
 
+void checkLocalCoverage(const Design& design, const Graph& graph, const stage2::Schedule& schedule) {
+    const auto plan = stage3::buildLocalPlan(graph, schedule, {}, 4);
+    require(stage3::verifyLocalPlan(graph, schedule, plan, 4).empty(), "Valid local coverage plan rejected");
+    const auto serial = stage3::buildLocalPlan(graph, schedule, {}, 1);
+    require(plan.nodes == serial.nodes && plan.byKind == serial.byKind,
+            "Thread count changed the extended local rewrite plan");
+    const auto stats = [&](stage2::NodeKind kind) -> const stage3::LocalStats& {
+        return plan.byKind.at(static_cast<std::size_t>(kind));
+    };
+    const auto& comb = stats(stage2::NodeKind::Combinational);
+    require(comb.knownConstants > 0 && comb.knownMasks > 0 && comb.knownIdentities > 0 && comb.knownSelects > 0,
+            "Known zeros and ones did not simplify the directed expressions");
+    require(comb.wideSlices >= 4, "Wide bitwise, select, or concat slice was not projected");
+    require(comb.aggregateReads > 0, "Array element was not projected from its private constructor");
+    require(stats(stage2::NodeKind::Write).aggregateWrites > 0, "Array element write did not use direct storage");
+    require(stats(stage2::NodeKind::Write).cse > 0, "Local fixture did not merge expressions inside the write guard");
+    require(stats(stage2::NodeKind::Call).cse > 0, "Local fixture did not merge duplicate call argument expressions");
+
+    const auto write = graph.findOperation("source_write");
+    const auto position = std::ranges::find_if(schedule.nodes, [&](const stage2::Node& node) {
+        return std::ranges::find(node.members, write) != node.members.end();
+    });
+    require(position != schedule.nodes.end(), "Directed write node is missing");
+    const auto id = static_cast<stage2::NodeId>(position - schedule.nodes.begin());
+    const auto& node = plan.nodes[id];
+    const auto value = [&](std::string_view op) { return graph.opResults(graph.findOperation(op)).front(); };
+    require(node.canonical(value("outside_xor")) != node.canonical(value("guarded_xor")),
+            "Common-subexpression elimination crossed the shared write guard");
+    require(node.guards && node.guards->runs.size() == 2 && node.guards->deferred.contains(value("guarded_xor")),
+            "Private expression no longer belongs to the second write guard");
+    require(node.guards->deferred.contains(value("late_sum")) &&
+            !node.guards->deferred.contains(value("source_read_late")),
+            "The second guard did not separate its calculation from its round-entry state read");
+
+    const auto shape = stage3::buildShape(design, graph, schedule, 4, 64, false, &plan);
+    require(stage3::verifyShape(graph, schedule, shape, 4, &plan).empty(), "Valid local coverage shape rejected");
+    require(shape.rewrites.writeGroupRuns == 2, "Both shared write guards are required in the emitted fixture");
+    const auto& statements = shape.nodes.at(id);
+    const auto firstWrite = std::ranges::find(statements, write, &stage3::Statement::operation);
+    const auto secondWrite = std::ranges::find(statements, graph.findOperation("second_sample_write"),
+                                               &stage3::Statement::operation);
+    const auto savedRead = std::ranges::find(statements, graph.findOperation("source_read_late"),
+                                             &stage3::Statement::operation);
+    require(savedRead < firstWrite && firstWrite < secondWrite && secondWrite != statements.end() &&
+            savedRead->code.find_first_not_of(" \r\n\t") != std::string::npos,
+            "The second write must use the state captured before the first write in emitted order");
+
+    stage3::LocalOptions off;
+    off.knownBits = off.wideSlices = off.aggregates = off.effectNodes = false;
+    const auto disabled = stage3::buildLocalPlan(graph, schedule, off, 4);
+    require(disabled.stats.knownConstants == 0 && disabled.stats.knownMasks == 0 &&
+            disabled.stats.knownIdentities == 0 && disabled.stats.knownSelects == 0 &&
+            disabled.stats.wideSlices == 0 && disabled.stats.aggregateReads == 0 && disabled.stats.aggregateWrites == 0,
+            "Disabled known-bit, slice or aggregate rewrite was applied");
+    for (const auto kind : {stage2::NodeKind::Write, stage2::NodeKind::Call})
+        require(disabled.byKind.at(static_cast<std::size_t>(kind)).cse == 0,
+                "Disabled effect-node rewrite was applied");
+}
+
 void writeReference(const std::filesystem::path& checkpoint, const std::filesystem::path& output,
-                    std::string_view name) {
+                    std::string_view name, bool preciseRounds) {
     const auto design = LoadJson().loadFile(checkpoint);
     require(design.topGraphs().size() == 1, "Expected one top graph");
     const auto& graph = *design.findGraph(design.topGraphs().front());
@@ -1299,6 +1593,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
     auto shape = stage3::buildShape(design, graph, schedule, 4);
     require(stage3::verifyShape(graph, schedule, shape, 4).empty(), "Valid shape rejected");
     if (name == "local-rewrites") checkLocalRewrites(graph, schedule);
+    if (name == "local-coverage") checkLocalCoverage(design, graph, schedule);
     const bool sharedGuards = name == "shared-write-guards" || name == "shared-write-guards-split";
     if (sharedGuards) checkSharedGuardSchedule(graph, schedule, shape, name == "shared-write-guards-split");
     if (name == "large-task") {
@@ -1478,9 +1773,26 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
     const bool stateChange = name == "state-write-change";
     const bool memoryChange = name == "state-write-memory";
     const bool wordDispatch = name == "word-dispatch";
-    const bool observeRounds = stateChange || memoryChange || wordDispatch;
+    const bool registerChain = name == "round-register-chain";
+    const bool eventChain = name == "round-event-chain";
+    const bool fixedPoint = name == "fixed-point";
+    const bool directedRounds = stateChange || memoryChange || wordDispatch || registerChain || eventChain;
+    const bool observeRounds = directedRounds || fixedPoint;
+    const bool observeCompute = wordDispatch || registerChain || eventChain || fixedPoint;
     const auto probes = clocksAndSd || memory ? std::vector<std::string>{} : stateNames(graph);
-    ScheduleInterpreter oracle(design, graph, schedule, probes, false);
+    using RepeatPolicy = ScheduleInterpreter::RepeatPolicy;
+    const auto primaryPolicy = preciseRounds ? RepeatPolicy::Publications : RepeatPolicy::StateChanges;
+    const auto comparisonPolicy = preciseRounds ? RepeatPolicy::StateChanges : RepeatPolicy::Publications;
+    ScheduleInterpreter oracle(design, graph, schedule, probes, false, 256, primaryPolicy);
+    std::optional<ScheduleInterpreter> comparison;
+    std::ofstream roundTrace;
+    if (observeRounds) {
+        comparison.emplace(design, graph, schedule, probes, false, 256, comparisonPolicy);
+        roundTrace.open(output / "round-activity.tsv");
+        roundTrace << "policy\teval\tedge\tround\texecutions\tforward_state_reader\tforward_state_writer\t"
+                      "forward_comb_to_write\tbackward_state_reader\tbackward_state_writer\tbackward_comb_to_write\t"
+                      "backward_other\tstate_changed\tevent_resample\tnba_changed\n";
+    }
     grhsim_test::Oracle graphOracle(graph, probes, nullptr, false, &design);
     std::uint32_t sdAddress = 0;
     if (clocksAndSd) {
@@ -1501,13 +1813,19 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
             return graph.opKind(operation) == wolvrix::lib::transform::stage1::fixedPoint;
         }) == 1, "Latch feedback did not form one fixed-point unit");
     }
-    if (!clocksAndSd && !memory) writeHarness(graph, output, observeRounds, wordDispatch);
+    if (fixedPoint) {
+        require(std::ranges::any_of(graph.operations(), [&](OperationId operation) {
+            return graph.opKind(operation) == wolvrix::lib::transform::stage1::fixedPoint;
+        }), "Expected a fixed-point unit in the directed fixture");
+    }
+    if (!clocksAndSd && !memory) writeHarness(graph, output, observeRounds, observeCompute);
     std::ofstream inputs(output / "inputs.txt");
     std::ofstream expected(output / "expected.txt", std::ios::binary);
     uint64_t random = 417;
     const auto next = [&] { random ^= random << 13; random ^= random >> 7; random ^= random << 17; return random; };
     const std::size_t steps = stateChange ? 2 * stateWriteCases.size() : memoryChange ? 2 * memoryWriteCases.size() :
                               publishMasks ? publishMaskCases.size() : wordDispatch ? wordDispatchCases.size() :
+                              registerChain ? registerChainCases.size() : eventChain ? eventChainCases.size() :
                               sharedGuards ? sharedGuardCases.size() : 32;
     const auto computeExecutions = [&] {
         std::size_t count = 0;
@@ -1517,6 +1835,9 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
     unsigned sharedA = 0x12, sharedB = 0x34, sharedMasked = 0xa5, other0 = 100, other1 = 101;
     std::array<unsigned, sharedGuardFillerCount> sharedFillers{};
     for (unsigned i = 0; i < sharedFillers.size(); ++i) sharedFillers[i] = i;
+    unsigned localSource = 0x12, firstSample = 0, secondSample = 0, guarded = 0, outside = 0;
+    unsigned firstHeld = 0, secondHeld = 0;
+    bool previousClock = false;
     for (std::size_t step = 0; step < steps; ++step) {
         Inputs directedInputs;
         if (stateChange) {
@@ -1533,6 +1854,9 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         } else if (wordDispatch) {
             const auto& row = wordDispatchCases[step];
             directedInputs = {{"clk", row.clock}, {"data", row.data}, {"en", 1}, {"mask", 0xff}};
+        } else if (registerChain || eventChain) {
+            const auto& row = registerChain ? registerChainCases[step] : eventChainCases[step];
+            directedInputs = {{"clk", row.clock}, {"data", row.data}};
         } else if (sharedGuards) {
             const auto& row = sharedGuardCases[step];
             directedInputs = {{"clk", row.clock}, {"en", row.enable}, {"other_en", row.otherEnable},
@@ -1543,7 +1867,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         const auto sample = [&](const std::string& port, ValueId value) {
             const auto width = graph.valueWidth(value);
             uint64_t sample = 0;
-            if (observeRounds || sharedGuards) {
+            if (directedRounds || sharedGuards) {
                 sample = directedInputs.at(port);
             } else if (name == "exchange") {
                 sample = port == "clk" ? step % 2 : 1;
@@ -1580,6 +1904,13 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
                 else if (port == "b") sample = pattern % 2 ? 0xf8 + pattern : 0xa4;
                 else if (port == "c") sample = 0x87;
                 else throw std::invalid_argument("Unexpected local rewrite input " + port);
+            } else if (name == "local-coverage") {
+                const auto cycle = step / 2;
+                if (port == "clk") sample = step % 2;
+                else if (port == "en") sample = cycle % 4 != 1;
+                else if (port == "other_en") sample = cycle % 4 != 2;
+                else if (port == "index") sample = cycle % 4;
+                else sample = next();
             } else if (name == "schedule") {
                 if (port == "clk") sample = step % 2;
                 else if (port == "other_clk") sample = step % 4 >= 3;
@@ -1649,7 +1980,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         inputs << '\n';
         expected << "@eval " << step << '\n';
         const auto before = publishMasks ? oracle.executions(publicationNode) : 0;
-        const auto computeBefore = wordDispatch ? computeExecutions() : 0;
+        const auto computeBefore = observeCompute ? computeExecutions() : 0;
         grhsim_test::Observation result;
         try {
             result = oracle.eval(stimulus);
@@ -1659,6 +1990,79 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
             return;
         }
         require(name != "oscillating", "Oscillating fixture unexpectedly converged");
+        if (comparison) {
+            const auto other = comparison->eval(stimulus);
+            const auto& stateChangeResult = preciseRounds ? other : result;
+            const auto& publicationResult = preciseRounds ? result : other;
+            const auto& stateChangeOracle = preciseRounds ? *comparison : oracle;
+            const auto& publicationOracle = preciseRounds ? oracle : *comparison;
+            const auto clockPort = stateChange ? "clock0" : memoryChange ? "c0" : "clk";
+            const bool clock = !fixedPoint && stimulus.at(clockPort) != 0;
+            const auto edge = fixedPoint || clock == previousClock ? "steady" : clock ? "rising" : "falling";
+            writeRoundActivity(roundTrace, "state", step, edge, stateChangeOracle);
+            writeRoundActivity(roundTrace, "publication", step, edge, publicationOracle);
+            require(other.outputs == result.outputs && other.states == result.states &&
+                    other.effects == result.effects, "Observable round behavior changed at step " + std::to_string(step));
+            previousClock = clock;
+
+            if (registerChain || eventChain) {
+                const auto& row = registerChain ? registerChainCases[step] : eventChainCases[step];
+                require(stateChangeResult.rounds.size() == row.stateChangeRounds &&
+                        publicationResult.rounds.size() == row.publicationRounds,
+                        "Unexpected register-chain rounds at step " + std::to_string(step));
+                require(exactlyEqual(slang::SVInt::fromString(result.outputs.at("out")), slang::SVInt(8, row.output, false)),
+                        "Register chain did not sample the round-entry value at step " + std::to_string(step));
+                const auto& first = publicationOracle.roundActivity().front();
+                if (step == 3) {
+                    require(first.forwardCombinationalToWrite == 1 &&
+                            (registerChain ? first.backwardStateReaders == 1 : first.eventResample),
+                            "Register chain lost the expected publication direction");
+                } else if (edge == std::string_view("falling")) {
+                    require(first.executions == 0, "Falling edge executed a supernode");
+                }
+            } else if (stateChange || memoryChange) {
+                const auto rounds = stateChange ? stateWriteCases[step / 2].rounds : memoryWriteCases[step / 2].rounds;
+                require(stateChangeResult.rounds.size() == (step % 2 ? rounds : 1), "Unexpected baseline schedule rounds");
+            } else if (fixedPoint) {
+                require(result.rounds.size() == 1 && other.rounds.size() == 1,
+                        "A fixed-point unit extended outer evaluation");
+            }
+        }
+        if (name == "local-coverage") {
+            std::string expectedCalls;
+            if (step % 2 != 0) {
+                const auto bits = static_cast<unsigned>(stimulus.at("data") ^ stimulus.at("salt"));
+                const auto old = localSource;
+                outside = bits;
+                if (stimulus.at("en")) {
+                    localSource = bits;
+                    firstSample = old;
+                    const auto argument = (bits + bits) & 0xff;
+                    firstHeld = (17 * 131 + argument) & 0xff;
+                    expectedCalls += "DPI first_dpi " + std::to_string(argument) + '\n';
+                }
+                if (stimulus.at("other_en")) {
+                    guarded = bits;
+                    secondSample = (old + bits) & 0xff;
+                    const auto argument = (firstHeld + bits) & 0xff;
+                    secondHeld = (17 * 131 + argument) & 0xff;
+                    expectedCalls += "DPI second_dpi " + std::to_string(argument) + '\n';
+                }
+            }
+            require(effectsText(graph, result.effects) == expectedCalls,
+                    "Unexpected arguments, count or order in local calls");
+            const auto checkByte = [&](std::string_view name, unsigned byte) {
+                require(exactlyEqual(slang::SVInt::fromString(result.outputs.at(std::string(name))),
+                                     slang::SVInt(8, byte, false)),
+                        "Unexpected local output " + std::string(name) + " at step " + std::to_string(step));
+            };
+            checkByte("first_sample_out", firstSample);
+            checkByte("second_sample_out", secondSample);
+            checkByte("guarded_out", guarded);
+            checkByte("outside_out", outside);
+            checkByte("first_dpi_held", firstHeld);
+            checkByte("second_dpi_held", secondHeld);
+        }
         if (sharedGuards) {
             const auto& row = sharedGuardCases[step];
             const auto rising = row.clock && (step == 0 || !sharedGuardCases[step - 1].clock);
@@ -1706,8 +2110,9 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         expected << effectsText(graph, result.effects);
         if (wordDispatch) {
             const auto& row = wordDispatchCases[step];
+            const auto rounds = preciseRounds ? row.publicationRounds : row.stateChangeRounds;
             const auto executions = computeExecutions() - computeBefore;
-            require(result.rounds.size() == row.rounds && executions == row.executions,
+            require(result.rounds.size() == rounds && executions == row.executions,
                     "Unexpected rounds or Compute executions in word-dispatch step " + std::to_string(step));
             if (step + 1 == wordDispatchCases.size()) {
                 require(bitsHex(result.rounds[0].at("mirror")) == "0" &&
@@ -1715,13 +2120,9 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
                         bitsHex(result.rounds[1].at("mirror")) == "5a",
                         "Backward activity did not update the mirror in the following round");
             }
-            expected << "@rounds " << result.rounds.size() << '\n';
-            expected << "@compute " << executions << '\n';
-        } else if (observeRounds) {
-            const auto rounds = stateChange ? stateWriteCases[step / 2].rounds : memoryWriteCases[step / 2].rounds;
-            require(result.rounds.size() == (step % 2 ? rounds : 1), "Unexpected number of schedule rounds");
-            expected << "@rounds " << result.rounds.size() << '\n';
         }
+        if (observeRounds) expected << "@rounds " << result.rounds.size() << '\n';
+        if (observeCompute) expected << "@compute " << computeExecutions() - computeBefore << '\n';
         if (stateChange && step % 2) {
             const auto& row = stateWriteCases[step / 2];
             auto expectedArray = slang::SVInt(130, row.low, false);
@@ -1749,8 +2150,14 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
 int main(int argc, char** argv) {
     try {
         if (argc == 3 && std::string_view(argv[1]) == "fixtures") writeFixtures(argv[2]);
-        else if (argc == 5 && std::string_view(argv[1]) == "compare") writeReference(argv[2], argv[3], argv[4]);
-        else throw std::invalid_argument("Usage: grhsim-stage3-reference fixtures DIR | compare CHECKPOINT OUTPUT CASE");
+        else if ((argc == 5 || argc == 6) && std::string_view(argv[1]) == "compare") {
+            const std::string_view continuation = argc == 6 ? argv[5] : "legacy";
+            require(continuation == "legacy" || continuation == "precise", "Unknown round continuation");
+            writeReference(argv[2], argv[3], argv[4], continuation == "precise");
+        } else {
+            throw std::invalid_argument("Usage: grhsim-stage3-reference fixtures DIR | "
+                                        "compare CHECKPOINT OUTPUT CASE [legacy|precise]");
+        }
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

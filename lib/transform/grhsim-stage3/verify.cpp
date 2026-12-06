@@ -1,7 +1,10 @@
 #include "transform/grhsim-stage3/stage3.hpp"
 
 #include "core/attributes.hpp"
+#include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-stage1/stage1.hpp"
+
+#include <ranges>
 
 namespace wolvrix::lib::transform::stage3 {
 namespace {
@@ -38,6 +41,127 @@ void checkStatements(const Graph& graph, std::span<const OperationId> expected,
                             graph.operationDisplayName(expected[index]));
 }
 
+void checkActivity(const Graph& graph, const stage2::Schedule& schedule, const ActivityPlan& activity,
+                   std::size_t threads, std::vector<std::string>& issues)
+{
+    std::vector<std::size_t> positions(schedule.nodes.size(), stage2::noNode);
+    for (std::size_t slot = 0; slot < schedule.compute.size(); ++slot) {
+        const auto node = schedule.compute[slot];
+        if (node >= positions.size() || positions[node] != stage2::noNode) {
+            issues.emplace_back("Activity has no unique Compute position for every node");
+            return;
+        }
+        positions[node] = slot;
+    }
+    if (schedule.compute.size() != schedule.nodes.size() || activity.slots != positions ||
+        activity.values.size() != schedule.boundaries.size() ||
+        activity.states.size() != schedule.states.size()) {
+        issues.emplace_back("Activity rows differ from the final Compute schedule");
+        return;
+    }
+    const auto operations = graph.operations();
+    const auto maxIndex = operations.empty() ? 0 : std::ranges::max(operations, {}, &OperationId::index).index;
+    std::vector<std::size_t> owner(static_cast<std::size_t>(maxIndex) + 1, stage2::noNode);
+    for (const auto node : schedule.compute)
+        for (const auto op : schedule.nodes[node].members)
+            owner[op.index] = node;
+
+    std::unordered_set<OperationId, OperationIdHash> inEvent, eventStates;
+    for (const auto op : schedule.cones.event) {
+        inEvent.insert(op);
+        if (stage2::isRead(graph.opKind(op)))
+            eventStates.insert(stage2::stateDeclaration(graph, op));
+    }
+    const auto boundaryCount = schedule.boundaries.size();
+    std::vector<std::uint8_t> invalid(boundaryCount + schedule.states.size());
+    stage1::parallelFor(invalid.size(), threads, [&](std::size_t i) {
+        if (i < boundaryCount) {
+            const auto& boundary = schedule.boundaries[i];
+            const auto& row = activity.values[i];
+            if (row.fallback != stage2::noNode && row.fallback >= activity.valueFallbacks.size()) {
+                invalid[i] = true;
+                return;
+            }
+            const auto producer = boundary.producer == stage2::noNode ? stage2::noNode : positions[boundary.producer];
+            const auto eventResample = !activity.observableEventPulses && producer != stage2::noNode && boundary.event &&
+                                       !inEvent.contains(graph.valueDef(boundary.value));
+            std::map<std::size_t, ActivityPlan::WordMask> expected;
+            for (const auto use : graph.valueUsers(boundary.value)) {
+                const auto node = owner[use.operation.index];
+                if (node == stage2::noNode || node == boundary.producer) continue;
+                const auto kind = graph.opKind(use.operation);
+                if ((use.operandIndex == 0 && stage2::isEvent(kind) && kind != dialect::grhsim::op::latchWritePort) ||
+                    (use.operandIndex >= 2 && stage2::isDelayedDisplay(graph, use.operation)))
+                    continue;
+                const auto slot = positions[node];
+                const auto word = slot / activityWordBits;
+                const auto bit = std::uint64_t{1} << (slot % activityWordBits);
+                auto& mask = expected[word];
+                mask.word = word;
+                mask.mask |= bit;
+                if (producer != stage2::noNode && slot <= producer) mask.backward |= bit;
+            }
+            const auto masks = activity.valueMasks(i);
+            invalid[i] = row.eventResample != eventResample || row.readsProducer ||
+                !std::ranges::equal(masks, expected | std::views::values);
+            return;
+        }
+        const auto index = i - boundaryCount;
+        const auto& row = activity.states[index];
+        const auto& state = schedule.states[index];
+        if (row.begin > activity.stateWords.size() || row.count > activity.stateWords.size() - row.begin) {
+            invalid[i] = true;
+            return;
+        }
+        std::map<std::size_t, std::pair<std::uint64_t, std::uint64_t>> expected;
+        for (const auto reader : state.readers) {
+            const auto slot = positions[reader];
+            expected[slot / activityWordBits].first |= std::uint64_t{1} << (slot % activityWordBits);
+        }
+        for (const auto writer : state.writers) {
+            const auto slot = positions[writer];
+            expected[slot / activityWordBits].second |= std::uint64_t{1} << (slot % activityWordBits);
+        }
+        const auto masks = activity.stateMasks(index);
+        if (row.eventResample != eventStates.contains(state.declaration) || masks.size() != expected.size()) {
+            invalid[i] = true;
+            return;
+        }
+        auto want = expected.begin();
+        for (const auto& word : masks) {
+            const auto [readers, writers] = want->second;
+            if (word.word != want->first || word.readers != readers || word.writers != writers) {
+                invalid[i] = true;
+                return;
+            }
+            ++want;
+            for (const auto writer : state.writers) {
+                const auto publisher = positions[writer];
+                const auto first = word.word * activityWordBits;
+                auto targets = readers | writers;
+                if (publisher >= first && publisher - first < activityWordBits)
+                    targets = readers | (writers & ~(std::uint64_t{1} << (publisher - first)));
+                std::uint64_t backward = 0;
+                if (publisher >= first) {
+                    const auto count = std::min(activityWordBits, publisher - first + 1);
+                    backward = targets & (UINT64_MAX >> (activityWordBits - count));
+                }
+                if (activity.stateMask(word, publisher) != ActivityPlan::WordMask{word.word, targets, backward}) {
+                    invalid[i] = true;
+                    return;
+                }
+            }
+        }
+    });
+    for (std::size_t i = 0; i < invalid.size(); ++i) {
+        if (!invalid[i]) continue;
+        const auto name = i < boundaryCount
+            ? graph.valueDisplayName(schedule.boundaries[i].value)
+            : graph.operationDisplayName(schedule.states[i - boundaryCount].declaration);
+        issues.emplace_back("Incorrect forward/backward activity for " + name);
+    }
+}
+
 } // namespace
 
 std::vector<std::string> verifyShape(const Graph& graph, const stage2::Schedule& schedule,
@@ -54,6 +178,8 @@ std::vector<std::string> verifyShape(const Graph& graph, const stage2::Schedule&
         issues.emplace_back("Shape lacks model class or file name");
     if (shape.boundaryValues.size() != schedule.boundaries.size())
         issues.emplace_back("Shape boundary count differs from the stage-two checkpoint");
+    if (shape.activity.preciseRoundContinuation)
+        checkActivity(graph, schedule, shape.activity, threads, issues);
     const auto boundaryCount = std::min(shape.boundaryValues.size(), schedule.boundaries.size());
     const auto nodeCount = schedule.nodes.size();
     const auto stateEnd = nodeCount + schedule.states.size();

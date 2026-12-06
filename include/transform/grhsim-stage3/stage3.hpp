@@ -5,7 +5,7 @@
 
 namespace wolvrix::lib::transform::stage3 {
 
-inline constexpr std::string_view modelVersion = "f54-m3-r32-v1";
+inline constexpr std::string_view modelVersion = "f54-m3-r37-v1";
 
 std::vector<std::string> verifyShape(const core::Graph& graph,
                                      const stage2::Schedule& schedule,

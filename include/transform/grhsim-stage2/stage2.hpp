@@ -158,6 +158,8 @@ struct PartitionImprovement {
     std::size_t crossedCombinational = 0;
     std::size_t finalNodes = 0;
     std::size_t finalEdges = 0;
+    std::size_t readBeforeWriteNodes = 0;
+    std::size_t readBeforeWriteWakeEdges = 0;
 };
 
 struct WriteGrouping {

@@ -494,7 +494,7 @@ public:
             (phase_ == Phase::Event && (external == compute_.end() || external->second != destination)))
             return plainStore();
         const auto& valueRow = activity_.values[boundary->second];
-        if (valueRow.fallback == stage2::noNode && valueRow.words.empty())
+        if (valueRow.fallback == stage2::noNode && valueRow.words.empty() && !valueRow.eventResample)
             return plainStore();
         if (phase_ == Phase::Compute && node_ != stage2::noNode) {
             const auto scalar = type.shape.empty() && type.kind == ValueType::Logic && type.width <= 64;
@@ -517,11 +517,13 @@ public:
                         updates += "f54_active_mask_" + number(node_) + "_" + number(row.word) +
                                    " |= change_mask & " + number(row.mask) + "ULL;\n";
                     } else {
-                        updates += activity_.markActive(number(row.word),
-                            "change_mask & " + number(row.mask) + "ULL") + "\n";
+                        updates += activity_.markComputeActive(row.word,
+                            "change_mask & " + number(row.mask) + "ULL", row.backward) + "\n";
                     }
                 }
             }
+            if (valueRow.eventResample)
+                updates += scalar ? "changed |= change_mask != 0;\n" : "changed = true;\n";
             if (scalar) {
                 return "{\nauto next = " + normalized + ";\nconst auto change_mask = " +
                     "-static_cast<std::uint64_t>(next != " + destination + ")" +
@@ -543,18 +545,25 @@ public:
     bool arrayWrite(OperationId operation) const;
     std::vector<Statement> arrayWrites(std::span<const OperationId> operations,
                                        bool nba, std::size_t maxFunctionOps,
-                                       bool sharedEnable = false) const;
+                                       bool sharedEnable = false,
+                                       std::span<const LocalMember> rewrites = {}) const;
     std::optional<Assembly> assembly(OperationId operation, std::string_view accumulator) const;
     std::string systemTask(OperationId operation, const Lowering& output) const;
     std::pair<std::string, std::string> dpi(OperationId operation) const;
-    Statement guardedWrite(OperationId operation, std::span<const OperationId> producers) const;
-    Statement groupWrite(OperationId operation) const;
+    Statement guardedWrite(OperationId operation, std::string_view preparation, bool direct) const;
+    Lowering withCaches(const ValueNames& loads, const ValueNames& conditions) const {
+        auto scope = *this;
+        scope.loads_ = &loads;
+        scope.conditions_ = &conditions;
+        return scope;
+    }
+    Statement groupWrite(OperationId operation, bool direct) const;
 
 private:
     std::string pure(OperationId operation, ValueId result, const LocalMember* local) const;
     std::string write(OperationId operation, bool nba,
                       std::span<const std::string> operands = {}, std::string_view preparation = {},
-                      bool sharedEnable = false) const;
+                      bool sharedEnable = false, bool direct = false) const;
     std::string systemFunction(OperationId operation, ValueId result) const;
     std::string argument(ValueId id) const {
         return displayArgument(value(id), graph_.valueLogicalType(id));
@@ -563,7 +572,11 @@ private:
                                   const std::optional<std::string>& format,
                                   std::string_view name, bool monitor) const;
     std::string rearm() const {
-        return eventGated_ ? "setActive(" + number(node_) + ");\n" : "";
+        if (!eventGated_) return "";
+        if (!activity_.preciseRoundContinuation || activity_.observableEventPulses)
+            return "setActive(" + number(node_) + ");\n";
+        const auto self = std::uint64_t{1} << (node_ % activityWordBits);
+        return activity_.markComputeActive(node_ / activityWordBits, number(self) + "ULL", self) + "\n";
     }
 
     const Graph& graph_;
@@ -596,6 +609,38 @@ std::string Lowering::pure(OperationId op, ValueId result, const LocalMember* lo
     };
     if (local && local->replacement)
         return publishResult(value(local->replacement));
+    if (const auto* expression = local && localPlan_ ? localPlan_->expression(*local) : nullptr) {
+        if (expression->kind == grh::op::constant)
+            return publishResult(literal(expression->literal, type));
+        if (expression->kind == grh::op::sliceArray) {
+            const auto& state = states_.at(expression->state);
+            std::vector<std::string> indices;
+            for (const auto& part : expression->parts) indices.push_back(value(part.value));
+            const auto access = address(state.type.shape, indices);
+            const auto cell = state.member + "[" + access.offset + "]";
+            return publishResult("(" + access.valid + " ? " + cell + " : " + privateType(type) + "{})");
+        }
+        const auto project = [&](std::size_t index) {
+            const auto& part = expression->parts[index];
+            auto bits = value(part.value);
+            if (part.low != 0)
+                bits = "(" + bits + " >> " + number(part.low) + ")";
+            if (largeWidth(graph_.valueWidth(part.value)))
+                bits = narrowLarge(bits, part.width);
+            return cast(uintType(part.width, true), bits);
+        };
+        switch (expression->kind) {
+        case grh::op::concat: return publishResult(project(0));
+        case grh::op::bitNot: return publishResult("~" + project(0));
+        case grh::op::bitAnd: return publishResult("(" + project(0) + " & " + project(1) + ")");
+        case grh::op::bitOr: return publishResult("(" + project(0) + " | " + project(1) + ")");
+        case grh::op::bitXor: return publishResult("(" + project(0) + " ^ " + project(1) + ")");
+        case grh::op::bitXnor: return publishResult("~(" + project(0) + " ^ " + project(1) + ")");
+        case grh::op::mux:
+            return publishResult("(" + predicate(expression->condition) + " ? " + project(0) + " : " + project(1) + ")");
+        default: throw std::invalid_argument("Invalid stage-three projected expression");
+        }
+    }
     const auto unary = [&](std::string_view symbol) {
         return publishResult(std::string(symbol) + "(" + operand(0) + ")");
     };
@@ -944,7 +989,7 @@ ValueId writeEnable(const Graph& graph, OperationId op) {
 }
 
 std::string Lowering::write(OperationId op, bool nba, std::span<const std::string> operands,
-                            std::string_view preparation, bool sharedEnable) const {
+                            std::string_view preparation, bool sharedEnable, bool direct) const {
     const auto kind = graph_.opKind(op);
     const auto args = graph_.opOperands(op);
     const auto declaration = stage2::stateDeclaration(graph_, op);
@@ -963,7 +1008,8 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     const auto changedWriter = nba ? stage2::noNode : node_;
     const bool repeated = coalescesPublication(statePublications_, state.index);
     const auto notify = std::string(activity_.dynamicCounts && changedWriter != stage2::noNode
-        ? "f54_count_changed = true;\n" : "") + "changed = true;\n++perf_.touchedWriteCount;\n" +
+        ? "f54_count_changed = true;\n" : "") +
+        (activity_.preciseRoundContinuation ? "" : "changed = true;\n") + "++perf_.touchedWriteCount;\n" +
         (repeated ? "f54_state_changed_" + number(state.index) + " = true;\n"
                   : activity_.stateChanged(state.index, changedWriter));
     std::string guard;
@@ -1009,6 +1055,13 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     auto cells = state.type.width / leaf.width;
     for (std::size_t axis = 0; axis < indices.size(); ++axis)
         cells /= state.type.shape[axis];
+    if (direct) {
+        const auto next = masked ? clean("((cell & ~(" + maskValue + ")) | (" + data + " & " +
+                                          maskValue + "))", leaf) : data;
+        return scoped(guard, std::string(preparation) +
+            "auto& cell = " + state.member + "[" + access.offset + "];\n" +
+            "const auto& next = " + next + ";\n" + guarded("next != cell", "cell = next;\n" + notify));
+    }
     const auto destination = std::string("cell");
     const auto dataOffset = (cells == 1 || (fill && dataStorage.width == leaf.width))
         ? "0" : "i * " + number(leaf.width);
@@ -1053,25 +1106,12 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         guarded("write_changed", notify));
 }
 
-Statement Lowering::groupWrite(OperationId op) const {
-    return {op, write(op, false, {}, {}, true)};
+Statement Lowering::groupWrite(OperationId op, bool direct) const {
+    return {op, write(op, false, {}, {}, true, direct)};
 }
 
-Statement Lowering::guardedWrite(OperationId op, std::span<const OperationId> producers) const {
-    std::string preparation;
-    for (const auto producer : producers) {
-        const auto result = graph_.opResults(producer).front();
-        const auto name = value(result);
-        const auto type = storageType(graph_, result, elements_);
-        if (auto construction = assembly(producer, name)) {
-            preparation += construction->type + " " + name + " = " + construction->initial + ";\n";
-            for (const auto& step : construction->steps) preparation += step;
-        } else {
-            preparation += privateType(type) + " " + name + "{};\n";
-            preparation += pure(producer, result, nullptr);
-        }
-    }
-    return {op, write(op, false, {}, preparation)};
+Statement Lowering::guardedWrite(OperationId op, std::string_view preparation, bool direct) const {
+    return {op, write(op, false, {}, preparation, false, direct)};
 }
 
 // The value-name map is populated by Storage::add. Recover the pool and cell
@@ -1098,13 +1138,18 @@ bool Lowering::arrayWrite(OperationId op) const {
 
 std::vector<Statement> Lowering::arrayWrites(std::span<const OperationId> operations,
                                              bool nba, std::size_t maxFunctionOps,
-                                             bool sharedEnable) const {
+                                             bool sharedEnable,
+                                             std::span<const LocalMember> rewrites) const {
     struct Row {
         std::vector<std::string> names;
         std::vector<std::size_t> indices;
         std::string body;
     };
-    const auto plan = [&](OperationId op) {
+    const auto direct = [&](std::size_t index) {
+        return !rewrites.empty() && rewrites[index].directArrayWrite;
+    };
+    const auto plan = [&](std::size_t index) {
+        const auto op = operations[index];
         Row row;
         const auto args = graph_.opOperands(op);
         const bool latch = graph_.opKind(op) == sim::op::latchWritePort;
@@ -1124,7 +1169,7 @@ std::vector<Statement> Lowering::arrayWrites(std::span<const OperationId> operat
                 row.names.push_back(std::move(name));
             }
         }
-        row.body = write(op, nba, row.names, {}, sharedEnable);
+        row.body = write(op, nba, row.names, {}, sharedEnable, direct(index));
         return row;
     };
     const auto noinline = [](std::string body) {
@@ -1142,7 +1187,8 @@ std::vector<Statement> Lowering::arrayWrites(std::span<const OperationId> operat
             const auto count = std::min(maxFunctionOps, end - irregularBegin);
             const auto batch = operations.subspan(irregularBegin, count);
             std::string body;
-            for (const auto op : batch) body += write(op, nba, {}, {}, sharedEnable);
+            for (std::size_t j = 0; j < count; ++j)
+                body += write(batch[j], nba, {}, {}, sharedEnable, direct(irregularBegin + j));
             appendBatch(batch, std::move(body));
             irregularBegin += count;
         }
@@ -1151,10 +1197,10 @@ std::vector<Statement> Lowering::arrayWrites(std::span<const OperationId> operat
     const std::size_t minRows = sharedEnable ? 2 : 8;
     for (std::size_t begin = 0; begin < operations.size();) {
         std::vector<Row> rows;
-        rows.push_back(plan(operations[begin]));
+        rows.push_back(plan(begin));
         std::size_t end = begin + 1;
         for (; end < operations.size(); ++end) {
-            auto next = plan(operations[end]);
+            auto next = plan(end);
             if (next.names != rows.front().names || next.body != rows.front().body) break;
             rows.push_back(std::move(next));
         }
@@ -1188,7 +1234,7 @@ std::vector<Statement> Lowering::arrayWrites(std::span<const OperationId> operat
                 }
                 body += "};\nfor (const auto& row : write_rows) {\n";
             }
-            body += write(operations[begin], nba, names, {}, sharedEnable) + "}\n";
+            body += write(operations[begin], nba, names, {}, sharedEnable, direct(begin)) + "}\n";
             appendBatch(operations.subspan(begin, rows.size()), std::move(body));
             irregularBegin = end;
         }
@@ -1454,7 +1500,7 @@ std::pair<std::string, std::string> Lowering::dpi(OperationId op) const {
 Statement Lowering::make(OperationId op, bool nba, const LocalMember* local) const {
     try {
         const auto kind = graph_.opKind(op);
-        if (stage2::isWrite(kind)) return {op, write(op, nba)};
+        if (stage2::isWrite(kind)) return {op, write(op, nba, {}, {}, false, local && local->directArrayWrite)};
         const auto results = graph_.opResults(op);
         if (results.size() != 1)
             throw std::invalid_argument("Expected one result for " + std::string(toString(kind)));
@@ -1655,27 +1701,15 @@ struct ShapeBatch {
     std::vector<int64_t> writeGroupIds;
 };
 
-struct WriteGroupRun {
-    std::size_t begin;
-    std::size_t end;
-    int64_t id;
-    ValueId enable;
-    std::vector<OperationId> producers;
-};
-
-struct GuardedWrites {
-    std::unordered_map<OperationId, std::vector<OperationId>, OperationIdHash> producers;
-    std::vector<WriteGroupRun> runs;
-    ValueSet deferred;
-};
-
 std::optional<int64_t> writeGroupId(const Graph& graph, OperationId op) {
     if (!stage2::isWrite(graph.opKind(op))) return std::nullopt;
     return readAttribute<int64_t>(graph, op, stage1::writeGroupAttr);
 }
 
+} // namespace
+
 GuardedWrites planGuardedWrites(const Graph& graph, const stage2::Node& node,
-                               const ValueNames& persistent, const LocalNode* local = nullptr) {
+                               const LocalValues& persistent) {
     GuardedWrites plan;
     if (node.kind != stage2::NodeKind::Write) return plan;
     OperationPositions positions;
@@ -1708,8 +1742,7 @@ GuardedWrites planGuardedWrites(const Graph& graph, const stage2::Node& node,
         // Propagate ownership backwards through the local data cone. A value
         // is eligible only when every use is already inside the same guard.
         for (std::size_t i = node.members.size(); i-- > 0;) {
-            if (runForMember[i] != stage2::noNode ||
-                (local && local->members[i] != LocalMember{})) continue;
+            if (runForMember[i] != stage2::noNode) continue;
             const auto op = node.members[i];
             const auto kind = graph.opKind(op);
             const auto results = graph.opResults(op);
@@ -1744,7 +1777,7 @@ GuardedWrites planGuardedWrites(const Graph& graph, const stage2::Node& node,
                 continue;
             }
             runForMember[i] = run;
-            plan.runs[run].producers.push_back(op);
+            plan.runs[run].producers.push_back(i);
             plan.deferred.insert(value);
         }
         for (auto& run : plan.runs) std::ranges::reverse(run.producers);
@@ -1757,16 +1790,13 @@ GuardedWrites planGuardedWrites(const Graph& graph, const stage2::Node& node,
         auto consumer = write;
         auto slot = dataOperand(graph, write);
         auto candidate = graph.opOperands(write)[slot];
-        std::vector<OperationId> producers;
+        std::vector<std::size_t> producers;
         while (graph.valueWidth(candidate) >= 128 && !persistent.contains(candidate)) {
             const auto users = graph.valueUsers(candidate);
             const auto def = graph.valueDef(candidate);
             if (users.size() != 1 || users.front().operation != consumer ||
                 users.front().operandIndex != slot || !positions.contains(def) ||
                 positions.at(def) >= positions.at(consumer))
-                break;
-            if (local && (local->members[positions.at(def)] != LocalMember{} ||
-                          local->canonical(candidate) != candidate))
                 break;
             const auto kind = graph.opKind(def);
             if (kind != grh::op::assign && kind != grh::op::concat &&
@@ -1775,7 +1805,7 @@ GuardedWrites planGuardedWrites(const Graph& graph, const stage2::Node& node,
                 break;
             // These pure producers consume already sampled values. In
             // particular, their state reads stay in the original position.
-            producers.push_back(def);
+            producers.push_back(positions.at(def));
             plan.deferred.insert(candidate);
             if (kind != grh::op::assign) break;
             consumer = def;
@@ -1789,6 +1819,8 @@ GuardedWrites planGuardedWrites(const Graph& graph, const stage2::Node& node,
     }
     return plan;
 }
+
+namespace {
 
 bool addAssembly(OperationShape& result, const Graph& graph, const Lowering& lowering,
                  OperationId op, const std::string& prefix) {
@@ -1808,7 +1840,8 @@ OperationShape makeOperation(const Design& design, const Graph& graph, const Low
     OperationShape result;
     const auto kind = graph.opKind(op);
     const std::string prefix = phase == Phase::Compute ? "f54_c" : phase == Phase::Event ? "f54_e" : "f54_o";
-    if ((!local || !local->replacement) && addAssembly(result, graph, lowering, op, prefix)) return result;
+    if ((!local || (!local->replacement && local->expression < 0)) &&
+        addAssembly(result, graph, lowering, op, prefix)) return result;
     if (kind == stage1::fixedPoint) {
         const auto bodyName = readAttribute<std::string>(graph, op, "bodyGraph").value();
         const auto* bodyGraph = design.findGraph(bodyName);
@@ -1934,10 +1967,10 @@ std::string gate(const Graph& graph, const Lowering& event, const stage2::Gate& 
 
 Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedule& schedule,
                  std::size_t threads, std::size_t maxFunctionOps, bool dynamicCounts,
-                 const LocalPlan* localPlan) {
+                 const LocalPlan* localPlan, bool preciseRoundContinuation) {
     if (maxFunctionOps == 0) throw std::invalid_argument("F54 function operation limit must be positive");
     Shape shape;
-    shape.activity = buildActivityPlan(graph, schedule, threads);
+    shape.activity = buildActivityPlan(graph, schedule, threads, preciseRoundContinuation);
     shape.activity.dynamicCounts = dynamicCounts;
     const auto elements = ElementPlanner(graph).run();
     for (const auto& [value, width] : elements) {
@@ -2075,6 +2108,9 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                           stage2::noNode, false, nullptr, &elements);
     const Lowering nba(graph, Phase::Compute, computeNames, computeNames, states, boundaries, shape.activity,
                        stage2::noNode, false, nullptr, &elements);
+    LocalValues persistentValues;
+    for (const auto& [value, name] : computeNames)
+        persistentValues.emplace(value);
 
     const auto lower = [&](const Lowering& scope, OperationId op, Phase phase, bool peeled = false,
                            const LocalMember* local = nullptr) {
@@ -2089,6 +2125,66 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                                  ShapeBatch& batch, bool peeled, const GuardedWrites& guards,
                                  const LocalNode* local = nullptr, ValueNames* loads = nullptr,
                                  ValueNames* conditions = nullptr, std::size_t* omitted = nullptr) {
+        const auto emitCache = [&](const Lowering& reader, const LocalCache& cache, bool predicate,
+                                   ValueNames& names) {
+            auto name = std::string(predicate ? "f54_condition_" : "f54_load_") + number(cache.value.index);
+            const auto code = predicate
+                ? "const bool " + name + " = " + condition(reader.value(cache.value)) + ";\n"
+                : "const auto " + name + " = " + reader.storage(cache.value) + ";\n";
+            names.insert_or_assign(cache.value, std::move(name));
+            return code;
+        };
+        std::unordered_multimap<std::size_t, const LocalCache*> guardedLoads, guardedConditions;
+        std::vector<const LocalCache*> outerLoads, outerConditions;
+        const auto rewrites = local ? std::span<const LocalMember>(local->members) : std::span<const LocalMember>{};
+        const auto direct = [&](std::size_t index) {
+            return local && rewrites[index].directArrayWrite;
+        };
+        const auto rewriteRange = [&](std::size_t begin, std::size_t count) {
+            return local ? rewrites.subspan(begin, count) : rewrites;
+        };
+        if (local) {
+            const auto split = [](const std::vector<LocalCache>& caches, auto& outer, auto& inner) {
+                for (const auto& cache : caches) {
+                    if (cache.guard == stage2::noNode) outer.push_back(&cache);
+                    else inner.emplace(cache.member, &cache);
+                }
+            };
+            split(local->loads, outerLoads, guardedLoads);
+            split(local->conditions, outerConditions, guardedConditions);
+        }
+        const auto emitGuardCaches = [&](const Lowering& reader, std::size_t member,
+                                         ValueNames& privateLoads, ValueNames& privateConditions) {
+            std::string code;
+            const auto [loadBegin, loadEnd] = guardedLoads.equal_range(member);
+            for (auto it = loadBegin; it != loadEnd; ++it)
+                code += emitCache(reader, *it->second, false, privateLoads);
+            const auto [conditionBegin, conditionEnd] = guardedConditions.equal_range(member);
+            for (auto it = conditionBegin; it != conditionEnd; ++it)
+                code += emitCache(reader, *it->second, true, privateConditions);
+            return code;
+        };
+        const auto emitProducer = [&](const Lowering& reader, std::size_t member, bool assembly) {
+            const auto* rewrite = local ? &local->members[member] : nullptr;
+            if (rewrite && rewrite->omit) return std::string{};
+            const auto producer = operations[member];
+            const auto result = graph.opResults(producer).front();
+            const auto name = reader.storage(result);
+            if (assembly && (!rewrite || (!rewrite->replacement && rewrite->expression < 0))) {
+                if (auto construction = reader.assembly(producer, name)) {
+                    auto code = construction->type + " " + name + " = " + construction->initial + ";\n";
+                    for (const auto& step : construction->steps) code += step;
+                    return code;
+                }
+            }
+            auto code = privateType(storageType(graph, result, &elements)) + " " + name + "{};\n";
+            auto lowered = lower(reader, producer, Phase::Compute, false, rewrite);
+            for (const auto& statement : lowered.statements) code += statement.code;
+            return code;
+        };
+        ValueNames privateLoads, privateConditions;
+        auto inside = scope.withCaches(privateLoads, privateConditions);
+        std::size_t cacheStatements = 0;
         std::size_t loadIndex = 0, conditionIndex = 0, runIndex = 0;
         for (std::size_t i = 0; i < operations.size();) {
             const auto begin = i++;
@@ -2098,44 +2194,42 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                     ++*omitted;
                     continue;
                 }
-                while (loadIndex < local->loads.size() && local->loads[loadIndex].member == begin) {
-                    const auto id = local->loads[loadIndex++].value;
-                    auto name = "f54_load_" + number(id.index);
-                    batch.statements.push_back({{}, "const auto " + name + " = " + scope.storage(id) + ";\n"});
-                    loads->emplace(id, std::move(name));
+                while (loadIndex < outerLoads.size() && outerLoads[loadIndex]->member == begin) {
+                    batch.statements.push_back({{}, emitCache(scope, *outerLoads[loadIndex++], false, *loads)});
+                    ++cacheStatements;
                 }
-                while (conditionIndex < local->conditions.size() && local->conditions[conditionIndex].member == begin) {
-                    const auto id = local->conditions[conditionIndex++].value;
-                    auto name = "f54_condition_" + number(id.index);
-                    batch.statements.push_back({{}, "const bool " + name + " = " + condition(scope.value(id)) + ";\n"});
-                    conditions->emplace(id, std::move(name));
+                while (conditionIndex < outerConditions.size() && outerConditions[conditionIndex]->member == begin) {
+                    batch.statements.push_back({{}, emitCache(scope, *outerConditions[conditionIndex++], true, *conditions)});
+                    ++cacheStatements;
                 }
             }
             if (runIndex < guards.runs.size() && guards.runs[runIndex].begin <= begin) {
                 const auto& run = guards.runs[runIndex];
                 const auto first = batch.statements.size();
-                if (operations.size() > maxFunctionOps && scope.arrayWrite(op)) {
-                    while (i < run.end && scope.arrayWrite(operations[i])) ++i;
-                    auto statements = scope.arrayWrites(operations.subspan(begin, i - begin),
-                                                        false, maxFunctionOps, true);
-                    for (auto& statement : statements) batch.statements.push_back(std::move(statement));
-                } else {
-                    batch.statements.push_back(scope.groupWrite(op));
-                }
+                std::string preparation;
                 if (run.begin == begin) {
-                    std::string body = "if (" + scope.predicate(run.enable) + ") {\n";
+                    privateLoads = loads ? *loads : ValueNames{};
+                    privateConditions = conditions ? *conditions : ValueNames{};
+                    preparation = "if (" + scope.predicate(run.enable) + ") {\n";
                     for (const auto producer : run.producers) {
-                        const auto result = graph.opResults(producer).front();
-                        body += privateType(storageType(graph, result, &elements)) + " " +
-                                scope.storage(result) + "{};\n";
-                        auto lowered = lower(scope, producer, Phase::Compute);
-                        for (const auto& statement : lowered.statements) body += statement.code;
+                        preparation += emitGuardCaches(inside, producer, privateLoads, privateConditions);
+                        preparation += emitProducer(inside, producer, false);
                     }
-                    batch.statements[first].code.insert(0, body);
                     batch.guardedValues += run.producers.size();
                     batch.groupedWrites += run.end - run.begin;
                     batch.writeGroupIds.push_back(run.id);
                 }
+                preparation += emitGuardCaches(inside, begin, privateLoads, privateConditions);
+                if (operations.size() > maxFunctionOps && scope.arrayWrite(op)) {
+                    while (i < run.end && scope.arrayWrite(operations[i]) &&
+                           !guardedLoads.contains(i) && !guardedConditions.contains(i)) ++i;
+                    auto statements = inside.arrayWrites(operations.subspan(begin, i - begin),
+                                                        false, maxFunctionOps, true, rewriteRange(begin, i - begin));
+                    for (auto& statement : statements) batch.statements.push_back(std::move(statement));
+                } else {
+                    batch.statements.push_back(inside.groupWrite(op, direct(begin)));
+                }
+                batch.statements[first].code.insert(0, preparation);
                 if (i == run.end) {
                     batch.statements.back().code += "}\n";
                     ++runIndex;
@@ -2143,7 +2237,15 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                 continue;
             }
             if (const auto found = guards.producers.find(op); found != guards.producers.end()) {
-                batch.statements.push_back(scope.guardedWrite(op, found->second));
+                privateLoads = loads ? *loads : ValueNames{};
+                privateConditions = conditions ? *conditions : ValueNames{};
+                std::string preparation;
+                for (const auto producer : found->second) {
+                    preparation += emitGuardCaches(inside, producer, privateLoads, privateConditions);
+                    preparation += emitProducer(inside, producer, true);
+                }
+                preparation += emitGuardCaches(inside, begin, privateLoads, privateConditions);
+                batch.statements.push_back(scope.guardedWrite(op, preparation, direct(begin)));
                 batch.guardedValues += found->second.size();
                 continue;
             }
@@ -2158,9 +2260,12 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                 const auto limit = runIndex < guards.runs.size() ? guards.runs[runIndex].begin
                                                                 : operations.size();
                 while (i < limit && scope.arrayWrite(operations[i]) &&
-                       !guards.producers.contains(operations[i])) ++i;
+                       !guards.producers.contains(operations[i]) &&
+                       (loadIndex == outerLoads.size() || outerLoads[loadIndex]->member != i) &&
+                       (conditionIndex == outerConditions.size() || outerConditions[conditionIndex]->member != i)) ++i;
                 if (i - begin > maxFunctionOps) {
-                    auto statements = scope.arrayWrites(operations.subspan(begin, i - begin), peeled, maxFunctionOps);
+                    auto statements = scope.arrayWrites(operations.subspan(begin, i - begin), peeled,
+                                                        maxFunctionOps, false, rewriteRange(begin, i - begin));
                     for (auto& statement : statements) batch.statements.push_back(std::move(statement));
                     continue;
                 }
@@ -2169,6 +2274,7 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                 append(batch, lower(scope, operations[j], Phase::Compute, peeled,
                                     local ? &local->members[j] : nullptr));
         }
+        return cacheStatements;
     };
     const auto blocks = [maxFunctionOps](std::size_t operations) {
         return operations / maxFunctionOps + (operations % maxFunctionOps != 0);
@@ -2211,6 +2317,7 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
             const auto& node = schedule.nodes[slot];
             auto& batch = nodeShapes[slot];
             std::array<std::size_t, inlineActivityWords + 1> words{};
+            std::array<std::uint64_t, inlineActivityWords + 1> backwardMasks{};
             std::size_t wordCount = 0;
             PublicationRows valuePublications, statePublications;
             for (const auto op : node.members) {
@@ -2231,15 +2338,19 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                     if (row.readsProducer || wordCount > inlineActivityWords) continue;
                     for (const auto& mask : row.words) {
                         const auto end = words.begin() + wordCount;
-                        if (std::find(words.begin(), end, mask.word) == end)
+                        const auto found = std::find(words.begin(), end, mask.word);
+                        if (found == end)
                             words[wordCount++] = mask.word;
+                        backwardMasks[found - words.begin()] |= mask.backward;
                         if (wordCount > inlineActivityWords) break;
                     }
                 }
             }
             const auto aggregated = std::span(words).first(wordCount <= inlineActivityWords ? wordCount : 0);
             const auto* rewrite = localPlan ? &localPlan->nodes.at(slot) : nullptr;
-            const auto guards = planGuardedWrites(graph, node, computeNames, rewrite);
+            const auto fallback = rewrite && rewrite->guards ? GuardedWrites{}
+                                                             : planGuardedWrites(graph, node, persistentValues);
+            const auto& guards = rewrite && rewrite->guards ? *rewrite->guards : fallback;
             std::size_t omitted = 0;
             const auto local = localValues(graph, node.members, computeNames, "f54_l_", batch.statements,
                                            elements, guards.deferred, rewrite, &omitted);
@@ -2249,10 +2360,11 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                                    boundaries, shape.activity, activitySlot, !node.gate.empty(), &local,
                                    &elements, aggregated, &valuePublications, &statePublications,
                                    rewrite, &loads, &conditions);
-            for (const auto word : aggregated) {
+            for (std::size_t i = 0; i < aggregated.size(); ++i) {
+                const auto word = aggregated[i];
                 const auto mask = "f54_active_mask_" + number(activitySlot) + "_" + number(word);
                 shape.nodePrologues[slot] += "std::uint64_t " + mask + " = 0;\n";
-                shape.nodeEpilogues[slot] += shape.activity.markActive(number(word), mask) + "\n";
+                shape.nodeEpilogues[slot] += shape.activity.markComputeActive(word, mask, backwardMasks[i]) + "\n";
             }
             // The dispatcher consumes activity only after this node returns.
             auto& prologue = shape.nodePrologues[slot];
@@ -2262,8 +2374,9 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
             appendPublications(statePublications, "f54_state_changed_", prologue, epilogue,
                 [&](std::size_t state) { return shape.activity.stateChanged(state, activitySlot); });
             shape.nodeGates[slot] = gate(graph, event, node.gate);
-            lowerWrites(compute, node.members, batch, false, guards, rewrite, &loads, &conditions, &omitted);
-            shape.nodeDispatchStatements[slot] = batch.statements.size() + omitted - loads.size() - conditions.size();
+            const auto cacheStatements = lowerWrites(compute, node.members, batch, false, guards, rewrite,
+                                                     &loads, &conditions, &omitted);
+            shape.nodeDispatchStatements[slot] = batch.statements.size() + omitted - cacheStatements;
             return;
         }
         slot -= nodeCount;

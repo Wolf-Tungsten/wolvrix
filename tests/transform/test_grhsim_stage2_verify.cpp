@@ -198,6 +198,11 @@ void checkClauses()
     schedule = baseline;
     swapCompute(schedule, owner(baseline, f.inversion), calculation);
     expect(f, schedule, "clause 6:", "compute_data");
+    expect(f, schedule, "boundary:", "backward wake");
+
+    schedule = baseline;
+    swapCompute(schedule, owner(baseline, f.reader), primary);
+    expect(f, schedule, "wake direction:", "read_q");
 
     schedule = baseline;
     swapCompute(schedule, held, noResult);

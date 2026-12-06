@@ -39,6 +39,8 @@ struct Skeleton {
     std::vector<std::string> declarations;
     std::vector<ModelFunction> functions;
     std::vector<ModelTable> tables;
+    PublicationStats publications;
+    bool preciseRoundContinuation = false;
     std::size_t maxTuFunctions = 32;
     std::size_t maxTuTableEntries = 2048;
     int32_t maxNativeWidth = 0;

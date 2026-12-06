@@ -178,10 +178,14 @@ LogicalType logic(int width = 1, std::vector<int64_t> shape = {}) {
     return {ValueType::Logic, width, false, LogicDomain::TwoState, std::move(shape)};
 }
 
-ValueId input(Graph& graph, std::string_view name, int width = 1) {
-    const auto id = graph.createValue(graph.internSymbol(name), logic(width));
+ValueId input(Graph& graph, std::string_view name, const LogicalType& type) {
+    const auto id = graph.createValue(graph.internSymbol(name), type);
     graph.bindInputPort(name, id);
     return id;
+}
+
+ValueId input(Graph& graph, std::string_view name, int width = 1) {
+    return input(graph, name, logic(width));
 }
 
 OperationId operation(Graph& graph, OperationKind kind, std::string_view name,
@@ -728,6 +732,52 @@ void writeArrayReadFixture(const std::filesystem::path& dir) {
     writeScheduleFixture(design, graph, dir / "array-reads-baseline.json");
 }
 
+void writePartialFlatArrayReadFixture(const std::filesystem::path& path) {
+    Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const auto clk = input(graph, "clk");
+    const auto row = input(graph, "row", 3);
+    const auto projectionRow = input(graph, "projection_row", 3);
+    const auto enable = constant(graph, "enable", 1, "1'b1");
+    state(graph, "rows", logic(448, {4, 2}),
+          "448'h13579bdf2468ac_abcdef01234567_fedcba98765432_123456789abcde_"
+          "8899aabbccddee_11223344556677_81828384858687_10203040506070");
+    graph.bindOutputPort("packed_row", read(graph, "rows", logic(112), false, {row}));
+    const auto projected = compute(graph, grh::op::registerReadArrayPort, "private_row", logic(112), {projectionRow});
+    graph.setAttr(graph.valueDef(projected), "regSymbol", std::string("rows"));
+    const auto crossLane = slice(graph, "cross_lane_slice", projected, 48, 24);
+    state(graph, "sampled_slice", logic(24), "24'h0");
+    write(graph, "capture_slice", "sampled_slice", 0, {enable, crossLane, clk});
+    graph.bindOutputPort("cross_lane", read(graph, "sampled_slice", logic(24)));
+    store(design, path);
+}
+
+void writeSignedIndexReadFixture(const std::filesystem::path& path) {
+    Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    auto indexType = logic(2);
+    indexType.isSigned = true;
+    const auto index = input(graph, "index", indexType);
+    const auto values = input(graph, "values", logic(32, {4}));
+    state(graph, "rows", logic(32, {4}), "32'hd4c3b2a1");
+    graph.bindOutputPort("state_value", read(graph, "rows", logic(8), false, {index}));
+    graph.bindOutputPort("array_value", compute(graph, grh::op::sliceArray, "array_read", logic(8), {values, index}));
+    store(design, path);
+}
+
+void writeInnerArrayBoundsFixture(const std::filesystem::path& path) {
+    Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const auto row = input(graph, "row");
+    const auto column = input(graph, "column", 2);
+    const auto values = input(graph, "values", logic(32, {2, 2}));
+    graph.bindOutputPort("array_value", compute(graph, grh::op::sliceArray, "array_read", logic(8), {values, row, column}));
+    store(design, path);
+}
+
 void writeGuardedConstructionFixture(const std::filesystem::path& path) {
     Design design;
     auto& graph = design.createGraph("top");
@@ -1090,6 +1140,9 @@ void writeFixtures(const std::filesystem::path& dir) {
     writeArrayBatchFixture(dir / "array-write-batch.json");
     writeRoundTripFixture(dir);
     writeArrayReadFixture(dir);
+    writePartialFlatArrayReadFixture(dir / "partial-flat-array-read.json");
+    writeSignedIndexReadFixture(dir / "signed-index-read.json");
+    writeInnerArrayBoundsFixture(dir / "inner-array-bounds.json");
     writeGuardedConstructionFixture(dir / "guarded-construction.json");
     writeStateChangeFixture(dir / "state-write-change.json");
     writeRoundTraceFixture(dir / "round-register-chain.json", false);
@@ -1648,6 +1701,36 @@ void checkLocalCoverage(const Design& design, const Graph& graph, const stage2::
                 "Disabled effect-node rewrite was applied");
 }
 
+struct PartialFlatArrayReadCase {
+    unsigned row;
+    std::string_view packed;
+    std::string_view crossLane;
+};
+
+constexpr std::array partialFlatArrayReadCases{
+    PartialFlatArrayReadCase{1, "8899aabbccddee11223344556677", "ddee11"},
+    PartialFlatArrayReadCase{3, "13579bdf2468acabcdef01234567", "68acab"},
+    PartialFlatArrayReadCase{4, "0", "0"},
+    PartialFlatArrayReadCase{0, "8182838485868710203040506070", "868710"},
+    PartialFlatArrayReadCase{2, "fedcba98765432123456789abcde", "543212"},
+};
+
+constexpr std::array<std::string_view, 4> arrayReadLanes{"a1", "b2", "c3", "d4"};
+
+struct InnerArrayBoundsCase {
+    unsigned row;
+    unsigned column;
+    std::string_view expected;
+};
+
+constexpr std::array innerArrayBoundsCases{
+    InnerArrayBoundsCase{0, 0, "a1"},
+    InnerArrayBoundsCase{0, 2, "0"},
+    InnerArrayBoundsCase{1, 0, "c3"},
+    InnerArrayBoundsCase{0, 3, "0"},
+    InnerArrayBoundsCase{1, 1, "d4"},
+};
+
 void writeReference(const std::filesystem::path& checkpoint, const std::filesystem::path& output,
                     std::string_view name, bool preciseRounds, bool observeNodeCounters) {
     const auto design = LoadJson().loadFile(checkpoint);
@@ -1660,6 +1743,21 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
     }
     auto shape = stage3::buildShape(design, graph, schedule, 4);
     require(stage3::verifyShape(graph, schedule, shape, 4).empty(), "Valid shape rejected");
+    const bool partialFlatArrayRead = name == "partial-flat-array-read";
+    const bool signedIndexRead = name == "signed-index-read";
+    const bool innerArrayBounds = name == "inner-array-bounds";
+    if (partialFlatArrayRead) {
+        const auto plan = stage3::buildLocalPlan(graph, schedule, {}, 4);
+        require(plan.stats.rowReadsElided == 1 && plan.stats.projectedReads == 1,
+                "Cross-lane slice did not project its private flat array read");
+    }
+    if (signedIndexRead) {
+        using wolvrix::lib::transform::stage1::readInBoundsAttr;
+        const auto stateBounds = readAttribute<std::vector<int64_t>>(graph, graph.findOperation("rows_read"), readInBoundsAttr);
+        const auto arrayBounds = readAttribute<std::vector<int64_t>>(graph, graph.findOperation("array_read"), readInBoundsAttr);
+        require(!stateBounds || *stateBounds == std::vector<int64_t>{0}, "Possibly negative state index lost its bounds check");
+        require(arrayBounds == std::vector<int64_t>{1}, "Raw sliceArray index lost its in-bounds proof");
+    }
     if (name == "local-rewrites") checkLocalRewrites(graph, schedule);
     if (name == "local-coverage") checkLocalCoverage(design, graph, schedule);
     const bool sharedGuards = name == "shared-write-guards" || name == "shared-write-guards-split";
@@ -1897,7 +1995,8 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
     const std::size_t steps = stateChange ? 2 * stateWriteCases.size() : memoryChange ? 2 * memoryWriteCases.size() :
                               publishMasks ? publishMaskCases.size() : wordDispatch ? wordDispatchCases.size() :
                               registerChain ? registerChainCases.size() : eventChain ? eventChainCases.size() :
-                              sharedGuards ? sharedGuardCases.size() : 32;
+                              sharedGuards ? sharedGuardCases.size() : partialFlatArrayRead ? 2 * partialFlatArrayReadCases.size() :
+                              signedIndexRead ? arrayReadLanes.size() : innerArrayBounds ? innerArrayBoundsCases.size() : 32;
     const auto computeExecutions = [&] {
         std::size_t count = 0;
         for (const auto node : schedule.compute) count += oracle.executions(node);
@@ -1932,13 +2031,21 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
             const auto& row = sharedGuardCases[step];
             directedInputs = {{"clk", row.clock}, {"en", row.enable}, {"other_en", row.otherEnable},
                               {"data", row.data}, {"mask", row.mask}};
+        } else if (partialFlatArrayRead) {
+            const auto row = partialFlatArrayReadCases[step / 2].row;
+            directedInputs = {{"clk", step % 2}, {"row", row}, {"projection_row", row}};
+        } else if (signedIndexRead) {
+            directedInputs = {{"index", step}, {"values", 0xd4c3b2a1}};
+        } else if (innerArrayBounds) {
+            const auto& row = innerArrayBoundsCases[step];
+            directedInputs = {{"row", row.row}, {"column", row.column}, {"values", 0xd4c3b2a1}};
         }
         Inputs stimulus;
         inputs << step;
         const auto sample = [&](const std::string& port, ValueId value) {
             const auto width = graph.valueWidth(value);
             uint64_t sample = 0;
-            if (directedRounds || sharedGuards) {
+            if (!directedInputs.empty()) {
                 sample = directedInputs.at(port);
             } else if (name == "exchange") {
                 sample = port == "clk" ? step % 2 : 1;
@@ -2224,6 +2331,21 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
             const auto data = step % 2 ? row.after : row.before;
             require(exactlyEqual(slang::SVInt::fromString(result.outputs.at("y")), slang::SVInt(8, data, false)),
                     "Unexpected memory element after ordered writes");
+        }
+        const auto expectRead = [&](const std::string& port, std::string_view bits) {
+            require(bitsHex(result.outputs.at(port)) == bits,
+                    std::string(name) + " has unexpected " + port + " at step " + std::to_string(step));
+        };
+        if (partialFlatArrayRead) {
+            const auto& row = partialFlatArrayReadCases[step / 2];
+            expectRead("packed_row", row.packed);
+            expectRead("cross_lane", step % 2 ? row.crossLane :
+                       step ? partialFlatArrayReadCases[step / 2 - 1].crossLane : "0");
+        } else if (signedIndexRead) {
+            expectRead("state_value", step < 2 ? arrayReadLanes[step] : "0");
+            expectRead("array_value", arrayReadLanes[step]);
+        } else if (innerArrayBounds) {
+            expectRead("array_value", innerArrayBoundsCases[step].expected);
         }
         for (const auto& [port, bits] : result.outputs) expected << "@output " << port << '=' << bitsHex(bits) << '\n';
         expected << "@state\n";

@@ -427,15 +427,20 @@ struct ReadIndex {
     std::string expression;
     int64_t constant;
     bool inBounds;
+    int32_t signedWidth;
 };
 
 void appendReadIndexes(const Graph& graph, OperationId op, std::span<const std::string> indexes,
                        std::vector<ReadIndex>& result) {
     const auto constants = readAttribute<std::vector<int64_t>>(graph, op, stage1::readConstantIndicesAttr);
     const auto bounds = readAttribute<std::vector<int64_t>>(graph, op, stage1::readInBoundsAttr);
+    const auto operands = graph.opOperands(op);
+    const bool stateRead = graph.opKind(op) == grh::op::registerReadArrayPort;
     for (std::size_t i = 0; i < indexes.size(); ++i) {
+        const auto signedWidth = stateRead && graph.valueSigned(operands[i])
+            ? graph.valueWidth(operands[i]) : 0;
         result.push_back({indexes[i], constants && i < constants->size() ? (*constants)[i] : -1,
-                          bounds && i < bounds->size() && (*bounds)[i] == 1});
+                          bounds && i < bounds->size() && (*bounds)[i] == 1, signedWidth});
     }
 }
 
@@ -447,9 +452,13 @@ Address readAddress(std::span<const int64_t> shape, std::span<const ReadIndex> i
     int64_t cells = 1;
     for (const auto size : shape) cells *= size;
     for (std::size_t axis = 0; axis < indexes.size(); ++axis) {
-        const auto limit = shape[axis];
+        const auto extent = shape[axis];
         const auto& index = indexes[axis];
-        cells /= limit;
+        // Private storage holds unsigned bits. The sign bit is the lowest
+        // stored value of a negative index.
+        const auto limit = index.signedWidth > 0 && index.signedWidth <= 63
+            ? std::min(extent, int64_t{1} << (index.signedWidth - 1)) : extent;
+        cells /= extent;
         if (index.constant >= 0 && index.constant < limit) {
             offset += static_cast<uint64_t>(index.constant) * cells;
             continue;
@@ -1006,7 +1015,23 @@ std::string Lowering::pure(OperationId op, ValueId result, const LocalMember* lo
         const auto& state = states_.at(stage2::stateDeclaration(graph_, op));
         if (state.type.shape.empty()) return publishResult(state.member);
         if (args.empty()) return publishResult(state.member);
-        return arrayRead(result, type, indexed(0, state.type.shape), state.member,
+        const auto access = indexed(0, state.type.shape);
+        const auto leaf = state.type.leafWidth();
+        if (type.kind == ValueType::Logic && type.shape.empty() && type.width > leaf) {
+            if (inlineProjection(state.type, type, 0, type.width)) {
+                if (readStats_) ++readStats_->nativePack;
+                auto bits = projectNative(leaf, type, 0, 0, type.width,
+                    [&](int64_t lane) { return cellAt(state.member, access.offset, lane); });
+                return publishResult(readOrZero(access, std::move(bits), type));
+            }
+            const auto copy = "f54_runtime::copyBits(packed, " + number(type.width) + ", 0, " +
+                state.member + ", " + number(leaf) + ", (" + access.offset + ") * " +
+                number(leaf) + ", " + number(type.width) + ");\n";
+            return "{\n" + privateType(type) + " packed{};\n" +
+                   (access.valid.empty() ? copy : guarded(access.valid, copy)) +
+                   publishResult("packed") + "}\n";
+        }
+        return arrayRead(result, type, access, state.member,
                          local ? local->expressionWidth : -1);
     }
     default: throw std::invalid_argument("Unsupported stage-three operation " + std::string(toString(kind)));

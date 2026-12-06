@@ -333,11 +333,15 @@ struct ReadIndex {
     bool inBounds = false;
 };
 
-ReadIndex readIndex(const Graph& graph, ValueId value, int64_t extent)
+ReadIndex readIndex(const Graph& graph, ValueId value, int64_t extent, bool stateRead)
 {
     if (!scalarIndex(graph, value) || extent <= 0) return {};
     const auto width = graph.valueWidth(value);
-    const auto limit = static_cast<uint64_t>(extent);
+    const auto unsignedLimit = static_cast<uint64_t>(extent);
+    // sliceArray uses unsigned bits. A state read also excludes negative indices.
+    const bool signedIndex = stateRead && graph.valueSigned(value);
+    const auto limit = signedIndex && width <= 64
+        ? std::min(unsignedLimit, uint64_t{1} << (width - 1)) : unsignedLimit;
     if (const auto constant = detail::boundedConstantIndex(graph, value)) {
         if (*constant < limit) return {static_cast<int64_t>(*constant), true};
         return {};
@@ -346,7 +350,6 @@ ReadIndex readIndex(const Graph& graph, ValueId value, int64_t extent)
     if (!graph.valueSigned(value) && indexMask(width) < limit) return {-1, true};
     unsigned budget = 128;
     const auto bits = indexBits(graph, value, 16, budget);
-    if (graph.valueSigned(value) && (bits.possibleOnes & (uint64_t{1} << (width - 1)))) return {};
     if (bits.possibleOnes >= limit) return {};
     return {bits.possibleOnes == bits.knownOnes ? static_cast<int64_t>(bits.knownOnes) : -1, true};
 }
@@ -740,8 +743,8 @@ bool collectArrayMux(const Graph& graph, OperationId operation, ArrayMuxPlan& pl
             const auto original = plan.indexes[axis];
             const auto index = indexes[axis];
             if (original == index) continue;
-            const auto first = readIndex(graph, original, plan.shape[axis]).constant;
-            const auto next = readIndex(graph, index, plan.shape[axis]).constant;
+            const auto first = readIndex(graph, original, plan.shape[axis], direct).constant;
+            const auto next = readIndex(graph, index, plan.shape[axis], direct).constant;
             if (first < 0 || next < 0 || !graph.sameValueType(original, index) || graph.valueSigned(index))
                 return false;
             if (first == next) continue;
@@ -845,9 +848,10 @@ bool annotateReadAccesses(Graph& graph, std::size_t threads, int64_t muxes)
     std::vector<Facts> facts(reads.size());
     parallelFor(reads.size(), threads, [&](std::size_t i) {
         const auto axes = readAxes(graph, reads[i]);
+        const bool stateRead = graph.opKind(reads[i]) == op::registerReadArrayPort;
         auto& row = facts[i];
         for (std::size_t axis = 0; axis < axes.indexes.size(); ++axis) {
-            const auto known = readIndex(graph, axes.indexes[axis], axes.extent(axis));
+            const auto known = readIndex(graph, axes.indexes[axis], axes.extent(axis), stateRead);
             row.indexes.push_back(known.constant);
             row.inBounds.push_back(known.inBounds);
         }
@@ -1269,8 +1273,9 @@ std::string verifyReadAccess(const Graph& graph, OperationId operation)
     const auto proved = inBounds->value().asIntList();
     if (indexes.size() != axes.indexes.size() || proved.size() != axes.indexes.size())
         return "array read proof rank differs from its index rank";
+    const bool stateRead = graph.opKind(operation) == op::registerReadArrayPort;
     for (std::size_t axis = 0; axis < indexes.size(); ++axis) {
-        const auto expected = readIndex(graph, axes.indexes[axis], axes.extent(axis));
+        const auto expected = readIndex(graph, axes.indexes[axis], axes.extent(axis), stateRead);
         if (indexes[axis] < -1 || proved[axis] < 0 || proved[axis] > 1 ||
             (indexes[axis] >= 0 && (!proved[axis] || indexes[axis] != expected.constant)) ||
             (proved[axis] && !expected.inBounds))

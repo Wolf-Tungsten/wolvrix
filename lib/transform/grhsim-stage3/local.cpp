@@ -377,6 +377,10 @@ void NodePlanner::planRowReads()
         const auto rowIndices = stateRead ? readOperands : readOperands.subspan(1);
         const auto array = stateRead ? ValueId{} : plan_.canonical(readOperands.front());
         const auto state = stateRead ? stage2::stateDeclaration(graph_, read) : OperationId{};
+        // A packed partial state read can span several physical lanes even though
+        // its result type is scalar. Budget projections using the source lanes.
+        const auto leaf = kind == op::registerReadArrayPort && type.shape.empty()
+            ? dialect::grh::stateLogicalType(graph_, state).leafWidth() : type.leafWidth();
         for (const auto& user : users) {
             const auto found = positions_.find(user.operation);
             if (found == positions_.end() || found->second <= index || user.operandIndex != 0 ||
@@ -403,8 +407,8 @@ void NodePlanner::planRowReads()
             if (useKind == op::assign && (type.shape.empty() || useWidth != type.width))
                 break;
             if (useKind != op::sliceArray &&
-                (type.leafWidth() > nativeWidthLimit || useWidth > nativeWidthLimit ||
-                 (low % type.leafWidth() + useWidth + type.leafWidth() - 1) / type.leafWidth() > inlineReadLanes))
+                (leaf > nativeWidthLimit || useWidth > nativeWidthLimit ||
+                 (low % leaf + useWidth + leaf - 1) / leaf > inlineReadLanes))
                 break;
             LocalExpression expression{useKind};
             expression.state = state;

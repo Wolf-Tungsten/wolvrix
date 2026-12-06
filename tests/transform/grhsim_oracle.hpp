@@ -534,6 +534,7 @@ protected:
         if (!graph) throw std::runtime_error("Missing oracle fixed-point body: " + name);
         Oracle body(*graph, {}, nullptr, preserveUnknowns_, stagedDesign_, fixedPointLimit_);
         body.strictOperands_ = true;
+        body.checkArrayReadAxes_ = checkArrayReadAxes_;
         const auto inputs = graph->inputPorts();
         const auto operands = graph_.opOperands(op);
         for (std::size_t i = 0; i < inputs.size(); ++i) body.inputs_.at(inputs[i].value) = value(operands[i]);
@@ -730,9 +731,20 @@ protected:
         else if (kind == ::wolvrix::lib::dialect::grh::op::sliceStatic) result = a(0).slice(::wolvrix::lib::core::readAttribute<int64_t>(graph_, op, "sliceEnd").value(), ::wolvrix::lib::core::readAttribute<int64_t>(graph_, op, "sliceStart").value());
         else if (kind == ::wolvrix::lib::dialect::grh::op::sliceDynamic) result = a(0).lshr(a(1));
         else if (kind == ::wolvrix::lib::dialect::grh::op::sliceArray) {
-            uint64_t row = 0; const auto shape = graph_.valueShape(args[0]);
-            for (std::size_t i = 1; i < args.size(); ++i) row = row * shape[i - 1] + a(i).as<uint64_t>().value();
-            result = a(0).lshr(SVInt(row * graph_.valueWidth(id)));
+            uint64_t row = 0;
+            const auto shape = graph_.valueShape(args[0]);
+            bool valid = true;
+            for (std::size_t i = 1; i < args.size(); ++i) {
+                auto bits = a(i);
+                if (checkArrayReadAxes_) bits.setSigned(false);
+                const auto index = bits.as<uint64_t>();
+                if (checkArrayReadAxes_ && (!index || *index >= static_cast<uint64_t>(shape[i - 1]))) {
+                    valid = false;
+                    break;
+                }
+                row = row * shape[i - 1] + index.value();
+            }
+            result = valid ? a(0).lshr(SVInt(row * graph_.valueWidth(id))) : normalizedZero(id);
         } else throw std::runtime_error("Unsupported oracle op: " + std::string(::wolvrix::lib::core::toString(kind)));
         result = normalize(id, result); cache_.insert_or_assign(id, result); return result;
     }
@@ -797,6 +809,7 @@ protected:
     std::size_t fixedPointLimit_ = 256;
     DpiCallback dpiCallback_;
     bool strictOperands_ = false;
+    bool checkArrayReadAxes_ = false;
     ValueId eagerResult_{};
     ValueMap::node_type previousResult_;
     std::unordered_map<OperationId, ValueMap, ::wolvrix::lib::core::OperationIdHash> fixedPointValues_;

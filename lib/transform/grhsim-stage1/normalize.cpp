@@ -1093,6 +1093,32 @@ void expandIndexedRead(Graph& graph, FeedbackEdits& edits, OperationId operation
     sliceOperands.reserve(indices.size() + 1);
     sliceOperands.push_back(ValueId{});
     sliceOperands.insert(sliceOperands.end(), indices.begin(), indices.end());
+    for (std::size_t axis = 0; axis + 1 < sliceOperands.size(); ++axis) {
+        auto& index = sliceOperands[axis + 1];
+        const auto type = graph.valueLogicalType(index);
+        const auto width = static_cast<int32_t>(std::bit_width(static_cast<uint64_t>(state.shape[axis] - 1)) + 1);
+        if (type.isSigned && type.width < width) {
+            // The unsigned snapshot slice must reject negative state indices.
+            // Preserve their bits with enough sign extension to exceed the axis extent.
+            const auto signBit = static_cast<int64_t>(type.width - 1);
+            const auto sign = edits.value({ValueType::Logic, 1, false, type.domain, {}});
+            const auto slice = edits.operation(op::sliceStatic);
+            graph.addOperand(slice, index);
+            graph.addResult(slice, sign);
+            graph.setAttr(slice, "sliceStart", signBit);
+            graph.setAttr(slice, "sliceEnd", signBit);
+            graph.copyOpSrcLoc(slice, graph, operation);
+
+            const auto widened = edits.value({ValueType::Logic, width, false, type.domain, {}});
+            const auto concat = edits.operation(op::concat);
+            for (int32_t bit = type.width; bit < width; ++bit)
+                graph.addOperand(concat, sign);
+            graph.addOperand(concat, index);
+            graph.addResult(concat, widened);
+            graph.copyOpSrcLoc(concat, graph, operation);
+            index = widened;
+        }
+    }
     const auto snapshot = edits.value(snapshotType);
     const auto read = edits.operation(op::registerReadPort);
     graph.addResult(read, snapshot);

@@ -44,6 +44,7 @@ public:
           schedule_(schedule), activity_(schedule.nodes.size(), true), executionCounts_(schedule.nodes.size()),
           positions_(schedule.nodes.size(), staged::noNode), repeatPolicy_(repeatPolicy) {
         strictOperands_ = true;
+        checkArrayReadAxes_ = true;
         for (const auto& state : schedule_.states) states_.emplace(state.declaration, &state);
         for (const auto& boundary : schedule_.boundaries) {
             auto& readers = readers_[boundary.value];

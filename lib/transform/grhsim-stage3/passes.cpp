@@ -264,7 +264,9 @@ public:
                     plan->shape = buildShape(design(), graph, plan->schedule, options_.threads,
                                              options_.skeleton.maxFunctionOps, options_.skeleton.dynamicCounts,
                                              plan->local ? &*plan->local : nullptr,
-                                             options_.preciseRoundContinuation);
+                                             options_.preciseRoundContinuation,
+                                             options_.skeleton.activityWordRegisters,
+                                             options_.skeleton.elidePerfCounters);
                 }
                 return result;
             }
@@ -414,6 +416,16 @@ bool applyOption(Options& options, std::string_view key, std::string_view value)
         (options.step == Step::Shape || options.step == Step::Skeleton || options.step == Step::Emit)) {
         options.skeleton.dynamicCounts = value == "1";
         return value == "0" || value == "1";
+    }
+    if (options.step == Step::Shape || options.step == Step::Skeleton) {
+        bool* setting = nullptr;
+        if (key == "-activity-word-registers") setting = &options.skeleton.activityWordRegisters;
+        if (key == "-elide-perf-counters") setting = &options.skeleton.elidePerfCounters;
+        if (key == "-inline-limits" && options.step == Step::Skeleton) setting = &options.skeleton.inlineLimits;
+        if (setting) {
+            *setting = value == "1";
+            return value == "0" || value == "1";
+        }
     }
     if (options.step != Step::Skeleton)
         return false;

@@ -518,7 +518,8 @@ public:
                                    " |= change_mask & " + number(row.mask) + "ULL;\n";
                     } else {
                         updates += activity_.markComputeActive(row.word,
-                            "change_mask & " + number(row.mask) + "ULL", row.backward) + "\n";
+                            "change_mask & " + number(row.mask) + "ULL", row.backward,
+                            node_ / activityWordBits) + "\n";
                     }
                 }
             }
@@ -573,10 +574,13 @@ private:
                                   std::string_view name, bool monitor) const;
     std::string rearm() const {
         if (!eventGated_) return "";
-        if (!activity_.preciseRoundContinuation || activity_.observableEventPulses)
+        if (!activity_.activityWordRegisters &&
+            (!activity_.preciseRoundContinuation || activity_.observableEventPulses))
             return "setActive(" + number(node_) + ");\n";
         const auto self = std::uint64_t{1} << (node_ % activityWordBits);
-        return activity_.markComputeActive(node_ / activityWordBits, number(self) + "ULL", self) + "\n";
+        const auto backward = activity_.preciseRoundContinuation && !activity_.observableEventPulses ? self : 0;
+        const auto word = node_ / activityWordBits;
+        return activity_.markComputeActive(word, number(self) + "ULL", backward, word) + "\n";
     }
 
     const Graph& graph_;
@@ -1009,7 +1013,8 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     const bool repeated = coalescesPublication(statePublications_, state.index);
     const auto notify = std::string(activity_.dynamicCounts && changedWriter != stage2::noNode
         ? "f54_count_changed = true;\n" : "") +
-        (activity_.preciseRoundContinuation ? "" : "changed = true;\n") + "++perf_.touchedWriteCount;\n" +
+        (activity_.preciseRoundContinuation ? "" : "changed = true;\n") +
+        (activity_.perfCounters ? "++perf_.touchedWriteCount;\n" : "") +
         (repeated ? "f54_state_changed_" + number(state.index) + " = true;\n"
                   : activity_.stateChanged(state.index, changedWriter));
     std::string guard;
@@ -1033,7 +1038,7 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         return call + ")";
     };
     if (state.type.shape.empty()) {
-        const auto scalarNotify = "++perf_.touchedScalarStateCount;\n" + notify;
+        const auto scalarNotify = activity_.perfCounters ? "++perf_.touchedScalarStateCount;\n" + notify : notify;
         const auto replacement = masked
             ? "((" + state.member + " & ~" + maskValue + ") | (" + data + " & " + maskValue + "))"
             : data;
@@ -1967,11 +1972,14 @@ std::string gate(const Graph& graph, const Lowering& event, const stage2::Gate& 
 
 Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedule& schedule,
                  std::size_t threads, std::size_t maxFunctionOps, bool dynamicCounts,
-                 const LocalPlan* localPlan, bool preciseRoundContinuation) {
+                 const LocalPlan* localPlan, bool preciseRoundContinuation,
+                 bool activityWordRegisters, bool elidePerfCounters) {
     if (maxFunctionOps == 0) throw std::invalid_argument("F54 function operation limit must be positive");
     Shape shape;
     shape.activity = buildActivityPlan(graph, schedule, threads, preciseRoundContinuation);
     shape.activity.dynamicCounts = dynamicCounts;
+    shape.activity.activityWordRegisters = activityWordRegisters && !dynamicCounts;
+    shape.activity.perfCounters = !elidePerfCounters || dynamicCounts;
     const auto elements = ElementPlanner(graph).run();
     for (const auto& [value, width] : elements) {
         if (graph.opKind(graph.valueDef(value)) == grh::op::concat)
@@ -2299,6 +2307,7 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
     };
     shape.nodes.resize(nodeCount);
     shape.nodeDispatchStatements.resize(nodeCount);
+    shape.nodeUsesActivityTables.resize(nodeCount);
     shape.nodeGates.resize(nodeCount);
     shape.nodePrologues.resize(nodeCount);
     shape.nodeEpilogues.resize(nodeCount);
@@ -2356,6 +2365,7 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                                            elements, guards.deferred, rewrite, &omitted);
             ValueNames loads, conditions;
             const auto activitySlot = activitySlots[slot];
+            shape.nodeUsesActivityTables[slot] = !valuePublications.empty() || !statePublications.empty();
             const Lowering compute(graph, Phase::Compute, computeNames, computeNames, states,
                                    boundaries, shape.activity, activitySlot, !node.gate.empty(), &local,
                                    &elements, aggregated, &valuePublications, &statePublications,
@@ -2364,7 +2374,8 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                 const auto word = aggregated[i];
                 const auto mask = "f54_active_mask_" + number(activitySlot) + "_" + number(word);
                 shape.nodePrologues[slot] += "std::uint64_t " + mask + " = 0;\n";
-                shape.nodeEpilogues[slot] += shape.activity.markComputeActive(word, mask, backwardMasks[i]) + "\n";
+                shape.nodeEpilogues[slot] += shape.activity.markComputeActive(
+                    word, mask, backwardMasks[i], activitySlot / activityWordBits) + "\n";
             }
             // The dispatcher consumes activity only after this node returns.
             auto& prologue = shape.nodePrologues[slot];

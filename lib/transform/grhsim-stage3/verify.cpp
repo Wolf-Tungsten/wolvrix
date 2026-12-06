@@ -170,6 +170,7 @@ std::vector<std::string> verifyShape(const Graph& graph, const stage2::Schedule&
     std::vector<std::string> issues;
     if (shape.nodes.size() != schedule.nodes.size() || shape.nodeGates.size() != schedule.nodes.size() ||
         shape.nba.size() != schedule.states.size() || shape.nodeDispatchStatements.size() != schedule.nodes.size() ||
+        shape.nodeUsesActivityTables.size() != schedule.nodes.size() ||
         (local && local->nodes.size() != schedule.nodes.size())) {
         issues.emplace_back("Shape partition, gates or NBA table differ from the stage-two checkpoint");
         return issues;

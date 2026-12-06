@@ -70,7 +70,8 @@ std::string arrayCell(std::string member, std::span<const int64_t> shape, std::s
     return member;
 }
 
-void writeHarness(const Graph& graph, const std::filesystem::path& directory, bool observeRounds, bool observeCompute) {
+void writeHarness(const Graph& graph, const std::filesystem::path& directory, bool observeRounds,
+                  bool observeCompute, bool observeWrites, bool expectCountersDisabled) {
     const auto model = identifier(graph.symbol());
     std::ofstream out(directory / "driver.cpp");
     out << "#include \"grhsim_" << model << ".hpp\"\n"
@@ -120,10 +121,21 @@ void writeHarness(const Graph& graph, const std::filesystem::path& directory, bo
     if (observeRounds) out << "        const auto before = sim.perf_counters();\n";
     out << "        try { sim.eval(); } catch (const std::exception& error) {\n"
         << "            std::printf(\"@error %s\\n\", error.what()); return 0;\n        }\n";
+    if (expectCountersDisabled)
+        out << "        const auto perf = sim.perf_counters();\n"
+            << "        if (perf.evalCount || perf.round1Count || perf.round2Count || perf.totalRoundCount ||\n"
+            << "            perf.computeBatchExecCount || perf.commitBatchExecCount || perf.touchedScalarStateCount ||\n"
+            << "            perf.touchedWriteCount || perf.commitEnableWordSkips || perf.commitShadowExecCount) {\n"
+            << "            std::fputs(\"Default build changed a performance counter\\n\", stderr);\n"
+            << "            return 3;\n        }\n";
     if (observeRounds)
         out << "        std::printf(\"@rounds %llu\\n\", static_cast<unsigned long long>(sim.perf_counters().totalRoundCount - before.totalRoundCount));\n";
     if (observeCompute)
         out << "        std::printf(\"@compute %llu\\n\", static_cast<unsigned long long>(sim.perf_counters().computeBatchExecCount - before.computeBatchExecCount));\n";
+    if (observeWrites)
+        out << "        const auto after = sim.perf_counters();\n"
+            << "        std::printf(\"@writes %llu %llu\\n\", static_cast<unsigned long long>(after.touchedScalarStateCount - before.touchedScalarStateCount),\n"
+            << "                    static_cast<unsigned long long>(after.touchedWriteCount - before.touchedWriteCount));\n";
     auto writeOutput = [&](std::string member, std::string observed, ValueId value) {
         const auto type = graph.valueLogicalType(value);
         require(type.kind == ValueType::Logic, "Unsupported output in reference harness");
@@ -1424,16 +1436,16 @@ constexpr std::array<PublishMaskCase, 12> publishMaskCases{{
 
 struct WordDispatchCase {
     unsigned clock, data;
-    std::size_t stateChangeRounds, publicationRounds, executions;
+    std::size_t stateChangeRounds, publicationRounds, executions, writes;
 };
 
 constexpr std::array<WordDispatchCase, 6> wordDispatchCases{{
-    {0, 0x00, 1, 1, dispatchWordNodes - 1},
-    {1, 0x00, 1, 1, 1},
-    {1, 0x00, 1, 1, 0},  // The activity word is empty after initialization.
-    {1, 0x5a, 1, 1, dispatchWordNodes - 3},  // One changed input traverses the chain in this round.
-    {0, 0x5a, 1, 1, 0},
-    {1, 0x5a, 3, 2, dispatchWordNodes},  // The backward wakeup propagates to the mirror in the second round.
+    {0, 0x00, 1, 1, dispatchWordNodes - 1, 0},  // Many bits are active at entry.
+    {1, 0x00, 1, 1, 1, 0},
+    {1, 0x00, 1, 1, 0, 0},  // The activity word is empty after initialization.
+    {1, 0x5a, 1, 1, dispatchWordNodes - 3, 0},  // One changed input traverses the chain in this round.
+    {0, 0x5a, 1, 1, 0, 0},
+    {1, 0xc3, 3, 2, 2 * dispatchWordNodes - 3, 2},  // The writer sees the new data on the same rising edge.
 }};
 
 struct RoundChainCase {
@@ -1581,7 +1593,7 @@ void checkLocalCoverage(const Design& design, const Graph& graph, const stage2::
 }
 
 void writeReference(const std::filesystem::path& checkpoint, const std::filesystem::path& output,
-                    std::string_view name, bool preciseRounds) {
+                    std::string_view name, bool preciseRounds, bool observeNodeCounters) {
     const auto design = LoadJson().loadFile(checkpoint);
     require(design.topGraphs().size() == 1, "Expected one top graph");
     const auto& graph = *design.findGraph(design.topGraphs().front());
@@ -1778,7 +1790,8 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
     const bool fixedPoint = name == "fixed-point";
     const bool directedRounds = stateChange || memoryChange || wordDispatch || registerChain || eventChain;
     const bool observeRounds = directedRounds || fixedPoint;
-    const bool observeCompute = wordDispatch || registerChain || eventChain || fixedPoint;
+    const bool observeCompute = observeNodeCounters && (wordDispatch || registerChain || eventChain || fixedPoint);
+    const bool observeWrites = observeNodeCounters && wordDispatch;
     const auto probes = clocksAndSd || memory ? std::vector<std::string>{} : stateNames(graph);
     using RepeatPolicy = ScheduleInterpreter::RepeatPolicy;
     const auto primaryPolicy = preciseRounds ? RepeatPolicy::Publications : RepeatPolicy::StateChanges;
@@ -1818,7 +1831,9 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
             return graph.opKind(operation) == wolvrix::lib::transform::stage1::fixedPoint;
         }), "Expected a fixed-point unit in the directed fixture");
     }
-    if (!clocksAndSd && !memory) writeHarness(graph, output, observeRounds, observeCompute);
+    if (!clocksAndSd && !memory)
+        writeHarness(graph, output, observeRounds && observeNodeCounters, observeCompute, observeWrites,
+                     !observeNodeCounters);
     std::ofstream inputs(output / "inputs.txt");
     std::ofstream expected(output / "expected.txt", std::ios::binary);
     uint64_t random = 417;
@@ -1980,7 +1995,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         inputs << '\n';
         expected << "@eval " << step << '\n';
         const auto before = publishMasks ? oracle.executions(publicationNode) : 0;
-        const auto computeBefore = observeCompute ? computeExecutions() : 0;
+        const auto computeBefore = observeCompute || wordDispatch ? computeExecutions() : 0;
         grhsim_test::Observation result;
         try {
             result = oracle.eval(stimulus);
@@ -2107,7 +2122,14 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
             require(bitsHex(result.outputs.at("feedback")) == feedback && bitsHex(result.outputs.at("q_feedback")) == feedback,
                     "Self-dependent latch or same-posedge register sample differs from expected value");
         }
-        expected << effectsText(graph, result.effects);
+        const auto effects = effectsText(graph, result.effects);
+        if (name == "activity-words" && (step == 2 || step == 6)) {
+            // Between these rising edges the DPI enable and argument stay constant.
+            // The second call depends on the first call reactivating its own slot.
+            require(effects.find("DPI foreign 60\n") != std::string::npos,
+                    "Event-gated DPI call did not rearm itself");
+        }
+        expected << effects;
         if (wordDispatch) {
             const auto& row = wordDispatchCases[step];
             const auto rounds = preciseRounds ? row.publicationRounds : row.stateChangeRounds;
@@ -2116,13 +2138,17 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
                     "Unexpected rounds or Compute executions in word-dispatch step " + std::to_string(step));
             if (step + 1 == wordDispatchCases.size()) {
                 require(bitsHex(result.rounds[0].at("mirror")) == "0" &&
-                        bitsHex(result.rounds[0].at("q")) == "5a" &&
-                        bitsHex(result.rounds[1].at("mirror")) == "5a",
+                        bitsHex(result.rounds[0].at("q")) == "c3" &&
+                        bitsHex(result.rounds[1].at("mirror")) == "c3",
                         "Backward activity did not update the mirror in the following round");
             }
         }
-        if (observeRounds) expected << "@rounds " << result.rounds.size() << '\n';
+        if (observeRounds && observeNodeCounters) expected << "@rounds " << result.rounds.size() << '\n';
         if (observeCompute) expected << "@compute " << computeExecutions() - computeBefore << '\n';
+        if (observeWrites) {
+            const auto writes = wordDispatchCases[step].writes;
+            expected << "@writes " << writes << ' ' << writes << '\n';
+        }
         if (stateChange && step % 2) {
             const auto& row = stateWriteCases[step / 2];
             auto expectedArray = slang::SVInt(130, row.low, false);
@@ -2143,6 +2169,12 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         for (const auto& [state, bits] : result.states) expected << state << '=' << bitsHex(bits) << '\n';
         expected << "@end\n";
     }
+    if (observeWrites) {
+        std::ofstream executions(output / "node-executions.txt");
+        for (std::size_t node = 0; node < schedule.nodes.size(); ++node)
+            executions << oracle.executions(node) << '\n';
+        require(static_cast<bool>(executions), "Could not write expected per-node execution counts");
+    }
 }
 
 } // namespace
@@ -2150,13 +2182,15 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
 int main(int argc, char** argv) {
     try {
         if (argc == 3 && std::string_view(argv[1]) == "fixtures") writeFixtures(argv[2]);
-        else if ((argc == 5 || argc == 6) && std::string_view(argv[1]) == "compare") {
-            const std::string_view continuation = argc == 6 ? argv[5] : "legacy";
+        else if (argc >= 5 && argc <= 7 && std::string_view(argv[1]) == "compare") {
+            const std::string_view continuation = argc >= 6 ? argv[5] : "legacy";
             require(continuation == "legacy" || continuation == "precise", "Unknown round continuation");
-            writeReference(argv[2], argv[3], argv[4], continuation == "precise");
+            const std::string_view counters = argc == 7 ? argv[6] : "counters";
+            require(counters == "counters" || counters == "no-counters", "Unknown counter observation mode");
+            writeReference(argv[2], argv[3], argv[4], continuation == "precise", counters == "counters");
         } else {
             throw std::invalid_argument("Usage: grhsim-stage3-reference fixtures DIR | "
-                                        "compare CHECKPOINT OUTPUT CASE [legacy|precise]");
+                                        "compare CHECKPOINT OUTPUT CASE [legacy|precise] [counters|no-counters]");
         }
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

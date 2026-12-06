@@ -14,6 +14,9 @@ struct SkeletonOptions {
     std::size_t maxFixedPointRounds = 256;
     bool dynamicCounts = false;
     ComputeDispatch dispatch = ComputeDispatch::Switch;
+    bool inlineLimits = defaultInlineLimits;
+    bool activityWordRegisters = defaultActivityWordRegisters;
+    bool elidePerfCounters = defaultElidePerfCounters;
 };
 
 struct ModelFunction {

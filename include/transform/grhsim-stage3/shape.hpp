@@ -10,6 +10,9 @@ namespace wolvrix::lib::transform::stage3 {
 
 inline constexpr std::size_t activityWordBits = 64;
 inline constexpr std::size_t inlineActivityWords = 8;
+inline constexpr bool defaultInlineLimits = false;
+inline constexpr bool defaultActivityWordRegisters = false;
+inline constexpr bool defaultElidePerfCounters = false;
 
 struct PublicationStats {
     std::size_t forwardSites = 0; // Sites with both directions count in both.
@@ -57,10 +60,12 @@ struct ActivityPlan {
     bool preciseRoundContinuation = false;
     bool observableEventPulses = false;
     bool dynamicCounts = false;
+    bool activityWordRegisters = defaultActivityWordRegisters;
+    bool perfCounters = !defaultElidePerfCounters;
 
     std::string markActive(std::string_view word, std::string_view mask) const;
     std::string markComputeActive(std::size_t word, std::string_view mask,
-                                  std::uint64_t backward) const;
+                                  std::uint64_t backward, std::size_t publisherWord) const;
     std::string valueChanged(std::size_t boundary) const;
     std::string valueTableChanged(std::size_t row) const;
     std::span<const WordMask> valueMasks(std::size_t boundary) const;
@@ -112,6 +117,7 @@ struct Shape {
     std::vector<Statement> dumpState;
     std::vector<std::vector<Statement>> nodes; // Indexed by stage2 node ID.
     std::vector<std::size_t> nodeDispatchStatements; // Statement count before local rewrites.
+    std::vector<std::uint8_t> nodeUsesActivityTables;
     std::vector<std::string> nodePrologues; // Per-node activity-mask declarations.
     std::vector<std::string> nodeEpilogues; // Per-node coalesced activity updates.
     std::vector<std::vector<Statement>> nba; // Indexed by stage2 state ID.
@@ -126,7 +132,9 @@ struct Shape {
 Shape buildShape(const core::Design& design, const core::Graph& graph,
                  const stage2::Schedule& schedule, std::size_t threads,
                  std::size_t maxFunctionOps = 64, bool dynamicCounts = false,
-                 const LocalPlan* local = nullptr, bool preciseRoundContinuation = false);
+                 const LocalPlan* local = nullptr, bool preciseRoundContinuation = false,
+                 bool activityWordRegisters = defaultActivityWordRegisters,
+                 bool elidePerfCounters = defaultElidePerfCounters);
 
 } // namespace wolvrix::lib::transform::stage3
 

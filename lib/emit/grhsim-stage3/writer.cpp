@@ -10,8 +10,7 @@
 #include <array>
 #include <fstream>
 #include <iterator>
-#include <map>
-#include <sstream>
+#include <limits>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -130,53 +129,143 @@ CppPurpose linePurpose(std::string_view text, std::string_view function, core::O
     return CppPurpose::Other;
 }
 
-struct ProvenanceLocation {
-    std::string_view cppFile;
-    std::size_t cppLine;
-    std::size_t baselineLine;
-    std::string_view function;
+using ProvenanceId = std::uint32_t;
+
+ProvenanceId provenanceId(std::size_t value)
+{
+    if (value > std::numeric_limits<ProvenanceId>::max())
+        throw std::overflow_error("F54 provenance ID exceeds 32 bits");
+    return static_cast<ProvenanceId>(value);
+}
+
+void writeSite(std::ostream& out, ProvenanceId line, ProvenanceId cppLine, ProvenanceId node)
+{
+    // Explicit little-endian uint32 fields, independent of host byte order.
+    const std::array fields{line, cppLine, node};
+    std::array<unsigned char, 12> record{};
+    for (std::size_t field = 0; field < fields.size(); ++field)
+        for (std::size_t byte = 0; byte < 4; ++byte)
+            record[field * 4 + byte] = static_cast<unsigned char>(fields[field] >> (byte * 8));
+    out.write(reinterpret_cast<const char*>(record.data()), record.size());
+}
+
+template<class T>
+void hashField(std::size_t& hash, const T& field)
+{
+    hash ^= std::hash<T>{}(field) + 0x9e3779b9U + (hash << 6) + (hash >> 2);
+}
+
+struct SourceHash {
+    std::size_t operator()(const FirrtlSource& source) const
+    {
+        std::size_t hash = source.line;
+        hashField(hash, source.file);
+        hashField(hash, source.module);
+        hashField(hash, source.instance);
+        hashField(hash, source.scala);
+        return hash;
+    }
 };
+
+struct SourceSet {
+    std::vector<ProvenanceId> sources; // Ordered, primary first.
+    std::uint64_t truncated = 0;
+    bool operator==(const SourceSet&) const = default;
+};
+
+struct SetHash {
+    std::size_t operator()(const SourceSet& set) const
+    {
+        std::size_t hash = set.truncated;
+        for (const auto source : set.sources) hashField(hash, source);
+        return hash;
+    }
+};
+
+template<class Key, class Hash>
+class Dictionary {
+public:
+    ProvenanceId intern(Key key)
+    {
+        const auto id = provenanceId(entries_.size() + 1);
+        const auto [entry, inserted] = index_.try_emplace(std::move(key), id);
+        if (inserted) entries_.push_back(&entry->first);
+        return entry->second;
+    }
+
+    const auto& entries() const { return entries_; }
+
+private:
+    std::unordered_map<Key, ProvenanceId, Hash> index_;
+    std::vector<const Key*> entries_;
+};
+
+struct LineKey {
+    ProvenanceId set;
+    ProvenanceId dispatchNode;
+    CppPurpose purpose;
+    bool synthetic;
+    bool operator==(const LineKey&) const = default;
+};
+
+struct LineHash {
+    std::size_t operator()(const LineKey& line) const
+    {
+        std::size_t hash = line.set;
+        hashField(hash, line.dispatchNode);
+        hashField(hash, line.purpose);
+        hashField(hash, line.synthetic);
+        return hash;
+    }
+};
+
+struct LineEntry {
+    LineKey key;
+    ProvenanceId cppLine;
+    ProvenanceId node; // Node + 1, or zero when absent.
+};
+
+struct UnitProvenance {
+    ProvenanceId firstLine = 0;
+    Dictionary<FirrtlSource, SourceHash> sources;
+    Dictionary<SourceSet, SetHash> sets;
+    std::vector<LineEntry> lines;
+};
+
+ProvenanceId nodeId(stage2::NodeId node)
+{
+    return node == stage2::noNode ? 0 : provenanceId(node + 1);
+}
 
 class ProvenanceWriter {
 public:
-    ProvenanceWriter(const Skeleton& model, std::ostream& sources, std::ostream& sites, std::ostream& dispatch)
-        : graph_(*model.provenanceGraph), nodes_(model.nodeProvenance), sources_(sources), sites_(sites),
-          dispatch_(dispatch)
+    ProvenanceWriter(const Skeleton& model, UnitProvenance& unit)
+        : graph_(*model.provenanceGraph), nodes_(model.nodeProvenance), unit_(unit)
     {
         for (const auto& entry : graph_.owner().graphs())
             graphs_.emplace(entry.second->id().index, entry.second.get());
-        sources_ << "line\tmodule\tinstance\tfir_file\tfir_line\tscala\tpurpose\tsynthetic\t"
-                    "sources\ttruncated\tcpp_file\tcpp_line\tnode\n";
-        sites_ << "line\tcpp_file\tcpp_line\tbaseline_line\tfunction\tnode\tsources\ttruncated\n";
-        dispatch_ << "function\tslot\tnode\tline\tsources\n";
     }
 
-    void mark(std::ostream& out, CppPurpose purpose, const CppOrigin* origin,
-              const ProvenanceLocation& location)
+    ProvenanceId mark(std::ostream& out, CppPurpose purpose, const CppOrigin* origin,
+                      std::size_t cppLine)
     {
-        const auto& provenance = lookup(origin);
-        const bool synthetic = !origin || origin->synthetic || provenance.synthetic;
-        const auto node = origin ? origin->node : stage2::noNode;
-        const auto id = lineId(purpose, provenance, synthetic, location, node);
+        const auto attribution = lookup(origin);
+        const auto node = origin ? nodeId(origin->node) : 0;
+        const auto physicalLine = provenanceId(cppLine);
+        const auto id = lineId(purpose, attribution, node, physicalLine);
         out << "#line " << id << " \"" << provenanceFile << "\"\n";
-        sites_ << id << '\t' << location.cppFile << '\t' << location.cppLine << '\t'
-               << location.baselineLine << '\t' << location.function << '\t';
-        if (node != stage2::noNode) sites_ << node;
-        sites_ << '\t';
-        writeContributors(sites_, provenance);
-        sites_ << '\t' << provenance.truncated << '\n';
+        writeSite(*sites, id, physicalLine, node);
+        return id;
     }
 
-    void writeDispatch(std::span<const stage2::NodeId> computeSlots)
+    void writeDispatch(std::ostream& out, std::span<const stage2::NodeId> computeSlots)
     {
+        out << "function\tnode\tline\n";
         for (std::size_t position = 0; position < computeSlots.size(); ++position) {
             const auto node = computeSlots[position];
-            const auto name = "compute_word_" + std::to_string(position / activityWordBits);
-            const auto& provenance = nodes_[node];
-            const auto id = lineId(CppPurpose::Dispatch, provenance, true, {"", 0, 0, name}, node);
-            dispatch_ << name << '\t' << position % activityWordBits << '\t' << node << '\t' << id << '\t';
-            writeContributors(dispatch_, provenance);
-            dispatch_ << '\n';
+            const auto attribution = intern(nodes_[node], true);
+            const auto id = lineId(CppPurpose::Dispatch, attribution, nodeId(node), 0);
+            out << "compute_word_" << position / activityWordBits << '\t' << node << '\t' << id << '\n';
         }
     }
 
@@ -187,56 +276,26 @@ public:
     }
 
     void resetFunction() { cache_.clear(); }
-    std::size_t sourceCount() const { return lines_.size(); }
+
+    std::ostream* sites = nullptr;
+    std::ostream* functions = nullptr;
 
 private:
-    std::size_t lineId(CppPurpose purpose, const FirrtlProvenance& provenance, bool synthetic,
-                       const ProvenanceLocation& location, stage2::NodeId node)
-    {
-        // Shared generated code has no FIRRTL statement. Preserve its purpose
-        // without charging an arbitrary instance for a shared operation.
-        static const FirrtlSource shared{"", "[synthetic]", "", 0, ""};
-        const auto& source = provenance.sources.empty() ? shared : provenance.sources.front();
-        // Only multi-source records need extra strings as map keys. Single-source
-        // records already have the complete source key stored below.
-        std::string contributors;
-        if (provenance.sources.size() > 1) {
-            std::ostringstream encoded;
-            writeContributors(encoded, provenance);
-            contributors = std::move(encoded).str();
-        }
-        auto keyNode = stage2::noNode;
-        if (node != stage2::noNode && (purpose == CppPurpose::Dispatch || purpose == CppPurpose::Call))
-            keyNode = node;
-        auto key = std::tuple{std::string_view(source.module), std::string_view(source.instance),
-                              std::string_view(source.file), source.line, purpose, synthetic,
-                              std::string_view(contributors), provenance.truncated, keyNode};
-        const auto result = lines_.find(key);
-        return result != lines_.end() ? result->second :
-            assignId(key, provenance, source, purpose, synthetic, location, node);
-    }
-
-    struct Key {
-        std::string module, instance, file;
-        std::uint32_t line;
-        CppPurpose purpose;
+    struct Attribution {
+        ProvenanceId set;
         bool synthetic;
-        std::string contributors;
-        std::uint64_t truncated;
-        stage2::NodeId node;
+    };
 
-        auto tuple() const { return std::tie(module, instance, file, line, purpose, synthetic,
-                                             contributors, truncated, node); }
-    };
-    using KeyView = std::tuple<std::string_view, std::string_view, std::string_view,
-                               std::uint32_t, CppPurpose, bool, std::string_view,
-                               std::uint64_t, stage2::NodeId>;
-    struct KeyLess {
-        using is_transparent = void;
-        bool operator()(const Key& left, const Key& right) const { return left.tuple() < right.tuple(); }
-        bool operator()(const Key& left, const KeyView& right) const { return left.tuple() < right; }
-        bool operator()(const KeyView& left, const Key& right) const { return left < right.tuple(); }
-    };
+    ProvenanceId lineId(CppPurpose purpose, Attribution attribution, ProvenanceId node,
+                        ProvenanceId cppLine)
+    {
+        const auto keyNode = purpose == CppPurpose::Dispatch || purpose == CppPurpose::Call ? node : 0;
+        const LineKey key{attribution.set, keyNode, purpose, attribution.synthetic};
+        const auto id = provenanceId(unit_.firstLine + unit_.lines.size());
+        const auto [entry, inserted] = lines_.try_emplace(key, id);
+        if (inserted) unit_.lines.push_back({key, cppLine, node});
+        return entry->second;
+    }
 
     const core::Graph& owningGraph(core::GraphId id) const
     {
@@ -247,89 +306,51 @@ private:
         return *found->second;
     }
 
-    const FirrtlProvenance& lookup(const CppOrigin* origin)
+    Attribution intern(const FirrtlProvenance& value, bool synthetic)
     {
-        static const FirrtlProvenance shared;
-        if (!origin) return shared;
-        if (!origin->operation && !origin->servedValue)
-            return origin->node == stage2::noNode ? shared : nodes_[origin->node];
-        const auto [found, inserted] = cache_.try_emplace(origin);
-        if (inserted) {
-            auto& value = found->second;
-            if (origin->servedValue)
-                value = core::detail::firrtlValueProvenance(owningGraph(origin->servedValue.graph), origin->servedValue);
-            else
-                value = core::detail::firrtlProvenance(owningGraph(origin->operation.graph), origin->operation);
-            for (const auto operation : origin->additionalOperations) {
-                auto extra = core::detail::firrtlProvenance(owningGraph(operation.graph), operation);
-                value.truncated += extra.truncated;
-                value.sources.insert(value.sources.end(), std::make_move_iterator(extra.sources.begin()),
-                                     std::make_move_iterator(extra.sources.end()));
-            }
-            if (!origin->additionalOperations.empty()) {
-                // A table loop or a shared load serves all contributors
-                // still available in the IR. Each incoming operation already
-                // carries the truncation incurred by earlier passes.
-                const auto order = [](const FirrtlSource& source) {
-                    return std::tie(source.file, source.line, source.instance, source.module, source.scala);
-                };
-                std::ranges::sort(value.sources, {}, order);
-                auto duplicates = std::ranges::unique(value.sources);
-                value.sources.erase(duplicates.begin(), duplicates.end());
-            }
-        }
-        return found->second;
+        SourceSet set;
+        set.truncated = value.truncated;
+        set.sources.reserve(value.sources.size());
+        for (const auto& source : value.sources) set.sources.push_back(unit_.sources.intern(source));
+        return {unit_.sets.intern(std::move(set)), synthetic || value.synthetic};
     }
 
-    static void writeContributors(std::ostream& out, const FirrtlProvenance& provenance)
+    Attribution lookup(const CppOrigin* origin)
     {
-        bool first = true;
-        for (const auto& contributor : provenance.sources) {
-            if (!first) out << '|';
-            first = false;
-            writeField(out, contributor.module);
-            out << '@';
-            writeField(out, contributor.instance);
-            out << '@';
-            writeField(out, contributor.file);
-            out << '@' << contributor.line;
+        const auto [entry, inserted] = cache_.try_emplace(origin);
+        if (!inserted) return entry->second;
+        if (!origin || (!origin->operation && !origin->servedValue)) {
+            static const FirrtlProvenance shared;
+            const auto& value = !origin || origin->node == stage2::noNode ? shared : nodes_[origin->node];
+            return entry->second = intern(value, !origin || origin->synthetic);
         }
-    }
-
-    std::size_t assignId(const KeyView& key, const FirrtlProvenance& provenance, const FirrtlSource& source,
-                         CppPurpose purpose, bool synthetic, const ProvenanceLocation& location,
-                         std::size_t node)
-    {
-        const auto id = lines_.size() + 1;
-        const auto& [module, instance, file, line, use, generated, contributors, truncated, keyNode] = key;
-        lines_.emplace(Key{std::string(module), std::string(instance), std::string(file), line, use,
-                           generated, std::string(contributors), truncated, keyNode}, id);
-        sources_ << id << '\t';
-        writeField(sources_, source.module);
-        sources_ << '\t';
-        writeField(sources_, source.instance);
-        sources_ << '\t';
-        writeField(sources_, source.file);
-        sources_ << '\t' << source.line << '\t';
-        writeField(sources_, source.scala);
-        sources_ << '\t' << purposeName(purpose) << '\t' << synthetic << '\t';
-        writeContributors(sources_, provenance);
-        sources_ << '\t' << provenance.truncated << '\t' << location.cppFile << '\t' << location.cppLine << '\t';
-        if (node != stage2::noNode) sources_ << node;
-        sources_ << '\n';
-        return id;
+        auto value = origin->servedValue
+            ? core::detail::firrtlValueProvenance(owningGraph(origin->servedValue.graph), origin->servedValue)
+            : core::detail::firrtlProvenance(owningGraph(origin->operation.graph), origin->operation);
+        for (const auto operation : origin->additionalOperations) {
+            auto extra = core::detail::firrtlProvenance(owningGraph(operation.graph), operation);
+            value.truncated += extra.truncated;
+            value.sources.insert(value.sources.end(), std::make_move_iterator(extra.sources.begin()),
+                                 std::make_move_iterator(extra.sources.end()));
+        }
+        if (!origin->additionalOperations.empty()) {
+            const auto order = [](const FirrtlSource& source) {
+                return std::tie(source.file, source.line, source.instance, source.module, source.scala);
+            };
+            std::ranges::sort(value.sources, {}, order);
+            const auto duplicates = std::ranges::unique(value.sources);
+            value.sources.erase(duplicates.begin(), duplicates.end());
+        }
+        return entry->second = intern(value, origin->synthetic);
     }
 
     const core::Graph& graph_;
     std::span<const FirrtlProvenance> nodes_;
+    UnitProvenance& unit_;
     std::unordered_map<std::uint32_t, const core::Graph*> graphs_;
-    std::ostream& sources_;
-    std::ostream& sites_;
-    std::ostream& dispatch_;
-    std::map<Key, std::size_t, KeyLess> lines_;
-    std::unordered_map<const CppOrigin*, FirrtlProvenance> cache_;
+    std::unordered_map<LineKey, ProvenanceId, LineHash> lines_;
+    std::unordered_map<const CppOrigin*, Attribution> cache_;
 };
-
 void writeSignature(std::ostream& out, const ModelFunction& function, std::string_view prefix = {},
                     bool qualifiedResult = true)
 {
@@ -503,11 +524,10 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
 }
 
 void renderFunctions(std::ostream& out, const Skeleton& model, std::span<const ModelFunction> functions,
-                     std::string_view internal, std::string_view cppFile, ProvenanceWriter* provenance)
+                     std::string_view internal, ProvenanceWriter* provenance)
 {
     out << "#include \"" << internal << "\"\n";
     const auto prefix = model.className + "::Impl::";
-    std::size_t baselineLine = 2;
     std::size_t physicalLine = 2;
     for (const auto& function : functions) {
         out << '\n';
@@ -520,22 +540,20 @@ void renderFunctions(std::ostream& out, const Skeleton& model, std::span<const M
         }
 
         ++physicalLine;
-        ++baselineLine;
         provenance->resetFunction();
         const auto signatureOrigin = function.entryOrigin.get();
         const auto mark = [&](CppPurpose purpose, const CppOrigin* origin) {
             ++physicalLine;
-            provenance->mark(out, purpose, origin, {cppFile, physicalLine, baselineLine, function.name});
+            return provenance->mark(out, purpose, origin, physicalLine);
         };
-        mark(CppPurpose::Call, signatureOrigin);
+        const auto signature = mark(CppPurpose::Call, signatureOrigin);
+        *provenance->functions << function.name << '\t' << physicalLine << '\t' << signature << '\n';
         writeSignature(out, function, prefix);
         out << "\n";
         ++physicalLine;
-        ++baselineLine;
         mark(CppPurpose::Call, signatureOrigin);
         out << "{\n";
         ++physicalLine;
-        ++baselineLine;
         for (const auto& statement : function.statements) {
             auto code = std::string_view(statement.code);
             auto origin = statement.origin.get();
@@ -552,27 +570,15 @@ void renderFunctions(std::ostream& out, const Skeleton& model, std::span<const M
                 if (!line.empty()) {
                     const auto label = line.find("case ");
                     const auto call = line.find(": compute_node_");
-                    if (label != std::string_view::npos && call != std::string_view::npos &&
-                        line.ends_with("); break;")) {
-                        // The original dispatcher prints the label, call and
-                        // break together. Keep a distinct location for each.
-                        mark(CppPurpose::Dispatch, origin);
-                        out << "    " << line.substr(0, call + 1) << '\n';
-                        ++physicalLine;
-                        mark(CppPurpose::Call, origin);
-                        out << "            " << line.substr(call + 2, line.rfind(' ') - call - 2) << '\n';
-                        ++physicalLine;
-                        mark(CppPurpose::Dispatch, origin);
-                        out << "            break;";
-                    } else {
-                        mark(linePurpose(line, function.name, kind, origin && !origin->synthetic,
-                                         origin && origin->node != stage2::noNode), origin);
-                        out << "    " << line;
-                    }
+                    const bool dispatchCase = label != std::string_view::npos &&
+                        call != std::string_view::npos && line.ends_with("); break;");
+                    mark(dispatchCase ? CppPurpose::Dispatch :
+                         linePurpose(line, function.name, kind, origin && !origin->synthetic,
+                                     origin && origin->node != stage2::noNode), origin);
+                    out << "    " << line;
                 }
                 out << '\n';
                 ++physicalLine;
-                ++baselineLine;
                 if (newline == std::string_view::npos) break;
                 code.remove_prefix(newline + 1);
             }
@@ -580,7 +586,6 @@ void renderFunctions(std::ostream& out, const Skeleton& model, std::span<const M
         mark(CppPurpose::Call, signatureOrigin);
         out << "}\n";
         ++physicalLine;
-        ++baselineLine;
     }
 }
 
@@ -731,7 +736,7 @@ void renderManifest(std::ostream& out, const Skeleton& model, std::string_view a
     if (model.provenanceGraph) out
         << "  \"provenance_file\": \"" << provenanceFile << "\",\n"
         << "  \"provenance_map\": \"provenance.tsv\",\n"
-        << "  \"provenance_sites\": \"provenance-sites.tsv\",\n"
+        << "  \"provenance_sites\": \"provenance\",\n"
         << "  \"provenance_dispatch\": \"provenance-dispatch.tsv\",\n";
     out << "  \"cpp_lines\": " << lines << ",\n"
         << "  \"cpp_bytes\": " << bytes << ",\n"
@@ -739,7 +744,7 @@ void renderManifest(std::ostream& out, const Skeleton& model, std::string_view a
 }
 
 template<class Render>
-void writeFile(const std::filesystem::path& directory, File& file, Render&& render)
+void writeFile(const std::filesystem::path& directory, File& file, Render&& render, bool countLines = true)
 {
     const auto path = directory / file.path;
     auto temporary = path;
@@ -751,12 +756,71 @@ void writeFile(const std::filesystem::path& directory, File& file, Render&& rend
     if (!out || size < 0) throw std::runtime_error("Cannot write F54 model artifact " + path.string());
     file.bytes = static_cast<std::size_t>(size);
 
-    std::ifstream in(temporary, std::ios::binary);
-    char buffer[65536];
-    while (in.read(buffer, sizeof(buffer)) || in.gcount() != 0)
-        file.lines += static_cast<std::size_t>(std::count(buffer, buffer + in.gcount(), '\n'));
-    if (!in.eof()) throw std::runtime_error("Cannot count lines in F54 model artifact " + path.string());
+    if (countLines) {
+        std::ifstream in(temporary, std::ios::binary);
+        char buffer[65536];
+        while (in.read(buffer, sizeof(buffer)) || in.gcount() != 0)
+            file.lines += static_cast<std::size_t>(std::count(buffer, buffer + in.gcount(), '\n'));
+        if (!in.eof()) throw std::runtime_error("Cannot count lines in F54 model artifact " + path.string());
+    }
     std::filesystem::rename(temporary, path);
+}
+
+template<class Render>
+void writeProvenanceFile(const std::filesystem::path& directory, std::string name, Render&& render)
+{
+    File file{std::move(name)};
+    writeFile(directory, file, std::forward<Render>(render), false);
+}
+
+void writeDictionaries(const std::filesystem::path& directory, std::span<UnitProvenance> units)
+{
+    Dictionary<FirrtlSource, SourceHash> sources;
+    Dictionary<SourceSet, SetHash> sets;
+    // TU order, then first occurrence within the TU, defines dictionary IDs.
+    // Workers can assign virtual lines and write sites without shared interning.
+    for (auto& unit : units) {
+        std::vector<ProvenanceId> sourceIds{0};
+        for (const auto* source : unit.sources.entries()) sourceIds.push_back(sources.intern(*source));
+        unit.sources = {};
+        std::vector<ProvenanceId> setIds{0};
+        for (const auto* local : unit.sets.entries()) {
+            auto global = *local;
+            for (auto& source : global.sources) source = sourceIds[source];
+            setIds.push_back(sets.intern(std::move(global)));
+        }
+        unit.sets = {};
+        for (auto& line : unit.lines) line.key.set = setIds[line.key.set];
+    }
+    writeProvenanceFile(directory, "sources.tsv", [&](auto& out) {
+        out << "source\tmodule\tinstance\tfir_file\tfir_line\tscala\n";
+        ProvenanceId id = 0;
+        for (const auto* source : sources.entries()) {
+            out << ++id << '\t';
+            writeField(out, source->module);
+            out << '\t';
+            writeField(out, source->instance);
+            out << '\t';
+            writeField(out, source->file);
+            out << '\t' << source->line << '\t';
+            writeField(out, source->scala);
+            out << '\n';
+        }
+    });
+    writeProvenanceFile(directory, "sets.tsv", [&](auto& out) {
+        out << "set\ttruncated\tsources\n";
+        ProvenanceId id = 0;
+        for (const auto* set : sets.entries()) {
+            out << ++id << '\t' << set->truncated << '\t';
+            bool first = true;
+            for (const auto source : set->sources) {
+                if (!first) out << ',';
+                first = false;
+                out << source;
+            }
+            out << '\n';
+        }
+    });
 }
 
 } // namespace
@@ -791,7 +855,7 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
         if (i < functionBatches) {
             source.path = model.fileStem + "_tu" + std::to_string(i) + ".cpp";
             writeFile(output, source, [&](auto& out) {
-                renderFunctions(out, model, functionGroupsBySize[i], internal, source.path, provenance);
+                renderFunctions(out, model, functionGroupsBySize[i], internal, provenance);
             });
         } else if (i < functionBatches + tableBatches.size()) {
             const auto batch = i - functionBatches;
@@ -805,31 +869,72 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
             writeFile(output, source, [&](auto& out) { renderApi(out, model, internal); });
         }
     };
-    if (model.provenanceGraph) {
-        File table{"provenance.tsv"};
-        File sites{"provenance-sites.tsv"};
-        File dispatch{"provenance-dispatch.tsv"};
-        std::size_t rows = 0;
-        writeFile(output, table, [&](auto& mappings) {
-            writeFile(output, sites, [&](auto& locations) {
-                writeFile(output, dispatch, [&](auto& targets) {
-                    ProvenanceWriter writer(model, mappings, locations, targets);
-                    for (std::size_t i = 0; i < functionBatches; ++i)
-                        renderSource(i, &writer);
-                    writer.writeDispatch(model.computeProvenanceSlots);
-                    rows = writer.sourceCount();
+    if (!model.provenanceGraph) {
+        stage1::parallelFor(sources.size(), threads, [&](std::size_t i) { renderSource(i, nullptr); });
+    } else {
+        const auto directory = output / "provenance";
+        std::filesystem::create_directory(directory);
+        std::vector<UnitProvenance> units(functionBatches + 1);
+        std::size_t nextLine = 1;
+        for (std::size_t i = 0; i < functionBatches; ++i) {
+            units[i].firstLine = provenanceId(nextLine);
+            // Reserve disjoint ranges using the maximum number of marks.
+            // Clang accepts positive virtual line numbers up to INT32_MAX.
+            for (const auto& function : functionGroupsBySize[i]) {
+                nextLine += 3;
+                for (const auto& statement : function.statements)
+                    nextLine += 1 + std::ranges::count(statement.code, '\n');
+            }
+        }
+        units.back().firstLine = provenanceId(nextLine);
+        if (nextLine + model.computeProvenanceSlots.size() > std::numeric_limits<std::int32_t>::max())
+            throw std::overflow_error("F54 virtual source exceeds the C++ line number limit");
+        stage1::parallelFor(sources.size() + 1, threads, [&](std::size_t i) {
+            if (i == sources.size()) {
+                ProvenanceWriter writer(model, units.back());
+                writeProvenanceFile(output, "provenance-dispatch.tsv", [&](auto& out) {
+                    writer.writeDispatch(out, model.computeProvenanceSlots);
                 });
+            } else if (i < functionBatches) {
+                const auto stem = std::to_string(i);
+                ProvenanceWriter writer(model, units[i]);
+                writeProvenanceFile(directory, stem + ".sites.bin", [&](auto& sites) {
+                    writer.sites = &sites;
+                    writeProvenanceFile(directory, stem + ".functions.tsv", [&](auto& functions) {
+                        writer.functions = &functions;
+                        functions << "function\tcpp_line\tline\n";
+                        renderSource(i, &writer);
+                    });
+                });
+            } else {
+                renderSource(i, nullptr);
+            }
+        });
+        writeDictionaries(directory, units);
+        stage1::parallelFor(units.size(), threads, [&](std::size_t i) {
+            const auto& unit = units[i];
+            writeProvenanceFile(directory, std::to_string(i) + ".lines.tsv", [&](auto& out) {
+                out << "line\tset\tpurpose\tsynthetic\tnode\tcpp_line\n";
+                auto id = unit.firstLine;
+                for (const auto& line : unit.lines) {
+                    out << id++ << '\t' << line.key.set << '\t' << purposeName(line.key.purpose)
+                        << '\t' << line.key.synthetic << '\t';
+                    if (line.node) out << line.node - 1;
+                    out << '\t' << line.cppLine << '\n';
+                }
             });
         });
-        File virtualSource{std::string(provenanceFile)};
-        writeFile(output, virtualSource, [&](auto& out) {
-            for (std::size_t line = 1; line <= rows; ++line)
-                out << "; provenance.tsv row " << line << '\n';
+        writeProvenanceFile(directory, "units.tsv", [&](auto& out) {
+            out << "unit\tcpp_file\n";
+            for (std::size_t i = 0; i < functionBatches; ++i)
+                out << i << '\t' << sources[i].path << '\n';
+            out << functionBatches << '\t' << '\n';
+        });
+        writeProvenanceFile(output, "provenance.tsv", [](auto& out) { out << "schema\tf54-compact-v1\n"; });
+        writeProvenanceFile(output, std::string(provenanceFile), [](auto& out) {
+            out << "; Virtual line IDs resolve through provenance.tsv.\n";
         });
     }
-    const auto remaining = model.provenanceGraph ? functionBatches : 0;
-    stage1::parallelFor(sources.size() - remaining, threads,
-                        [&](std::size_t i) { renderSource(i + remaining, nullptr); });
 
     File makefile{"Makefile"};
     writeFile(output, makefile, [&](auto& out) { renderMakefile(out, archive, headers, sources); });

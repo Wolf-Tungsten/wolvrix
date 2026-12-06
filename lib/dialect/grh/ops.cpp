@@ -2,6 +2,7 @@
 
 #include "core/attributes.hpp"
 #include "core/detail/attribute_keys.hpp"
+#include "core/detail/firrtl_provenance.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/comb_array_update.hpp"
@@ -726,7 +727,7 @@ public:
         shape.insert(shape.begin(), static_cast<int64_t>(operands.size()));
         for (const auto attr : graph.opAttrRange(op)) {
             const auto name = attr.key();
-            if (name == "f54.source" || name == "f54.activity")
+            if (name == "f54.source" || name == "f54.activity" || detail::isFirrtlProvenanceKey(name))
                 continue;
             if (!name.starts_with("firrtl.node.") && name != "originModules" &&
                 name != "grhsim.partition" && name != "grhsim.sampleBoundary" && name != "grhsim.activity")

@@ -59,10 +59,15 @@ struct Fixture {
     void pass(std::string_view name, std::string_view threads = "-threads=4",
               std::string_view capacity = "-capacity=1", std::string_view fixedCost = "-fixed-cost=0")
     {
-        std::string error;
         const std::string_view arguments[] = {threads, capacity, fixedCost};
         const auto count = name == "grhsim-stage2-partition" ? 3u : 1u;
-        auto pass = transform::makePass(name, std::span(arguments, count), error);
+        runPass(name, std::span(arguments, count));
+    }
+
+    void runPass(std::string_view name, std::span<const std::string_view> arguments)
+    {
+        std::string error;
+        auto pass = transform::makePass(name, arguments, error);
         require(static_cast<bool>(pass), error);
         PassManager manager;
         manager.addPass(std::move(pass));
@@ -245,6 +250,136 @@ void testFixedWakeCost()
             "sources with low overlap must keep unconnected neighbors separate");
 }
 
+stage2::NodeId ownerOf(const stage2::Schedule& schedule, OperationId operation)
+{
+    for (stage2::NodeId node = 0; node < schedule.nodes.size(); ++node)
+        if (std::ranges::find(schedule.nodes[node].members, operation) != schedule.nodes[node].members.end())
+            return node;
+    throw std::runtime_error("Operation has no partition owner");
+}
+
+stage2::Schedule partition(Fixture& fixture, stage2::PartitionMode mode, std::size_t threads,
+                            bool unboundedSameSource = false, bool unboundedWrites = false)
+{
+    auto& graph = fixture.graph;
+    stage2::Schedule schedule;
+    schedule.unboundedSameSource = unboundedSameSource;
+    schedule.unboundedWrites = unboundedWrites;
+    schedule.partitionMode = mode;
+    schedule.boundaryCost = stage2::costPartitionBoundaryCost;
+    schedule.fixedCost = stage2::costPartitionFixedCost;
+    schedule.cones = stage2::classifyCones(graph, threads, true);
+    stage2::coarsenGraph(graph, schedule, threads);
+    stage2::partitionGraph(graph, schedule, threads);
+    stage2::orderGraph(graph, schedule, threads);
+    stage2::optimizeOrderedGraph(graph, schedule, threads);
+    const auto errors = stage2::verifySchedule(graph, schedule, threads);
+    require(errors.empty(), errors.empty() ? "" : errors.front());
+    return schedule;
+}
+
+void testUnlimitedSameSources()
+{
+    Fixture fixture;
+    auto value = fixture.input("in");
+    for (int i = 0; i < 137; ++i)
+        value = fixture.value(fixture.add(grh::op::bitNot, "op_" + std::to_string(i), {value}));
+    fixture.graph.bindOutputPort("out", value);
+    const auto unlimited = partition(fixture, stage2::PartitionMode::Equal, 4, true);
+    require(unlimited.nodes.size() == 1 && unlimited.nodes.front().members.size() == 137,
+            "same-source group must exceed the legacy capacity");
+    stage2::publishSchedule(fixture.graph, unlimited);
+    const auto reloaded = stage2::readSchedule(fixture.graph);
+    require(reloaded.capacity == 64 && reloaded.nodes.front().members == unlimited.nodes.front().members,
+            "unlimited capacity failed the checkpoint round trip");
+    const auto limited = partition(fixture, stage2::PartitionMode::Equal, 1, false, true);
+    require(limited.nodes.size() == 3 && std::ranges::all_of(limited.nodes, [](const auto& node) {
+        return node.members.size() <= 64;
+    }), "explicit hard capacity must continue splitting same-source groups");
+}
+
+void testIndependentWriteCapacity()
+{
+    Fixture fixture;
+    auto& graph = fixture.graph;
+    const auto enable = fixture.input("enable");
+    const auto data = fixture.input("data");
+    const auto edge = fixture.add(sim::op::edgeDetect, "edge", {fixture.input("clock")});
+    graph.setAttr(edge, "edge", std::string("posedge"));
+    graph.setAttr(edge, "prevInit", std::string("1'h0"));
+    graph.setAttr(edge, "sampleScope", std::string("event-round"));
+    graph.setAttr(edge, "historyUpdate", std::string("unconditional"));
+    for (int i = 0; i < 3; ++i) {
+        const auto name = "state_" + std::to_string(i);
+        const auto storage = fixture.add(grh::op::registerDecl, name, {}, false);
+        grh::setStateLogicalType(graph, storage, fixture.bit);
+        const auto write = fixture.add(sim::op::registerWritePort, name + "_write",
+                                       {fixture.value(edge), enable, data}, false);
+        graph.setAttr(write, "regSymbol", name);
+        graph.setAttr(write, "writerOrder", int64_t{0});
+        graph.setAttr(write, stage1::writeGroupAttr, int64_t{1});
+    }
+    const auto writeNodes = [&](std::string_view option) {
+        fixture.pass("grhsim-stage2-cones");
+        fixture.pass("grhsim-stage2-coarsen");
+        const std::string_view partitionOptions[] = {"-capacity=2", option};
+        fixture.runPass("grhsim-stage2-partition", partitionOptions);
+        fixture.pass("grhsim-stage2-order");
+        fixture.pass("grhsim-stage2-verify");
+        const auto schedule = stage2::readSchedule(graph);
+        return stage2::evaluateModel(graph, schedule, 1).writes;
+    };
+    require(writeNodes("-unbounded-same-source") == 2, "same-source option removed the write capacity");
+    require(writeNodes("-unbounded-writes") == 1, "unbounded writes did not survive checkpointing");
+}
+
+void testCostAbsorbsSmallNode()
+{
+    Fixture fixture;
+    const auto a = fixture.input("a");
+    const auto b = fixture.input("b");
+    const auto left = fixture.add(grh::op::bitNot, "left", {a});
+    const auto right = fixture.add(grh::op::bitOr, "right", {a, b});
+    fixture.graph.bindOutputPort("out_left", fixture.value(left));
+    fixture.graph.bindOutputPort("out_right", fixture.value(right));
+    const auto equal = partition(fixture, stage2::PartitionMode::Equal, 1);
+    const auto adjacent = partition(fixture, stage2::PartitionMode::Adjacent, 4);
+    require(ownerOf(equal, left) != ownerOf(equal, right), "different-source groups started merged");
+    require(ownerOf(adjacent, left) == ownerOf(adjacent, right),
+            "entering separately should cost more than running a small node on an extra wake");
+}
+
+void testGraphContraction()
+{
+    Fixture fixture;
+    std::vector<ValueId> inputs;
+    for (int i = 0; i < 8; ++i)
+        inputs.push_back(fixture.input("in_" + std::to_string(i)));
+    const auto sortedInput = [](ValueId value) {
+        stage2::WakeSources sources{};
+        stage2::addSource(sources, value.index, false);
+        return sources;
+    };
+    std::ranges::sort(inputs, {}, sortedInput);
+    const auto first = fixture.add(grh::op::bitNot, "first", {inputs[0]});
+    const auto unrelated = fixture.add(grh::op::bitNot, "unrelated", {inputs[1]});
+    const auto next = fixture.add(grh::op::bitOr, "next", {fixture.value(first), inputs.back()});
+    fixture.graph.bindOutputPort("first_out", fixture.value(first));
+    fixture.graph.bindOutputPort("unrelated_out", fixture.value(unrelated));
+    fixture.graph.bindOutputPort("next_out", fixture.value(next));
+    const auto adjacent = partition(fixture, stage2::PartitionMode::Adjacent, 1);
+    const auto serial = partition(fixture, stage2::PartitionMode::Graph, 1);
+    const auto parallel = partition(fixture, stage2::PartitionMode::Graph, 4);
+    require(ownerOf(adjacent, first) != ownerOf(adjacent, next), "adjacent mode crossed an independent node");
+    require(ownerOf(serial, first) == ownerOf(serial, next) &&
+            ownerOf(serial, first) != ownerOf(serial, unrelated), "graph mode missed a nonconsecutive dependency");
+    require(serial.compute == parallel.compute && serial.nodes.size() == parallel.nodes.size(),
+            "graph contraction order changed with thread count");
+    for (stage2::NodeId i = 0; i < serial.nodes.size(); ++i)
+        require(serial.nodes[i].members == parallel.nodes[i].members,
+                "graph contraction membership changed with thread count");
+}
+
 void testWriteGroupDependency()
 {
     Fixture f;
@@ -295,6 +430,10 @@ int main()
         testFixedPointCapacity();
         testWakeSources();
         testFixedWakeCost();
+        testUnlimitedSameSources();
+        testIndependentWriteCapacity();
+        testCostAbsorbsSmallNode();
+        testGraphContraction();
         testWriteGroupDependency();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

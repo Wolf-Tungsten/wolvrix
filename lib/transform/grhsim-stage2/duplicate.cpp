@@ -216,6 +216,7 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
     }
 
     auto& metrics = *schedule.duplicateMetrics;
+    const auto capacity = schedule.capacityLimit();
     const auto operations = graph.operations();
     const auto maxIndex = operations.empty() ? 0 :
         std::ranges::max(operations, {}, &OperationId::index).index;
@@ -239,7 +240,7 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
         const auto& source = schedule.nodes[producer];
         const auto size = source.members.size();
         if (source.kind != NodeKind::Combinational || !source.gate.empty() || source.decodeFamily ||
-            !size || size > options.maxMembers || size >= schedule.capacity ||
+            !size || size > options.maxMembers || size >= capacity ||
             !std::ranges::all_of(source.members, [&](OperationId member) {
                 return cheapOperation(graph, member);
             }))
@@ -280,7 +281,7 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
                 ++end;
             ++candidate.users;
             const auto& destination = schedule.nodes[node];
-            if (receivers[node] && destination.members.size() <= schedule.capacity - size) {
+            if (receivers[node] && destination.members.size() <= capacity - size) {
                 // Compare newly exposed inputs with independently existing
                 // wakes. P's output itself is about to become local.
                 WakeSources existing{};

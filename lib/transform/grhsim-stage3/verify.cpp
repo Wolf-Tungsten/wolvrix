@@ -270,6 +270,7 @@ std::vector<std::string> verifyShape(const Graph& graph, const stage2::Schedule&
 {
     std::vector<std::string> issues;
     if (shape.nodes.size() != schedule.nodes.size() || shape.nodeGates.size() != schedule.nodes.size() ||
+        shape.nodeSegments.size() != schedule.nodes.size() ||
         shape.nba.size() != schedule.states.size() || shape.nodeDispatchStatements.size() != schedule.nodes.size() ||
         shape.nodeUsesActivityTables.size() != schedule.nodes.size() ||
         (local && local->nodes.size() != schedule.nodes.size())) {
@@ -294,6 +295,11 @@ std::vector<std::string> verifyShape(const Graph& graph, const stage2::Schedule&
             const auto& gate = shape.nodeGates[i];
             if (gate.empty() || (gate == "true") != schedule.nodes[i].gate.empty())
                 sections[i].emplace_back(label + " has an inconsistent event gate");
+            const auto& ends = shape.nodeSegments[i].ends;
+            if ((!ends.empty() && (ends.front() == 0 || ends.back() != shape.nodes[i].size() ||
+                                   std::ranges::adjacent_find(ends, std::greater_equal{}) != ends.end())) ||
+                (ends.empty() && !shape.nodeSegments[i].fields.empty()))
+                sections[i].emplace_back(label + " has inconsistent segment boundaries");
             const auto& members = schedule.nodes[i].members;
             if (schedule.nodes[i].decodeFamily || !local ||
                 std::ranges::none_of(local->nodes[i].members, &LocalMember::omit)) {

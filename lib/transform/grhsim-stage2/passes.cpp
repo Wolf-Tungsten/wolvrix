@@ -27,10 +27,13 @@ constexpr std::pair<std::string_view, Step> steps[] = {
 struct Options {
     Step step;
     std::size_t threads = 1;
+    PartitionMode partitionMode = PartitionMode::Legacy;
     std::size_t capacity = defaultCapacity;
-    std::size_t boundaryCost = defaultBoundaryCost;
+    bool unboundedSameSource = false;
+    bool unboundedWrites = false;
+    std::size_t boundaryCost = 0;
     std::size_t wakeCost = defaultWakeCost;
-    std::size_t fixedCost = defaultFixedCost;
+    std::size_t fixedCost = 0;
     DuplicateOptions duplication;
     bool inMemory = false;
     bool crossNodeValues = false;
@@ -39,6 +42,7 @@ struct Options {
     std::filesystem::path checkpoint;
     std::filesystem::path modelOutput;
     std::filesystem::path decisionsOutput;
+    std::filesystem::path partitionProfile;
 };
 
 void writeModel(const std::filesystem::path& path, const Schedule& schedule, const Model& model,
@@ -165,11 +169,21 @@ public:
                     coarsenGraph(graph, schedule, options_.threads);
                     break;
                 case Step::Partition: {
+                    schedule.partitionMode = options_.partitionMode;
                     schedule.capacity = options_.capacity;
+                    schedule.unboundedSameSource = options_.unboundedSameSource;
+                    schedule.unboundedWrites = options_.unboundedWrites;
                     schedule.boundaryCost = options_.boundaryCost;
                     schedule.wakeCost = options_.wakeCost;
                     schedule.fixedCost = options_.fixedCost;
-                    partitionGraph(graph, schedule, options_.threads);
+                    std::ifstream profile;
+                    if (!options_.partitionProfile.empty()) {
+                        profile.open(options_.partitionProfile);
+                        if (!profile)
+                            throw std::runtime_error("Cannot read stage-two partition profile " +
+                                                     options_.partitionProfile.string());
+                    }
+                    partitionGraph(graph, schedule, options_.threads, profile.is_open() ? &profile : nullptr);
                     const auto& metrics = schedule.partitionMetrics;
                     info(graph, "stage-two wake partition: equal=" + std::to_string(metrics.sourceMerges) +
                                 " private=" + std::to_string(metrics.privateMerges) +
@@ -331,6 +345,13 @@ std::unique_ptr<core::Pass> makeStage2Pass(std::string_view name,
             options.crossNodeValues = true;
             continue;
         }
+        if (options.step == Step::Partition &&
+            (argument == "-unbounded-same-source" || argument == "-unbounded-writes") &&
+            seen.insert(key).second) {
+            if (argument == "-unbounded-same-source") options.unboundedSameSource = true;
+            else options.unboundedWrites = true;
+            continue;
+        }
         const auto value = separator == std::string_view::npos ? std::string_view{} : argument.substr(separator + 1);
         if (!value.empty() && seen.insert(key).second) {
             if (key == "-top") {
@@ -346,6 +367,21 @@ std::unique_ptr<core::Pass> makeStage2Pass(std::string_view name,
             }
             if (key == "-capacity" && options.step == Step::Partition && parsePositive(value, options.capacity))
                 continue;
+            if (key == "-partition-mode" && options.step == Step::Partition) {
+                constexpr std::pair<std::string_view, PartitionMode> modes[] = {
+                    {"legacy", PartitionMode::Legacy}, {"equal", PartitionMode::Equal},
+                    {"adjacent", PartitionMode::Adjacent}, {"graph", PartitionMode::Graph},
+                };
+                const auto mode = std::ranges::find_if(modes, [&](const auto& entry) { return entry.first == value; });
+                if (mode != std::end(modes)) {
+                    options.partitionMode = mode->second;
+                    continue;
+                }
+            }
+            if (key == "-partition-profile" && options.step == Step::Partition) {
+                options.partitionProfile = value;
+                continue;
+            }
             if (key == "-boundary-cost" && options.step == Step::Partition && parsePositive(value, options.boundaryCost))
                 continue;
             if (key == "-wake-cost" && options.step == Step::Partition && parsePositive(value, options.wakeCost))
@@ -385,6 +421,18 @@ std::unique_ptr<core::Pass> makeStage2Pass(std::string_view name,
         }
         error = "Invalid " + std::string(name) + " option: " + std::string(argument);
         return nullptr;
+    }
+    if (options.step == Step::Partition) {
+        const bool legacy = options.partitionMode == PartitionMode::Legacy;
+        if (!options.partitionProfile.empty() &&
+            options.partitionMode != PartitionMode::Adjacent && options.partitionMode != PartitionMode::Graph) {
+            error = "Stage-two partition profiles require adjacent or graph mode";
+            return nullptr;
+        }
+        if (!seen.contains("-boundary-cost"))
+            options.boundaryCost = legacy ? defaultBoundaryCost : costPartitionBoundaryCost;
+        if (!seen.contains("-fixed-cost"))
+            options.fixedCost = legacy ? defaultFixedCost : costPartitionFixedCost;
     }
     return std::make_unique<StagePass>(name, std::move(options));
 }

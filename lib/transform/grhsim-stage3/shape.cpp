@@ -419,12 +419,14 @@ bool coalescesPublication(const PublicationRows* rows, std::size_t row) {
 }
 
 void appendPublications(const PublicationRows& rows, std::string_view prefix,
-                        std::string& prologue, std::string& epilogue, const auto& notify) {
+                        std::string& prologue, std::string& epilogue, const auto& notify,
+                        Shape::NodeSegments* segments) {
     for (const auto& [row, repeated] : rows) {
         if (!repeated) continue;
         const auto flag = std::string(prefix) + number(row);
-        prologue += "bool " + flag + " = false;\n";
-        epilogue += guarded(flag, notify(row));
+        if (segments) segments->fields.push_back("bool " + flag + " = false;");
+        else prologue += "bool " + flag + " = false;\n";
+        epilogue += guarded(segments ? "frame." + flag : flag, notify(row));
     }
 }
 
@@ -654,7 +656,7 @@ public:
                 const auto row = valueRow.fallback;
                 const auto flag = "f54_value_changed_" + number(row);
                 if (coalescesPublication(valuePublications_, row)) {
-                    updates = scalar ? flag + " |= change_mask != 0;\n" : flag + " = true;\n";
+                    updates = frame_ + flag + (scalar ? " |= change_mask != 0;\n" : " = true;\n");
                 } else {
                     updates = activity_.valueTableChanged(row);
                     if (scalar) updates = guarded("change_mask != 0", updates);
@@ -664,7 +666,7 @@ public:
                 for (const auto& row : valueRow.words) {
                     if (!valueRow.readsProducer &&
                         std::ranges::find(aggregatedWords_, row.word) != aggregatedWords_.end()) {
-                        updates += "f54_active_mask_" + number(node_) + "_" + number(row.word) +
+                        updates += frame_ + "f54_active_mask_" + number(node_) + "_" + number(row.word) +
                                    " |= change_mask & " + number(row.mask) + "ULL;\n";
                     } else {
                         updates += activity_.markComputeActive(row.word,
@@ -714,6 +716,11 @@ public:
     Lowering withOutputPublications(const OutputPublications& publications) const {
         auto scope = *this;
         scope.outputPublications_ = &publications;
+        return scope;
+    }
+    Lowering withSegmentFrame(bool split) const {
+        auto scope = *this;
+        if (split) scope.frame_ = "frame.";
         return scope;
     }
     Statement groupWrite(OperationId operation, bool direct) const;
@@ -769,6 +776,7 @@ private:
     const ValueNames* conditions_;
     ReadShapeStats* readStats_ = nullptr;
     const OutputPublications* outputPublications_ = nullptr;
+    std::string frame_;
 };
 
 std::string Lowering::arrayRead(ValueId result, const LogicalType& type, const Address& access,
@@ -1264,7 +1272,7 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
         ? "f54_count_changed = true;\n" : "") +
         (activity_.preciseRoundContinuation ? "" : "changed = true;\n") +
         (activity_.perfCounters ? "++perf_.touchedWriteCount;\n" : "") +
-        (repeated ? "f54_state_changed_" + number(state.index) + " = true;\n"
+        (repeated ? frame_ + "f54_state_changed_" + number(state.index) + " = true;\n"
                   : activity_.stateChanged(state.index, changedWriter));
     std::string guard;
     const auto appendGuard = [&](std::string predicate) {
@@ -2131,6 +2139,99 @@ struct ShapeBatch {
     std::vector<int64_t> writeGroupIds;
 };
 
+// Mark references as they are lowered so segmentation can find the exact
+// live values, including the operands introduced by local rewrites.
+class SegmentLocals {
+public:
+    std::string add(std::string type, std::string name) {
+        const auto slot = values_.size();
+        values_.push_back({std::move(type), std::move(name)});
+        return "\x1f" + number(slot) + "\x1f";
+    }
+
+    struct Value {
+        std::string type;
+        std::string name;
+        std::size_t first = stage2::noNode;
+        bool shared = false;
+    };
+
+    void visit(std::string_view code, const auto& reference) {
+        constexpr char marker = '\x1f';
+        for (std::size_t offset = 0; (offset = code.find(marker, offset)) != std::string_view::npos;) {
+            const auto end = code.find(marker, offset + 1);
+            if (end == std::string_view::npos) break;
+            std::size_t index;
+            const auto parsed = std::from_chars(code.data() + offset + 1, code.data() + end, index);
+            if (parsed.ec == std::errc{} && parsed.ptr == code.data() + end && index < values_.size())
+                reference(offset, end + 1, values_[index]);
+            offset = end + 1;
+        }
+    }
+
+    void finish(std::vector<Statement>& statements, std::vector<std::size_t> ends,
+                Shape::NodeSegments& segments) {
+        std::vector<std::string> declarations(ends.size());
+        std::size_t begin = 0;
+        for (std::size_t segment = 0; segment < ends.size(); ++segment) {
+            for (; begin < ends[segment]; ++begin) {
+                visit(statements[begin].code, [&](auto, auto, Value& value) {
+                    if (value.first == stage2::noNode) value.first = segment;
+                    else value.shared |= value.first != segment;
+                });
+            }
+        }
+        for (const auto& value : values_) {
+            if (value.first == stage2::noNode) continue;
+            const auto declaration = value.type + " " + value.name;
+            if (value.shared) segments.fields.push_back(declaration + ";");
+            else declarations[value.first] += declaration + "{};\n";
+        }
+        for (auto& statement : statements) {
+            std::string code;
+            std::size_t copied = 0;
+            visit(statement.code, [&](std::size_t offset, std::size_t end, const Value& value) {
+                code.append(statement.code, copied, offset - copied);
+                if (value.shared) code += "frame.";
+                code += value.name;
+                copied = end;
+            });
+            if (copied != 0) statement.code = code + statement.code.substr(copied);
+        }
+        begin = 0;
+        for (std::size_t segment = 0; segment < ends.size(); ++segment) {
+            statements[begin].code.insert(0, declarations[segment]);
+            begin = ends[segment];
+        }
+        if (ends.size() > 1 || !segments.fields.empty()) segments.ends = std::move(ends);
+    }
+
+private:
+    std::vector<Value> values_;
+};
+
+ValueNames segmentValues(const Graph& graph, std::span<const OperationId> operations,
+                         const ValueNames& persistent, const ElementWidths& elements,
+                         const GuardedWrites& guards, const LocalNode* local, SegmentLocals& slots)
+{
+    ValueSet privateWrites;
+    for (const auto& [write, producers] : guards.producers)
+        for (const auto member : producers)
+            privateWrites.insert(graph.opResults(operations[member]).front());
+    ValueNames names;
+    for (std::size_t i = 0; i < operations.size(); ++i) {
+        if (local && local->members[i].omit) continue;
+        for (const auto value : graph.opResults(operations[i])) {
+            if (persistent.contains(value)) continue;
+            auto name = "f54_l_" + number(value.index);
+            if (!privateWrites.contains(value))
+                name = slots.add(privateType(storageType(graph, value, &elements)), std::move(name));
+            names.emplace(value, std::move(name));
+        }
+    }
+    return names;
+}
+
 std::optional<int64_t> writeGroupId(const Graph& graph, OperationId op) {
     if (!stage2::isWrite(graph.opKind(op))) return std::nullopt;
     return readAttribute<int64_t>(graph, op, stage1::writeGroupAttr);
@@ -2405,7 +2506,7 @@ std::string gate(const Graph& graph, const Lowering& event, const stage2::Gate& 
 Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedule& schedule,
                  std::size_t threads, std::size_t maxFunctionOps, bool dynamicCounts,
                  const LocalPlan* localPlan, bool preciseRoundContinuation,
-                 bool activityWordRegisters, bool elidePerfCounters) {
+                 bool activityWordRegisters, bool elidePerfCounters, bool segmentLargeSupernodes) {
     if (maxFunctionOps == 0) throw std::invalid_argument("F54 function operation limit must be positive");
     Shape shape;
     shape.activity = buildActivityPlan(graph, schedule, threads, preciseRoundContinuation);
@@ -2623,13 +2724,24 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
     const auto lowerWrites = [&](const Lowering& scope, std::span<const OperationId> operations,
                                  ShapeBatch& batch, bool peeled, const GuardedWrites& guards,
                                  const LocalNode* local = nullptr, ValueNames* loads = nullptr,
-                                 ValueNames* conditions = nullptr, std::size_t* omitted = nullptr) {
+                                 ValueNames* conditions = nullptr, std::size_t* omitted = nullptr,
+                                 SegmentLocals* slots = nullptr, std::vector<std::size_t>* ends = nullptr) {
         const auto emitCache = [&](const Lowering& reader, const LocalCache& cache, bool predicate,
                                    ValueNames& names) {
             auto name = std::string(predicate ? "f54_condition_" : "f54_load_") + number(cache.value.index);
-            const auto code = predicate
-                ? "const bool " + name + " = " + condition(reader.value(cache.value)) + ";\n"
-                : "const auto " + name + " = " + reader.storage(cache.value) + ";\n";
+            const auto expression = predicate ? condition(reader.value(cache.value)) : reader.storage(cache.value);
+            const bool scoped = slots && (cache.guard == stage2::noNode ||
+                std::ranges::any_of(guards.runs, [&](const auto& run) { return run.begin == cache.guard; }));
+            std::string prefix = predicate ? "const bool " : "const auto ";
+            if (scoped) {
+                // A guarded cache and an outer cache of the same value may
+                // both be live in a segment.
+                if (cache.guard != stage2::noNode) name += "_" + number(cache.guard);
+                const auto type = predicate ? "bool" : privateType(storageType(graph, cache.value, &elements));
+                name = slots->add(type, std::move(name));
+                prefix.clear();
+            }
+            const auto code = prefix + name + " = " + expression + ";\n";
             names.insert_or_assign(cache.value, std::move(name));
             return code;
         };
@@ -2663,7 +2775,8 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                 code += emitCache(reader, *it->second, true, privateConditions);
             return code;
         };
-        const auto emitProducer = [&](const Lowering& reader, std::size_t member, bool assembly) {
+        const auto emitProducer = [&](const Lowering& reader, std::size_t member, bool assembly,
+                                      bool declare = true) {
             const auto* rewrite = local ? &local->members[member] : nullptr;
             if (rewrite && rewrite->omit) return std::string{};
             const auto producer = operations[member];
@@ -2676,7 +2789,8 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                     return code;
                 }
             }
-            auto code = privateType(storageType(graph, result, &elements)) + " " + name + "{};\n";
+            auto code = declare ? privateType(storageType(graph, result, &elements)) + " " + name + "{};\n"
+                                : std::string{};
             auto lowered = lower(reader, producer, Phase::Compute, false, rewrite);
             for (const auto& statement : lowered.statements) code += statement.code;
             return code;
@@ -2685,9 +2799,18 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
         auto inside = scope.withCaches(privateLoads, privateConditions);
         std::size_t cacheStatements = 0;
         std::size_t loadIndex = 0, conditionIndex = 0, runIndex = 0;
+        std::string runEnabled;
+        const auto endSegment = [&] {
+            const auto size = batch.statements.size();
+            if (size != 0 && (ends->empty() || ends->back() != size))
+                ends->push_back(size);
+        };
         for (std::size_t i = 0; i < operations.size();) {
             const auto begin = i++;
             const auto op = operations[begin];
+            if (slots && begin != 0 && begin % maxFunctionOps == 0) endSegment();
+            const auto chunkEnd = slots ? begin + std::min(maxFunctionOps - begin % maxFunctionOps,
+                                                              operations.size() - begin) : operations.size();
             if (local) {
                 if (local->members[begin].omit) {
                     ++*omitted;
@@ -2709,18 +2832,33 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                 if (run.begin == begin) {
                     privateLoads = loads ? *loads : ValueNames{};
                     privateConditions = conditions ? *conditions : ValueNames{};
-                    preparation = "if (" + scope.predicate(run.enable) + ") {\n";
-                    for (const auto producer : run.producers) {
-                        preparation += emitGuardCaches(inside, producer, privateLoads, privateConditions);
-                        preparation += emitProducer(inside, producer, false);
+                    if (slots) {
+                        runEnabled = slots->add("bool", "f54_write_enabled_" + number(begin));
+                        if (run.producers.size() >= maxFunctionOps) endSegment();
+                        batch.statements.push_back({{}, runEnabled + " = " + scope.predicate(run.enable) + ";\n"});
+                        std::size_t count = 0;
+                        for (const auto producer : run.producers) {
+                            auto code = emitGuardCaches(inside, producer, privateLoads, privateConditions);
+                            code += emitProducer(inside, producer, false, false);
+                            if (!code.empty())
+                                batch.statements.push_back({{}, guarded(runEnabled, code)});
+                            if (++count % maxFunctionOps == 0) endSegment();
+                        }
+                    } else {
+                        preparation = "if (" + scope.predicate(run.enable) + ") {\n";
+                        for (const auto producer : run.producers) {
+                            preparation += emitGuardCaches(inside, producer, privateLoads, privateConditions);
+                            preparation += emitProducer(inside, producer, false);
+                        }
                     }
                     batch.guardedValues += run.producers.size();
                     batch.groupedWrites += run.end - run.begin;
                     batch.writeGroupIds.push_back(run.id);
                 }
                 preparation += emitGuardCaches(inside, begin, privateLoads, privateConditions);
+                const auto firstWrite = batch.statements.size();
                 if (operations.size() > maxFunctionOps && scope.arrayWrite(op)) {
-                    while (i < run.end && scope.arrayWrite(operations[i]) &&
+                    while (i < std::min(run.end, chunkEnd) && scope.arrayWrite(operations[i]) &&
                            !guardedLoads.contains(i) && !guardedConditions.contains(i)) ++i;
                     auto statements = inside.arrayWrites(operations.subspan(begin, i - begin),
                                                         false, maxFunctionOps, true, rewriteRange(begin, i - begin));
@@ -2728,9 +2866,16 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                 } else {
                     batch.statements.push_back(inside.groupWrite(op, direct(begin)));
                 }
-                batch.statements[first].code.insert(0, preparation);
-                if (i == run.end) {
+                if (slots) {
+                    // The enable is sampled once even if writes mutate the
+                    // storage from which it was computed.
+                    batch.statements[firstWrite].code.insert(0, "if (" + runEnabled + ") {\n" + preparation);
                     batch.statements.back().code += "}\n";
+                } else {
+                    batch.statements[first].code.insert(0, preparation);
+                }
+                if (i == run.end) {
+                    if (!slots) batch.statements.back().code += "}\n";
                     ++runIndex;
                 }
                 continue;
@@ -2756,13 +2901,13 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                 continue;
             }
             if (operations.size() > maxFunctionOps && scope.arrayWrite(op)) {
-                const auto limit = runIndex < guards.runs.size() ? guards.runs[runIndex].begin
-                                                                : operations.size();
+                const auto limit = std::min(chunkEnd, runIndex < guards.runs.size() ? guards.runs[runIndex].begin
+                                                                                   : operations.size());
                 while (i < limit && scope.arrayWrite(operations[i]) &&
                        !guards.producers.contains(operations[i]) &&
                        (loadIndex == outerLoads.size() || outerLoads[loadIndex]->member != i) &&
                        (conditionIndex == outerConditions.size() || outerConditions[conditionIndex]->member != i)) ++i;
-                if (i - begin > maxFunctionOps) {
+                if (i - begin > maxFunctionOps || (slots && i - begin > 1)) {
                     auto statements = scope.arrayWrites(operations.subspan(begin, i - begin), peeled,
                                                         maxFunctionOps, false, rewriteRange(begin, i - begin));
                     for (auto& statement : statements) batch.statements.push_back(std::move(statement));
@@ -2773,6 +2918,7 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                 append(batch, lower(scope, operations[j], Phase::Compute, peeled,
                                     local ? &local->members[j] : nullptr));
         }
+        if (slots) endSegment();
         return cacheStatements;
     };
     const auto blocks = [maxFunctionOps](std::size_t operations) {
@@ -2798,6 +2944,7 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
             append(batch, lower(counted, operation, phase));
     };
     shape.nodes.resize(nodeCount);
+    shape.nodeSegments.resize(nodeCount);
     shape.nodeDispatchStatements.resize(nodeCount);
     shape.nodeUsesActivityTables.resize(nodeCount);
     shape.nodeGates.resize(nodeCount);
@@ -2864,9 +3011,15 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
             const auto fallback = rewrite && rewrite->guards ? GuardedWrites{}
                                                              : planGuardedWrites(graph, node, persistentValues);
             const auto& guards = rewrite && rewrite->guards ? *rewrite->guards : fallback;
+            const bool splitNode = segmentLargeSupernodes && node.members.size() > maxFunctionOps;
+            auto* segments = splitNode ? &shape.nodeSegments[slot] : nullptr;
+            SegmentLocals segmentLocals;
+            std::vector<std::size_t> ends;
             std::size_t omitted = 0;
-            const auto local = localValues(graph, node.members, computeNames, "f54_l_", batch.statements,
-                                           elements, guards.deferred, rewrite, &omitted);
+            const auto local = splitNode
+                ? segmentValues(graph, node.members, computeNames, elements, guards, rewrite, segmentLocals)
+                : localValues(graph, node.members, computeNames, "f54_l_", batch.statements,
+                              elements, guards.deferred, rewrite, &omitted);
             ValueNames loads, conditions;
             const auto activitySlot = activitySlots[slot];
             shape.nodeUsesActivityTables[slot] = !valuePublications.empty() || !statePublications.empty();
@@ -2877,22 +3030,26 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
             for (std::size_t i = 0; i < aggregated.size(); ++i) {
                 const auto word = aggregated[i];
                 const auto mask = "f54_active_mask_" + number(activitySlot) + "_" + number(word);
-                shape.nodePrologues[slot] += "std::uint64_t " + mask + " = 0;\n";
+                if (segments) segments->fields.push_back("std::uint64_t " + mask + " = 0;");
+                else shape.nodePrologues[slot] += "std::uint64_t " + mask + " = 0;\n";
                 shape.nodeEpilogues[slot] += shape.activity.markComputeActive(
-                    word, mask, backwardMasks[i], activitySlot / activityWordBits) + "\n";
+                    word, segments ? "frame." + mask : mask, backwardMasks[i],
+                    activitySlot / activityWordBits) + "\n";
             }
             // The dispatcher consumes activity only after this node returns.
             auto& prologue = shape.nodePrologues[slot];
             auto& epilogue = shape.nodeEpilogues[slot];
             appendPublications(valuePublications, "f54_value_changed_", prologue, epilogue,
-                [&](std::size_t row) { return shape.activity.valueTableChanged(row); });
+                [&](std::size_t row) { return shape.activity.valueTableChanged(row); }, segments);
             appendPublications(statePublications, "f54_state_changed_", prologue, epilogue,
-                [&](std::size_t state) { return shape.activity.stateChanged(state, activitySlot); });
+                [&](std::size_t state) { return shape.activity.stateChanged(state, activitySlot); }, segments);
             shape.nodeGates[slot] = gate(graph, event, node.gate);
-            const auto cacheStatements = lowerWrites(compute.withReadStats(batch.reads).withOutputPublications(publications),
-                                                     node.members, batch, false, guards, rewrite,
-                                                     &loads, &conditions, &omitted);
+            const auto scope = compute.withReadStats(batch.reads).withOutputPublications(publications)
+                                      .withSegmentFrame(splitNode);
+            const auto cacheStatements = lowerWrites(scope, node.members, batch, false, guards, rewrite,
+                &loads, &conditions, &omitted, splitNode ? &segmentLocals : nullptr, splitNode ? &ends : nullptr);
             shape.nodeDispatchStatements[slot] = batch.statements.size() + omitted - cacheStatements;
+            if (segments) segmentLocals.finish(batch.statements, std::move(ends), *segments);
             return;
         }
         slot -= nodeCount;

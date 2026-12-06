@@ -16,6 +16,7 @@ constexpr std::string_view duplicateCountsKey = "f54.stage2.duplicate-counts";
 constexpr std::string_view duplicateCostsKey = "f54.stage2.duplicate-costs";
 constexpr std::string_view decodeKey = "f54.stage2.decode-families";
 constexpr std::string_view activityDrivenOutputsKey = "f54.stage2.activity-driven-outputs";
+constexpr std::string_view unboundedWritesKey = "f54.stage2.unbounded-writes";
 
 struct LocalIds {
     explicit LocalIds(const Graph& graph)
@@ -233,6 +234,10 @@ void publishSchedule(Graph& graph, const Schedule& schedule)
         graph.setMetadata(activityDrivenOutputsKey, true);
     else
         graph.eraseMetadata(activityDrivenOutputsKey);
+    if (schedule.unboundedWrites)
+        graph.setMetadata(unboundedWritesKey, true);
+    else
+        graph.eraseMetadata(unboundedWritesKey);
     graph.setMetadata(checkpointMetadata, std::move(rows));
 }
 
@@ -254,6 +259,12 @@ Schedule readSchedule(const Graph& graph)
         result.cones.activityDrivenOutputs = *enabled;
     }
     result.capacity = reader.size();
+    if (const auto setting = graph.metadata(unboundedWritesKey)) {
+        const auto* enabled = std::get_if<bool>(&*setting);
+        if (!enabled)
+            throw std::invalid_argument("Invalid stage-two unbounded writes setting");
+        result.unboundedWrites = *enabled;
+    }
     const auto epsilon = graph.metadata(epsilonKey);
     const auto* budget = epsilon ? std::get_if<double>(&*epsilon) : nullptr;
     if (!budget)

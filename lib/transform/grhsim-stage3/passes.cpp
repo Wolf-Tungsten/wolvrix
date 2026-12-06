@@ -36,6 +36,7 @@ struct Options {
     SkeletonOptions skeleton;
     LocalOptions local;
     bool preciseRoundContinuation = false;
+    bool segmentLargeSupernodes = false;
 };
 
 struct Plan {
@@ -163,7 +164,12 @@ void writeDynamicCountMetadata(const std::filesystem::path& path, const Graph& g
 {
     makeParentDirectory(path);
     std::ofstream output(path);
-    output << "node\tkind\toperations\top_kinds\texamples\n";
+    const auto operations = graph.operations();
+    const auto maxOperation = operations.empty() ? 0 : std::ranges::max(operations, {}, &OperationId::index).index;
+    std::vector<std::size_t> ordinals(static_cast<std::size_t>(maxOperation) + 1);
+    for (std::size_t index = 0; index < operations.size(); ++index)
+        ordinals[operations[index].index] = index + 1;
+    output << "node\tkind\toperations\top_kinds\texamples\toperation_ordinals\n";
     for (std::size_t id = 0; id < schedule.nodes.size(); ++id) {
         const auto& node = schedule.nodes[id];
         const auto kind = node.kind == stage2::NodeKind::Combinational ? "combinational" :
@@ -219,6 +225,11 @@ void writeDynamicCountMetadata(const std::filesystem::path& path, const Graph& g
             if (!first) output << " | ";
             output << example;
             first = false;
+        }
+        output << '\t';
+        for (std::size_t index = 0; index < node.members.size(); ++index) {
+            if (index != 0) output << ',';
+            output << ordinals[node.members[index].index];
         }
         output << '\n';
     }
@@ -276,7 +287,8 @@ public:
                                              plan->local ? &*plan->local : nullptr,
                                              options_.preciseRoundContinuation,
                                              options_.skeleton.activityWordRegisters,
-                                             options_.skeleton.elidePerfCounters);
+                                             options_.skeleton.elidePerfCounters,
+                                             options_.segmentLargeSupernodes);
                 }
                 return result;
             }
@@ -431,6 +443,8 @@ bool applyOption(Options& options, std::string_view key, std::string_view value)
         bool* setting = nullptr;
         if (key == "-activity-word-registers") setting = &options.skeleton.activityWordRegisters;
         if (key == "-elide-perf-counters") setting = &options.skeleton.elidePerfCounters;
+        if (key == "-segment-large-supernodes" && options.step == Step::Shape)
+            setting = &options.segmentLargeSupernodes;
         if (key == "-inline-limits" && options.step == Step::Skeleton) setting = &options.skeleton.inlineLimits;
         if (setting) {
             *setting = value == "1";

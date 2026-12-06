@@ -408,13 +408,19 @@ void addActivity(Skeleton& model, const ActivityPlan& activity, const SkeletonOp
 
 bool isSmallComputeNode(const Shape& shape, stage2::NodeId node, bool limitInlineBytes = false)
 {
-    return shape.nodeDispatchStatements.at(node) <= 8 &&
+    return shape.nodeSegments.at(node).ends.empty() && shape.nodeDispatchStatements.at(node) <= 8 &&
         (limitInlineBytes || std::ranges::none_of(shape.nodes.at(node), [](const Statement& statement) {
             return !statement.additionalOperations.empty();
         }));
 }
 
-Strings takeComputeBody(Shape& shape, stage2::NodeId node, bool dynamicCounts)
+std::string computeFrame(stage2::NodeId node)
+{
+    return "F54Frame_" + std::to_string(node);
+}
+
+Strings takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, stage2::NodeId node,
+                        bool dynamicCounts, std::size_t maxOps)
 {
     Strings body;
     if (dynamicCounts) {
@@ -425,7 +431,41 @@ Strings takeComputeBody(Shape& shape, stage2::NodeId node, bool dynamicCounts)
     auto& epilogue = shape.nodeEpilogues.at(node);
     if (!prologue.empty()) body.push_back(std::move(prologue));
     auto& statements = shape.nodes.at(node);
-    for (auto& statement : statements) body.push_back(std::move(statement.code));
+    const auto& segments = shape.nodeSegments.at(node);
+    if (segments.ends.empty()) {
+        for (auto& statement : statements) body.push_back(std::move(statement.code));
+    } else {
+        const auto name = "compute_node_" + std::to_string(node) + "_segment";
+        std::string parameters = "[[maybe_unused]] bool& changed";
+        std::string arguments = "changed";
+        if (shape.activity.activityWordRegisters) {
+            parameters += ", [[maybe_unused]] std::uint64_t& activeWord";
+            arguments += ", activeWord";
+        }
+        if (dynamicCounts) {
+            parameters += ", [[maybe_unused]] bool& f54_count_changed";
+            arguments += ", f54_count_changed";
+        }
+        if (!segments.fields.empty()) {
+            const auto type = computeFrame(node);
+            body.push_back(type + " frame;");
+            parameters += ", " + type + "& frame";
+            arguments += ", frame";
+        }
+        Strings calls;
+        std::size_t begin = 0;
+        for (const auto end : segments.ends) {
+            const auto helper = name + "_" + std::to_string(calls.size());
+            Strings code;
+            code.reserve(end - begin);
+            for (; begin < end; ++begin)
+                code.push_back(std::move(statements[begin].code));
+            addFunction(functions, "[[gnu::noinline]] void", helper, parameters, std::move(code));
+            calls.push_back(helper + "(" + arguments + ");");
+        }
+        calls = splitBody(functions, name, parameters, arguments, "", std::move(calls), maxOps);
+        body.insert(body.end(), std::make_move_iterator(calls.begin()), std::make_move_iterator(calls.end()));
+    }
     statements = {};
     if (!epilogue.empty()) body.push_back(std::move(epilogue));
     if (dynamicCounts)
@@ -447,7 +487,7 @@ bool fitsInlineLimits(const Strings& body, std::size_t& inlineBytes, bool inline
 
 void addLegacyComputeWord(std::vector<ModelFunction>& code, std::span<const stage2::NodeId> nodes,
                           Shape& shape, const std::string& active, const std::string& name,
-                          bool inlineLimits)
+                          bool inlineLimits, std::size_t maxOps)
 {
     Strings body{
         "while (const auto pending = " + active + " & remaining) {",
@@ -464,7 +504,7 @@ void addLegacyComputeWord(std::vector<ModelFunction>& code, std::span<const stag
     for (std::size_t bit = 0; bit < nodes.size(); ++bit) {
         const auto node = nodes[bit];
         const auto small = isSmallComputeNode(shape, node, inlineLimits);
-        auto local = takeComputeBody(shape, node, shape.activity.dynamicCounts);
+        auto local = takeComputeBody(code, shape, node, shape.activity.dynamicCounts, maxOps);
         const auto label = "    case " + std::to_string(bit) + ": ";
         if (small && fitsInlineLimits(local, inlineBytes, inlineLimits)) {
             body.push_back(label + "{");
@@ -484,7 +524,7 @@ void addLegacyComputeWord(std::vector<ModelFunction>& code, std::span<const stag
 
 void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const stage2::NodeId> nodes,
                           Shape& shape, const std::string& active, const std::string& name,
-                          bool gated, bool inlineLimits)
+                          bool gated, bool inlineLimits, std::size_t maxOps)
 {
     const auto activeAlias = "[[maybe_unused]] auto& activeWord = " + active + ";";
     Strings body{
@@ -497,7 +537,7 @@ void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const stag
     for (std::size_t bit = 0; bit < nodes.size(); ++bit) {
         const auto node = nodes[bit];
         const auto small = isSmallComputeNode(shape, node, inlineLimits);
-        auto local = takeComputeBody(shape, node, false);
+        auto local = takeComputeBody(code, shape, node, false, maxOps);
         const auto usesActivityTables = shape.nodeUsesActivityTables.at(node);
         const auto selected = std::uint64_t{1} << bit;
         const auto later = ~(selected | (selected - 1));
@@ -548,7 +588,7 @@ void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const stag
 
 void addStraightComputeWord(std::vector<ModelFunction>& code, std::span<const stage2::NodeId> nodes,
                             Shape& shape, const std::string& active, const std::string& name,
-                            bool dynamicCounts)
+                            bool dynamicCounts, std::size_t maxOps)
 {
     // R24's 37,528 executions across about four scans of 8,543 words per
     // cycle average about one set bit per word visit. Skip empty bytes before
@@ -591,7 +631,7 @@ void addStraightComputeWord(std::vector<ModelFunction>& code, std::span<const st
             groupMask |= selected;
             groupGated |= gated;
             const auto small = isSmallComputeNode(shape, node);
-            auto local = takeComputeBody(shape, node, dynamicCounts);
+            auto local = takeComputeBody(code, shape, node, dynamicCounts, maxOps);
             if (shape.activity.activityWordRegisters)
                 local.insert(local.begin(), "[[maybe_unused]] auto& activeWord = " + active + ";");
 
@@ -638,6 +678,13 @@ void addStraightComputeWord(std::vector<ModelFunction>& code, std::span<const st
 void addCompute(Skeleton& model, const stage2::Schedule& schedule, Shape& shape,
                 const SkeletonOptions& options, std::size_t threads)
 {
+    for (stage2::NodeId node = 0; node < shape.nodeSegments.size(); ++node) {
+        const auto& segments = shape.nodeSegments[node];
+        if (segments.fields.empty()) continue;
+        auto declaration = "struct " + computeFrame(node) + " {\n";
+        for (const auto& field : segments.fields) declaration += "    " + field + "\n";
+        model.declarations.push_back(declaration + "};");
+    }
     const auto words = schedule.compute.size() / activityWordBits +
         (schedule.compute.size() % activityWordBits != 0);
     std::vector<std::vector<ModelFunction>> code(words);
@@ -659,17 +706,19 @@ void addCompute(Skeleton& model, const stage2::Schedule& schedule, Shape& shape,
         }
         if (localActivity) {
             const bool gated = nodes.size() != activityWordBits || masks.size() != 1 || !masks.contains("true");
-            addSwitchComputeWord(code[word], nodes, shape, active, name, gated, options.inlineLimits);
+            addSwitchComputeWord(code[word], nodes, shape, active, name, gated, options.inlineLimits,
+                                 options.maxFunctionOps);
             dispatch[word] = gated
                 ? "if (const auto eligible = " + eligible + "; const auto pending = " + active + " & eligible)\n"
                   "    changed |= " + name + "(pending, eligible);"
                 : "if (const auto pending = " + active + ")\n    changed |= " + name + "(pending);";
         } else {
             if (options.dispatch == ComputeDispatch::Straight)
-                addStraightComputeWord(code[word], nodes, shape, active, name, options.dynamicCounts);
+                addStraightComputeWord(code[word], nodes, shape, active, name, options.dynamicCounts,
+                                       options.maxFunctionOps);
             else
                 addLegacyComputeWord(code[word], nodes, shape, active, name,
-                                     options.inlineLimits && !options.dynamicCounts);
+                                     options.inlineLimits && !options.dynamicCounts, options.maxFunctionOps);
             dispatch[word] = "if (const auto eligible = " + eligible + "; " + active + " & eligible)\n"
                              "    " + name + "(eligible, changed);";
         }

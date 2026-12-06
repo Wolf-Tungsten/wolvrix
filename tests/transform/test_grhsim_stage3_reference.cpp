@@ -936,7 +936,7 @@ void writeStateChangeFixture(const std::filesystem::path& path) {
 constexpr unsigned sharedGuardFillerCount = 11;
 constexpr std::size_t sharedGuardSplitCapacity = 8;
 
-void writeSharedGuardFixture(const std::filesystem::path& path) {
+void writeSharedGuardFixture(const std::filesystem::path& path, bool segmented = false) {
     Design design;
     auto& graph = design.createGraph("top");
     design.markAsTop("top");
@@ -970,6 +970,19 @@ void writeSharedGuardFixture(const std::filesystem::path& path) {
         state(graph, name, logic(8), "8'd" + std::to_string(100 + i));
         write(graph, name + "_write", name, 0, {otherEnable, data, clk});
         graph.bindOutputPort(name + "_out", read(graph, name, logic(8)));
+    }
+    if (segmented) {
+        auto sum = compute(graph, grh::op::add, "segment_chain_0", logic(8), {data, mask});
+        ValueId segmentTapSource;
+        for (unsigned i = 1; i <= 128; ++i) {
+            sum = compute(graph, grh::op::add, "segment_chain_" + std::to_string(i), logic(8), {sum, mask});
+            if (i == 64)
+                segmentTapSource = sum;
+        }
+        const auto segmentTap = compute(graph, grh::op::bitXor, "segment_tap", logic(8),
+                                        {segmentTapSource, data});
+        graph.bindOutputPort("segment_sum", sum);
+        graph.bindOutputPort("segment_tap", segmentTap);
     }
     store(design, path);
 }
@@ -1233,6 +1246,7 @@ void writeFixtures(const std::filesystem::path& dir) {
     writeRoundTraceFixture(dir / "round-register-chain.json", false);
     writeRoundTraceFixture(dir / "round-event-chain.json", true);
     writeSharedGuardFixture(dir / "shared-write-guards.json");
+    writeSharedGuardFixture(dir / "segmented-nodes.json", true);
     writeLocalRewritesFixture(dir / "local-rewrites.json");
     writeLocalCoverageFixture(dir / "local-coverage.json");
     {
@@ -1879,8 +1893,37 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
     }
     if (name == "local-rewrites") checkLocalRewrites(graph, schedule);
     if (name == "local-coverage") checkLocalCoverage(design, graph, schedule);
-    const bool sharedGuards = name == "shared-write-guards" || name == "shared-write-guards-split";
-    if (sharedGuards) checkSharedGuardSchedule(graph, schedule, shape, name == "shared-write-guards-split");
+    const bool segmentedNodes = name == "segmented-nodes";
+    if (segmentedNodes) {
+        const auto guardedWrite = graph.findOperation("b_write");
+        const auto sum = graph.findOperation("segment_chain_128");
+        const auto owner = [&](OperationId op) {
+            const auto node = std::ranges::find_if(schedule.nodes, [&](const auto& candidate) {
+                return std::ranges::find(candidate.members, op) != candidate.members.end();
+            });
+            require(node != schedule.nodes.end(), "Expected segmented fixture operation in Compute");
+            return static_cast<std::size_t>(node - schedule.nodes.begin());
+        };
+        const auto compute = owner(sum), write = owner(guardedWrite);
+        require(schedule.nodes[compute].members.size() >= 129 &&
+                schedule.nodes[write].members.size() > 4, "Fixture did not form both large nodes");
+        const auto split = stage3::buildShape(design, graph, schedule, 4, 4, false, nullptr, false,
+                                             stage3::defaultActivityWordRegisters,
+                                             stage3::defaultElidePerfCounters, true);
+        require(stage3::verifyShape(graph, schedule, split, 4).empty(), "Segmented shape rejected");
+        require(split.nodeSegments[compute].ends.size() >= 32 &&
+                std::ranges::any_of(split.nodeSegments[compute].fields, [](const auto& field) {
+                    return field.find("f54_l_") != std::string::npos;
+                }), "Segmented Compute did not carry local values across segments");
+        require(split.nodeSegments[write].ends.size() > 1 &&
+                std::ranges::any_of(split.nodeSegments[write].fields, [](const auto& field) {
+                    return field.find("f54_write_enabled_") != std::string::npos;
+                }), "Segmented write did not retain its guard across segments");
+    }
+    const bool sharedGuards = name == "shared-write-guards" || name == "shared-write-guards-split" ||
+                              segmentedNodes;
+    if (sharedGuards && !segmentedNodes)
+        checkSharedGuardSchedule(graph, schedule, shape, name == "shared-write-guards-split");
     if (name == "large-task") {
         std::size_t tables = 0;
         for (const auto& node : shape.nodes)

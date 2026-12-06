@@ -120,6 +120,10 @@ struct DecodeShape {
 };
 
 struct Shape {
+    struct NodeSegments {
+        std::vector<std::size_t> ends; // Statement offsets, in execution order.
+        std::vector<std::string> fields; // Caller-local storage shared by the segments.
+    };
     struct OutputPort {
         enum class Source { Input, Event, Compute };
         core::ValueId value;
@@ -156,6 +160,7 @@ struct Shape {
     std::vector<OutputPort> outputPorts; // Populated for activity-driven output publication.
     std::vector<Statement> dumpState;
     std::vector<std::vector<Statement>> nodes; // Indexed by stage2 node ID.
+    std::vector<NodeSegments> nodeSegments;
     std::vector<std::size_t> nodeDispatchStatements; // Statement count before local rewrites.
     std::vector<std::uint8_t> nodeUsesActivityTables;
     std::vector<std::string> nodePrologues; // Per-node activity-mask declarations.
@@ -176,7 +181,8 @@ Shape buildShape(const core::Design& design, const core::Graph& graph,
                  std::size_t maxFunctionOps = 64, bool dynamicCounts = false,
                  const LocalPlan* local = nullptr, bool preciseRoundContinuation = false,
                  bool activityWordRegisters = defaultActivityWordRegisters,
-                 bool elidePerfCounters = defaultElidePerfCounters);
+                 bool elidePerfCounters = defaultElidePerfCounters,
+                 bool segmentLargeSupernodes = false);
 
 } // namespace wolvrix::lib::transform::stage3
 

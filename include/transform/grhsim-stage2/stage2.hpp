@@ -5,6 +5,8 @@
 
 #include <array>
 #include <cstddef>
+#include <iosfwd>
+#include <limits>
 #include <map>
 
 namespace wolvrix::lib::transform::stage2 {
@@ -16,12 +18,15 @@ inline constexpr std::size_t defaultCapacity = 64;
 inline constexpr std::size_t defaultBoundaryCost = 4;
 inline constexpr std::size_t defaultWakeCost = 1;
 inline constexpr std::size_t defaultFixedCost = 0;
+inline constexpr std::size_t costPartitionBoundaryCost = 8;
+inline constexpr std::size_t costPartitionFixedCost = 40;
 inline constexpr double defaultDuplicateEpsilon = 0.0;
 inline constexpr std::string_view checkpointMetadata = "f54.stage2.schedule";
 inline constexpr std::string_view modelVersion = "f54-m2-r02-v1";
 
 enum class Cone { Declaration, Event, Output, Compute };
 enum class NodeKind { Combinational, Write, Call };
+enum class PartitionMode { Legacy, Equal, Adjacent, Graph };
 
 struct Node {
     NodeKind kind = NodeKind::Combinational;
@@ -108,12 +113,20 @@ struct Schedule {
     std::vector<Copy> copies;
     std::vector<stage1::DecodeFamily> decodeFamilies;
     std::size_t capacity = defaultCapacity;
+    PartitionMode partitionMode = PartitionMode::Legacy;
+    bool unboundedSameSource = false;
     double epsilon = 0.0;
     std::size_t boundaryCost = defaultBoundaryCost;
     std::size_t wakeCost = defaultWakeCost;
     std::size_t fixedCost = defaultFixedCost;
     PartitionMetrics partitionMetrics;
     std::optional<DuplicateMetrics> duplicateMetrics;
+    bool unboundedWrites = false;
+
+    std::size_t capacityLimit() const
+    {
+        return capacity ? capacity : std::numeric_limits<std::size_t>::max();
+    }
 };
 
 struct SessionSchedule {
@@ -185,7 +198,8 @@ std::vector<core::OperationId> effectTopologicalOperations(const core::Graph& gr
 std::vector<core::OperationId> orderedEffects(const core::Graph& graph);
 Cones classifyCones(const core::Graph& graph, std::size_t threads, bool activityDrivenOutputs = false);
 void coarsenGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads);
-void partitionGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads);
+void partitionGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads,
+                    std::istream* profile = nullptr);
 void duplicateGraph(core::Graph& graph, Schedule& schedule, const DuplicateOptions& options,
                     std::size_t threads, std::ostream* decisions = nullptr);
 WriteGrouping orderGraph(core::Graph& graph, Schedule& schedule, std::size_t threads);

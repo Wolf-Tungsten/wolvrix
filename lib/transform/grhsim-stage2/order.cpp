@@ -472,6 +472,8 @@ std::vector<NodeId> computeOrder(const std::vector<Node>& nodes, const Dependenc
 WriteGrouping groupWrites(const Graph& graph, Schedule& schedule, Owners& owners,
                           const Dependencies& dependencies)
 {
+    const auto capacity = schedule.unboundedWrites ? std::numeric_limits<std::size_t>::max()
+                                                   : schedule.capacityLimit();
     struct Group {
         NodeId pending = noNode;
         std::size_t lastUse = noNode;
@@ -562,8 +564,8 @@ WriteGrouping groupWrites(const Graph& graph, Schedule& schedule, Owners& owners
         auto& node = schedule.nodes[id];
         if (group->pending != noNode) {
             auto& pending = schedule.nodes[group->pending];
-            if (pending.gate != node.gate || pending.members.size() > schedule.capacity ||
-                node.members.size() > schedule.capacity - pending.members.size()) {
+            if (pending.gate != node.gate || pending.members.size() > capacity ||
+                node.members.size() > capacity - pending.members.size()) {
                 ++stats.capacitySplits;
                 flush(*group);
             }
@@ -579,7 +581,7 @@ WriteGrouping groupWrites(const Graph& graph, Schedule& schedule, Owners& owners
             node.members.clear();
             ++stats.mergedNodes;
         }
-        if (group->nodesRemaining == 0 || schedule.nodes[group->pending].members.size() >= schedule.capacity) {
+        if (group->nodesRemaining == 0 || schedule.nodes[group->pending].members.size() >= capacity) {
             stats.capacitySplits += group->nodesRemaining != 0;
             flush(*group);
             continue;
@@ -836,6 +838,8 @@ WriteGrouping orderGraph(Graph& graph, Schedule& schedule, std::size_t threads)
 PartitionImprovement optimizeOrderedGraph(const Graph& graph, Schedule& schedule,
                                           std::size_t threads)
 {
+    const auto capacity = schedule.unboundedWrites ? std::numeric_limits<std::size_t>::max()
+                                                   : schedule.capacityLimit();
     const auto edgeCount = [&] {
         std::size_t edges = 0;
         for (const auto& boundary : schedule.boundaries)
@@ -943,7 +947,7 @@ PartitionImprovement optimizeOrderedGraph(const Graph& graph, Schedule& schedule
                 continue;
             const auto destination = owners.find(candidate.user);
             if (destination == noNode || schedule.nodes[destination].kind != NodeKind::Write ||
-                !analysis[destination].pure || analysis[destination].weight >= schedule.capacity ||
+                !analysis[destination].pure || analysis[destination].weight >= capacity ||
                 position[destination] <= position[source])
                 continue;
             const auto operation = members[i - 1];
@@ -1017,7 +1021,7 @@ PartitionImprovement optimizeOrderedGraph(const Graph& graph, Schedule& schedule
         if (source.kind == NodeKind::Write && row.pure && !row.annotatedWrite) {
             if (!pendingWrites.empty() &&
                 (schedule.nodes[pendingWrites.front()].gate != source.gate ||
-                 pendingWeight > schedule.capacity || row.weight > schedule.capacity - pendingWeight)) {
+                 pendingWeight > capacity || row.weight > capacity - pendingWeight)) {
                 flush();
             }
             if (!gap.empty()) {
@@ -1053,7 +1057,7 @@ PartitionImprovement optimizeOrderedGraph(const Graph& graph, Schedule& schedule
             continue;
         if (compatible && row.pure && !row.annotatedWrite && source.kind == NodeKind::Write &&
             compacted.back().kind == source.kind && compacted.back().gate == source.gate &&
-            weight <= schedule.capacity && row.weight <= schedule.capacity - weight) {
+            weight <= capacity && row.weight <= capacity - weight) {
             auto& destination = compacted.back().members;
             destination.insert(destination.end(), source.members.begin(), source.members.end());
             weight += row.weight;

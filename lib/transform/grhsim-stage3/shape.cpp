@@ -10,6 +10,7 @@
 #include "slang/numeric/SVInt.h"
 
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cctype>
 #include <map>
@@ -1338,6 +1339,130 @@ std::optional<StorageCell> storageCell(std::string_view name) {
     return StorageCell{std::string(name.substr(0, bracket)), index};
 }
 
+DecodeShape planDecoder(const stage1::DecodeFamily& family, stage2::NodeId node,
+                        const ValueNames& names, const Boundaries& boundaries,
+                        const ActivityPlan& activity) {
+    DecodeShape result;
+    result.node = node;
+    result.input = names.at(family.input);
+    result.rows.reserve(family.rows.size());
+    for (const auto& item : family.rows) {
+        const auto cell = storageCell(names.at(item.result));
+        if (!cell)
+            throw std::logic_error("Decoder result has no persistent storage slot");
+        if (result.rows.empty()) {
+            result.resultPool = cell->pool;
+            result.resultBase = cell->index;
+        }
+        if (cell->pool != result.resultPool || cell->index != result.resultBase + result.rows.size())
+            throw std::logic_error("Decoder result storage is not contiguous");
+        bool eventResample = false;
+        if (const auto boundary = boundaries.find(item.result); boundary != boundaries.end()) {
+            const auto masks = activity.valueMasks(boundary->second);
+            result.words.insert(result.words.end(), masks.begin(), masks.end());
+            eventResample = activity.values[boundary->second].eventResample;
+        }
+        result.rows.push_back({cell->index, result.words.size(), eventResample});
+    }
+    return result;
+}
+
+std::string decoderLookup(const stage1::DecodeFamily& family) {
+    const auto& rows = family.rows;
+    const auto first = rows.front().constant;
+    const auto span = rows.back().constant - first;
+    // Zero is reserved for values that select no result. Dense families do
+    // not need a table for the translation from the input to an ordinal.
+    if (span < rows.size() * 2) {
+        std::string code = "const auto offset = input - " + hexWord(first) + ";\n";
+        if (span + 1 == rows.size())
+            return code + "const auto selected = offset <= " + hexWord(span) + " ? offset + 1 : 0;\n";
+        code += "static constexpr std::uint32_t slots[] = {\n";
+        std::size_t row = 0;
+        for (std::uint64_t offset = 0; offset <= span; ++offset) {
+            const auto match = row < rows.size() && rows[row].constant - first == offset;
+            code += number(match ? ++row : 0) + ", ";
+            if (offset % 16 == 15) code += '\n';
+        }
+        return code + "\n};\nconst auto selected = offset <= " + hexWord(span) + " ? slots[offset] : 0;\n";
+    }
+
+    // A compressed binary trie tests a strictly descending bit on each
+    // branch. Sparse lookup is bounded by the width of the input.
+    struct Branch { std::uint64_t bit; std::size_t zero, one; };
+    std::vector<Branch> branches;
+    const auto leafBase = rows.size() - 1;
+    branches.reserve(leafBase);
+    const auto build = [&](const auto& self, std::size_t begin, std::size_t end) -> std::size_t {
+        if (end - begin == 1) return leafBase + begin;
+        const auto bit = std::bit_floor(rows[begin].constant ^ rows[end - 1].constant);
+        const auto middle = std::partition_point(rows.begin() + begin, rows.begin() + end,
+            [bit](const stage1::DecodeRow& row) { return (row.constant & bit) == 0; }) - rows.begin();
+        const auto branch = branches.size();
+        branches.push_back({bit, 0, 0});
+        const auto zero = self(self, begin, middle);
+        const auto one = self(self, middle, end);
+        branches[branch] = {bit, zero, one};
+        return branch;
+    };
+    build(build, 0, rows.size());
+    std::string code = "struct Branch { std::uint64_t bit; std::size_t zero, one; };\n"
+                       "static constexpr Branch branches[] = {\n";
+    for (const auto& branch : branches)
+        code += "{" + hexWord(branch.bit) + ", " + number(branch.zero) + ", " + number(branch.one) + "},\n";
+    code += "};\nstatic constexpr std::uint64_t constants[] = {\n";
+    for (const auto& row : rows) code += hexWord(row.constant) + ",\n";
+    return code + "};\nstd::size_t cursor = 0;\n"
+        "while (cursor < " + number(leafBase) + ") {\n"
+        "const auto& branch = branches[cursor];\n"
+        "cursor = (input & branch.bit) ? branch.one : branch.zero;\n}\n"
+        "const auto row = cursor - " + number(leafBase) + ";\n"
+        "const auto selected = constants[row] == input ? row + 1 : 0;\n";
+}
+
+Statement lowerDecoder(const stage1::DecodeFamily& family, const stage2::Node& node,
+                       const DecodeShape& layout, const ActivityPlan& activity) {
+    const auto backward = std::ranges::any_of(layout.words, [](const auto& word) { return word.backward != 0; });
+    const auto resample = std::ranges::any_of(layout.rows, &DecodeShape::Row::eventResample);
+    std::string code = "{\nconst auto input = static_cast<std::uint64_t>(" + layout.input + ");\n";
+    code += decoderLookup(family);
+    if (!layout.words.empty()) {
+        code += "static constexpr std::size_t wordOffsets[] = {0,\n";
+        for (const auto& row : layout.rows) code += number(row.wordEnd) + ",\n";
+        code += "};\nstruct ActivityWord { std::size_t index; std::uint64_t mask;";
+        if (backward) code += " std::uint64_t backward;";
+        code += " };\nstatic constexpr ActivityWord readers[] = {\n";
+        for (const auto& word : layout.words) {
+            code += "{" + number(word.word) + ", " + hexWord(word.mask);
+            if (backward) code += ", " + hexWord(word.backward);
+            code += "},\n";
+        }
+        code += "};\n";
+    }
+    if (resample) {
+        code += "static constexpr bool resample[] = {\n";
+        for (const auto& row : layout.rows) code += row.eventResample ? "true,\n" : "false,\n";
+        code += "};\n";
+    }
+    code += "auto& previous = f54_decode_selected_[" + number(*node.decodeFamily) + "];\n"
+        "if (previous != selected) {\n"
+        "const auto publish = [&](std::size_t row, std::uint8_t value) {\n" +
+        layout.resultPool + "[" + number(layout.resultBase) + " + row] = value;\n";
+    if (!layout.words.empty()) {
+        code += "for (auto i = wordOffsets[row]; i < wordOffsets[row + 1]; ++i) {\n"
+                "const auto& word = readers[i];\n";
+        code += backward ? "changed |= activateBackward(word.index, word.mask, word.backward);\n"
+                         : activity.markActive("word.index", "word.mask") + "\n";
+        code += "}\n";
+    }
+    if (resample) code += "changed |= resample[row];\n";
+    code += "};\nif (previous != 0) publish(previous - 1, 0);\n"
+            "if (selected != 0) publish(selected - 1, 1);\nprevious = selected;\n";
+    if (activity.dynamicCounts) code += "f54_count_changed = true;\n";
+    code += "}\n}\n";
+    return {node.members.front(), std::move(code), {node.members.begin() + 1, node.members.end()}};
+}
+
 bool Lowering::arrayWrite(OperationId op) const {
     return stage2::isWrite(graph_.opKind(op)) &&
         !states_.at(stage2::stateDeclaration(graph_, op)).type.shape.empty();
@@ -2284,6 +2409,18 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
             activation(shape.activity, boundaries, port.value))});
     }
     for (const auto& node : schedule.nodes) {
+        if (node.decodeFamily) {
+            const auto& family = schedule.decodeFamilies.at(*node.decodeFamily);
+            for (const auto& row : family.rows) {
+                const auto [entry, inserted] = computeNames.try_emplace(row.result);
+                if (!inserted)
+                    throw std::logic_error("Decoder result already has a Compute storage slot");
+                entry->second = persistent.add("std::uint8_t");
+            }
+            ++shape.rewrites.decodeFamilies;
+            shape.rewrites.decodeComparisons += family.rows.size();
+            continue;
+        }
         for (const auto op : node.members) {
             const auto kind = graph.opKind(op);
             const bool held = kind == sim::op::dpicCall ||
@@ -2317,6 +2454,9 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                   maxFunctionOps, eventNames, elements);
     addConeFields(persistent, graph, schedule.cones.output, outputReads, {}, maxFunctionOps, outputNames, elements);
     persistent.declare(shape);
+    if (!schedule.decodeFamilies.empty())
+        addField(shape, "std::array<std::size_t, " + number(schedule.decodeFamilies.size()) + ">",
+                 "f54_decode_selected_");
     for (const auto& [id, name] : eventNames) computeNames.try_emplace(id, name);
     // Only actual Event-only values use Event storage from within Compute.
     // Shared Event and Compute operations own two independently sampled values.
@@ -2522,6 +2662,7 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
     shape.nodeGates.resize(nodeCount);
     shape.nodePrologues.resize(nodeCount);
     shape.nodeEpilogues.resize(nodeCount);
+    shape.decodeFamilies.resize(schedule.decodeFamilies.size());
     stage1::parallelFor(eventCount + outputCount + nodeCount + stateCount, threads, [&](std::size_t slot) {
         if (slot < eventCount) {
             lowerCone(slot, schedule.cones.event, Phase::Event, eventNames, eventShapes[slot]);
@@ -2536,6 +2677,16 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
         if (slot < nodeCount) {
             const auto& node = schedule.nodes[slot];
             auto& batch = nodeShapes[slot];
+            if (node.decodeFamily) {
+                const auto family = *node.decodeFamily;
+                auto& layout = shape.decodeFamilies.at(family);
+                layout = planDecoder(schedule.decodeFamilies.at(family), slot, computeNames, boundaries, shape.activity);
+                batch.statements.push_back(lowerDecoder(schedule.decodeFamilies[family], node, layout, shape.activity));
+                shape.nodeGates[slot] = gate(graph, event, node.gate);
+                shape.nodeDispatchStatements[slot] = 1;
+                shape.nodeUsesActivityTables[slot] = !layout.words.empty();
+                return;
+            }
             std::array<std::size_t, inlineActivityWords + 1> words{};
             std::array<std::uint64_t, inlineActivityWords + 1> backwardMasks{};
             std::size_t wordCount = 0;

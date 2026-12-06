@@ -162,6 +162,58 @@ void checkActivity(const Graph& graph, const stage2::Schedule& schedule, const A
     }
 }
 
+void checkDecoders(const stage2::Schedule& schedule, const Shape& shape, std::vector<std::string>& issues)
+{
+    if (shape.decodeFamilies.size() != schedule.decodeFamilies.size()) {
+        issues.emplace_back("Shape decoder family count differs from the schedule");
+        return;
+    }
+    if (shape.decodeFamilies.empty()) return;
+    std::unordered_map<ValueId, std::size_t, ValueIdHash> boundaries;
+    for (const auto& family : schedule.decodeFamilies)
+        for (const auto& row : family.rows)
+            boundaries.emplace(row.result, stage2::noNode);
+    for (std::size_t i = 0; i < schedule.boundaries.size(); ++i)
+        if (const auto found = boundaries.find(schedule.boundaries[i].value); found != boundaries.end())
+            found->second = i;
+    std::map<std::string_view, std::vector<std::pair<std::size_t, std::size_t>>> pools;
+    for (std::size_t id = 0; id < shape.decodeFamilies.size(); ++id) {
+        const auto& layout = shape.decodeFamilies[id];
+        const auto& family = schedule.decodeFamilies[id];
+        if (layout.node >= schedule.nodes.size() || schedule.nodes[layout.node].decodeFamily != id ||
+            layout.input.empty() || layout.resultPool.empty() || layout.rows.size() != family.rows.size() ||
+            shape.nodes[layout.node].size() != 1 || shape.nodeDispatchStatements[layout.node] != 1 ||
+            (shape.nodeUsesActivityTables[layout.node] != 0) != !layout.words.empty()) {
+            issues.emplace_back("Incomplete decoder shape for family " + std::to_string(id));
+            continue;
+        }
+        pools[layout.resultPool].emplace_back(layout.resultBase, layout.resultBase + layout.rows.size());
+        std::size_t begin = 0;
+        for (std::size_t row = 0; row < layout.rows.size(); ++row) {
+            const auto& result = layout.rows[row];
+            const auto boundary = boundaries.at(family.rows[row].result);
+            const auto expected = boundary == stage2::noNode ? std::span<const ActivityPlan::WordMask>{} :
+                shape.activity.valueMasks(boundary);
+            const bool resample = boundary != stage2::noNode && shape.activity.values[boundary].eventResample;
+            if (result.resultSlot != layout.resultBase + row || result.wordEnd < begin ||
+                result.wordEnd > layout.words.size() || result.eventResample != resample ||
+                !std::ranges::equal(expected, std::span(layout.words).subspan(begin, result.wordEnd - begin))) {
+                issues.emplace_back("Decoder result or activity mismatch in family " + std::to_string(id));
+                break;
+            }
+            begin = result.wordEnd;
+        }
+        if (begin != layout.words.size())
+            issues.emplace_back("Unexpected decoder activity entries in family " + std::to_string(id));
+    }
+    for (auto& [pool, ranges] : pools) {
+        std::ranges::sort(ranges);
+        for (std::size_t i = 1; i < ranges.size(); ++i)
+            if (ranges[i - 1].second > ranges[i].first)
+                issues.emplace_back("Decoder result slots overlap in " + std::string(pool));
+    }
+}
+
 } // namespace
 
 std::vector<std::string> verifyShape(const Graph& graph, const stage2::Schedule& schedule,
@@ -181,6 +233,7 @@ std::vector<std::string> verifyShape(const Graph& graph, const stage2::Schedule&
         issues.emplace_back("Shape boundary count differs from the stage-two checkpoint");
     if (shape.activity.preciseRoundContinuation)
         checkActivity(graph, schedule, shape.activity, threads, issues);
+    checkDecoders(schedule, shape, issues);
     const auto boundaryCount = std::min(shape.boundaryValues.size(), schedule.boundaries.size());
     const auto nodeCount = schedule.nodes.size();
     const auto stateEnd = nodeCount + schedule.states.size();
@@ -193,7 +246,8 @@ std::vector<std::string> verifyShape(const Graph& graph, const stage2::Schedule&
             if (gate.empty() || (gate == "true") != schedule.nodes[i].gate.empty())
                 sections[i].emplace_back(label + " has an inconsistent event gate");
             const auto& members = schedule.nodes[i].members;
-            if (!local || std::ranges::none_of(local->nodes[i].members, &LocalMember::omit)) {
+            if (schedule.nodes[i].decodeFamily || !local ||
+                std::ranges::none_of(local->nodes[i].members, &LocalMember::omit)) {
                 checkStatements(graph, members, shape.nodes[i], label, sections[i]);
             } else if (local->nodes[i].members.size() != members.size()) {
                 sections[i].emplace_back(label + " has an inconsistent local member plan");

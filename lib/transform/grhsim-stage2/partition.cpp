@@ -157,6 +157,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads)
     schedule.states.clear();
     schedule.boundaries.clear();
     schedule.copies.clear();
+    schedule.decodeFamilies.clear();
     schedule.duplicateMetrics.reset();
     schedule.epsilon = 0.0;
     auto& metrics = schedule.partitionMetrics;
@@ -246,6 +247,41 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads)
         return std::tuple{rows[i].component, sources[i], i};
     };
     std::ranges::sort(ordered, [&](uint32_t left, uint32_t right) { return key(left) < key(right); });
+    auto candidates = stage1::readDecodeFamilies(graph);
+    std::vector<uint32_t> decoder(candidates.empty() ? 0 : units.size(), noUnit);
+    for (auto& family : candidates) {
+        uint32_t first = noUnit;
+        for (const auto& entry : family.rows) {
+            const auto i = positions[entry.operation.index];
+            if (i == noUnit) {
+                first = noUnit;
+                break;
+            }
+            if (first == noUnit || key(i) < key(first))
+                first = i;
+        }
+        if (first == noUnit)
+            continue;
+        // Anchor the family at its earliest member. All operand producers
+        // must already be available there and effects must keep their order.
+        const bool atomic = std::ranges::all_of(family.rows, [&](const auto& entry) {
+            const auto i = positions[entry.operation.index];
+            if (rows[i].component != rows[first].component)
+                return false;
+            return std::ranges::all_of(std::span(inputs).subspan(offsets[i], offsets[i + 1] - offsets[i]),
+                [&](const Operand& operand) {
+                    const auto producer = operand.producer;
+                    return producer == noUnit || rows[producer].kind != NodeKind::Combinational ||
+                           rows[producer].external || key(producer) < key(first);
+                });
+        });
+        if (!atomic)
+            continue;
+        for (const auto& entry : family.rows)
+            decoder[positions[entry.operation.index]] = static_cast<uint32_t>(schedule.decodeFamilies.size());
+        metrics.units -= family.rows.size() - 1;
+        schedule.decodeFamilies.push_back(std::move(family));
+    }
     std::map<uint32_t, std::map<Gate, NodeId, GateLess>> writers;
     std::vector<std::size_t> weights;
     std::vector<WakeSources> nodeSources;
@@ -262,8 +298,22 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads)
     const auto fits = [&](std::size_t left, std::size_t right) {
         return left <= schedule.capacity && right <= schedule.capacity - left;
     };
+    std::vector<NodeId> decodeNodes(schedule.decodeFamilies.size(), noNode);
     for (const auto i : ordered) {
         const auto& row = rows[i];
+        if (!decoder.empty() && decoder[i] != noUnit) {
+            const auto family = decoder[i];
+            auto& node = decodeNodes[family];
+            if (node == noNode) {
+                node = schedule.nodes.size();
+                registerNode(row.kind, {}, i);
+                schedule.nodes[node].decodeFamily = family;
+                weights[node] = 1;
+                movable[node] = false;
+            }
+            schedule.nodes[node].members.push_back(units[i]);
+            continue;
+        }
         auto destination = schedule.nodes.size();
         if (destination && movable.back() && !row.external && nodeComponents.back() == row.component &&
             fits(weights.back(), row.weight) && sameSources(nodeSources.back(), sources[i])) {

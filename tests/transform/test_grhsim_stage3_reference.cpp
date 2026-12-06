@@ -71,7 +71,7 @@ std::string arrayCell(std::string member, std::span<const int64_t> shape, std::s
 }
 
 void writeHarness(const Graph& graph, const std::filesystem::path& directory, bool observeRounds,
-                  bool observeCompute, bool observeWrites, bool expectCountersDisabled) {
+                  bool observeCompute, bool observeWrites, bool expectCountersDisabled, bool reinitialize) {
     const auto model = identifier(graph.symbol());
     std::ofstream out(directory / "driver.cpp");
     out << "#include \"grhsim_" << model << ".hpp\"\n"
@@ -98,6 +98,7 @@ void writeHarness(const Graph& graph, const std::filesystem::path& directory, bo
         << "    std::ifstream input(\"inputs.txt\");\n"
         << "    for (std::size_t step = 0; input >> step;) {\n"
         << "        std::printf(\"@eval %zu\\n\", step);\n";
+    if (reinitialize) out << "        if (step == 16) sim.init();\n";
     const auto writeInput = [&](std::string name, ValueId value) {
         const auto type = graph.valueLogicalType(value);
         const auto leaf = type.leafWidth();
@@ -732,6 +733,54 @@ void writeArrayReadFixture(const std::filesystem::path& dir) {
     writeScheduleFixture(design, graph, dir / "array-reads-baseline.json");
 }
 
+constexpr std::array decoderDenseKeys{0, 1, 2, 3, 4, 5, 6, 7};
+constexpr std::array decoderSparseKeys{0, 2, 5, 7, 11, 16, 24, 31};
+
+void writeDecoderFixture(const std::filesystem::path& dir) {
+    Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const auto clk = input(graph, "clk");
+    const auto data = input(graph, "data", 8);
+    const auto reset = input(graph, "reset");
+    const auto dense = input(graph, "dense", 5);
+    const auto sparse = input(graph, "sparse", 5);
+    const auto makeFamily = [&](std::string_view prefix, ValueId index, std::span<const int> keys) {
+        std::vector<ValueId> results;
+        for (const auto key : keys) {
+            const auto name = std::string(prefix) + "_" + std::to_string(key);
+            const auto literal = constant(graph, name + "_key", 5, "5'd" + std::to_string(key));
+            const auto match = compute(graph, grh::op::eq, name, logic(),
+                                       key % 2 == 0 ? std::initializer_list<ValueId>{index, literal}
+                                                    : std::initializer_list<ValueId>{literal, index});
+            graph.bindOutputPort(name, match);
+            results.push_back(match);
+        }
+        return results;
+    };
+    const auto denseMatches = makeFamily("dense", dense, decoderDenseKeys);
+    const auto sparseMatches = makeFamily("sparse", sparse, decoderSparseKeys);
+    const auto joined = graph.createValue(graph.internSymbol("decoder_mask_value"), logic(16));
+    const auto concat = operation(graph, grh::op::concat, "decoder_mask", {}, {joined});
+    for (const auto match : denseMatches) graph.addOperand(concat, match);
+    for (const auto match : sparseMatches) graph.addOperand(concat, match);
+    const auto one = constant(graph, "one", 1, "1'b1");
+    state(graph, "seen_mask", logic(16), "16'h0");
+    write(graph, "capture_mask", "seen_mask", 0, {one, joined, clk});
+    graph.bindOutputPort("seen", read(graph, "seen_mask", logic(16)));
+    state(graph, "selected", logic(8), "8'h31");
+    write(graph, "capture", "selected", 0, {sparseMatches[1], data, clk});
+    graph.bindOutputPort("captured", read(graph, "selected", logic(8)));
+
+    const auto feedback = graph.createValue(graph.internSymbol("decoder_feedback"), logic());
+    const auto held = compute(graph, grh::op::bitOr, "feedback_hold", logic(), {denseMatches[1], feedback});
+    const auto keep = compute(graph, grh::op::bitNot, "feedback_keep", logic(), {reset});
+    operation(graph, grh::op::bitAnd, "feedback_result", {held, keep}, {feedback});
+    graph.bindOutputPort("feedback", feedback);
+    store(design, dir / "decoder-families.json");
+    writeScheduleFixture(design, graph, dir / "decoder-families-baseline.json");
+}
+
 void writePartialFlatArrayReadFixture(const std::filesystem::path& path) {
     Design design;
     auto& graph = design.createGraph("top");
@@ -1140,6 +1189,7 @@ void writeFixtures(const std::filesystem::path& dir) {
     writeArrayBatchFixture(dir / "array-write-batch.json");
     writeRoundTripFixture(dir);
     writeArrayReadFixture(dir);
+    writeDecoderFixture(dir);
     writePartialFlatArrayReadFixture(dir / "partial-flat-array-read.json");
     writeSignedIndexReadFixture(dir / "signed-index-read.json");
     writeInnerArrayBoundsFixture(dir / "inner-array-bounds.json");
@@ -1942,6 +1992,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
     const bool registerChain = name == "round-register-chain";
     const bool eventChain = name == "round-event-chain";
     const bool fixedPoint = name == "fixed-point";
+    const bool decoder = name == "decoder-families" || name == "decoder-families-baseline";
     const bool directedRounds = stateChange || memoryChange || wordDispatch || registerChain || eventChain;
     const bool observeRounds = directedRounds || fixedPoint;
     const bool observeCompute = observeNodeCounters && (wordDispatch || registerChain || eventChain || fixedPoint);
@@ -1980,14 +2031,14 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
             return graph.opKind(operation) == wolvrix::lib::transform::stage1::fixedPoint;
         }) == 1, "Latch feedback did not form one fixed-point unit");
     }
-    if (fixedPoint) {
+    if (fixedPoint || decoder) {
         require(std::ranges::any_of(graph.operations(), [&](OperationId operation) {
             return graph.opKind(operation) == wolvrix::lib::transform::stage1::fixedPoint;
         }), "Expected a fixed-point unit in the directed fixture");
     }
     if (!clocksAndSd && !memory)
         writeHarness(graph, output, observeRounds && observeNodeCounters, observeCompute, observeWrites,
-                     !observeNodeCounters);
+                     !observeNodeCounters, decoder);
     std::ofstream inputs(output / "inputs.txt");
     std::ofstream expected(output / "expected.txt", std::ios::binary);
     uint64_t random = 417;
@@ -2008,7 +2059,10 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
     unsigned localSource = 0x12, firstSample = 0, secondSample = 0, guarded = 0, outside = 0;
     unsigned firstHeld = 0, secondHeld = 0;
     bool previousClock = false;
+    std::optional<ScheduleInterpreter> resetDecoder;
     for (std::size_t step = 0; step < steps; ++step) {
+        if (decoder && step == 16)
+            resetDecoder.emplace(design, graph, schedule, probes, false, 256, primaryPolicy);
         Inputs directedInputs;
         if (stateChange) {
             const auto& row = stateWriteCases[step / 2];
@@ -2071,6 +2125,15 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
                 else if (port == "index") sample = step / 2 % 4;
                 else if (port == "select") sample = (step / 4) % 2;
                 else sample = next();
+            } else if (decoder) {
+                constexpr std::array denseValues{0, 1, 2, 8, 31, 7, 1, 0};
+                constexpr std::array sparseValues{0, 2, 5, 3, 8, 24, 2, 31};
+                const auto phase = (step / 2) % denseValues.size();
+                if (port == "clk") sample = step % 2;
+                else if (port == "reset") sample = phase == 4;
+                else if (port == "dense") sample = denseValues[phase];
+                else if (port == "sparse") sample = sparseValues[phase];
+                else sample = 0x40 + step;
             } else if (name == "guarded-construction") {
                 if (port == "clk") sample = step % 2;
                 else if (port == "en") sample = step / 2 % 3 != 0;
@@ -2166,7 +2229,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         const auto computeBefore = observeCompute || wordDispatch ? computeExecutions() : 0;
         grhsim_test::Observation result;
         try {
-            result = oracle.eval(stimulus);
+            result = resetDecoder ? resetDecoder->eval(stimulus) : oracle.eval(stimulus);
         } catch (const std::runtime_error& error) {
             if (name != "oscillating" || std::string_view(error.what()).find("fixed-point unit did not converge") == std::string_view::npos) throw;
             expected << "@error fixed-point unit did not converge\n";
@@ -2346,16 +2409,21 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
             expectRead("array_value", arrayReadLanes[step]);
         } else if (innerArrayBounds) {
             expectRead("array_value", innerArrayBoundsCases[step].expected);
+        } else if (decoder) {
+            for (const auto key : decoderDenseKeys)
+                expectRead("dense_" + std::to_string(key), stimulus.at("dense") == key ? "1" : "0");
+            for (const auto key : decoderSparseKeys)
+                expectRead("sparse_" + std::to_string(key), stimulus.at("sparse") == key ? "1" : "0");
         }
         for (const auto& [port, bits] : result.outputs) expected << "@output " << port << '=' << bitsHex(bits) << '\n';
         expected << "@state\n";
         for (const auto& [state, bits] : result.states) expected << state << '=' << bitsHex(bits) << '\n';
         expected << "@end\n";
     }
-    if (observeWrites) {
+    if (observeWrites || (decoder && observeNodeCounters)) {
         std::ofstream executions(output / "node-executions.txt");
         for (std::size_t node = 0; node < schedule.nodes.size(); ++node)
-            executions << oracle.executions(node) << '\n';
+            executions << (resetDecoder ? resetDecoder->executions(node) : oracle.executions(node)) << '\n';
         require(static_cast<bool>(executions), "Could not write expected per-node execution counts");
     }
 }

@@ -134,6 +134,8 @@ void writeModelRecord(const std::filesystem::path& path, const Model& model,
            << ",\n    \"grouped_writes\": " << rewrites.groupedWrites
            << ",\n    \"scalar_change_checked_writes\": " << rewrites.scalarChangeCheckedWrites
            << ",\n    \"array_change_checked_writes\": " << rewrites.arrayChangeCheckedWrites
+           << ",\n    \"decode_families\": " << rewrites.decodeFamilies
+           << ",\n    \"decode_comparisons\": " << rewrites.decodeComparisons
            << ",\n    \"direct_element_reads\": " << rewrites.reads.directElementReads
            << ",\n    \"inline_row_reads\": " << rewrites.reads.inlineRowReads
            << ",\n    \"borrowed_row_reads\": " << rewrites.reads.borrowedRowReads

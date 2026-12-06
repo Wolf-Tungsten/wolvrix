@@ -3,6 +3,7 @@
 #include "core/detail/serialization_ids.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <stdexcept>
 
 namespace wolvrix::lib::transform::stage2 {
@@ -13,6 +14,7 @@ constexpr int64_t version = 1;
 constexpr std::string_view epsilonKey = "f54.stage2.epsilon";
 constexpr std::string_view duplicateCountsKey = "f54.stage2.duplicate-counts";
 constexpr std::string_view duplicateCostsKey = "f54.stage2.duplicate-costs";
+constexpr std::string_view decodeKey = "f54.stage2.decode-families";
 
 struct LocalIds {
     explicit LocalIds(const Graph& graph)
@@ -190,6 +192,27 @@ void publishSchedule(Graph& graph, const Schedule& schedule)
         rows.push_back(operation(copy.copy));
         rows.push_back(encodeNode(copy.destination));
     }
+    if (schedule.decodeFamilies.empty()) {
+        graph.eraseMetadata(decodeKey);
+    } else {
+        std::vector<NodeId> owners(schedule.decodeFamilies.size(), noNode);
+        for (NodeId node = 0; node < schedule.nodes.size(); ++node)
+            if (schedule.nodes[node].decodeFamily)
+                owners.at(*schedule.nodes[node].decodeFamily) = node;
+        Rows decode{static_cast<int64_t>(schedule.decodeFamilies.size())};
+        for (std::size_t i = 0; i < schedule.decodeFamilies.size(); ++i) {
+            const auto& family = schedule.decodeFamilies[i];
+            decode.push_back(encodeNode(owners[i]));
+            decode.push_back(value(family.input));
+            decode.push_back(static_cast<int64_t>(family.rows.size()));
+            for (const auto& entry : family.rows) {
+                decode.push_back(std::bit_cast<int64_t>(entry.constant));
+                decode.push_back(operation(entry.operation));
+                decode.push_back(value(entry.result));
+            }
+        }
+        graph.setMetadata(decodeKey, std::move(decode));
+    }
     graph.setMetadata(epsilonKey, schedule.epsilon);
     if (const auto& metrics = schedule.duplicateMetrics) {
         const auto& a = metrics->before;
@@ -286,6 +309,31 @@ Schedule readSchedule(const Graph& graph)
     });
     result.copies = reader.list<Copy>([&] { return Copy{readOperation(), readOperation(), readNode()}; });
     reader.finish();
+    const auto decodeEntry = std::ranges::find(metadata, decodeKey, &AttrKV::key);
+    if (decodeEntry != metadata.end()) {
+        const auto* decodeRows = std::get_if<Rows>(&decodeEntry->value);
+        if (!decodeRows)
+            throw std::invalid_argument("Invalid stage-two decoder checkpoint");
+        Reader decode(graph, *decodeRows);
+        const auto count = decode.listSize();
+        result.decodeFamilies.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto node = decode.node();
+            if (node >= result.nodes.size() || result.nodes[node].decodeFamily ||
+                result.nodes[node].kind != NodeKind::Combinational || !result.nodes[node].gate.empty())
+                throw std::invalid_argument("Invalid stage-two decoder node");
+            stage1::DecodeFamily family{.input = decode.value(), .rows = decode.list<stage1::DecodeRow>([&] {
+                return stage1::DecodeRow{std::bit_cast<uint64_t>(decode.next()), decode.operation(), decode.value()};
+            })};
+            if (family.rows.size() < stage1::minDecodeRows ||
+                family.rows.size() != result.nodes[node].members.size() ||
+                std::ranges::adjacent_find(family.rows, std::greater_equal{}, &stage1::DecodeRow::constant) != family.rows.end())
+                throw std::invalid_argument("Invalid stage-two decoder rows");
+            result.nodes[node].decodeFamily = i;
+            result.decodeFamilies.push_back(std::move(family));
+        }
+        decode.finish();
+    }
     return result;
 }
 

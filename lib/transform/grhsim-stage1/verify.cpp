@@ -122,6 +122,11 @@ std::vector<std::string> verifyGraph(const Graph& graph, std::size_t threads)
         issues.push_back("Invalid or missing default activity rate");
     const auto declarationProblems = graph.validateDeclaredSymbols();
     issues.insert(issues.end(), declarationProblems.begin(), declarationProblems.end());
+    try {
+        readDecodeFamilies(graph);
+    } catch (const std::exception& error) {
+        issues.push_back(error.what());
+    }
 
     const auto operations = graph.operations();
     const auto values = graph.values();

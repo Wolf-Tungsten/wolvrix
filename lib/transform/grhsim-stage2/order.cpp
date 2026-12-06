@@ -877,6 +877,10 @@ PartitionImprovement optimizeOrderedGraph(const Graph& graph, Schedule& schedule
     stage1::parallelFor(schedule.nodes.size(), threads, [&](NodeId node) {
         const auto& source = schedule.nodes[node];
         auto& row = analysis[node];
+        if (source.decodeFamily) {
+            row.weight = 1;
+            return;
+        }
         row.weight = source.members.size();
         if (source.kind == NodeKind::Combinational)
             row.candidates.resize(source.members.size());

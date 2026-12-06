@@ -65,7 +65,7 @@ NodeId ownerOf(const Graph& graph, const std::vector<NodeId>& owners, ValueId va
 
 bool canReceive(const Graph& graph, const Node& node)
 {
-    if (node.kind == NodeKind::Call || node.members.empty())
+    if (node.kind == NodeKind::Call || node.members.empty() || node.decodeFamily)
         return false;
     return std::ranges::all_of(node.members, [&](OperationId member) {
         const auto kind = graph.opKind(member);
@@ -238,7 +238,7 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
     stage1::parallelFor(nodeCount, threads, [&](NodeId producer) {
         const auto& source = schedule.nodes[producer];
         const auto size = source.members.size();
-        if (source.kind != NodeKind::Combinational || !source.gate.empty() ||
+        if (source.kind != NodeKind::Combinational || !source.gate.empty() || source.decodeFamily ||
             !size || size > options.maxMembers || size >= schedule.capacity ||
             !std::ranges::all_of(source.members, [&](OperationId member) {
                 return cheapOperation(graph, member);

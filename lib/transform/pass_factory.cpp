@@ -81,6 +81,7 @@ namespace wolvrix::lib::transform
             "grhsim-stage1-share",
             "grhsim-stage1-cheapen",
             "grhsim-stage1-state",
+            "grhsim-stage1-decode",
             "grhsim-stage1-verify",
             "grhsim-stage1-model",
             "grhsim-stage2-cones",

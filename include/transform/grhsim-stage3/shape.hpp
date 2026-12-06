@@ -104,6 +104,21 @@ struct ReadShapeStats {
     std::size_t nativeArraySlices = 0;
 };
 
+struct DecodeShape {
+    struct Row {
+        std::size_t resultSlot = 0;
+        std::size_t wordEnd = 0;
+        bool eventResample = false;
+    };
+
+    stage2::NodeId node = stage2::noNode;
+    std::string input;
+    std::string resultPool;
+    std::size_t resultBase = 0;
+    std::vector<Row> rows;
+    std::vector<ActivityPlan::WordMask> words;
+};
+
 struct Shape {
     struct Rewrites {
         std::size_t elementConcats = 0;
@@ -114,6 +129,8 @@ struct Shape {
         std::size_t groupedWrites = 0;
         std::size_t scalarChangeCheckedWrites = 0;
         std::size_t arrayChangeCheckedWrites = 0;
+        std::size_t decodeFamilies = 0;
+        std::size_t decodeComparisons = 0;
         ReadShapeStats reads;
     } rewrites;
     std::string className;
@@ -138,6 +155,7 @@ struct Shape {
     std::vector<std::string> nodeGates; // C++ predicates indexed by node ID.
     std::vector<core::ValueId> boundaryValues; // Stage-two boundary order.
     std::vector<FixedPointShape> fixedPoints;
+    std::vector<DecodeShape> decodeFamilies; // Stage-two family order.
     ActivityPlan activity;
     int32_t maxNativeWidth = 0;
     bool usesLargeBits = false;

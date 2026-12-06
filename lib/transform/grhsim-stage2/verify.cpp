@@ -605,6 +605,36 @@ std::vector<std::string> verifySchedule(const Graph& graph, const Schedule& sche
     append(independent[6]);
     append(independent[7]);
     append(independent[8]);
+    try {
+        const auto tagged = stage1::readDecodeFamilies(graph);
+        std::unordered_map<OperationId, const stage1::DecodeFamily*, OperationIdHash> originals;
+        for (const auto& family : tagged)
+            originals.emplace(family.rows.front().operation, &family);
+        std::vector<uint8_t> seen(schedule.decodeFamilies.size());
+        for (NodeId id = 0; id < schedule.nodes.size(); ++id) {
+            const auto& node = schedule.nodes[id];
+            if (!node.decodeFamily)
+                continue;
+            const auto index = *node.decodeFamily;
+            if (index >= schedule.decodeFamilies.size() || seen[index] ||
+                node.kind != NodeKind::Combinational || !node.gate.empty()) {
+                issues.push_back("Invalid stage-two decoder node " + std::to_string(id));
+                continue;
+            }
+            seen[index] = true;
+            const auto& family = schedule.decodeFamilies[index];
+            const auto original = family.rows.empty() ? originals.end() : originals.find(family.rows.front().operation);
+            if (original == originals.end() || *original->second != family || family.rows.size() != node.members.size() ||
+                !std::ranges::all_of(family.rows, [&](const auto& row) {
+                    return facts.at(row.operation).node == id && facts.at(row.operation).occurrences == 1;
+                }))
+                issues.push_back("Stage-two decoder node lost family members: " + std::to_string(id));
+        }
+        if (std::ranges::find(seen, uint8_t{0}) != seen.end())
+            issues.push_back("Stage-two decoder family has no owner node");
+    } catch (const std::exception& error) {
+        issues.push_back(error.what());
+    }
     return issues;
 }
 

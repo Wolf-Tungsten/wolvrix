@@ -1,7 +1,7 @@
 #ifndef WOLVRIX_TRANSFORM_GRHSIM_STAGE2_HPP
 #define WOLVRIX_TRANSFORM_GRHSIM_STAGE2_HPP
 
-#include "core/transform.hpp"
+#include "transform/grhsim-stage1/stage1.hpp"
 
 #include <array>
 #include <cstddef>
@@ -27,6 +27,7 @@ struct Node {
     NodeKind kind = NodeKind::Combinational;
     Gate gate; // Empty denotes the always-true gate.
     std::vector<core::OperationId> members; // Execution order after orderGraph.
+    std::optional<std::size_t> decodeFamily = std::nullopt;
 };
 
 struct Cones {
@@ -104,6 +105,7 @@ struct Schedule {
     std::vector<State> states; // Declaration order.
     std::vector<Boundary> boundaries;
     std::vector<Copy> copies;
+    std::vector<stage1::DecodeFamily> decodeFamilies;
     std::size_t capacity = defaultCapacity;
     double epsilon = 0.0;
     std::size_t boundaryCost = defaultBoundaryCost;

@@ -62,6 +62,13 @@ void writeModel(const std::filesystem::path& path, const Schedule& schedule, con
            << ",\n  \"mixed_group_writes\": " << model.mixedGroupWrites
            << ",\n  \"singleton_group_writes\": " << model.singletonGroupWrites
            << ",\n  \"nba_group_writes\": " << model.nbaGroupWrites;
+    if (!schedule.decodeFamilies.empty()) {
+        std::size_t comparisons = 0;
+        for (const auto& family : schedule.decodeFamilies)
+            comparisons += family.rows.size();
+        output << ",\n  \"decode_families\": " << schedule.decodeFamilies.size()
+               << ",\n  \"decode_comparisons\": " << comparisons;
+    }
     std::size_t published = 0;
     std::size_t count = 0;
     for (const auto& boundary : schedule.boundaries) {
@@ -169,6 +176,11 @@ public:
                                 " units=" + std::to_string(metrics.units) +
                                 " operands=" + std::to_string(metrics.dependencyOperands) +
                                 " source_bytes=" + std::to_string(metrics.sourceBytes));
+                    std::size_t comparisons = 0;
+                    for (const auto& family : schedule.decodeFamilies)
+                        comparisons += family.rows.size();
+                    info(graph, "stage-two decoder families=" + std::to_string(schedule.decodeFamilies.size()) +
+                                " comparisons=" + std::to_string(comparisons));
                     break;
                 }
                 case Step::Duplicate: {

@@ -1,6 +1,7 @@
 #include "core/wolvrix.hpp"
 #include "core/detail/attribute_keys.hpp"
 #include "core/detail/block_executor.hpp"
+#include "core/detail/firrtl_provenance.hpp"
 #include "core/detail/graph_profile.hpp"
 #include "core/detail/json_attributes.hpp"
 #include "core/op_definition.hpp"
@@ -32,6 +33,185 @@
 
 namespace wolvrix::lib::core
 {
+    namespace detail {
+        namespace {
+            constexpr std::size_t firrtlSourceLimit = 8;
+            constexpr std::size_t firrtlSourceFields = 5;
+
+            auto sourceOrder(const FirrtlSource& source) {
+                return std::tie(source.file, source.line, source.instance, source.module, source.scala);
+            }
+
+            FirrtlProvenance sourceLocation(const std::optional<SrcLoc>& location,
+                                             std::string_view module, std::string_view instance) {
+                FirrtlProvenance result;
+                if (location && location->pass == "ingest-firrtl" && location->line != 0) {
+                    result.sources.push_back({location->file, std::string(module), std::string(instance),
+                                              location->line, location->note});
+                }
+                return result;
+            }
+        }
+
+        bool firrtlProvenanceEnabled() {
+            static const bool enabled = [] {
+                const auto* setting = std::getenv("F54_PROVENANCE");
+                return setting && std::string_view(setting) == "1";
+            }();
+            return enabled;
+        }
+
+        FirrtlProvenance firrtlProvenance(const Graph& graph, OperationId operation) {
+            if (!operation) return {};
+            const auto attrs = graph.opAttrRange(operation);
+            FirrtlProvenance result;
+            if (const auto attr = attrs.find(firrtlProvenanceKey)) {
+                const auto values = attr->value().asStringList();
+                if (values.size() % firrtlSourceFields)
+                    throw std::invalid_argument("Malformed FIRRTL provenance");
+                result.sources.reserve(values.size() / firrtlSourceFields);
+                for (std::size_t i = 0; i < values.size(); i += firrtlSourceFields) {
+                    uint32_t line = 0;
+                    const std::string_view field = values[i + 3];
+                    const auto parsed = std::from_chars(field.data(), field.data() + field.size(), line);
+                    if (parsed.ec != std::errc{} || parsed.ptr != field.data() + field.size())
+                        throw std::invalid_argument("Malformed FIRRTL provenance line");
+                    result.sources.push_back({std::string(values[i]), std::string(values[i + 1]),
+                        std::string(values[i + 2]), line, std::string(values[i + 4])});
+                }
+            } else if (const auto instance = attrs.find(firrtlInstanceKey)) {
+                const auto location = graph.opSrcLoc(operation);
+                const auto path = instance->value().asString();
+                const auto separator = path.find('\n');
+                if (separator == std::string_view::npos)
+                    throw std::invalid_argument("Malformed FIRRTL provenance instance");
+                result = sourceLocation(location, path.substr(0, separator), path.substr(separator + 1));
+            } else {
+                result = sourceLocation(graph.opSrcLoc(operation), graph.symbol(), graph.symbol());
+            }
+            if (const auto attr = attrs.find(firrtlTruncationKey))
+                result.truncated = static_cast<uint64_t>(attr->value().asInt());
+            if (const auto attr = attrs.find(firrtlSyntheticKey))
+                result.synthetic = attr->value().asBool();
+            return result;
+        }
+
+        FirrtlProvenance firrtlValueProvenance(const Graph& graph, ValueId value, std::string_view instance) {
+            if (!value) return {};
+            auto result = firrtlProvenance(graph, graph.valueDef(value));
+            if (result.sources.empty())
+                result = sourceLocation(graph.valueSrcLoc(value), graph.symbol(), graph.symbol());
+            if (!instance.empty())
+                for (auto& source : result.sources) source.instance = instance;
+            return result;
+        }
+
+        void mergeFirrtlProvenance(FirrtlProvenance& target, const FirrtlProvenance& source) {
+            target.sources.insert(target.sources.end(), source.sources.begin(), source.sources.end());
+            std::ranges::sort(target.sources, {}, sourceOrder);
+            const auto duplicates = std::ranges::unique(target.sources);
+            target.sources.erase(duplicates.begin(), duplicates.end());
+            target.truncated += source.truncated;
+            if (target.sources.size() > firrtlSourceLimit) {
+                target.truncated += target.sources.size() - firrtlSourceLimit;
+                target.sources.resize(firrtlSourceLimit);
+            }
+        }
+
+        void addFirrtlProvenance(Graph& graph, OperationId op, const FirrtlProvenance& source, bool synthetic) {
+            if (!firrtlProvenanceEnabled() || !op) return;
+            if (source.sources.empty() && !source.truncated && !synthetic) return;
+            auto target = firrtlProvenance(graph, op);
+            mergeFirrtlProvenance(target, source);
+            if (!target.sources.empty()) {
+                std::vector<std::string> entries;
+                entries.reserve(target.sources.size() * firrtlSourceFields);
+                for (auto& entry : target.sources) {
+                    entries.push_back(std::move(entry.file));
+                    entries.push_back(std::move(entry.module));
+                    entries.push_back(std::move(entry.instance));
+                    entries.push_back(std::to_string(entry.line));
+                    entries.push_back(std::move(entry.scala));
+                }
+                graph.setAttr(op, firrtlProvenanceKey, std::move(entries));
+                graph.eraseAttr(op, firrtlInstanceKey);
+            }
+            if (target.truncated)
+                graph.setAttr(op, firrtlTruncationKey, static_cast<int64_t>(target.truncated));
+            if (synthetic)
+                graph.setAttr(op, firrtlSyntheticKey, true);
+        }
+
+        void mergeFirrtlProvenance(Graph& target, OperationId op, const Graph& source,
+                                  OperationId sourceOp, std::string_view instance, bool synthetic) {
+            if (!firrtlProvenanceEnabled() || !op || (op == sourceOp && &target == &source)) return;
+            auto provenance = firrtlProvenance(source, sourceOp);
+            if (!instance.empty())
+                for (auto& entry : provenance.sources)
+                    if (entry.instance == source.symbol()) entry.instance = instance;
+            addFirrtlProvenance(target, op, provenance, synthetic);
+        }
+
+        void copyFirrtlProvenance(Graph& target, OperationId op, const Graph& source, OperationId sourceOp) {
+            if (!firrtlProvenanceEnabled() || (op == sourceOp && &target == &source)) return;
+            for (const auto key : {firrtlProvenanceKey, firrtlTruncationKey, firrtlSyntheticKey, firrtlInstanceKey}) {
+                const auto attribute = source.opAttrRange(sourceOp).find(key);
+                const auto existing = target.opAttrRange(op).find(key);
+                if (attribute && (!existing || !(attribute->value() == existing->value())))
+                    target.setAttrView(op, key, attribute->value());
+                else if (!attribute && existing)
+                    target.eraseAttr(op, key);
+            }
+        }
+
+        void setFirrtlInstance(Graph& graph, OperationId op, std::string_view module, std::string_view instance) {
+            if (module == instance) return;
+            auto name = std::string(module);
+            name += '\n';
+            name += instance;
+            graph.setAttr(op, firrtlInstanceKey, std::move(name));
+        }
+
+        void relocateFirrtlInstance(Graph& graph, OperationId op, std::string_view module, std::string_view instance) {
+            auto provenance = firrtlProvenance(graph, op);
+            for (auto& source : provenance.sources)
+                if (source.instance == module) source.instance = instance;
+            std::ranges::sort(provenance.sources, {}, sourceOrder);
+            graph.eraseAttr(op, firrtlProvenanceKey);
+            graph.eraseAttr(op, firrtlTruncationKey);
+            addFirrtlProvenance(graph, op, provenance);
+        }
+
+        void markFirrtlSynthetic(Graph& graph, OperationId operation, std::span<const ValueId> servedValues) {
+            if (!firrtlProvenanceEnabled()) return;
+            FirrtlProvenance provenance;
+            for (const auto value : servedValues)
+                mergeFirrtlProvenance(provenance, firrtlValueProvenance(graph, value));
+            addFirrtlProvenance(graph, operation, provenance, true);
+        }
+
+        FirrtlCoverage firrtlCoverage(const Graph& graph) {
+            FirrtlCoverage result;
+            for (const auto operation : graph.operations()) {
+                ++result.operations;
+                const auto attrs = graph.opAttrRange(operation);
+                const auto synthetic = attrs.find(firrtlSyntheticKey);
+                const auto discarded = attrs.find(firrtlTruncationKey);
+                const auto provenance = attrs.find(firrtlProvenanceKey);
+                if (synthetic && synthetic->value().asBool()) {
+                    ++result.synthetic;
+                } else if (provenance && !provenance->value().asStringList().empty()) {
+                    ++result.sourced;
+                } else if (const auto loc = graph.opSrcLoc(operation); loc && loc->pass == "ingest-firrtl" && loc->line) {
+                    ++result.sourced;
+                } else {
+                    ++result.missing;
+                }
+                if (discarded) result.truncated += static_cast<uint64_t>(discarded->value().asInt());
+            }
+            return result;
+        }
+    } // namespace detail
 
     namespace {
         constexpr uint32_t SharedAttributeKey = 0x80000000;
@@ -6664,6 +6844,8 @@ namespace wolvrix::lib::core
     void Graph::replaceAllUses(ValueId from, ValueId to)
     {
         guardShapeAlias(from, to, "replaceAllUses");
+        if (detail::firrtlProvenanceEnabled() && from && to && from != to)
+            detail::mergeFirrtlProvenance(*this, valueDef(to), valueDef(from));
         observeSemanticErase(from);
         GraphStore &builder = mutableStore();
         builder.replaceAllUses(from, to);
@@ -6790,6 +6972,9 @@ namespace wolvrix::lib::core
         {
             guardShapeAlias(results[i], replacementResults[i], "eraseOp");
         }
+        if (detail::firrtlProvenanceEnabled())
+            for (std::size_t i = 0; i < n; ++i)
+                detail::mergeFirrtlProvenance(*this, valueDef(replacementResults[i]), op);
         observeSemanticErase(op, replacementResults);
         GraphStore &builder = mutableStore();
         SymbolId declaredSymbol;
@@ -7113,6 +7298,7 @@ namespace wolvrix::lib::core
             ? sourceId : context ? importSrcLoc(source, sourceId, *context)
                                  : target.importSrcLoc(*source.store_, sourceId);
         target.operations_[index].srcLoc = targetId;
+        detail::copyFirrtlProvenance(*this, op, source, sourceOp);
         if (sourceId && detail::graphProfileEnabled()) {
             const auto& record = source.store_->srcLoc(sourceId);
             const uint64_t bytes = source.store_->string(record.file).size() +

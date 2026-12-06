@@ -82,10 +82,18 @@ ActivityPlan buildActivityPlan(const core::Graph& graph, const stage2::Schedule&
                                std::size_t threads, bool preciseRoundContinuation = false);
 
 struct Statement {
+    struct ValueSite {
+        std::size_t line;
+        core::ValueId value;
+    };
+
     core::OperationId operation; // Empty for port and runtime scaffolding.
     std::string code;
     // Table-driven batches represent several consecutive scheduled operations.
     std::vector<core::OperationId> additionalOperations = {};
+    core::ValueId servedValue = {};
+    std::vector<ValueSite> valueSites = {};
+    std::vector<core::OperationId> provenanceOperations = {};
 };
 
 struct FixedPointShape {

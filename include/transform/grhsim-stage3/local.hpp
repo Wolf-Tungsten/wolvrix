@@ -61,6 +61,7 @@ struct LocalCache {
     core::ValueId value;
     std::size_t member = 0;
     std::size_t guard = stage2::noNode;
+    std::vector<core::OperationId> consumers;
 
     bool operator==(const LocalCache&) const = default;
 };
@@ -92,6 +93,8 @@ struct LocalNode {
     std::vector<LocalMember> members;
     std::vector<LocalExpression> expressions;
     std::unordered_map<core::ValueId, core::ValueId, core::ValueIdHash> aliases;
+    std::unordered_map<core::OperationId, std::vector<core::OperationId>,
+                       core::OperationIdHash> provenanceAliases;
     std::vector<LocalCache> loads;
     std::vector<LocalCache> conditions;
     std::shared_ptr<const GuardedWrites> guards;

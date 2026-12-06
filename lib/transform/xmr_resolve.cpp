@@ -1,5 +1,6 @@
 #include "transform/xmr_resolve.hpp"
 #include "core/detail/rewrite_provenance.hpp"
+#include "core/detail/firrtl_provenance.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "input_validation.hpp"
@@ -372,6 +373,7 @@ namespace wolvrix::lib::transform
                             std::string_view note) -> wolvrix::lib::core::OperationId {
             wolvrix::lib::core::OperationId op = graph.createOperation(kind, sym);
             graph.setOpSrcLoc(op, makeLoc(note));
+            core::detail::markFirrtlSynthetic(graph, op, {});
             return op;
         };
 
@@ -626,6 +628,7 @@ namespace wolvrix::lib::transform
             const auto storageOwners = graph.opSemanticIds(storage.opId);
             const std::vector<core::SemanticId> members(storageOwners.begin(), storageOwners.end());
             graph.setOpSemanticIds(op, members);
+            core::detail::mergeFirrtlProvenance(graph, op, storage.opId, true);
             graph.setValueSemanticIds(value, members);
             result.changed = true;
             return value;
@@ -1127,6 +1130,7 @@ namespace wolvrix::lib::transform
                     writerOrders[leafGraph].assign(*leafGraph, writeOp, leafName);
                     leafGraph->setAttr(writeOp, "eventEdge", *eventEdgesOpt);
                     leafGraph->setOpSemanticIds(writeOp, storageWriteMembers(*leafGraph, *storage, leafName));
+                    core::detail::mergeFirrtlProvenance(*leafGraph, writeOp, root, opId);
                     if (leafGraph == &root) appendMembers(root, writeOp, root.opSemanticIds(opId));
                     result.changed = true;
                     return true;
@@ -1144,6 +1148,7 @@ namespace wolvrix::lib::transform
                     leafGraph->setAttr(writeOp, "latchSymbol", leafName);
                     writerOrders[leafGraph].assign(*leafGraph, writeOp, leafName);
                     leafGraph->setOpSemanticIds(writeOp, storageWriteMembers(*leafGraph, *storage, leafName));
+                    core::detail::mergeFirrtlProvenance(*leafGraph, writeOp, root, opId);
                     if (leafGraph == &root) appendMembers(root, writeOp, root.opSemanticIds(opId));
                     result.changed = true;
                     return true;
@@ -1160,6 +1165,7 @@ namespace wolvrix::lib::transform
                 writerOrders[leafGraph].assign(*leafGraph, writeOp, leafName);
                 leafGraph->setAttr(writeOp, "eventEdge", *eventEdgesOpt);
                 leafGraph->setOpSemanticIds(writeOp, storageWriteMembers(*leafGraph, *storage, leafName));
+                core::detail::mergeFirrtlProvenance(*leafGraph, writeOp, root, opId);
                 if (leafGraph == &root) appendMembers(root, writeOp, root.opSemanticIds(opId));
                 result.changed = true;
                 return true;
@@ -1184,6 +1190,7 @@ namespace wolvrix::lib::transform
             leafGraph->addOperand(assign, drivers.front());
             leafGraph->addResult(assign, *replacement);
             leafGraph->setOpSemanticIds(assign, leafGraph->valueSemanticIds(*replacement));
+            core::detail::mergeFirrtlProvenance(*leafGraph, assign, root, opId);
             if (leafGraph == &root) appendMembers(root, assign, root.opSemanticIds(opId));
             result.changed = true;
             return true;

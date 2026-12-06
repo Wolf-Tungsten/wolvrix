@@ -1,6 +1,7 @@
 #include "transform/grhsim-stage3/shape.hpp"
 
 #include "core/attributes.hpp"
+#include "core/detail/firrtl_provenance.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grh/builders.hpp"
@@ -127,19 +128,24 @@ struct AvailableExpression {
 struct UseCount {
     std::size_t first;
     std::size_t count;
+    std::vector<OperationId> consumers;
 };
 
 struct Uses {
     std::unordered_map<ValueId, std::size_t, ValueIdHash> indexes;
     std::vector<std::pair<ValueId, UseCount>> ordered;
 
-    void add(ValueId value, std::size_t member)
+    void add(ValueId value, std::size_t member, OperationId consumer)
     {
         const auto [found, inserted] = indexes.try_emplace(value, ordered.size());
         if (inserted)
             ordered.emplace_back(value, UseCount{member, 1});
         else
             ++ordered[found->second].second.count;
+        if (consumer) {
+            auto& consumers = ordered[found->second].second.consumers;
+            if (consumers.empty() || consumers.back() != consumer) consumers.push_back(consumer);
+        }
     }
 };
 
@@ -960,6 +966,10 @@ void NodePlanner::planMember(std::size_t index)
     }
 
     if (rewrite.replacement.valid() && !published(result)) {
+        if (core::detail::firrtlProvenanceEnabled()) {
+            if (const auto common = graph_.valueDef(rewrite.replacement))
+                plan_.provenanceAliases[common].push_back(operation);
+        }
         rewrite.omit = true;
         plan_.aliases.emplace(result, rewrite.replacement);
         return;
@@ -1069,6 +1079,7 @@ void NodePlanner::dropDead()
 
 void NodePlanner::planCaches()
 {
+    const bool provenance = core::detail::firrtlProvenanceEnabled();
     std::unordered_map<std::size_t, Uses> conditionUses;
     for (std::size_t i = 0; i < node_.members.size(); ++i) {
         const auto operation = node_.members[i];
@@ -1077,13 +1088,13 @@ void NodePlanner::planCaches()
             continue;
         const auto condition = plan_.canonical(graph_.opOperands(operation).front());
         if (nativeScalar(graph_, condition) && availableIn(condition, i))
-            conditionUses[guardOf(i)].add(condition, i);
+            conditionUses[guardOf(i)].add(condition, i, provenance ? operation : OperationId{});
     }
     if (options_.selects) {
         for (const auto& [guard, uses] : conditionUses) {
             for (const auto& [value, use] : uses.ordered) {
                 if (use.count > 1) {
-                    plan_.conditions.push_back({value, use.first, guard});
+                    plan_.conditions.push_back({value, use.first, guard, use.consumers});
                     stats_.conditionElisions += use.count - 1;
                 }
             }
@@ -1114,13 +1125,13 @@ void NodePlanner::planCaches()
                 }
             }
             if (persistentOperand(operand))
-                loadUses[guard].add(operand, i);
+                loadUses[guard].add(operand, i, provenance ? operation : OperationId{});
         });
     }
     for (const auto& [guard, uses] : loadUses) {
         for (const auto& [value, use] : uses.ordered) {
             if (use.count > 1) {
-                plan_.loads.push_back({value, use.first, guard});
+                plan_.loads.push_back({value, use.first, guard, use.consumers});
                 stats_.loadElisions += use.count - 1;
                 operandLoadsSaved_ += use.count - 1;
             }

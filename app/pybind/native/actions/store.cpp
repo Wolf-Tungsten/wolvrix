@@ -1,5 +1,6 @@
 #include "native/module/methods.hpp"
 
+#include "core/detail/firrtl_provenance.hpp"
 #include "core/store.hpp"
 #include "emit/grhsim/readable-store.hpp"
 #include "native/diagnostics/to_python.hpp"
@@ -59,7 +60,26 @@ namespace wolvrix::app::pybind
             }
             Py_DECREF(value);
         }
-        return Py_BuildValue("{s:s,s:N}", "symbol", graph->symbol().c_str(), "metadata", metadata);
+        if (!wolvrix::lib::core::detail::firrtlProvenanceEnabled())
+            return Py_BuildValue("{s:s,s:N}", "symbol", graph->symbol().c_str(), "metadata", metadata);
+        auto coverage = wolvrix::lib::core::detail::firrtlCoverage(*graph);
+        for (const auto& [name, body] : design->graphs()) {
+            if (body.get() == graph || body->metadata("f54.fixedPointBody") !=
+                    wolvrix::lib::core::AttributeValue(true)) continue;
+            const auto detail = wolvrix::lib::core::detail::firrtlCoverage(*body);
+            coverage.operations += detail.operations;
+            coverage.sourced += detail.sourced;
+            coverage.synthetic += detail.synthetic;
+            coverage.missing += detail.missing;
+            coverage.truncated += detail.truncated;
+        }
+        return Py_BuildValue("{s:s,s:N,s:{s:K,s:K,s:K,s:K,s:K}}",
+            "symbol", graph->symbol().c_str(), "metadata", metadata, "firrtl_provenance",
+            "operations", static_cast<unsigned long long>(coverage.operations),
+            "sourced", static_cast<unsigned long long>(coverage.sourced),
+            "synthetic", static_cast<unsigned long long>(coverage.synthetic),
+            "missing", static_cast<unsigned long long>(coverage.missing),
+            "truncated", static_cast<unsigned long long>(coverage.truncated));
     }
 
     PyObject *py_session_semantic_stats(PyObject *, PyObject *args, PyObject *kwargs) {

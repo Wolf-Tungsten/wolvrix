@@ -2,6 +2,7 @@
 
 #include "../logic_eval.hpp"
 #include "core/attributes.hpp"
+#include "core/detail/firrtl_provenance.hpp"
 #include "core/detail/rewrite_provenance.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
@@ -58,6 +59,7 @@ struct Helper {
     OperationId operation;
     ValueId value;
     Sources sources;
+    core::detail::FirrtlProvenance provenance;
 };
 
 constexpr auto stageName = "grhsim-stage1-import";
@@ -353,6 +355,7 @@ void storeValueSources(Graph& graph, ValueId value, const Sources& sources, Sour
 
 void publishHelper(Graph& graph, Helper& helper, Sources& valueSources)
 {
+    core::detail::addFirrtlProvenance(graph, helper.operation, helper.provenance, true);
     if (helper.sources.empty()) return;
     canonicalize(helper.sources);
     storeSources(graph, helper.operation, helper.sources);
@@ -485,6 +488,7 @@ bool importGraph(core::Graph& graph, std::size_t threads)
     // Keep SemanticNode memberships until the validated rewrite has used them.
     // This avoids an owned source vector for every operation and value.
     Sources valueSources;
+    const bool provenance = core::detail::firrtlProvenanceEnabled();
     for (std::size_t index = 0; index < values.size(); ++index) {
         const auto value = values[index];
         const auto sources = sourceNames(graph.valueSemanticIds(value), names);
@@ -496,6 +500,8 @@ bool importGraph(core::Graph& graph, std::size_t threads)
         graph.setAttr(operation, "constValue", std::to_string(type.width) +
                       (type.domain == LogicDomain::TwoState ? "'h0" : "'hx"));
         graph.setOpSrcLoc(operation, core::detail::makeTransformSrcLoc(stageName, "undriven"));
+        if (provenance)
+            core::detail::markFirrtlSynthetic(graph, operation, std::span(&value, 1));
         storeSources(graph, operation, sources);
     }
     for (const auto& state : declarations) {
@@ -520,6 +526,8 @@ bool importGraph(core::Graph& graph, std::size_t threads)
         storeSources(graph, operation, sources);
         if (!conversions[index]) continue;
         const auto& conversion = *conversions[index];
+        const auto origin = provenance ? core::detail::firrtlProvenance(graph, operation)
+                                       : core::detail::FirrtlProvenance{};
         const auto kind = conversion.kind;
         if (kind == sim::op::systemFunction) {
             graph.setAttr(operation, "effect", conversion.functionEffect);
@@ -537,6 +545,7 @@ bool importGraph(core::Graph& graph, std::size_t threads)
                 const LogicalType type{ValueType::Logic, 1, false, graph.valueDomain(source), {}};
                 auto helper = makeHelper(graph, grh::op::reduceOr, type, std::span(&source, 1), "call-condition");
                 helper.sources = sources;
+                helper.provenance = origin;
                 publishHelper(graph, helper, valueSources);
                 operands.front() = helper.value;
             }
@@ -544,6 +553,7 @@ bool importGraph(core::Graph& graph, std::size_t threads)
                 const auto source = operands[slot];
                 auto helper = makeHelper(graph, grh::op::assign, type, std::span(&source, 1), "operand-view");
                 helper.sources = sources;
+                helper.provenance = origin;
                 publishHelper(graph, helper, valueSources);
                 operands[slot] = helper.value;
             }
@@ -551,6 +561,7 @@ bool importGraph(core::Graph& graph, std::size_t threads)
             for (const auto& event : conversion.events) {
                 auto& detector = detectors.at(event);
                 append(detector.sources, sources);
+                if (provenance) core::detail::mergeFirrtlProvenance(detector.provenance, origin);
                 if (!fire) {
                     fire = detector.value;
                     continue;
@@ -561,6 +572,7 @@ bool importGraph(core::Graph& graph, std::size_t threads)
                     entry->second = makeHelper(graph, grh::op::bitOr, pulseType, args, "event-gate");
                 }
                 append(entry->second.sources, sources);
+                if (provenance) core::detail::mergeFirrtlProvenance(entry->second.provenance, origin);
                 fire = entry->second.value;
             }
             if (!fire) {
@@ -569,6 +581,7 @@ bool importGraph(core::Graph& graph, std::size_t threads)
                     graph.setAttr(always.operation, "constValue", std::string("1'h1"));
                 }
                 append(always.sources, sources);
+                if (provenance) core::detail::mergeFirrtlProvenance(always.provenance, origin);
                 fire = always.value;
             }
             operands.insert(operands.begin(), fire);

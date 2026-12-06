@@ -1,4 +1,5 @@
 #include "transform/hier_flatten.hpp"
+#include "core/detail/firrtl_provenance.hpp"
 #include "core/detail/rewrite_provenance.hpp"
 #include "dialect/grh/ops.hpp"
 #include "input_validation.hpp"
@@ -280,6 +281,7 @@ namespace wolvrix::lib::transform
             std::vector<std::string> semanticPortNames;
             std::vector<wolvrix::lib::core::SemanticId> semanticPortNodes;
             int64_t firrtlLine = 0;
+            core::detail::FirrtlProvenance firrtlProvenance;
             std::vector<wolvrix::lib::core::ValueId> operands;
             std::vector<wolvrix::lib::core::ValueId> results;
             std::optional<std::vector<std::string>> inputPortNames;
@@ -319,6 +321,8 @@ namespace wolvrix::lib::transform
                 std::vector<OperationRun> runs;
                 std::string prefix;
                 SymbolRenameMap opRename;
+                std::string provenanceInstance;
+                core::detail::FirrtlProvenance externalProvenance;
             };
             struct OperandBlock
             {
@@ -494,6 +498,7 @@ namespace wolvrix::lib::transform
                                std::string)> opError;
             HierFlattenOptions::SymProtectMode symProtect = HierFlattenOptions::SymProtectMode::All;
             std::vector<std::string> nodeInstancePath;
+            core::detail::FirrtlProvenance externalProvenance;
             ExternalInstanceBindings externalInstances;
             struct PendingSemanticAnchor
             {
@@ -780,7 +785,8 @@ namespace wolvrix::lib::transform
                 std::size_t count = 0;
                 for (const auto &attr : op.attrs())
                 {
-                    if (attr.key != core::detail::kOriginModulesKey)
+                    if (attr.key != core::detail::kOriginModulesKey &&
+                        !core::detail::isFirrtlProvenanceKey(attr.key))
                     {
                         ++count;
                     }
@@ -793,7 +799,8 @@ namespace wolvrix::lib::transform
             }
             for (const auto &attr : lhs.attrs())
             {
-                if (attr.key == core::detail::kOriginModulesKey)
+                if (attr.key == core::detail::kOriginModulesKey ||
+                    core::detail::isFirrtlProvenanceKey(attr.key))
                 {
                     continue;
                 }
@@ -1129,6 +1136,7 @@ namespace wolvrix::lib::transform
             component = uniqueInstanceComponent(state, prefix, component);
             const std::string childPrefix = makeHierName(prefix, component);
             const std::string semanticComponent = baseName + component.substr(normalizedBase.size());
+            const auto bridgeStart = state.semanticBridges.size();
 
             auto mapValue = [&](wolvrix::lib::core::ValueId src) -> std::optional<wolvrix::lib::core::ValueId> {
                 const auto mapped = valueMap.get(src);
@@ -1420,8 +1428,23 @@ namespace wolvrix::lib::transform
                 }
             }
             state.nodeInstancePath.push_back(semanticComponent);
+            auto previousExternal = state.externalProvenance;
+            if (core::detail::firrtlProvenanceEnabled() && !child->metadata("firrtl.sourceUnit") &&
+                state.externalProvenance.sources.empty() && !info.firrtlProvenance.sources.empty()) {
+                state.externalProvenance = info.firrtlProvenance;
+                state.externalProvenance.synthetic = true;
+                const auto instance = target.symbol() + "." + core::SemanticTree::qualifiedName(state.nodeInstancePath);
+                for (auto& source : state.externalProvenance.sources) source.instance = instance;
+                if (const auto module = child->metadata("ingest.link.sourceModule"))
+                    if (const auto name = std::get_if<std::string>(&*module))
+                        for (auto& source : state.externalProvenance.sources) source.module = *name;
+            }
+            for (std::size_t i = bridgeStart; i < state.semanticBridges.size(); ++i)
+                core::detail::addFirrtlProvenance(target, state.semanticBridges[i],
+                    state.externalProvenance.sources.empty() ? info.firrtlProvenance : state.externalProvenance, true);
             const bool success = inlineGraphContents(*child, target, childPrefix, std::move(childPortMap),
                                                     info.semantics, portNodeMap, state);
+            state.externalProvenance = std::move(previousExternal);
             state.nodeInstancePath.pop_back();
             return success;
         }
@@ -1455,6 +1478,8 @@ namespace wolvrix::lib::transform
         {
             InstanceInfo info;
             const auto attrs = graph.opAttrRange(opId);
+            if (core::detail::firrtlProvenanceEnabled())
+                info.firrtlProvenance = core::detail::firrtlProvenance(graph, opId);
             info.moduleName = getAttrStringBorrowed(attrs, "moduleName").value_or(std::string_view());
             info.instanceName = getAttrStringBorrowed(attrs, "instanceName").value_or(std::string_view());
             for (const auto attr : attrs)
@@ -1680,6 +1705,9 @@ namespace wolvrix::lib::transform
                 return false;
             }
             state.stack.insert(&source);
+            const auto provenanceInstance = core::detail::firrtlProvenanceEnabled()
+                ? target.symbol() + "." + core::SemanticTree::qualifiedName(state.nodeInstancePath)
+                : std::string{};
             std::vector<wolvrix::lib::core::SemanticId> semanticMap;
             if (source.semanticTree())
             {
@@ -1795,6 +1823,8 @@ namespace wolvrix::lib::transform
             {
                 auto &instance = state.plan.instances[plannedInstance];
                 instance.prefix = prefix;
+                instance.provenanceInstance = provenanceInstance;
+                if (!source.metadata("firrtl.sourceUnit")) instance.externalProvenance = state.externalProvenance;
             }
             ++state.metrics.sourceCalls;
             const auto sourceGraphId = source.id();
@@ -2222,6 +2252,11 @@ namespace wolvrix::lib::transform
                             remapSemantics(source.opSemanticIds(opId), mappedSemantics);
                             merged.insert(merged.end(), mappedSemantics.begin(), mappedSemantics.end());
                             if (!merged.empty()) target.setOpSemanticIds(existing, merged);
+                            if (!provenanceInstance.empty())
+                                core::detail::mergeFirrtlProvenance(target, existing, source, opId,
+                                                                   provenanceInstance);
+                            if (!state.externalProvenance.sources.empty())
+                                core::detail::addFirrtlProvenance(target, existing, state.externalProvenance, true);
                             if (const auto found = boundaryUsers.find(opId.index); found != boundaryUsers.end())
                                 found->second = existing;
                             if (neededOpSymbols.contains(op.symbol().value))
@@ -2252,6 +2287,10 @@ namespace wolvrix::lib::transform
                         copyOperationSemantics(opId, newOp);
                         target.reserveOpAttrCapacity(newOp, op.attrs().size());
                         target.copyOpSrcLoc(newOp, source, opId, srcLocImport);
+                        if (!provenanceInstance.empty())
+                            core::detail::setFirrtlInstance(target, newOp, source.symbol(), provenanceInstance);
+                        if (!state.externalProvenance.sources.empty())
+                            core::detail::addFirrtlProvenance(target, newOp, state.externalProvenance, true);
                         for (const auto &attr : op.attrs())
                         {
                             if (wolvrix::lib::ingest::node::isAttribute(attr.key) ||
@@ -2321,6 +2360,13 @@ namespace wolvrix::lib::transform
                         }
                         if (!bulk || isOpSymbolReferenceAttr(attr.key()))
                             rewriteAttr(newOp, attr.key(), attr.value());
+                    }
+                    if (!provenanceInstance.empty()) {
+                        core::detail::setFirrtlInstance(target, newOp, source.symbol(), provenanceInstance);
+                        if (sourceAttrs.find(core::detail::firrtlProvenanceKey))
+                            core::detail::relocateFirrtlInstance(target, newOp, source.symbol(), provenanceInstance);
+                        if (!state.externalProvenance.sources.empty() && !source.metadata("firrtl.sourceUnit"))
+                            core::detail::addFirrtlProvenance(target, newOp, state.externalProvenance, true);
                     }
 
                     if (!bulk)
@@ -2451,6 +2497,15 @@ namespace wolvrix::lib::transform
                 {
                     const auto sourceOp = block.sourceOps[i];
                     const auto targetOp = block.operations[i];
+                    if (!instance.provenanceInstance.empty()) {
+                        core::detail::setFirrtlInstance(target, targetOp, block.source->symbol(),
+                                                       instance.provenanceInstance);
+                        if (block.source->opAttrRange(sourceOp).find(core::detail::firrtlProvenanceKey))
+                            core::detail::relocateFirrtlInstance(target, targetOp, block.source->symbol(),
+                                                                instance.provenanceInstance);
+                        if (!instance.externalProvenance.sources.empty())
+                            core::detail::addFirrtlProvenance(target, targetOp, instance.externalProvenance, true);
+                    }
                     for (const auto attr : block.source->opAttrRange(sourceOp))
                     {
                         if (wolvrix::lib::ingest::node::isAttribute(attr.key()) ||
@@ -2917,6 +2972,10 @@ namespace wolvrix::lib::transform
             throw;
         }
         top->rebuildUseLists();
+        if (core::detail::firrtlProvenanceEnabled())
+            for (const auto bridge : state.semanticBridges)
+                if (core::detail::firrtlProvenance(*top, bridge).sources.empty())
+                    core::detail::markFirrtlSynthetic(*top, bridge, top->opOperands(bridge));
 
         if (!state.failed && top->semanticTree())
         {

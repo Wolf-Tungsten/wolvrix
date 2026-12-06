@@ -1,6 +1,7 @@
 #ifndef WOLVRIX_TRANSFORM_GRHSIM_STAGE3_SKELETON_HPP
 #define WOLVRIX_TRANSFORM_GRHSIM_STAGE3_SKELETON_HPP
 
+#include "core/detail/firrtl_provenance.hpp"
 #include "transform/grhsim-stage3/shape.hpp"
 
 namespace wolvrix::lib::transform::stage3 {
@@ -19,14 +20,44 @@ struct SkeletonOptions {
     bool elidePerfCounters = defaultElidePerfCounters;
 };
 
+enum class CppPurpose : std::uint8_t {
+    Operation, PersistentLoad, Boundary, Activity, StateGuard, StateWrite,
+    ArrayMemory, Dispatch, Call, Other
+};
+
+struct CppOrigin {
+    core::OperationId operation;
+    std::vector<core::OperationId> additionalOperations;
+    stage2::NodeId node = stage2::noNode;
+    bool synthetic = false;
+    core::ValueId servedValue = {};
+};
+
+struct ModelStatement {
+    struct Site {
+        std::size_t line = 0;
+        std::shared_ptr<const CppOrigin> origin;
+    };
+
+    std::string code;
+    std::shared_ptr<const CppOrigin> origin;
+    std::vector<Site> sites; // Line offsets of nested statements in straight dispatch.
+
+    ModelStatement() = default;
+    ModelStatement(const char* text) : code(text) {}
+    ModelStatement(std::string text, std::shared_ptr<const CppOrigin> source = {})
+        : code(std::move(text)), origin(std::move(source)) {}
+};
+
 struct ModelFunction {
     std::string result;
     std::string name;
     std::string parameters;
     std::string qualifiers;
-    std::vector<std::string> statements;
+    std::vector<ModelStatement> statements;
     bool isPublic = false;
     std::string arguments;
+    std::shared_ptr<const CppOrigin> entryOrigin;
 };
 
 struct ModelTable {
@@ -51,6 +82,9 @@ struct Skeleton {
     bool dynamicCounts = false;
     bool activityDrivenOutputs = false;
     ComputeDispatch dispatch = ComputeDispatch::Switch;
+    const core::Graph* provenanceGraph = nullptr;
+    std::vector<core::detail::FirrtlProvenance> nodeProvenance;
+    std::vector<stage2::NodeId> computeProvenanceSlots;
 };
 
 Skeleton buildSkeleton(const core::Graph& graph, const stage2::Schedule& schedule,

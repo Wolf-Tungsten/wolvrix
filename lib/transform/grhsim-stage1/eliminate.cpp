@@ -3,6 +3,7 @@
 #include "../constant_index.hpp"
 #include "../logic_eval.hpp"
 #include "core/attributes.hpp"
+#include "core/detail/firrtl_provenance.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
@@ -192,6 +193,7 @@ bool removeNamedCopies(Graph& graph, const std::vector<uint8_t>& protectedValue,
         // Retain the named value's identity and move its defining operation.
         // Only the first declared destination can take a producer's result.
         if (graph.valueSymbol(source).valid()) removed.insert(graph.valueDisplayName(source));
+        core::detail::mergeFirrtlProvenance(graph, producer, copy);
         if (!graph.eraseOpUnchecked(copy)) throw std::runtime_error("Cannot remove a named copy");
         graph.replaceResult(producer, 0, result);
         graph.replaceAllUses(source, result);
@@ -500,7 +502,8 @@ bool foldConstants(Graph& graph, std::size_t threads)
         auto text = bits.toString(base, true, bits.getBitWidth());
         std::vector<std::string> attrs;
         for (const auto attr : graph.opAttrRange(operation))
-            if (attr.key() != sourceAttr && attr.key() != activityAttr) attrs.emplace_back(attr.key());
+            if (attr.key() != sourceAttr && attr.key() != activityAttr &&
+                !core::detail::isFirrtlProvenanceKey(attr.key())) attrs.emplace_back(attr.key());
         for (const auto& attr : attrs) graph.eraseAttr(operation, attr);
         graph.replaceOperands(operation, {});
         graph.setOpKind(operation, op::constant);
@@ -540,7 +543,7 @@ std::size_t hashAttribute(AttrValueView value)
 
 bool semanticAttribute(std::string_view key)
 {
-    return key != sourceAttr && key != activityAttr;
+    return key != sourceAttr && key != activityAttr && !core::detail::isFirrtlProvenanceKey(key);
 }
 
 std::size_t expressionHash(const Graph& graph, OperationId operation, const Aliases& aliases)
@@ -858,6 +861,7 @@ int64_t rewriteArrayMuxes(Graph& graph, const Levels& levels,
             const ValueId args[]{condition, selected[member.onTrue], selected[member.onFalse]};
             graph.replaceOperands(selector, args);
             graph.addResult(selector, index);
+            core::detail::mergeFirrtlProvenance(graph, selector, member.operation);
             setActivity(graph, selector, activity(graph, member.operation));
             selected.push_back(index);
         }
@@ -867,6 +871,7 @@ int64_t rewriteArrayMuxes(Graph& graph, const Levels& levels,
         if (!plan.state.empty()) graph.setAttr(operation, "regSymbol", plan.state);
         graph.replaceOperands(operation, plan.indexes);
         for (auto member = std::next(plan.members.rbegin()); member != plan.members.rend(); ++member) {
+            core::detail::mergeFirrtlProvenance(graph, operation, member->operation);
             const auto value = graph.opResults(member->operation).front();
             alive[member->operation.index] = false;
             if (hasMetadata) removedValues.insert(graph.valueDisplayName(value));
@@ -1056,11 +1061,12 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
             throw std::runtime_error("Cannot erase a redundant assembly operation");
     };
     auto addOp = [&](OperationKind kind, const LogicalType& type,
-                     std::span<const ValueId> operands, double rate) {
+                     std::span<const ValueId> operands, double rate, OperationId source) {
         const auto operation = graph.createTemporaryOperation(kind);
         const auto result = graph.createTemporaryValue(type);
         graph.replaceOperands(operation, operands);
         graph.addResult(operation, result);
+        core::detail::mergeFirrtlProvenance(graph, operation, source);
         setActivity(graph, operation, rate);
         return result;
     };
@@ -1144,10 +1150,13 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
             if (added * rate > activity(graph, mux) +
                                (removesYes ? activity(graph, yes) : 0.0) +
                                (removesNo ? activity(graph, no) : 0.0)) continue;
+            core::detail::mergeFirrtlProvenance(graph, operation, mux);
+            if (removesYes) core::detail::mergeFirrtlProvenance(graph, operation, yes);
+            if (removesNo) core::detail::mergeFirrtlProvenance(graph, operation, no);
             std::array args{inputs[0], pieces[0].value, pieces[1].value};
             for (std::size_t arm = 0; arm < pieces.size(); ++arm) {
                 if (direct(pieces[arm])) continue;
-                args[arm + 1] = addOp(op::sliceStatic, type, std::span(&pieces[arm].value, 1), rate);
+                args[arm + 1] = addOp(op::sliceStatic, type, std::span(&pieces[arm].value, 1), rate, operation);
                 setExtraction(graph, graph.valueDef(args[arm + 1]), pieces[arm]);
             }
             graph.eraseAttr(operation, "sliceStart");
@@ -1198,6 +1207,8 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
             }
             const auto added = pairs.empty() ? int64_t{0} : static_cast<int64_t>(pairs.size()) * 2 - 2;
             if (added * rate > activity(graph, leftDef) + activity(graph, rightDef)) continue;
+            core::detail::mergeFirrtlProvenance(graph, operation, leftDef);
+            core::detail::mergeFirrtlProvenance(graph, operation, rightDef);
             const auto type = graph.valueLogicalType(result);
             if (pairs.empty()) {
                 graph.replaceOperands(operation, {});
@@ -1207,15 +1218,15 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
                 graph.replaceOperands(operation, pairs.front());
             } else {
                 const auto reduce = equality ? op::bitAnd : op::bitOr;
-                auto merged = addOp(kind, type, pairs.front(), rate);
+                auto merged = addOp(kind, type, pairs.front(), rate, operation);
                 for (std::size_t i = 1; i < pairs.size(); ++i) {
-                    const auto comparison = addOp(kind, type, pairs[i], rate);
+                    const auto comparison = addOp(kind, type, pairs[i], rate, operation);
                     const std::array args{merged, comparison};
                     if (i + 1 == pairs.size()) {
                         graph.replaceOperands(operation, args);
                         graph.setOpKind(operation, reduce);
                     } else {
-                        merged = addOp(reduce, type, args, rate);
+                        merged = addOp(reduce, type, args, rate, operation);
                     }
                 }
             }
@@ -1646,12 +1657,15 @@ bool compatibleMask(const Graph& graph, ValueId lhs, ValueId rhs)
 }
 
 ValueId addWriteExpression(Graph& graph, OperationKind kind, const LogicalType& type,
-                           std::initializer_list<ValueId> operands, double rate)
+                           std::initializer_list<ValueId> operands, double rate,
+                           OperationId source, OperationId additionalSource)
 {
     const auto operation = graph.createTemporaryOperation(kind);
     const auto result = graph.createTemporaryValue(type);
     graph.replaceOperands(operation, {operands.begin(), operands.size()});
     graph.addResult(operation, result);
+    core::detail::mergeFirrtlProvenance(graph, operation, source, true);
+    core::detail::mergeFirrtlProvenance(graph, operation, additionalSource);
     setActivity(graph, operation, rate);
     return result;
 }
@@ -1739,13 +1753,16 @@ bool rewriteHolds(Graph& graph, std::size_t threads, std::span<Writer> writers,
             continue;
         }
         if (!rewrite.data) continue;
-        const auto rate = activity(graph, graph.valueDef(writer.data));
+        const auto mux = graph.valueDef(writer.data);
+        const auto rate = activity(graph, mux);
         auto enable = rewrite.condition;
         if (rewrite.invert)
-            enable = addWriteExpression(graph, op::logicNot, graph.valueLogicalType(enable), {enable}, rate);
+            enable = addWriteExpression(graph, op::logicNot, graph.valueLogicalType(enable), {enable}, rate,
+                                        writer.operation, mux);
         if (enable != writer.enable && !allOnes(literal(graph, writer.enable)))
             enable = addWriteExpression(graph, op::bitAnd, graph.valueLogicalType(enable),
-                                        {writer.enable, enable}, rate);
+                                        {writer.enable, enable}, rate, writer.operation, mux);
+        core::detail::mergeFirrtlProvenance(graph, writer.operation, mux);
         graph.replaceOperand(writer.operation, writer.enableSlot, enable);
         graph.replaceOperand(writer.operation, writer.dataSlot, rewrite.data);
         muxResults.push_back(writer.data);
@@ -1849,6 +1866,7 @@ bool coalesceWriters(Graph& graph, std::size_t threads, std::span<const Writer> 
             graph.setAttr(survivor.operation, sourceAttr, std::move(sources));
         }
         for (std::size_t i = begin; i + 1 < end; ++i) {
+            core::detail::mergeFirrtlProvenance(graph, survivor.operation, writers[i].operation);
             if (!graph.eraseOpUnchecked(writers[i].operation))
                 throw std::runtime_error("Cannot erase a coalesced write");
             ++stats.coalesce;
@@ -1884,11 +1902,12 @@ bool coalesceWriters(Graph& graph, std::size_t threads, std::span<const Writer> 
                 const auto rate = activity(graph, writers[end - 1].operation);
                 if (distinct)
                     data = addWriteExpression(graph, op::mux, graph.valueLogicalType(data),
-                                              {writer.enable, writer.data, data}, rate);
+                                              {writer.enable, writer.data, data}, rate,
+                                              writer.operation, writers[end - 1].operation);
                 if (exclusive && combined == always && always) ++stats.mutuallyExclusive;
                 enable = combined ? combined :
                     addWriteExpression(graph, op::bitOr, graph.valueLogicalType(enable),
-                                       {enable, writer.enable}, rate);
+                                       {enable, writer.enable}, rate, writer.operation, writers[end - 1].operation);
             }
             if (end > begin + 1) {
                 commit(begin, end, enable, data);

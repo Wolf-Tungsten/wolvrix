@@ -2,6 +2,7 @@
 
 #include "../constant_index.hpp"
 #include "core/attributes.hpp"
+#include "core/detail/firrtl_provenance.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/comb_array_update.hpp"
@@ -701,7 +702,8 @@ private:
             std::vector<std::string> obsolete;
             for (const auto attribute : graph_.opAttrRange(operation)) {
                 const auto key = attribute.key();
-                if (key != sourceAttr && key != "originModules" && !key.starts_with("firrtl.node."))
+                if (key != sourceAttr && key != "originModules" && !key.starts_with("firrtl.node.") &&
+                    !core::detail::isFirrtlProvenanceKey(key))
                     obsolete.emplace_back(key);
             }
             for (const auto& key : obsolete) graph_.eraseAttr(operation, key);
@@ -1225,6 +1227,8 @@ OperationId prepareContraction(Graph& graph, FeedbackEdits& edits, const Compone
 
     const auto operation = edits.operation(fixedPoint);
     graph.copyOpSrcLoc(operation, graph, component.front());
+    for (const auto member : component)
+        if (member != component.front()) core::detail::mergeFirrtlProvenance(graph, operation, member);
     graph.setAttr(operation, bodyAttribute, name);
     if (!boundary.sources.empty()) graph.setAttr(operation, sourceAttr, boundary.sources);
     for (const auto operand : boundary.inputs) graph.addOperand(operation, operand);

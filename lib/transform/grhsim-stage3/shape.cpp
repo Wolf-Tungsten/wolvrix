@@ -1,6 +1,7 @@
 #include "transform/grhsim-stage3/shape.hpp"
 
 #include "core/attributes.hpp"
+#include "core/detail/firrtl_provenance.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/ops.hpp"
@@ -2104,18 +2105,29 @@ void lowerDeferredOutputs(Shape& shape, const Graph& graph, const Lowering& outp
     addField(shape, "std::array<std::uint64_t, " + number(words) + ">", "f54_output_dirty_");
     std::vector<ValueId> ordered(count);
     for (const auto& [value, publication] : publications) ordered[publication.dirty] = value;
+    const bool provenance = core::detail::firrtlProvenanceEnabled();
     for (std::size_t word = 0; word < words; ++word) {
-        std::string code = "{\nauto dirty = std::exchange(f54_output_dirty_[" + number(word) + "], 0);\n"
-            "while (dirty) {\nswitch (std::countr_zero(dirty)) {\n";
+        Statement statement{{}, "{\nauto dirty = std::exchange(f54_output_dirty_[" + number(word) + "], 0);\n"
+            "while (dirty) {\nswitch (std::countr_zero(dirty)) {\n"};
+        auto& code = statement.code;
+        std::size_t line = 4;
         const auto begin = word * activityWordBits;
         const auto end = std::min(begin + activityWordBits, count);
         for (auto i = begin; i < end; ++i) {
             const auto value = ordered[i];
-            code += "case " + number(i - begin) + ":\n" +
-                mirrorOutputs(publications.at(value), output.value(value), graph.valueLogicalType(value)) + "break;\n";
+            code += "case " + number(i - begin) + ":\n";
+            const auto mirror = mirrorOutputs(publications.at(value), output.value(value), graph.valueLogicalType(value));
+            if (provenance && !mirror.empty()) {
+                statement.valueSites.push_back({line + 1, value});
+                line += std::ranges::count(mirror, '\n');
+                statement.valueSites.push_back({line + 1, {}});
+            }
+            code += mirror;
+            code += "break;\n";
+            line += 2;
         }
         code += "}\ndirty &= dirty - 1;\n}\n}\n";
-        shape.afterOutput.push_back({{}, std::move(code)});
+        shape.afterOutput.push_back(std::move(statement));
     }
 }
 
@@ -2646,7 +2658,7 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
         const auto publication = publications.find(port.value);
         shape.input.push_back({{}, inputCode(inputMembers[i], entry->second, type,
             activation(shape.activity, boundaries, port.value),
-            publication == publications.end() ? nullptr : &publication->second)});
+            publication == publications.end() ? nullptr : &publication->second), {}, port.value});
     }
     for (const auto& node : schedule.nodes) {
         if (node.decodeFamily) {
@@ -2745,6 +2757,11 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
             names.insert_or_assign(cache.value, std::move(name));
             return code;
         };
+        const auto outerCache = [&](const LocalCache& cache, bool predicate, ValueNames& names) {
+            Statement statement{{}, emitCache(scope, cache, predicate, names)};
+            statement.provenanceOperations = cache.consumers;
+            batch.statements.push_back(std::move(statement));
+        };
         std::unordered_multimap<std::size_t, const LocalCache*> guardedLoads, guardedConditions;
         std::vector<const LocalCache*> outerLoads, outerConditions;
         const auto rewrites = local ? std::span<const LocalMember>(local->members) : std::span<const LocalMember>{};
@@ -2817,11 +2834,11 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                     continue;
                 }
                 while (loadIndex < outerLoads.size() && outerLoads[loadIndex]->member == begin) {
-                    batch.statements.push_back({{}, emitCache(scope, *outerLoads[loadIndex++], false, *loads)});
+                    outerCache(*outerLoads[loadIndex++], false, *loads);
                     ++cacheStatements;
                 }
                 while (conditionIndex < outerConditions.size() && outerConditions[conditionIndex]->member == begin) {
-                    batch.statements.push_back({{}, emitCache(scope, *outerConditions[conditionIndex++], true, *conditions)});
+                    outerCache(*outerConditions[conditionIndex++], true, *conditions);
                     ++cacheStatements;
                 }
             }
@@ -2914,9 +2931,19 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                     continue;
                 }
             }
-            for (auto j = begin; j < i; ++j)
-                append(batch, lower(scope, operations[j], Phase::Compute, peeled,
-                                    local ? &local->members[j] : nullptr));
+            for (auto j = begin; j < i; ++j) {
+                auto lowered = lower(scope, operations[j], Phase::Compute, peeled,
+                                     local ? &local->members[j] : nullptr);
+                if (local && !local->provenanceAliases.empty()) {
+                    if (const auto common = local->provenanceAliases.find(operations[j]);
+                        common != local->provenanceAliases.end()) {
+                        for (auto& statement : lowered.statements)
+                            statement.provenanceOperations.insert(statement.provenanceOperations.end(),
+                                common->second.begin(), common->second.end());
+                    }
+                }
+                append(batch, std::move(lowered));
+            }
         }
         if (slots) endSegment();
         return cacheStatements;
@@ -3062,7 +3089,8 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
     if (!schedule.cones.activityDrivenOutputs) {
         for (const auto& port : outputs) {
             const auto member = addPort(port);
-            shape.afterOutput.push_back({{}, outputCode(member, output.value(port.value), graph.valueLogicalType(port.value))});
+            shape.afterOutput.push_back({{}, outputCode(member, output.value(port.value), graph.valueLogicalType(port.value)),
+                                         {}, port.value});
         }
     }
     std::unordered_set<int64_t> writeGroupIds;

@@ -1,6 +1,7 @@
 #include "transform/grhsim-stage3/skeleton.hpp"
 
 #include "core/attributes.hpp"
+#include "core/detail/firrtl_provenance.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-stage1/stage1.hpp"
 
@@ -20,15 +21,110 @@
 namespace wolvrix::lib::transform::stage3 {
 namespace {
 
-using Strings = std::vector<std::string>;
+using Code = std::vector<ModelStatement>;
+using Origin = std::shared_ptr<const CppOrigin>;
+
+Origin makeOrigin(bool enabled, core::OperationId operation,
+                  std::vector<core::OperationId> additional = {},
+                  stage2::NodeId node = stage2::noNode, bool synthetic = false)
+{
+    if (!enabled || !operation) return {};
+    return std::make_shared<CppOrigin>(CppOrigin{operation, std::move(additional), node, synthetic});
+}
+
+ModelStatement takeStatement(Statement& statement, bool provenance, const Origin& fallback = {})
+{
+    if (provenance && statement.servedValue) {
+        return {std::move(statement.code), std::make_shared<CppOrigin>(
+            CppOrigin{{}, {}, fallback ? fallback->node : stage2::noNode, true, statement.servedValue})};
+    }
+    auto origin = fallback;
+    if (provenance && (statement.operation || !statement.provenanceOperations.empty())) {
+        auto operation = statement.operation;
+        auto additional = std::move(statement.additionalOperations);
+        if (!operation) {
+            operation = statement.provenanceOperations.front();
+            additional.assign(statement.provenanceOperations.begin() + 1,
+                              statement.provenanceOperations.end());
+        } else {
+            additional.insert(additional.end(), statement.provenanceOperations.begin(),
+                              statement.provenanceOperations.end());
+        }
+        origin = makeOrigin(true, operation, std::move(additional),
+                            fallback ? fallback->node : stage2::noNode, !statement.operation);
+    }
+    ModelStatement result{std::move(statement.code), std::move(origin)};
+    for (const auto& site : statement.valueSites) {
+        auto valueOrigin = site.value ? std::make_shared<CppOrigin>(
+            CppOrigin{{}, {}, stage2::noNode, true, site.value}) : nullptr;
+        result.sites.push_back({site.line, std::move(valueOrigin)});
+    }
+    return result;
+}
+
+Origin firstOrigin(std::span<const ModelStatement> statements)
+{
+    for (const auto& statement : statements) {
+        if (statement.origin) return statement.origin;
+        if (!statement.sites.empty()) return statement.sites.front().origin;
+    }
+    return {};
+}
+
+Origin scaffold(const Origin& origin)
+{
+    if (!origin || origin->synthetic) return origin;
+    return makeOrigin(true, origin->operation, origin->additionalOperations, origin->node, true);
+}
+
+Origin nodeOrigin(const stage2::Schedule& schedule, stage2::NodeId node, bool provenance)
+{
+    if (!provenance || schedule.nodes[node].members.empty()) return {};
+    return std::make_shared<CppOrigin>(CppOrigin{{}, {}, node, true});
+}
+
+std::vector<core::detail::FirrtlProvenance> collectNodeProvenance(
+    const core::Graph& graph, const stage2::Schedule& schedule, std::size_t threads)
+{
+    using core::detail::FirrtlSource;
+    const auto order = [](const FirrtlSource& source) {
+        return std::tie(source.file, source.line, source.instance, source.module, source.scala);
+    };
+    const auto less = [&](const FirrtlSource& a, const FirrtlSource& b) { return order(a) < order(b); };
+    std::vector<core::detail::FirrtlProvenance> result(schedule.nodes.size());
+    stage1::parallelFor(schedule.nodes.size(), threads, [&](std::size_t node) {
+        std::map<FirrtlSource, std::size_t, decltype(less)> votes(less);
+        auto& combined = result[node];
+        combined.synthetic = true;
+        for (const auto operation : schedule.nodes[node].members) {
+            const auto provenance = core::detail::firrtlProvenance(graph, operation);
+            if (!provenance.sources.empty()) ++votes[provenance.sources.front()];
+        }
+        std::vector<const typename decltype(votes)::value_type*> ranked;
+        ranked.reserve(votes.size());
+        for (const auto& vote : votes) ranked.push_back(&vote);
+        std::ranges::sort(ranked, [&](const auto* a, const auto* b) {
+            if (a->second != b->second) return a->second > b->second;
+            return less(a->first, b->first);
+        });
+        // A node-level dispatch uses its members' primary statements, weighted
+        // by member count. Retain the largest contributors up to the IR limit.
+        constexpr std::size_t limit = 8;
+        const auto retained = std::min(limit, ranked.size());
+        combined.sources.reserve(retained);
+        for (std::size_t i = 0; i < retained; ++i) combined.sources.push_back(ranked[i]->first);
+        combined.truncated = ranked.size() - retained;
+    });
+    return result;
+}
 
 void addFunction(std::vector<ModelFunction>& functions, std::string result, std::string name,
-                 std::string parameters, Strings statements, bool isPublic = false,
-                 std::string qualifiers = {}, std::string arguments = {})
+                 std::string parameters, Code statements, bool isPublic = false,
+                 std::string qualifiers = {}, std::string arguments = {}, Origin entryOrigin = {})
 {
     functions.push_back({std::move(result), std::move(name), std::move(parameters),
                          std::move(qualifiers), std::move(statements), isPublic,
-                         std::move(arguments)});
+                         std::move(arguments), std::move(entryOrigin)});
 }
 
 void appendFunctions(std::vector<ModelFunction>& result, std::vector<ModelFunction> batch)
@@ -37,35 +133,36 @@ void appendFunctions(std::vector<ModelFunction>& result, std::vector<ModelFuncti
                   std::make_move_iterator(batch.end()));
 }
 
-Strings takeCode(std::vector<Statement>& statements)
+Code takeCode(std::vector<Statement>& statements, bool provenance, const Origin& fallback = {})
 {
-    Strings code;
+    Code code;
     code.reserve(statements.size());
     for (auto& statement : statements)
-        code.push_back(std::move(statement.code));
+        code.push_back(takeStatement(statement, provenance, fallback));
     statements = {};
     return code;
 }
 
 // Split only between atomic shape statements. The leaf helpers retain the
 // surrounding phase's arguments and never share automatic variables.
-Strings splitBody(std::vector<ModelFunction>& functions, const std::string& name,
+Code splitBody(std::vector<ModelFunction>& functions, const std::string& name,
                   std::string_view parameters, std::string_view arguments,
-                  std::string_view qualifiers, Strings body, std::size_t maxOps)
+                  std::string_view qualifiers, Code body, std::size_t maxOps)
 {
     std::size_t depth = 0;
     auto limit = maxOps;
     while (body.size() > limit) {
-        Strings calls;
+        Code calls;
         for (std::size_t offset = 0; offset < body.size(); offset += limit) {
             const auto count = std::min(limit, body.size() - offset);
             const auto helper = name + "_batch_" + std::to_string(depth) + "_" +
                                 std::to_string(calls.size());
             const auto first = body.begin() + offset;
-            Strings fragment(std::make_move_iterator(first), std::make_move_iterator(first + count));
+            Code fragment(std::make_move_iterator(first), std::make_move_iterator(first + count));
+            auto origin = scaffold(firstOrigin(fragment));
             addFunction(functions, "void", helper, std::string(parameters), std::move(fragment),
-                        false, std::string(qualifiers));
-            calls.push_back(helper + "(" + std::string(arguments) + ");");
+                        false, std::string(qualifiers), {}, origin);
+            calls.emplace_back(helper + "(" + std::string(arguments) + ");", std::move(origin));
         }
         body = std::move(calls);
         ++depth;
@@ -76,38 +173,41 @@ Strings splitBody(std::vector<ModelFunction>& functions, const std::string& name
 }
 
 void addPhase(std::vector<ModelFunction>& functions, const std::string& name,
-              std::vector<Statement>& statements, std::size_t maxOps,
-              bool passesChanged = false, bool keepScope = false)
+              std::vector<Statement>& statements, std::size_t maxOps, bool provenance,
+              bool passesChanged = false, bool keepScope = false, const Origin& fallback = {})
 {
     const std::string parameters = passesChanged ? "bool& changed" : "";
-    auto body = takeCode(statements);
+    auto body = takeCode(statements, provenance, fallback);
     if (!keepScope)
         body = splitBody(functions, name, parameters, passesChanged ? "changed" : "",
                          "", std::move(body), maxOps);
-    addFunction(functions, "void", name, parameters, std::move(body));
+    auto origin = scaffold(firstOrigin(body));
+    addFunction(functions, "void", name, parameters, std::move(body), false, {}, {}, std::move(origin));
 }
 
 void addCone(std::vector<ModelFunction>& functions, const std::string& name,
              std::vector<Statement>& statements, std::span<const std::size_t> blocks,
-             std::size_t maxOps)
+             std::size_t maxOps, bool provenance)
 {
     if (blocks.size() <= 1) {
-        addPhase(functions, name, statements, maxOps, false, true);
+        addPhase(functions, name, statements, maxOps, provenance, false, true);
         return;
     }
-    Strings calls;
+    Code calls;
     std::size_t offset = 0;
     for (const auto end : blocks) {
         const auto leaf = name + "_scope_" + std::to_string(calls.size());
-        Strings body;
+        Code body;
         for (; offset < end; ++offset)
-            body.push_back(std::move(statements[offset].code));
-        addFunction(functions, "void", leaf, "", std::move(body));
-        calls.push_back(leaf + "();");
+            body.push_back(takeStatement(statements[offset], provenance));
+        auto origin = scaffold(firstOrigin(body));
+        addFunction(functions, "void", leaf, "", std::move(body), false, {}, {}, origin);
+        calls.emplace_back(leaf + "();", std::move(origin));
     }
     statements = {};
     auto dispatch = splitBody(functions, name, "", "", "", std::move(calls), maxOps);
-    addFunction(functions, "void", name, "", std::move(dispatch));
+    auto origin = scaffold(firstOrigin(dispatch));
+    addFunction(functions, "void", name, "", std::move(dispatch), false, {}, {}, std::move(origin));
 }
 
 using ValueSet = std::unordered_set<core::ValueId, core::ValueIdHash>;
@@ -238,7 +338,7 @@ void addTable(Skeleton& model, const std::string& name, std::vector<std::size_t>
         addFunction(model.functions, "std::size_t", name, "std::size_t", {"return 0;"});
         return;
     }
-    Strings shards;
+    std::vector<std::string> shards;
     for (std::size_t begin = 0; begin < entries.size(); begin += shardSize) {
         const auto end = begin + std::min(shardSize, entries.size() - begin);
         const auto data = model.fileStem + "_" + name + "_data_" + std::to_string(shards.size());
@@ -252,7 +352,7 @@ void addTable(Skeleton& model, const std::string& name, std::vector<std::size_t>
     }
     // Numeric tables can stay in separate translation units while the hot
     // lookup uses two loads, with no switch tree or leaf function call.
-    Strings body{"static constexpr const std::size_t* data[] = {"};
+    Code body{"static constexpr const std::size_t* data[] = {"};
     for (const auto& shard : shards)
         body.push_back("    " + shard + ",");
     body.push_back("};");
@@ -419,21 +519,21 @@ std::string computeFrame(stage2::NodeId node)
     return "F54Frame_" + std::to_string(node);
 }
 
-Strings takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, stage2::NodeId node,
-                        bool dynamicCounts, std::size_t maxOps)
+Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, stage2::NodeId node,
+                     bool dynamicCounts, std::size_t maxOps, bool provenance, const Origin& fallback)
 {
-    Strings body;
+    Code body;
     if (dynamicCounts) {
-        body.push_back("++f54_count_exec_[" + std::to_string(node) + "];");
-        body.push_back("bool f54_count_changed = false;");
+        body.emplace_back("++f54_count_exec_[" + std::to_string(node) + "];", fallback);
+        body.emplace_back("bool f54_count_changed = false;", fallback);
     }
     auto& prologue = shape.nodePrologues.at(node);
     auto& epilogue = shape.nodeEpilogues.at(node);
-    if (!prologue.empty()) body.push_back(std::move(prologue));
+    if (!prologue.empty()) body.emplace_back(std::move(prologue), fallback);
     auto& statements = shape.nodes.at(node);
     const auto& segments = shape.nodeSegments.at(node);
     if (segments.ends.empty()) {
-        for (auto& statement : statements) body.push_back(std::move(statement.code));
+        for (auto& statement : statements) body.push_back(takeStatement(statement, provenance, fallback));
     } else {
         const auto name = "compute_node_" + std::to_string(node) + "_segment";
         std::string parameters = "[[maybe_unused]] bool& changed";
@@ -448,38 +548,39 @@ Strings takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, sta
         }
         if (!segments.fields.empty()) {
             const auto type = computeFrame(node);
-            body.push_back(type + " frame;");
+            body.emplace_back(type + " frame;", fallback);
             parameters += ", " + type + "& frame";
             arguments += ", frame";
         }
-        Strings calls;
+        Code calls;
         std::size_t begin = 0;
         for (const auto end : segments.ends) {
             const auto helper = name + "_" + std::to_string(calls.size());
-            Strings code;
+            Code code;
             code.reserve(end - begin);
             for (; begin < end; ++begin)
-                code.push_back(std::move(statements[begin].code));
-            addFunction(functions, "[[gnu::noinline]] void", helper, parameters, std::move(code));
-            calls.push_back(helper + "(" + arguments + ");");
+                code.push_back(takeStatement(statements[begin], provenance, fallback));
+            addFunction(functions, "[[gnu::noinline]] void", helper, parameters, std::move(code),
+                        false, {}, {}, fallback);
+            calls.emplace_back(helper + "(" + arguments + ");", fallback);
         }
         calls = splitBody(functions, name, parameters, arguments, "", std::move(calls), maxOps);
         body.insert(body.end(), std::make_move_iterator(calls.begin()), std::make_move_iterator(calls.end()));
     }
     statements = {};
-    if (!epilogue.empty()) body.push_back(std::move(epilogue));
+    if (!epilogue.empty()) body.emplace_back(std::move(epilogue), fallback);
     if (dynamicCounts)
-        body.push_back("f54_count_changed_[" + std::to_string(node) + "] += f54_count_changed;");
+        body.emplace_back("f54_count_changed_[" + std::to_string(node) + "] += f54_count_changed;", fallback);
     return body;
 }
 
-bool fitsInlineLimits(const Strings& body, std::size_t& inlineBytes, bool inlineLimits)
+bool fitsInlineLimits(const Code& body, std::size_t& inlineBytes, bool inlineLimits)
 {
     if (!inlineLimits) return true;
     constexpr std::size_t maxInlineBytes = 4 * 1024;
     constexpr std::size_t maxWordInlineBytes = 96 * 1024;
     const auto bytes = std::accumulate(body.begin(), body.end(), std::size_t{},
-        [](std::size_t size, const std::string& statement) { return size + statement.size(); });
+        [](std::size_t size, const ModelStatement& statement) { return size + statement.code.size(); });
     if (bytes > maxInlineBytes || inlineBytes + bytes > maxWordInlineBytes) return false;
     inlineBytes += bytes;
     return true;
@@ -487,9 +588,10 @@ bool fitsInlineLimits(const Strings& body, std::size_t& inlineBytes, bool inline
 
 void addLegacyComputeWord(std::vector<ModelFunction>& code, std::span<const stage2::NodeId> nodes,
                           Shape& shape, const std::string& active, const std::string& name,
-                          bool inlineLimits, std::size_t maxOps)
+                          bool inlineLimits, std::size_t maxOps, const stage2::Schedule& schedule,
+                          bool provenance)
 {
-    Strings body{
+    Code body{
         "while (const auto pending = " + active + " & remaining) {",
         "    const auto bit = __builtin_ctzll(pending);",
         "    const auto selected = std::uint64_t{1} << bit;",
@@ -504,17 +606,20 @@ void addLegacyComputeWord(std::vector<ModelFunction>& code, std::span<const stag
     for (std::size_t bit = 0; bit < nodes.size(); ++bit) {
         const auto node = nodes[bit];
         const auto small = isSmallComputeNode(shape, node, inlineLimits);
-        auto local = takeComputeBody(code, shape, node, shape.activity.dynamicCounts, maxOps);
+        auto origin = nodeOrigin(schedule, node, provenance);
+        auto local = takeComputeBody(code, shape, node, shape.activity.dynamicCounts, maxOps,
+                                     provenance, origin);
         const auto label = "    case " + std::to_string(bit) + ": ";
         if (small && fitsInlineLimits(local, inlineBytes, inlineLimits)) {
-            body.push_back(label + "{");
+            body.emplace_back(label + "{", origin);
             body.insert(body.end(), std::make_move_iterator(local.begin()), std::make_move_iterator(local.end()));
-            body.push_back("        break;");
-            body.push_back("    }");
+            body.emplace_back("        break;", origin);
+            body.emplace_back("    }", origin);
         } else {
             const auto leaf = "compute_node_" + std::to_string(node);
-            addFunction(code, "[[gnu::noinline]] void", leaf, "bool& changed", std::move(local));
-            body.push_back(label + leaf + "(changed); break;");
+            addFunction(code, "[[gnu::noinline]] void", leaf, "bool& changed", std::move(local),
+                        false, {}, {}, origin);
+            body.emplace_back(label + leaf + "(changed); break;", origin);
         }
     }
     body.push_back("    }");
@@ -524,10 +629,11 @@ void addLegacyComputeWord(std::vector<ModelFunction>& code, std::span<const stag
 
 void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const stage2::NodeId> nodes,
                           Shape& shape, const std::string& active, const std::string& name,
-                          bool gated, bool inlineLimits, std::size_t maxOps)
+                          bool gated, bool inlineLimits, std::size_t maxOps,
+                          const stage2::Schedule& schedule, bool provenance)
 {
     const auto activeAlias = "[[maybe_unused]] auto& activeWord = " + active + ";";
-    Strings body{
+    Code body{
         "bool changed = false;",
         "auto activeWord = " + (gated ? active : "pending") + ";",
         "do {",
@@ -537,45 +643,48 @@ void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const stag
     for (std::size_t bit = 0; bit < nodes.size(); ++bit) {
         const auto node = nodes[bit];
         const auto small = isSmallComputeNode(shape, node, inlineLimits);
-        auto local = takeComputeBody(code, shape, node, false, maxOps);
+        auto origin = nodeOrigin(schedule, node, provenance);
+        auto local = takeComputeBody(code, shape, node, false, maxOps, provenance, origin);
+        const auto dispatch = [&](std::string line) { body.emplace_back(std::move(line), origin); };
         const auto usesActivityTables = shape.nodeUsesActivityTables.at(node);
         const auto selected = std::uint64_t{1} << bit;
         const auto later = ~(selected | (selected - 1));
-        body.push_back("    case " + std::to_string(bit) + ": {");
-        body.push_back("        activeWord &= ~" + wordMask(selected) + ";");
-        if (shape.activity.perfCounters) body.push_back("        ++perf_.computeBatchExecCount;");
-        if (usesActivityTables) body.push_back("        " + active + " = activeWord;");
+        dispatch("    case " + std::to_string(bit) + ": {");
+        dispatch("        activeWord &= ~" + wordMask(selected) + ";");
+        if (shape.activity.perfCounters) dispatch("        ++perf_.computeBatchExecCount;");
+        if (usesActivityTables) dispatch("        " + active + " = activeWord;");
 
         if (small && fitsInlineLimits(local, inlineBytes, inlineLimits)) {
             if (usesActivityTables) {
-                body.push_back("        {");
-                body.push_back("        " + activeAlias);
+                dispatch("        {");
+                dispatch("        " + activeAlias);
             }
             body.insert(body.end(), std::make_move_iterator(local.begin()), std::make_move_iterator(local.end()));
-            if (usesActivityTables) body.push_back("        }");
+            if (usesActivityTables) dispatch("        }");
         } else {
             const auto leaf = "compute_node_" + std::to_string(node);
             local.insert(local.begin(), "bool changed = false;");
             if (usesActivityTables) {
                 local.insert(local.begin(), activeAlias);
                 local.push_back("return changed;");
-                addFunction(code, "[[gnu::noinline]] bool", leaf, "", std::move(local));
-                body.push_back("        changed |= " + leaf + "();");
+                addFunction(code, "[[gnu::noinline]] bool", leaf, "", std::move(local),
+                            false, {}, {}, origin);
+                dispatch("        changed |= " + leaf + "();");
             } else {
                 local.push_back("return {activeWord, changed};");
                 addFunction(code, "[[gnu::noinline]] std::pair<std::uint64_t, bool>", leaf,
-                            "std::uint64_t activeWord", std::move(local));
-                body.push_back("        const auto result = " + leaf + "(activeWord);");
-                body.push_back("        activeWord = result.first;");
-                body.push_back("        changed |= result.second;");
+                            "std::uint64_t activeWord", std::move(local), false, {}, {}, origin);
+                dispatch("        const auto result = " + leaf + "(activeWord);");
+                dispatch("        activeWord = result.first;");
+                dispatch("        changed |= result.second;");
             }
         }
-        if (usesActivityTables) body.push_back("        activeWord = " + active + ";");
+        if (usesActivityTables) dispatch("        activeWord = " + active + ";");
         // Activations through this slot remain pending for the next round.
-        body.push_back("        pending = " + (later == 0 ? std::string("0") :
+        dispatch("        pending = " + (later == 0 ? std::string("0") :
             "activeWord & " + wordMask(later) + (gated ? " & eligible" : "")) + ";");
-        body.push_back("        break;");
-        body.push_back("    }");
+        dispatch("        break;");
+        dispatch("    }");
     }
     body.push_back("    default: __builtin_unreachable();");
     body.push_back("    }");
@@ -588,7 +697,8 @@ void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const stag
 
 void addStraightComputeWord(std::vector<ModelFunction>& code, std::span<const stage2::NodeId> nodes,
                             Shape& shape, const std::string& active, const std::string& name,
-                            bool dynamicCounts, std::size_t maxOps)
+                            bool dynamicCounts, std::size_t maxOps, const stage2::Schedule& schedule,
+                            bool provenance)
 {
     // R24's 37,528 executions across about four scans of 8,543 words per
     // cycle average about one set bit per word visit. Skip empty bytes before
@@ -600,16 +710,20 @@ void addStraightComputeWord(std::vector<ModelFunction>& code, std::span<const st
     struct Part {
         std::uint64_t mask = 0;
         std::size_t bytes = 0;
-        Strings groups;
+        Code groups;
     };
-    const auto appendIndented = [](std::string& out, std::string_view statement) {
-        while (!statement.empty()) {
-            const auto newline = statement.find('\n');
-            out += "    ";
-            out.append(statement.substr(0, newline));
-            out += '\n';
+    const auto appendIndented = [provenance](ModelStatement& out, const ModelStatement& statement) {
+        const auto begin = provenance ? static_cast<std::size_t>(std::ranges::count(out.code, '\n')) : 0;
+        if (provenance && statement.origin) out.sites.push_back({begin, statement.origin});
+        for (const auto& site : statement.sites) out.sites.push_back({begin + site.line, site.origin});
+        std::string_view text = statement.code;
+        while (!text.empty()) {
+            const auto newline = text.find('\n');
+            out.code += "    ";
+            out.code.append(text.substr(0, newline));
+            out.code += '\n';
             if (newline == std::string_view::npos) break;
-            statement.remove_prefix(newline + 1);
+            text.remove_prefix(newline + 1);
         }
     };
 
@@ -621,7 +735,7 @@ void addStraightComputeWord(std::vector<ModelFunction>& code, std::span<const st
         const auto groupEnd = std::min(nodes.size(), groupBegin + groupBits);
         std::uint64_t groupMask = 0;
         bool groupGated = false;
-        std::string groupBody;
+        ModelStatement groupBody{"\n"};
         // Each guard reads the current word. Once a slot is passed, a
         // reactivation of that slot survives until the next scan.
         for (std::size_t bit = groupBegin; bit < groupEnd; ++bit) {
@@ -631,36 +745,44 @@ void addStraightComputeWord(std::vector<ModelFunction>& code, std::span<const st
             groupMask |= selected;
             groupGated |= gated;
             const auto small = isSmallComputeNode(shape, node);
-            auto local = takeComputeBody(code, shape, node, dynamicCounts, maxOps);
+            auto origin = nodeOrigin(schedule, node, provenance);
+            auto local = takeComputeBody(code, shape, node, dynamicCounts, maxOps, provenance, origin);
             if (shape.activity.activityWordRegisters)
                 local.insert(local.begin(), "[[maybe_unused]] auto& activeWord = " + active + ";");
 
-            std::string inlineBody;
+            ModelStatement inlineBody;
             if (small) {
                 for (const auto& statement : local) appendIndented(inlineBody, statement);
             }
-            std::string bitBody = test(selected, gated) + " {\n" +
-                "    " + active + " &= ~" + wordMask(selected) + ";\n";
-            if (shape.activity.perfCounters) bitBody += "    ++perf_.computeBatchExecCount;\n";
-            if (small && inlineBody.size() <= maxInlineBytes) {
-                bitBody += inlineBody;
+            ModelStatement bitBody{test(selected, gated) + " {\n" +
+                "    " + active + " &= ~" + wordMask(selected) + ";\n", origin};
+            if (shape.activity.perfCounters) bitBody.code += "    ++perf_.computeBatchExecCount;\n";
+            if (small && inlineBody.code.size() <= maxInlineBytes) {
+                const auto base = provenance ? std::ranges::count(bitBody.code, '\n') : 0;
+                for (auto& site : inlineBody.sites) {
+                    site.line += base;
+                    bitBody.sites.push_back(std::move(site));
+                }
+                bitBody.code += inlineBody.code;
             } else {
                 const auto leaf = "compute_node_" + std::to_string(node);
-                addFunction(code, "[[gnu::noinline]] void", leaf, "bool& changed", std::move(local));
-                bitBody += "    " + leaf + "(changed);\n";
+                addFunction(code, "[[gnu::noinline]] void", leaf, "bool& changed", std::move(local),
+                            false, {}, {}, origin);
+                bitBody.code += "    " + leaf + "(changed);\n";
             }
-            bitBody += '}';
+            bitBody.code += '}';
             appendIndented(groupBody, bitBody);
         }
-        auto group = test(groupMask, groupGated) + " {\n" + groupBody + '}';
-        if (parts.back().bytes + group.size() > maxPartBytes && !parts.back().groups.empty())
+        groupBody.code.replace(0, groupBody.code.find('\n'), test(groupMask, groupGated) + " {");
+        groupBody.code += '}';
+        if (parts.back().bytes + groupBody.code.size() > maxPartBytes && !parts.back().groups.empty())
             parts.emplace_back();
         auto& part = parts.back();
         part.mask |= groupMask;
-        part.bytes += group.size();
-        part.groups.push_back(std::move(group));
+        part.bytes += groupBody.code.size();
+        part.groups.push_back(std::move(groupBody));
     }
-    Strings body;
+    Code body;
     if (parts.size() == 1) {
         body = std::move(parts.front().groups);
     } else {
@@ -688,7 +810,7 @@ void addCompute(Skeleton& model, const stage2::Schedule& schedule, Shape& shape,
     const auto words = schedule.compute.size() / activityWordBits +
         (schedule.compute.size() % activityWordBits != 0);
     std::vector<std::vector<ModelFunction>> code(words);
-    Strings dispatch(words);
+    Code dispatch(words);
     const bool localActivity = options.dispatch == ComputeDispatch::Switch && shape.activity.activityWordRegisters;
     stage1::parallelFor(words, threads, [&](std::size_t word) {
         const auto begin = word * activityWordBits;
@@ -707,7 +829,7 @@ void addCompute(Skeleton& model, const stage2::Schedule& schedule, Shape& shape,
         if (localActivity) {
             const bool gated = nodes.size() != activityWordBits || masks.size() != 1 || !masks.contains("true");
             addSwitchComputeWord(code[word], nodes, shape, active, name, gated, options.inlineLimits,
-                                 options.maxFunctionOps);
+                                 options.maxFunctionOps, schedule, model.provenanceGraph);
             dispatch[word] = gated
                 ? "if (const auto eligible = " + eligible + "; const auto pending = " + active + " & eligible)\n"
                   "    changed |= " + name + "(pending, eligible);"
@@ -715,10 +837,11 @@ void addCompute(Skeleton& model, const stage2::Schedule& schedule, Shape& shape,
         } else {
             if (options.dispatch == ComputeDispatch::Straight)
                 addStraightComputeWord(code[word], nodes, shape, active, name, options.dynamicCounts,
-                                       options.maxFunctionOps);
+                                       options.maxFunctionOps, schedule, model.provenanceGraph);
             else
                 addLegacyComputeWord(code[word], nodes, shape, active, name,
-                                     options.inlineLimits && !options.dynamicCounts, options.maxFunctionOps);
+                                     options.inlineLimits && !options.dynamicCounts, options.maxFunctionOps,
+                                     schedule, model.provenanceGraph);
             dispatch[word] = "if (const auto eligible = " + eligible + "; " + active + " & eligible)\n"
                              "    " + name + "(eligible, changed);";
         }
@@ -739,12 +862,13 @@ void addNba(Skeleton& model, Shape& shape, const SkeletonOptions& options,
     stage1::parallelFor(shape.nba.size(), threads, [&](std::size_t i) {
         if (shape.nba[i].empty()) return;
         addPhase(code[i], "nba_state_" + std::to_string(i), shape.nba[i],
-                 options.maxFunctionOps, true);
+                 options.maxFunctionOps, model.provenanceGraph, true);
     });
-    Strings dispatch;
+    Code dispatch;
     for (std::size_t i = 0; i < code.size(); ++i) {
         if (code[i].empty()) continue;
-        dispatch.push_back("nba_state_" + std::to_string(i) + "(changed);");
+        dispatch.emplace_back("nba_state_" + std::to_string(i) + "(changed);",
+                              scaffold(firstOrigin(code[i].front().statements)));
         appendFunctions(model.functions, std::move(code[i]));
     }
     auto body = splitBody(model.functions, "p_nba", "bool& changed", "changed", "",
@@ -761,7 +885,7 @@ void addFixedPoints(Skeleton& model, Shape& shape, const SkeletonOptions& option
     stage1::parallelFor(shape.fixedPoints.size(), threads, [&](std::size_t i) {
         auto& fix = shape.fixedPoints[i];
         const auto iteration = fix.name + "_iteration";
-        addPhase(code[i], iteration, fix.body, options.maxFunctionOps, true);
+        addPhase(code[i], iteration, fix.body, options.maxFunctionOps, model.provenanceGraph, true);
         addFunction(code[i], "void", fix.name, "", {
             "f54_runtime::fixedPoint(" + std::to_string(options.maxFixedPointRounds) + ", " +
                 fix.diagnostic + ", [this] {",
@@ -792,8 +916,9 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     constexpr std::string_view filePrefix = "grhsim_";
     model.privateMembers.push_back("f54_runtime::Runtime runtime_{\"" +
                                    model.fileStem.substr(filePrefix.size()) + "\"};");
-    addPhase(model.functions, "initialize_storage", shape.initialize, options.maxFunctionOps);
-    Strings init{
+    addPhase(model.functions, "initialize_storage", shape.initialize, options.maxFunctionOps,
+             model.provenanceGraph);
+    Code init{
         "runtime_.reset();",
         "active_.fill(~std::uint64_t{0});",
         "initialize_storage();"
@@ -805,7 +930,7 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         init.push_back("f54_count_attempts_ = f54_count_transitions_ = 0;");
     }
     addFunction(model.functions, "void", "init", "", std::move(init), true);
-    Strings eval{
+    Code eval{
         "runtime_.beginEval();",
         "p_input();",
         "for (std::size_t round = 0; round < " + std::to_string(options.maxEvalRounds) + "; ++round) {",
@@ -834,11 +959,12 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
                                       "    ++perf_.totalRoundCount;"});
     }
     if (options.dynamicCounts)
-        eval.insert(std::ranges::find(eval, "        return;"), "        observeDynamicCounts();");
+        eval.insert(std::ranges::find(eval, "        return;", &ModelStatement::code),
+                    "        observeDynamicCounts();");
     addFunction(model.functions, "void", "eval", "", std::move(eval), true);
 
     auto dump = splitBody(model.functions, "dumpState", "std::FILE* stream", "stream", " const",
-                          takeCode(shape.dumpState), options.maxFunctionOps);
+                          takeCode(shape.dumpState, model.provenanceGraph), options.maxFunctionOps);
     dump.insert(dump.begin(), "if (!stream) return;");
     addFunction(model.functions, "void", "dumpState", "std::FILE* stream", std::move(dump), true, " const", "stream");
     addFunction(model.functions, model.className + "::PerfCounters", "perf_counters", "",
@@ -1076,7 +1202,7 @@ ActivityPlan buildActivityPlan(const core::Graph& graph, const stage2::Schedule&
     return activity;
 }
 
-Skeleton buildSkeleton(const core::Graph&, const stage2::Schedule& schedule,
+Skeleton buildSkeleton(const core::Graph& graph, const stage2::Schedule& schedule,
                        Shape&& shape, const SkeletonOptions& options, std::size_t threads)
 {
     if (options.maxFunctionOps == 0 || options.maxTuFunctions == 0 ||
@@ -1089,6 +1215,11 @@ Skeleton buildSkeleton(const core::Graph&, const stage2::Schedule& schedule,
         throw std::invalid_argument("F54 shape and skeleton activity word and performance counter options must agree");
 
     Skeleton model;
+    if (core::detail::firrtlProvenanceEnabled()) {
+        model.provenanceGraph = &graph;
+        model.nodeProvenance = collectNodeProvenance(graph, schedule, threads);
+        model.computeProvenanceSlots = schedule.compute;
+    }
     model.className = std::move(shape.className);
     model.fileStem = std::move(shape.fileStem);
     model.publicMembers = std::move(shape.publicMembers);
@@ -1105,14 +1236,17 @@ Skeleton buildSkeleton(const core::Graph&, const stage2::Schedule& schedule,
 
     addPublicApi(model, shape, options);
     addActivity(model, shape.activity, options);
-    addPhase(model.functions, "p_input", shape.input, options.maxFunctionOps);
-    addCone(model.functions, "p_event", shape.event, shape.eventBlockEnds, options.maxFunctionOps);
+    addPhase(model.functions, "p_input", shape.input, options.maxFunctionOps, model.provenanceGraph);
+    addCone(model.functions, "p_event", shape.event, shape.eventBlockEnds, options.maxFunctionOps,
+            model.provenanceGraph);
     addCompute(model, schedule, shape, options, threads);
     addNba(model, shape, options, threads);
     if (!model.activityDrivenOutputs || !shape.output.empty())
-        addCone(model.functions, "p_output", shape.output, shape.outputBlockEnds, options.maxFunctionOps);
+        addCone(model.functions, "p_output", shape.output, shape.outputBlockEnds,
+                options.maxFunctionOps, model.provenanceGraph);
     if (!model.activityDrivenOutputs || !shape.afterOutput.empty())
-        addPhase(model.functions, "p_output_effects", shape.afterOutput, options.maxFunctionOps);
+        addPhase(model.functions, "p_output_effects", shape.afterOutput, options.maxFunctionOps,
+                 model.provenanceGraph);
     addFixedPoints(model, shape, options, threads);
     return model;
 }

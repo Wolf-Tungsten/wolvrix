@@ -4,6 +4,7 @@
 // Test-only logical observations. No emitter layout, optimizer evaluator or
 // SessionStore artifact is used by the unpartitioned reference. The candidate
 // interpreter separately consumes ownership and the published NBA schedule.
+#include "core/op_definition.hpp"
 #include "core/wolvrix.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grh/builders.hpp"
@@ -11,9 +12,11 @@
 #include "transform/grhsim/nba-schedule.hpp"
 #include "transform/grhsim/validation.hpp"
 #include "slang/numeric/SVInt.h"
+#include "transform/grhsim-stage1/stage1.hpp"
 
 #include <algorithm>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <set>
 
@@ -40,9 +43,19 @@ struct Observation {
 
 class Oracle {
 public:
+    using DpiCallback = std::function<std::vector<SVInt>(std::string_view, std::span<const SVInt>)>;
+
+    void setDpiCallback(DpiCallback callback) { dpiCallback_ = std::move(callback); }
+
     explicit Oracle(const ::wolvrix::lib::core::Graph& graph, std::vector<std::string> probes = {}, const sim::NbaSchedule* schedule = nullptr,
                     bool preserveUnknowns = false)
         : graph_(graph), probes_(std::move(probes)), schedule_(schedule), preserveUnknowns_(preserveUnknowns) { init(); }
+
+    Oracle(const ::wolvrix::lib::core::Graph& graph, std::vector<std::string> probes, const sim::NbaSchedule* schedule,
+                    bool preserveUnknowns, const ::wolvrix::lib::core::Design* stagedDesign,
+                    std::size_t fixedPointLimit = 256)
+        : graph_(graph), probes_(std::move(probes)), schedule_(schedule), preserveUnknowns_(preserveUnknowns),
+          stagedDesign_(stagedDesign), fixedPointLimit_(fixedPointLimit) { init(); }
 
     void init() {
         state_.clear(); history_.clear(); pendingHistory_.clear(); held_.clear(); samples_.clear();
@@ -51,6 +64,11 @@ public:
         monitorPending_ = false; strobes_.clear();
         heldSamples_.clear(); pulses_.clear(); phase_.clear(); samplingEvents_ = false;
         for (const auto& port : graph_.inputPorts()) inputs_.emplace(port.value, SVInt(graph_.valueWidth(port.value), 0, graph_.valueSigned(port.value)));
+        if (stagedDesign_) {
+            for (const auto& port : graph_.inoutPorts()) inputs_.emplace(port.in, normalizedZero(port.in));
+            fixedPointValues_.clear();
+            callPrevious_.clear();
+        }
         for (const auto op : graph_.operations()) {
             if (graph_.opKind(op) != ::wolvrix::lib::dialect::grh::op::registerDecl && graph_.opKind(op) != ::wolvrix::lib::dialect::grh::op::latch) continue;
             const auto type = ::wolvrix::lib::dialect::grh::stateLogicalType(graph_, op);
@@ -65,6 +83,7 @@ public:
                         bits.set(row * type.leafWidth() + type.leafWidth() - 1, row * type.leafWidth(), literal(step.value, type.leafWidth(), type.isSigned));
                 } else throw std::runtime_error("Oracle fixture initializer is not const/fill");
             }
+            if (stagedDesign_ && type.domain == ::wolvrix::lib::core::LogicDomain::TwoState) bits.flattenUnknowns();
             if (!preserveUnknowns_) bits.flattenUnknowns();
             state_.emplace(op, bits);
         }
@@ -72,6 +91,10 @@ public:
         for (const auto op : graph_.operations()) {
             if (graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::edgeDetect)
                 history_["edge/" + std::to_string(op.index)] = !zero(literal(::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "prevInit").value(), 1, false));
+            if (stagedDesign_ && graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::edgeDetect) {
+                const auto initial = ::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "prevInit").value();
+                history_["edge/" + std::to_string(op.index)] = enabled(literal(initial, 1, false));
+            }
             if (const auto edges = ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph_, op, "eventEdge")) {
                 const auto args = graph_.opOperands(op);
                 for (std::size_t i = 0; i < edges->size(); ++i) {
@@ -84,6 +107,7 @@ public:
     }
 
     Observation eval(const std::map<std::string, uint64_t>& inputs) {
+        if (stagedDesign_) return evalStaged(inputs);
         for (const auto& port : graph_.inputPorts()) {
             const auto found = inputs.find(port.name);
             if (found != inputs.end()) inputs_[port.value] = SVInt(graph_.valueWidth(port.value), found->second, graph_.valueSigned(port.value));
@@ -214,6 +238,75 @@ private:
         observation.states = project(); observation.effects = effects_; phase_.clear();
         return observation;
     }
+protected:
+    using OperationId = ::wolvrix::lib::core::OperationId;
+    using ValueId = ::wolvrix::lib::core::ValueId;
+    using ValueMap = std::unordered_map<ValueId, SVInt, ::wolvrix::lib::core::ValueIdHash>;
+
+    Observation evalStaged(const std::map<std::string, uint64_t>& inputs) {
+        namespace core = ::wolvrix::lib::core;
+        namespace dialect = ::wolvrix::lib::dialect::grhsim;
+        const auto sample = [&](std::string_view name, ValueId id) {
+            const auto found = inputs.find(std::string(name));
+            if (found != inputs.end()) inputs_.at(id) = SVInt(graph_.valueWidth(id), found->second, graph_.valueSigned(id));
+        };
+        for (const auto& port : graph_.inputPorts()) sample(port.name, port.value);
+        for (const auto& port : graph_.inoutPorts()) sample(port.name, port.in);
+        ++evaluations_; samples_.clear(); effects_.clear(); strobes_.clear();
+        std::vector<OperationId> writers, detectors, effects;
+        const auto operations = graph_.operations();
+        std::unordered_set<OperationId, core::OperationIdHash> visited;
+        const auto resolveEffect = [&](auto&& visit, OperationId op) -> void {
+            if (!op || !visited.insert(op).second) return;
+            auto args = graph_.opOperands(op);
+            if (stagedDelayedTask(op)) args = args.first(2);
+            for (const auto argument : args) visit(visit, graph_.valueDef(argument));
+            if (core::operationEffect(graph_, op) == core::OpEffect::External) effects.push_back(op);
+        };
+        for (const auto op : operations) {
+            const auto kind = graph_.opKind(op);
+            if (kind == dialect::op::edgeDetect) detectors.push_back(op);
+            if (dialect::isWriter(kind)) writers.push_back(op);
+            if (core::operationEffect(graph_, op) == core::OpEffect::External) resolveEffect(resolveEffect, op);
+        }
+        const auto order = [&](OperationId op) { return core::readAttribute<int64_t>(graph_, op, "writerOrder").value(); };
+        std::ranges::sort(writers, [&](auto a, auto b) { return order(a) != order(b) ? order(a) < order(b) : a.index < b.index; });
+        Observation observation;
+        for (std::size_t round = 0; round < 256; ++round) {
+            phase_ = "event";
+            cache_.clear(); executed_.clear(); pendingHistory_.clear(); pulses_.clear(); samplingEvents_ = true;
+            for (const auto detector : detectors) value(graph_.opResults(detector).front());
+            for (const auto& [key, current] : pendingHistory_) { history_[key] = current; ++historyUpdates_; }
+            cache_.clear(); samplingEvents_ = false;
+            phase_ = "compute";
+            for (const auto op : effects) {
+                const auto kind = graph_.opKind(op);
+                if (kind == dialect::op::systemTask) stagedTask(op, false);
+                else if (kind == dialect::op::dpicCall) stagedCall(op, false);
+                else for (const auto result : graph_.opResults(op)) value(result);
+            }
+            auto next = state_;
+            bool changed = false;
+            for (const auto op : writers) changed |= write(op, next);
+            state_ = std::move(next);
+            phase_ = "output";
+            cache_.clear();
+            observation.rounds.push_back(project());
+            if (changed) continue;
+            for (const auto& port : graph_.outputPorts()) observation.outputs.emplace(port.name, text(value(port.value)));
+            for (const auto& port : graph_.inoutPorts()) {
+                observation.outputs.emplace(port.name + ".out", text(value(port.out)));
+                observation.outputs.emplace(port.name + ".oe", text(value(port.oe)));
+            }
+            observeMonitor();
+            outputTasks();
+            observation.states = project();
+            observation.effects = effects_;
+            return observation;
+        }
+        throw std::runtime_error("Stage-one graph oracle did not converge");
+    }
+
     static bool zero(const SVInt& bits) { return !bits.hasUnknown() && bits == 0; }
     static SVInt mux(const SVInt& control, const SVInt& yes, const SVInt& no) {
         if (!control.hasUnknown()) return zero(control) ? no : yes;
@@ -243,9 +336,11 @@ private:
         bits.setSigned(graph_.valueSigned(id)); bits = bits.resize(graph_.valueWidth(id)); bits.setSigned(graph_.valueSigned(id));
         // Default fixtures execute the explicitly selected production TwoState
         // policy; frontend tests may observe FourState GRH before conversion.
+        if (stagedDesign_ && graph_.valueDomain(id) == ::wolvrix::lib::core::LogicDomain::TwoState) bits.flattenUnknowns();
         if (!preserveUnknowns_) bits.flattenUnknowns();
         return bits;
     }
+    SVInt normalizedZero(ValueId id) const { return SVInt(graph_.valueWidth(id), 0, graph_.valueSigned(id)); }
     std::string rawKey(::wolvrix::lib::core::ValueId value) const { return "raw/" + std::to_string(value.index); }
     static bool edge(std::string_view mode, bool previous, bool current) {
         if (mode == "posedge") return !previous && current;
@@ -277,8 +372,23 @@ private:
         return result;
     }
     uint64_t random() { random_ ^= random_ << 13; random_ ^= random_ >> 7; random_ ^= random_ << 17; return random_; }
-    void log(::wolvrix::lib::core::OperationId op, std::span<const ::wolvrix::lib::core::ValueId> args) {
-        std::string entry = std::string(graph_.getOperation(op).symbolText()) + ":";
+    void log(::wolvrix::lib::core::OperationId op, std::span<const ::wolvrix::lib::core::ValueId> args,
+             std::string_view dpiSymbol = {}) {
+        std::string entry = dpiSymbol.empty()
+            ? std::string(graph_.getOperation(op).symbolText()) + ":"
+            : "@dpi " + std::string(dpiSymbol) + ":";
+        if (stagedDesign_) {
+            for (const auto arg : args) {
+                if (graph_.valueType(arg) == ::wolvrix::lib::core::ValueType::String) {
+                    const auto format = ::wolvrix::lib::core::readAttribute<std::string>(graph_, graph_.valueDef(arg), "constValue").value();
+                    entry += std::to_string(format.size()) + "'s" + format + ",";
+                } else {
+                    entry += text(value(arg)) + ",";
+                }
+            }
+            effects_.push_back(std::move(entry));
+            return;
+        }
         for (const auto arg : args) entry += text(value(arg)) + ",";
         effects_.push_back(std::move(entry));
     }
@@ -307,6 +417,44 @@ private:
         for (const auto op : strobes_) log(op, taskArguments(op));
         monitorPending_ = false;
     }
+    bool strobeName(std::string_view name) const { return name == "strobe" || (stagedDesign_ && name == "fstrobe"); }
+    bool monitorName(std::string_view name) const { return name == "monitor" || (stagedDesign_ && name == "fmonitor"); }
+    bool stagedDelayedTask(OperationId op) const {
+        if (graph_.opKind(op) != ::wolvrix::lib::dialect::grhsim::op::systemTask) return false;
+        auto name = ::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "name").value();
+        if (name.starts_with('$')) name.erase(0, 1);
+        return strobeName(name) || monitorName(name);
+    }
+    bool stagedTask(OperationId op, bool scheduled, std::optional<int>* exitStatus = nullptr) {
+        const auto args = graph_.opOperands(op);
+        auto name = ::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "name").value();
+        if (name.starts_with('$')) name.erase(0, 1);
+        const bool initial = ::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "procKind") == "initial";
+        if (initial && initialTasks_.contains(op)) return false;
+        const bool eventDriven = ::wolvrix::lib::core::readAttribute<bool>(graph_, op, "eventDriven").value_or(false);
+        const bool deferred = strobeName(name) || monitorName(name);
+        if (!initial && !eventDriven && !scheduled) {
+            const auto [slot, inserted] = taskPrevious_.try_emplace(op);
+            if (!updateTaskValues(slot->second, deferred ? args.subspan(1, 1) : args.subspan(1)) && !inserted)
+                return false;
+        }
+        if (!fire(op) || !enabled(value(args[1]))) return false;
+        if (initial) initialTasks_.insert(op);
+        if (exitStatus && (name == "finish" || name == "stop" || name == "fatal")) {
+            const auto arguments = taskArguments(op);
+            *exitStatus = arguments.empty() || graph_.valueType(arguments.front()) != ::wolvrix::lib::core::ValueType::Logic
+                ? (name == "fatal" ? 1 : 0)
+                : static_cast<int>(value(arguments.front()).as<std::uint32_t>().value());
+            if (name != "finish" && name != "stop" && arguments.size() > 1) log(op, arguments.subspan(1));
+            return true;
+        }
+        if (strobeName(name)) strobes_.push_back(op);
+        else if (monitorName(name)) {
+            monitorSite_ = op;
+            monitorPending_ = true;
+        } else log(op, taskArguments(op));
+        return true;
+    }
     void task(::wolvrix::lib::core::OperationId op) {
         const auto kind = graph_.opKind(op); const auto args = graph_.opOperands(op);
         const auto first = kind == ::wolvrix::lib::dialect::grhsim::op::systemTask ? 2u : 1u;
@@ -333,6 +481,19 @@ private:
             updateTaskValues(monitorValues_, displayArgs);
         } else log(op, displayArgs);
     }
+    bool stagedCall(OperationId op, bool scheduled) {
+        if (phase_ == "compute" && !executed_.contains(op)) {
+            const auto args = graph_.opOperands(op);
+            if (!scheduled && !::wolvrix::lib::core::readAttribute<bool>(graph_, op, "eventDriven").value_or(false)) {
+                const auto [slot, inserted] = callPrevious_.try_emplace(op);
+                if (!updateTaskValues(slot->second, args.subspan(1)) && !inserted) executed_.insert(op);
+            }
+            if (!enabled(value(args[1]))) executed_.insert(op);
+        }
+        const auto before = effects_.size();
+        call(op);
+        return effects_.size() != before;
+    }
     void call(::wolvrix::lib::core::OperationId op) {
         const auto args = graph_.opOperands(op), results = graph_.opResults(op);
         const auto first = graph_.opKind(op) == ::wolvrix::lib::dialect::grhsim::op::dpicCall ? 2u : 1u;
@@ -344,22 +505,107 @@ private:
         }
         if (executed_.insert(op).second && fire(op) && !zero(value(args[first - 1]))) {
             const auto events = ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(graph_, op, "eventEdge").value_or(std::vector<std::string>{}).size();
-            log(op, args.subspan(first, args.size() - first - events));
-            uint64_t hash = 17;
-            for (std::size_t i = first; i < args.size() - events; ++i) hash = hash * 131 + value(args[i]).getRawPtr()[0];
-            for (std::size_t i = 0; i < results.size(); ++i) held[i] = normalize(results[i], SVInt(64, hash + i, false));
+            const auto inputs = args.subspan(first, args.size() - first - events);
+            if (dpiCallback_) {
+                const auto symbol = ::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "targetImportSymbol").value();
+                log(op, inputs, symbol);
+                std::vector<SVInt> arguments;
+                for (const auto argument : inputs) arguments.push_back(value(argument));
+                auto returned = dpiCallback_(symbol, arguments);
+                if (returned.size() != results.size())
+                    throw std::invalid_argument("Test DPI result count differs from the import");
+                for (std::size_t i = 0; i < results.size(); ++i) held[i] = normalize(results[i], std::move(returned[i]));
+            } else {
+                log(op, inputs);
+                uint64_t hash = 17;
+                for (std::size_t i = first; i < args.size() - events; ++i)
+                    hash = hash * 131 + value(args[i]).getRawPtr()[0];
+                for (std::size_t i = 0; i < results.size(); ++i)
+                    held[i] = normalize(results[i], SVInt(64, hash + i, false));
+            }
         }
         for (std::size_t i = 0; i < results.size(); ++i) cache_.insert_or_assign(results[i], held[i]);
     }
+    static bool enabled(const SVInt& bits) { return static_cast<bool>(bits[0]); }
+
+    void evaluateFixedPoint(OperationId op) {
+        const auto name = ::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "bodyGraph").value();
+        const auto* graph = stagedDesign_ ? stagedDesign_->findGraph(name) : nullptr;
+        if (!graph) throw std::runtime_error("Missing oracle fixed-point body: " + name);
+        Oracle body(*graph, {}, nullptr, preserveUnknowns_, stagedDesign_, fixedPointLimit_);
+        body.strictOperands_ = true;
+        const auto inputs = graph->inputPorts();
+        const auto operands = graph_.opOperands(op);
+        for (std::size_t i = 0; i < inputs.size(); ++i) body.inputs_.at(inputs[i].value) = value(operands[i]);
+        auto& previous = fixedPointValues_[op];
+        const auto operations = graph->operations();
+        if (previous.empty())
+            for (const auto member : operations)
+                for (const auto result : graph->opResults(member)) previous.emplace(result, body.normalizedZero(result));
+        body.cache_ = previous;
+        for (std::size_t i = 0; i < fixedPointLimit_; ++i) {
+            bool changed = false;
+            for (const auto member : operations) {
+                for (const auto result : graph->opResults(member)) {
+                    const auto before = body.cache_.at(result);
+                    changed |= !exactlyEqual(before, body.evaluateResult(result));
+                }
+            }
+            if (changed) continue;
+            previous = std::move(body.cache_);
+            body.cache_ = previous;
+            const auto outputs = graph->outputPorts();
+            const auto results = graph_.opResults(op);
+            for (std::size_t slot = 0; slot < outputs.size(); ++slot)
+                cache_.insert_or_assign(results[slot], body.value(outputs[slot].value));
+            return;
+        }
+        throw std::runtime_error("Oracle fixed-point unit did not converge: " + graph_.operationDisplayName(op) + " (" + name + ")");
+    }
+
+    SVInt evaluateResult(ValueId id) {
+        // A self-read in a fixed-point body reads the previous result while
+        // the explicitly requested result is being evaluated.
+        previousResult_ = cache_.extract(id);
+        eagerResult_ = id;
+        auto current = value(id);
+        previousResult_ = {};
+        return current;
+    }
+
     SVInt value(::wolvrix::lib::core::ValueId id) {
+        const bool refresh = eagerResult_ && std::exchange(eagerResult_, {}) == id;
+        if (!refresh && previousResult_ && previousResult_.key() == id) return previousResult_.mapped();
         if (const auto found = cache_.find(id); found != cache_.end()) return found->second;
         if (const auto found = inputs_.find(id); found != inputs_.end()) return found->second;
         const auto op = graph_.valueDef(id);
+        if (strictOperands_ && !refresh)
+            throw std::runtime_error("Oracle read an unpublished value: " + graph_.valueDisplayName(id));
         if (!op) return SVInt(graph_.valueWidth(id), 0, graph_.valueSigned(id));
         const auto kind = graph_.opKind(op);
         const auto args = graph_.opOperands(op);
         const auto a = [&](std::size_t i) { return value(args[i]); };
         SVInt result;
+        if (kind == ::wolvrix::lib::transform::stage1::fixedPoint && stagedDesign_) {
+            evaluateFixedPoint(op);
+            return cache_.at(id);
+        }
+        if (kind == ::wolvrix::lib::dialect::grhsim::op::dpicCall && stagedDesign_) {
+            stagedCall(op, false);
+            return cache_.at(id);
+        }
+        if (stagedDesign_) {
+            namespace grh = ::wolvrix::lib::dialect::grh;
+            if (kind == grh::op::constant && graph_.valueType(id) == ::wolvrix::lib::core::ValueType::String) {
+                // String display literals are immutable. Their format is logged
+                // directly, while this marker participates in activity checking.
+                return cache_.insert_or_assign(id, normalizedZero(id)).first->second;
+            }
+            if (kind == grh::op::caseEq || kind == grh::op::caseNe) {
+                const bool same = exactlyEqual(a(0), a(1));
+                return cache_.insert_or_assign(id, normalize(id, SVInt(1, kind == grh::op::caseEq ? same : !same, false))).first->second;
+            }
+        }
         if (kind == ::wolvrix::lib::dialect::grh::op::constant) result = literal(::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "constValue").value(), graph_.valueWidth(id), graph_.valueSigned(id));
         else if (kind == ::wolvrix::lib::dialect::grh::op::registerReadPort || kind == ::wolvrix::lib::dialect::grh::op::latchReadPort || kind == ::wolvrix::lib::dialect::grh::op::registerReadArrayPort) {
             const auto target = graph_.findOperation(::wolvrix::lib::core::readAttribute<std::string>(graph_, op, kind == ::wolvrix::lib::dialect::grh::op::latchReadPort ? "latchSymbol" : "regSymbol").value());
@@ -375,6 +621,16 @@ private:
             }
         } else if (kind == ::wolvrix::lib::dialect::grhsim::op::edgeDetect) {
             if (!samplingEvents_ && pulses_.contains(id)) return pulses_.at(id);
+            if (stagedDesign_) {
+                const auto key = "edge/" + std::to_string(op.index);
+                const bool current = enabled(a(0));
+                const auto mode = ::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "edge").value();
+                const SVInt pulse(1, edge(mode, history_[key], current), false);
+                pendingHistory_[key] = current;
+                pulses_.insert_or_assign(id, pulse);
+                cache_.insert_or_assign(id, pulse);
+                return pulse;
+            }
             const auto key = "edge/" + std::to_string(op.index); const bool current = !zero(a(0));
             result = SVInt(1, edge(::wolvrix::lib::core::readAttribute<std::string>(graph_, op, "edge").value(), history_[key], current), false);
             pendingHistory_[key] = current;
@@ -480,12 +736,14 @@ private:
         } else throw std::runtime_error("Unsupported oracle op: " + std::string(::wolvrix::lib::core::toString(kind)));
         result = normalize(id, result); cache_.insert_or_assign(id, result); return result;
     }
-    bool write(::wolvrix::lib::core::OperationId op, std::unordered_map<::wolvrix::lib::core::OperationId, SVInt, ::wolvrix::lib::core::OperationIdHash>& next) {
+    bool write(::wolvrix::lib::core::OperationId op, std::unordered_map<::wolvrix::lib::core::OperationId, SVInt, ::wolvrix::lib::core::OperationIdHash>& next,
+               bool compareArrayWrites = false) {
         const auto kind = graph_.opKind(op);
         const auto args = graph_.opOperands(op);
         const bool converted = ::wolvrix::lib::dialect::grhsim::isWriter(kind), latch = kind == ::wolvrix::lib::dialect::grhsim::op::latchWritePort || kind == ::wolvrix::lib::dialect::grh::op::latchWritePort;
         const auto first = converted && !latch ? 1u : 0u;
         if (!fire(op) || zero(value(args[first]))) return false;
+        if (stagedDesign_ && !enabled(value(args[first]))) return false;
         const auto target = graph_.findOperation(::wolvrix::lib::core::readAttribute<std::string>(graph_, op, latch ? "latchSymbol" : "regSymbol").value());
         const auto type = ::wolvrix::lib::dialect::grh::stateLogicalType(graph_, target);
         const bool indexed = kind == ::wolvrix::lib::dialect::grhsim::op::registerWriteArrayPort || kind == ::wolvrix::lib::dialect::grhsim::op::registerWriteArrayMaskPort || kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayPort || kind == ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort;
@@ -507,8 +765,9 @@ private:
             data = data.replicate(SVInt(static_cast<uint64_t>(type.width / type.leafWidth())));
         data = data.resize(width);
         auto& targetValue = next.at(target);
-        const bool scalar = type.shape.empty();
-        const auto before = scalar ? targetValue : SVInt{};
+        const bool compare = type.shape.empty() || compareArrayWrites;
+        const auto before = compare ? targetValue.slice(offset + width - 1, offset) : SVInt{};
+        if (stagedDesign_ && masked && !enabled(SVInt(value(args[end - 1]).resize(width).reductionOr()))) return false;
         if (!masked) targetValue.set(offset + width - 1, offset, data);
         else {
             // GRH mask writes use procedural if(mask[i]): zero or unknown
@@ -518,7 +777,7 @@ private:
                 if (static_cast<bool>(mask[bit]))
                     targetValue.set(offset + bit, offset + bit, data.slice(bit, bit));
         }
-        return !scalar || !exactlyEqual(before, targetValue);
+        return !compare || !exactlyEqual(before, targetValue.slice(offset + width - 1, offset));
     }
 
     const ::wolvrix::lib::core::Graph& graph_;
@@ -528,11 +787,19 @@ private:
     std::unordered_map<::wolvrix::lib::core::ValueId, SVInt, ::wolvrix::lib::core::ValueIdHash> pulses_;
     std::unordered_map<::wolvrix::lib::core::OperationId, std::vector<SVInt>, ::wolvrix::lib::core::OperationIdHash> held_;
     std::unordered_map<::wolvrix::lib::core::OperationId, std::vector<SVInt>, ::wolvrix::lib::core::OperationIdHash> taskPrevious_;
+    std::unordered_map<OperationId, std::vector<SVInt>, ::wolvrix::lib::core::OperationIdHash> callPrevious_;
     std::map<std::string, bool> history_, pendingHistory_;
     std::map<std::string, SVInt> samples_;
     std::map<std::string, SVInt> heldSamples_;
     const sim::NbaSchedule* schedule_ = nullptr;
     bool preserveUnknowns_ = false;
+    const ::wolvrix::lib::core::Design* stagedDesign_ = nullptr;
+    std::size_t fixedPointLimit_ = 256;
+    DpiCallback dpiCallback_;
+    bool strictOperands_ = false;
+    ValueId eagerResult_{};
+    ValueMap::node_type previousResult_;
+    std::unordered_map<OperationId, ValueMap, ::wolvrix::lib::core::OperationIdHash> fixedPointValues_;
     std::string phase_;
     bool samplingEvents_ = false;
     ::wolvrix::lib::core::OperationId monitorSite_;

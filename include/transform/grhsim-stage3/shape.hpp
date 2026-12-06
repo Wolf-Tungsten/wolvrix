@@ -1,0 +1,113 @@
+#ifndef WOLVRIX_TRANSFORM_GRHSIM_STAGE3_SHAPE_HPP
+#define WOLVRIX_TRANSFORM_GRHSIM_STAGE3_SHAPE_HPP
+
+#include "transform/grhsim-stage2/stage2.hpp"
+#include "transform/grhsim-stage3/local.hpp"
+
+#include <cstdint>
+
+namespace wolvrix::lib::transform::stage3 {
+
+inline constexpr std::size_t activityWordBits = 64;
+inline constexpr std::size_t inlineActivityWords = 8;
+
+struct ActivityPlan {
+    struct WordMask {
+        std::size_t word = 0;
+        std::uint64_t mask = 0;
+
+        bool operator==(const WordMask&) const = default;
+    };
+    struct ValueRow {
+        std::vector<WordMask> words;
+        std::size_t fallback = stage2::noNode;
+        bool readsProducer = false;
+    };
+    struct StateWordMask {
+        std::size_t word = 0;
+        std::uint64_t readers = 0;
+        std::uint64_t writers = 0;
+    };
+    struct StateRow {
+        std::size_t begin = 0;
+        std::size_t count = 0;
+        std::size_t tableBegin = stage2::noNode;
+    };
+
+    std::vector<std::size_t> slots; // Compute position by stage-two node.
+    std::vector<ValueRow> values; // Indexed by stage-two boundary.
+    std::vector<StateRow> states; // Indexed by stage-two state.
+    std::vector<StateWordMask> stateWords; // Sorted word masks within each state row.
+    std::size_t stateTableEntries = 0;
+    std::vector<std::vector<WordMask>> valueFallbacks;
+    bool dynamicCounts = false;
+
+    std::string markActive(std::string_view word, std::string_view mask) const;
+    std::string valueChanged(std::size_t boundary) const;
+    std::string valueTableChanged(std::size_t row) const;
+    std::span<const StateWordMask> stateMasks(std::size_t state) const;
+    std::string stateChanged(std::size_t state, std::size_t writerSlot) const;
+};
+
+ActivityPlan buildActivityPlan(const core::Graph& graph, const stage2::Schedule& schedule,
+                               std::size_t threads);
+
+struct Statement {
+    core::OperationId operation; // Empty for port and runtime scaffolding.
+    std::string code;
+    // Table-driven batches represent several consecutive scheduled operations.
+    std::vector<core::OperationId> additionalOperations = {};
+};
+
+struct FixedPointShape {
+    core::OperationId operation;
+    std::string name;
+    std::string diagnostic; // Quoted C++ literal.
+    std::vector<Statement> body; // Each statement takes a bool& changed.
+};
+
+struct Shape {
+    struct Rewrites {
+        std::size_t elementConcats = 0;
+        std::size_t elementConversions = 0;
+        std::size_t guardedValues = 0;
+        std::size_t writeGroups = 0;
+        std::size_t writeGroupRuns = 0;
+        std::size_t groupedWrites = 0;
+        std::size_t scalarChangeCheckedWrites = 0;
+        std::size_t arrayChangeCheckedWrites = 0;
+    } rewrites;
+    std::string className;
+    std::string fileStem;
+    std::vector<std::string> publicMembers;
+    std::vector<std::string> members;
+    std::vector<std::string> declarations;
+    std::vector<Statement> initialize;
+    std::vector<Statement> input;
+    std::vector<Statement> event;
+    std::vector<std::size_t> eventBlockEnds;
+    std::vector<Statement> output;
+    std::vector<std::size_t> outputBlockEnds;
+    std::vector<Statement> afterOutput;
+    std::vector<Statement> dumpState;
+    std::vector<std::vector<Statement>> nodes; // Indexed by stage2 node ID.
+    std::vector<std::size_t> nodeDispatchStatements; // Statement count before local rewrites.
+    std::vector<std::string> nodePrologues; // Per-node activity-mask declarations.
+    std::vector<std::string> nodeEpilogues; // Per-node coalesced activity updates.
+    std::vector<std::vector<Statement>> nba; // Indexed by stage2 state ID.
+    std::vector<std::string> nodeGates; // C++ predicates indexed by node ID.
+    std::vector<core::ValueId> boundaryValues; // Stage-two boundary order.
+    std::vector<FixedPointShape> fixedPoints;
+    ActivityPlan activity;
+    int32_t maxNativeWidth = 0;
+    bool usesLargeBits = false;
+};
+
+Shape buildShape(const core::Design& design, const core::Graph& graph,
+                 const stage2::Schedule& schedule, std::size_t threads,
+                 std::size_t maxFunctionOps = 64, bool dynamicCounts = false,
+                 const LocalPlan* local = nullptr);
+
+} // namespace wolvrix::lib::transform::stage3
+
+#endif

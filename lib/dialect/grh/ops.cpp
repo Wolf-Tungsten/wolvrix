@@ -726,6 +726,8 @@ public:
         shape.insert(shape.begin(), static_cast<int64_t>(operands.size()));
         for (const auto attr : graph.opAttrRange(op)) {
             const auto name = attr.key();
+            if (name == "f54.source" || name == "f54.activity")
+                continue;
             if (!name.starts_with("firrtl.node.") && name != "originModules" &&
                 name != "grhsim.partition" && name != "grhsim.sampleBoundary" && name != "grhsim.activity")
                 return "grh.arrayCreate does not define attribute " + std::string(name);

@@ -1,0 +1,202 @@
+#ifndef WOLVRIX_TRANSFORM_GRHSIM_STAGE2_HPP
+#define WOLVRIX_TRANSFORM_GRHSIM_STAGE2_HPP
+
+#include "core/transform.hpp"
+
+#include <array>
+#include <cstddef>
+#include <map>
+
+namespace wolvrix::lib::transform::stage2 {
+
+using NodeId = std::size_t;
+using Gate = std::vector<core::OperationId>;
+inline constexpr NodeId noNode = static_cast<NodeId>(-1);
+inline constexpr std::size_t defaultCapacity = 64;
+inline constexpr std::size_t defaultBoundaryCost = 4;
+inline constexpr std::size_t defaultWakeCost = 1;
+inline constexpr std::size_t defaultFixedCost = 0;
+inline constexpr double defaultDuplicateEpsilon = 0.0;
+inline constexpr std::string_view checkpointMetadata = "f54.stage2.schedule";
+inline constexpr std::string_view modelVersion = "f54-m2-r02-v1";
+
+enum class Cone { Declaration, Event, Output, Compute };
+enum class NodeKind { Combinational, Write, Call };
+
+struct Node {
+    NodeKind kind = NodeKind::Combinational;
+    Gate gate; // Empty denotes the always-true gate.
+    std::vector<core::OperationId> members; // Execution order after orderGraph.
+};
+
+struct Cones {
+    std::unordered_map<core::OperationId, Cone, core::OperationIdHash> operations;
+    std::vector<core::OperationId> event;
+    std::vector<core::OperationId> output;
+    std::vector<core::ValueId> visible;
+};
+
+struct State {
+    core::OperationId declaration;
+    std::vector<NodeId> readers;
+    std::vector<NodeId> writers; // Every writer activates the other entries.
+    std::vector<core::OperationId> nba; // In increasing writerOrder.
+};
+
+struct Boundary {
+    core::ValueId value;
+    NodeId producer = noNode; // Input, event, output or other external value.
+    std::vector<NodeId> consumers;
+    bool event = false;
+    bool output = false;
+    bool nba = false;
+};
+
+struct Copy {
+    core::OperationId original;
+    core::OperationId copy;
+    NodeId destination;
+};
+
+using WakeSources = std::array<uint64_t, 4>;
+void addSource(WakeSources& set, uint32_t index, bool state);
+void includeSources(WakeSources& into, const WakeSources& from);
+std::size_t sourceWeight(const WakeSources& left, const WakeSources& right);
+
+struct PartitionMetrics {
+    std::size_t sourceMerges = 0;
+    std::size_t privateMerges = 0;
+    std::size_t beneficialMerges = 0;
+    std::size_t units = 0;
+    std::size_t dependencyOperands = 0;
+    std::size_t sourceBytes = 0;
+};
+
+struct DuplicateOptions {
+    double epsilon = defaultDuplicateEpsilon;
+    std::size_t maxMembers = 4;
+    std::size_t boundaryCost = defaultBoundaryCost;
+    std::size_t fixedCost = 4;
+    std::size_t wakeCost = defaultWakeCost;
+};
+
+struct DuplicateCensus {
+    std::size_t nodes = 0;
+    std::size_t edges = 0;
+    std::size_t publishedValues = 0;
+    double cOp = 0;
+};
+
+struct DuplicateMetrics {
+    DuplicateCensus before;
+    DuplicateCensus after;
+    std::size_t addedOperations = 0;
+    std::size_t removedNodes = 0;
+    std::size_t absorbedConsumers = 0;
+    std::size_t scratchBytes = 0;
+};
+
+struct Schedule {
+    Cones cones;
+    std::vector<core::OperationId> units;
+    std::vector<Node> nodes;
+    std::vector<NodeId> compute;
+    std::vector<State> states; // Declaration order.
+    std::vector<Boundary> boundaries;
+    std::vector<Copy> copies;
+    std::size_t capacity = defaultCapacity;
+    double epsilon = 0.0;
+    std::size_t boundaryCost = defaultBoundaryCost;
+    std::size_t wakeCost = defaultWakeCost;
+    std::size_t fixedCost = defaultFixedCost;
+    PartitionMetrics partitionMetrics;
+    std::optional<DuplicateMetrics> duplicateMetrics;
+};
+
+struct SessionSchedule {
+    uint64_t designInstance;
+    core::GraphId graph;
+    uint64_t revision;
+    Schedule schedule;
+    bool verified = false;
+
+    bool matches(const core::Graph& candidate) const noexcept {
+        return designInstance == candidate.owner().instanceId() && graph == candidate.id() &&
+               revision == candidate.owner().revision();
+    }
+};
+
+inline std::string scheduleSessionKey(const core::Graph& graph) {
+    return "f54.stage2.schedule/" + graph.symbol();
+}
+
+struct Model {
+    std::size_t edges = 0;
+    double weightedEdges = 0.0;
+    std::size_t combinational = 0;
+    std::size_t writes = 0;
+    std::size_t calls = 0;
+    std::size_t nbaStates = 0;
+    std::map<std::size_t, std::size_t> sizes;
+    std::map<std::size_t, std::size_t> writeSizes;
+    std::size_t writeGroups = 0;
+    std::size_t groupedWrites = 0;
+    std::size_t writeGroupNodes = 0;
+    std::size_t mixedGroupWrites = 0;
+    std::size_t singletonGroupWrites = 0;
+    std::size_t nbaGroupWrites = 0;
+};
+
+struct PartitionImprovement {
+    std::size_t initialNodes = 0;
+    std::size_t initialEdges = 0;
+    std::size_t privateMembers = 0;
+    std::size_t privateNodes = 0;
+    std::size_t privateEdges = 0;
+    std::size_t mergedWrites = 0;
+    std::size_t mergedCombinational = 0;
+    std::size_t crossedCombinational = 0;
+    std::size_t finalNodes = 0;
+    std::size_t finalEdges = 0;
+};
+
+struct WriteGrouping {
+    std::size_t mergedNodes = 0;
+    std::size_t capacitySplits = 0;
+    std::size_t dependencySplits = 0;
+    std::size_t terminalSplits = 0;
+};
+
+bool isDeclaration(core::OperationKind kind);
+bool isWrite(core::OperationKind kind);
+bool isRead(core::OperationKind kind);
+bool isCall(core::OperationKind kind);
+bool isEvent(core::OperationKind kind);
+bool isDelayedDisplay(const core::Graph& graph, core::OperationId operation);
+Gate eventGate(const core::Graph& graph, core::OperationId operation);
+core::OperationId stateDeclaration(const core::Graph& graph, core::OperationId operation);
+std::vector<core::OperationId> topologicalOperations(const core::Graph& graph);
+std::vector<core::OperationId> effectTopologicalOperations(const core::Graph& graph);
+std::vector<core::OperationId> orderedEffects(const core::Graph& graph);
+Cones classifyCones(const core::Graph& graph, std::size_t threads);
+void coarsenGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads);
+void partitionGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads);
+void duplicateGraph(core::Graph& graph, Schedule& schedule, const DuplicateOptions& options,
+                    std::size_t threads, std::ostream* decisions = nullptr);
+WriteGrouping orderGraph(core::Graph& graph, Schedule& schedule, std::size_t threads);
+PartitionImprovement optimizeOrderedGraph(const core::Graph& graph, Schedule& schedule,
+                                          std::size_t threads);
+void buildBoundaries(const core::Graph& graph, Schedule& schedule, std::size_t threads);
+std::vector<std::string> verifySchedule(const core::Graph& graph, const Schedule& schedule,
+                                        std::size_t threads);
+Model evaluateModel(const core::Graph& graph, const Schedule& schedule, std::size_t threads);
+
+Schedule readSchedule(const core::Graph& graph);
+void publishSchedule(core::Graph& graph, const Schedule& schedule);
+std::unique_ptr<core::Pass> makeStage2Pass(std::string_view name,
+                                          std::span<const std::string_view> arguments,
+                                          std::string& error);
+
+} // namespace wolvrix::lib::transform::stage2
+
+#endif

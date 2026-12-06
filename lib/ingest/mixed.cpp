@@ -295,6 +295,9 @@ std::filesystem::path Transaction::write(std::string_view contents, std::string_
         }
         directory_ = root / "ptmp/firrtl-ingest/transactions" /
             (std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(sequence++));
+        if (const char* scratch = std::getenv("WOLVRIX_INGEST_TRANSACTION_DIR"); scratch && *scratch) {
+            directory_ = std::filesystem::path(scratch) / directory_.filename();
+        }
         std::filesystem::create_directories(directory_);
     }
     const auto path = directory_ / (std::to_string(file_++) + std::string(extension));

@@ -1,0 +1,290 @@
+#include "transform/grhsim-stage2/stage2.hpp"
+
+#include "core/attributes.hpp"
+#include "core/op_definition.hpp"
+#include "dialect/grh/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim-stage1/stage1.hpp"
+
+#include <array>
+#include <queue>
+#include <stdexcept>
+#include <unordered_set>
+
+namespace wolvrix::lib::transform::stage2 {
+namespace {
+using namespace core;
+namespace grh = dialect::grh;
+namespace sim = dialect::grhsim;
+using OperationSet = std::unordered_set<OperationId, OperationIdHash>;
+
+using OperationFlags = std::vector<uint8_t>;
+
+OperationFlags walk(const Graph& graph, std::vector<OperationId> pending,
+                    const OperationFlags& gateOperations, Cone phase)
+{
+    OperationFlags result(gateOperations.size());
+    while (!pending.empty()) {
+        const auto operation = pending.back();
+        pending.pop_back();
+        if (!operation || isDeclaration(graph.opKind(operation)))
+            continue;
+        const bool effect = isEvent(graph.opKind(operation)) ||
+                            operationEffect(graph, operation) == OpEffect::External;
+        if (phase == Cone::Compute ? gateOperations[operation.index] :
+                                     effect || (phase == Cone::Output && gateOperations[operation.index]))
+            continue;
+        if (result[operation.index])
+            continue;
+        result[operation.index] = 1;
+        auto operands = graph.opOperands(operation);
+        if (phase == Cone::Compute && isDelayedDisplay(graph, operation))
+            operands = operands.first(2);
+        for (const auto value : operands)
+            pending.push_back(graph.valueDef(value));
+    }
+    return result;
+}
+
+bool hasFire(const Graph& graph, OperationId operation)
+{
+    const auto kind = graph.opKind(operation);
+    return (isWrite(kind) && kind != sim::op::latchWritePort) ||
+           (isCall(kind) && kind != sim::op::systemFunction &&
+            readAttribute<bool>(graph, operation, "eventDriven").value_or(false));
+}
+} // namespace
+
+bool isDeclaration(OperationKind kind)
+{
+    const auto* definition = findOpDefinition(kind);
+    return definition && definition->effect == OpEffect::Declaration;
+}
+
+bool isWrite(OperationKind kind)
+{
+    return sim::isWriter(kind);
+}
+
+bool isRead(OperationKind kind)
+{
+    return kind == grh::op::registerReadPort || kind == grh::op::registerReadArrayPort ||
+           kind == grh::op::latchReadPort;
+}
+
+bool isCall(OperationKind kind)
+{
+    return kind == sim::op::systemTask || kind == sim::op::dpicCall;
+}
+
+bool isEvent(OperationKind kind)
+{
+    return isWrite(kind) || isCall(kind);
+}
+
+bool isDelayedDisplay(const Graph& graph, OperationId operation)
+{
+    if (graph.opKind(operation) != sim::op::systemTask)
+        return false;
+    const auto name = readAttribute<std::string>(graph, operation, "name").value_or("");
+    return name == "$strobe" || name == "strobe" || name == "$monitor" || name == "monitor" ||
+           name == "$fstrobe" || name == "fstrobe" || name == "$fmonitor" || name == "fmonitor";
+}
+
+Gate eventGate(const Graph& graph, OperationId operation)
+{
+    if (!hasFire(graph, operation))
+        return {};
+    Gate result;
+    const auto operands = graph.opOperands(operation);
+    if (operands.empty())
+        throw std::invalid_argument("Missing fire for " + graph.operationDisplayName(operation));
+    std::vector<ValueId> pending{operands.front()};
+    OperationSet seen;
+    while (!pending.empty()) {
+        const auto producer = graph.valueDef(pending.back());
+        pending.pop_back();
+        if (!producer)
+            throw std::invalid_argument("Invalid fire for " + graph.operationDisplayName(operation));
+        if (!seen.insert(producer).second)
+            continue;
+        if (graph.opKind(producer) == sim::op::edgeDetect) {
+            result.push_back(producer);
+        } else if (graph.opKind(producer) == grh::op::bitOr &&
+                   graph.opOperands(producer).size() == 2) {
+            const auto args = graph.opOperands(producer);
+            pending.insert(pending.end(), args.begin(), args.end());
+        } else {
+            throw std::invalid_argument("Invalid fire for " + graph.operationDisplayName(operation));
+        }
+    }
+    std::ranges::sort(result, {}, &OperationId::index);
+    if (result.empty())
+        throw std::invalid_argument("Missing edge detectors for " + graph.operationDisplayName(operation));
+    return result;
+}
+
+OperationId stateDeclaration(const Graph& graph, OperationId operation)
+{
+    const auto kind = graph.opKind(operation);
+    if (isWrite(kind))
+        return sim::writerTarget(graph, operation);
+    if (!isRead(kind))
+        return {};
+    const auto key = kind == grh::op::latchReadPort ? "latchSymbol" : "regSymbol";
+    const auto name = readAttribute<std::string>(graph, operation, key);
+    return name ? graph.findOperation(*name) : OperationId{};
+}
+
+std::vector<OperationId> topologicalOperations(const Graph& graph)
+{
+    const auto operations = graph.operations();
+    const auto maxIndex = operations.empty() ? 0 : std::ranges::max(operations, {}, &OperationId::index).index;
+    std::vector<uint32_t> position(static_cast<std::size_t>(maxIndex) + 1);
+    for (uint32_t i = 0; i < operations.size(); ++i)
+        position[operations[i].index] = i;
+    std::vector<std::size_t> count(operations.size());
+    std::vector<std::size_t> offsets(operations.size() + 1);
+    std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<>> ready;
+    for (uint32_t i = 0; i < operations.size(); ++i) {
+        for (const auto value : graph.opOperands(operations[i]))
+            if (const auto producer = graph.valueDef(value)) {
+                ++offsets[position[producer.index]];
+                ++count[i];
+            }
+        if (count[i] == 0)
+            ready.push(i);
+    }
+    std::size_t total = 0;
+    for (auto& offset : offsets) {
+        total += offset;
+        offset = total;
+    }
+    std::vector<uint32_t> successors(total);
+    for (std::size_t i = operations.size(); i > 0; --i) {
+        for (const auto value : graph.opOperands(operations[i - 1]))
+            if (const auto producer = graph.valueDef(value))
+                successors[--offsets[position[producer.index]]] = static_cast<uint32_t>(i - 1);
+    }
+    std::vector<OperationId> result;
+    result.reserve(operations.size());
+    while (!ready.empty()) {
+        const auto op = ready.top();
+        ready.pop();
+        result.push_back(operations[op]);
+        for (std::size_t edge = offsets[op]; edge < offsets[op + 1]; ++edge) {
+            const auto consumer = successors[edge];
+            if (--count[consumer] == 0)
+                ready.push(consumer);
+        }
+    }
+    if (result.size() != operations.size())
+        throw std::invalid_argument("Stage two requires an acyclic outer graph " + graph.symbol());
+    return result;
+}
+
+Cones classifyCones(const Graph& graph, std::size_t threads)
+{
+    constexpr auto event = std::size_t{0};
+    constexpr auto output = std::size_t{1};
+    constexpr auto compute = std::size_t{2};
+    std::array<std::vector<OperationId>, 3> roots;
+    std::vector<ValueId> outputValues;
+    for (const auto& port : graph.outputPorts())
+        outputValues.push_back(port.value);
+    for (const auto& port : graph.inoutPorts()) {
+        outputValues.push_back(port.out);
+        outputValues.push_back(port.oe);
+    }
+    const auto operations = graph.operations();
+    const auto maxIndex = operations.empty() ? 0 : std::ranges::max(operations, {}, &OperationId::index).index;
+    OperationFlags gateOperations(static_cast<std::size_t>(maxIndex) + 1);
+    std::vector<ValueId> pending;
+    for (const auto operation : operations) {
+        const auto kind = graph.opKind(operation);
+        if (kind == sim::op::edgeDetect && !gateOperations[operation.index]) {
+            gateOperations[operation.index] = 1;
+            roots[event].push_back(operation);
+        }
+        if (isEvent(kind) || operationEffect(graph, operation) == OpEffect::External)
+            roots[compute].push_back(operation);
+        if (isDelayedDisplay(graph, operation)) {
+            const auto args = graph.opOperands(operation).subspan(2);
+            outputValues.insert(outputValues.end(), args.begin(), args.end());
+        }
+        if (hasFire(graph, operation)) {
+            pending.push_back(graph.opOperands(operation).front());
+            while (!pending.empty()) {
+                const auto producer = graph.valueDef(pending.back());
+                pending.pop_back();
+                if (!producer || gateOperations[producer.index])
+                    continue;
+                gateOperations[producer.index] = 1;
+                roots[event].push_back(producer);
+                if (graph.opKind(producer) != sim::op::edgeDetect) {
+                    const auto args = graph.opOperands(producer);
+                    pending.insert(pending.end(), args.begin(), args.end());
+                }
+            }
+        }
+    }
+    for (const auto value : outputValues)
+        roots[output].push_back(graph.valueDef(value));
+    const std::array phases{Cone::Event, Cone::Output, Cone::Compute};
+    std::array<OperationFlags, 3> region;
+    stage1::parallelFor(phases.size(), threads, [&](std::size_t i) {
+        region[i] = walk(graph, std::move(roots[i]), gateOperations, phases[i]);
+    });
+
+    const auto topological = topologicalOperations(graph);
+    // Declared but otherwise unobserved values can survive stage-one elimination.
+    // Their ordinary dependencies must still be available in Compute.
+    for (auto it = topological.rbegin(); it != topological.rend(); ++it) {
+        const auto operation = *it;
+        if (isDeclaration(graph.opKind(operation)))
+            continue;
+        if (!region[event][operation.index] && !region[output][operation.index])
+            region[compute][operation.index] = 1;
+        if (!region[compute][operation.index])
+            continue;
+        auto operands = graph.opOperands(operation);
+        if (isDelayedDisplay(graph, operation))
+            operands = operands.first(2);
+        for (const auto value : operands) {
+            const auto producer = graph.valueDef(value);
+            if (producer && !gateOperations[producer.index] &&
+                !isDeclaration(graph.opKind(producer)))
+                region[compute][producer.index] = 1;
+        }
+    }
+
+    Cones result;
+    const auto values = graph.values();
+    const auto maxValueIndex = values.empty() ? 0 : std::ranges::max(values, {}, &ValueId::index).index;
+    std::vector<uint8_t> external(static_cast<std::size_t>(maxValueIndex) + 1);
+    for (const auto value : outputValues)
+        external[value.index] = 1;
+    result.operations.reserve(operations.size());
+    for (const auto operation : topological) {
+        const bool inEvent = region[event][operation.index];
+        const bool inOutput = region[output][operation.index];
+        if (inEvent)
+            result.event.push_back(operation);
+        if (inOutput)
+            result.output.push_back(operation);
+        if (inEvent || inOutput)
+            for (const auto value : graph.opOperands(operation))
+                external[value.index] = 1;
+        const auto owner = region[compute][operation.index] ? Cone::Compute :
+                           inEvent ? Cone::Event : inOutput ? Cone::Output : Cone::Declaration;
+        result.operations.emplace(operation, owner);
+    }
+    for (const auto value : values) {
+        const auto producer = graph.valueDef(value);
+        if (producer && region[compute][producer.index] && external[value.index])
+            result.visible.push_back(value);
+    }
+    return result;
+}
+
+} // namespace wolvrix::lib::transform::stage2

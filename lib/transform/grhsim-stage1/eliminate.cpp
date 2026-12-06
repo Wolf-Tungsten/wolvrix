@@ -1,0 +1,1425 @@
+#include "transform/grhsim-stage1/stage1.hpp"
+
+#include "../logic_eval.hpp"
+#include "core/attributes.hpp"
+#include "core/op_definition.hpp"
+#include "dialect/grh/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
+
+#include <initializer_list>
+#include <stdexcept>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace wolvrix::lib::transform::stage1 {
+namespace {
+using namespace core;
+namespace op = dialect::grh::op;
+namespace sim = dialect::grhsim;
+
+bool hasValueMetadata(const Graph& graph)
+{
+    return std::ranges::any_of(graph.metadata(), [](const auto& entry) {
+        return entry.key == valueSourcesMetadata || entry.key == valueActivitiesMetadata;
+    });
+}
+
+void pruneValueMetadata(Graph& graph, std::string_view key,
+                        const std::unordered_set<std::string>& removed)
+{
+    const auto metadata = graph.metadata();
+    const auto found = std::ranges::find(metadata, key, &AttrKV::key);
+    if (found == metadata.end()) return;
+    const auto& oldRows = std::get<std::vector<std::string>>(found->value);
+    if (oldRows.size() % 2 != 0)
+        throw std::runtime_error("Invalid stage-one value metadata: " + std::string(key));
+    std::vector<std::string> rows;
+    for (std::size_t i = 0; i < oldRows.size(); i += 2) {
+        if (!removed.contains(oldRows[i])) {
+            rows.push_back(oldRows[i]);
+            rows.push_back(oldRows[i + 1]);
+        }
+    }
+    if (rows.size() != oldRows.size())
+        graph.setMetadata(key, std::move(rows));
+}
+
+template <typename Id>
+std::size_t idCapacity(std::span<const Id> ids)
+{
+    return ids.empty() ? 1 : static_cast<std::size_t>(ids.back().index) + 1;
+}
+
+// Preserve edge detector input identity and distinct fixed-point interface
+// slots. The private fixed-point body's ports are frozen after normalization.
+std::vector<uint8_t> protectedValues(const Graph& graph, std::size_t threads)
+{
+    const auto values = graph.values();
+    const auto external = externalPortValues(graph);
+    std::vector<uint8_t> protectedValue(idCapacity(values));
+    parallelFor(values.size(), threads, [&](std::size_t i) {
+        const auto value = values[i];
+        protectedValue[value.index] = graph.valueIsInput(value) || graph.valueIsOutput(value) ||
+            graph.valueIsInout(value) || graph.isDeclaredSymbol(graph.valueSymbol(value)) || external.contains(value) ||
+            std::ranges::any_of(graph.valueUsers(value), [&](const auto& user) {
+                const auto kind = graph.opKind(user.operation);
+                return kind == dialect::grhsim::op::edgeDetect || kind == fixedPoint;
+            });
+    });
+    return protectedValue;
+}
+
+// Planning traverses read-only graph snapshots. Deterministic frontier order
+// follows the ordered operation list and each current use-list.
+struct Levels {
+    std::vector<OperationId> operations;
+    std::vector<std::size_t> ends;
+};
+
+Levels topologicalLevels(const Graph& graph, std::size_t threads)
+{
+    const auto operations = graph.operations();
+    std::vector<uint32_t> pending(idCapacity(operations));
+    parallelFor(operations.size(), threads, [&](std::size_t i) {
+        const auto operation = operations[i];
+        for (const auto value : graph.opOperands(operation))
+            pending[operation.index] += static_cast<bool>(graph.valueDef(value));
+    });
+    Levels levels;
+    levels.operations.reserve(operations.size());
+    for (const auto operation : operations)
+        if (!pending[operation.index]) levels.operations.push_back(operation);
+    std::size_t begin = 0;
+    while (begin < levels.operations.size()) {
+        const std::size_t end = levels.operations.size();
+        levels.ends.push_back(end);
+        for (std::size_t i = begin; i < end; ++i) {
+            for (const auto value : graph.opResults(levels.operations[i])) {
+                for (const auto& user : graph.valueUsers(value)) {
+                    if (--pending[user.operation.index] == 0)
+                        levels.operations.push_back(user.operation);
+                }
+            }
+        }
+        begin = end;
+    }
+    if (levels.operations.size() != operations.size())
+        throw std::runtime_error("Stage-one optimization requires an acyclic outer graph");
+    return levels;
+}
+
+using Aliases = std::vector<ValueId>;
+
+ValueId canonical(const Aliases& aliases, ValueId value)
+{
+    while (aliases[value.index]) value = aliases[value.index];
+    return value;
+}
+
+ValueId compress(Aliases& aliases, ValueId value)
+{
+    const auto representative = canonical(aliases, value);
+    while (aliases[value.index]) {
+        const auto next = aliases[value.index];
+        aliases[value.index] = representative;
+        value = next;
+    }
+    return representative;
+}
+
+bool commitAliases(Graph& graph, Aliases& aliases)
+{
+    std::vector<std::pair<OperationId, ValueId>> deleted;
+    for (const auto operation : graph.operations()) {
+        const auto results = graph.opResults(operation);
+        if (results.size() != 1 || !aliases[results.front().index]) continue;
+        const auto result = results.front();
+        compress(aliases, result);
+        deleted.emplace_back(operation, result);
+    }
+    if (deleted.empty()) return false;
+    // Redirect to final representatives before erasing any definition.
+    for (const auto& [operation, result] : deleted) {
+        (void)operation;
+        graph.replaceAllUses(result, aliases[result.index]);
+    }
+    std::unordered_set<std::string> removed;
+    const bool hasMetadata = hasValueMetadata(graph);
+    for (const auto& [operation, result] : deleted) {
+        if (hasMetadata) removed.insert(graph.valueDisplayName(result));
+        if (!graph.eraseOpUnchecked(operation) || !graph.eraseValue(result))
+            throw std::runtime_error("Cannot erase a redundant operation and its result");
+    }
+    if (hasMetadata) {
+        pruneValueMetadata(graph, valueSourcesMetadata, removed);
+        pruneValueMetadata(graph, valueActivitiesMetadata, removed);
+    }
+    return true;
+}
+
+bool removeNamedCopies(Graph& graph, const std::vector<uint8_t>& protectedValue, std::size_t threads)
+{
+    const auto operations = graph.operations();
+    std::vector<ValueId> sources(operations.size());
+    parallelFor(operations.size(), threads, [&](std::size_t i) {
+        const auto copy = operations[i];
+        if (graph.opKind(copy) != op::assign || graph.isDeclaredSymbol(graph.operationSymbol(copy)) ||
+            activity(graph, copy) <= 0) return;
+        const auto result = graph.opResults(copy).front();
+        const auto source = graph.opOperands(copy).front();
+        if (!graph.isDeclaredSymbol(graph.valueSymbol(result)) || graph.valueIsInput(result) ||
+            protectedValue[source.index] || !graph.sameValueType(source, result)) return;
+        const auto producer = graph.valueDef(source);
+        if (!producer || graph.opKind(producer) == op::assign || !canCseOperation(graph, producer) ||
+            graph.opResults(producer).size() != 1) return;
+        sources[i] = source;
+    });
+
+    std::unordered_set<std::string> removed;
+    std::vector<uint8_t> relocated(protectedValue.size());
+    bool changed = false;
+    for (std::size_t i = 0; i < operations.size(); ++i) {
+        const auto source = sources[i];
+        if (!source || relocated[source.index]) continue;
+        relocated[source.index] = true;
+        const auto copy = operations[i];
+        const auto result = graph.opResults(copy).front();
+        const auto producer = graph.valueDef(source);
+        // Retain the named value's identity and move its defining operation.
+        // Only the first declared destination can take a producer's result.
+        if (graph.valueSymbol(source).valid()) removed.insert(graph.valueDisplayName(source));
+        if (!graph.eraseOpUnchecked(copy)) throw std::runtime_error("Cannot remove a named copy");
+        graph.replaceResult(producer, 0, result);
+        graph.replaceAllUses(source, result);
+        if (!graph.eraseValue(source)) throw std::runtime_error("Cannot remove a forwarded temporary");
+        changed = true;
+    }
+    if (!removed.empty()) {
+        pruneValueMetadata(graph, valueSourcesMetadata, removed);
+        pruneValueMetadata(graph, valueActivitiesMetadata, removed);
+    }
+    return changed;
+}
+
+using Constant = slang::SVInt;
+constexpr auto maxFoldWidth = 4096;
+
+std::optional<Constant> literal(const Graph& graph, ValueId value)
+{
+    if (graph.valueType(value) != ValueType::Logic || !graph.valueShape(value).empty() ||
+        graph.valueWidth(value) > maxFoldWidth) return {};
+    const auto producer = graph.valueDef(value);
+    if (!producer || graph.opKind(producer) != op::constant) return {};
+    const auto attribute = graph.opAttrRange(producer).find("constValue");
+    if (!attribute) return {};
+    const auto text = attribute->value().asString();
+    if (text.empty() || text.front() == '"' || text.front() == '$') return {};
+    const auto width = graph.valueWidth(value);
+    const auto sign = graph.valueSigned(value);
+    Constant bits(width, 0, sign);
+    if (text == "'1") bits = ~bits;
+    else if (text == "'x" || text == "'X" || text == "x" || text == "X")
+        bits = Constant::createFillX(width, sign);
+    else if (text == "'z" || text == "'Z" || text == "z" || text == "Z" || text == "?")
+        bits = Constant::createFillZ(width, sign);
+    else if (text != "'0") bits = Constant::fromString(text);
+    bits.setSigned(graph.valueSigned(value));
+    bits = bits.resize(graph.valueWidth(value));
+    if (graph.valueDomain(value) == LogicDomain::TwoState) bits.flattenUnknowns();
+    return bits;
+}
+
+bool foldConstants(Graph& graph, std::size_t threads)
+{
+    const auto levels = topologicalLevels(graph, threads);
+    const auto protectedValue = protectedValues(graph, threads);
+    std::vector<std::optional<Constant>> constants(idCapacity(graph.values()));
+    std::vector<uint8_t> folded(idCapacity(graph.operations()));
+    std::size_t begin = 0;
+    for (const auto end : levels.ends) {
+        parallelFor(end - begin, end - begin < 1024 ? 1 : threads, [&](std::size_t i) {
+            const auto operation = levels.operations[begin + i];
+            const auto results = graph.opResults(operation);
+            if (results.size() != 1) return;
+            const auto result = results.front();
+            const auto kind = graph.opKind(operation);
+            if (kind == op::constant) {
+                constants[result.index] = literal(graph, result);
+                return;
+            }
+            if (kind == fixedPoint || operationEffect(graph, operation) != OpEffect::Pure ||
+                graph.isDeclaredSymbol(graph.operationSymbol(operation)) ||
+                graph.valueType(result) != ValueType::Logic || !graph.valueShape(result).empty() ||
+                graph.valueWidth(result) > maxFoldWidth || kind == op::sliceDynamic || kind == op::sliceStatic ||
+                kind == op::caseEq || kind == op::caseNe || kind == op::wildcardEq || kind == op::wildcardNe)
+                return;
+            const auto operands = graph.opOperands(operation);
+            if (operands.empty()) return;
+            bool removesOperand = false;
+            for (const auto operand : operands) {
+                if (!constants[operand.index]) return;
+                const auto producer = graph.valueDef(operand);
+                removesOperand |= !protectedValue[operand.index] && graph.valueUsers(operand).size() == 1 &&
+                    producer && !graph.isDeclaredSymbol(graph.operationSymbol(producer)) && activity(graph, producer) > 0;
+            }
+            // With the current unit cost model, a folded constant must also
+            // make at least one producer dead. Equal-cost folds can be revisited
+            // after sharing or when the unit cost model distinguishes constants.
+            if (!removesOperand) return;
+            // Keep evaluation consistent with operand-sized GRH arithmetic
+            // and the staged emitter's native expressions.
+            if (kind == op::add || kind == op::sub || kind == op::mul || kind == op::div || kind == op::mod ||
+                kind == op::bitAnd || kind == op::bitOr || kind == op::bitXor || kind == op::bitXnor) {
+                if (graph.valueWidth(result) > std::max(graph.valueWidth(operands[0]), graph.valueWidth(operands[1])))
+                    return;
+            }
+            if (kind == op::bitNot || kind == op::shl || kind == op::lShr || kind == op::aShr) {
+                if (graph.valueWidth(result) > graph.valueWidth(operands[0])) return;
+            }
+            if (kind == op::mux && (graph.valueWidth(result) != graph.valueWidth(operands[1]) ||
+                                   graph.valueWidth(result) != graph.valueWidth(operands[2]))) return;
+            std::vector<Constant> arguments;
+            arguments.reserve(operands.size());
+            for (const auto operand : operands) arguments.push_back(*constants[operand.index]);
+            std::optional<Constant> bits = detail::evaluateLogicOperation(graph, operation, arguments, kind);
+            if (!bits) return;
+            bits->setSigned(graph.valueSigned(result));
+            *bits = bits->resize(graph.valueWidth(result));
+            if (graph.valueDomain(result) == LogicDomain::TwoState) bits->flattenUnknowns();
+            constants[result.index] = std::move(bits);
+            folded[operation.index] = true;
+        });
+        begin = end;
+    }
+    bool changed = false;
+    for (const auto operation : levels.operations) {
+        if (!folded[operation.index]) continue;
+        const auto result = graph.opResults(operation).front();
+        const auto& bits = *constants[result.index];
+        // An event gate or a detector can reference this value. Its symbol,
+        // result ID and logical type remain intact.
+        const auto base = bits.hasUnknown() ? slang::LiteralBase::Binary : slang::LiteralBase::Hex;
+        auto text = bits.toString(base, true, bits.getBitWidth());
+        std::vector<std::string> attrs;
+        for (const auto attr : graph.opAttrRange(operation))
+            if (attr.key() != sourceAttr && attr.key() != activityAttr) attrs.emplace_back(attr.key());
+        for (const auto& attr : attrs) graph.eraseAttr(operation, attr);
+        graph.replaceOperands(operation, {});
+        graph.setOpKind(operation, op::constant);
+        graph.setAttr(operation, "constValue", std::move(text));
+        changed = true;
+    }
+    return changed;
+}
+
+std::size_t combine(std::size_t hash, std::size_t part)
+{
+    return hash ^ (part + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2));
+}
+
+template <typename Range>
+std::size_t hashRange(const Range& range)
+{
+    std::size_t hash = 0;
+    for (const auto item : range) hash = combine(hash, std::hash<std::decay_t<decltype(item)>>{}(item));
+    return hash;
+}
+
+std::size_t hashAttribute(AttrValueView value)
+{
+    switch (value.kind()) {
+    case AttrValueKind::Bool: return value.asBool();
+    case AttrValueKind::Int: return std::hash<int64_t>{}(value.asInt());
+    case AttrValueKind::Double: return std::hash<double>{}(value.asDouble());
+    case AttrValueKind::String: return std::hash<std::string_view>{}(value.asString());
+    case AttrValueKind::BoolList: return hashRange(value.asBoolList());
+    case AttrValueKind::IntList: return hashRange(value.asIntList());
+    case AttrValueKind::DoubleList: return hashRange(value.asDoubleList());
+    case AttrValueKind::StringList: return hashRange(value.asStringList());
+    }
+    throw std::runtime_error("Unknown stage-one CSE attribute kind");
+}
+
+bool semanticAttribute(std::string_view key)
+{
+    return key != sourceAttr && key != activityAttr;
+}
+
+std::size_t expressionHash(const Graph& graph, OperationId operation, const Aliases& aliases)
+{
+    std::size_t hash = static_cast<std::size_t>(graph.opKind(operation));
+    for (const auto operand : graph.opOperands(operation))
+        hash = combine(hash, canonical(aliases, operand).index);
+    const auto result = graph.opResults(operation).front();
+    hash = combine(hash, static_cast<std::size_t>(graph.valueType(result)));
+    hash = combine(hash, graph.valueWidth(result));
+    hash = combine(hash, graph.valueSigned(result));
+    hash = combine(hash, static_cast<std::size_t>(graph.valueDomain(result)));
+    hash = combine(hash, hashRange(graph.valueShape(result)));
+    std::size_t attributes = 0;
+    for (const auto attr : graph.opAttrRange(operation)) {
+        if (semanticAttribute(attr.key()))
+            attributes ^= combine(std::hash<std::string_view>{}(attr.key()), hashAttribute(attr.value()));
+    }
+    return combine(hash, attributes);
+}
+
+bool equivalent(const Graph& graph, OperationId a, OperationId b, const Aliases& aliases)
+{
+    if (graph.opKind(a) != graph.opKind(b) ||
+        !graph.sameValueType(graph.opResults(a).front(), graph.opResults(b).front())) return false;
+    const auto aOperands = graph.opOperands(a);
+    const auto bOperands = graph.opOperands(b);
+    if (aOperands.size() != bOperands.size()) return false;
+    for (std::size_t i = 0; i < aOperands.size(); ++i)
+        if (canonical(aliases, aOperands[i]) != canonical(aliases, bOperands[i])) return false;
+    const auto aAttrs = graph.opAttrRange(a);
+    const auto bAttrs = graph.opAttrRange(b);
+    std::size_t count = 0;
+    for (const auto attr : aAttrs) {
+        if (!semanticAttribute(attr.key())) continue;
+        const auto other = bAttrs.find(attr.key());
+        if (!other || !(attr.value() == other->value())) return false;
+        ++count;
+    }
+    for (const auto attr : bAttrs) {
+        if (semanticAttribute(attr.key())) {
+            if (!count) return false;
+            --count;
+        }
+    }
+    return count == 0;
+}
+
+bool cseCandidate(const Graph& graph, OperationId operation)
+{
+    const auto kind = graph.opKind(operation);
+    return kind != fixedPoint && graph.opResults(operation).size() == 1 &&
+           canCseOperation(graph, operation) &&
+           !graph.isDeclaredSymbol(graph.operationSymbol(operation));
+}
+
+bool zero(const std::optional<Constant>& bits)
+{
+    return bits && !bits->hasUnknown() && !static_cast<bool>(bits->reductionOr());
+}
+
+bool one(const std::optional<Constant>& bits)
+{
+    return bits && !bits->hasUnknown() && bits->as<uint64_t>() == 1;
+}
+
+bool allOnes(const std::optional<Constant>& bits)
+{
+    return bits && !bits->hasUnknown() && static_cast<bool>(bits->reductionAnd());
+}
+
+enum class AssemblyRewriteKind : uint8_t { ConcatSlice, ArrayElement, MuxSlice, FieldCompare, DeadAssembly };
+
+bool assemblyKind(OperationKind kind)
+{
+    return kind == op::concat || kind == op::arrayCreate;
+}
+
+bool bitsView(const Graph& graph, OperationId operation)
+{
+    if (!operation || graph.opKind(operation) != op::assign) return false;
+    const auto base = graph.opOperands(operation).front();
+    const auto result = graph.opResults(operation).front();
+    return graph.valueType(base) == ValueType::Logic && graph.valueType(result) == ValueType::Logic &&
+           graph.valueDomain(base) == graph.valueDomain(result) &&
+           graph.valueWidth(base) == graph.valueWidth(result);
+}
+
+struct AssemblyPiece {
+    ValueId value;
+    int64_t low;
+    int32_t width;
+};
+
+// Offsets within an array increase with operand index, while concat operands
+// go from most to least significant. Field positions are searched by offset.
+struct AssemblyLayout {
+    ValueId value;
+    std::vector<AssemblyPiece> fields;
+};
+
+using AssemblyLayouts = std::unordered_map<ValueId, AssemblyLayout, ValueIdHash>;
+
+AssemblyLayouts assemblyLayouts(const Graph& graph, std::size_t threads)
+{
+    const auto operations = graph.operations();
+    constexpr std::size_t shardSize = 16384;
+    std::vector<std::vector<AssemblyLayout>> shards((operations.size() + shardSize - 1) / shardSize);
+    parallelFor(shards.size(), threads, [&](std::size_t shard) {
+        const auto start = shard * shardSize;
+        const auto end = std::min(start + shardSize, operations.size());
+        for (std::size_t i = start; i < end; ++i) {
+            const auto producer = operations[i];
+            const auto kind = graph.opKind(producer);
+            if (!assemblyKind(kind)) continue;
+            const auto value = graph.opResults(producer).front();
+            if (graph.valueType(value) != ValueType::Logic ||
+                graph.valueDomain(value) != LogicDomain::TwoState) continue;
+            const auto operands = graph.opOperands(producer);
+            if (operands.empty()) continue;
+            AssemblyLayout layout{value, {}};
+            layout.fields.reserve(operands.size());
+            int64_t offset = 0;
+            for (std::size_t slot = 0; slot < operands.size(); ++slot) {
+                const auto field = operands[kind == op::concat ? operands.size() - 1 - slot : slot];
+                const auto width = graph.valueWidth(field);
+                if (width <= 0 || graph.valueType(field) != ValueType::Logic ||
+                    graph.valueDomain(field) != LogicDomain::TwoState) break;
+                layout.fields.push_back({field, offset, width});
+                offset += width;
+            }
+            if (layout.fields.size() == operands.size() && offset == graph.valueWidth(value))
+                shards[shard].push_back(std::move(layout));
+        }
+    });
+    AssemblyLayouts layouts;
+    std::size_t count = 0;
+    for (const auto& shard : shards) count += shard.size();
+    layouts.reserve(count);
+    for (auto& shard : shards)
+        for (auto& layout : shard) layouts.emplace(layout.value, std::move(layout));
+    return layouts;
+}
+
+ValueId throughViews(const Graph& graph, ValueId value)
+{
+    while (bitsView(graph, graph.valueDef(value)))
+        value = graph.opOperands(graph.valueDef(value)).front();
+    return value;
+}
+
+std::optional<AssemblyPiece> fieldSlice(const AssemblyLayout& layout, int64_t low, int32_t width)
+{
+    const auto next = std::ranges::upper_bound(layout.fields, low, {}, &AssemblyPiece::low);
+    if (next == layout.fields.begin()) return {};
+    const auto& field = *std::prev(next);
+    const auto offset = low - field.low;
+    if (offset + width > field.width) return {};
+    return AssemblyPiece{field.value, offset, width};
+}
+
+std::optional<int64_t> extractionOffset(const Graph& graph, OperationId operation)
+{
+    const auto operands = graph.opOperands(operation);
+    const auto result = graph.opResults(operation).front();
+    const auto width = graph.valueWidth(result);
+    const auto base = operands.front();
+    if (graph.valueDomain(result) != LogicDomain::TwoState || graph.valueType(result) != ValueType::Logic) return {};
+    if (graph.opKind(operation) == op::sliceStatic) {
+        const auto low = readAttribute<int64_t>(graph, operation, "sliceStart");
+        if (low && *low >= 0 && *low <= static_cast<int64_t>(graph.valueWidth(base)) - width &&
+            readAttribute<int64_t>(graph, operation, "sliceEnd") == *low + width - 1) return low;
+        return {};
+    }
+    const auto shape = graph.valueShape(base);
+    if (operands.size() - 1 > shape.size()) return {};
+    int64_t offset = 0;
+    int64_t stride = graph.valueWidth(base);
+    for (std::size_t axis = 0; axis + 1 < operands.size(); ++axis) {
+        const auto bits = literal(graph, operands[axis + 1]);
+        if (!bits || bits->hasUnknown()) return {};
+        const auto index = bits->as<uint64_t>();
+        if (!index || *index >= static_cast<uint64_t>(shape[axis])) return {};
+        stride /= shape[axis];
+        offset += static_cast<int64_t>(*index) * stride;
+    }
+    if (stride != width) return {};
+    return offset;
+}
+
+struct AssemblyRewrite {
+    AssemblyRewriteKind kind = AssemblyRewriteKind::ConcatSlice;
+    AssemblyPiece piece{};
+};
+
+bool exclusivelyUsed(const Graph& graph, const std::vector<uint8_t>& protectedValue,
+                     ValueId value, OperationId consumer)
+{
+    if (value.index >= protectedValue.size() || protectedValue[value.index]) return false;
+    const auto producer = graph.valueDef(value);
+    if (!producer || graph.isDeclaredSymbol(graph.operationSymbol(producer))) return false;
+    const auto users = graph.valueUsers(value);
+    return !users.empty() && std::ranges::all_of(users, [=](const auto& user) {
+        return user.operation == consumer;
+    });
+}
+
+void setExtraction(Graph& graph, OperationId operation, AssemblyPiece piece)
+{
+    graph.eraseAttr(operation, "sliceStart");
+    graph.eraseAttr(operation, "sliceEnd");
+    graph.replaceOperands(operation, std::span(&piece.value, 1));
+    graph.setOpKind(operation, op::sliceStatic);
+    graph.setAttr(operation, "sliceStart", piece.low);
+    graph.setAttr(operation, "sliceEnd", piece.low + piece.width - 1);
+}
+
+void setCopy(Graph& graph, OperationId operation, ValueId value)
+{
+    graph.eraseAttr(operation, "sliceStart");
+    graph.eraseAttr(operation, "sliceEnd");
+    graph.replaceOperands(operation, std::span(&value, 1));
+    graph.setOpKind(operation, op::assign);
+}
+
+using RewriteCount = std::array<int64_t, 2>;
+using RewriteCounts = std::array<RewriteCount, assemblyRewriteNames.size()>;
+
+void addRewriteCounts(Graph& graph, const RewriteCounts& counts)
+{
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+        for (std::size_t j = 0; j < counts[i].size(); ++j) {
+            if (!counts[i][j]) continue;
+            const auto key = "f54.r14." + std::string(assemblyRewriteNames[i]) +
+                             (j == 0 ? ".matches" : ".removed-operations");
+            const auto previous = std::get<int64_t>(graph.metadata(key).value_or(int64_t{0}));
+            graph.setMetadata(key, previous + counts[i][j]);
+        }
+    }
+}
+
+bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue, std::size_t threads)
+{
+    const auto layouts = assemblyLayouts(graph, threads);
+    const auto operations = graph.operations();
+    constexpr std::size_t shardSize = 16384;
+    using PlannedRewrite = std::pair<OperationId, AssemblyRewrite>;
+    std::vector<std::vector<PlannedRewrite>> plans((operations.size() + shardSize - 1) / shardSize);
+    parallelFor(plans.size(), threads, [&](std::size_t shard) {
+        const auto start = shard * shardSize;
+        const auto end = std::min(start + shardSize, operations.size());
+        for (std::size_t i = start; i < end; ++i) {
+            const auto operation = operations[i];
+            const auto kind = graph.opKind(operation);
+            if (kind == op::eq || kind == op::ne || kind == op::caseEq || kind == op::caseNe ||
+                kind == op::wildcardEq || kind == op::wildcardNe) {
+                const auto operands = graph.opOperands(operation);
+                if (layouts.contains(throughViews(graph, operands[0])) &&
+                    layouts.contains(throughViews(graph, operands[1])))
+                    plans[shard].push_back({operation, {AssemblyRewriteKind::FieldCompare, {}}});
+                continue;
+            }
+            if (kind != op::sliceStatic && kind != op::sliceArray) continue;
+            const auto base = graph.opOperands(operation).front();
+            const auto source = throughViews(graph, base);
+            const auto producer = graph.valueDef(source);
+            if (!producer || graph.isDeclaredSymbol(graph.operationSymbol(operation)) ||
+                graph.valueDomain(source) != LogicDomain::TwoState) continue;
+            const auto found = layouts.find(source);
+            const bool mux = graph.opKind(producer) == op::mux;
+            if (found == layouts.end() && !mux) continue;
+            const auto low = extractionOffset(graph, operation);
+            if (!low) continue;
+            const auto width = graph.valueWidth(graph.opResults(operation).front());
+            if (mux) {
+                if (base == source && kind == op::sliceStatic && width < graph.valueWidth(source) &&
+                    exclusivelyUsed(graph, protectedValue, source, operation))
+                    plans[shard].push_back({operation, {AssemblyRewriteKind::MuxSlice, {source, *low, width}}});
+            } else if (const auto piece = fieldSlice(found->second, *low, width)) {
+                if (graph.valueDef(piece->value) == operation) continue;
+                if (piece->width < graph.valueWidth(source) || piece->value != base)
+                    plans[shard].push_back({operation, {
+                        kind == op::sliceArray || graph.opKind(producer) == op::arrayCreate
+                            ? AssemblyRewriteKind::ArrayElement : AssemblyRewriteKind::ConcatSlice,
+                        *piece}});
+            }
+        }
+    });
+
+    RewriteCounts counts{};
+    Aliases aliases(idCapacity(graph.values()));
+    auto note = [&](AssemblyRewriteKind kind, int64_t removed) {
+        auto& count = counts[static_cast<std::size_t>(kind)];
+        ++count[0];
+        count[1] += removed;
+    };
+    std::vector<std::pair<OperationId, ValueId>> dead;
+    auto eraseCandidate = [&](ValueId value) {
+        if (const auto operation = graph.valueDef(value)) dead.emplace_back(operation, value);
+    };
+    const bool hasMetadata = hasValueMetadata(graph);
+    std::unordered_set<std::string> removedValues;
+    std::unordered_set<ValueId, ValueIdHash> erasedValues;
+    auto erase = [&](OperationId operation, ValueId value) {
+        if (hasMetadata) removedValues.insert(graph.valueDisplayName(value));
+        erasedValues.insert(value);
+        if (!graph.eraseOpUnchecked(operation) || !graph.eraseValue(value))
+            throw std::runtime_error("Cannot erase a redundant assembly operation");
+    };
+    auto addOp = [&](OperationKind kind, const LogicalType& type,
+                     std::span<const ValueId> operands, double rate) {
+        const auto operation = graph.createTemporaryOperation(kind);
+        const auto result = graph.createTemporaryValue(type);
+        graph.replaceOperands(operation, operands);
+        graph.addResult(operation, result);
+        setActivity(graph, operation, rate);
+        return result;
+    };
+    for (const auto& shard : plans) for (const auto& [operation, rewrite] : shard) {
+        if (rewrite.kind == AssemblyRewriteKind::FieldCompare || rewrite.kind == AssemblyRewriteKind::MuxSlice)
+            continue;
+        const auto result = graph.opResults(operation).front();
+        const auto base = graph.opOperands(operation).front();
+        const auto indices = graph.opOperands(operation).subspan(1);
+        for (const auto index : indices) eraseCandidate(index);
+        eraseCandidate(base);
+        const auto piece = rewrite.piece;
+        if (piece.low == 0 && graph.valueWidth(piece.value) == piece.width) {
+            if (!protectedValue[result.index] && graph.sameValueType(piece.value, result)) {
+                aliases[result.index] = piece.value;
+                note(rewrite.kind, 1);
+                continue;
+            }
+            setCopy(graph, operation, piece.value);
+        } else {
+            setExtraction(graph, operation, piece);
+        }
+        note(rewrite.kind, 0);
+    }
+    for (const auto& shard : plans) for (const auto& [operation, rewrite] : shard) {
+        if (rewrite.kind != AssemblyRewriteKind::ConcatSlice && rewrite.kind != AssemblyRewriteKind::ArrayElement)
+            continue;
+        const auto result = graph.opResults(operation).front();
+        if (aliases[result.index]) erasedValues.insert(result);
+    }
+    commitAliases(graph, aliases);
+
+    // Costed rewrites are checked on the committed graph. A deleted producer
+    // funds at most one rewrite, even if several parallel plans saw it.
+    for (const auto& shard : plans) for (const auto& [operation, rewrite] : shard) {
+        if (rewrite.kind != AssemblyRewriteKind::MuxSlice && rewrite.kind != AssemblyRewriteKind::FieldCompare)
+            continue;
+        const auto rate = activity(graph, operation);
+        const auto result = graph.opResults(operation).front();
+        if (rewrite.kind == AssemblyRewriteKind::MuxSlice) {
+            const auto base = graph.opOperands(operation).front();
+            const auto mux = graph.valueDef(base);
+            if (!mux || graph.opKind(mux) != op::mux ||
+                !exclusivelyUsed(graph, protectedValue, base, operation)) continue;
+            const auto muxArgs = graph.opOperands(mux);
+            const std::array inputs{muxArgs[0], muxArgs[1], muxArgs[2]};
+            const auto type = graph.valueLogicalType(result);
+            const auto width = graph.valueWidth(base);
+            const auto low = rewrite.piece.low;
+            const auto pieceWidth = rewrite.piece.width;
+            std::array<AssemblyPiece, 2> pieces{{
+                {inputs[1], low, pieceWidth}, {inputs[2], low, pieceWidth},
+            }};
+            if (graph.valueWidth(inputs[1]) != width || graph.valueWidth(inputs[2]) != width ||
+                !graph.valueShape(inputs[1]).empty() || !graph.valueShape(inputs[2]).empty() ||
+                graph.valueType(inputs[1]) != ValueType::Logic || graph.valueType(inputs[2]) != ValueType::Logic ||
+                graph.valueDomain(inputs[1]) != LogicDomain::TwoState ||
+                graph.valueDomain(inputs[2]) != LogicDomain::TwoState ||
+                !graph.valueShape(base).empty() || !type.shape.empty()) continue;
+            for (auto& piece : pieces) {
+                const auto layout = layouts.find(throughViews(graph, piece.value));
+                if (layout == layouts.end()) continue;
+                if (auto field = fieldSlice(layout->second, low, pieceWidth)) {
+                    field->value = canonical(aliases, field->value);
+                    if (!erasedValues.contains(field->value)) piece = *field;
+                }
+            }
+            const auto direct = [&](AssemblyPiece piece) {
+                return piece.low == 0 && graph.sameValueType(piece.value, result);
+            };
+            const int32_t added = !direct(pieces[0]) + !direct(pieces[1]);
+            const bool removesYes = pieces[0].value != inputs[1] && pieces[1].value != inputs[1] &&
+                inputs[1] != inputs[0] && exclusivelyUsed(graph, protectedValue, inputs[1], mux);
+            const bool removesNo = inputs[2] != inputs[1] && pieces[0].value != inputs[2] &&
+                pieces[1].value != inputs[2] && inputs[2] != inputs[0] &&
+                exclusivelyUsed(graph, protectedValue, inputs[2], mux);
+            // A prior rewrite may have removed either branch's old layout.
+            // Read the current producer before creating any graph entities.
+            const auto yes = graph.valueDef(inputs[1]);
+            const auto no = graph.valueDef(inputs[2]);
+            if (added * rate > activity(graph, mux) +
+                               (removesYes ? activity(graph, yes) : 0.0) +
+                               (removesNo ? activity(graph, no) : 0.0)) continue;
+            std::array args{inputs[0], pieces[0].value, pieces[1].value};
+            for (std::size_t arm = 0; arm < pieces.size(); ++arm) {
+                if (direct(pieces[arm])) continue;
+                args[arm + 1] = addOp(op::sliceStatic, type, std::span(&pieces[arm].value, 1), rate);
+                setExtraction(graph, graph.valueDef(args[arm + 1]), pieces[arm]);
+            }
+            graph.eraseAttr(operation, "sliceStart");
+            graph.eraseAttr(operation, "sliceEnd");
+            graph.replaceOperands(operation, args);
+            graph.setOpKind(operation, op::mux);
+            erase(mux, base);
+            int64_t removed = 1 - added;
+            if (removesYes) {
+                erase(yes, inputs[1]);
+                ++removed;
+            }
+            if (removesNo) {
+                erase(no, inputs[2]);
+                ++removed;
+            }
+            note(rewrite.kind, removed);
+        } else {
+            const auto operands = graph.opOperands(operation);
+            const std::array inputs{operands[0], operands[1]};
+            if (inputs[0] == inputs[1] || !graph.sameValueType(inputs[0], inputs[1]) ||
+                graph.valueDomain(result) != LogicDomain::TwoState || graph.valueWidth(result) != 1 ||
+                graph.isDeclaredSymbol(graph.operationSymbol(operation))) continue;
+            const auto left = layouts.find(inputs[0]);
+            const auto right = layouts.find(inputs[1]);
+            if (left == layouts.end() || right == layouts.end()) continue;
+            const auto& leftFields = left->second.fields;
+            const auto& rightFields = right->second.fields;
+            if (leftFields.size() != rightFields.size() || leftFields.size() < 2 ||
+                !exclusivelyUsed(graph, protectedValue, inputs[0], operation) ||
+                !exclusivelyUsed(graph, protectedValue, inputs[1], operation)) continue;
+            const auto leftDef = graph.valueDef(inputs[0]);
+            const auto rightDef = graph.valueDef(inputs[1]);
+            if (graph.opKind(leftDef) != graph.opKind(rightDef) ||
+                !std::ranges::equal(leftFields, rightFields, [&](const auto& a, const auto& b) {
+                    const auto av = canonical(aliases, a.value);
+                    const auto bv = canonical(aliases, b.value);
+                    return !erasedValues.contains(av) && !erasedValues.contains(bv) &&
+                           graph.sameValueType(av, bv) && graph.valueShape(av).empty();
+                })) continue;
+            const auto kind = graph.opKind(operation);
+            const bool equality = kind == op::eq || kind == op::caseEq || kind == op::wildcardEq;
+            std::vector<std::array<ValueId, 2>> pairs;
+            for (std::size_t field = 0; field < leftFields.size(); ++field) {
+                const auto a = canonical(aliases, leftFields[field].value);
+                const auto b = canonical(aliases, rightFields[field].value);
+                if (a != b) pairs.push_back({a, b});
+            }
+            const auto added = pairs.empty() ? int64_t{0} : static_cast<int64_t>(pairs.size()) * 2 - 2;
+            if (added * rate > activity(graph, leftDef) + activity(graph, rightDef)) continue;
+            const auto type = graph.valueLogicalType(result);
+            if (pairs.empty()) {
+                graph.replaceOperands(operation, {});
+                graph.setOpKind(operation, op::constant);
+                graph.setAttr(operation, "constValue", std::string(equality ? "1'h1" : "1'h0"));
+            } else if (pairs.size() == 1) {
+                graph.replaceOperands(operation, pairs.front());
+            } else {
+                const auto reduce = equality ? op::bitAnd : op::bitOr;
+                auto merged = addOp(kind, type, pairs.front(), rate);
+                for (std::size_t i = 1; i < pairs.size(); ++i) {
+                    const auto comparison = addOp(kind, type, pairs[i], rate);
+                    const std::array args{merged, comparison};
+                    if (i + 1 == pairs.size()) {
+                        graph.replaceOperands(operation, args);
+                        graph.setOpKind(operation, reduce);
+                    } else {
+                        merged = addOp(reduce, type, args, rate);
+                    }
+                }
+            }
+            erase(leftDef, inputs[0]);
+            erase(rightDef, inputs[1]);
+            note(rewrite.kind, 2 - added);
+        }
+    }
+    while (!dead.empty()) {
+        const auto [operation, value] = dead.back();
+        dead.pop_back();
+        // Other candidates can reference the same value, including one removed
+        // by an earlier rewrite in this round.
+        if (erasedValues.contains(value) || graph.valueDef(value) != operation ||
+            value.index >= protectedValue.size() || protectedValue[value.index] || !graph.valueUsers(value).empty() ||
+            graph.isDeclaredSymbol(graph.operationSymbol(operation))) continue;
+        const auto kind = graph.opKind(operation);
+        if (!assemblyKind(kind) && !bitsView(graph, operation) && kind != op::constant) continue;
+        for (const auto operand : graph.opOperands(operation)) eraseCandidate(operand);
+        erase(operation, value);
+        note(AssemblyRewriteKind::DeadAssembly, 1);
+    }
+    if (hasMetadata && !removedValues.empty()) {
+        pruneValueMetadata(graph, valueSourcesMetadata, removedValues);
+        pruneValueMetadata(graph, valueActivitiesMetadata, removedValues);
+    }
+    addRewriteCounts(graph, counts);
+    return std::ranges::any_of(counts, [](const auto& count) { return count[0] != 0; });
+}
+
+ValueId cheaperOperand(const Graph& graph, OperationId operation, const Aliases& aliases)
+{
+    const auto kind = graph.opKind(operation);
+    const auto args = graph.opOperands(operation);
+    const auto result = graph.opResults(operation).front();
+    const auto operand = [&](std::size_t i) { return canonical(aliases, args[i]); };
+    if (kind == op::assign || (kind == op::concat && args.size() == 1)) return operand(0);
+    if (kind == op::replicate && readAttribute<int64_t>(graph, operation, "rep") == 1) return operand(0);
+    if (kind == op::mux) {
+        if (operand(1) == operand(2)) return operand(1);
+        if (const auto condition = literal(graph, operand(0)); condition && !condition->hasUnknown())
+            return static_cast<bool>(condition->reductionOr()) ? operand(1) : operand(2);
+    }
+    if (kind == op::sliceStatic) {
+        const auto low = readAttribute<int64_t>(graph, operation, "sliceStart").value();
+        const auto source = operand(0);
+        if (low == 0 && graph.valueWidth(result) == graph.valueWidth(source)) return source;
+        const auto producer = graph.valueDef(source);
+        if (producer && graph.opKind(producer) == op::concat && low >= 0) {
+            const auto concat = graph.opOperands(producer);
+            int64_t offset = 0;
+            for (auto i = concat.rbegin(); i != concat.rend(); ++i) {
+                if (offset == low && graph.valueWidth(*i) == graph.valueWidth(result)) return canonical(aliases, *i);
+                offset += graph.valueWidth(*i);
+                if (offset > low) break;
+            }
+        }
+    }
+    if (graph.valueDomain(result) != LogicDomain::TwoState || graph.valueType(result) != ValueType::Logic ||
+        !graph.valueShape(result).empty()) return {};
+    for (const auto arg : args)
+        if (graph.valueDomain(arg) != LogicDomain::TwoState || graph.valueType(arg) != ValueType::Logic ||
+            !graph.valueShape(arg).empty()) return {};
+    if (args.size() == 1 && graph.valueWidth(args[0]) == 1 &&
+        (kind == op::reduceAnd || kind == op::reduceOr || kind == op::reduceXor)) return operand(0);
+    if (args.size() != 2) return {};
+    const auto a = operand(0);
+    const auto b = operand(1);
+    if (kind == op::bitAnd || kind == op::bitOr || kind == op::logicAnd || kind == op::logicOr) {
+        if (a == b && (kind == op::bitAnd || kind == op::bitOr || graph.valueWidth(a) == 1)) return a;
+    }
+    const auto useIdentity = [&](ValueId variable, ValueId other, bool left) -> ValueId {
+        const auto constant = literal(graph, other);
+        if (!constant) return {};
+        if ((kind == op::bitOr || kind == op::bitXor || kind == op::add ||
+            (left && (kind == op::sub || kind == op::shl || kind == op::lShr || kind == op::aShr))) && zero(constant))
+            return variable;
+        if (kind == op::mul && one(constant)) return variable;
+        if (kind == op::bitAnd && allOnes(constant) && graph.valueWidth(other) >= graph.valueWidth(variable))
+            return variable;
+        if ((kind == op::mul || kind == op::bitAnd) && zero(constant)) return other;
+        if (kind == op::bitOr && allOnes(constant) && graph.sameValueType(other, result)) return other;
+        if (graph.valueWidth(variable) == 1 && ((kind == op::logicOr && zero(constant)) ||
+            (kind == op::logicAnd && !constant->hasUnknown() && !zero(constant)))) return variable;
+        return {};
+    };
+    if (const auto alias = useIdentity(a, b, true)) return alias;
+    return useIdentity(b, a, false);
+}
+} // namespace
+
+std::unordered_set<ValueId, ValueIdHash> externalPortValues(const Graph& graph)
+{
+    std::unordered_set<ValueId, ValueIdHash> values;
+    for (const auto key : {"firrtl.externalInstanceInputPorts", "firrtl.externalInstanceOutputPorts",
+                           "firrtl.externalInstanceInoutPorts"}) {
+        if (const auto metadata = graph.metadata(key)) {
+            for (const auto& name : std::get<std::vector<std::string>>(*metadata)) {
+                if (const auto value = graph.findValue(name))
+                    values.insert(value);
+            }
+        }
+    }
+    return values;
+}
+
+bool eliminateDeadCode(Graph& graph, std::size_t threads, bool requireModelDecrease)
+{
+    const auto operations = graph.operations();
+    const auto values = graph.values();
+    std::vector<uint8_t> liveOps(idCapacity(operations));
+    std::vector<uint8_t> liveValues(idCapacity(values));
+    const auto external = externalPortValues(graph);
+    parallelFor(operations.size(), threads, [&](std::size_t i) {
+        const auto operation = operations[i];
+        const auto effect = operationEffect(graph, operation);
+        liveOps[operation.index] = (effect != OpEffect::Pure && effect != OpEffect::ReadState) ||
+                     graph.isDeclaredSymbol(graph.operationSymbol(operation));
+    });
+    parallelFor(values.size(), threads, [&](std::size_t i) {
+        const auto value = values[i];
+        liveValues[value.index] = graph.valueIsInput(value) || graph.valueIsOutput(value) ||
+                        graph.valueIsInout(value) || graph.isDeclaredSymbol(graph.valueSymbol(value)) ||
+                        external.contains(value);
+    });
+
+    std::vector<OperationId> pending;
+    const auto markOp = [&](OperationId operation) {
+        if (operation && !liveOps[operation.index]) {
+            liveOps[operation.index] = true;
+            pending.push_back(operation);
+        }
+    };
+    const auto markValue = [&](ValueId value) {
+        if (!liveValues[value.index]) {
+            liveValues[value.index] = true;
+            markOp(graph.valueDef(value));
+        }
+    };
+    for (const auto operation : operations)
+        if (liveOps[operation.index]) pending.push_back(operation);
+    for (const auto value : values)
+        if (liveValues[value.index]) markOp(graph.valueDef(value));
+    while (!pending.empty()) {
+        const auto operation = pending.back();
+        pending.pop_back();
+        for (const auto operand : graph.opOperands(operation)) markValue(operand);
+        for (const auto result : graph.opResults(operation)) liveValues[result.index] = true;
+    }
+
+    std::vector<OperationId> deadOps;
+    for (const auto operation : operations) {
+        if (!liveOps[operation.index]) deadOps.push_back(operation);
+    }
+    if (requireModelDecrease &&
+        (deadOps.empty() || evaluateModel(graph, threads, deadOps) >= evaluateModel(graph, threads)))
+        return false;
+
+    std::vector<ValueId> deadValues;
+    for (const auto value : values) {
+        if (!liveValues[value.index]) deadValues.push_back(value);
+    }
+    for (const auto operation : deadOps)
+        if (!graph.eraseOpUnchecked(operation)) throw std::runtime_error("Cannot erase dead operation");
+    std::unordered_set<std::string> removed;
+    const bool hasMetadata = hasValueMetadata(graph);
+    for (const auto value : deadValues) {
+        if (hasMetadata) removed.insert(graph.valueDisplayName(value));
+        if (!graph.eraseValue(value)) throw std::runtime_error("Cannot erase dead value");
+    }
+    if (hasMetadata) {
+        pruneValueMetadata(graph, valueSourcesMetadata, removed);
+        pruneValueMetadata(graph, valueActivitiesMetadata, removed);
+    }
+    return !deadOps.empty() || !deadValues.empty();
+}
+
+bool eliminateGraph(Graph& graph, std::size_t threads, bool requireModelDecrease)
+{
+    bool changed = eliminateDeadCode(graph, threads, requireModelDecrease);
+    if (foldConstants(graph, threads)) {
+        changed |= eliminateDeadCode(graph, threads, requireModelDecrease);
+    }
+    return changed;
+}
+
+bool shareGraph(Graph& graph, std::size_t threads)
+{
+    const auto levels = topologicalLevels(graph, threads);
+    const auto protectedValue = protectedValues(graph, threads);
+    Aliases aliases(idCapacity(graph.values()));
+    struct Candidate { OperationId operation; std::size_t hash; };
+    const std::size_t bucketCount = std::max<std::size_t>(1, 4 * threads);
+    std::vector<std::vector<Candidate>> buckets(bucketCount);
+    std::size_t begin = 0;
+    for (const auto end : levels.ends) {
+        std::vector<Candidate> candidates(end - begin);
+        parallelFor(candidates.size(), candidates.size() < 1024 ? 1 : threads, [&](std::size_t i) {
+            const auto operation = levels.operations[begin + i];
+            if (cseCandidate(graph, operation))
+                candidates[i] = {operation, expressionHash(graph, operation, aliases)};
+        });
+        for (const auto& candidate : candidates)
+            if (candidate.operation) buckets[candidate.hash % bucketCount].push_back(candidate);
+        parallelFor(bucketCount, candidates.size() < 1024 ? 1 : threads, [&](std::size_t i) {
+            auto& bucket = buckets[i];
+            std::unordered_multimap<std::size_t, OperationId> representatives;
+            representatives.reserve(bucket.size());
+            for (const auto& candidate : bucket) {
+                const auto operation = candidate.operation;
+                const auto result = graph.opResults(operation).front();
+                if (!protectedValue[result.index] && activity(graph, operation) > 0) {
+                    const auto [first, last] = representatives.equal_range(candidate.hash);
+                    for (auto it = first; it != last; ++it) {
+                        if (equivalent(graph, operation, it->second, aliases)) {
+                            const auto representative = graph.opResults(it->second).front();
+                            if (!aliases[result.index] || representative.index < aliases[result.index].index)
+                                aliases[result.index] = representative;
+                        }
+                    }
+                }
+                if (!aliases[result.index]) representatives.emplace(candidate.hash, operation);
+            }
+            bucket.clear();
+        });
+        begin = end;
+    }
+    return commitAliases(graph, aliases);
+}
+
+bool cheapenGraph(Graph& graph, std::size_t threads)
+{
+    const bool assembled = rewriteAssemblies(graph, protectedValues(graph, threads), threads);
+    const auto protectedValue = protectedValues(graph, threads);
+    const auto levels = topologicalLevels(graph, threads);
+    Aliases aliases(idCapacity(graph.values()));
+    std::size_t begin = 0;
+    for (const auto end : levels.ends) {
+        parallelFor(end - begin, end - begin < 1024 ? 1 : threads, [&](std::size_t i) {
+            const auto operation = levels.operations[begin + i];
+            const auto kind = graph.opKind(operation);
+            if (kind == fixedPoint || operationEffect(graph, operation) != OpEffect::Pure ||
+                graph.opResults(operation).size() != 1 || graph.isDeclaredSymbol(graph.operationSymbol(operation))) return;
+            const auto result = graph.opResults(operation).front();
+            if (protectedValue[result.index] || activity(graph, operation) <= 0) return;
+            const auto alias = cheaperOperand(graph, operation, aliases);
+            if (alias && graph.sameValueType(alias, result)) aliases[result.index] = alias;
+        });
+        begin = end;
+    }
+    const bool aliased = commitAliases(graph, aliases);
+    return removeNamedCopies(graph, protectedValue, threads) || aliased || assembled;
+}
+
+namespace {
+struct Writer {
+    OperationId operation;
+    OperationId target;
+    int64_t order = 0;
+    ValueId fire;
+    ValueId enable;
+    ValueId data;
+    ValueId mask;
+    std::size_t enableSlot = 0;
+    std::size_t dataSlot = 0;
+    bool scalar = false;
+    bool declared = false;
+};
+
+bool binaryBit(const Graph& graph, ValueId value)
+{
+    return graph.valueType(value) == ValueType::Logic && graph.valueWidth(value) == 1 &&
+           graph.valueDomain(value) == LogicDomain::TwoState && graph.valueShape(value).empty();
+}
+
+bool complementary(const Graph& graph, ValueId lhs, ValueId rhs)
+{
+    if (!binaryBit(graph, lhs) || !binaryBit(graph, rhs)) return false;
+    const auto negates = [&](ValueId inverted, ValueId direct) {
+        const auto def = graph.valueDef(inverted);
+        if (!def || (graph.opKind(def) != op::logicNot && graph.opKind(def) != op::bitNot)) return false;
+        return graph.opOperands(def).front() == direct;
+    };
+    return negates(lhs, rhs) || negates(rhs, lhs);
+}
+
+bool currentState(const Graph& graph, const Writer& writer, ValueId value)
+{
+    const auto read = graph.valueDef(throughViews(graph, value));
+    if (!read || graph.opKind(read) != op::registerReadPort) return false;
+    const auto target = graph.opAttrRange(read).find("regSymbol");
+    return target && target->value().asString() == graph.symbolText(graph.operationSymbol(writer.target));
+}
+
+bool compatibleMask(const Graph& graph, ValueId lhs, ValueId rhs)
+{
+    if (lhs == rhs) return !lhs || graph.valueDomain(lhs) == LogicDomain::TwoState ||
+                           allOnes(literal(graph, lhs));
+    return (!lhs || allOnes(literal(graph, lhs))) && (!rhs || allOnes(literal(graph, rhs)));
+}
+
+ValueId addWriteExpression(Graph& graph, OperationKind kind, const LogicalType& type,
+                           std::initializer_list<ValueId> operands, double rate)
+{
+    const auto operation = graph.createTemporaryOperation(kind);
+    const auto result = graph.createTemporaryValue(type);
+    graph.replaceOperands(operation, {operands.begin(), operands.size()});
+    graph.addResult(operation, result);
+    setActivity(graph, operation, rate);
+    return result;
+}
+
+struct HoldRewrite {
+    ValueId condition;
+    ValueId data;
+    bool invert = false;
+    bool remove = false;
+};
+
+bool removableMux(const Graph& graph, ValueId result, OperationId mux,
+                  const std::unordered_set<ValueId, ValueIdHash>& external)
+{
+    return !graph.valueIsInput(result) && !graph.valueIsOutput(result) && !graph.valueIsInout(result) &&
+           !graph.isDeclaredSymbol(graph.valueSymbol(result)) &&
+           !graph.isDeclaredSymbol(graph.operationSymbol(mux)) && !external.contains(result);
+}
+
+HoldRewrite planHold(const Graph& graph, const Writer& writer, bool keepOldValue,
+                     const StateOptions& options,
+                     const std::unordered_set<ValueId, ValueIdHash>& external)
+{
+    if (writer.declared) return {};
+    if (options.identity && writer.scalar &&
+        ((keepOldValue && currentState(graph, writer, writer.data)) ||
+         (writer.mask && zero(literal(graph, writer.mask)))))
+        return {{}, {}, false, true};
+    if (!options.selfHold) return {};
+    const auto mux = graph.valueDef(writer.data);
+    if (!mux || graph.opKind(mux) != op::mux) return {};
+    const auto select = graph.opOperands(mux);
+    if (!binaryBit(graph, select[0])) return {};
+    if (writer.enable == select[0] && graph.sameValueType(writer.data, select[1]))
+        return {select[0], select[1]};
+    if (!keepOldValue || !writer.scalar || !binaryBit(graph, writer.enable)) return {};
+    const bool always = allOnes(literal(graph, writer.enable));
+    const bool privateMux = graph.valueUsers(writer.data).size() == 1 &&
+                            removableMux(graph, writer.data, mux, external);
+    if ((always || privateMux) &&
+        graph.sameValueType(writer.data, select[1]) && currentState(graph, writer, select[2]))
+        return {select[0], select[1]};
+    if (always && privateMux &&
+        graph.sameValueType(writer.data, select[2]) && currentState(graph, writer, select[1]))
+        return {select[0], select[2], true};
+    return {};
+}
+
+using WriterRange = std::pair<std::size_t, std::size_t>;
+
+bool rewriteHolds(Graph& graph, std::size_t threads, std::span<Writer> writers,
+                  std::span<const WriterRange> ranges, const StateOptions& options, StateStats& stats)
+{
+    const auto external = externalPortValues(graph);
+    std::vector<HoldRewrite> rewrites(writers.size());
+    parallelFor(ranges.size(), threads, [&](std::size_t i) {
+        const auto [begin, end] = ranges[i];
+        ValueId precedingEnable;
+        std::size_t preceding = 0;
+        for (std::size_t index = begin; index < end; ++index) {
+            const auto& writer = writers[index];
+            // A write of the round-start value can undo an earlier write.
+            // Only peel it when the earlier writer cannot have fired.
+            const bool keepOldValue = preceding == 0 ||
+                (preceding == 1 && complementary(graph, precedingEnable, writer.enable));
+            rewrites[index] = planHold(graph, writer, keepOldValue, options, external);
+            if (!rewrites[index].remove && (end - begin == 1 || !zero(literal(graph, writer.enable)))) {
+                precedingEnable = writer.enable;
+                ++preceding;
+            }
+        }
+    });
+
+    std::vector<ValueId> muxResults;
+    bool changed = false;
+    for (std::size_t i = 0; i < writers.size(); ++i) {
+        auto& writer = writers[i];
+        const auto& rewrite = rewrites[i];
+        if (rewrite.remove) {
+            if (!graph.eraseOpUnchecked(writer.operation))
+                throw std::runtime_error("Cannot erase an identity write");
+            writer.operation = {};
+            ++stats.identity;
+            changed = true;
+            continue;
+        }
+        if (!rewrite.data) continue;
+        const auto rate = activity(graph, graph.valueDef(writer.data));
+        auto enable = rewrite.condition;
+        if (rewrite.invert)
+            enable = addWriteExpression(graph, op::logicNot, graph.valueLogicalType(enable), {enable}, rate);
+        if (enable != writer.enable && !allOnes(literal(graph, writer.enable)))
+            enable = addWriteExpression(graph, op::bitAnd, graph.valueLogicalType(enable),
+                                        {writer.enable, enable}, rate);
+        graph.replaceOperand(writer.operation, writer.enableSlot, enable);
+        graph.replaceOperand(writer.operation, writer.dataSlot, rewrite.data);
+        muxResults.push_back(writer.data);
+        writer.enable = enable;
+        writer.data = rewrite.data;
+        ++stats.selfHold;
+        changed = true;
+    }
+    if (muxResults.empty()) return changed;
+    std::ranges::sort(muxResults, {}, &ValueId::index);
+    const auto duplicates = std::ranges::unique(muxResults);
+    muxResults.erase(duplicates.begin(), duplicates.end());
+    std::unordered_set<std::string> removed;
+    for (const auto result : muxResults) {
+        const auto mux = graph.valueDef(result);
+        if (!graph.valueUsers(result).empty() || !removableMux(graph, result, mux, external))
+            continue;
+        if (graph.valueSymbol(result).valid()) removed.insert(graph.valueDisplayName(result));
+        if (!graph.eraseOpUnchecked(mux) || !graph.eraseValue(result))
+            throw std::runtime_error("Cannot erase a guarded write's unused mux");
+    }
+    if (!removed.empty()) {
+        pruneValueMetadata(graph, valueSourcesMetadata, removed);
+        pruneValueMetadata(graph, valueActivitiesMetadata, removed);
+    }
+    return changed;
+}
+
+ValueId existingEnableUnion(const Graph& graph, ValueId lhs, ValueId rhs)
+{
+    auto users = graph.valueUsers(lhs);
+    const auto rhsUsers = graph.valueUsers(rhs);
+    if (rhsUsers.size() < users.size()) users = rhsUsers;
+    ValueId result;
+    for (const auto& user : users) {
+        const auto operation = user.operation;
+        if (graph.opKind(operation) != op::bitOr && graph.opKind(operation) != op::logicOr) continue;
+        const auto operands = graph.opOperands(operation);
+        if (!((operands[0] == lhs && operands[1] == rhs) ||
+              (operands[0] == rhs && operands[1] == lhs))) continue;
+        const auto output = graph.opResults(operation).front();
+        if (binaryBit(graph, output) && (!result || output.index < result.index)) result = output;
+    }
+    return result;
+}
+
+bool coalesceWriters(Graph& graph, std::size_t threads, std::span<const Writer> writers,
+                     std::span<const WriterRange> ranges, bool preserveRounds, StateStats& stats)
+{
+    std::vector<std::size_t> mergeEnds(writers.size());
+    parallelFor(ranges.size(), threads, [&](std::size_t i) {
+        const auto [begin, end] = ranges[i];
+        if (end - begin < 2) return;
+        for (std::size_t start = begin; start < end;) {
+            const auto& first = writers[start];
+            std::size_t finish = start + 1;
+            if (first.operation && !first.declared && first.scalar && binaryBit(graph, first.enable)) {
+                while (finish < end) {
+                    const auto& next = writers[finish];
+                    if (!next.operation || next.declared || !next.scalar || first.fire != next.fire ||
+                        !binaryBit(graph, next.enable) || !graph.sameValueType(first.data, next.data) ||
+                        !compatibleMask(graph, first.mask, next.mask))
+                        break;
+                    ++finish;
+                }
+            }
+            if (finish > start + 1) mergeEnds[start] = finish;
+            start = finish;
+        }
+    });
+    ValueId always;
+    bool lookedForTrue = false;
+    const auto trueEnable = [&]() {
+        if (lookedForTrue) return always;
+        lookedForTrue = true;
+        for (const auto& writer : writers) {
+            if (writer.operation && binaryBit(graph, writer.enable) && allOnes(literal(graph, writer.enable)))
+                return always = writer.enable;
+        }
+        for (const auto operation : graph.operations()) {
+            if (graph.opKind(operation) != op::constant) continue;
+            const auto value = graph.opResults(operation).front();
+            if (binaryBit(graph, value) && allOnes(literal(graph, value))) return always = value;
+        }
+        return always;
+    };
+
+    const auto commit = [&](std::size_t begin, std::size_t end, ValueId enable, ValueId data) {
+        const auto& survivor = writers[end - 1];
+        std::vector<std::string> sources;
+        for (std::size_t i = begin; i < end; ++i) {
+            if (const auto names = readAttribute<std::vector<std::string>>(graph, writers[i].operation, sourceAttr))
+                sources.insert(sources.end(), names->begin(), names->end());
+        }
+        graph.replaceOperand(survivor.operation, survivor.enableSlot, enable);
+        graph.replaceOperand(survivor.operation, survivor.dataSlot, data);
+        if (!sources.empty()) {
+            std::ranges::sort(sources);
+            const auto duplicates = std::ranges::unique(sources);
+            sources.erase(duplicates.begin(), duplicates.end());
+            graph.setAttr(survivor.operation, sourceAttr, std::move(sources));
+        }
+        for (std::size_t i = begin; i + 1 < end; ++i) {
+            if (!graph.eraseOpUnchecked(writers[i].operation))
+                throw std::runtime_error("Cannot erase a coalesced write");
+            ++stats.coalesce;
+        }
+    };
+
+    bool changed = false;
+    for (std::size_t start = 0; start < mergeEnds.size(); ++start) {
+        const auto limit = mergeEnds[start];
+        for (std::size_t begin = start; begin + 1 < limit;) {
+            auto enable = writers[begin].enable;
+            auto data = writers[begin].data;
+            std::size_t end = begin + 1;
+            for (; end < limit; ++end) {
+                const auto& writer = writers[end];
+                const auto next = literal(graph, writer.enable);
+                if (zero(next)) continue;
+                const auto accumulated = literal(graph, enable);
+                const bool exclusive = complementary(graph, enable, writer.enable);
+                const bool distinct = data != writer.data;
+                // A transient state change can give an effect or an edge detector another round.
+                if (preserveRounds && distinct && !exclusive && !zero(accumulated)) break;
+                if (enable == writer.enable || allOnes(next) || zero(accumulated)) {
+                    enable = writer.enable;
+                    data = writer.data;
+                    continue;
+                }
+                ValueId combined = allOnes(accumulated) ? enable : ValueId{};
+                if (exclusive) combined = trueEnable();
+                if (!combined) combined = existingEnableUnion(graph, enable, writer.enable);
+                // Each removed writer pays for one new operation under M1.
+                if (distinct && !combined) break;
+                const auto rate = activity(graph, writers[end - 1].operation);
+                if (distinct)
+                    data = addWriteExpression(graph, op::mux, graph.valueLogicalType(data),
+                                              {writer.enable, writer.data, data}, rate);
+                if (exclusive && combined == always && always) ++stats.mutuallyExclusive;
+                enable = combined ? combined :
+                    addWriteExpression(graph, op::bitOr, graph.valueLogicalType(enable),
+                                       {enable, writer.enable}, rate);
+            }
+            if (end > begin + 1) {
+                commit(begin, end, enable, data);
+                changed = true;
+            }
+            begin = end;
+        }
+    }
+    return changed;
+}
+
+} // namespace
+
+bool isAlwaysEnabled(const Graph& graph, ValueId enable)
+{
+    const auto bits = literal(graph, enable);
+    return bits && !bits->hasUnknown() && !zero(bits);
+}
+
+bool optimizeStateWrites(Graph& graph, std::size_t threads, const StateOptions& options,
+                         bool preserveRounds, StateStats& stats)
+{
+    if (!options.selfHold && !options.identity && !options.coalesce) return false;
+    std::vector<Writer> writers;
+    for (const auto operation : graph.operations())
+        if (sim::isWriter(graph.opKind(operation))) writers.push_back({operation});
+    if (writers.empty()) return false;
+    parallelFor(writers.size(), threads, [&](std::size_t i) {
+        auto& writer = writers[i];
+        const auto kind = graph.opKind(writer.operation);
+        const auto operands = graph.opOperands(writer.operation);
+        writer.target = sim::writerTarget(graph, writer.operation);
+        writer.order = readAttribute<int64_t>(graph, writer.operation, "writerOrder").value();
+        writer.enableSlot = kind == sim::op::latchWritePort ? 0 : 1;
+        writer.fire = writer.enableSlot ? operands.front() : ValueId{};
+        writer.enable = operands[writer.enableSlot];
+        writer.dataSlot = sim::writerDataOperandIndex(kind, operands.size()).value();
+        writer.data = operands[writer.dataSlot];
+        if (writer.dataSlot + 1 < operands.size()) writer.mask = operands.back();
+        writer.scalar = (kind == sim::op::registerWritePort || kind == sim::op::registerWriteMaskPort) &&
+                        graph.valueType(writer.data) == ValueType::Logic && graph.valueShape(writer.data).empty();
+        if (writer.scalar) {
+            const auto shape = graph.opAttrRange(writer.target).find("shape");
+            writer.scalar = !shape || shape->value().asIntList().empty();
+        }
+        writer.declared = graph.isDeclaredSymbol(graph.operationSymbol(writer.operation));
+    });
+    std::ranges::sort(writers, [](const Writer& lhs, const Writer& rhs) {
+        return std::tie(lhs.target.index, lhs.order) < std::tie(rhs.target.index, rhs.order);
+    });
+    std::vector<WriterRange> ranges;
+    for (std::size_t begin = 0, end = 0; begin < writers.size(); begin = end) {
+        end = begin + 1;
+        while (end < writers.size() && writers[end].target == writers[begin].target) ++end;
+        ranges.emplace_back(begin, end);
+    }
+
+    bool changed = (options.selfHold || options.identity) &&
+                   rewriteHolds(graph, threads, writers, ranges, options, stats);
+    if (options.coalesce)
+        changed |= coalesceWriters(graph, threads, writers, ranges, preserveRounds, stats);
+    return changed;
+}
+} // namespace wolvrix::lib::transform::stage1

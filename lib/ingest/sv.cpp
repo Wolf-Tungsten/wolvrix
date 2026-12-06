@@ -26839,6 +26839,19 @@ wolvrix::lib::core::Design ConvertDriver::convert(const slang::ast::RootSymbol& 
     if (useParallel)
     {
         runSlangPrebind(root, context.logger, context.options.enableTiming);
+        if (const auto* sourceManager = root.getCompilation().getSourceManager())
+        {
+            // Slang can append line offsets twice when concurrent first readers
+            // both reach its lazy cache initialization before locking.
+            for (const auto buffer : sourceManager->getAllBuffers())
+            {
+                const slang::SourceLocation start(buffer, 0);
+                if (sourceManager->isFileLoc(start))
+                {
+                    (void)sourceManager->getLineNumber(start);
+                }
+            }
+        }
     }
 
     ConvertParallelState parallel;

@@ -36,6 +36,9 @@ struct LocalExpression {
     core::ValueId condition;
     std::vector<LocalProjection> parts;
     core::OperationId state;
+    core::OperationId rowRead;
+    core::ValueId array;
+    std::int64_t readLow = 0;
 
     bool operator==(const LocalExpression&) const = default;
 };
@@ -128,6 +131,8 @@ struct LocalStats {
     std::size_t knownSelects = 0;
     std::size_t wideSlices = 0;
     std::size_t aggregateReads = 0;
+    std::size_t rowReadsElided = 0;
+    std::size_t projectedReads = 0;
     std::size_t aggregateWrites = 0;
     std::size_t estimatedBefore = 0;
     std::size_t estimatedAfter = 0;

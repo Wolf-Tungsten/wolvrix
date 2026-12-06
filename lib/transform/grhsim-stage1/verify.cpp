@@ -205,6 +205,8 @@ std::vector<std::string> verifyGraph(const Graph& graph, std::size_t threads)
             const auto* definition = findOpDefinition(graph.opKind(operation));
             if (const auto problem = definition->verifyInGraph(graph.owner(), graph, operation); !problem.empty())
                 throw std::runtime_error(problem);
+            if (const auto problem = verifyReadAccess(graph, operation); !problem.empty())
+                throw std::runtime_error(problem);
             if (kind == grh::op::registerDecl || kind == grh::op::latch) {
                 if (!graph.operationSymbol(operation).valid())
                     throw std::runtime_error("state declaration has no stable symbol");

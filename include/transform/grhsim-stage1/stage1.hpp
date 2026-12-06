@@ -24,6 +24,13 @@ inline constexpr double unitCost = 1.0;
 inline constexpr std::array<std::string_view, 5> assemblyRewriteNames{
     "concat-slice", "array-element", "mux-slice", "field-compare", "dead-assembly",
 };
+// Per-axis facts for sliceArray and registerReadArrayPort. A constant of -1
+// denotes a dynamic axis. An in-bounds bit requires no runtime range check.
+inline constexpr std::string_view readConstantIndicesAttr = "f54ReadConstantIndices";
+inline constexpr std::string_view readInBoundsAttr = "f54ReadInBounds";
+inline constexpr std::array<std::string_view, 3> readRewriteNames{
+    "constant-index", "range-proof", "array-mux",
+};
 
 // Workers read shared graph data and write only their assigned output rows.
 // Callers commit edits to the graph after all workers join.
@@ -72,6 +79,7 @@ bool eliminateDeadCode(core::Graph& graph, std::size_t threads, bool requireMode
 bool eliminateGraph(core::Graph& graph, std::size_t threads, bool requireModelDecrease);
 bool shareGraph(core::Graph& graph, std::size_t threads);
 bool cheapenGraph(core::Graph& graph, std::size_t threads);
+std::string verifyReadAccess(const core::Graph& graph, core::OperationId operation);
 struct StateOptions {
     bool coalesce = true;
     bool selfHold = true;

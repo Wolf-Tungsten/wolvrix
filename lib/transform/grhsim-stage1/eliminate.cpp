@@ -1,12 +1,15 @@
 #include "transform/grhsim-stage1/stage1.hpp"
 
+#include "../constant_index.hpp"
 #include "../logic_eval.hpp"
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
+#include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 
 #include <initializer_list>
+#include <limits>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -228,6 +231,149 @@ std::optional<Constant> literal(const Graph& graph, ValueId value)
     bits = bits.resize(graph.valueWidth(value));
     if (graph.valueDomain(value) == LogicDomain::TwoState) bits.flattenUnknowns();
     return bits;
+}
+
+uint64_t indexMask(int64_t width)
+{
+    if (width <= 0) return 0;
+    return width >= 64 ? std::numeric_limits<uint64_t>::max() : (uint64_t{1} << width) - 1;
+}
+
+struct IndexBits {
+    uint64_t possibleOnes;
+    uint64_t knownOnes;
+};
+
+bool scalarIndex(const Graph& graph, ValueId value)
+{
+    return graph.valueType(value) == ValueType::Logic && graph.valueShape(value).empty() &&
+           graph.valueDomain(value) == LogicDomain::TwoState && graph.valueWidth(value) > 0;
+}
+
+IndexBits indexBits(const Graph& graph, ValueId value, unsigned depth, unsigned& budget)
+{
+    const auto width = graph.valueWidth(value);
+    const auto mask = indexMask(width);
+    const IndexBits unknown{mask, 0};
+    if (!depth || !budget || !scalarIndex(graph, value) || width > 64) return unknown;
+    --budget;
+    const auto def = graph.valueDef(value);
+    if (!def) return unknown;
+    const auto kind = graph.opKind(def);
+    const auto args = graph.opOperands(def);
+    const auto bits = [&](ValueId arg, bool signExtend = false) {
+        auto fact = indexBits(graph, arg, depth - 1, budget);
+        const auto argWidth = graph.valueWidth(arg);
+        if (signExtend && argWidth > 0 && argWidth < width) {
+            const auto sign = uint64_t{1} << (argWidth - 1);
+            const auto high = mask & ~indexMask(argWidth);
+            if (fact.possibleOnes & sign) fact.possibleOnes |= high;
+            if (fact.knownOnes & sign) fact.knownOnes |= high;
+        }
+        return IndexBits{fact.possibleOnes & mask, fact.knownOnes & mask};
+    };
+    switch (kind) {
+    case op::constant:
+        if (auto constant = literal(graph, value); constant && !constant->hasUnknown()) {
+            constant->setSigned(false);
+            const auto raw = constant->as<uint64_t>().value();
+            return {raw, raw};
+        }
+        return unknown;
+    case op::assign:
+        if (graph.valueWidth(args[0]) < width && graph.valueSigned(args[0]) != graph.valueSigned(value))
+            return unknown;
+        return bits(args[0], graph.valueSigned(args[0]));
+    case op::concat: {
+        IndexBits result{0, 0};
+        int32_t remaining = width;
+        for (const auto arg : args) {
+            remaining -= graph.valueWidth(arg);
+            if (remaining < 0 || remaining >= 64) return unknown;
+            const auto part = bits(arg);
+            result.possibleOnes |= part.possibleOnes << remaining;
+            result.knownOnes |= part.knownOnes << remaining;
+        }
+        return remaining == 0 ? result : unknown;
+    }
+    case op::sliceStatic: {
+        const auto low = readAttribute<int64_t>(graph, def, "sliceStart").value();
+        if (graph.valueWidth(args[0]) > 64 || low < 0 || low >= 64) return unknown;
+        const auto source = indexBits(graph, args[0], depth - 1, budget);
+        return {(source.possibleOnes >> low) & mask, (source.knownOnes >> low) & mask};
+    }
+    case op::bitNot: {
+        if (graph.valueWidth(args[0]) < width) return unknown;
+        const auto source = bits(args[0]);
+        return {mask & ~source.knownOnes, mask & ~source.possibleOnes};
+    }
+    case op::bitAnd: case op::bitOr: case op::bitXor: case op::bitXnor: {
+        if (width > std::max(graph.valueWidth(args[0]), graph.valueWidth(args[1]))) return unknown;
+        const bool sign = graph.valueSigned(args[0]) && graph.valueSigned(args[1]);
+        const auto a = bits(args[0], sign);
+        const auto b = bits(args[1], sign);
+        if (kind == op::bitAnd) return {a.possibleOnes & b.possibleOnes, a.knownOnes & b.knownOnes};
+        if (kind == op::bitOr) return {a.possibleOnes | b.possibleOnes, a.knownOnes | b.knownOnes};
+        const auto possible = ((a.possibleOnes & ~b.knownOnes) | (b.possibleOnes & ~a.knownOnes)) & mask;
+        const auto known = ((a.knownOnes & ~b.possibleOnes) | (b.knownOnes & ~a.possibleOnes)) & mask;
+        return kind == op::bitXor ? IndexBits{possible, known} : IndexBits{mask & ~known, mask & ~possible};
+    }
+    case op::mux: {
+        if (graph.valueWidth(args[1]) != width || graph.valueWidth(args[2]) != width) return unknown;
+        const auto onTrue = bits(args[1]);
+        const auto onFalse = bits(args[2]);
+        return {onTrue.possibleOnes | onFalse.possibleOnes, onTrue.knownOnes & onFalse.knownOnes};
+    }
+    default: return unknown;
+    }
+}
+
+struct ReadIndex {
+    int64_t constant = -1;
+    bool inBounds = false;
+};
+
+ReadIndex readIndex(const Graph& graph, ValueId value, int64_t extent)
+{
+    if (!scalarIndex(graph, value) || extent <= 0) return {};
+    const auto width = graph.valueWidth(value);
+    const auto limit = static_cast<uint64_t>(extent);
+    if (const auto constant = detail::boundedConstantIndex(graph, value)) {
+        if (*constant < limit) return {static_cast<int64_t>(*constant), true};
+        return {};
+    }
+    if (width > 64) return {};
+    if (!graph.valueSigned(value) && indexMask(width) < limit) return {-1, true};
+    unsigned budget = 128;
+    const auto bits = indexBits(graph, value, 16, budget);
+    if (graph.valueSigned(value) && (bits.possibleOnes & (uint64_t{1} << (width - 1)))) return {};
+    if (bits.possibleOnes >= limit) return {};
+    return {bits.possibleOnes == bits.knownOnes ? static_cast<int64_t>(bits.knownOnes) : -1, true};
+}
+
+struct ReadAxes {
+    std::span<const ValueId> indexes;
+    std::span<const int64_t> arrayShape;
+    std::vector<int64_t> stateShape;
+
+    int64_t extent(std::size_t axis) const {
+        return arrayShape.empty() ? stateShape[axis] : arrayShape[axis];
+    }
+};
+
+ReadAxes readAxes(const Graph& graph, OperationId operation)
+{
+    const auto kind = graph.opKind(operation);
+    if (kind == op::sliceArray) {
+        const auto args = graph.opOperands(operation);
+        return {args.subspan(1), graph.valueShape(args.front()), {}};
+    }
+    if (kind == op::registerReadArrayPort) {
+        const auto name = readAttribute<std::string>(graph, operation, "regSymbol").value();
+        const auto state = dialect::grh::stateLogicalType(graph, graph.findOperation(name));
+        return {graph.opOperands(operation), {}, state.shape};
+    }
+    return {};
 }
 
 bool foldConstants(Graph& graph, std::size_t threads)
@@ -551,8 +697,208 @@ bool exclusivelyUsed(const Graph& graph, const std::vector<uint8_t>& protectedVa
     });
 }
 
+struct ArrayMuxMember {
+    OperationId operation;
+    std::size_t onTrue = 0;
+    std::size_t onFalse = 0;
+};
+
+struct ArrayMuxPlan {
+    ValueId base;
+    std::string state;
+    OperationKind readKind{};
+    std::vector<ValueId> indexes;
+    std::vector<int64_t> shape;
+    std::optional<std::size_t> varyingAxis;
+    std::vector<ArrayMuxMember> members;
+    double readCost = 0.0;
+};
+
+bool collectArrayMux(const Graph& graph, OperationId operation, ArrayMuxPlan& plan,
+                     const std::vector<uint8_t>& protectedValue, unsigned depth)
+{
+    if (!depth || plan.members.size() >= 64) return false;
+    const auto kind = graph.opKind(operation);
+    const auto args = graph.opOperands(operation);
+    if (kind == op::sliceArray || kind == op::registerReadArrayPort) {
+        const auto direct = kind == op::registerReadArrayPort;
+        const auto indexes = args.subspan(!direct);
+        const auto state = direct ? readAttribute<std::string>(graph, operation, "regSymbol").value() : std::string{};
+        const auto base = direct ? ValueId{} : args.front();
+        if (plan.indexes.empty()) {
+            plan.readKind = kind;
+            plan.base = base;
+            plan.state = state;
+            plan.indexes.assign(indexes.begin(), indexes.end());
+            const auto axes = readAxes(graph, operation);
+            for (std::size_t axis = 0; axis < axes.indexes.size(); ++axis)
+                plan.shape.push_back(axes.extent(axis));
+        }
+        if (plan.readKind != kind || plan.base != base || plan.state != state ||
+            plan.indexes.size() != indexes.size()) return false;
+        for (std::size_t axis = 0; axis < plan.indexes.size(); ++axis) {
+            const auto original = plan.indexes[axis];
+            const auto index = indexes[axis];
+            if (original == index) continue;
+            const auto first = readIndex(graph, original, plan.shape[axis]).constant;
+            const auto next = readIndex(graph, index, plan.shape[axis]).constant;
+            if (first < 0 || next < 0 || !graph.sameValueType(original, index) || graph.valueSigned(index))
+                return false;
+            if (first == next) continue;
+            if (plan.varyingAxis && *plan.varyingAxis != axis) return false;
+            plan.varyingAxis = axis;
+        }
+        plan.members.push_back({operation});
+        plan.readCost += activity(graph, operation) * unitCost;
+        return true;
+    }
+    if (kind != op::mux || !scalarIndex(graph, args[0]) || graph.valueWidth(args[0]) != 1 ||
+        graph.valueDomain(graph.opResults(operation).front()) != LogicDomain::TwoState) return false;
+    const auto result = graph.opResults(operation).front();
+    const auto onTrue = args[1];
+    const auto onFalse = args[2];
+    if (onTrue == onFalse || args[0] == onTrue || args[0] == onFalse ||
+        !graph.sameValueType(onTrue, result) || !graph.sameValueType(onFalse, result) ||
+        !exclusivelyUsed(graph, protectedValue, onTrue, operation) ||
+        !exclusivelyUsed(graph, protectedValue, onFalse, operation)) return false;
+    if (!collectArrayMux(graph, graph.valueDef(onTrue), plan, protectedValue, depth - 1)) return false;
+    const auto left = plan.members.size() - 1;
+    if (!collectArrayMux(graph, graph.valueDef(onFalse), plan, protectedValue, depth - 1)) return false;
+    const auto right = plan.members.size() - 1;
+    // Direct readers must precede their state's writers. Input and literal
+    // conditions add no state dependency ahead of the new indexed reader.
+    if (!plan.state.empty() && !graph.valueIsInput(args[0]) && !literal(graph, args[0])) return false;
+    plan.members.push_back({operation, left, right});
+    return true;
+}
+
+int64_t rewriteArrayMuxes(Graph& graph, const Levels& levels,
+                          const std::vector<uint8_t>& protectedValue)
+{
+    const auto operations = graph.operations();
+    std::vector<uint8_t> alive(idCapacity(operations));
+    for (const auto operation : operations) alive[operation.index] = true;
+    std::unordered_set<std::string> removedValues;
+    const bool hasMetadata = hasValueMetadata(graph);
+    int64_t matches = 0;
+    for (auto it = levels.operations.rbegin(); it != levels.operations.rend(); ++it) {
+        const auto operation = *it;
+        if (operation.index >= alive.size() || !alive[operation.index] || graph.opKind(operation) != op::mux)
+            continue;
+        ArrayMuxPlan plan;
+        const auto rate = activity(graph, operation);
+        if (!collectArrayMux(graph, operation, plan, protectedValue, 12) || !plan.varyingAxis ||
+            plan.readCost < rate * unitCost) continue;
+
+        // Selector muxes retain their original costs. Only the new read is
+        // charged against the reads removed from the tree.
+        const auto axis = *plan.varyingAxis;
+        const auto indexType = graph.valueLogicalType(plan.indexes[axis]);
+        std::vector<ValueId> selected;
+        selected.reserve(plan.members.size());
+        for (const auto& member : plan.members) {
+            if (graph.opKind(member.operation) == plan.readKind) {
+                selected.push_back(graph.opOperands(member.operation)[axis + static_cast<bool>(plan.base)]);
+                continue;
+            }
+            const auto condition = graph.opOperands(member.operation).front();
+            const auto selector = graph.createTemporaryOperation(op::mux);
+            const auto index = graph.createTemporaryValue(indexType);
+            const ValueId args[]{condition, selected[member.onTrue], selected[member.onFalse]};
+            graph.replaceOperands(selector, args);
+            graph.addResult(selector, index);
+            setActivity(graph, selector, activity(graph, member.operation));
+            selected.push_back(index);
+        }
+        plan.indexes[axis] = selected.back();
+        if (plan.base) plan.indexes.insert(plan.indexes.begin(), plan.base);
+        graph.setOpKind(operation, plan.readKind);
+        if (!plan.state.empty()) graph.setAttr(operation, "regSymbol", plan.state);
+        graph.replaceOperands(operation, plan.indexes);
+        for (auto member = std::next(plan.members.rbegin()); member != plan.members.rend(); ++member) {
+            const auto value = graph.opResults(member->operation).front();
+            alive[member->operation.index] = false;
+            if (hasMetadata) removedValues.insert(graph.valueDisplayName(value));
+            if (!graph.eraseOpUnchecked(member->operation) || !graph.eraseValue(value))
+                throw std::runtime_error("Cannot erase a replaced array selection");
+        }
+        ++matches;
+    }
+    if (hasMetadata && !removedValues.empty()) {
+        pruneValueMetadata(graph, valueSourcesMetadata, removedValues);
+        pruneValueMetadata(graph, valueActivitiesMetadata, removedValues);
+    }
+    return matches;
+}
+
+bool annotateReadAccesses(Graph& graph, std::size_t threads, int64_t muxes)
+{
+    std::vector<OperationId> reads;
+    for (const auto operation : graph.operations()) {
+        const auto kind = graph.opKind(operation);
+        if (kind == op::sliceArray || kind == op::registerReadArrayPort) reads.push_back(operation);
+    }
+    struct Facts {
+        std::vector<int64_t> indexes;
+        std::vector<int64_t> inBounds;
+    };
+    std::vector<Facts> facts(reads.size());
+    parallelFor(reads.size(), threads, [&](std::size_t i) {
+        const auto axes = readAxes(graph, reads[i]);
+        auto& row = facts[i];
+        for (std::size_t axis = 0; axis < axes.indexes.size(); ++axis) {
+            const auto known = readIndex(graph, axes.indexes[axis], axes.extent(axis));
+            row.indexes.push_back(known.constant);
+            row.inBounds.push_back(known.inBounds);
+        }
+    });
+    bool changed = muxes != 0;
+    int64_t constantReads = 0;
+    int64_t provenReads = 0;
+    for (std::size_t i = 0; i < reads.size(); ++i) {
+        const auto operation = reads[i];
+        auto& row = facts[i];
+        const bool proved = std::ranges::find(row.inBounds, 1) != row.inBounds.end();
+        bool rangeProof = false;
+        bool constant = false;
+        for (std::size_t axis = 0; axis < row.indexes.size(); ++axis) {
+            constant |= row.indexes[axis] >= 0;
+            rangeProof |= row.inBounds[axis] && row.indexes[axis] < 0;
+        }
+        constantReads += constant;
+        provenReads += rangeProof;
+        if (proved) {
+            if (readAttribute<std::vector<int64_t>>(graph, operation, readConstantIndicesAttr) != row.indexes) {
+                graph.setAttr(operation, readConstantIndicesAttr, std::move(row.indexes));
+                changed = true;
+            }
+            if (readAttribute<std::vector<int64_t>>(graph, operation, readInBoundsAttr) != row.inBounds) {
+                graph.setAttr(operation, readInBoundsAttr, std::move(row.inBounds));
+                changed = true;
+            }
+        } else {
+            changed |= graph.eraseAttr(operation, readConstantIndicesAttr);
+            changed |= graph.eraseAttr(operation, readInBoundsAttr);
+        }
+    }
+    const auto countKey = [](std::size_t index) { return "f54.read." + std::string(readRewriteNames[index]); };
+    const auto totalMuxes = std::get<int64_t>(graph.metadata(countKey(2)).value_or(int64_t{0})) + muxes;
+    const std::array counts{constantReads, provenReads, totalMuxes};
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+        if (graph.metadata(countKey(i)).value_or(int64_t{0}) != AttributeValue(counts[i])) {
+            graph.setMetadata(countKey(i), counts[i]);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 void setExtraction(Graph& graph, OperationId operation, AssemblyPiece piece)
 {
+    if (graph.opKind(operation) == op::sliceArray) {
+        graph.eraseAttr(operation, readConstantIndicesAttr);
+        graph.eraseAttr(operation, readInBoundsAttr);
+    }
     graph.eraseAttr(operation, "sliceStart");
     graph.eraseAttr(operation, "sliceEnd");
     graph.replaceOperands(operation, std::span(&piece.value, 1));
@@ -563,6 +909,10 @@ void setExtraction(Graph& graph, OperationId operation, AssemblyPiece piece)
 
 void setCopy(Graph& graph, OperationId operation, ValueId value)
 {
+    if (graph.opKind(operation) == op::sliceArray) {
+        graph.eraseAttr(operation, readConstantIndicesAttr);
+        graph.eraseAttr(operation, readInBoundsAttr);
+    }
     graph.eraseAttr(operation, "sliceStart");
     graph.eraseAttr(operation, "sliceEnd");
     graph.replaceOperands(operation, std::span(&value, 1));
@@ -905,6 +1255,30 @@ ValueId cheaperOperand(const Graph& graph, OperationId operation, const Aliases&
 }
 } // namespace
 
+std::string verifyReadAccess(const Graph& graph, OperationId operation)
+{
+    const auto constants = graph.opAttrRange(operation).find(readConstantIndicesAttr);
+    const auto inBounds = graph.opAttrRange(operation).find(readInBoundsAttr);
+    if (!constants && !inBounds) return {};
+    const auto axes = readAxes(graph, operation);
+    if (!constants || !inBounds || axes.indexes.empty() ||
+        constants->value().kind() != AttrValueKind::IntList ||
+        inBounds->value().kind() != AttrValueKind::IntList)
+        return "invalid array read proof attributes";
+    const auto indexes = constants->value().asIntList();
+    const auto proved = inBounds->value().asIntList();
+    if (indexes.size() != axes.indexes.size() || proved.size() != axes.indexes.size())
+        return "array read proof rank differs from its index rank";
+    for (std::size_t axis = 0; axis < indexes.size(); ++axis) {
+        const auto expected = readIndex(graph, axes.indexes[axis], axes.extent(axis));
+        if (indexes[axis] < -1 || proved[axis] < 0 || proved[axis] > 1 ||
+            (indexes[axis] >= 0 && (!proved[axis] || indexes[axis] != expected.constant)) ||
+            (proved[axis] && !expected.inBounds))
+            return "array read proof does not follow from its index";
+    }
+    return {};
+}
+
 std::unordered_set<ValueId, ValueIdHash> externalPortValues(const Graph& graph)
 {
     std::unordered_set<ValueId, ValueIdHash> values;
@@ -1065,7 +1439,10 @@ bool cheapenGraph(Graph& graph, std::size_t threads)
         begin = end;
     }
     const bool aliased = commitAliases(graph, aliases);
-    return removeNamedCopies(graph, protectedValue, threads) || aliased || assembled;
+    const bool named = removeNamedCopies(graph, protectedValue, threads);
+    const auto muxes = rewriteArrayMuxes(graph, levels, protectedValue);
+    const bool reads = annotateReadAccesses(graph, threads, muxes);
+    return reads || named || aliased || assembled;
 }
 
 namespace {

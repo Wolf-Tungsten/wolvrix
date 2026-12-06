@@ -1,4 +1,4 @@
-#include "transform/grhsim-stage3/local.hpp"
+#include "transform/grhsim-stage3/shape.hpp"
 
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
@@ -178,6 +178,7 @@ private:
     std::size_t operationCost(OperationId operation, const LocalMember& rewrite, bool baseline) const;
     void planRegions();
     void planAggregateRead(std::size_t index);
+    void planRowReads();
     void planAggregateWrite(std::size_t index);
     std::size_t guardOf(std::size_t member) const;
     bool sameRegion(std::size_t first, std::size_t second) const;
@@ -349,6 +350,84 @@ void NodePlanner::planAggregateWrite(std::size_t index)
         return;
     plan_.members[index].directArrayWrite = true;
     ++stats_.aggregateWrites;
+}
+
+void NodePlanner::planRowReads()
+{
+    // Preserve the row's snapshot whenever it is published or consumed across
+    // a guard or effect. Within one region each projection can load its lanes
+    // at the use site and the intermediate row can be dropped.
+    for (std::size_t index = 0; index < node_.members.size(); ++index) {
+        const auto read = node_.members[index];
+        auto& sourcePlan = plan_.members[index];
+        const auto kind = graph_.opKind(read);
+        if ((kind != op::sliceArray && !stage2::isRead(kind)) || sourcePlan.omit ||
+            sourcePlan.replacement || sourcePlan.expression >= 0)
+            continue;
+        const auto result = graph_.opResults(read).front();
+        const auto type = graph_.valueLogicalType(result);
+        if (type.kind != ValueType::Logic || (type.shape.empty() && type.width <= 64) || published(result))
+            continue;
+        const auto users = graph_.valueUsers(result);
+        if (users.empty())
+            continue;
+        std::vector<std::pair<std::size_t, LocalExpression>> projections;
+        const auto readOperands = graph_.opOperands(read);
+        const bool stateRead = stage2::isRead(kind);
+        const auto rowIndices = stateRead ? readOperands : readOperands.subspan(1);
+        const auto array = stateRead ? ValueId{} : plan_.canonical(readOperands.front());
+        const auto state = stateRead ? stage2::stateDeclaration(graph_, read) : OperationId{};
+        for (const auto& user : users) {
+            const auto found = positions_.find(user.operation);
+            if (found == positions_.end() || found->second <= index || user.operandIndex != 0 ||
+                !sameRegion(index, found->second) ||
+                (!epochs_.empty() && epochs_[index] != epochs_[found->second]))
+                break;
+            const auto useIndex = found->second;
+            const auto& usePlan = plan_.members[useIndex];
+            if (usePlan.omit || usePlan.replacement || usePlan.expression >= 0)
+                break;
+            const auto useKind = graph_.opKind(user.operation);
+            if (useKind != op::sliceArray && useKind != op::sliceStatic && useKind != op::assign)
+                break;
+            const auto useResult = graph_.opResults(user.operation).front();
+            if (!scalarLogic(graph_, useResult))
+                break;
+            const auto useWidth = graph_.valueWidth(useResult);
+            int64_t low = 0;
+            if (useKind == op::sliceStatic) {
+                low = readAttribute<int64_t>(graph_, user.operation, "sliceStart").value();
+                if (low < 0 || low >= type.width || useWidth > type.width - low)
+                    break;
+            }
+            if (useKind == op::assign && (type.shape.empty() || useWidth != type.width))
+                break;
+            if (useKind != op::sliceArray &&
+                (type.leafWidth() > nativeWidthLimit || useWidth > nativeWidthLimit ||
+                 (low % type.leafWidth() + useWidth + type.leafWidth() - 1) / type.leafWidth() > inlineReadLanes))
+                break;
+            LocalExpression expression{useKind};
+            expression.state = state;
+            expression.rowRead = read;
+            expression.array = array;
+            expression.readLow = low;
+            for (const auto arg : rowIndices)
+                expression.parts.push_back({plan_.canonical(arg), 0, 0});
+            if (useKind == op::sliceArray) {
+                const auto elementIndices = graph_.opOperands(user.operation).subspan(1);
+                for (const auto arg : elementIndices)
+                    expression.parts.push_back({plan_.canonical(arg), 0, 0});
+            }
+            projections.emplace_back(useIndex, std::move(expression));
+        }
+        if (projections.size() != users.size())
+            continue;
+        for (auto& [useIndex, expression] : projections)
+            saveExpression(plan_.members[useIndex], std::move(expression));
+        sourcePlan.omit = true;
+        ++stats_.rowReadsElided;
+        stats_.projectedReads += projections.size();
+    }
 }
 
 const Fact* NodePlanner::fact(ValueId value) const
@@ -944,6 +1023,8 @@ void NodePlanner::operands(OperationId operation, const LocalMember& rewrite, Us
     if (const auto* expression = plan_.expression(rewrite)) {
         if (expression->condition)
             use(expression->condition);
+        if (expression->array)
+            use(expression->array);
         for (const auto& part : expression->parts)
             use(part.value);
         return;
@@ -1146,6 +1227,8 @@ std::pair<LocalNode, LocalStats> NodePlanner::run()
                 planAggregateWrite(i);
             }
         }
+        if (options_.aggregates)
+            planRowReads();
         if (options_.dead)
             dropDead();
         if (options_.loads || options_.selects)
@@ -1183,6 +1266,8 @@ LocalStats& LocalStats::operator+=(const LocalStats& rhs)
     knownSelects += rhs.knownSelects;
     wideSlices += rhs.wideSlices;
     aggregateReads += rhs.aggregateReads;
+    rowReadsElided += rhs.rowReadsElided;
+    projectedReads += rhs.projectedReads;
     aggregateWrites += rhs.aggregateWrites;
     estimatedBefore += rhs.estimatedBefore;
     estimatedAfter += rhs.estimatedAfter;

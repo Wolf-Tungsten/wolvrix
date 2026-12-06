@@ -107,11 +107,6 @@ private:
     ElementWidths widths_;
 };
 
-// The x86 backend can fail to legalize values near Clang's syntax limit.
-// Cover the native 79,263-bit XiangShan values while bounding the width of
-// operations presented to the backend. The generated header also checks the
-// selected compiler's target limit.
-constexpr int32_t nativeWidthLimit = 131'072;
 constexpr std::string_view largeBitsType = "f54_types::LargeBits";
 
 bool largeWidth(int32_t width) { return width > nativeWidthLimit; }
@@ -428,6 +423,104 @@ Address address(std::span<const int64_t> shape, std::span<const std::string> ind
     return result;
 }
 
+struct ReadIndex {
+    std::string expression;
+    int64_t constant;
+    bool inBounds;
+};
+
+void appendReadIndexes(const Graph& graph, OperationId op, std::span<const std::string> indexes,
+                       std::vector<ReadIndex>& result) {
+    const auto constants = readAttribute<std::vector<int64_t>>(graph, op, stage1::readConstantIndicesAttr);
+    const auto bounds = readAttribute<std::vector<int64_t>>(graph, op, stage1::readInBoundsAttr);
+    for (std::size_t i = 0; i < indexes.size(); ++i) {
+        result.push_back({indexes[i], constants && i < constants->size() ? (*constants)[i] : -1,
+                          bounds && i < bounds->size() && (*bounds)[i] == 1});
+    }
+}
+
+Address readAddress(std::span<const int64_t> shape, std::span<const ReadIndex> indexes) {
+    Address result;
+    result.valid.clear();
+    result.offset.clear();
+    uint64_t offset = 0;
+    int64_t cells = 1;
+    for (const auto size : shape) cells *= size;
+    for (std::size_t axis = 0; axis < indexes.size(); ++axis) {
+        const auto limit = shape[axis];
+        const auto& index = indexes[axis];
+        cells /= limit;
+        if (index.constant >= 0 && index.constant < limit) {
+            offset += static_cast<uint64_t>(index.constant) * cells;
+            continue;
+        }
+        if (!index.inBounds) {
+            if (!result.valid.empty()) result.valid += " && ";
+            result.valid += "(" + index.expression + " < " + number(limit) + ")";
+        }
+        if (!result.offset.empty()) result.offset += " + ";
+        result.offset += cast("std::size_t", index.expression);
+        if (cells != 1) result.offset += " * " + number(cells);
+    }
+    if (offset) {
+        if (!result.offset.empty()) result.offset += " + ";
+        result.offset += number(offset);
+    }
+    if (result.offset.empty()) result.offset = "0";
+    return result;
+}
+
+std::string readOrZero(const Address& access, std::string expression, const LogicalType& type) {
+    if (access.valid.empty()) return expression;
+    const auto zero = type.shape.empty() && !largeWidth(type.width) ? "0" : privateType(type) + "{}";
+    return "(" + access.valid + " ? " + expression + " : " + zero + ")";
+}
+
+std::string cellAt(std::string_view array, std::string_view base, int64_t lane) {
+    const auto offset = base == "0" ? number(lane) :
+        std::string(base) + (lane ? " + " + number(lane) : "");
+    return std::string(array) + "[" + offset + "]";
+}
+
+std::string projectNative(int32_t leaf, const LogicalType& dest, int64_t from, int64_t into,
+                          int64_t count, const auto& cell) {
+    const auto destLeaf = dest.leafWidth();
+    const auto laneType = uintType(destLeaf, true);
+    std::string result = dest.shape.empty() ? "" : privateType(dest) + "{";
+    for (int64_t lane = 0; lane < dest.width / destLeaf; ++lane) {
+        if (lane) result += ", ";
+        const auto laneStart = lane * destLeaf;
+        auto start = std::max(laneStart, into);
+        const auto end = std::min(laneStart + destLeaf, into + count);
+        std::string bits;
+        while (start < end) {
+            const auto sourceOffset = from + start - into;
+            const auto sourceShift = sourceOffset % leaf;
+            const auto take = std::min(end - start, leaf - sourceShift);
+            auto item = cell(sourceOffset / leaf);
+            if (sourceShift) item = "(" + item + " >> " + number(sourceShift) + ")";
+            if (take < leaf - sourceShift) item = clean(item, static_cast<int32_t>(take));
+            item = cast(laneType, item);
+            if (start > laneStart) item = "(" + item + " << " + number(start - laneStart) + ")";
+            if (!bits.empty()) bits += " | ";
+            bits += item;
+            start += take;
+        }
+        if (bits.empty()) bits = "0";
+        result += dest.shape.empty() ? bits : cast(uintType(destLeaf), bits);
+    }
+    return dest.shape.empty() ? result : result + "}";
+}
+
+bool inlineProjection(const LogicalType& source, const LogicalType& dest,
+                      int64_t from, int64_t count) {
+    return source.kind == ValueType::Logic && dest.kind == ValueType::Logic &&
+           !largeWidth(source.leafWidth()) && !largeWidth(dest.leafWidth()) &&
+           dest.width / dest.leafWidth() <= inlineReadLanes &&
+           (from % source.leafWidth() + count + source.leafWidth() - 1) /
+               source.leafWidth() <= inlineReadLanes;
+}
+
 class Lowering {
 public:
     Lowering(const Graph& graph, Phase phase, const ValueNames& primary, const ValueNames& compute,
@@ -469,15 +562,26 @@ public:
         return condition(value(id));
     }
 
-    std::string publish(ValueId id, std::string_view expr, int32_t expressionWidth = -1) const {
+    std::string publish(ValueId id, std::string_view expr, int32_t expressionWidth = -1,
+                        bool borrowedArray = false) const {
         const auto destination = storage(id);
         const auto type = storageType(graph_, id, elements_);
         const bool inRange = expressionWidth >= 0 && expressionWidth <= type.width &&
                              type.kind == ValueType::Logic && type.shape.empty() && type.width <= 64;
         const auto normalized = inRange ? cast(uintType(type.width), expr) : clean(expr, type);
+        const auto difference = [&] {
+            return borrowedArray
+                ? "!std::equal(next, next + " + destination + ".size(), " + destination + ".begin())"
+                : "next != " + destination;
+        };
+        const auto store = [&] {
+            return borrowedArray
+                ? "std::copy(next, next + " + destination + ".size(), " + destination + ".begin());\n"
+                : destination + " = next;\n";
+        };
         if (phase_ == Phase::FixedPoint) {
             return "{\nauto next = " + normalized + ";\n"
-                   "changed |= next != " + destination + ";\n" + destination + " = next;\n}\n";
+                   "changed |= " + difference() + ";\n" + store() + "}\n";
         }
         const auto boundary = boundaries_.find(id);
         const auto external = compute_.find(id);
@@ -486,8 +590,9 @@ public:
         const auto plainStore = [&]() {
             if (countChange)
                 return "{\nconst auto& next = " + normalized + ";\n"
-                       "f54_count_changed |= next != " + destination + ";\n" +
-                       destination + " = next;\n}\n";
+                       "f54_count_changed |= " + difference() + ";\n" + store() + "}\n";
+            if (borrowedArray)
+                return "{\nconst auto* next = " + normalized + ";\n" + store() + "}\n";
             return destination + " = " + normalized + ";\n";
         };
         if (boundary == boundaries_.end() || phase_ == Phase::Output ||
@@ -531,15 +636,13 @@ public:
                     ";\n" + (countChange ? "f54_count_changed |= change_mask != 0;\n" : "") +
                     destination + " = next;\n" + updates + "}\n";
             }
-            return "{\nconst auto& next = " + normalized + ";\nif (next != " + destination + ") {\n" +
+            return "{\nconst auto& next = " + normalized + ";\nif (" + difference() + ") {\n" +
                    (countChange ? std::string("f54_count_changed = true;\n") : std::string{}) +
-                   destination + " = next;\n" +
-                   fullMask + updates + "}\n}\n";
+                   store() + fullMask + updates + "}\n}\n";
         }
         return "{\n" + std::string(type.shape.empty() ? "auto" : "const auto&") +
                " next = " + normalized + ";\n" +
-               guarded("next != " + destination, destination + " = next;\n" +
-                   activity_.valueChanged(boundary->second)) + "}\n";
+               guarded(difference(), store() + activity_.valueChanged(boundary->second)) + "}\n";
     }
 
     Statement make(OperationId operation, bool nba = false, const LocalMember* local = nullptr) const;
@@ -558,10 +661,19 @@ public:
         scope.conditions_ = &conditions;
         return scope;
     }
+    Lowering withReadStats(ReadShapeStats& stats) const {
+        auto scope = *this;
+        scope.readStats_ = &stats;
+        return scope;
+    }
     Statement groupWrite(OperationId operation, bool direct) const;
 
 private:
     std::string pure(OperationId operation, ValueId result, const LocalMember* local) const;
+    std::string arrayRead(ValueId result, const LogicalType& type, const Address& access,
+                          std::string_view array, int32_t expressionWidth) const;
+    std::string projectedRead(OperationId op, ValueId result, const LogicalType& type,
+                              const LocalExpression& expression, int32_t expressionWidth) const;
     std::string write(OperationId operation, bool nba,
                       std::span<const std::string> operands = {}, std::string_view preparation = {},
                       bool sharedEnable = false, bool direct = false) const;
@@ -600,7 +712,57 @@ private:
     const LocalNode* localPlan_;
     const ValueNames* loads_;
     const ValueNames* conditions_;
+    ReadShapeStats* readStats_ = nullptr;
 };
+
+std::string Lowering::arrayRead(ValueId result, const LogicalType& type, const Address& access,
+                                std::string_view array, int32_t expressionWidth) const {
+    if (type.shape.empty()) {
+        if (readStats_) ++readStats_->directElementReads;
+        return publish(result, readOrZero(access, cellAt(array, access.offset, 0), type), expressionWidth);
+    }
+    const auto cells = type.width / type.leafWidth();
+    if (cells > inlineReadLanes) {
+        if (readStats_) ++readStats_->borrowedRowReads;
+        auto row = std::string(array) + ".data() + (" + access.offset + ")";
+        if (!access.valid.empty()) {
+            const auto zero = "[] { static const " + privateType(type) + " zero{}; return zero.data(); }()";
+            row = "(" + access.valid + " ? " + row + " : " + zero + ")";
+        }
+        return publish(result, row, expressionWidth, true);
+    }
+    if (readStats_) ++readStats_->inlineRowReads;
+    auto expression = privateType(type) + "{";
+    for (int32_t lane = 0; lane < cells; ++lane) {
+        if (lane) expression += ", ";
+        expression += cellAt(array, access.offset, lane);
+    }
+    return publish(result, readOrZero(access, expression + "}", type), expressionWidth);
+}
+
+std::string Lowering::projectedRead(OperationId op, ValueId result, const LogicalType& type,
+                                    const LocalExpression& expression, int32_t expressionWidth) const {
+    const auto read = expression.rowRead;
+    const auto& source = expression.state ? states_.at(expression.state).type
+        : graph_.valueLogicalType(expression.array);
+    const auto array = expression.state ? states_.at(expression.state).member : value(expression.array);
+    const auto rowIndices = graph_.opOperands(read).size() - (expression.state ? 0 : 1);
+    std::vector<std::string> indices;
+    for (const auto& part : expression.parts) indices.push_back(value(part.value));
+    std::vector<ReadIndex> accesses;
+    appendReadIndexes(graph_, read, std::span(indices).first(rowIndices), accesses);
+    appendReadIndexes(graph_, op, std::span(indices).subspan(rowIndices), accesses);
+    const auto access = readAddress(source.shape, accesses);
+    if (expression.kind == grh::op::sliceArray)
+        return arrayRead(result, type, access, array, expressionWidth);
+    if (readStats_) {
+        if (expression.kind == grh::op::assign) ++readStats_->nativePack;
+        else ++readStats_->nativeArraySlices;
+    }
+    auto bits = projectNative(source.leafWidth(), type, expression.readLow, 0, type.width,
+        [&](int64_t lane) { return source.shape.empty() ? array : cellAt(array, access.offset, lane); });
+    return publish(result, readOrZero(access, std::move(bits), type), expressionWidth);
+}
 
 std::string Lowering::pure(OperationId op, ValueId result, const LocalMember* local) const {
     const auto kind = graph_.opKind(op);
@@ -614,15 +776,18 @@ std::string Lowering::pure(OperationId op, ValueId result, const LocalMember* lo
     if (local && local->replacement)
         return publishResult(value(local->replacement));
     if (const auto* expression = local && localPlan_ ? localPlan_->expression(*local) : nullptr) {
+        if (expression->rowRead)
+            return projectedRead(op, result, type, *expression, local->expressionWidth);
         if (expression->kind == grh::op::constant)
             return publishResult(literal(expression->literal, type));
         if (expression->kind == grh::op::sliceArray) {
             const auto& state = states_.at(expression->state);
             std::vector<std::string> indices;
             for (const auto& part : expression->parts) indices.push_back(value(part.value));
-            const auto access = address(state.type.shape, indices);
-            const auto cell = state.member + "[" + access.offset + "]";
-            return publishResult("(" + access.valid + " ? " + cell + " : " + privateType(type) + "{})");
+            std::vector<ReadIndex> indexes;
+            appendReadIndexes(graph_, op, indices, indexes);
+            return arrayRead(result, type, readAddress(state.type.shape, indexes), state.member,
+                             local->expressionWidth);
         }
         const auto project = [&](std::size_t index) {
             const auto& part = expression->parts[index];
@@ -675,7 +840,9 @@ std::string Lowering::pure(OperationId op, ValueId result, const LocalMember* lo
         std::vector<std::string> indexes;
         for (std::size_t index = first; index < args.size(); ++index)
             indexes.push_back(operand(index));
-        return address(dims, indexes);
+        std::vector<ReadIndex> accesses;
+        appendReadIndexes(graph_, op, indexes, accesses);
+        return readAddress(dims, accesses);
     };
     switch (kind) {
     case grh::op::constant:
@@ -687,6 +854,15 @@ std::string Lowering::pure(OperationId op, ValueId result, const LocalMember* lo
             if (!source.shape.empty() && !type.shape.empty() &&
                 source.width == type.width && source.leafWidth() == type.leafWidth())
                 return publishResult(std::move(expr));
+            const auto count = std::min(source.width, type.width);
+            if (inlineProjection(source, type, 0, count)) {
+                if (readStats_) {
+                    if (type.shape.empty()) ++readStats_->nativePack;
+                    else if (source.shape.empty()) ++readStats_->nativeUnpack;
+                }
+                return publishResult(projectNative(source.leafWidth(), type, 0, 0, count,
+                    [&](int64_t lane) { return source.shape.empty() ? expr : cellAt(expr, "0", lane); }));
+            }
             return "{\n" + privateType(type) + " converted{};\n"
                    "f54_runtime::copyBits(converted, " + number(type.leafWidth()) + ", 0, " + expr +
                    ", " + number(source.leafWidth()) + ", 0, " + number(type.width) + ");\n" +
@@ -796,6 +972,12 @@ std::string Lowering::pure(OperationId op, ValueId result, const LocalMember* lo
             const auto from = std::max<int64_t>(0, low);
             const auto into = std::max<int64_t>(0, -low);
             const auto count = std::min(source.width - from, type.width - into);
+            if (inlineProjection(source, type, from, count)) {
+                if (readStats_) ++readStats_->nativeArraySlices;
+                const auto expr = operand(0);
+                return publishResult(projectNative(source.leafWidth(), type, from, into, count,
+                    [&](int64_t lane) { return source.shape.empty() ? expr : cellAt(expr, "0", lane); }));
+            }
             return "{\n" + privateType(type) + " sliced{};\n"
                    "f54_runtime::copyBits(sliced, " + number(type.leafWidth()) + ", " + number(into) +
                    ", " + operand(0) + ", " + number(source.leafWidth()) + ", " + number(from) +
@@ -815,31 +997,17 @@ std::string Lowering::pure(OperationId op, ValueId result, const LocalMember* lo
     }
     case grh::op::sliceArray: {
         const auto source = operandType(0);
-        const auto access = indexed(1, source.shape);
-        if (type.shape.empty())
-            return publishResult("(" + access.valid + " ? " + operand(0) + "[" + access.offset + "] : 0)");
-        const auto cells = type.width / type.leafWidth();
-        const auto local = privateType(type);
-        return "{\n" + local + " data{};\n" +
-               guarded(access.valid, "std::copy_n(" + operand(0) + ".data() + (" + access.offset +
-                       " * " + number(cells) + "), data.size(), data.data());\n") +
-               publishResult("data") + "}\n";
+        return arrayRead(result, type, indexed(1, source.shape), operand(0),
+                         local ? local->expressionWidth : -1);
     }
     case grh::op::registerReadPort:
     case grh::op::latchReadPort:
     case grh::op::registerReadArrayPort: {
         const auto& state = states_.at(stage2::stateDeclaration(graph_, op));
         if (state.type.shape.empty()) return publishResult(state.member);
-        const auto access = indexed(0, state.type.shape);
-        const auto leaf = state.type.leafWidth();
-        const auto cells = type.width / leaf;
-        if (type.shape.empty())
-            return publishResult("(" + access.valid + " ? " + state.member + "[" + access.offset + "] : 0)");
-        auto code = "{\n" + privateType(type) + " data{};\n";
-        code += guarded(access.valid,
-            "const std::size_t base = " + access.offset + " * " + number(cells) + ";\n"
-            "std::copy_n(" + state.member + ".data() + base, data.size(), data.data());\n");
-        return code + publishResult("data") + "}\n";
+        if (args.empty()) return publishResult(state.member);
+        return arrayRead(result, type, indexed(0, state.type.shape), state.member,
+                         local ? local->expressionWidth : -1);
     }
     default: throw std::invalid_argument("Unsupported stage-three operation " + std::string(toString(kind)));
     }
@@ -954,6 +1122,15 @@ std::optional<Assembly> Lowering::assembly(OperationId op, std::string_view accu
                 if (type.shape.empty() && source.shape.empty()) {
                     const auto item = largeWidth(type.width) ? asLarge(arg, source.width) : cast(wide, arg);
                     assembly.steps.push_back(bits + " |= " + item + " << " + number(offset) + ";\n");
+                }
+                else if (type.shape.empty() && !largeWidth(type.width) && source.width / source.leafWidth() <= inlineReadLanes &&
+                         !largeWidth(source.leafWidth())) {
+                    if (readStats_) ++readStats_->nativePack;
+                    auto packed = source;
+                    packed.shape.clear();
+                    const auto item = projectNative(source.leafWidth(), packed, 0, 0, source.width,
+                        [&](int64_t lane) { return cellAt(arg, "0", lane); });
+                    assembly.steps.push_back(bits + " |= " + cast(wide, item) + " << " + number(offset) + ";\n");
                 }
                 else if (!type.shape.empty() && offset % type.leafWidth() == 0 &&
                          source.leafWidth() == type.leafWidth()) {
@@ -1703,6 +1880,7 @@ struct ShapeBatch {
     std::vector<FixedPointShape> fixedPoints;
     std::size_t guardedValues = 0;
     std::size_t groupedWrites = 0;
+    ReadShapeStats reads;
     std::vector<int64_t> writeGroupIds;
 };
 
@@ -1935,6 +2113,13 @@ void finishBatch(Shape& shape, ShapeBatch& batch, std::unordered_set<std::string
     shape.rewrites.guardedValues += batch.guardedValues;
     shape.rewrites.writeGroupRuns += batch.writeGroupIds.size();
     shape.rewrites.groupedWrites += batch.groupedWrites;
+    auto& reads = shape.rewrites.reads;
+    reads.directElementReads += batch.reads.directElementReads;
+    reads.inlineRowReads += batch.reads.inlineRowReads;
+    reads.borrowedRowReads += batch.reads.borrowedRowReads;
+    reads.nativePack += batch.reads.nativePack;
+    reads.nativeUnpack += batch.reads.nativeUnpack;
+    reads.nativeArraySlices += batch.reads.nativeArraySlices;
     for (auto& member : batch.members) shape.members.push_back(std::move(member));
     for (auto& init : batch.initialize) shape.initialize.push_back(std::move(init));
     for (auto& fixed : batch.fixedPoints) shape.fixedPoints.push_back(std::move(fixed));
@@ -2302,8 +2487,9 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                                        phase == Phase::Event ? "f54_el_" : "f54_ol_", batch.statements, elements);
         const Lowering scope(graph, phase, persistent, computeNames, states, boundaries, shape.activity, stage2::noNode,
                              false, &local, &elements);
+        const auto counted = scope.withReadStats(batch.reads);
         for (const auto operation : members)
-            append(batch, lower(scope, operation, phase));
+            append(batch, lower(counted, operation, phase));
     };
     shape.nodes.resize(nodeCount);
     shape.nodeDispatchStatements.resize(nodeCount);
@@ -2385,13 +2571,13 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
             appendPublications(statePublications, "f54_state_changed_", prologue, epilogue,
                 [&](std::size_t state) { return shape.activity.stateChanged(state, activitySlot); });
             shape.nodeGates[slot] = gate(graph, event, node.gate);
-            const auto cacheStatements = lowerWrites(compute, node.members, batch, false, guards, rewrite,
+            const auto cacheStatements = lowerWrites(compute.withReadStats(batch.reads), node.members, batch, false, guards, rewrite,
                                                      &loads, &conditions, &omitted);
             shape.nodeDispatchStatements[slot] = batch.statements.size() + omitted - cacheStatements;
             return;
         }
         slot -= nodeCount;
-        lowerWrites(nba, schedule.states[slot].nba, nbaShapes[slot], true, {});
+        lowerWrites(nba.withReadStats(nbaShapes[slot].reads), schedule.states[slot].nba, nbaShapes[slot], true, {});
     });
 
     std::unordered_set<std::string> declarations;

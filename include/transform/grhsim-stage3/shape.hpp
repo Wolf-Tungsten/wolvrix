@@ -13,6 +13,10 @@ inline constexpr std::size_t inlineActivityWords = 8;
 inline constexpr bool defaultInlineLimits = false;
 inline constexpr bool defaultActivityWordRegisters = false;
 inline constexpr bool defaultElidePerfCounters = false;
+// Bound the Clang backend's native operations above the largest model values.
+inline constexpr int32_t nativeWidthLimit = 131'072;
+// Bound the number of lane expressions emitted for a layout conversion.
+inline constexpr int32_t inlineReadLanes = 16;
 
 struct PublicationStats {
     std::size_t forwardSites = 0; // Sites with both directions count in both.
@@ -91,6 +95,15 @@ struct FixedPointShape {
     std::vector<Statement> body; // Each statement takes a bool& changed.
 };
 
+struct ReadShapeStats {
+    std::size_t directElementReads = 0;
+    std::size_t inlineRowReads = 0;
+    std::size_t borrowedRowReads = 0;
+    std::size_t nativePack = 0;
+    std::size_t nativeUnpack = 0;
+    std::size_t nativeArraySlices = 0;
+};
+
 struct Shape {
     struct Rewrites {
         std::size_t elementConcats = 0;
@@ -101,6 +114,7 @@ struct Shape {
         std::size_t groupedWrites = 0;
         std::size_t scalarChangeCheckedWrites = 0;
         std::size_t arrayChangeCheckedWrites = 0;
+        ReadShapeStats reads;
     } rewrites;
     std::string className;
     std::string fileStem;

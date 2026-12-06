@@ -318,6 +318,7 @@ bool publishModel(Graph& graph, double cost)
 void writeModel(const std::filesystem::path& path, double cost, std::size_t operationCount,
                 std::size_t fixedPointCount,
                 const std::array<std::array<int64_t, 2>, assemblyRewriteNames.size()>& assemblyRewrites,
+                const std::array<int64_t, readRewriteNames.size()>& readRewrites,
                 const StateReport& state)
 {
     if (!path.parent_path().empty())
@@ -337,6 +338,12 @@ void writeModel(const std::filesystem::path& path, double cost, std::size_t oper
                    << "\": {\"matches\": " << assemblyRewrites[i][0]
                    << ", \"removed_operations\": " << assemblyRewrites[i][1] << "}";
         }
+        output << "\n  }";
+    }
+    if (std::ranges::any_of(readRewrites, [](int64_t count) { return count != 0; })) {
+        output << ",\n  \"read_rewrites\": {";
+        for (std::size_t i = 0; i < readRewrites.size(); ++i)
+            output << (i == 0 ? "\n" : ",\n") << "    \"" << readRewriteNames[i] << "\": " << readRewrites[i];
         output << "\n  }";
     }
     if (state.present) {
@@ -378,6 +385,7 @@ public:
             std::size_t operations = 0;
             std::size_t fixedPoints = 0;
             std::array<std::array<int64_t, 2>, assemblyRewriteNames.size()> assemblyRewrites{};
+            std::array<int64_t, readRewriteNames.size()> readRewrites{};
             StateReport state;
             for (auto* graph : selected) {
                 if (options_.step == Step::Projection) {
@@ -431,6 +439,9 @@ public:
                                 assemblyRewrites[i][1] += std::get<int64_t>(
                                     graph->metadata(prefix + ".removed-operations").value_or(int64_t{0}));
                             }
+                            for (std::size_t i = 0; i < readRewrites.size(); ++i)
+                                readRewrites[i] += std::get<int64_t>(graph->metadata(
+                                    "f54.read." + std::string(readRewriteNames[i])).value_or(int64_t{0}));
                             if (graph->metadata(stateModelKey("before", "c-op"))) {
                                 state.present = true;
                                 accumulateStateModel(*graph, "before", state.before);
@@ -458,7 +469,7 @@ public:
                 result.artifacts.push_back(options_.checkpoint.string());
             }
             if (!options_.modelOutput.empty()) {
-                writeModel(options_.modelOutput, totalCost, operations, fixedPoints, assemblyRewrites, state);
+                writeModel(options_.modelOutput, totalCost, operations, fixedPoints, assemblyRewrites, readRewrites, state);
                 result.artifacts.push_back(options_.modelOutput.string());
             }
         } catch (const std::exception& exception) {

@@ -93,6 +93,8 @@ void writeLocalStats(std::ostream& output, const LocalStats& stats)
            << ",\n    \"known_selects\": " << stats.knownSelects
            << ",\n    \"wide_slices\": " << stats.wideSlices
            << ",\n    \"aggregate_reads\": " << stats.aggregateReads
+           << ",\n    \"row_reads_elided\": " << stats.rowReadsElided
+           << ",\n    \"projected_reads\": " << stats.projectedReads
            << ",\n    \"aggregate_writes\": " << stats.aggregateWrites
            << "\n  }";
 }
@@ -132,6 +134,12 @@ void writeModelRecord(const std::filesystem::path& path, const Model& model,
            << ",\n    \"grouped_writes\": " << rewrites.groupedWrites
            << ",\n    \"scalar_change_checked_writes\": " << rewrites.scalarChangeCheckedWrites
            << ",\n    \"array_change_checked_writes\": " << rewrites.arrayChangeCheckedWrites
+           << ",\n    \"direct_element_reads\": " << rewrites.reads.directElementReads
+           << ",\n    \"inline_row_reads\": " << rewrites.reads.inlineRowReads
+           << ",\n    \"borrowed_row_reads\": " << rewrites.reads.borrowedRowReads
+           << ",\n    \"native_pack\": " << rewrites.reads.nativePack
+           << ",\n    \"native_unpack\": " << rewrites.reads.nativeUnpack
+           << ",\n    \"native_array_slices\": " << rewrites.reads.nativeArraySlices
            << "\n  }"
            << ",\n  \"node_operations\": [";
     for (std::size_t i = 0; i < model.nodeOperations.size(); ++i)

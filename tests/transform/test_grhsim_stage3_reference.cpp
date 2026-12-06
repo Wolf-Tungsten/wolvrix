@@ -673,6 +673,61 @@ void writeRoundTripFixture(const std::filesystem::path& dir) {
     writeScheduleFixture(design, graph, dir / "round-trip-baseline.json");
 }
 
+void writeArrayReadFixture(const std::filesystem::path& dir) {
+    Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const auto clock = input(graph, "clk");
+    const auto index = input(graph, "index", 2);
+    const auto select = input(graph, "select");
+    const auto low = input(graph, "low", 56);
+    const auto high = input(graph, "high", 56);
+    const auto zero = constant(graph, "zero", 2, "2'd0");
+    const auto one = constant(graph, "one", 2, "2'd1");
+    const auto two = constant(graph, "two", 2, "2'd2");
+    const auto three = constant(graph, "three", 2, "2'd3");
+    const auto yes = constant(graph, "yes", 1, "1'b1");
+    const auto bounded = compute(graph, grh::op::bitAnd, "bounded", logic(2), {index, two});
+    const auto word = compute(graph, grh::op::concat, "word", logic(112), {high, low});
+
+    const auto element = [&](std::string_view name, std::string_view storage, const LogicalType& type,
+                             std::initializer_list<ValueId> indices) {
+        const auto value = compute(graph, grh::op::registerReadArrayPort, name, type, indices);
+        graph.setAttr(graph.valueDef(value), "regSymbol", std::string(storage));
+        return value;
+    };
+    state(graph, "words", logic(448, {4}), "448'h0");
+    state(graph, "short_words", logic(336, {3}), "336'h0");
+    state(graph, "rows", logic(448, {4, 2}), "448'h0");
+    write(graph, "words_write", "words", 0, {yes, index, word, clock}, grh::op::registerWriteArrayPort);
+    write(graph, "short_write", "short_words", 1, {yes, index, word, clock}, grh::op::registerWriteArrayPort);
+    write(graph, "low_write", "rows", 2, {yes, index, zero, low, clock}, grh::op::registerWriteArrayPort);
+    write(graph, "high_write", "rows", 3, {yes, index, one, high, clock}, grh::op::registerWriteArrayPort);
+
+    graph.bindOutputPort("power_two", element("word_at_index", "words", logic(112), {index}));
+    graph.bindOutputPort("oob", element("short_at_index", "short_words", logic(112), {index}));
+    graph.bindOutputPort("known_bits", element("short_at_bounded", "short_words", logic(112), {bounded}));
+    graph.bindOutputPort("constant_oob", element("short_at_three", "short_words", logic(112), {three}));
+    const auto a = element("word_at_zero", "words", logic(112), {zero});
+    const auto b = element("word_at_one", "words", logic(112), {one});
+    graph.bindOutputPort("selected", compute(graph, grh::op::mux, "choose_word", logic(112), {select, b, a}));
+    const auto row = element("row_at_index", "rows", logic(112, {2}), {index});
+    const auto rowLow = compute(graph, grh::op::sliceArray, "row_low", logic(56), {row, zero});
+    const auto rowHigh = compute(graph, grh::op::sliceArray, "row_high", logic(56), {row, one});
+    graph.bindOutputPort("row_word", compute(graph, grh::op::concat, "row_word", logic(112), {rowHigh, rowLow}));
+    const auto otherRow = element("row_at_bounded", "rows", logic(112, {2}), {bounded});
+    const auto otherWord = element("word_at_bounded", "words", logic(112), {bounded});
+    const auto rowSegment = slice(graph, "row_segment", otherRow, 62, 17);
+    const auto wordSegment = slice(graph, "word_segment", otherWord, 47, 23);
+    const auto segments = compute(graph, grh::op::concat, "segments", logic(40), {rowSegment, wordSegment});
+    state(graph, "sampled_segments", logic(40), "40'h0");
+    write(graph, "record_segments", "sampled_segments", 4, {yes, segments, clock});
+    graph.bindOutputPort("recorded", read(graph, "sampled_segments", logic(40)));
+
+    store(design, dir / "array-reads.json");
+    writeScheduleFixture(design, graph, dir / "array-reads-baseline.json");
+}
+
 void writeGuardedConstructionFixture(const std::filesystem::path& path) {
     Design design;
     auto& graph = design.createGraph("top");
@@ -1034,6 +1089,7 @@ void writeFixtures(const std::filesystem::path& dir) {
     writePublishMasksFixture(dir / "publish-masks.json");
     writeArrayBatchFixture(dir / "array-write-batch.json");
     writeRoundTripFixture(dir);
+    writeArrayReadFixture(dir);
     writeGuardedConstructionFixture(dir / "guarded-construction.json");
     writeStateChangeFixture(dir / "state-write-change.json");
     writeRoundTraceFixture(dir / "round-register-chain.json", false);
@@ -1902,6 +1958,11 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
             } else if (name == "round-trip" || name == "round-trip-baseline") {
                 if (port == "select") sample = step % 2;
                 else if (step % 3 == 0) sample = step * 0x1000101;
+                else sample = next();
+            } else if (name == "array-reads" || name == "array-reads-baseline") {
+                if (port == "clk") sample = step % 2;
+                else if (port == "index") sample = step / 2 % 4;
+                else if (port == "select") sample = (step / 4) % 2;
                 else sample = next();
             } else if (name == "guarded-construction") {
                 if (port == "clk") sample = step % 2;

@@ -71,6 +71,7 @@ void renderInternal(std::ostream& out, const Skeleton& model, std::string_view h
         << "#include <algorithm>\n#include <array>\n#include <bitset>\n"
         << "#include <cstddef>\n#include <cstdint>\n#include <cstdio>\n#include <limits>\n"
         << "#include <span>\n#include <stdexcept>\n#include <string_view>\n#include <utility>\n";
+    if (model.activityDrivenOutputs) out << "#include <bit>\n";
     if (model.dynamicCounts) out << "#include <string>\n";
     out << '\n';
 

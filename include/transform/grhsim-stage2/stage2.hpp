@@ -35,6 +35,7 @@ struct Cones {
     std::vector<core::OperationId> event;
     std::vector<core::OperationId> output;
     std::vector<core::ValueId> visible;
+    bool activityDrivenOutputs = false;
 };
 
 struct State {
@@ -182,7 +183,7 @@ core::OperationId stateDeclaration(const core::Graph& graph, core::OperationId o
 std::vector<core::OperationId> topologicalOperations(const core::Graph& graph);
 std::vector<core::OperationId> effectTopologicalOperations(const core::Graph& graph);
 std::vector<core::OperationId> orderedEffects(const core::Graph& graph);
-Cones classifyCones(const core::Graph& graph, std::size_t threads);
+Cones classifyCones(const core::Graph& graph, std::size_t threads, bool activityDrivenOutputs = false);
 void coarsenGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads);
 void partitionGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads);
 void duplicateGraph(core::Graph& graph, Schedule& schedule, const DuplicateOptions& options,

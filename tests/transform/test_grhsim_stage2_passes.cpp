@@ -95,6 +95,27 @@ void testCones()
     require(cones.operations.at(strobe) == stage2::Cone::Compute, "strobe condition must be in Compute");
     require(cones.operations.at(calc) == stage2::Cone::Output, "display argument must be in Output");
     require(cones.visible == std::vector<ValueId>{f.value(shared)}, "wrong visible values");
+
+    stage2::Schedule schedule;
+    schedule.cones = stage2::classifyCones(g, 4, true);
+    require(schedule.cones.event == cones.event && schedule.cones.output.empty(),
+            "activity-driven outputs must preserve Event and empty Output");
+    require(schedule.cones.operations.at(calc) == stage2::Cone::Compute &&
+            schedule.cones.operations.at(port) == stage2::Cone::Compute,
+            "display arguments and output-only operations must be in Compute");
+    require(schedule.cones.visible == std::vector<ValueId>{f.value(shared), f.value(calc), f.value(port)},
+            "activity-driven outputs must be visible across phases");
+    const auto serial = stage2::classifyCones(g, 1, true);
+    require(serial.operations == schedule.cones.operations && serial.visible == schedule.cones.visible,
+            "activity-driven cones changed with thread count");
+    stage2::publishSchedule(g, schedule);
+    const auto reloaded = stage2::readSchedule(g);
+    require(reloaded.cones.activityDrivenOutputs && reloaded.cones.output.empty() &&
+            reloaded.cones.operations == schedule.cones.operations && reloaded.cones.visible == schedule.cones.visible,
+            "activity-driven cones must survive checkpoint reload");
+    schedule.cones = cones;
+    stage2::publishSchedule(g, schedule);
+    require(!stage2::readSchedule(g).cones.activityDrivenOutputs, "legacy cones must clear the mode");
 }
 
 void testPartitionModelAndRegistration()

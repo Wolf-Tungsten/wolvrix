@@ -426,6 +426,8 @@ void checkCones(const Facts& facts, Issues& issues)
     };
     const auto event = phaseOrder(cones.event, "Event");
     const auto output = phaseOrder(cones.output, "Output");
+    if (cones.activityDrivenOutputs && !cones.output.empty())
+        issues.push_back("Output: activity-driven values must be calculated in Compute or Event");
     for (const auto& [operation, cone] : cones.operations) {
         if (!facts.locations.contains(operation))
             issues.push_back("cones: " + facts.describe(operation) + " is absent from the graph");

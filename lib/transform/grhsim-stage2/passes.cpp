@@ -34,6 +34,7 @@ struct Options {
     DuplicateOptions duplication;
     bool inMemory = false;
     bool crossNodeValues = false;
+    bool activityDrivenOutputs = false;
     std::string top;
     std::filesystem::path checkpoint;
     std::filesystem::path modelOutput;
@@ -140,7 +141,7 @@ public:
             const auto key = scheduleSessionKey(graph);
             if (options_.step == Step::Cones) {
                 Schedule schedule;
-                schedule.cones = classifyCones(graph, options_.threads);
+                schedule.cones = classifyCones(graph, options_.threads, options_.activityDrivenOutputs);
                 eraseSessionValue(key);
                 if (options_.inMemory) {
                     graph.eraseMetadata(checkpointMetadata);
@@ -338,6 +339,11 @@ std::unique_ptr<core::Pass> makeStage2Pass(std::string_view name,
             }
             if (key == "-threads" && parsePositive(value, options.threads))
                 continue;
+            if (key == "-activity-driven-outputs" && options.step == Step::Cones &&
+                (value == "0" || value == "1")) {
+                options.activityDrivenOutputs = (value == "1");
+                continue;
+            }
             if (key == "-capacity" && options.step == Step::Partition && parsePositive(value, options.capacity))
                 continue;
             if (key == "-boundary-cost" && options.step == Step::Partition && parsePositive(value, options.boundaryCost))

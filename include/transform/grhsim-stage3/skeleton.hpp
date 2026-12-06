@@ -49,6 +49,7 @@ struct Skeleton {
     int32_t maxNativeWidth = 0;
     bool usesLargeBits = false;
     bool dynamicCounts = false;
+    bool activityDrivenOutputs = false;
     ComputeDispatch dispatch = ComputeDispatch::Switch;
 };
 

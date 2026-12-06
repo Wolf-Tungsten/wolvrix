@@ -766,14 +766,18 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         "    const bool nbaChanged = p_nba();",
         shape.activity.preciseRoundContinuation ? "    if (!computeAgain && !nbaChanged) {" :
                                                   "    if (!computeChanged && !nbaChanged) {",
-        "        p_output();",
-        "        p_output_effects();",
+    };
+    if (!model.activityDrivenOutputs || !shape.output.empty())
+        eval.push_back("        p_output();");
+    if (!model.activityDrivenOutputs || !shape.afterOutput.empty())
+        eval.push_back("        p_output_effects();");
+    eval.insert(eval.end(), {
         "        runtime_.endEval();",
         "        return;",
         "    }",
         "}",
         "throw std::runtime_error(\"F54 event schedule did not converge\");"
-    };
+    });
     if (shape.activity.perfCounters) {
         eval.insert(eval.begin() + 1, "++perf_.evalCount;");
         eval.insert(eval.begin() + 4, {"    perf_.round1Count += round == 0;",
@@ -1045,6 +1049,7 @@ Skeleton buildSkeleton(const core::Graph&, const stage2::Schedule& schedule,
     model.maxNativeWidth = shape.maxNativeWidth;
     model.usesLargeBits = shape.usesLargeBits;
     model.dynamicCounts = options.dynamicCounts;
+    model.activityDrivenOutputs = schedule.cones.activityDrivenOutputs;
     model.dispatch = options.dispatch;
     model.publications = shape.activity.publications;
     model.preciseRoundContinuation = shape.activity.preciseRoundContinuation;
@@ -1055,8 +1060,10 @@ Skeleton buildSkeleton(const core::Graph&, const stage2::Schedule& schedule,
     addCone(model.functions, "p_event", shape.event, shape.eventBlockEnds, options.maxFunctionOps);
     addCompute(model, schedule, shape, options, threads);
     addNba(model, shape, options, threads);
-    addCone(model.functions, "p_output", shape.output, shape.outputBlockEnds, options.maxFunctionOps);
-    addPhase(model.functions, "p_output_effects", shape.afterOutput, options.maxFunctionOps);
+    if (!model.activityDrivenOutputs || !shape.output.empty())
+        addCone(model.functions, "p_output", shape.output, shape.outputBlockEnds, options.maxFunctionOps);
+    if (!model.activityDrivenOutputs || !shape.afterOutput.empty())
+        addPhase(model.functions, "p_output_effects", shape.afterOutput, options.maxFunctionOps);
     addFixedPoints(model, shape, options, threads);
     return model;
 }

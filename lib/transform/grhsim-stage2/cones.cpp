@@ -183,7 +183,7 @@ std::vector<OperationId> topologicalOperations(const Graph& graph)
     return result;
 }
 
-Cones classifyCones(const Graph& graph, std::size_t threads)
+Cones classifyCones(const Graph& graph, std::size_t threads, bool activityDrivenOutputs)
 {
     constexpr auto event = std::size_t{0};
     constexpr auto output = std::size_t{1};
@@ -229,7 +229,7 @@ Cones classifyCones(const Graph& graph, std::size_t threads)
         }
     }
     for (const auto value : outputValues)
-        roots[output].push_back(graph.valueDef(value));
+        roots[activityDrivenOutputs ? compute : output].push_back(graph.valueDef(value));
     const std::array phases{Cone::Event, Cone::Output, Cone::Compute};
     std::array<OperationFlags, 3> region;
     stage1::parallelFor(phases.size(), threads, [&](std::size_t i) {
@@ -259,6 +259,7 @@ Cones classifyCones(const Graph& graph, std::size_t threads)
     }
 
     Cones result;
+    result.activityDrivenOutputs = activityDrivenOutputs;
     const auto values = graph.values();
     const auto maxValueIndex = values.empty() ? 0 : std::ranges::max(values, {}, &ValueId::index).index;
     std::vector<uint8_t> external(static_cast<std::size_t>(maxValueIndex) + 1);

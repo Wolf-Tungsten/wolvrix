@@ -102,11 +102,11 @@ struct Fixture {
         return result;
     }
 
-    Schedule baseline()
+    Schedule baseline(bool activityDrivenOutputs = false)
     {
         Schedule result;
         result.capacity = 1;
-        result.cones = classifyCones(graph, 4);
+        result.cones = classifyCones(graph, 4, activityDrivenOutputs);
         coarsenGraph(graph, result, 4);
         partitionGraph(graph, result, 4);
         duplicateGraph(graph, result, {}, 4);
@@ -289,6 +289,30 @@ void checkHeldPublication()
     f.graph.replaceOperand(f.second, 1, input);
     expect(f, schedule, "NBA:", "writer_second");
 }
+
+void checkActivityDrivenOutputs()
+{
+    Fixture f(true);
+    const auto published = f.value("output_value");
+    const auto operation = f.op(grh::op::bitNot, "output_logic", {f.q}, {published});
+    f.graph.bindOutputPort("driven", published);
+    f.graph.bindOutputPort("used_internally", f.inverted);
+
+    auto schedule = f.baseline(true);
+    accept(f, schedule);
+    require(schedule.cones.output.empty() && schedule.cones.operations.at(operation) == Cone::Compute,
+            "output-only logic must participate in Compute");
+    const auto row = std::ranges::find(schedule.boundaries, published, &Boundary::value);
+    require(row != schedule.boundaries.end() && row->producer == owner(schedule, operation) && row->output,
+            "output-only node must publish its result");
+    schedule.boundaries.erase(row);
+    expect(f, schedule, "boundary:", "output_logic");
+
+    schedule = f.baseline();
+    require(!schedule.cones.output.empty(), "legacy schedule must include output logic");
+    schedule.cones.activityDrivenOutputs = true;
+    expect(f, schedule, "Output:", "activity-driven");
+}
 } // namespace
 
 int main()
@@ -297,6 +321,7 @@ int main()
         checkClauses();
         checkNbaAndPrivateMembers();
         checkHeldPublication();
+        checkActivityDrivenOutputs();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

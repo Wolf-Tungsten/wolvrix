@@ -120,6 +120,14 @@ struct DecodeShape {
 };
 
 struct Shape {
+    struct OutputPort {
+        enum class Source { Input, Event, Compute };
+        core::ValueId value;
+        std::string member;
+        Source source;
+        bool direct = false;
+    };
+
     struct Rewrites {
         std::size_t elementConcats = 0;
         std::size_t elementConversions = 0;
@@ -145,6 +153,7 @@ struct Shape {
     std::vector<Statement> output;
     std::vector<std::size_t> outputBlockEnds;
     std::vector<Statement> afterOutput;
+    std::vector<OutputPort> outputPorts; // Populated for activity-driven output publication.
     std::vector<Statement> dumpState;
     std::vector<std::vector<Statement>> nodes; // Indexed by stage2 node ID.
     std::vector<std::size_t> nodeDispatchStatements; // Statement count before local rewrites.
@@ -159,6 +168,7 @@ struct Shape {
     ActivityPlan activity;
     int32_t maxNativeWidth = 0;
     bool usesLargeBits = false;
+    bool deferredOutputs = false;
 };
 
 Shape buildShape(const core::Design& design, const core::Graph& graph,

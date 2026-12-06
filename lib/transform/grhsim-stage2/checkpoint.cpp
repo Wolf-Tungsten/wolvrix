@@ -15,6 +15,7 @@ constexpr std::string_view epsilonKey = "f54.stage2.epsilon";
 constexpr std::string_view duplicateCountsKey = "f54.stage2.duplicate-counts";
 constexpr std::string_view duplicateCostsKey = "f54.stage2.duplicate-costs";
 constexpr std::string_view decodeKey = "f54.stage2.decode-families";
+constexpr std::string_view activityDrivenOutputsKey = "f54.stage2.activity-driven-outputs";
 
 struct LocalIds {
     explicit LocalIds(const Graph& graph)
@@ -228,6 +229,10 @@ void publishSchedule(Graph& graph, const Schedule& schedule)
         graph.eraseMetadata(duplicateCountsKey);
         graph.eraseMetadata(duplicateCostsKey);
     }
+    if (schedule.cones.activityDrivenOutputs)
+        graph.setMetadata(activityDrivenOutputsKey, true);
+    else
+        graph.eraseMetadata(activityDrivenOutputsKey);
     graph.setMetadata(checkpointMetadata, std::move(rows));
 }
 
@@ -242,6 +247,12 @@ Schedule readSchedule(const Graph& graph)
     if (reader.next() != version)
         throw std::invalid_argument("Unsupported stage-two schedule version");
     Schedule result;
+    if (const auto setting = graph.metadata(activityDrivenOutputsKey)) {
+        const auto* enabled = std::get_if<bool>(&*setting);
+        if (!enabled)
+            throw std::invalid_argument("Invalid stage-two activity-driven outputs setting");
+        result.cones.activityDrivenOutputs = *enabled;
+    }
     result.capacity = reader.size();
     const auto epsilon = graph.metadata(epsilonKey);
     const auto* budget = epsilon ? std::get_if<double>(&*epsilon) : nullptr;

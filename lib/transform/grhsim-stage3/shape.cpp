@@ -30,6 +30,13 @@ using ValueSet = std::unordered_set<ValueId, ValueIdHash>;
 using OperationPositions = std::unordered_map<OperationId, std::size_t, OperationIdHash>;
 using ElementWidths = std::unordered_map<ValueId, int32_t, ValueIdHash>;
 
+struct OutputPublication {
+    std::string direct;
+    std::vector<std::string> mirrors;
+    std::size_t dirty = stage2::noNode;
+};
+using OutputPublications = std::unordered_map<ValueId, OutputPublication, ValueIdHash>;
+
 LogicalType storageType(const Graph& graph, ValueId value, const ElementWidths* elements) {
     auto type = graph.valueLogicalType(value);
     if (elements) {
@@ -204,6 +211,24 @@ std::string clean(std::string_view expr, int32_t width) {
 std::string clean(std::string_view expr, const LogicalType& type) {
     if (!type.shape.empty()) return std::string(expr);
     return type.kind == ValueType::Logic ? clean(expr, type.width) : cast(privateType(type), expr);
+}
+
+std::string outputCode(const std::string& port, const std::string& source, const LogicalType& type);
+
+std::string mirrorOutputs(const OutputPublication& publication, const std::string& source,
+                          const LogicalType& type) {
+    std::string code;
+    for (const auto& port : publication.mirrors)
+        code += outputCode(port, source, type);
+    return code;
+}
+
+std::string publishOutputs(const OutputPublication& publication, const std::string& source,
+                           const LogicalType& type) {
+    if (publication.dirty == stage2::noNode) return mirrorOutputs(publication, source, type);
+    const auto word = publication.dirty / activityWordBits;
+    const auto bit = std::uint64_t{1} << (publication.dirty % activityWordBits);
+    return "f54_output_dirty_[" + number(word) + "] |= " + hexWord(bit) + ";\n";
 }
 
 std::string signedValue(std::string_view expr, int32_t width) {
@@ -576,28 +601,38 @@ public:
                         bool borrowedArray = false) const {
         const auto destination = storage(id);
         const auto type = storageType(graph_, id, elements_);
+        const auto external = compute_.find(id);
+        const auto* publication = outputPublication(id);
+        const bool observed = publication && external != compute_.end() && external->second == destination;
         const bool inRange = expressionWidth >= 0 && expressionWidth <= type.width &&
                              type.kind == ValueType::Logic && type.shape.empty() && type.width <= 64;
         const auto normalized = inRange ? cast(uintType(type.width), expr) : clean(expr, type);
         const auto difference = [&] {
+            if (observed && type.kind == ValueType::Real)
+                return "std::bit_cast<std::uint64_t>(next) != std::bit_cast<std::uint64_t>(" + destination + ")";
             return borrowedArray
                 ? "!std::equal(next, next + " + destination + ".size(), " + destination + ".begin())"
                 : "next != " + destination;
         };
         const auto store = [&] {
-            return borrowedArray
+            auto code = borrowedArray
                 ? "std::copy(next, next + " + destination + ".size(), " + destination + ".begin());\n"
                 : destination + " = next;\n";
+            if (observed) code += publishOutputs(*publication, "next", type);
+            return code;
         };
         if (phase_ == Phase::FixedPoint) {
             return "{\nauto next = " + normalized + ";\n"
                    "changed |= " + difference() + ";\n" + store() + "}\n";
         }
         const auto boundary = boundaries_.find(id);
-        const auto external = compute_.find(id);
         const bool countChange = activity_.dynamicCounts && phase_ == Phase::Compute &&
             node_ != stage2::noNode && external != compute_.end() && external->second == destination;
         const auto plainStore = [&]() {
+            if (observed)
+                return "{\nconst auto& next = " + normalized + ";\n" +
+                       guarded(difference(), (countChange ? std::string("f54_count_changed = true;\n") :
+                                              std::string{}) + store()) + "}\n";
             if (countChange)
                 return "{\nconst auto& next = " + normalized + ";\n"
                        "f54_count_changed |= " + difference() + ";\n" + store() + "}\n";
@@ -612,7 +647,7 @@ public:
         if (valueRow.fallback == stage2::noNode && valueRow.words.empty() && !valueRow.eventResample)
             return plainStore();
         if (phase_ == Phase::Compute && node_ != stage2::noNode) {
-            const auto scalar = type.shape.empty() && type.kind == ValueType::Logic && type.width <= 64;
+            const auto scalar = !observed && type.shape.empty() && type.kind == ValueType::Logic && type.width <= 64;
             std::string updates;
             std::string fullMask;
             if (valueRow.fallback != stage2::noNode) {
@@ -676,9 +711,19 @@ public:
         scope.readStats_ = &stats;
         return scope;
     }
+    Lowering withOutputPublications(const OutputPublications& publications) const {
+        auto scope = *this;
+        scope.outputPublications_ = &publications;
+        return scope;
+    }
     Statement groupWrite(OperationId operation, bool direct) const;
 
 private:
+    const OutputPublication* outputPublication(ValueId id) const {
+        if (!outputPublications_) return nullptr;
+        const auto found = outputPublications_->find(id);
+        return found == outputPublications_->end() ? nullptr : &found->second;
+    }
     std::string pure(OperationId operation, ValueId result, const LocalMember* local) const;
     std::string arrayRead(ValueId result, const LogicalType& type, const Address& access,
                           std::string_view array, int32_t expressionWidth) const;
@@ -723,6 +768,7 @@ private:
     const ValueNames* loads_;
     const ValueNames* conditions_;
     ReadShapeStats* readStats_ = nullptr;
+    const OutputPublications* outputPublications_ = nullptr;
 };
 
 std::string Lowering::arrayRead(ValueId result, const LogicalType& type, const Address& access,
@@ -1421,7 +1467,8 @@ std::string decoderLookup(const stage1::DecodeFamily& family) {
 }
 
 Statement lowerDecoder(const stage1::DecodeFamily& family, const stage2::Node& node,
-                       const DecodeShape& layout, const ActivityPlan& activity) {
+                       const DecodeShape& layout, const ActivityPlan& activity,
+                       const Graph& graph, const OutputPublications& publications) {
     const auto backward = std::ranges::any_of(layout.words, [](const auto& word) { return word.backward != 0; });
     const auto resample = std::ranges::any_of(layout.rows, &DecodeShape::Row::eventResample);
     std::string code = "{\nconst auto input = static_cast<std::uint64_t>(" + layout.input + ");\n";
@@ -1448,6 +1495,17 @@ Statement lowerDecoder(const stage1::DecodeFamily& family, const stage2::Node& n
         "if (previous != selected) {\n"
         "const auto publish = [&](std::size_t row, std::uint8_t value) {\n" +
         layout.resultPool + "[" + number(layout.resultBase) + " + row] = value;\n";
+    std::string outputCases;
+    if (!publications.empty()) {
+        for (std::size_t row = 0; row < family.rows.size(); ++row) {
+            const auto id = family.rows[row].result;
+            const auto port = publications.find(id);
+            if (port != publications.end())
+                outputCases += "case " + number(row) + ":\n" +
+                    publishOutputs(port->second, "value", graph.valueLogicalType(id)) + "break;\n";
+        }
+    }
+    if (!outputCases.empty()) code += "switch (row) {\n" + outputCases + "}\n";
     if (!layout.words.empty()) {
         code += "for (auto i = wordOffsets[row]; i < wordOffsets[row + 1]; ++i) {\n"
                 "const auto& word = readers[i];\n";
@@ -1956,7 +2014,8 @@ void addConeFields(Storage& storage, const Graph& graph, std::span<const Operati
                     }
                 }
             }
-            if (persist) names.emplace(value, storage.add(privateType(storageType(graph, value, &elements))));
+            if (persist && !names.contains(value))
+                names.emplace(value, storage.add(privateType(storageType(graph, value, &elements))));
         }
     }
 }
@@ -1986,19 +2045,25 @@ ValueNames localValues(const Graph& graph, std::span<const OperationId> operatio
 }
 
 std::string inputCode(const std::string& port, const std::string& destination,
-                      const LogicalType& type, std::string notify) {
-    auto body = destination + " = next;\n" + notify;
+                      const LogicalType& type, std::string notify,
+                      const OutputPublication* publication = nullptr) {
     if (type.shape.empty()) {
+        auto body = destination + " = next;\n";
+        if (publication) body += publishOutputs(*publication, "next", type);
         return "{\nconst auto next = " + clean(port, type) + ";\n" +
-            guarded("next != " + destination, body) + "}\n";
+            guarded("next != " + destination, body + notify) + "}\n";
     }
     const auto width = type.leafWidth();
+    const auto cell = destination + "[i]";
+    const auto copy = publication && !publication->direct.empty()
+        ? guarded(cell + " != next", cell + " = next;\ninput_changed = true;\n")
+        : "input_changed |= " + cell + " != next;\n" + cell + " = next;\n";
     return "{\nbool input_changed = false;\n"
         "for (std::size_t i = 0; i < " + number(type.width / width) + "; ++i) {\n" +
         "const auto next = " + clean(portCell(port, type.shape, "i"), width) + ";\n" +
-        "input_changed |= " + destination + "[i] != next;\n" +
-        destination + "[i] = next;\n}\n" +
-        guarded("input_changed", notify) + "}\n";
+        copy + "}\n" +
+        guarded("input_changed", (publication ? publishOutputs(*publication, destination, type) : std::string{}) +
+                                 notify) + "}\n";
 }
 
 std::string outputCode(const std::string& port, const std::string& source, const LogicalType& type) {
@@ -2012,6 +2077,38 @@ std::string outputCode(const std::string& port, const std::string& source, const
     const auto expr = type.isSigned && width <= 64 ? signedValue(bits, width) : bits;
     return "for (std::size_t i = 0; i < " + number(type.width / width) + "; ++i) {\n" +
         portCell(port, type.shape, "i") + " = " + cast(portableScalarType(type), expr) + ";\n}\n";
+}
+
+bool externallyObservesOutputs(const Graph& graph, OperationId op) {
+    const auto kind = graph.opKind(op);
+    if (kind == sim::op::dpicCall) return true;
+    if (kind != sim::op::systemTask) return false;
+    const auto name = readAttribute<std::string>(graph, op, "name").value_or("");
+    auto task = std::string_view(name);
+    if (task.starts_with('$')) task.remove_prefix(1);
+    return task == "finish" || task == "stop" || task == "fatal";
+}
+
+void lowerDeferredOutputs(Shape& shape, const Graph& graph, const Lowering& output,
+                          const OutputPublications& publications, std::size_t count) {
+    const auto words = (count + activityWordBits - 1) / activityWordBits;
+    if (!words) return;
+    addField(shape, "std::array<std::uint64_t, " + number(words) + ">", "f54_output_dirty_");
+    std::vector<ValueId> ordered(count);
+    for (const auto& [value, publication] : publications) ordered[publication.dirty] = value;
+    for (std::size_t word = 0; word < words; ++word) {
+        std::string code = "{\nauto dirty = std::exchange(f54_output_dirty_[" + number(word) + "], 0);\n"
+            "while (dirty) {\nswitch (std::countr_zero(dirty)) {\n";
+        const auto begin = word * activityWordBits;
+        const auto end = std::min(begin + activityWordBits, count);
+        for (auto i = begin; i < end; ++i) {
+            const auto value = ordered[i];
+            code += "case " + number(i - begin) + ":\n" +
+                mirrorOutputs(publications.at(value), output.value(value), graph.valueLogicalType(value)) + "break;\n";
+        }
+        code += "}\ndirty &= dirty - 1;\n}\n}\n";
+        shape.afterOutput.push_back({{}, std::move(code)});
+    }
 }
 
 struct OperationShape {
@@ -2400,13 +2497,55 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
     };
     ValueNames computeNames, eventNames, outputNames;
     Storage persistent("f54_storage_");
-    for (const auto& port : inputs) {
-        const auto member = addPort(port);
+    std::vector<std::string> inputMembers;
+    inputMembers.reserve(inputs.size());
+    for (const auto& port : inputs) inputMembers.push_back(addPort(port));
+
+    OutputPublications publications;
+    std::size_t dirtyOutputs = 0;
+    if (schedule.cones.activityDrivenOutputs) {
+        // A terminating task or DPI callback can observe the public model
+        // before eval has published this evaluation's outputs.
+        shape.deferredOutputs = std::ranges::any_of(graph.operations(), [&](OperationId op) {
+            return externallyObservesOutputs(graph, op);
+        });
+        ValueSet decoded;
+        for (const auto& family : schedule.decodeFamilies)
+            for (const auto& row : family.rows)
+                decoded.insert(row.result);
+        shape.outputPorts.reserve(outputs.size());
+        publications.reserve(outputs.size());
+        for (const auto& port : outputs) {
+            using Source = Shape::OutputPort::Source;
+            const auto member = addPort(port);
+            const auto def = graph.valueDef(port.value);
+            const auto source = !def ? Source::Input :
+                schedule.cones.operations.at(def) == stage2::Cone::Event ? Source::Event : Source::Compute;
+            const auto type = graph.valueLogicalType(port.value);
+            auto [entry, inserted] = publications.try_emplace(port.value);
+            auto& publication = entry->second;
+            if (inserted && shape.deferredOutputs) publication.dirty = dirtyOutputs++;
+            const bool direct = !shape.deferredOutputs && publication.direct.empty() && !decoded.contains(port.value) &&
+                                publicType(type) == privateType(storageType(graph, port.value, &elements));
+            if (direct) {
+                publication.direct = member;
+                (source == Source::Event ? eventNames : computeNames).emplace(port.value, member);
+            } else {
+                publication.mirrors.push_back(member);
+            }
+            shape.outputPorts.push_back({port.value, member, source, direct});
+        }
+    }
+
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        const auto& port = inputs[i];
         const auto type = graph.valueLogicalType(port.value);
         auto [entry, inserted] = computeNames.try_emplace(port.value);
         if (inserted) entry->second = persistent.add(privateType(type));
-        shape.input.push_back({{}, inputCode(member, entry->second, type,
-            activation(shape.activity, boundaries, port.value))});
+        const auto publication = publications.find(port.value);
+        shape.input.push_back({{}, inputCode(inputMembers[i], entry->second, type,
+            activation(shape.activity, boundaries, port.value),
+            publication == publications.end() ? nullptr : &publication->second)});
     }
     for (const auto& node : schedule.nodes) {
         if (node.decodeFamily) {
@@ -2450,6 +2589,7 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
             outputReads.insert(args.begin(), args.end());
         }
     }
+    if (schedule.cones.activityDrivenOutputs) gateResults.insert(outputReads.begin(), outputReads.end());
     addConeFields(persistent, graph, schedule.cones.event, gateResults, boundaries,
                   maxFunctionOps, eventNames, elements);
     addConeFields(persistent, graph, schedule.cones.output, outputReads, {}, maxFunctionOps, outputNames, elements);
@@ -2460,10 +2600,11 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
     for (const auto& [id, name] : eventNames) computeNames.try_emplace(id, name);
     // Only actual Event-only values use Event storage from within Compute.
     // Shared Event and Compute operations own two independently sampled values.
-    const Lowering event(graph, Phase::Event, eventNames, computeNames, states, boundaries, shape.activity,
-                         stage2::noNode, false, nullptr, &elements);
-    const Lowering output(graph, Phase::Output, outputNames, computeNames, states, boundaries, shape.activity,
-                          stage2::noNode, false, nullptr, &elements);
+    const auto event = Lowering(graph, Phase::Event, eventNames, computeNames, states, boundaries, shape.activity,
+                                stage2::noNode, false, nullptr, &elements).withOutputPublications(publications);
+    const auto output = Lowering(graph, Phase::Output, outputNames, computeNames, states, boundaries, shape.activity,
+                                 stage2::noNode, false, nullptr, &elements).withOutputPublications(publications);
+    lowerDeferredOutputs(shape, graph, output, publications, dirtyOutputs);
     const Lowering nba(graph, Phase::Compute, computeNames, computeNames, states, boundaries, shape.activity,
                        stage2::noNode, false, nullptr, &elements);
     LocalValues persistentValues;
@@ -2652,7 +2793,7 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                                        phase == Phase::Event ? "f54_el_" : "f54_ol_", batch.statements, elements);
         const Lowering scope(graph, phase, persistent, computeNames, states, boundaries, shape.activity, stage2::noNode,
                              false, &local, &elements);
-        const auto counted = scope.withReadStats(batch.reads);
+        const auto counted = scope.withReadStats(batch.reads).withOutputPublications(publications);
         for (const auto operation : members)
             append(batch, lower(counted, operation, phase));
     };
@@ -2681,7 +2822,8 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
                 const auto family = *node.decodeFamily;
                 auto& layout = shape.decodeFamilies.at(family);
                 layout = planDecoder(schedule.decodeFamilies.at(family), slot, computeNames, boundaries, shape.activity);
-                batch.statements.push_back(lowerDecoder(schedule.decodeFamilies[family], node, layout, shape.activity));
+                batch.statements.push_back(lowerDecoder(schedule.decodeFamilies[family], node, layout, shape.activity,
+                                                        graph, publications));
                 shape.nodeGates[slot] = gate(graph, event, node.gate);
                 shape.nodeDispatchStatements[slot] = 1;
                 shape.nodeUsesActivityTables[slot] = !layout.words.empty();
@@ -2747,7 +2889,8 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
             appendPublications(statePublications, "f54_state_changed_", prologue, epilogue,
                 [&](std::size_t state) { return shape.activity.stateChanged(state, activitySlot); });
             shape.nodeGates[slot] = gate(graph, event, node.gate);
-            const auto cacheStatements = lowerWrites(compute.withReadStats(batch.reads), node.members, batch, false, guards, rewrite,
+            const auto cacheStatements = lowerWrites(compute.withReadStats(batch.reads).withOutputPublications(publications),
+                                                     node.members, batch, false, guards, rewrite,
                                                      &loads, &conditions, &omitted);
             shape.nodeDispatchStatements[slot] = batch.statements.size() + omitted - cacheStatements;
             return;
@@ -2759,9 +2902,11 @@ Shape buildShape(const Design& design, const Graph& graph, const stage2::Schedul
     std::unordered_set<std::string> declarations;
     mergeCone(shape, shape.event, shape.eventBlockEnds, eventShapes, declarations);
     mergeCone(shape, shape.output, shape.outputBlockEnds, outputShapes, declarations);
-    for (const auto& port : outputs) {
-        const auto member = addPort(port);
-        shape.afterOutput.push_back({{}, outputCode(member, output.value(port.value), graph.valueLogicalType(port.value))});
+    if (!schedule.cones.activityDrivenOutputs) {
+        for (const auto& port : outputs) {
+            const auto member = addPort(port);
+            shape.afterOutput.push_back({{}, outputCode(member, output.value(port.value), graph.valueLogicalType(port.value))});
+        }
     }
     std::unordered_set<int64_t> writeGroupIds;
     for (std::size_t i = 0; i < nodeCount; ++i) {

@@ -214,6 +214,55 @@ void checkDecoders(const stage2::Schedule& schedule, const Shape& shape, std::ve
     }
 }
 
+void checkOutputPorts(const Graph& graph, const stage2::Schedule& schedule, const Shape& shape,
+                      std::vector<std::string>& issues)
+{
+    if (!schedule.cones.activityDrivenOutputs) {
+        if (!shape.outputPorts.empty() || shape.deferredOutputs)
+            issues.emplace_back("Legacy output shape has activity-driven port bindings");
+        return;
+    }
+    if (!shape.output.empty() || !shape.outputBlockEnds.empty())
+        issues.emplace_back("Activity-driven output shape contains an Output cone");
+    const bool expectsDeferredPublication = shape.deferredOutputs && !shape.outputPorts.empty();
+    if (expectsDeferredPublication != !shape.afterOutput.empty())
+        issues.emplace_back("Activity-driven output shape has inconsistent deferred publication");
+    if (shape.outputPorts.size() != graph.outputPorts().size() + 2 * graph.inoutPorts().size()) {
+        issues.emplace_back("Activity-driven port binding count differs from the graph");
+        return;
+    }
+
+    using Source = Shape::OutputPort::Source;
+    std::unordered_set<ValueId, ValueIdHash> inputs, published, direct;
+    for (const auto& port : graph.inputPorts()) inputs.insert(port.value);
+    for (const auto& port : graph.inoutPorts()) inputs.insert(port.in);
+    for (const auto& boundary : schedule.boundaries)
+        if (boundary.output && boundary.producer != stage2::noNode) published.insert(boundary.value);
+    std::unordered_set<std::string_view> members;
+    std::size_t index = 0;
+    const auto checkPort = [&](std::string_view name, ValueId value) {
+        const auto& binding = shape.outputPorts[index++];
+        const auto def = graph.valueDef(value);
+        const auto owner = schedule.cones.operations.find(def);
+        const bool compute = owner != schedule.cones.operations.end() && owner->second == stage2::Cone::Compute &&
+            published.contains(value);
+        const bool event = owner != schedule.cones.operations.end() && owner->second == stage2::Cone::Event;
+        const bool source = binding.source == Source::Compute ? compute
+            : binding.source == Source::Event ? event : !def && inputs.contains(value);
+        if (binding.value != value || !binding.member.starts_with("model_.") ||
+            binding.member.size() == std::string_view("model_.").size() ||
+            !members.insert(binding.member).second || !source ||
+            (binding.direct && (shape.deferredOutputs || !direct.insert(value).second))) {
+            issues.emplace_back("Invalid activity-driven binding for output port " + std::string(name));
+        }
+    };
+    for (const auto& port : graph.outputPorts()) checkPort(port.name, port.value);
+    for (const auto& port : graph.inoutPorts()) {
+        checkPort(port.name + "_out", port.out);
+        checkPort(port.name + "_oe", port.oe);
+    }
+}
+
 } // namespace
 
 std::vector<std::string> verifyShape(const Graph& graph, const stage2::Schedule& schedule,
@@ -283,6 +332,7 @@ std::vector<std::string> verifyShape(const Graph& graph, const stage2::Schedule&
         issues.insert(issues.end(), std::make_move_iterator(section.begin()), std::make_move_iterator(section.end()));
     checkStatements(graph, schedule.cones.event, shape.event, "Event cone", issues);
     checkStatements(graph, schedule.cones.output, shape.output, "Output cone", issues);
+    checkOutputPorts(graph, schedule, shape, issues);
     std::unordered_map<OperationId, std::size_t, OperationIdHash> fixedUses;
     const auto countFixed = [&](std::span<const OperationId> operations) {
         for (const auto op : operations)

@@ -119,7 +119,8 @@ void writeHarness(const Graph& graph, const std::filesystem::path& directory, bo
     for (const auto& port : graph.inputPorts()) writeInput(port.name, port.value);
     for (const auto& port : graph.inoutPorts()) writeInput(port.name + "_in", port.in);
     out << "        if (!input) return 2;\n";
-    if (observeRounds) out << "        const auto before = sim.perf_counters();\n";
+    if (observeRounds || observeCompute || observeWrites)
+        out << "        const auto before = sim.perf_counters();\n";
     out << "        try { sim.eval(); } catch (const std::exception& error) {\n"
         << "            std::printf(\"@error %s\\n\", error.what()); return 0;\n        }\n";
     if (expectCountersDisabled)
@@ -827,6 +828,39 @@ void writeInnerArrayBoundsFixture(const std::filesystem::path& path) {
     store(design, path);
 }
 
+void writeActivityOutputsFixture(const std::filesystem::path& path) {
+    Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const auto clk = input(graph, "clk");
+    const auto reset = input(graph, "reset");
+    const auto data = input(graph, "data", 8);
+    const auto override = input(graph, "override_write");
+    const auto one = constant(graph, "one", 1, "1'b1");
+    const auto zero = constant(graph, "zero", 8, "8'h0");
+    const auto mask = constant(graph, "mask", 8, "8'ha5");
+    const auto upper = constant(graph, "upper", 56, "56'hcafeface012345");
+    state(graph, "q", logic(8), "8'h29");
+    const auto q = read(graph, "q", logic(8));
+    const auto shared = compute(graph, grh::op::bitXor, "shared_value", logic(8), {data, mask});
+    // The clock, reset, clock priority order puts the three writes in NBA.
+    write(graph, "capture", "q", 0, {one, shared, clk});
+    write(graph, "clear", "q", 1, {one, zero, reset});
+    write(graph, "override_capture", "q", 2, {override, data, clk});
+    const auto settled = compute(graph, grh::op::bitXor, "settled_value", logic(8), {q, mask});
+    const auto wide = compute(graph, grh::op::concat, "wide_value", logic(80), {upper, data, q, shared});
+    const auto array = compute(graph, grh::op::arrayCreate, "array_value", logic(160, {2}), {wide, wide});
+    graph.bindOutputPort("passthrough", data);
+    graph.bindOutputPort("clock_level", clk);
+    graph.bindOutputPort("shared", shared);
+    graph.bindOutputPort("shared_alias", shared);
+    graph.bindOutputPort("register_value", q);
+    graph.bindOutputPort("settled", settled);
+    graph.bindOutputPort("wide", wide);
+    graph.bindOutputPort("array", array);
+    store(design, path);
+}
+
 void writeGuardedConstructionFixture(const std::filesystem::path& path) {
     Design design;
     auto& graph = design.createGraph("top");
@@ -1193,6 +1227,7 @@ void writeFixtures(const std::filesystem::path& dir) {
     writePartialFlatArrayReadFixture(dir / "partial-flat-array-read.json");
     writeSignedIndexReadFixture(dir / "signed-index-read.json");
     writeInnerArrayBoundsFixture(dir / "inner-array-bounds.json");
+    writeActivityOutputsFixture(dir / "activity-outputs.json");
     writeGuardedConstructionFixture(dir / "guarded-construction.json");
     writeStateChangeFixture(dir / "state-write-change.json");
     writeRoundTraceFixture(dir / "round-register-chain.json", false);
@@ -1469,6 +1504,30 @@ constexpr std::array<StateWriteCase, 11> stateWriteCases{{
     {0x11, 3, 0x11, 3, 0xff, 3, true, false, 1, 0x11, 0x11, 3, 2},
     {0x11, 3, 0x11, 3, 0xff, 3, false, true, 1, 0x11, 0x11, 3, 1}, // Unmasked same value.
     {0x11, 1, 0x11, 3, 0x00, 3, true, false, 1, 0x11, 0x11, 1, 2}, // Only the final word changes.
+}};
+
+struct ActivityOutputCase {
+    bool clock, reset, overrideWrite;
+    unsigned data, stored;
+};
+
+constexpr std::array<ActivityOutputCase, 16> activityOutputCases{{
+    {false, false, false, 0x17, 0x29},
+    {false, false, false, 0x17, 0x29}, // Unchanged after initial evaluation.
+    {true,  false, false, 0x17, 0xb2}, // Clock is the only input that changes.
+    {true,  false, false, 0x17, 0xb2},
+    {false, false, false, 0x17, 0xb2},
+    {false, false, false, 0x5e, 0xb2}, // Combinational outputs only.
+    {true,  false, false, 0x5e, 0xfb},
+    {true,  true,  false, 0x5e, 0x00}, // Reset NBA is visible on return.
+    {true,  true,  false, 0x5e, 0x00},
+    {false, true,  false, 0x5e, 0x00},
+    {true,  true,  false, 0x5e, 0xfb},
+    {false, false, true,  0x83, 0xfb},
+    {true,  true,  true,  0x83, 0x83}, // Three NBA writes fire in priority order.
+    {true,  true,  true,  0x04, 0x83},
+    {false, false, false, 0x04, 0x83},
+    {true,  false, false, 0x04, 0xa1},
 }};
 
 struct SharedGuardCase {
@@ -1793,6 +1852,16 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
     }
     auto shape = stage3::buildShape(design, graph, schedule, 4);
     require(stage3::verifyShape(graph, schedule, shape, 4).empty(), "Valid shape rejected");
+    const bool activityOutputs = name == "activity-outputs";
+    const bool activityOutputsBaseline = name == "activity-outputs-baseline";
+    const bool checkActivityOutputs = activityOutputs || activityOutputsBaseline;
+    if (checkActivityOutputs) {
+        require(schedule.cones.activityDrivenOutputs == activityOutputs, "Unexpected output scheduling mode");
+        const auto q = graph.findOperation("q");
+        require(std::ranges::any_of(schedule.states, [&](const auto& state) {
+            return state.declaration == q && state.nba.size() == 3;
+        }), "Output fixture did not place all three writes in NBA");
+    }
     const bool partialFlatArrayRead = name == "partial-flat-array-read";
     const bool signedIndexRead = name == "signed-index-read";
     const bool innerArrayBounds = name == "inner-array-bounds";
@@ -1995,7 +2064,8 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
     const bool decoder = name == "decoder-families" || name == "decoder-families-baseline";
     const bool directedRounds = stateChange || memoryChange || wordDispatch || registerChain || eventChain;
     const bool observeRounds = directedRounds || fixedPoint;
-    const bool observeCompute = observeNodeCounters && (wordDispatch || registerChain || eventChain || fixedPoint);
+    const bool observeCompute = observeNodeCounters &&
+        (wordDispatch || registerChain || eventChain || fixedPoint || activityOutputs);
     const bool observeWrites = observeNodeCounters && wordDispatch;
     const auto probes = clocksAndSd || memory ? std::vector<std::string>{} : stateNames(graph);
     using RepeatPolicy = ScheduleInterpreter::RepeatPolicy;
@@ -2036,9 +2106,10 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
             return graph.opKind(operation) == wolvrix::lib::transform::stage1::fixedPoint;
         }), "Expected a fixed-point unit in the directed fixture");
     }
+    const bool reinitialize = decoder || checkActivityOutputs;
     if (!clocksAndSd && !memory)
         writeHarness(graph, output, observeRounds && observeNodeCounters, observeCompute, observeWrites,
-                     !observeNodeCounters, decoder);
+                     !observeNodeCounters, reinitialize);
     std::ofstream inputs(output / "inputs.txt");
     std::ofstream expected(output / "expected.txt", std::ios::binary);
     uint64_t random = 417;
@@ -2047,10 +2118,11 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
                               publishMasks ? publishMaskCases.size() : wordDispatch ? wordDispatchCases.size() :
                               registerChain ? registerChainCases.size() : eventChain ? eventChainCases.size() :
                               sharedGuards ? sharedGuardCases.size() : partialFlatArrayRead ? 2 * partialFlatArrayReadCases.size() :
-                              signedIndexRead ? arrayReadLanes.size() : innerArrayBounds ? innerArrayBoundsCases.size() : 32;
-    const auto computeExecutions = [&] {
+                              signedIndexRead ? arrayReadLanes.size() : innerArrayBounds ? innerArrayBoundsCases.size() :
+                              checkActivityOutputs ? 2 * activityOutputCases.size() : 32;
+    const auto computeExecutions = [&](const ScheduleInterpreter& interpreter) {
         std::size_t count = 0;
-        for (const auto node : schedule.compute) count += oracle.executions(node);
+        for (const auto node : schedule.compute) count += interpreter.executions(node);
         return count;
     };
     unsigned sharedA = 0x12, sharedB = 0x34, sharedMasked = 0xa5, other0 = 100, other1 = 101;
@@ -2059,10 +2131,11 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
     unsigned localSource = 0x12, firstSample = 0, secondSample = 0, guarded = 0, outside = 0;
     unsigned firstHeld = 0, secondHeld = 0;
     bool previousClock = false;
-    std::optional<ScheduleInterpreter> resetDecoder;
+    std::optional<ScheduleInterpreter> resetOracle;
     for (std::size_t step = 0; step < steps; ++step) {
-        if (decoder && step == 16)
-            resetDecoder.emplace(design, graph, schedule, probes, false, 256, primaryPolicy);
+        if (reinitialize && step == 16)
+            resetOracle.emplace(design, graph, schedule, probes, false, 256, primaryPolicy);
+        auto& evaluationOracle = resetOracle ? *resetOracle : oracle;
         Inputs directedInputs;
         if (stateChange) {
             const auto& row = stateWriteCases[step / 2];
@@ -2093,6 +2166,10 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         } else if (innerArrayBounds) {
             const auto& row = innerArrayBoundsCases[step];
             directedInputs = {{"row", row.row}, {"column", row.column}, {"values", 0xd4c3b2a1}};
+        } else if (checkActivityOutputs) {
+            const auto& row = activityOutputCases[step % activityOutputCases.size()];
+            directedInputs = {{"clk", row.clock}, {"reset", row.reset}, {"data", row.data},
+                              {"override_write", row.overrideWrite}};
         }
         Inputs stimulus;
         inputs << step;
@@ -2226,10 +2303,10 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         inputs << '\n';
         expected << "@eval " << step << '\n';
         const auto before = publishMasks ? oracle.executions(publicationNode) : 0;
-        const auto computeBefore = observeCompute || wordDispatch ? computeExecutions() : 0;
+        const auto computeBefore = observeCompute || wordDispatch ? computeExecutions(evaluationOracle) : 0;
         grhsim_test::Observation result;
         try {
-            result = resetDecoder ? resetDecoder->eval(stimulus) : oracle.eval(stimulus);
+            result = evaluationOracle.eval(stimulus);
         } catch (const std::runtime_error& error) {
             if (name != "oscillating" || std::string_view(error.what()).find("fixed-point unit did not converge") == std::string_view::npos) throw;
             expected << "@error fixed-point unit did not converge\n";
@@ -2364,7 +2441,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         if (wordDispatch) {
             const auto& row = wordDispatchCases[step];
             const auto rounds = preciseRounds ? row.publicationRounds : row.stateChangeRounds;
-            const auto executions = computeExecutions() - computeBefore;
+            const auto executions = computeExecutions(evaluationOracle) - computeBefore;
             require(result.rounds.size() == rounds && executions == row.executions,
                     "Unexpected rounds or Compute executions in word-dispatch step " + std::to_string(step));
             if (step + 1 == wordDispatchCases.size()) {
@@ -2375,7 +2452,13 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
             }
         }
         if (observeRounds && observeNodeCounters) expected << "@rounds " << result.rounds.size() << '\n';
-        if (observeCompute) expected << "@compute " << computeExecutions() - computeBefore << '\n';
+        if (observeCompute) {
+            const auto executions = computeExecutions(evaluationOracle) - computeBefore;
+            const auto activityStep = step % activityOutputCases.size();
+            if (activityOutputs && (activityStep == 1 || activityStep == 3 || activityStep == 8))
+                require(executions == 0, "An unchanged evaluation reran Compute in the output fixture");
+            expected << "@compute " << executions << '\n';
+        }
         if (observeWrites) {
             const auto writes = wordDispatchCases[step].writes;
             expected << "@writes " << writes << ' ' << writes << '\n';
@@ -2409,6 +2492,26 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
             expectRead("array_value", arrayReadLanes[step]);
         } else if (innerArrayBounds) {
             expectRead("array_value", innerArrayBoundsCases[step].expected);
+        } else if (checkActivityOutputs) {
+            const auto& row = activityOutputCases[step % activityOutputCases.size()];
+            const auto shared = row.data ^ 0xa5u;
+            const auto check = [&](const std::string& port, const slang::SVInt& bits) {
+                require(exactlyEqual(slang::SVInt::fromString(result.outputs.at(port)), bits),
+                        "Unexpected " + port + " at output activity step " + std::to_string(step));
+            };
+            check("passthrough", slang::SVInt(8, row.data, false));
+            check("clock_level", slang::SVInt(1, row.clock, false));
+            check("shared", slang::SVInt(8, shared, false));
+            check("shared_alias", slang::SVInt(8, shared, false));
+            check("register_value", slang::SVInt(8, row.stored, false));
+            check("settled", slang::SVInt(8, row.stored ^ 0xa5u, false));
+            auto wide = slang::SVInt::fromString("80'hcafeface012345000000");
+            wide.set(23, 0, slang::SVInt(24, (row.data << 16u) | (row.stored << 8u) | shared, false));
+            check("wide", wide);
+            auto array = slang::SVInt(160, 0, false);
+            array.set(79, 0, wide);
+            array.set(159, 80, wide);
+            check("array", array);
         } else if (decoder) {
             for (const auto key : decoderDenseKeys)
                 expectRead("dense_" + std::to_string(key), stimulus.at("dense") == key ? "1" : "0");
@@ -2423,7 +2526,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
     if (observeWrites || (decoder && observeNodeCounters)) {
         std::ofstream executions(output / "node-executions.txt");
         for (std::size_t node = 0; node < schedule.nodes.size(); ++node)
-            executions << (resetDecoder ? resetDecoder->executions(node) : oracle.executions(node)) << '\n';
+            executions << (resetOracle ? resetOracle->executions(node) : oracle.executions(node)) << '\n';
         require(static_cast<bool>(executions), "Could not write expected per-node execution counts");
     }
 }

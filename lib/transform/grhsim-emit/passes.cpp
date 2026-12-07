@@ -184,9 +184,9 @@ void writeDynamicCountMetadata(const std::filesystem::path& path, const Graph& g
         throw std::runtime_error("Cannot write stage-three dynamic count metadata " + path.string());
 }
 
-class StagePass final : public Pass {
+class EmitPass final : public Pass {
 public:
-    StagePass(std::string_view name, Options options)
+    EmitPass(std::string_view name, Options options)
         : Pass(std::string(name), std::string(name)), options_(std::move(options)) {}
 
     PassResult run() override
@@ -304,7 +304,7 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         error = "grhsim-emit requires -output=DIR";
         return nullptr;
     }
-    return std::make_unique<StagePass>(name, std::move(options));
+    return std::make_unique<EmitPass>(name, std::move(options));
 }
 
 } // namespace

@@ -72,7 +72,7 @@ OperationId write(Graph& graph, std::string_view name, std::string_view target, 
     return writer;
 }
 
-void stageOne(Graph& graph) {
+void simplifyGraph(Graph& graph) {
     simplify::importGraph(graph, 1);
     simplify::normalizeGraph(graph, 1);
     simplify::eliminateDeadCode(graph, 1);
@@ -87,7 +87,7 @@ void finish(Graph& graph, staged::Schedule& schedule) {
     require(diagnostics.empty(), diagnostics.empty() ? "" : diagnostics.front());
 }
 
-staged::Schedule stageTwo(Graph& graph, std::size_t capacity = staged::defaultCapacity,
+staged::Schedule partitionGraph(Graph& graph, std::size_t capacity = staged::defaultCapacity,
                           staged::PartitionImprovement* improvement = nullptr,
                           double duplicateEpsilon = staged::defaultDuplicateEpsilon,
                           std::ostream* duplicateDecisions = nullptr,
@@ -147,7 +147,7 @@ DuplicateFixtureOperations makeDuplicateFixture(Design& design, Graph& graph, bo
     }
     write(graph, "first_write", "first_state", 0, {enable, first, clk});
     write(graph, "second_write", "second_state", 0, {enable, secondData, clk});
-    stageOne(graph);
+    simplifyGraph(graph);
     return {producer, firstConsumer, secondConsumer};
 }
 
@@ -181,7 +181,7 @@ void makeDuplicatePartition(Graph& graph, staged::Schedule& schedule, bool capac
     }
 }
 
-void testStageTwoDuplicateConsumers()
+void testPartitionDuplicateConsumers()
 {
     Design referenceDesign;
     auto& referenceGraph = referenceDesign.createGraph("top");
@@ -189,7 +189,7 @@ void testStageTwoDuplicateConsumers()
     auto candidateDesign = referenceDesign.clone();
     auto& candidateGraph = *candidateDesign.findGraph("top");
     std::ostringstream decisions;
-    const auto schedule = stageTwo(candidateGraph, 4, nullptr, 1.0, &decisions,
+    const auto schedule = partitionGraph(candidateGraph, 4, nullptr, 1.0, &decisions,
         [&](staged::Schedule& partition) { makeDuplicatePartition(candidateGraph, partition, false); });
     const auto duplicateStats = schedule.duplicateMetrics ?
         " before_nodes=" + std::to_string(schedule.duplicateMetrics->before.nodes) +
@@ -246,7 +246,7 @@ void testStageTwoDuplicateConsumers()
                 "fully absorbed duplicate eval " + std::to_string(index));
 }
 
-void testStageTwoDuplicateCapacity()
+void testPartitionDuplicateCapacity()
 {
     Design referenceDesign;
     auto& referenceGraph = referenceDesign.createGraph("top");
@@ -254,7 +254,7 @@ void testStageTwoDuplicateCapacity()
     auto candidateDesign = referenceDesign.clone();
     auto& candidateGraph = *candidateDesign.findGraph("top");
     std::ostringstream decisions;
-    const auto schedule = stageTwo(candidateGraph, 3, nullptr, 1.0, &decisions,
+    const auto schedule = partitionGraph(candidateGraph, 3, nullptr, 1.0, &decisions,
         [&](staged::Schedule& partition) { makeDuplicatePartition(candidateGraph, partition, true); });
     const auto capacityStats = schedule.duplicateMetrics ?
         " nodes=" + std::to_string(schedule.duplicateMetrics->before.nodes) +
@@ -417,8 +417,8 @@ void testSequential() {
     graph.bindOutputPort("memory_peek", selected);
     graph.bindOutputPort("latched", l);
     addCalls(graph, clk, enable, data, q);
-    stageOne(graph);
-    const auto schedule = stageTwo(graph, 3);
+    simplifyGraph(graph);
+    const auto schedule = partitionGraph(graph, 3);
     Oracle oracle(graph, probes(graph), nullptr, true, &design);
     ScheduleInterpreter interpreter(design, graph, schedule, probes(graph));
     std::map<std::string, unsigned> counts;
@@ -481,8 +481,8 @@ void testFourStateLatch() {
     op(graph, grh::op::caseEq, "check_sample", {sampled, expected}, {sampledMatches});
     graph.bindOutputPort("latch_matches", latchMatches);
     graph.bindOutputPort("sampled_matches", sampledMatches);
-    stageOne(graph);
-    const auto schedule = stageTwo(graph);
+    simplifyGraph(graph);
+    const auto schedule = partitionGraph(graph);
     Oracle oracle(graph, probes(graph), nullptr, true, &design);
     ScheduleInterpreter interpreter(design, graph, schedule, probes(graph));
 
@@ -511,7 +511,7 @@ void testPrivateReads() {
     const auto b = read(graph, "b", logic(8));
     const auto wa = write(graph, "assign_a", "a", 0, {en, b, clk});
     const auto wb = write(graph, "assign_b", "b", 0, {en, a, clk});
-    stageOne(graph);
+    simplifyGraph(graph);
     staged::Schedule schedule;
     schedule.cones = staged::classifyCones(graph, 1);
     staged::coarsenGraph(graph, schedule, 1);
@@ -554,9 +554,9 @@ void testCoalescedPrivateCones() {
     const auto wb = write(graph, "write_b", "b", 0, {en, nextB, clk});
     const auto wc = write(graph, "write_c", "c", 0, {en, visible, otherClk});
     graph.bindOutputPort("visible_out", visible);
-    stageOne(graph);
+    simplifyGraph(graph);
     staged::PartitionImprovement stats;
-    const auto schedule = stageTwo(graph, 64, &stats);
+    const auto schedule = partitionGraph(graph, 64, &stats);
     const auto owner = [&](OperationId operation) {
         for (staged::NodeId node = 0; node < schedule.nodes.size(); ++node)
             if (std::ranges::find(schedule.nodes[node].members, operation) != schedule.nodes[node].members.end())
@@ -599,7 +599,7 @@ void testPrivateReadBarrier() {
     const auto a = read(graph, "a", logic(8));
     const auto wa = write(graph, "write_a", "a", 0, {en, data, clk});
     const auto wb = write(graph, "write_b", "b", 0, {en, a, otherClk});
-    stageOne(graph);
+    simplifyGraph(graph);
     staged::Schedule schedule;
     schedule.cones = staged::classifyCones(graph, 1);
     schedule.units = {graph.valueDef(a), wa, wb};
@@ -639,7 +639,7 @@ void testInterleavedWriteCoalescing() {
     const auto invert = op(graph, grh::op::bitNot, "visible", {data}, {visible});
     graph.bindOutputPort("visible_out", visible);
     const auto wb = write(graph, "write_b", "b", 0, {en, visible, clk});
-    stageOne(graph);
+    simplifyGraph(graph);
     staged::Schedule schedule;
     schedule.cones = staged::classifyCones(graph, 1);
     staged::coarsenGraph(graph, schedule, 1);
@@ -680,10 +680,10 @@ void testHeldNba() {
     write(graph, "second_gate", "q", 1, {en, zero, otherClk});
     const auto held = graph.outputPortValue("held");
     write(graph, "held_write", "q", 2, {en, held, clk});
-    stageOne(graph);
+    simplifyGraph(graph);
     auto candidate = design.clone();
     auto& candidateGraph = *candidate.findGraph("top");
-    const auto schedule = stageTwo(candidateGraph);
+    const auto schedule = partitionGraph(candidateGraph);
     require(schedule.states.size() == 1 && schedule.states.front().nba.size() == 3,
             "interleaved held-result writer was not scheduled in NBA");
     Oracle oracle(graph, probes(graph), nullptr, true, &design);
@@ -714,9 +714,9 @@ void testFixedPoint() {
             op(graph, grh::op::bitAnd, "feedback", {en, out}, {local});
             op(graph, grh::op::bitOr, "drive", {en, local}, {out});
         }
-        stageOne(graph);
+        simplifyGraph(graph);
         require(design.graphs().size() == 2, "fixture did not create a fixed-point unit");
-        const auto schedule = stageTwo(graph, 1);
+        const auto schedule = partitionGraph(graph, 1);
         Oracle oracle(graph, {}, nullptr, true, &design, 8);
         ScheduleInterpreter interpreter(design, graph, schedule, {}, true, 8);
         if (oscillates) {
@@ -800,8 +800,8 @@ void testCheckpoint(const std::filesystem::path& path, const std::filesystem::pa
 int main(int argc, char** argv) {
     try {
         if (argc == 1) {
-            testStageTwoDuplicateConsumers();
-            testStageTwoDuplicateCapacity();
+            testPartitionDuplicateConsumers();
+            testPartitionDuplicateCapacity();
             testSequential();
             testFourStateLatch();
             testPrivateReads();

@@ -55,7 +55,7 @@ void planFunctionGroups(emit::Skeleton& model, const SkeletonOptions& options)
             const auto& function = functions[first + count];
             std::size_t next = 128 + function.name.size() + function.parameters.size();
             for (const auto& statement : function.statements) {
-                next += statement.code.size() + 8;
+                next += statement.code.size() - statement.diagnosticByteGrowth + 8;
                 if (options.dispatch == emit::ComputeDispatch::Straight) {
                     // Account for indentation in multi-line dispatch groups.
                     next += 4 * std::ranges::count(statement.code, '\n');

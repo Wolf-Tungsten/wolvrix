@@ -1904,11 +1904,11 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         require(partition::verifyShape(graph, schedule, split, 4).empty(), "Segmented shape rejected");
         require(split.nodeSegments[compute].ends.size() >= 32 &&
                 std::ranges::any_of(split.nodeSegments[compute].fields, [](const auto& field) {
-                    return field.find("f54_l_") != std::string::npos;
+                    return field.find("grh_l_") != std::string::npos;
                 }), "Segmented Compute did not carry local values across segments");
         require(split.nodeSegments[write].ends.size() > 1 &&
                 std::ranges::any_of(split.nodeSegments[write].fields, [](const auto& field) {
-                    return field.find("f54_write_enabled_") != std::string::npos;
+                    return field.find("grh_write_enabled_") != std::string::npos;
                 }), "Segmented write did not retain its guard across segments");
     }
     const bool sharedGuards = name == "shared-write-guards" || name == "shared-write-guards-split" ||
@@ -1919,7 +1919,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         std::size_t tables = 0;
         for (const auto& node : shape.nodes)
             for (const auto& statement : node)
-                if (statement.code.find("static constexpr f54_runtime::ArgumentSource") != std::string::npos &&
+                if (statement.code.find("static constexpr grh_runtime::ArgumentSource") != std::string::npos &&
                     statement.code.find("collectArguments(task_values, task_bases, task_sources, 2001)") != std::string::npos)
                     ++tables;
         require(tables == 3, "Large task fixture did not use three 2001-row static tables");
@@ -2074,7 +2074,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         };
         const auto row = fallback(data);
         require(row != partition::noNode && row == fallback(mask), "Identical activity tables have different indexes");
-        const auto flag = "f54_value_changed_" + std::to_string(row);
+        const auto flag = "grh_value_changed_" + std::to_string(row);
         const auto& sharedPublications = shape.nodes.at(sharedNode);
         require(std::ranges::count_if(sharedPublications, [&](const auto& statement) {
             return (statement.operation == dataOp || statement.operation == maskOp) &&

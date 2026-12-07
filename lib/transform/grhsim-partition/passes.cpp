@@ -139,9 +139,9 @@ void writeStats(const std::filesystem::path& path, const Schedule& schedule, con
         throw std::runtime_error("Cannot write stage-two statistics to " + path.string());
 }
 
-class StagePass final : public Pass {
+class PartitionPass final : public Pass {
 public:
-    StagePass(std::string_view name, Options options)
+    PartitionPass(std::string_view name, Options options)
         : Pass(std::string(name), std::string(name)), options_(std::move(options))
     {
     }
@@ -691,7 +691,7 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         if (!seen.contains("-fixed-cost"))
             options.fixedCost = legacy ? defaultFixedCost : costPartitionFixedCost;
     }
-    return std::make_unique<StagePass>(name, std::move(options));
+    return std::make_unique<PartitionPass>(name, std::move(options));
 }
 
 } // namespace

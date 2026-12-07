@@ -5,15 +5,15 @@
 
 namespace wolvrix::lib::transform::emit {
 
-inline constexpr std::string_view largeBitsHeader = R"F54(
-#ifndef WOLVRIX_F54_GENERATED_LARGE_BITS_HPP
-#define WOLVRIX_F54_GENERATED_LARGE_BITS_HPP
+inline constexpr std::string_view largeBitsHeader = R"GRHSIM(
+#ifndef WOLVRIX_GRHSIM_GENERATED_LARGE_BITS_HPP
+#define WOLVRIX_GRHSIM_GENERATED_LARGE_BITS_HPP
 
 #include <boost/multiprecision/cpp_int.hpp>
 #include <cstddef>
 #include <cstdint>
 
-namespace f54_types {
+namespace grh_types {
 using LargeBits = boost::multiprecision::number<
     boost::multiprecision::cpp_int_backend<>, boost::multiprecision::et_off>;
 
@@ -61,11 +61,11 @@ Native toNative(const LargeBits& bits, unsigned width)
 }
 
 #endif
-)F54";
+)GRHSIM";
 
-inline constexpr std::string_view runtimeHeader = R"F54(
-#ifndef WOLVRIX_F54_GENERATED_RUNTIME_HPP
-#define WOLVRIX_F54_GENERATED_RUNTIME_HPP
+inline constexpr std::string_view runtimeHeader = R"GRHSIM(
+#ifndef WOLVRIX_GRHSIM_GENERATED_RUNTIME_HPP
+#define WOLVRIX_GRHSIM_GENERATED_RUNTIME_HPP
 
 #include <algorithm>
 #include <array>
@@ -96,7 +96,7 @@ typedef struct t_vpi_vecval {
 } s_vpi_vecval, *p_vpi_vecval;
 #endif
 
-namespace f54_runtime {
+namespace grh_runtime {
 
 template<class Word, std::size_t Count, class Bits>
 void dpiPack(std::array<Word, Count>& words, const Bits& bits)
@@ -211,7 +211,7 @@ void parseReadmem(T* out, std::string_view token, unsigned radix)
         else
             value = static_cast<T>((value << 4) | readmemDigit(ch, radix));
     }
-    if (!hasDigit) throw std::runtime_error("F54 readmem has an empty data token");
+    if (!hasDigit) throw std::runtime_error("GRHSIM readmem has an empty data token");
     *out = value;
 }
 
@@ -439,7 +439,7 @@ void fixedPoint(std::size_t limit, std::string_view unit, Step&& iterate)
 {
     for (std::size_t round = 0; round < limit; ++round)
         if (!iterate()) return;
-    throw std::runtime_error("F54 fixed-point unit did not converge: " + std::string(unit));
+    throw std::runtime_error("GRHSIM fixed-point unit did not converge: " + std::string(unit));
 }
 
 template<class T>
@@ -447,7 +447,7 @@ void readmem(T* memory, std::size_t count, std::string_view path, unsigned radix
              std::size_t origin = 0, std::size_t start = 0,
              std::size_t end = std::numeric_limits<std::size_t>::max())
 {
-    if (radix != 2 && radix != 16) throw std::invalid_argument("F54 readmem radix");
+    if (radix != 2 && radix != 16) throw std::invalid_argument("GRHSIM readmem radix");
     detail::visitReadmem(path, count, origin, start, end, [&](std::size_t index, std::string_view token) {
         detail::parseReadmem(memory + index, token, radix);
     });
@@ -492,12 +492,12 @@ private:
     std::map<std::uint32_t, std::FILE*> files_;
 };
 
-} // namespace f54_runtime
+} // namespace grh_runtime
 
 #endif
-)F54";
+)GRHSIM";
 
-inline constexpr std::string_view runtimeSource = R"F54(
+inline constexpr std::string_view runtimeSource = R"GRHSIM(
 #include <bit>
 #include <cctype>
 #include <charconv>
@@ -508,7 +508,7 @@ inline constexpr std::string_view runtimeSource = R"F54(
 #include <iterator>
 #include <sstream>
 
-namespace f54_runtime {
+namespace grh_runtime {
 namespace {
 
 constexpr std::uint32_t standardOutput = 1;
@@ -534,13 +534,13 @@ bool isFileOutput(std::string_view name)
 std::uint32_t asDescriptor(const Argument& argument)
 {
     if (argument.kind != Argument::Kind::Bits)
-        throw std::runtime_error("F54 system task requires a numeric file descriptor");
+        throw std::runtime_error("GRHSIM system task requires a numeric file descriptor");
     std::string buffer;
     argument.renderBits(&buffer, argument.data, argument.width, false, 10);
     std::uint32_t descriptor{};
     const auto result = std::from_chars(buffer.data(), buffer.data() + buffer.size(), descriptor);
     if (result.ec != std::errc())
-        throw std::runtime_error("F54 invalid file descriptor");
+        throw std::runtime_error("GRHSIM invalid file descriptor");
     return descriptor;
 }
 
@@ -602,7 +602,7 @@ std::size_t fieldNumber(std::string_view* remaining)
     while (!remaining->empty() && decimalDigit(remaining->front())) {
         value = value * 10 + static_cast<unsigned>(remaining->front() - '0');
         remaining->remove_prefix(1);
-        if (value > 1048576) throw std::runtime_error("F54 display field exceeds its limit");
+        if (value > 1048576) throw std::runtime_error("GRHSIM display field exceeds its limit");
     }
     return value;
 }
@@ -678,7 +678,7 @@ public:
                     while (true) {
                         const auto next = stream_.get();
                         if (next == std::char_traits<char>::eof())
-                            throw std::runtime_error("F54 unterminated readmem comment");
+                            throw std::runtime_error("GRHSIM unterminated readmem comment");
                         if (star && next == '/') break;
                         star = next == '*';
                     }
@@ -701,14 +701,14 @@ std::size_t readAddress(std::string_view text)
     for (const auto ch : text) {
         if (ch == '_') continue;
         if (ch == 'x' || ch == 'X' || ch == 'z' || ch == 'Z' || ch == '?')
-            throw std::runtime_error("F54 readmem address contains unknown bits");
+            throw std::runtime_error("GRHSIM readmem address contains unknown bits");
         const auto digit = detail::readmemDigit(ch, 16);
         if (value > (std::numeric_limits<std::size_t>::max() - digit) / 16)
-            throw std::runtime_error("F54 readmem address overflow");
+            throw std::runtime_error("GRHSIM readmem address overflow");
         value = value * 16 + digit;
         hasDigit = true;
     }
-    if (!hasDigit) throw std::runtime_error("F54 readmem address is empty");
+    if (!hasDigit) throw std::runtime_error("GRHSIM readmem address is empty");
     return value;
 }
 
@@ -738,7 +738,7 @@ unsigned detail::readmemDigit(char ch, unsigned radix)
     if (decimalDigit(ch)) digit = static_cast<unsigned>(ch - '0');
     else if (ch >= 'a' && ch <= 'f') digit = static_cast<unsigned>(ch - 'a' + 10);
     else if (ch >= 'A' && ch <= 'F') digit = static_cast<unsigned>(ch - 'A' + 10);
-    if (digit >= radix) throw std::runtime_error("F54 invalid readmem digit");
+    if (digit >= radix) throw std::runtime_error("GRHSIM invalid readmem digit");
     return digit;
 }
 
@@ -747,7 +747,7 @@ void detail::visitReadmem(std::string_view path, std::size_t count, std::size_t 
                          const std::function<void(std::size_t, std::string_view)>& visit)
 {
     std::ifstream stream{std::string(path)};
-    if (!stream) throw std::runtime_error("F54 cannot open readmem file: " + std::string(path));
+    if (!stream) throw std::runtime_error("GRHSIM cannot open readmem file: " + std::string(path));
     ReadmemTokens tokens(stream);
     std::string token;
     auto address = std::max(origin, start);
@@ -764,7 +764,7 @@ void detail::visitReadmem(std::string_view path, std::size_t count, std::size_t 
         if (address == std::numeric_limits<std::size_t>::max()) exhausted = true;
         else ++address;
     }
-    if (stream.bad()) throw std::runtime_error("F54 cannot read memory file: " + std::string(path));
+    if (stream.bad()) throw std::runtime_error("GRHSIM cannot read memory file: " + std::string(path));
 }
 
 Runtime::~Runtime()
@@ -863,7 +863,7 @@ void Runtime::taskArguments(std::string_view name, std::span<const Argument> arg
     auto descriptor = standardOutput;
     if (isFileOutput(name) || name == "fclose" || name == "fflush") {
         if (values.empty())
-            throw std::runtime_error("F54 file task has no descriptor");
+            throw std::runtime_error("GRHSIM file task has no descriptor");
         descriptor = asDescriptor(values.front());
         values = values.subspan(1);
     }
@@ -874,7 +874,7 @@ void Runtime::taskArguments(std::string_view name, std::span<const Argument> arg
     if (name == "fflush") {
         for (const auto& [fd, file] : files_)
             if ((descriptor & singleFile) ? descriptor == fd : (descriptor & fd) != 0)
-                if (std::fflush(file) != 0) throw std::runtime_error("F54 cannot flush task file");
+                if (std::fflush(file) != 0) throw std::runtime_error("GRHSIM cannot flush task file");
         return;
     }
     const bool terminal = name == "finish" || name == "stop" || name == "fatal";
@@ -892,7 +892,7 @@ void Runtime::taskArguments(std::string_view name, std::span<const Argument> arg
         if (name != "info") descriptor = standardError;
     } else if (!terminal && name != "display" && name != "write" && name != "strobe" &&
                name != "monitor" && !isFileOutput(name)) {
-        throw std::runtime_error("F54 unsupported system task: " + std::string(name));
+        throw std::runtime_error("GRHSIM unsupported system task: " + std::string(name));
     }
     if (displayed) {
         if (name != "write" && name != "fwrite") text.push_back('\n');
@@ -937,7 +937,7 @@ void Runtime::close(std::uint32_t descriptor)
         if (fd == descriptor || ((fd & singleFile) == 0 && (descriptor & singleFile) == 0 && (fd & descriptor))) {
             const int result = std::fclose(iter->second);
             iter = files_.erase(iter);
-            if (result != 0) throw std::runtime_error("F54 cannot close task file");
+            if (result != 0) throw std::runtime_error("GRHSIM cannot close task file");
         } else {
             ++iter;
         }
@@ -965,12 +965,12 @@ void Runtime::write(std::uint32_t descriptor, std::string_view text)
         const bool selected = descriptor == fd ||
             ((descriptor & singleFile) == 0 && (fd & singleFile) == 0 && (descriptor & fd));
         if (selected && std::fwrite(text.data(), 1, text.size(), file) != text.size())
-            throw std::runtime_error("F54 cannot write task file");
+            throw std::runtime_error("GRHSIM cannot write task file");
     }
 }
 
-} // namespace f54_runtime
-)F54";
+} // namespace grh_runtime
+)GRHSIM";
 
 } // namespace wolvrix::lib::transform::emit
 

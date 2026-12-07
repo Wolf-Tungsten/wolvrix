@@ -29,7 +29,7 @@ using partition::storageType;
 using partition::coalescesPublication;
 using namespace partition::shape_detail;
 
-constexpr std::string_view largeBitsType = "f54_types::LargeBits";
+constexpr std::string_view largeBitsType = "grh_types::LargeBits";
 
 bool largeWidth(int32_t width) { return width > nativeWidthLimit; }
 
@@ -118,7 +118,7 @@ std::string mask(int32_t width) {
 
 std::string clean(std::string_view expr, int32_t width) {
     if (largeWidth(width))
-        return "f54_types::modulo(" + std::string(expr) + ", " + number(width) + ")";
+        return "grh_types::modulo(" + std::string(expr) + ", " + number(width) + ")";
     return cast(uintType(width), width < 64 ? "((" + std::string(expr) + ") & " + mask(width) + ")" : expr);
 }
 
@@ -142,31 +142,31 @@ std::string publishOutputs(const OutputPublication& publication, const std::stri
     if (publication.dirty == partition::noNode) return mirrorOutputs(publication, source, type);
     const auto word = publication.dirty / activityWordBits;
     const auto bit = std::uint64_t{1} << (publication.dirty % activityWordBits);
-    return "f54_output_dirty_[" + number(word) + "] |= " + hexWord(bit) + ";\n";
+    return "grh_output_dirty_[" + number(word) + "] |= " + hexWord(bit) + ";\n";
 }
 
 std::string signedValue(std::string_view expr, int32_t width) {
     if (largeWidth(width))
-        return "f54_types::signedBits(" + std::string(expr) + ", " + number(width) + ")";
+        return "grh_types::signedBits(" + std::string(expr) + ", " + number(width) + ")";
     if (width == 1) return "(-" + cast("int", expr) + ")";
     return cast("signed _BitInt(" + number(width) + ")", expr);
 }
 
 std::string asLarge(std::string_view expr, int32_t sourceWidth) {
     if (largeWidth(sourceWidth)) return std::string(expr);
-    return "f54_types::fromNative(" + std::string(expr) + ", " + number(sourceWidth) + ")";
+    return "grh_types::fromNative(" + std::string(expr) + ", " + number(sourceWidth) + ")";
 }
 
 std::string narrowLarge(std::string_view expr, int32_t targetWidth) {
     if (largeWidth(targetWidth)) return std::string(expr);
-    return "f54_types::toNative<" + uintType(targetWidth) + ">(" +
+    return "grh_types::toNative<" + uintType(targetWidth) + ">(" +
         std::string(expr) + ", " + number(targetWidth) + ")";
 }
 
 std::string logicValue(std::string_view expr, const LogicalType& source, int32_t width, bool sign) {
     if (largeWidth(width)) {
         const auto bits = asLarge(expr, source.width);
-        return sign ? "f54_types::signedBits(" + bits + ", " + number(source.width) + ")" : bits;
+        return sign ? "grh_types::signedBits(" + bits + ", " + number(source.width) + ")" : bits;
     }
     if (sign) return cast("signed _BitInt(" + number(std::max(2, width)) + ")",
                           signedValue(expr, source.width));
@@ -181,7 +181,7 @@ std::string displayArgument(std::string_view value, const LogicalType& type) {
     std::string args(value);
     if (type.kind == ValueType::Logic)
         args += ", " + number(type.width) + ", " + (type.isSigned ? "true" : "false");
-    return "f54_runtime::arg(" + args + ")";
+    return "grh_runtime::arg(" + args + ")";
 }
 
 std::string Lowering::argument(ValueId id) const {
@@ -407,11 +407,11 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
     const auto plainStore = [&]() {
         if (observed)
             return "{\nconst auto& next = " + normalized + ";\n" +
-                   guarded(difference(), (countChange ? std::string("f54_count_changed = true;\n") :
+                   guarded(difference(), (countChange ? std::string("grh_count_changed = true;\n") :
                                           std::string{}) + store()) + "}\n";
         if (countChange)
             return "{\nconst auto& next = " + normalized + ";\n"
-                   "f54_count_changed |= " + difference() + ";\n" + store() + "}\n";
+                   "grh_count_changed |= " + difference() + ";\n" + store() + "}\n";
         if (borrowedArray)
             return "{\nconst auto* next = " + normalized + ";\n" + store() + "}\n";
         return destination + " = " + normalized + ";\n";
@@ -428,7 +428,7 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
         std::string fullMask;
         if (valueRow.fallback != partition::noNode) {
             const auto row = valueRow.fallback;
-            const auto flag = "f54_value_changed_" + number(row);
+            const auto flag = "grh_value_changed_" + number(row);
             if (coalescesPublication(valuePublications_, row)) {
                 updates = frame_ + flag + (scalar ? " |= change_mask != 0;\n" : " = true;\n");
             } else {
@@ -440,7 +440,7 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
             for (const auto& row : valueRow.words) {
                 if (!valueRow.readsProducer &&
                     std::ranges::find(aggregatedWords_, row.word) != aggregatedWords_.end()) {
-                    updates += frame_ + "f54_active_mask_" + number(node_) + "_" + number(row.word) +
+                    updates += frame_ + "grh_active_mask_" + number(node_) + "_" + number(row.word) +
                                " |= change_mask & " + number(row.mask) + "ULL;\n";
                 } else {
                     updates += activity_.markComputeActive(row.word,
@@ -454,11 +454,11 @@ std::string Lowering::publish(ValueId id, std::string_view expr, int32_t express
         if (scalar) {
             return "{\nauto next = " + normalized + ";\nconst auto change_mask = " +
                 "-static_cast<std::uint64_t>(next != " + destination + ")" +
-                ";\n" + (countChange ? "f54_count_changed |= change_mask != 0;\n" : "") +
+                ";\n" + (countChange ? "grh_count_changed |= change_mask != 0;\n" : "") +
                 destination + " = next;\n" + updates + "}\n";
         }
         return "{\nconst auto& next = " + normalized + ";\nif (" + difference() + ") {\n" +
-               (countChange ? std::string("f54_count_changed = true;\n") : std::string{}) +
+               (countChange ? std::string("grh_count_changed = true;\n") : std::string{}) +
                store() + fullMask + updates + "}\n}\n";
     }
     return "{\n" + std::string(type.shape.empty() ? "auto" : "const auto&") +
@@ -615,7 +615,7 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
                     [&](int64_t lane) { return source.shape.empty() ? expr : cellAt(expr, "0", lane); }));
             }
             return "{\n" + privateType(type) + " converted{};\n"
-                   "f54_runtime::copyBits(converted, " + number(type.leafWidth()) + ", 0, " + expr +
+                   "grh_runtime::copyBits(converted, " + number(type.leafWidth()) + ", 0, " + expr +
                    ", " + number(source.leafWidth()) + ", 0, " + number(type.width) + ");\n" +
                    publishResult("converted") + "}\n";
         }
@@ -654,7 +654,7 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
     case grh::op::reduceNand: return publishResult(operand(0) + " != " + mask(operandType(0).width));
     case grh::op::reduceOr:
     case grh::op::reduceNor: {
-        const auto test = operandType(0).shape.empty() ? condition(operand(0)) : "f54_runtime::any(" + operand(0) + ")";
+        const auto test = operandType(0).shape.empty() ? condition(operand(0)) : "grh_runtime::any(" + operand(0) + ")";
         return publishResult(kind == grh::op::reduceOr ? test : "!(" + test + ")");
     }
     case grh::op::reduceXor:
@@ -683,7 +683,7 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         if (largeWidth(width)) shifted = narrowLarge(shifted, type.width);
         else if (largeWidth(type.width)) {
             shifted = asLarge(clean(shifted, source.width), source.width);
-            if (arithmetic) shifted = "f54_types::signedBits(" + shifted + ", " + number(source.width) + ")";
+            if (arithmetic) shifted = "grh_types::signedBits(" + shifted + ", " + number(source.width) + ")";
         }
         if (simplify::shiftAlwaysInRange(shiftWidth, width))
             return publishResult(shifted);
@@ -730,7 +730,7 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
                     [&](int64_t lane) { return source.shape.empty() ? expr : cellAt(expr, "0", lane); }));
             }
             return "{\n" + privateType(type) + " sliced{};\n"
-                   "f54_runtime::copyBits(sliced, " + number(type.leafWidth()) + ", " + number(into) +
+                   "grh_runtime::copyBits(sliced, " + number(type.leafWidth()) + ", " + number(into) +
                    ", " + operand(0) + ", " + number(source.leafWidth()) + ", " + number(from) +
                    ", " + number(count) + ");\n" + publishResult("sliced") + "}\n";
         }
@@ -766,7 +766,7 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
                     [&](int64_t lane) { return cellAt(state.member, access.offset, lane); });
                 return publishResult(readOrZero(access, std::move(bits), type));
             }
-            const auto copy = "f54_runtime::copyBits(packed, " + number(type.width) + ", 0, " +
+            const auto copy = "grh_runtime::copyBits(packed, " + number(type.width) + ", 0, " +
                 state.member + ", " + number(leaf) + ", (" + access.offset + ") * " +
                 number(leaf) + ", " + number(type.width) + ");\n";
             return "{\n" + privateType(type) + " packed{};\n" +
@@ -900,7 +900,7 @@ std::optional<Assembly> Lowering::assembly(OperationId op, std::string_view accu
                     break;
                 }
                 case ConcatLeaf::CopyBits:
-                    assembly.steps.push_back("f54_runtime::copyBits(" + bits + ", " +
+                    assembly.steps.push_back("grh_runtime::copyBits(" + bits + ", " +
                         number(type.leafWidth()) + ", " + number(offset) + ", " + arg + ", " +
                         number(source.leafWidth()) + ", 0, " + number(source.width) + ");\n");
                     break;
@@ -937,10 +937,10 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     const auto changedWriter = nba ? partition::noNode : node_;
     const bool repeated = coalescesPublication(statePublications_, state.index);
     const auto notify = std::string(activity_.dynamicCounts && changedWriter != partition::noNode
-        ? "f54_count_changed = true;\n" : "") +
+        ? "grh_count_changed = true;\n" : "") +
         (activity_.preciseRoundContinuation ? "" : "changed = true;\n") +
         (activity_.perfCounters ? "++perf_.touchedWriteCount;\n" : "") +
-        (repeated ? frame_ + "f54_state_changed_" + number(state.index) + " = true;\n"
+        (repeated ? frame_ + "grh_state_changed_" + number(state.index) + " = true;\n"
                   : activity_.stateChanged(state.index, changedWriter));
     std::string guard;
     const auto appendGuard = [&](std::string predicate) {
@@ -951,12 +951,12 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     if (!sharedEnable) appendGuard(condition(operand(latch ? 0 : 1)));
     if (masked)
         appendGuard(graph_.valueLogicalType(args.back()).shape.empty() ? condition(maskValue)
-                         : "f54_runtime::any(" + maskValue + ")");
+                         : "grh_runtime::any(" + maskValue + ")");
     const auto dataStorage = storageType(graph_, args[dataSlot], elements_);
     const auto maskStorage = masked ? storageType(graph_, args.back(), elements_) : LogicalType{};
     const auto difference = [&](const std::string& destination, const std::string& dataOffset,
                                 const std::string& maskOffset) {
-        auto call = "f54_runtime::stateDiffers<" + number(leaf.width) + ", " + number(dataStorage.leafWidth());
+        auto call = "grh_runtime::stateDiffers<" + number(leaf.width) + ", " + number(dataStorage.leafWidth());
         if (masked) call += ", " + number(maskStorage.leafWidth());
         call += ">(" + destination + ", " + data + ", " + dataOffset;
         if (masked) call += ", " + maskValue + ", " + maskOffset;
@@ -1135,7 +1135,7 @@ Statement lowerDecoder(const partition::DecodeFamily& family, const partition::N
         for (const auto& row : layout.rows) code += row.eventResample ? "true,\n" : "false,\n";
         code += "};\n";
     }
-    code += "auto& previous = f54_decode_selected_[" + number(*node.decodeFamily) + "];\n"
+    code += "auto& previous = grh_decode_selected_[" + number(*node.decodeFamily) + "];\n"
         "if (previous != selected) {\n"
         "const auto publish = [&](std::size_t row, std::uint8_t value) {\n" +
         layout.resultPool + "[" + number(layout.resultBase) + " + row] = value;\n";
@@ -1160,26 +1160,26 @@ Statement lowerDecoder(const partition::DecodeFamily& family, const partition::N
     if (resample) code += "changed |= resample[row];\n";
     code += "};\nif (previous != 0) publish(previous - 1, 0);\n"
             "if (selected != 0) publish(selected - 1, 1);\nprevious = selected;\n";
-    if (activity.dynamicCounts) code += "f54_count_changed = true;\n";
+    if (activity.dynamicCounts) code += "grh_count_changed = true;\n";
     code += "}\n}\n";
     return {node.members.front(), std::move(code), {node.members.begin() + 1, node.members.end()}};
 }
 
 std::string sampleEpoch(OperationId op) {
-    return "f54_sample_" + number(op.index);
+    return "grh_sample_" + number(op.index);
 }
 
 std::string initialSite(OperationId op) {
-    return "f54_initial_" + number(op.index);
+    return "grh_initial_" + number(op.index);
 }
 
 std::string edgeHistory(OperationId op) {
-    return "f54_edge_history_" + number(op.index);
+    return "grh_edge_history_" + number(op.index);
 }
 
 std::string fixedName(OperationId op, Phase phase) {
     const auto prefix = phase == Phase::Compute ? "c" : phase == Phase::Event ? "e" : "o";
-    return std::string("f54_fixed_") + prefix + "_" + number(op.index);
+    return std::string("grh_fixed_") + prefix + "_" + number(op.index);
 }
 
 std::string Lowering::systemFunction(OperationId op, ValueId result) const {
@@ -1235,7 +1235,7 @@ std::string Lowering::taskArgumentTable(std::span<const ValueId> args,
     std::string code = "{\n";
     if (format) {
         code += "static constexpr auto task_format = " + stringView(*format) + ";\n";
-        addRow("&task_format", "0", 0, false, "f54_runtime::loadStringArgument<std::string_view>");
+        addRow("&task_format", "0", 0, false, "grh_runtime::loadStringArgument<std::string_view>");
     }
     for (const auto id : args) {
         const auto source = value(id);
@@ -1243,7 +1243,7 @@ std::string Lowering::taskArgumentTable(std::span<const ValueId> args,
         std::string base = "&" + source;
         std::string_view index = "0";
         // Storage::add names cells of a typed std::array by constant index.
-        if (source.starts_with("f54_storage_")) {
+        if (source.starts_with("grh_storage_")) {
             const auto bracket = source.find('[');
             if (bracket == std::string::npos || !source.ends_with(']'))
                 throw std::logic_error("Malformed stage-three storage name");
@@ -1252,14 +1252,14 @@ std::string Lowering::taskArgumentTable(std::span<const ValueId> args,
         }
         if (type.kind == ValueType::Logic) {
             addRow(std::move(base), index, type.width, type.isSigned,
-                   "f54_runtime::loadBitArgument<" + privateType(type) + ">");
+                   "grh_runtime::loadBitArgument<" + privateType(type) + ">");
         } else if (type.kind == ValueType::String) {
-            addRow(std::move(base), index, 0, false, "f54_runtime::loadStringArgument<std::string>");
+            addRow(std::move(base), index, 0, false, "grh_runtime::loadStringArgument<std::string>");
         } else {
-            addRow(std::move(base), index, 0, false, "f54_runtime::loadRealArgument");
+            addRow(std::move(base), index, 0, false, "grh_runtime::loadRealArgument");
         }
     }
-    code += "static constexpr f54_runtime::ArgumentSource task_sources[] = {\n" + rows + "};\n";
+    code += "static constexpr grh_runtime::ArgumentSource task_sources[] = {\n" + rows + "};\n";
     code += "const void* const task_bases[] = {";
     for (std::size_t i = 0; i < bases.size(); ++i) {
         if (i) code += ", ";
@@ -1267,8 +1267,8 @@ std::string Lowering::taskArgumentTable(std::span<const ValueId> args,
     }
     code += "};\n";
     const auto count = number(args.size() + format.has_value());
-    code += "f54_runtime::Argument task_values[" + count + "];\n"
-        "f54_runtime::collectArguments(task_values, task_bases, task_sources, " + count + ");\n"
+    code += "grh_runtime::Argument task_values[" + count + "];\n"
+        "grh_runtime::collectArguments(task_values, task_bases, task_sources, " + count + ");\n"
         "runtime_." + std::string(monitor ? "showMonitorArguments" : "taskArguments") +
         "(" + quoteCpp(name) + ", task_values);\n}\n";
     return code;
@@ -1295,7 +1295,7 @@ std::string Lowering::systemTask(OperationId op, const Lowering& output) const {
         call = scope.taskArgumentTable(taskArgs, format, name, monitor);
     } else {
         std::string arguments;
-        if (format) arguments = "f54_runtime::arg(" + stringView(*format) + ")";
+        if (format) arguments = "grh_runtime::arg(" + stringView(*format) + ")";
         for (const auto arg : taskArgs) {
             if (!arguments.empty()) arguments += ", ";
             arguments += scope.argument(arg);
@@ -1387,8 +1387,8 @@ std::pair<std::string, std::string> Lowering::dpi(OperationId op) const {
             declaration += std::string(word) + "*";
             body += "std::array<" + std::string(word) + ", " +
                 number((static_cast<std::uint64_t>(type.width) + 31) / 32) + "> " + local + "{};\n";
-            if (source) body += "f54_runtime::dpiPack(" + local + ", " + value(source) + ");\n";
-            if (result) publishResults += publish(result, "f54_runtime::dpiUnpack<" +
+            if (source) body += "grh_runtime::dpiPack(" + local + ", " + value(source) + ");\n";
+            if (result) publishResults += publish(result, "grh_runtime::dpiUnpack<" +
                 privateType(type) + ">(" + local + ")");
             call += local + ".data()";
         } else {
@@ -1486,13 +1486,13 @@ std::string addPublicPort(Shape& shape, const Graph& graph, const Port& port,
 }
 
 void addDecoderSelection(Shape& shape, std::size_t count) {
-    addField(shape, "std::array<std::size_t, " + number(count) + ">", "f54_decode_selected_");
+    addField(shape, "std::array<std::size_t, " + number(count) + ">", "grh_decode_selected_");
 }
 
 void appendActivityAccumulator(const ActivityPlan& activity, std::size_t slot, std::size_t word,
                                std::uint64_t backward, std::string& prologue, std::string& epilogue,
                                Shape::NodeSegments* segments) {
-    const auto mask = "f54_active_mask_" + number(slot) + "_" + number(word);
+    const auto mask = "grh_active_mask_" + number(slot) + "_" + number(word);
     if (segments) segments->fields.push_back("std::uint64_t " + mask + " = 0;");
     else prologue += "std::uint64_t " + mask + " = 0;\n";
     epilogue += activity.markComputeActive(word, segments ? "frame." + mask : mask,
@@ -1560,7 +1560,7 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
         }
         case grh::InitKind::Readmem:
             if (count != 0) {
-                code = "f54_runtime::readmem(" + state.member + ".data(), " + state.member + ".size(), " +
+                code = "grh_runtime::readmem(" + state.member + ".data(), " + state.member + ".size(), " +
                     quoteCpp(init.file) + ", " + (init.format == "hex" ? "16" : "2") + ", 0, " +
                     number(first) + ", " + number(first + count - 1) + ");\n";
                 code += "for (auto& cell : " + state.member + ") cell = " + clean("cell", leaf) + ";\n";
@@ -1572,7 +1572,7 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
             if (init.seed)
                 prefix = "std::uint64_t rng = " + hexWord(static_cast<uint64_t>(*init.seed)) + ";\n";
             if (random) {
-                const auto generator = init.seed ? "f54_runtime::nextRandom(rng)" : "runtime_.random()";
+                const auto generator = init.seed ? "grh_runtime::nextRandom(rng)" : "runtime_.random()";
                 if (leaf.width > 64) {
                     expr = "{\n" + elementType + " bits = 0;\n"
                         "for (unsigned shift = 0; shift < " + number(leaf.width) + "; shift += 64) bits |= " +
@@ -1588,9 +1588,9 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
         if (!code.empty()) shape.initialize.push_back({op, std::move(code)});
     }
     const auto dump = scalar
-        ? "f54_runtime::dump(stream, " + quoteCpp(name) + ", " +
+        ? "grh_runtime::dump(stream, " + quoteCpp(name) + ", " +
             displayArgument(state.member, state.type) + ");\n"
-        : "f54_runtime::dumpArray(stream, " + quoteCpp(name) + ", " + state.member + ", " +
+        : "grh_runtime::dumpArray(stream, " + quoteCpp(name) + ", " + state.member + ", " +
             number(leaf.width) + ");\n";
     shape.dumpState.push_back({op, std::move(dump)});
 }
@@ -1645,12 +1645,12 @@ void lowerDeferredOutputs(Shape& shape, const Graph& graph, const Lowering& outp
                           const OutputPublications& publications, std::size_t count) {
     const auto words = (count + activityWordBits - 1) / activityWordBits;
     if (!words) return;
-    addField(shape, "std::array<std::uint64_t, " + number(words) + ">", "f54_output_dirty_");
+    addField(shape, "std::array<std::uint64_t, " + number(words) + ">", "grh_output_dirty_");
     std::vector<ValueId> ordered(count);
     for (const auto& [value, publication] : publications) ordered[publication.dirty] = value;
     const bool provenance = core::detail::firrtlProvenanceEnabled();
     for (std::size_t word = 0; word < words; ++word) {
-        Statement statement{{}, "{\nauto dirty = std::exchange(f54_output_dirty_[" + number(word) + "], 0);\n"
+        Statement statement{{}, "{\nauto dirty = std::exchange(grh_output_dirty_[" + number(word) + "], 0);\n"
             "while (dirty) {\nswitch (std::countr_zero(dirty)) {\n"};
         auto& code = statement.code;
         std::size_t line = 4;
@@ -1691,7 +1691,7 @@ OperationShape makeOperation(const Design& design, const Graph& graph, const Low
                              const partition::LocalMember* local) {
     OperationShape result;
     const auto kind = graph.opKind(op);
-    const std::string prefix = phase == Phase::Compute ? "f54_c" : phase == Phase::Event ? "f54_e" : "f54_o";
+    const std::string prefix = phase == Phase::Compute ? "grh_c" : phase == Phase::Event ? "grh_e" : "grh_o";
     if ((!local || (!local->replacement && local->expression < 0)) &&
         addAssembly(result, graph, lowering, op, prefix)) return result;
     if (kind == simplify::fixedPoint) {
@@ -1722,12 +1722,10 @@ OperationShape makeOperation(const Design& design, const Graph& graph, const Low
         const Boundaries noBoundaries;
         const ActivityPlan noActivity;
         const Lowering body(*bodyGraph, Phase::FixedPoint, names, names, noStates, noBoundaries, noActivity);
-        // Keep the generated runtime diagnostic spelling until emitted strings are renamed.
-        auto diagnosticBodyName = bodyName;
-        if (diagnosticBodyName.starts_with(simplify::fixedPointBodyPrefix))
-            diagnosticBodyName.replace(0, simplify::fixedPointBodyPrefix.size(), "f54.fixedpoint.");
         FixedPointShape fixed{
-            op, name, quoteCpp(graph.operationDisplayName(op) + " (" + diagnosticBodyName + ")"), {},
+            op, name, quoteCpp(graph.operationDisplayName(op) + " (" + bodyName + ")"), {},
+            bodyName.starts_with(simplify::fixedPointBodyPrefix)
+                ? simplify::fixedPointBodyPrefix.size() - sizeof("f54.fixedpoint.") + 1 : 0,
         };
         for (const auto member : operations) {
             OperationShape fragments;

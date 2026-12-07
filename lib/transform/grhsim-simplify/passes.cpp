@@ -208,11 +208,11 @@ bool optimizeState(Graph& graph, std::size_t threads, const StateOptions& option
     return changed;
 }
 
-class StageOperation final : public OpDefination {
+class FixedPointOperation final : public OpDefination {
 public:
     using Verifier = std::string (*)(const Graph&, OperationId);
 
-    StageOperation(OperationKind kind, std::string_view name, OpEffect effect, Verifier verifier)
+    FixedPointOperation(OperationKind kind, std::string_view name, OpEffect effect, Verifier verifier)
         : OpDefination(kind, name, "grhsim", effect, false, false), verifier_(verifier)
     {
     }
@@ -227,7 +227,7 @@ private:
 };
 
 const bool registered = [] {
-    static const StageOperation unit(fixedPoint, "grhsim.fixedPoint", OpEffect::Pure, verifyFixedPoint);
+    static const FixedPointOperation unit(fixedPoint, "grhsim.fixedPoint", OpEffect::Pure, verifyFixedPoint);
     const OpDefination* definitions[] = {&unit};
     registerOpDefinations(definitions);
     return true;
@@ -349,9 +349,9 @@ void writeStats(const std::filesystem::path& path, std::size_t operationCount,
         throw std::runtime_error("Cannot write stage-one statistics to " + path.string());
 }
 
-class StagePass final : public Pass {
+class SimplifyPass final : public Pass {
 public:
-    StagePass(std::string_view name, Options options)
+    SimplifyPass(std::string_view name, Options options)
         : Pass(std::string(name), std::string(name)), options_(std::move(options))
     {
     }
@@ -519,7 +519,7 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         error = "Invalid " + std::string(name) + " option: " + std::string(argument);
         return nullptr;
     }
-    return std::make_unique<StagePass>(name, std::move(options));
+    return std::make_unique<SimplifyPass>(name, std::move(options));
 }
 
 } // namespace

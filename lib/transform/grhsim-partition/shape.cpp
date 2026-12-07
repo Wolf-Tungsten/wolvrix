@@ -255,7 +255,7 @@ struct StorageCell {
 };
 
 std::optional<StorageCell> storageCell(std::string_view name) {
-    if (!name.starts_with("f54_storage_") || !name.ends_with(']')) return std::nullopt;
+    if (!name.starts_with("grh_storage_") || !name.ends_with(']')) return std::nullopt;
     const auto bracket = name.find('[');
     if (bracket == std::string_view::npos) return std::nullopt;
     std::size_t index = 0;
@@ -431,7 +431,7 @@ ValueNames segmentValues(const Graph& graph, std::span<const OperationId> operat
         if (local && local->members[i].omit) continue;
         for (const auto value : graph.opResults(operations[i])) {
             if (persistent.contains(value)) continue;
-            auto name = "f54_l_" + number(value.index);
+            auto name = "grh_l_" + number(value.index);
             if (!privateWrites.contains(value))
                 name = slots.add(privateType(storageType(graph, value, &elements)), std::move(name));
             names.emplace(value, std::move(name));
@@ -685,7 +685,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     }
 
     States states;
-    Storage stateStorage("f54_state_");
+    Storage stateStorage("grh_state_");
     for (std::size_t i = 0; i < schedule.states.size(); ++i) {
         const auto declaration = schedule.states[i].declaration;
         const auto type = grh::stateLogicalType(graph, declaration);
@@ -733,7 +733,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     }
     std::unordered_set<std::string> ports;
     ValueNames computeNames, eventNames, outputNames;
-    Storage persistent("f54_storage_");
+    Storage persistent("grh_storage_");
     std::vector<std::string> inputMembers;
     inputMembers.reserve(inputs.size());
     for (const auto& port : inputs) inputMembers.push_back(addPublicPort(shape, graph, port, ports));
@@ -864,7 +864,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                                  SegmentLocals* slots = nullptr, std::vector<std::size_t>* ends = nullptr) {
         const auto emitCache = [&](const Lowering& reader, const partition::LocalCache& cache, bool predicate,
                                    ValueNames& names) {
-            auto name = std::string(predicate ? "f54_condition_" : "f54_load_") + number(cache.value.index);
+            auto name = std::string(predicate ? "grh_condition_" : "grh_load_") + number(cache.value.index);
             const auto expression = predicate ? condition(reader.value(cache.value)) : reader.storage(cache.value);
             const bool scoped = slots && (cache.guard == partition::noNode ||
                 std::ranges::any_of(guards.runs, [&](const auto& run) { return run.begin == cache.guard; }));
@@ -969,7 +969,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     privateLoads = loads ? *loads : ValueNames{};
                     privateConditions = conditions ? *conditions : ValueNames{};
                     if (slots) {
-                        runEnabled = slots->add("bool", "f54_write_enabled_" + number(begin));
+                        runEnabled = slots->add("bool", "grh_write_enabled_" + number(begin));
                         if (run.producers.size() >= maxFunctionOps) endSegment();
                         batch.statements.push_back({{}, assignment(runEnabled, scope.predicate(run.enable))});
                         std::size_t count = 0;
@@ -1082,7 +1082,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         const auto begin = block * maxFunctionOps;
         const auto members = operations.subspan(begin, std::min(maxFunctionOps, operations.size() - begin));
         const auto local = localValues(graph, members, persistent,
-                                       phase == Phase::Event ? "f54_el_" : "f54_ol_", batch.statements, elements);
+                                       phase == Phase::Event ? "grh_el_" : "grh_ol_", batch.statements, elements);
         const Lowering scope(graph, phase, persistent, computeNames, states, boundaries, shape.activity, partition::noNode,
                              false, &local, &elements);
         const auto counted = scope.withReadStats(batch.reads).withOutputPublications(publications);
@@ -1164,7 +1164,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             std::size_t omitted = 0;
             const auto local = splitNode
                 ? segmentValues(graph, node.members, computeNames, elements, guards, rewrite, segmentLocals)
-                : localValues(graph, node.members, computeNames, "f54_l_", batch.statements,
+                : localValues(graph, node.members, computeNames, "grh_l_", batch.statements,
                               elements, guards.deferred, rewrite, &omitted);
             ValueNames loads, conditions;
             const auto activitySlot = activitySlots[slot];
@@ -1179,9 +1179,9 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             // The dispatcher consumes activity only after this node returns.
             auto& prologue = shape.nodePrologues[slot];
             auto& epilogue = shape.nodeEpilogues[slot];
-            appendPublications(valuePublications, "f54_value_changed_", prologue, epilogue,
+            appendPublications(valuePublications, "grh_value_changed_", prologue, epilogue,
                 [&](std::size_t row) { return shape.activity.valueTableChanged(row); }, segments);
-            appendPublications(statePublications, "f54_state_changed_", prologue, epilogue,
+            appendPublications(statePublications, "grh_state_changed_", prologue, epilogue,
                 [&](std::size_t state) { return shape.activity.stateChanged(state, activitySlot); }, segments);
             shape.nodeGates[slot] = gate(graph, event, node.gate);
             const auto scope = compute.withReadStats(batch.reads).withOutputPublications(publications)

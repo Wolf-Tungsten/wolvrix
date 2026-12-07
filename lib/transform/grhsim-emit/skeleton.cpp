@@ -256,31 +256,31 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
     model.privateMembers.push_back("std::array<std::uint64_t, " + std::to_string(words) + "> active_{};");
     if (options.dynamicCounts) {
         const auto nodes = std::to_string(activity.slots.size());
-        model.privateMembers.push_back("std::array<std::uint64_t, " + nodes + "> f54_count_exec_{};");
-        model.privateMembers.push_back("std::array<std::uint64_t, " + nodes + "> f54_count_changed_{};");
-        model.privateMembers.push_back("std::uint64_t f54_count_attempts_{}, f54_count_transitions_{};");
+        model.privateMembers.push_back("std::array<std::uint64_t, " + nodes + "> grh_count_exec_{};");
+        model.privateMembers.push_back("std::array<std::uint64_t, " + nodes + "> grh_count_changed_{};");
+        model.privateMembers.push_back("std::uint64_t grh_count_attempts_{}, grh_count_transitions_{};");
         model.privateMembers.push_back(
             "static std::uint64_t dynamicCountEnv(const char* key, std::uint64_t fallback);");
         model.privateMembers.push_back("static std::string dynamicCountPath();");
-        model.privateMembers.push_back("std::string f54_count_path_ = dynamicCountPath();");
+        model.privateMembers.push_back("std::string grh_count_path_ = dynamicCountPath();");
         model.privateMembers.push_back(
-            "std::uint64_t f54_count_offset_ = dynamicCountEnv(\"WOLVRIX_GRHSIM_COUNTS_EVAL_OFFSET\", 0);");
+            "std::uint64_t grh_count_offset_ = dynamicCountEnv(\"WOLVRIX_GRHSIM_COUNTS_EVAL_OFFSET\", 0);");
         model.privateMembers.push_back(
-            "std::uint64_t f54_count_stride_ = dynamicCountEnv(\"WOLVRIX_GRHSIM_COUNTS_EVALS_PER_CYCLE\", 1);");
+            "std::uint64_t grh_count_stride_ = dynamicCountEnv(\"WOLVRIX_GRHSIM_COUNTS_EVALS_PER_CYCLE\", 1);");
         model.privateMembers.push_back("void observeDynamicCounts();");
         model.privateMembers.push_back("void saveDynamicCounts(const char* suffix) const noexcept;");
         if (activity.preciseRoundContinuation) model.privateMembers.push_back(
             "std::uint64_t countActive(std::size_t word, std::uint64_t mask) {\n"
             "    const auto newlyActive = mask & ~active_[word];\n"
-            "    f54_count_attempts_ += __builtin_popcountll(mask);\n"
-            "    f54_count_transitions_ += __builtin_popcountll(newlyActive);\n"
+            "    grh_count_attempts_ += __builtin_popcountll(mask);\n"
+            "    grh_count_transitions_ += __builtin_popcountll(newlyActive);\n"
             "    active_[word] |= mask;\n"
             "    return newlyActive;\n"
             "}");
         else model.privateMembers.push_back(
             "void countActive(std::size_t word, std::uint64_t mask) {\n"
-            "    f54_count_attempts_ += __builtin_popcountll(mask);\n"
-            "    f54_count_transitions_ += __builtin_popcountll(mask & ~active_[word]);\n"
+            "    grh_count_attempts_ += __builtin_popcountll(mask);\n"
+            "    grh_count_transitions_ += __builtin_popcountll(mask & ~active_[word]);\n"
             "    active_[word] |= mask;\n"
             "}");
     }
@@ -360,7 +360,7 @@ namespace {
 
 std::string computeFrame(partition::NodeId node)
 {
-    return "F54Frame_" + std::to_string(node);
+    return "GRHFrame_" + std::to_string(node);
 }
 
 Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partition::NodeId node,
@@ -368,8 +368,8 @@ Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partit
 {
     Code body;
     if (dynamicCounts) {
-        body.emplace_back("++f54_count_exec_[" + std::to_string(node) + "];", fallback);
-        body.emplace_back("bool f54_count_changed = false;", fallback);
+        body.emplace_back("++grh_count_exec_[" + std::to_string(node) + "];", fallback);
+        body.emplace_back("bool grh_count_changed = false;", fallback);
     }
     auto& prologue = shape.nodePrologues.at(node);
     auto& epilogue = shape.nodeEpilogues.at(node);
@@ -387,8 +387,8 @@ Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partit
             arguments += ", activeWord";
         }
         if (dynamicCounts) {
-            parameters += ", [[maybe_unused]] bool& f54_count_changed";
-            arguments += ", f54_count_changed";
+            parameters += ", [[maybe_unused]] bool& grh_count_changed";
+            arguments += ", grh_count_changed";
         }
         if (!segments.fields.empty()) {
             const auto type = computeFrame(node);
@@ -414,7 +414,7 @@ Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partit
     statements = {};
     if (!epilogue.empty()) body.emplace_back(std::move(epilogue), fallback);
     if (dynamicCounts)
-        body.emplace_back("f54_count_changed_[" + std::to_string(node) + "] += f54_count_changed;", fallback);
+        body.emplace_back("grh_count_changed_[" + std::to_string(node) + "] += grh_count_changed;", fallback);
     return body;
 }
 
@@ -725,13 +725,14 @@ void addFixedPoints(Skeleton& model, Shape& shape, const SkeletonOptions& option
         const auto iteration = fix.name + "_iteration";
         addPhase(code[i], iteration, fix.body, options.maxFunctionOps, model.provenanceGraph, true);
         addFunction(code[i], "void", fix.name, "", {
-            "f54_runtime::fixedPoint(" + std::to_string(options.maxFixedPointRounds) + ", " +
+            "grh_runtime::fixedPoint(" + std::to_string(options.maxFixedPointRounds) + ", " +
                 fix.diagnostic + ", [this] {",
             "    bool changed = false;",
             "    " + iteration + "(changed);",
             "    return changed;",
             "});"
         });
+        code[i].back().statements.front().diagnosticByteGrowth = fix.diagnosticByteGrowth;
     });
     for (auto& batch : code)
         appendFunctions(model.functions, std::move(batch));
@@ -739,6 +740,7 @@ void addFixedPoints(Skeleton& model, Shape& shape, const SkeletonOptions& option
 
 void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
 {
+    constexpr auto diagnosticByteGrowth = sizeof("GRHSIM") - sizeof("F54");
     model.publicMembers.push_back(model.className + "();");
     model.publicMembers.push_back("~" + model.className + "();");
     model.publicMembers.push_back(model.className + "(const " + model.className + "&) = delete;");
@@ -752,7 +754,7 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         "};");
     if (shape.activity.perfCounters) model.privateMembers.push_back("PerfCounters perf_{};");
     constexpr std::string_view filePrefix = "grhsim_";
-    model.privateMembers.push_back("f54_runtime::Runtime runtime_{\"" +
+    model.privateMembers.push_back("grh_runtime::Runtime runtime_{\"" +
                                    model.fileStem.substr(filePrefix.size()) + "\"};");
     addPhase(model.functions, "initialize_storage", shape.initialize, options.maxFunctionOps,
              model.provenanceGraph);
@@ -763,9 +765,9 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     };
     if (shape.activity.perfCounters) init.insert(init.begin() + 1, "perf_ = {};");
     if (options.dynamicCounts) {
-        init.push_back("f54_count_exec_.fill(0);");
-        init.push_back("f54_count_changed_.fill(0);");
-        init.push_back("f54_count_attempts_ = f54_count_transitions_ = 0;");
+        init.push_back("grh_count_exec_.fill(0);");
+        init.push_back("grh_count_changed_.fill(0);");
+        init.push_back("grh_count_attempts_ = grh_count_transitions_ = 0;");
     }
     addFunction(model.functions, "void", "init", "", std::move(init), true);
     Code eval{
@@ -788,8 +790,9 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         "        return;",
         "    }",
         "}",
-        "throw std::runtime_error(\"F54 event schedule did not converge\");"
+        "throw std::runtime_error(\"GRHSIM event schedule did not converge\");"
     });
+    eval.back().diagnosticByteGrowth = diagnosticByteGrowth;
     if (shape.activity.perfCounters) {
         eval.insert(eval.begin() + 1, "++perf_.evalCount;");
         eval.insert(eval.begin() + 4, {"    perf_.round1Count += round == 0;",
@@ -808,12 +811,14 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     addFunction(model.functions, model.className + "::PerfCounters", "perf_counters", "",
                 {shape.activity.perfCounters ? "return perf_;" : "return {};"}, true, " const");
     addFunction(model.functions, "void", "set_runtime_profile_enabled", "bool enabled",
-                {"if (enabled) throw std::logic_error(\"F54 runtime profiling is unsupported\");"}, true, "", "enabled");
+                {"if (enabled) throw std::logic_error(\"GRHSIM runtime profiling is unsupported\");"}, true, "", "enabled");
+    model.functions.back().statements.front().diagnosticByteGrowth = diagnosticByteGrowth;
     addFunction(model.functions, "void", "dump_runtime_profile", "", {}, true, " const");
     addFunction(model.functions, "void", "configure_waveform", "bool enabled",
                 {"configure_waveform(enabled, nullptr);"}, true, "", "enabled");
     addFunction(model.functions, "void", "configure_waveform", "bool enabled, const char* path",
-                {"if (enabled) throw std::logic_error(\"F54 waveform capture is unsupported\");"}, true, "", "enabled, path");
+                {"if (enabled) throw std::logic_error(\"GRHSIM waveform capture is unsupported\");"}, true, "", "enabled, path");
+    model.functions.back().statements.front().diagnosticByteGrowth = diagnosticByteGrowth;
     addFunction(model.functions, "bool", "waveform_enabled", "", {"return false;"}, true, " const");
 }
 

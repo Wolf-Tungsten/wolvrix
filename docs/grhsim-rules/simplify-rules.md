@@ -36,7 +36,7 @@
 
 - **做什么**　将四态 Logic 值及寄存器、锁存器声明的逻辑域改为二态。保留位宽、符号性、形状和字面量文本，声明写回 `width`、`isSigned`、`valueType`、`domain` 及非空 `shape`。投影后的仿真域不再区分 X/Z。
 - **何时适用**　导入前遍历所选图的所有值，包括端口、操作结果和成形数组。先解析状态类型，宽度须在 `[1, INT32_MAX]`，`isSigned` 须为布尔值，种类和域须可解析，缺省为 Logic 和四态。非空形状限 Logic 寄存器，约束见 S-06。没有四态 Logic 值或声明时报告无改动。
-- **参数**　直接调用须显式运行本 pass。F54 独立阶段一的 `run_simplify(project_two_state=False)` 和 `run_f54_stage1` 默认关闭，`generate_staged`、其专用 Make 生成目标和 medium 驱动显式开启。从阶段二重放时跳过阶段一。根 Make 的 `XS_FIRRTL_SIMULATION_MODEL` 默认为 `event`，香山设为 `event-staged` 时经 staged 入口投影。
+- **参数**　直接调用须显式运行本 pass。F54 独立阶段一的 `run_simplify(project_two_state=False)` 和 `run_grhsim_simplify` 默认关闭，`generate_staged`、其专用 Make 生成目标和 medium 驱动显式开启。从阶段二重放时跳过阶段一。根 Make 的 `XS_FIRRTL_SIMULATION_MODEL` 默认为 `event`，香山设为 `event-staged` 时经 staged 入口投影。
 - **例子**　`constant(){constValue="2'bx1"} → x:四态无符号 Logic<2>` → 保留字面量和结果 ID，`x` 变为二态。
 - **代码位置**　`lib/transform/grhsim-simplify/passes.cpp` · `projectTwoState`、`imported`、`StagePass::run`。
 - **相关代码**　`lib/dialect/grh/builders.cpp` · `stateLogicalType`、`setStateLogicalType`。
@@ -71,7 +71,7 @@
 
   导入同时保留来源。操作和辅助操作有来源才写排序去重的原 SemanticNode 全名 `f54.source`，有值来源时写图级 `f54.value-sources=[值名,源名,…]`，有来源且未绑定符号的值固化展示名。共享检测器、OR 门和常量一合并消费者来源，归约和操作数视图继承原操作来源，缺驱动常量继承结果来源。语义树有成员时清除成员。对原操作统一移除 `semanticPortNames` 和 `semanticPortNodes`。成功后置 `f54.stage1-imported=true`、`grhsim.model="event-staged"`。
 
-- **参数**　一般来源固定启用。环境变量 `F54_PROVENANCE`（首次读取时缓存，未设时关，仅设置为 `1` 时开启）控制详细 FIRRTL 来源，并给新增辅助操作加 `f54.firrtl.provenance-synthetic=true`。每条详细来源以文件、模块、实例、可解析为 `uint32_t` 的行号、Scala 位置五字段保存。实例注记回退要求换行分隔，位置回退只取 `ingest-firrtl` 且行号非零。按文件、行号、实例、模块、Scala 位置排序去重，最多保留 8 条并累计截断数。已有详细来源必须按五字段编码。Python 和阶段一 Make 继承环境，LogPerf 包装默认以 `LOGPERF_PROVENANCE=1` 设置 `F54_PROVENANCE`。
+- **参数**　一般来源固定启用。环境变量 `GRHSIM_TRACK_PROVENANCE`（首次读取时缓存，未设时关，仅设置为 `1` 时开启）控制详细 FIRRTL 来源，并给新增辅助操作加 `f54.firrtl.provenance-synthetic=true`。每条详细来源以文件、模块、实例、可解析为 `uint32_t` 的行号、Scala 位置五字段保存。实例注记回退要求换行分隔，位置回退只取 `ingest-firrtl` 且行号非零。按文件、行号、实例、模块、Scala 位置排序去重，最多保留 8 条并累计截断数。已有详细来源必须按五字段编码。Python 和阶段一 Make 继承环境，LogPerf 包装默认以 `LOGPERF_PROVENANCE=1` 设置 `GRHSIM_TRACK_PROVENANCE`。
 - **例子**　`grh.systemTask(cond:u2,msg:u8,clk:u1){name=strobe,eventEdge=[posedge]}` → `grhsim.systemTask(fire,reduceOr(cond),msg){name=strobe,eventDriven=true,procKind=always,hasTiming=true}`。图输入 `clk` 对应的 `fire=edgeDetect(clk){edge=posedge,prevInit="1'h0",sampleScope="event-round",historyUpdate="unconditional"}`，同沿寄存器写口也以该 `fire` 为首操作数。
 - **代码位置**　`lib/transform/grhsim-simplify/import.cpp` · `Event::operator<`、`translatedKind`、`planConversion`、`InitialValue::get`、`InitialValue::evaluate`、`literalBits`、`serializeLiteral`、`makeHelper`、`sourceNames`、`canonicalize`、`storeSources`、`storeValueSources`、`publishHelper`、`importGraph`。
 - **相关代码**　`lib/transform/const_fold.cpp` · `detail::evaluateLogicOperation`、`foldOperation`；`lib/dialect/grh/ops.cpp` · `verifyRegisterWrite`、`LatchWritePortDefination::verify`；`lib/dialect/grhsim/ops.cpp` · `edgeVerifier`、`writerVerifier`、`taskVerifier`、`dpiVerifier`、`validConsumerFire`；`lib/core/wolvrix.cpp` · `detail::firrtlProvenanceEnabled`、`detail::firrtlProvenance`、`detail::mergeFirrtlProvenance`、`detail::addFirrtlProvenance`、`detail::markFirrtlSynthetic`、`Graph::replaceSemanticNodes`。
@@ -120,7 +120,7 @@
   | 总宽 `W` 的二态 Logic | `W'h0` |
   | 总宽 `W` 的四态 Logic | `W'hx` |
 
-- **参数**　新增常量的详细 FIRRTL 合成来源由 S-02 的 `F54_PROVENANCE` 控制。
+- **参数**　新增常量的详细 FIRRTL 合成来源由 S-02 的 `GRHSIM_TRACK_PROVENANCE` 控制。
 - **例子**　无生产者的八位四态 Logic 值 `z` 连接输出 → `constant(){constValue="8'hx"} → z`，保留输出绑定。
 - **代码位置**　`lib/transform/grhsim-simplify/import.cpp` · `importGraph`。
 - **相关代码**　`lib/core/wolvrix.cpp` · `detail::markFirrtlSynthetic`。
@@ -268,7 +268,7 @@
   | --- | --- |
   | 除已按 S-16 处理的复制外，同域且操作种类、结果位宽及符号、有序规范操作数、参数相同。范围为常量、复制、加减乘除余、位逻辑、三种移位、选择、拼接、重复、静态／动态／数组切片、普通／case／wildcard 相等族、关系比较、逻辑和归约 | 按键复用首个定义。常量须有可物化的 `constValue`，键取位型。静态切片取起点，重复取次数，数组索引随操作数入键 |
 
-- **参数**　`-cse=1`、`-effect-nodes=1`。`F54_PROVENANCE=1` 时，若省略的未发布结果有带定义的替身，将原操作来源挂到该定义。本节点常规路径发射该定义时将来源附到语句。环境变量缺省为关，LogPerf Make 包装默认传 `1`。
+- **参数**　`-cse=1`、`-effect-nodes=1`。`GRHSIM_TRACK_PROVENANCE=1` 时，若省略的未发布结果有带定义的替身，将原操作来源挂到该定义。本节点常规路径发射该定义时将来源附到语句。环境变量缺省为关，LogPerf Make 包装默认传 `1`。
 - **例子**　已先登记临时值 `x = add(a,b)`，同层另有 `y = add(a,b)` → `out = bitXor(x,y)` 改接为 `out = bitXor(x,x)`，删除 `y` 的定义和值。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `shareGraph`、`topologicalLevels`、`cseCandidate`、`expressionHash`、`equivalent`、`canonical`、`semanticAttribute`、`protectedValues`、`commitAliases`、`pruneValueMetadata`；`lib/transform/grhsim-simplify/local-rules.cpp` · `LocalRules::simplifyMember`、`simplifyExpression`、`availableIn`、`published`、`sameNativeType`、`commonExpression`、`booleanResult`、`constantBits`、`commonValue`、`expressionRegion`。
 - **相关代码**　`lib/core/op_definition.cpp` · `canCseOperation`；`lib/core/wolvrix.cpp` · `Graph::replaceAllUses`；`lib/transform/grhsim-partition/local.cpp` · `NodePlanner::planRegions`、`planMember`；`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`lowerWrites`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::value`、`pure`。
@@ -302,7 +302,7 @@
   | 可移除的单结果 `sliceStatic`，源为 >64 位无形状二态，源定义有局部事实且未省略、无替身或自定义表达式、未改为布尔式。范围满足 `0 ≤ low < 源宽`、`结果宽 ≤ 源宽 − low`，源运算的实参是可用的无形状二态值 | 拼接在一个输入覆盖全段时改取相对位段。按位非先切再取反。按位与／或／异或／同或及选择只下推零起点的切片，避免复制移位。除拼接外，每个数据实参须覆盖全段，选择条件只作类型和可用性检查。投影取原实参的规范值 |
   | 保留的 `sliceArray` 读取同域中先定义的一维 `arrayCreate`，仅一个索引，若在守卫内还需同一效果区间。先取规范索引的局部常量事实，缺失时取直接定义原索引的常量（索引为 ≤64 位无形状二态，定义可在他节点）。索引按无符号位型解释，须小于构造实参数 | 取选中实参的规范值，保留原读取结果位置，记录替身及声明宽度 `expressionWidth`，省略原构造成员 |
 
-- **参数**　`F54_PROVENANCE` 启用时，窄选择合并被删定义的详细 FIRRTL 来源，新切片继承该来源。局部宽切片用 `-wide-slices=1`，数组构造读取用 `-aggregates=1`，局部写和调用节点用 `-effect-nodes=1`。
+- **参数**　`GRHSIM_TRACK_PROVENANCE` 启用时，窄选择合并被删定义的详细 FIRRTL 来源，新切片继承该来源。局部宽切片用 `-wide-slices=1`，数组构造读取用 `-aggregates=1`，局部写和调用节点用 `-effect-nodes=1`。
 - **例子**　`a:u16 = concat(aHi:u8,aLo:u8)` 仅供 `m:u16 = mux(c:u1,a,b:u16)`，`m` 仅供 `out:u8 = sliceStatic(m,0,7)` → `loB:u8 = sliceStatic(b,0,7)`、`out = mux(c,aLo,loB)`，删除原宽选择和构造 `a`。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `cheapenGraph`、`rewriteAssemblies`、`assemblyLayouts`、`bitsView`、`throughViews`、`extractionOffset`、`fieldSlice`、`exclusivelyUsed`、`protectedValues`、`literal`、`canonical`、`setExtraction`、`setCopy`、`commitAliases`、`assemblyKind`、`pruneValueMetadata`；`lib/transform/grhsim-simplify/local-rules.cpp` · `LocalRules::simplifyExpression`、`planWideSlice`、`simplifyArrayCreateRead`、`published`、`availableIn`、`fact`、`constantBits`；`lib/transform/grhsim-simplify/local-rules.hpp` · `saveLocalExpression`。
 - **相关代码**　`lib/transform/grhsim-partition/local.cpp` · `NodePlanner::planAggregateRead`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`。
@@ -313,7 +313,7 @@
 
 - **做什么**　将同种构造的整体比较改为同种逐字段比较，跳过代表值相同的字段对。等类 `eq/caseEq/wildcardEq` 用 `bitAnd` 串联各字段结果，不等类 `ne/caseNe/wildcardNe` 用 `bitOr`。剩 0 对时改成等类真 `1'h1` 或不等类假 `1'h0`，剩 1 对时直接比较。保留原结果，删除两侧构造。
 - **何时适用**　比较运算符号未声明，结果为一位二态。两侧值不同但完整类型相同，未保护、定义未声明且专供该比较。初筛可穿过 S-14 的等宽视图，提交时直接查当前输入的布局。两侧同为 `concat` 或同为 `arrayCreate`，等数量且至少两字段，布局与 S-14 相同。对应字段的代表值仍存活且完整类型相同、无 shape。剩 `k` 对时新增 `max(0, 2k-2)` 个运算，由两侧构造支付，须至多为 2。分图后仍须满足 F54 P1/P2。
-- **参数**　`F54_PROVENANCE` 启用时，将两侧构造的详细来源并入原结果运算，新增运算继承该来源。
+- **参数**　`GRHSIM_TRACK_PROVENANCE` 启用时，将两侧构造的详细来源并入原结果运算，新增运算继承该来源。
 - **例子**　专供 `out = eq(concat(ah:u8,al:u8),concat(bh:u8,bl:u8))` 的两处未声明构造 → `out = bitAnd(eq(al,bl),eq(ah,bh))`。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `cheapenGraph`、`rewriteAssemblies`、`assemblyLayouts`、`throughViews`、`exclusivelyUsed`、`protectedValues`、`canonical`。
 
@@ -336,7 +336,7 @@
   | `grhsim-partition-shape` 处理普通 `assign`，两侧发射存储形状（含分图选定的形状）均非空且彼此不同，总位宽与叶位宽分别相同 | 直接转发同一个扁平叶数组。形状相同沿普通赋值，其他形状转换由分图选择搬运形态 |
 
   幂等匹配优先于常量匹配。先试右侧常量，同一侧先试单位元再试吸收元，右侧没有候选才换边。外层完整类型检查拒绝所选候选时停止。切片别名分支直接读取整数 `sliceStart`，缺失或类型不符时报错。
-- **参数**　`F54_PROVENANCE` 启用时，移动生产者也合并复制运算的详细 FIRRTL 来源。局部同型复制消除用 `-cse=1`，写和调用节点用 `-effect-nodes=1`，被省略复制的详细来源按 S-13 的局部替身路径登记。形态规划的布局转发无独立开关。
+- **参数**　`GRHSIM_TRACK_PROVENANCE` 启用时，移动生产者也合并复制运算的详细 FIRRTL 来源。局部同型复制消除用 `-cse=1`，写和调用节点用 `-effect-nodes=1`，被省略复制的详细来源按 S-13 的局部替身路径登记。形态规划的布局转发无独立开关。
 - **例子**　`t:u8 = add(a:u8,8'h00)`、`out:u8 = bitXor(t,b:u8)` → `out = bitXor(a,b)`，删除 `t`。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `cheapenGraph`、`cheaperOperand`、`removeNamedCopies`、`literal`、`zero`、`one`、`allOnes`、`topologicalLevels`、`protectedValues`、`canonical`、`compress`、`commitAliases`、`pruneValueMetadata`；`lib/transform/grhsim-simplify/local-rules.cpp` · `LocalRules::simplifyExpression`、`availableIn`、`published`、`sameNativeType`；`lib/transform/grhsim-simplify/shape-rules.hpp` · `sameFlatArrayLayout`。
 - **相关代码**　`lib/core/op_definition.cpp` · `canCseOperation`；`lib/core/wolvrix.cpp` · `Graph::sameValueType`、`Graph::replaceResult`、`Graph::replaceAllUses`、`detail::mergeFirrtlProvenance`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`。
@@ -361,7 +361,7 @@
   读选择的根递归深度预算为 12，逐层减一，入节点时剩余深度须为正且已加入成员少于 64。成员后序加入，祖先返回时仍可追加。mux 为一位二态标量条件、二态结果，双臂各异且与条件不同，类型与结果相同，均未保护、定义未声明且专供父 mux。各叶读须同一种类、同一基值或状态及相同下标数。与首叶逐轴比较，ID 不同时须为同型无符号二态标量，且两者均有唯一界内证明。直接状态读的 mux 条件须为输入或 `literal` 可识别的常量，避免增加状态顺序前驱。每条旧叶读成本 1，至少抵消一次新读成本 1。分图后还须保持 F54 P1/P2 及 P4 的状态读顺序。
 
   `f54ReadConstantIndices` 逐轴记录有证明的下标，未知为 `-1`。`f54ReadInBounds` 逐轴记录界内为 `1`、未证明为 `0`。两表长度等于下标数，无任何证明时清除两属性。后续用这些事实折叠地址或省略范围检查。
-- **参数**　`F54_PROVENANCE` 控制详细 FIRRTL 来源。深度、成员预算和成本为上述固定值。
+- **参数**　`GRHSIM_TRACK_PROVENANCE` 控制详细 FIRRTL 来源。深度、成员预算和成本为上述固定值。
 - **例子**　`v0 = sliceArray(A:logic<16,[2]>,1'b0)` 和 `v1 = sliceArray(A,1'b1)` 仅供 `out:u8 = mux(s:u1,v1,v0)` → `i = mux(s,1'b1,1'b0)`、`out = sliceArray(A,i)`，下标恒在界内，记录 `[-1]`、`[1]`。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `cheapenGraph`、`topologicalLevels`、`collectArrayMux`、`rewriteArrayMuxes`、`exclusivelyUsed`、`protectedValues`、`annotateReadAccesses`、`readAxes`、`readIndex`、`indexBits`、`scalarIndex`、`literal`、`indexMask`。
 - **相关代码**　`lib/transform/constant_index.hpp` · `boundedConstantIndex`、`constantIndexImpl`；`lib/transform/grhsim-simplify/shape-rules.cpp` · `appendReadIndexes`；`lib/transform/grhsim-emit/shape.cpp` · `readAddress`、`Lowering::pure`、`Lowering::projectedRead`。
@@ -383,7 +383,7 @@
   | 标量写数据直接来自 `mux`，选择端和写使能均为一位二态无形状 Logic，更新臂与 mux 结果同型。保持臂为轮首值且通过前序写检查 | 假臂保持时先匹配，须旧使能获证全一或 mux 仅供本写且可删。真臂保持时两项都须成立。假臂保持直接取选择端，真臂保持取 `logicNot`。新条件与旧使能不同且后者并非恒一时用 `bitAnd` 相与，数据改为更新臂 |
 
   变体按表中次序尝试。全零、全一证明用直接定义的至多 4096 位无形状 Logic 数字常量，按二态规则投影 X/Z，再要求无未知位并检查位模式。写改接后，mux 结果无使用、其定义和结果符号未声明、结果未接图端口或可解析的外部实例端口时回收该定义和值，清理有符号名的值来源。
-- **参数**　`-identity=1` 启用第一种变体，`-self-hold=1` 启用其余变体。`F54_PROVENANCE` 启用时，新运算和改写后的写口合并写口与 mux 的详细来源。
+- **参数**　`-identity=1` 启用第一种变体，`-self-hold=1` 启用其余变体。`GRHSIM_TRACK_PROVENANCE` 启用时，新运算和改写后的写口合并写口与 mux 的详细来源。
 - **例子**　对共同事件门 `f`、选择端 `c:u1`、同型更新值 `u`、目标 `q` 的轮首读 `r`，首写 `registerWritePort(f,1'b1,mux(c,u,r); q,0)` → `registerWritePort(f,c,u; q,0)`，操作数依次为事件门、写使能、数据。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `optimizeStateWrites`、`rewriteHolds`、`planHold`、`currentState`、`throughViews`、`bitsView`、`binaryBit`、`complementary`、`literal`、`zero`、`allOnes`、`addWriteExpression`、`externalPortValues`、`removableMux`、`pruneValueMetadata`。
 - **相关代码**　`lib/dialect/grhsim/ops.cpp` · `isWriter`、`writerDataOperandIndex`。
@@ -533,7 +533,7 @@
 | `grhsim-partition-local` | `lib/transform/grhsim-partition/local.cpp` · `buildLocalPlan` | 在已定序节点内执行局部化简，供读写和缓存规划使用。 | S-13、S-14、S-16、S-23、S-24 交错应用，收尾时 S-11 |
 | `grhsim-partition-shape` | `lib/transform/grhsim-simplify/shape-rules.cpp` · `appendReadIndexes`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::projectedRead` | 在形态扫描中调用化简规则并落实到计划。 | S-16 的布局转发、S-25 的范围化简 |
 
-`scripts/f54/simplify.py` 的 `run_simplify` 和 `optimization_loop` 按 `fold → share → cheapen → state` 循环，最多两轮。全轮无改动时结束。驱动采集规范化后和每轮 state 后的统计及各 pass 的改动结果。开启详细 FIRRTL 来源时，也在其余改动的 pass 之后采集来源统计。迭代后依次执行 `grhsim-partition-decode`、`grhsim-simplify-verify` 和 `grhsim-stats -part=simplify`。F55 §3.1 的目标是运行至无规则可用。
+`scripts/grhsim/simplify.py` 的 `run_simplify` 和 `optimization_loop` 按 `fold → share → cheapen → state` 循环，最多两轮。全轮无改动时结束。驱动采集规范化后和每轮 state 后的统计及各 pass 的改动结果。开启详细 FIRRTL 来源时，也在其余改动的 pass 之后采集来源统计。迭代后依次执行 `grhsim-partition-decode`、`grhsim-simplify-verify` 和 `grhsim-stats -part=simplify`。F55 §3.1 的目标是运行至无规则可用。
 
 ## 开关清单
 
@@ -541,14 +541,15 @@
 
 | 入口及参数 | 默认 | 行为 | 代码位置 |
 | --- | --- | --- | --- |
-| `-top=NAME`，`--top`，`F54_TOP` | pass 与 Make 空。阶段一 `run` 自动识别，`checkpoint-test` 必填。 | 优先显式名，其次图模式已选图、设计顶层。只有一个图时回退到该图。Make 非空时转发。 | `lib/transform/grhsim-simplify/passes.cpp` · `StagePass::selectGraphs`、`makeSimplifyPass`；`scripts/f54/simplify.py` · `main`、`read_input`、`run_simplify`；`scripts/f54/simplify.mk` · `run_f54_stage1` |
-| `-threads=N`，`--threads`，`F54_THREADS`，`--flatten-threads`，`XS_FIRRTL_FLATTEN_THREADS`，`LOGPERF_THREADS` | 直接 pass 为 1，F54 驱动和 Make 为 4，LogPerf 包装为 16。香山 Make 变量空，`--flatten-threads` 省略或为 0 时，`event-staged` 用 4。 | 正整数传给 `-threads`，控制 `parallelFor` 的规划、测量与校验并行度。 | `lib/transform/grhsim-simplify/passes.cpp` · `makeSimplifyPass`；`include/transform/grhsim-simplify/simplify.hpp` · `parallelFor`；`scripts/f54/simplify.py` · `main`、`run_simplify`；`scripts/f54/emit.py` · `main`；`scripts/wolvrix_xs_grhsim.py` · `run_event_staged`；`scripts/f54/simplify.mk` · `F54_RUN_STAGE1`；`scripts/f54/emit.mk` · `F54_RUN_STAGE3`、`F54_ENTRY_FLAGS`；`scripts/f54/logperf.mk` · `_logperf_generate`；`Makefile` · `xs_firrtl_grhsim` |
-| `--input`，`F54_INPUT`，`--sources-manifest` | 独立 `run` 必须指定输入，两个可选变量和选项缺省为空。 | 选择 SV、FIRRTL、扁平 GRH JSON 或香山混合 FIRRTL/SV 清单。香山的 `--resume-from-flat-grh` 默认关，开启时从扁平 GRH JSON 进入阶段一，略过 XMR 解析及层级展开。 | `scripts/f54/simplify.py` · `main`、`read_input`、`run_simplify`；`scripts/f54/simplify.mk` · `run_f54_stage1`；`scripts/wolvrix_xs_grhsim.py` · `parse_args`、`run_event_staged` |
-| `--dut-dir`，`F54_HDLBITS_DUTS`，`--inputs` | 批量 `hdlbits` 和 `firrtl` 子命令各须提供对应参数。Make 的 HDLBits 目录为 `$(REPO_ROOT)/testcase/hdlbits/dut`。 | HDLBits 选 `dut_*.v`，顶层为 `top_module`。FIRRTL 逐输入选图。 | `scripts/f54/simplify.py` · `main`、`run_suite`；`scripts/f54/simplify.mk` · `run_f54_hdlbits` |
-| `--output`，`F54_WORK`，`F54_OUTPUT`，`--checkpoint-dir` | 独立 `run` 的输出必填。Make 为 `$(F54_WORK)/stage1`，`F54_WORK` 为 `$(REPO_ROOT)/ptmp/firrtl-ingest/F54/rounds/R01`。香山目录缺省为最终 GRH JSON 同级的 `event-staged/`。 | 指定报告、计时、日志和检查点根目录，`F54_WORK` 同时用于临时和批量产物路径。 | `scripts/f54/simplify.py` · `main`、`run_simplify`；`scripts/f54/simplify.mk` · `F54_RUN_STAGE1`、`run_f54_stage1`；`scripts/wolvrix_xs_grhsim.py` · `run_event_staged` |
-| `-checkpoint=PATH`，`--store-grh-checkpoints`／`--no-store-grh-checkpoints`，`--no-checkpoints`，`F54_STAGE3_CHECKPOINTS`、`XS_GRHSIM_STORE_GRH_CHECKPOINTS` | pass 路径空，常规驱动和香山默认写，Make 变量均为 1。F54 香山、ROB、LogPerf 专用包装显式关闭。 | 控制是否向 verify 传阶段一检查点路径。F54 生成驱动的 `--no-checkpoints` 缺省为关。 | `lib/transform/grhsim-simplify/passes.cpp` · `StagePass::run`、`writeCheckpoint`；`scripts/f54/emit.py` · `main`；`scripts/f54/emit.mk` · `run_f54_stage3`；`scripts/f54/rob-models.mk`；`scripts/f54/logperf.mk`；`Makefile` · `xs_firrtl_grhsim` |
-| `-model-output=PATH` | pass 路径空，F54 驱动显式传入阶段一报告路径。 | `grhsim-stats -part=simplify` 将结构计数另写 JSON。 | `lib/transform/grhsim-simplify/passes.cpp` · `StagePass::run`、`writeStats`；`scripts/f54/simplify.py` · `run_simplify`、`optimization_loop` |
-| `--from-stage2`，`F54_STAGE3_FROM_STAGE2` | 关，Make 为 0，显式置 1 时转发。 | F54 生成入口从阶段二检查点加载，跳过化简。 | `scripts/f54/emit.py` · `main`、`generate_staged`；`scripts/f54/emit.mk` · `run_f54_stage3` |
+| `-top=NAME`，`--top`，`GRHSIM_PIPELINE_TOP` | pass 与 Make 空。阶段一 `run` 自动识别，`checkpoint-test` 必填。 | 优先显式名，其次图模式已选图、设计顶层。只有一个图时回退到该图。Make 非空时转发。 | `lib/transform/grhsim-simplify/passes.cpp` · `StagePass::selectGraphs`、`makeSimplifyPass`；`scripts/grhsim/simplify.py` · `main`、`read_input`、`run_simplify`；`scripts/grhsim/simplify.mk` · `run_grhsim_simplify` |
+| `-threads=N`，`--threads`，`GRHSIM_PIPELINE_THREADS`，`--flatten-threads`，`XS_FIRRTL_FLATTEN_THREADS`，`LOGPERF_THREADS` | 直接 pass 为 1，F54 驱动和 Make 为 4，LogPerf 包装为 16。香山 Make 变量空，`--flatten-threads` 省略或为 0 时，`event-staged` 用 4。 | 正整数传给 `-threads`，控制 `parallelFor` 的规划、测量与校验并行度。 | `lib/transform/grhsim-simplify/passes.cpp` · `makeSimplifyPass`；`include/transform/grhsim-simplify/simplify.hpp` · `parallelFor`；`scripts/grhsim/simplify.py` · `main`、`run_simplify`；`scripts/grhsim/emit.py` · `main`；`scripts/wolvrix_xs_grhsim.py` · `run_event_staged`；`scripts/grhsim/simplify.mk` · `GRHSIM_RUN_SIMPLIFY`；`scripts/grhsim/emit.mk` · `GRHSIM_RUN_EMIT`、`GRHSIM_EVENT_ENTRY_FLAGS`；`scripts/grhsim/logperf.mk` · `_logperf_generate`；`Makefile` · `xs_firrtl_grhsim` |
+| `--input`，`GRHSIM_PIPELINE_INPUT`，`--sources-manifest` | 独立 `run` 必须指定输入，两个可选变量和选项缺省为空。 | 选择 SV、FIRRTL、扁平 GRH JSON 或香山混合 FIRRTL/SV 清单。香山的 `--resume-from-flat-grh` 默认关，开启时从扁平 GRH JSON 进入阶段一，略过 XMR 解析及层级展开。 | `scripts/grhsim/simplify.py` · `main`、`read_input`、`run_simplify`；`scripts/grhsim/simplify.mk` · `run_grhsim_simplify`；`scripts/wolvrix_xs_grhsim.py` · `parse_args`、`run_event_staged` |
+| `--dut-dir`，`GRHSIM_HDLBITS_DUTS`，`--inputs` | 批量 `hdlbits` 和 `firrtl` 子命令各须提供对应参数。Make 的 HDLBits 目录为 `$(REPO_ROOT)/testcase/hdlbits/dut`。 | HDLBits 选 `dut_*.v`，顶层为 `top_module`。FIRRTL 逐输入选图。 | `scripts/grhsim/simplify.py` · `main`、`run_suite`；`scripts/grhsim/simplify.mk` · `run_grhsim_simplify_hdlbits` |
+| `GRHSIM_BUILD_JOBS` | 8。 | 控制化简、分图、发射工具及参考程序构建的并行度。 | `scripts/grhsim/simplify.mk`、`scripts/grhsim/partition.mk`、`scripts/grhsim/emit.mk`、`scripts/grhsim/reference.mk` |
+| `--output`，`GRHSIM_SIMPLIFY_WORK`，`GRHSIM_SIMPLIFY_OUTPUT`，`--checkpoint-dir` | 独立 `run` 的输出必填。Make 为 `$(GRHSIM_SIMPLIFY_WORK)/stage1`，`GRHSIM_SIMPLIFY_WORK` 为 `$(REPO_ROOT)/ptmp/firrtl-ingest/F54/rounds/R01`。香山目录缺省为最终 GRH JSON 同级的 `event-staged/`。 | 指定报告、计时、日志和检查点根目录，`GRHSIM_SIMPLIFY_WORK` 同时用于临时和批量产物路径。 | `scripts/grhsim/simplify.py` · `main`、`run_simplify`；`scripts/grhsim/simplify.mk` · `GRHSIM_RUN_SIMPLIFY`、`run_grhsim_simplify`；`scripts/wolvrix_xs_grhsim.py` · `run_event_staged` |
+| `-checkpoint=PATH`，`--store-grh-checkpoints`／`--no-store-grh-checkpoints`，`--no-checkpoints`，`GRHSIM_PIPELINE_STORE_CHECKPOINTS`、`XS_GRHSIM_STORE_GRH_CHECKPOINTS` | pass 路径空，常规驱动和香山默认写，Make 变量均为 1。F54 香山、ROB、LogPerf 专用包装显式关闭。 | 控制是否向 verify 传阶段一检查点路径。F54 生成驱动的 `--no-checkpoints` 缺省为关。 | `lib/transform/grhsim-simplify/passes.cpp` · `StagePass::run`、`writeCheckpoint`；`scripts/grhsim/emit.py` · `main`；`scripts/grhsim/emit.mk` · `run_grhsim_emit`；`scripts/grhsim/rob-models.mk`；`scripts/grhsim/logperf.mk`；`Makefile` · `xs_firrtl_grhsim` |
+| `-model-output=PATH` | pass 路径空，F54 驱动显式传入阶段一报告路径。 | `grhsim-stats -part=simplify` 将结构计数另写 JSON。 | `lib/transform/grhsim-simplify/passes.cpp` · `StagePass::run`、`writeStats`；`scripts/grhsim/simplify.py` · `run_simplify`、`optimization_loop` |
+| `--from-stage2`，`GRHSIM_EMIT_FROM_PARTITION` | 关，Make 为 0，显式置 1 时转发。 | F54 生成入口从阶段二检查点加载，跳过化简。 | `scripts/grhsim/emit.py` · `main`、`generate_staged`；`scripts/grhsim/emit.mk` · `run_grhsim_emit` |
 
 阶段一独立驱动的 `--simulation-model` 只接受 `event-staged`，香山脚本必填，香山根 Make 默认为 `event`。投影入口见 S-01。
 
@@ -580,5 +581,5 @@
 | 优化时能对外图做拓扑分层，最终化简外图无环 | `Stage-one optimization requires an acyclic outer graph` 或 `outer graph contains a data dependency cycle`。 | `lib/transform/grhsim-simplify/eliminate.cpp` · `topologicalLevels`。`lib/transform/grhsim-simplify/verify.cpp` · `verifyGraph` |
 | 状态端口指向已收集的声明，值元数据能按键值对清理 | `State port has no declaration: …` 或 `Invalid stage-one value metadata: …`。 | `lib/transform/grhsim-simplify/state-declarations.cpp` · `collectStates`。`lib/transform/grhsim-simplify/eliminate.cpp` · `pruneValueMetadata` |
 | 指定的检查点和统计文件可写 | `Cannot write F54 checkpoint to …` 或 `Cannot write stage-one statistics to …`。 | `lib/transform/grhsim-simplify/passes.cpp` · `writeCheckpoint`、`writeStats` |
-| 独立 `determinism` 比较单线程和多线程检查点字节。指定 `--fixed-points` 时再对比固定点数，默认空 | 报告 `checkpoint comparison … failed`，固定点数不同另报 `Expected … fixed-point operations, found …`，返回 1。多线程数须至少为 2。 | `scripts/f54/simplify.py` · `main`、`check_determinism` |
-| 独立 `checkpoint-test` 校验一个固定点与一个私有子图，重放时对比序列化图和统计 | `Expected one fixed-point operation and one private body graph` 或 `Checkpoint replay changed the serialized graph or statistics`。 | `scripts/f54/simplify.py` · `main`、`check_checkpoint_replay` |
+| 独立 `determinism` 比较单线程和多线程检查点字节。指定 `--fixed-points` 时再对比固定点数，默认空 | 报告 `checkpoint comparison … failed`，固定点数不同另报 `Expected … fixed-point operations, found …`，返回 1。多线程数须至少为 2。 | `scripts/grhsim/simplify.py` · `main`、`check_determinism` |
+| 独立 `checkpoint-test` 校验一个固定点与一个私有子图，重放时对比序列化图和统计 | `Expected one fixed-point operation and one private body graph` 或 `Checkpoint replay changed the serialized graph or statistics`。 | `scripts/grhsim/simplify.py` · `main`、`check_checkpoint_replay` |

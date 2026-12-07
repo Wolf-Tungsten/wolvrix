@@ -79,8 +79,8 @@
 
   | 控制 | 入口与默认 |
   | --- | --- |
-  | 容量 | `-capacity=N` 取 `1…INT64_MAX`，`partition.py`、`emit.py`、`reference.py --capacity`、`F54_CAPACITY` 缺省均为 64。整机 `--max-supernode-nodes` 省略时用 64，显式值为 `1…2147483647`。根 Make 的 `xs_firrtl_grhsim` staged 路径优先用 `F54_CAPACITY`，空时用 `XS_GRHSIM_MAX_SUPERNODE_NODES`（默认 35）。检查点容量 0 在 `Schedule::capacityLimit()` 解释为 `size_t` 上限。 |
-  | 同源容量豁免 | `-unbounded-same-source`、`--unbounded-same-source`、整机 `--event-staged-unbounded-same-source` 默认关。`F54_UNBOUNDED_SAME_SOURCE` 默认 `0`，取 `1` 转发。只放宽初始同源合并。 |
+  | 容量 | `-capacity=N` 取 `1…INT64_MAX`，`partition.py`、`emit.py`、`reference.py --capacity`、`GRHSIM_EVENT_PARTITION_CAPACITY` 缺省均为 64。整机 `--max-supernode-nodes` 省略时用 64，显式值为 `1…2147483647`。根 Make 的 `xs_firrtl_grhsim` staged 路径优先用 `GRHSIM_EVENT_PARTITION_CAPACITY`，空时用 `XS_GRHSIM_MAX_SUPERNODE_NODES`（默认 35）。检查点容量 0 在 `Schedule::capacityLimit()` 解释为 `size_t` 上限。 |
+  | 同源容量豁免 | `-unbounded-same-source`、`--unbounded-same-source`、整机 `--event-staged-unbounded-same-source` 默认关。`GRHSIM_PARTITION_UNBOUNDED_SAME_SOURCE` 默认 `0`，取 `1` 转发。只放宽初始同源合并。 |
 
   `minDecodeRows=8`，恰满 8 行即够。直接解码 pass 支持 `-top=NAME`、正整数 `-threads=N`，扫描串行。选图依次取显式名称、图模式已选图、设计的全部顶层，仅有一图时回退到该图。F54 Python 在化简循环后调用一次，早于化简校验、检查点、`grhsim-guide` 和定锥。无专用 Make 变量。
 - **例子** `i:u3` 的 `eq(i,0)` 到 `eq(i,7)` 标为族 0，重复比较保留原运算。八个入族比较同属一个效果区间且族的操作数生产者都先于最早成员时，同入一个权重为 1 的解码节点。原子性检查失败时逐个按普通组合单元分图。
@@ -101,7 +101,7 @@
   | Compute 结果被相位或外部用途读取 | 按图中值顺序，将输出根值及 Event／Output 列表成员操作数并集中的 Compute 结果各登记一次为 visible。 |
 
 - **Compute 单元准备** 定锥后固定执行。按图序先从 `operationEffect == OpEffect::External` 的操作发起深度优先遍历，再补遍历其余操作。按操作数位置访问生产者，跳过无定义值，完成后追加当前操作。SSA 依赖可将较晚枚举的效果提前，其余效果保持图序。三色显式栈跳过已完成项，遇访问中的生产者报 `SSA cycle`。延迟显示只访问槽 0 的 `fire` 与槽 1 的 `callCond`。结果只保留主归属 Compute 的操作，序列化调度读回要求每单位恰有一个成员。
-- **参数** `grhsim-partition-cones -activity-driven-outputs=0/1` 默认 0。F54 Python 的 `partition.py run`、`emit.py --activity-driven-outputs` 缺省按 1 转发，显式 0 时省略 pass 参数。整机选项为 `--event-staged-activity-driven-outputs`，`F54_ACTIVITY_DRIVEN_OUTPUTS` 默认空，F54 阶段三和专用整机包装转发非空值。锥校验读取调度中的模式。粗化接收通用 `-threads`，遍历串行。
+- **参数** `grhsim-partition-cones -activity-driven-outputs=0/1` 默认 0。F54 Python 的 `partition.py run`、`emit.py --activity-driven-outputs` 缺省按 1 转发，显式 0 时省略 pass 参数。整机选项为 `--event-staged-activity-driven-outputs`，`GRHSIM_PARTITION_ACTIVITY_DRIVEN_OUTPUTS` 默认空，F54 阶段三和专用整机包装转发非空值。锥校验读取调度中的模式。粗化接收通用 `-threads`，遍历串行。
 - **例子** `v=bitAnd(a,b)`、`f=edgeDetect(v)`、`registerWritePort(f,en,v)` 写寄存器 `q` → Event 列表为 `[v,f]`，`v` 的主归属为 Compute 且是 visible，写超节点的规范门为 `[f]`。
 - **代码位置** `lib/transform/grhsim-partition/cones.cpp` · `hasFire`、`eventGate`、`isDelayedDisplay`、`walk`、`topologicalOperations`、`classifyCones`；`lib/transform/grhsim-partition/partition.cpp` · `coarsenGraph`；`lib/transform/grhsim-partition/order.cpp` · `computeOperands`、`operationOrder`、`effectTopologicalOperations`；`lib/transform/grhsim-partition/passes.cpp` · `StagePass::run`、`makePartitionPass`。
 - **相关代码** `lib/transform/grhsim-partition/checkpoint.cpp` · `publishSchedule`、`readSchedule`。
@@ -166,9 +166,9 @@
 
   | 控制 | 入口与默认 |
   | --- | --- |
-  | 模式 | `-partition-mode=MODE` 默认 `legacy`。F54 `--partition-mode`、整机 `--event-staged-partition-mode` 默认 `None`，`F54_PARTITION_MODE` 默认空，缺省省略转发。 |
-  | 画像 | `-partition-profile=PATH` 默认空，F54 `--partition-profile`、整机 `--event-staged-partition-profile` 默认 `None`，`F54_PARTITION_PROFILE` 默认空。只允许 `adjacent`、`graph`。文件为空白分隔的头 `evals N` 与 `opOrdinal nodeId executions` 行，`N>0`，序号 `opOrdinal` 按 `graph.operations()` 从 1 起，不超过图内运算总数且不得重复，`nodeId` 是 32 位无符号旧节点 ID，`0≤executions≤N`，同一 ID 的执行率须相同。 |
-  | 容量及代价 | `K` 见 P-01。`legacy` 的 `B/F/W` 默认 `4/0/1`，其余模式解析为 `8/40/1`。`-boundary-cost=N`、`-wake-cost=N` 为正整数，`-fixed-cost=N` 为非负整数，三者上限 `INT64_MAX`。`--boundary-cost` 和整机 `--event-staged-boundary-cost` 默认 `None`，`F54_BOUNDARY_COST` 默认空。`--fixed-cost` 与整机 `--event-staged-fixed-cost` 默认 0，只有非零值转发，`F54_FIXED_COST` 由香山专用及 ROB 包装读取，默认 0。无外围 `wake-cost` 入口。 |
+  | 模式 | `-partition-mode=MODE` 默认 `legacy`。F54 `--partition-mode`、整机 `--event-staged-partition-mode` 默认 `None`，`GRHSIM_PARTITION_MODE` 默认空，缺省省略转发。 |
+  | 画像 | `-partition-profile=PATH` 默认空，F54 `--partition-profile`、整机 `--event-staged-partition-profile` 默认 `None`，`GRHSIM_PARTITION_FREQUENCY_PROFILE` 默认空。只允许 `adjacent`、`graph`。文件为空白分隔的头 `evals N` 与 `opOrdinal nodeId executions` 行，`N>0`，序号 `opOrdinal` 按 `graph.operations()` 从 1 起，不超过图内运算总数且不得重复，`nodeId` 是 32 位无符号旧节点 ID，`0≤executions≤N`，同一 ID 的执行率须相同。 |
+  | 容量及代价 | `K` 见 P-01。`legacy` 的 `B/F/W` 默认 `4/0/1`，其余模式解析为 `8/40/1`。`-boundary-cost=N`、`-wake-cost=N` 为正整数，`-fixed-cost=N` 为非负整数，三者上限 `INT64_MAX`。`--boundary-cost` 和整机 `--event-staged-boundary-cost` 默认 `None`，`GRHSIM_PARTITION_BOUNDARY_COST` 默认空。`--fixed-cost` 与整机 `--event-staged-fixed-cost` 默认 0，只有非零值转发，`GRHSIM_PARTITION_FIXED_COST` 由香山专用及 ROB 包装读取，默认 0。无外围 `wake-cost` 入口。 |
 - **例子** 相邻的 `[and(a,b)] [mux(a,b,c)]` 都可见且同区间，三源互异且指纹无碰撞。`legacy` 的 `overlap=2/3`、`extra=1`、`saved=0` → `F=0` 保留两节点，`F=4` 收缩为一节点。
 - **代码位置** `lib/transform/grhsim-partition/partition.cpp` · `partitionAgenda`、`partitionGraph`、`AdjacentCost`、`adjacentCostMerge`、`validCostPair`、`profitable`、`profitableLegacyMerge`、`sourceOverlap`、`sourceWeight`、`staticFrequency`、`saturatedSources`、`localValueEdges`、`PartitionProfile::PartitionProfile`、`PartitionProfile::owner`、`PartitionProfile::frequency`、`mergeProfiles`、`profitableCostMerge`、`fitsCapacity`、`GraphCost`、`CompactPartition`、`graphCostMerge`、`CandidateGraph::CandidateGraph`、`CandidateGraph::rank`、`CandidateGraph::prepare`、`CandidateGraph::contract`、`Owners::find`、`Owners::join`、`sortUnique`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`、`StagePass::run`；`include/transform/grhsim-partition/partition.hpp` · `defaultFixedCost`、`costPartitionFixedCost`。
 
@@ -187,7 +187,7 @@
 
   克隆按生产者成员原序创建同逻辑类型结果，复制操作属性及操作／值的源位置。后续副本及接收节点原成员对原结果的引用改到已对应的副本。追加副本成员和 Compute 单运算单位，记录原件、目标和归属。
 
-- **参数** `-epsilon` 为 `[0,1]` 内有限数，默认 0，预算为 `epsilon × 复制前图内运算总数`。`epsilon=0` 跳过变换。`--duplicate-epsilon`、整机 `--event-staged-duplicate-epsilon` 缺省不传，`F54_DUPLICATE_EPSILON`（整机／ROB）缺省未设，LogPerf 显式传 0。直接 duplicate 的 `-max-members=4`、`-boundary-cost=4` 为正整数，`-fixed-cost=4`、`-wake-cost=1` 可为 0，直接 pass 这些整数参数上限为 `INT64_MAX`，均由 `grhsim-partition-duplicate` 独立解析，外部同名分图代价只传给 `grhsim-partition-merge`。`-decisions-output` 默认空，`partition.py run --duplicate-decisions` 默认关，开启时写 `duplicate-decisions.csv`。`F54_PROVENANCE` 的来源处理见开关清单。
+- **参数** `-epsilon` 为 `[0,1]` 内有限数，默认 0，预算为 `epsilon × 复制前图内运算总数`。`epsilon=0` 跳过变换。`--duplicate-epsilon`、整机 `--event-staged-duplicate-epsilon` 缺省不传，`GRHSIM_PARTITION_DUPLICATE_EPSILON`（整机／ROB）缺省未设，LogPerf 显式传 0。直接 duplicate 的 `-max-members=4`、`-boundary-cost=4` 为正整数，`-fixed-cost=4`、`-wake-cost=1` 可为 0，直接 pass 这些整数参数上限为 `INT64_MAX`，均由 `grhsim-partition-duplicate` 独立解析，外部同名分图代价只传给 `grhsim-partition-merge`。`-decisions-output` 默认空，`partition.py run --duplicate-decisions` 默认关，开启时写 `duplicate-decisions.csv`。`GRHSIM_TRACK_PROVENANCE` 的来源处理见开关清单。
 - **例子** `P:[v=and(a,b)]` 的两个合格消费者 `D1,D2` 各读一次 `v`，也各自读取 `a,b`。默认代价得收益 16、代价 1，新增工作不超预算时 → 低编号 D1 接收原 `v`，D2 得副本，清空 P。
 - **代码位置** `lib/transform/grhsim-partition/duplicate.cpp` · `cheapValue`、`cheapOperation`、`ownerOf`、`canReceive`、`estimate`、`duplicateScore`、`absorb`、`census`、`duplicateAgenda`、`DuplicateProducers`、`duplicateGraph`、`duplicateProducer`；`lib/transform/grhsim-partition/partition.cpp` · `addSource`、`sourceWeight`、`buildBoundaries`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`、`StagePass::run`；`include/transform/grhsim-partition/partition.hpp` · `DuplicateOptions`、`Schedule::capacityLimit`。
 
@@ -232,7 +232,7 @@
 
 - **做什么** 沿初始 Compute 序把兼容的同标注同门写节点合并，在对外依赖或终止任务之前发出待写节点。
 - **何时适用** 候选为 Write 节点，全部成员都是带同一个整数 `f54.state.write-group` 的写口。每组暂存一个节点，后续同门且合计写口数 `≤limit` 时并入它，沿用其编号并更新 owner。待发期限取旧期限、本节点出边目标最早位置和后续首个含 `finish`、`stop` 或 `fatal` 的系统任务的 Call 位置中最早的一项，任务名可有一个 `$` 前缀。通向同一合格标注组的状态边不计入期限。到达期限前、门或容量不兼容、待发组大小 `≥limit` 或已扫尽组内成员时发出。已有超限节点整节点保留。若发生合并，则按原写口的当前 owner 重建就地状态的去重写者列表。
-- **参数** `-capacity=N` 默认 64，入口见 P-01。此步按写口数计容量，后续三个写节点优化按成员权重计。`-unbounded-writes`、F54 `--unbounded-writes` 和整机 `--event-staged-unbounded-writes` 默认关，`F54_UNBOUNDED_WRITES` 默认 `0`，仅 `1` 时转发。开关设定 `limit=max(size_t)`，否则取 `Schedule::capacityLimit()`，读入容量 0 时也取 `max(size_t)`。order 从会话或 `f54.stage2.unbounded-writes` 读取，元数据缺省假。
+- **参数** `-capacity=N` 默认 64，入口见 P-01。此步按写口数计容量，后续三个写节点优化按成员权重计。`-unbounded-writes`、F54 `--unbounded-writes` 和整机 `--event-staged-unbounded-writes` 默认关，`GRHSIM_PARTITION_UNBOUNDED_WRITES` 默认 `0`，仅 `1` 时转发。开关设定 `limit=max(size_t)`，否则取 `Schedule::capacityLimit()`，读入容量 0 时也取 `max(size_t)`。order 从会话或 `f54.stage2.unbounded-writes` 读取，元数据缺省假。
 - **例子** `[W0,C,W1]` 的两个写节点同标注同门，C 为 W1 供数。容量至少 2 且无期限截断时 → `[C,W0+W1]`。若 W0 和 W1 之间有 `$finish`，则先发 W0，W1 另组。
 - **代码位置** `lib/transform/grhsim-partition/order.cpp` · `groupWrites`、`orderGraph`、`GroupAnnotatedWrites`、`optimizeOrderedGraph`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`、`StagePass::run`；`lib/transform/grhsim-partition/checkpoint.cpp` · `publishSchedule`、`readSchedule`；`include/transform/grhsim-partition/partition.hpp` · `Schedule::capacityLimit`。
 - **相关代码** `lib/transform/grhsim-simplify/passes.cpp` · `annotateWriteGroups`。
@@ -327,7 +327,7 @@
   | 精确续轮：状态变化或有门调用再武装 | NBA 写、Event 读状态或脉冲可观察，任一使状态变化强制续轮，否则取新增有效后向位。求值入口的收敛条件见 E-05，通知与再武装见 E-19。门控副作用调用仅在精确且脉冲不可观察时以自身后向位再武装，其余再武装只置活动位，可观察脉冲的确认轮由实际状态改动触发。传统状态通知直接置 `changed=true`。 |
 
   判断脉冲是否可观察时，从 Event 检测器值沿 Event 内非检测器的使用传播，忽略 `isEvent` 分类的非锁存写或调用的槽 0。其他操作数用途、输出和 inout 的 `out`/`oe` 均可使其可观察。FixedPoint、Output 及写入独立于 Compute 存储的 Event 发布绕过边界传播，无掩码、无表且无需 Event 重采样时走普通存储。解码族使用自己的逐结果偏移及掩码表，仅发布变化的旧、新行。单个写口的多叶变化合为一次状态通知，节点内的重复通知可按 P-18 集中发布。
-- **参数** `inlineActivityWords=8`。`grhsim-partition-shape -round-continuation=legacy/precise` 默认 `legacy`，`emit.py --round-continuation` 和整机 `--event-staged-round-continuation` 缺省省略，`F54_ROUND_CONTINUATION` 默认空。活动字寄存器选项见 P-25。
+- **参数** `inlineActivityWords=8`。`grhsim-partition-shape -round-continuation=legacy/precise` 默认 `legacy`，`emit.py --round-continuation` 和整机 `--event-staged-round-continuation` 缺省省略，`GRHSIM_EVENT_ROUND_CONTINUATION` 默认空。活动字寄存器选项见 P-25。
 - **例子** 槽 10 发布已变化的值，槽 4、20 实际读取 → 精确模式置两位，只有槽 4 原先未活动才因后向位请求续轮。若发布者锥外且 Event 必须重采样，则判变即请求续轮。
 - **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` · `activityReads`、`wordMasks`、`throughSlot`、`observesEventPulses`、`buildActivityPlan`、`appendStateWordMasks`、`ActivityPlan::stateMask`、`planStateTableChange`、`planStateActivityTable`；`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`。
 
@@ -387,7 +387,7 @@
   | 目的为 >64 位无形状 Logic 或叶宽 >64 位的通用数组写 | 用 `stateDiffers` 比较并在变化时赋值，标量的数据和掩码位偏移为 0。通用数组单叶或等叶宽广播的数据偏移为 0，其余为叶序号乘叶宽；掩码仅在单叶时用 0。无掩码标量直接赋数据，通用数组无掩码且数据存储叶宽等于目的叶宽时直接赋源叶，其余构造归一化写值。锁存写始终带掩码。 |
   | 其余一般写，或局部计划标记有形状状态的 `directArrayWrite` | 用 `next != cell` 判变。一般写先构造归一化的 `next`；单叶直写以数据或按掩码归一化的值作 `next`，此路径不受 64 位界限影响。 |
 
-- **参数** 64 位为固定判据。`-dynamic-counts` 及 `F54_DYNAMIC_COUNTS` 默认 `0`，F54 Python 默认关闭。单叶直写由 `-aggregates` 控制，直接 local pass 默认 `1`，F54 Python 和 Make 无独立转发。
+- **参数** 64 位为固定判据。`-dynamic-counts` 及 `GRHSIM_EVENT_DYNAMIC_COUNTS` 默认 `0`，F54 Python 默认关闭。单叶直写由 `-aggregates` 控制，直接 local pass 默认 `1`，F54 Python 和 Make 无独立转发。
 - **例子** 8 位边界 `r=add(x,y)` 的活动读者掩码为 `4` 且无公开观察者 → 用 `change_mask & 4` 通知并直接回写。352 位无掩码寄存器写 → `stateDiffers<352,352>(q,d,0)` 成立后才赋 `q=d`。
 - **代码位置** `lib/transform/grhsim-partition/shape.cpp` · `shape_detail::useScalarPublication`、`shape_detail::useBitRangeWrite`。
 - **相关代码** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::publish`、`Lowering::write`。
@@ -493,7 +493,7 @@
   | 待分批项数严格大于 `maxFunctionOps` | 按该上限连续装入 `*_batch_0_N` 叶，调用层按 `max(2,maxFunctionOps)` 递归分组。计数单位为 `splitBody` 收到的原子语句或调用，包装入口的初始化、返回和空指针守卫另计；状态导出叶保留 `const`。 |
   | Event／Output 已有两块或以上，或 Compute 节点已有段界 | 批处理作用域调用或既定段函数调用；至多一个 Event／Output 块时保留整个阶段作用域。 |
 
-- **参数** `grhsim-partition-shape -segment-large-supernodes`、`emit.py --segment-large-supernodes`、整机 `--event-staged-segment-large-supernodes` 和 `F54_SEGMENT_LARGE_SUPERNODES`；pass 默认 `0`，两外围入口缺省省略，Make 默认空。`grhsim-partition-shape`、`grhsim-partition-skeleton` 的 `-max-function-ops`，`emit.py --max-function-ops`，整机 `--event-staged-max-function-ops`，`F54_MAX_FUNCTION_OPS`；默认 `64`，须为正整数，整机入口上限 `2147483647`。固定求值入口的 `-max-eval-rounds=N`、`emit.py --max-eval-rounds`、整机 `--max-round`、`F54_MAX_EVAL_ROUNDS` 在 pass 和独立入口默认 256；整机通用脚本默认 100000，F54 香山、ROB、LogPerf 包装默认传 256（E-05）。直接 `-max-fixed-point-rounds=N` 默认 256（E-07）。
+- **参数** `grhsim-partition-shape -segment-large-supernodes`、`emit.py --segment-large-supernodes`、整机 `--event-staged-segment-large-supernodes` 和 `GRHSIM_PARTITION_SEGMENT_LARGE_SUPERNODES`；pass 默认 `0`，两外围入口缺省省略，Make 默认空。`grhsim-partition-shape`、`grhsim-partition-skeleton` 的 `-max-function-ops`，`emit.py --max-function-ops`，整机 `--event-staged-max-function-ops`，`GRHSIM_EMIT_MAX_FUNCTION_OPS`；默认 `64`，须为正整数，整机入口上限 `2147483647`。固定求值入口的 `-max-eval-rounds=N`、`emit.py --max-eval-rounds`、整机 `--max-round`、`GRHSIM_EVENT_MAX_EVAL_ROUNDS` 在 pass 和独立入口默认 256；整机通用脚本默认 100000，F54 香山、ROB、LogPerf 包装默认传 256（E-05）。直接 `-max-fixed-point-rounds=N` 默认 256（E-07）。
 - **例子** 开启分段且上限为 `2`，节点顺序为 `x=bitAnd(a,b)`、`v=bitXor(x,c)`、`y=bitOr(v,d)`，输入与结果均 8 位且 `y` 外发 → 第一段计算 `x,v`，第二段通过帧中的 `v` 计算 `y`，`x` 留在第一段。
 - **代码位置** `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`lowerWrites`、`segmentValues`、`SegmentLocals::finish`；`lib/transform/grhsim-partition/passes.cpp` · `StagePass::runShape`、`applyShapeOption`；`lib/transform/grhsim-partition/skeleton.cpp` · `planBodyBatches`。
 - **相关代码** `lib/transform/grhsim-emit/shape.cpp` · `renderSegmentStorage`；`lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape`；`lib/transform/grhsim-emit/skeleton.cpp` · `splitBody`。
@@ -511,7 +511,7 @@
   | 活动表 | `Skeleton.tableGroups` 每组至多 `maxTuFunctions` 张表，沿用分片的 `shardSize` 作为总项数预算，恰等于上限可入组，单表超限报错。写为 `<stem>_tablesN.cpp`，组号从 0 起。 |
   | 空列表 | 不建立组。 |
 
-- **参数** `shardSize=max(65536,maxFunctionOps*maxTuFunctions)` 个 `std::size_t` 元素，要求两参数为正且乘积可用 `size_t` 表示。`-max-function-ops` 见 P-23。`grhsim-partition-skeleton -max-tu-functions=N`、`emit.py --max-tu-functions`、整机 `--event-staged-max-tu-functions`、`F54_MAX_TU_FUNCTIONS` 默认 32，整机上限 `2147483647`，LogPerf 包装的 `LOGPERF_TU_FUNCTIONS` 默认 256。分派默认见 P-25。
+- **参数** `shardSize=max(65536,maxFunctionOps*maxTuFunctions)` 个 `std::size_t` 元素，要求两参数为正且乘积可用 `size_t` 表示。`-max-function-ops` 见 P-23。`grhsim-partition-skeleton -max-tu-functions=N`、`emit.py --max-tu-functions`、整机 `--event-staged-max-tu-functions`、`GRHSIM_EMIT_MAX_TU_FUNCTIONS` 默认 32，整机上限 `2147483647`，LogPerf 包装的 `LOGPERF_TU_FUNCTIONS` 默认 256。分派默认见 P-25。
 - **例子** 65537 项在默认预算下 → 两片分别有 65536 和 1 项，下标 65536 读取第二片首项。两片仍因项数预算分属两个翻译单元。
 - **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` · `planValueActivityTables`、`planStateActivityTable`、`activityTableShardSize`、`planActivityTable`、`planMaskRows`、`skeletonAgenda`、`planTranslationUnits`、`planFunctionGroups`、`planTableGroups`；`lib/transform/grhsim-partition/passes.cpp` · `applySkeletonOption`。
 
@@ -529,7 +529,7 @@
   | 选择内联节点 | 三种扫描均要求节点无分段端点且 `nodeDispatchStatements <= 8`，普通节点按发射语句数加局部省略项、减缓存语句计，解码族计 1。常规预筛要求各语句的 `additionalOperations` 为空。两种 `switch` 在关闭动态计数且开启预算内联时允许附加操作，正文 `code.size()` 之和至多 4096 字节且本字选中正文合计至多 98304 字节，接受后才计入预算。`straight` 始终用常规预筛，另要求含缩进、换行及局部字引用的正文至多 2048 字节。 |
   | 启用局部字形态时的通知 | 内联的同字 Compute 通知用 `activeWord`，跨字或非 Compute 通知更新成员字，关闭形态后均用成员字。后向位非零走对应 `activateBackward*`，其余置位。回退表和解码族按行通知访问成员表。动态计数开启时用计数入口。 |
 
-- **参数** skeleton 的 `-dispatch=switch/straight` 默认 `switch`，`-inline-limits=0/1` 默认 0，对应 `emit.py --dispatch`、`--inline-limits`，整机 `--event-staged-dispatch`、`--event-staged-inline-limits` 和默认空的 `F54_DISPATCH`、`F54_INLINE_LIMITS`。shape、skeleton 的 `-activity-word-registers=0/1` 默认 0，`emit.py --activity-word-registers`、整机 `--event-staged-activity-word-registers` 缺省省略，`F54_ACTIVITY_WORD_REGISTERS` 默认空，骨架核对与形态一致。shape、skeleton、emit 的 `-dynamic-counts=0/1` 三处同值且默认 0，对应 `emit.py --dynamic-counts`、整机 `--event-staged-dynamic-counts`、`F54_DYNAMIC_COUNTS`；设为 1 时关闭局部字和两种 switch 的预算内联，并保留性能计数。shape、skeleton 的 `-elide-perf-counters=0/1` 默认 0，`emit.py --elide-perf-counters`、整机 `--event-staged-elide-perf-counters` 缺省省略，`F54_ELIDE_PERF_COUNTERS` 默认空，动态计数优先（E-09、E-18）。
+- **参数** skeleton 的 `-dispatch=switch/straight` 默认 `switch`，`-inline-limits=0/1` 默认 0，对应 `emit.py --dispatch`、`--inline-limits`，整机 `--event-staged-dispatch`、`--event-staged-inline-limits` 和默认空的 `GRHSIM_PARTITION_DISPATCH`、`GRHSIM_PARTITION_INLINE_LIMITS`。shape、skeleton 的 `-activity-word-registers=0/1` 默认 0，`emit.py --activity-word-registers`、整机 `--event-staged-activity-word-registers` 缺省省略，`GRHSIM_PARTITION_ACTIVITY_WORD_REGISTERS` 默认空，骨架核对与形态一致。shape、skeleton、emit 的 `-dynamic-counts=0/1` 三处同值且默认 0，对应 `emit.py --dynamic-counts`、整机 `--event-staged-dynamic-counts`、`GRHSIM_EVENT_DYNAMIC_COUNTS`；设为 1 时关闭局部字和两种 switch 的预算内联，并保留性能计数。shape、skeleton 的 `-elide-perf-counters=0/1` 默认 0，`emit.py --elide-perf-counters`、整机 `--event-staged-elide-perf-counters` 缺省省略，`GRHSIM_EVENT_ELIDE_PERF_COUNTERS` 默认空，动态计数优先（E-09、E-18）。
 - **例子** 槽 0 无门、槽 1 和 2 共用门 `f` → 资格掩码为 `1 OR (f ? 6 : 0)`。三槽均已活动且 `f` 为假时，各种扫描都只执行并清除槽 0。
 - **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` · `planComputeWord`、`straightGroupEnd`、`planStraightBit`、`planStraightGroup`、`isSmallComputeNode`、`InlineBudget::fits`、`fitsStraightInline`、`planLocalComputeBody`；`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`。
 - **相关代码** `lib/transform/grhsim-emit/shape.cpp` · `gate`；`lib/transform/grhsim-emit/skeleton.cpp` · `addLegacyComputeWord`、`addSwitchComputeWord`、`addStraightComputeWord`、`ActivityPlan::markComputeActive`。
@@ -542,7 +542,7 @@
 
 `optimizeOrderedGraph` 统计受读先于写约束的写节点及状态唤醒边。`StagePass::run` 固定打印 `moved_write_nodes=0`，现有定序路线也未递增 `PartitionImprovement::mergedCombinational`。实现见 `lib/transform/grhsim-partition/partition.cpp` 的 `collectStats`、同目录 `passes.cpp` 的 `writeStats` 与 `StagePass::run`、`order.cpp` 的 `optimizeOrderedGraph`。
 
-- **参数** `grhsim-stats -part=partition -model-output=PATH` 默认空，`run_partition` 将输出目录内的临时 `model.json` 在成功后移到指定目录。该统计分支的 `-cross-node-values` 默认关，`run_partition(cross_node_values=…)` 开启后额外计至少有一个跨节点读者的已发布值。完整 F54 流程以环境 `WOLVRIX_F54_CROSS_NODE_VALUES` 恰为 `1` 开启，LogPerf staged 包装显式传 1。
+- **参数** `grhsim-stats -part=partition -model-output=PATH` 默认空，`run_partition` 将输出目录内的临时 `model.json` 在成功后移到指定目录。该统计分支的 `-cross-node-values` 默认关，`run_partition(cross_node_values=…)` 开启后额外计至少有一个跨节点读者的已发布值。完整 F54 流程以环境 `WOLVRIX_GRHSIM_CROSS_NODE_VALUES` 恰为 `1` 开启，LogPerf staged 包装显式传 1。
 
 ## 调度在 pass 之间的保存
 
@@ -550,24 +550,25 @@
 
 `publishSchedule` 将容量、锥、单操作单位、节点成员和门、Compute 顺序、状态读写者、NBA、边界、副本、复制预算和可选复制统计、解码族编码为版本 1 的 `f54.stage2.schedule`。操作和值用从 1 起的图内序列化编号，节点从 0 起，`-1` 表示无节点。活动驱动输出和无上限写仅在为真时记录；分图模式、同源无上限和三项分图代价不序列化。verify 成功且有输出路径时才写阶段边界 JSON，内存路径先发布调度元数据。相关实现见 `lib/transform/grhsim-partition/checkpoint.cpp` 的 `publishSchedule`、`readSchedule`、`Reader`、`LocalIds`，`lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::run`、`StagePass::selectGraph`，以及 `include/transform/grhsim-partition/partition.hpp` 的 `Schedule`、`SessionSchedule::matches`、`scheduleSessionKey`。
 
-- **参数** verify 的 `-checkpoint=PATH` 默认空，`run_partition(checkpoint=…)` 缺省写 `stage2.json`。`emit.py run --no-checkpoints` 或独立阶段三 Make 的 `F54_STAGE3_CHECKPOINTS=0` 可关闭，Make 默认 1。整机的 `--[no-]store-grh-checkpoints` 缺省写，F54 香山、ROB、LogPerf 专用包装显式关闭。
+- **参数** verify 的 `-checkpoint=PATH` 默认空，`run_partition(checkpoint=…)` 缺省写 `stage2.json`。`emit.py run --no-checkpoints` 或独立阶段三 Make 的 `GRHSIM_PIPELINE_STORE_CHECKPOINTS=0` 可关闭，Make 默认 1。整机的 `--[no-]store-grh-checkpoints` 缺省写，F54 香山、ROB、LogPerf 专用包装显式关闭。
 
 ## 开关清单
 
-规则内的「参数」列出选择形态或算法的开关。本节列出多个步骤共用的执行入口。分图 pass 开关由 `makePartitionPass` 解析。`grhsim-stats -part=partition` 由 `makePass` 转发至 `makePartitionStatsPass`。外围入口见 `scripts/f54/partition.py` 的 `main`、`partition_arguments`、`run_partition`，`scripts/f54/emit.py` 的 `main`、`add_partition_options`、`generate_staged`，`scripts/f54/reference.py` 的 `main`，`scripts/wolvrix_xs_grhsim.py` 的 `parse_args`、`run_event_staged`，以及 `scripts/f54/{simplify,partition,emit,xiangshan,rob-models,logperf}.mk` 和根 `Makefile`。
+规则内的「参数」列出选择形态或算法的开关。本节列出多个步骤共用的执行入口。分图 pass 开关由 `makePartitionPass` 解析。`grhsim-stats -part=partition` 由 `makePass` 转发至 `makePartitionStatsPass`。外围入口见 `scripts/grhsim/partition.py` 的 `main`、`partition_arguments`、`run_partition`，`scripts/grhsim/emit.py` 的 `main`、`add_partition_options`、`generate_staged`，`scripts/grhsim/reference.py` 的 `main`，`scripts/wolvrix_xs_grhsim.py` 的 `parse_args`、`run_event_staged`，以及 `scripts/grhsim/{simplify,partition,emit,xiangshan,rob-models,logperf}.mk` 和根 `Makefile`。
 
 | 参数 | 入口、默认及效果 |
 | --- | --- |
-| `-top=NAME` | `partition.py`、`emit.py run --top`，整机 `top` 位置参数，`F54_TOP`。独立 Make 默认空，F54 Python 省略时从会话推导，整机显式传顶层。 |
-| `-threads=N` | `partition.py`、`emit.py`、`reference.py --threads`，整机 `--flatten-threads`，`F54_THREADS`、`XS_FIRRTL_FLATTEN_THREADS`。pass 默认 1，F54 脚本和 `F54_THREADS` 默认 4，整机省略或为 0 时用 4。用于并行准备、规划及校验，`parallelFor` 取 `min(N,任务数)`，粗化和结构统计串行。 |
-| `-in-memory` | `run_partition(in_memory=…)`。直接 pass 默认关，脚本默认开，`scripts/f54/medium.py` 单重放阶段二时显式传假。 |
+| `-top=NAME` | `partition.py`、`emit.py run --top`，整机 `top` 位置参数，`GRHSIM_PIPELINE_TOP`。独立 Make 默认空，F54 Python 省略时从会话推导，整机显式传顶层。 |
+| `-threads=N` | `partition.py`、`emit.py`、`reference.py --threads`，整机 `--flatten-threads`，`GRHSIM_PIPELINE_THREADS`、`XS_FIRRTL_FLATTEN_THREADS`。pass 默认 1，F54 脚本和 `GRHSIM_PIPELINE_THREADS` 默认 4，整机省略或为 0 时用 4。用于并行准备、规划及校验，`parallelFor` 取 `min(N,任务数)`，粗化和结构统计串行。 |
+| `-in-memory` | `run_partition(in_memory=…)`。直接 pass 默认关，脚本默认开，`scripts/grhsim/medium.py` 单重放阶段二时显式传假。 |
 | `event-staged` | 整机 `--simulation-model=event-staged`、`XS_FIRRTL_SIMULATION_MODEL`。整机脚本显式配置，根 Make 的 `xs_firrtl_grhsim` 默认 `event`。 |
-| `from-stage2` | `emit.py run --from-stage2`、`F54_STAGE3_FROM_STAGE2` 默认关，开启从已有阶段二检查点进入阶段三。 |
-| 输入 | `partition.py run --input`、`emit.py run --input` 必填，对应 `F54_INPUT`。独立阶段二读阶段一检查点。整机默认前端导入，`--resume-from-flat-grh` 改为读已有扁平 GRH，两路都经过阶段一、二。 |
-| 输出 | `partition.py run --output`、`emit.py run --output` 必填。Make 的 `F54_STAGE2_OUTPUT` 默认 `$(F54_R02_WORK)/stage2`，`F54_STAGE3_OUTPUT` 默认 `$(F54_R03_WORK)/design`；完整驱动在外层输出目录下用 `stage2/`。阶段二写 `timing.json`、`model.json` 及启用的检查点和复制决定表。 |
-| `F54_R02_WORK` | 默认 `$(REPO_ROOT)/ptmp/firrtl-ingest/F54/rounds/R02`，设置独立阶段二输出根及暂存路径。 |
+| `from-stage2` | `emit.py run --from-stage2`、`GRHSIM_EMIT_FROM_PARTITION` 默认关，开启从已有阶段二检查点进入阶段三。 |
+| 输入 | `partition.py run --input`、`emit.py run --input` 必填，对应 `GRHSIM_PIPELINE_INPUT`。独立阶段二读阶段一检查点。整机默认前端导入，`--resume-from-flat-grh` 改为读已有扁平 GRH，两路都经过阶段一、二。 |
+| 输出 | `partition.py run --output`、`emit.py run --output` 必填。Make 的 `GRHSIM_PARTITION_OUTPUT` 默认 `$(GRHSIM_PARTITION_WORK)/stage2`，`GRHSIM_EMIT_OUTPUT` 默认 `$(GRHSIM_EMIT_WORK)/design`；完整驱动在外层输出目录下用 `stage2/`。阶段二写 `timing.json`、`model.json` 及启用的检查点和复制决定表。 |
+| `GRHSIM_PARTITION_WORK` | 默认 `$(REPO_ROOT)/ptmp/firrtl-ingest/F54/rounds/R02`，设置独立阶段二输出根及暂存路径。 |
+| `--oracle` | `partition.py suite` 必填，指定执行调度检查点验证的参考程序。 |
 | `checkpoint-dir` | 整机 `--checkpoint-dir` 缺省为最终 GRH 的父目录下 `event-staged/`，设置检查点、统计及计时的上级目录。 |
-| `F54_PROVENANCE` | 环境值为 `1` 时启用 FIRRTL 来源，未设则关。LogPerf 包装的 `LOGPERF_PROVENANCE` 默认传 1。完整流程收集阶段二各 pass 的来源覆盖，复制克隆保留来源，实现见 `lib/core/wolvrix.cpp` 的 `detail::firrtlProvenanceEnabled`。 |
+| `GRHSIM_TRACK_PROVENANCE` | 环境值为 `1` 时启用 FIRRTL 来源，未设则关。LogPerf 包装的 `LOGPERF_PROVENANCE` 默认传 1。完整流程收集阶段二各 pass 的来源覆盖，复制克隆保留来源，实现见 `lib/core/wolvrix.cpp` 的 `detail::firrtlProvenanceEnabled`。 |
 
 ## 校验清单
 

@@ -10,9 +10,9 @@
 #include "transform/demo_stats.hpp"
 #include "transform/event_exemption.hpp"
 #include "transform/hier_flatten.hpp"
-#include "transform/grhsim-stage1/stage1.hpp"
-#include "transform/grhsim-stage2/stage2.hpp"
-#include "transform/grhsim-stage3/stage3.hpp"
+#include "transform/grhsim-simplify/simplify.hpp"
+#include "transform/grhsim-partition/partition.hpp"
+#include "transform/grhsim-emit/emit.hpp"
 #include "transform/grhsim/grh-to-grhsim.hpp"
 #include "transform/expr_opt.hpp"
 #include "transform/used_bits.hpp"
@@ -73,30 +73,30 @@ namespace wolvrix::lib::transform
             "pattern-detect",
             "common-expr",
             "grh-to-grhsim",
-            "grhsim-stage1-project-two-state",
-            "grhsim-stage1-import",
-            "grhsim-stage1-normalize",
-            "grhsim-stage1-activity",
-            "grhsim-stage1-eliminate",
-            "grhsim-stage1-share",
-            "grhsim-stage1-cheapen",
-            "grhsim-stage1-state",
-            "grhsim-stage1-decode",
-            "grhsim-stage1-verify",
-            "grhsim-stage1-model",
-            "grhsim-stage2-cones",
-            "grhsim-stage2-coarsen",
-            "grhsim-stage2-partition",
-            "grhsim-stage2-duplicate",
-            "grhsim-stage2-order",
-            "grhsim-stage2-verify",
-            "grhsim-stage2-model",
-            "grhsim-stage3-local",
-            "grhsim-stage3-shape",
-            "grhsim-stage3-verify",
-            "grhsim-stage3-model",
-            "grhsim-stage3-skeleton",
-            "grhsim-stage3-emit",
+            "grhsim-simplify-project-two-state",
+            "grhsim-simplify-import",
+            "grhsim-simplify-normalize",
+            "grhsim-simplify-activity",
+            "grhsim-simplify-eliminate",
+            "grhsim-simplify-share",
+            "grhsim-simplify-cheapen",
+            "grhsim-simplify-state",
+            "grhsim-simplify-decode",
+            "grhsim-simplify-verify",
+            "grhsim-simplify-model",
+            "grhsim-partition-cones",
+            "grhsim-partition-coarsen",
+            "grhsim-partition-partition",
+            "grhsim-partition-duplicate",
+            "grhsim-partition-order",
+            "grhsim-partition-verify",
+            "grhsim-partition-model",
+            "grhsim-emit-local",
+            "grhsim-emit-shape",
+            "grhsim-emit-verify",
+            "grhsim-emit-model",
+            "grhsim-emit-skeleton",
+            "grhsim-emit-emit",
             "event-exemption",
             "split-event-output",
             "activity-partition",
@@ -126,12 +126,12 @@ namespace wolvrix::lib::transform
                                    std::string &error)
     {
         std::string normalized = normalizePassName(name);
-        if (normalized.starts_with("grhsim-stage1-"))
-            return stage1::makeStage1Pass(normalized, args, error);
-        if (normalized.starts_with("grhsim-stage2-"))
-            return stage2::makeStage2Pass(normalized, args, error);
-        if (normalized.starts_with("grhsim-stage3-"))
-            return stage3::makeStage3Pass(normalized, args, error);
+        if (normalized.starts_with("grhsim-simplify-"))
+            return simplify::makeSimplifyPass(normalized, args, error);
+        if (normalized.starts_with("grhsim-partition-"))
+            return partition::makePartitionPass(normalized, args, error);
+        if (normalized.starts_with("grhsim-emit-"))
+            return emit::makeEmitPass(normalized, args, error);
         const bool eventFreeActivity = normalized == "event-free-activity-partition";
         const bool activity = normalized == "activity-partition" || eventFreeActivity;
         if (normalized == "split-event-output" || activity ||

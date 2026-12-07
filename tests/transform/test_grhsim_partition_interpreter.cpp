@@ -1,0 +1,827 @@
+#include "core/load.hpp"
+
+#include "grhsim_partition_interpreter.hpp"
+
+#include <functional>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+
+namespace {
+
+using namespace wolvrix::lib::core;
+using grhsim_test::Observation;
+using grhsim_test::Oracle;
+using grhsim_test::ScheduleInterpreter;
+namespace grh = wolvrix::lib::dialect::grh;
+namespace staged = wolvrix::lib::transform::partition;
+namespace simplify = wolvrix::lib::transform::simplify;
+using Inputs = std::map<std::string, uint64_t>;
+
+void require(bool passed, std::string message) {
+    if (!passed) throw std::runtime_error(std::move(message));
+}
+
+LogicalType logic(int32_t width = 1, std::vector<int64_t> shape = {}) {
+    return {ValueType::Logic, width, false, LogicDomain::FourState, std::move(shape)};
+}
+
+ValueId input(Graph& graph, std::string_view name, int32_t width = 1) {
+    const auto id = graph.createValue(graph.internSymbol(name), logic(width));
+    graph.bindInputPort(name, id);
+    return id;
+}
+
+OperationId op(Graph& graph, OperationKind kind, std::string_view name,
+               std::initializer_list<ValueId> args = {}, std::initializer_list<ValueId> results = {}) {
+    const auto id = graph.createOperation(kind, graph.internSymbol(name));
+    for (const auto value : args) graph.addOperand(id, value);
+    for (const auto value : results) graph.addResult(id, value);
+    return id;
+}
+
+ValueId constant(Graph& graph, std::string_view name, int32_t width, std::string literal) {
+    const auto value = graph.createTemporaryValue(logic(width));
+    graph.setAttr(op(graph, grh::op::constant, name, {}, {value}), "constValue", std::move(literal));
+    return value;
+}
+
+void state(Graph& graph, std::string_view name, const LogicalType& type, std::string initial, bool latch = false) {
+    const auto id = op(graph, latch ? grh::op::latch : grh::op::registerDecl, name);
+    grh::setStateLogicalType(graph, id, type);
+    grh::setStateInitSpec(graph, id, {{grh::InitKind::Constant, std::move(initial)}});
+}
+
+ValueId read(Graph& graph, std::string_view name, const LogicalType& type,
+             bool latch = false, std::initializer_list<ValueId> indices = {}) {
+    const auto result = graph.createTemporaryValue(type);
+    const auto kind = latch ? grh::op::latchReadPort : indices.size() ? grh::op::registerReadArrayPort : grh::op::registerReadPort;
+    const auto reader = op(graph, kind, std::string(name) + "_read", indices, {result});
+    graph.setAttr(reader, latch ? "latchSymbol" : "regSymbol", std::string(name));
+    return result;
+}
+
+OperationId write(Graph& graph, std::string_view name, std::string_view target, int64_t priority,
+                  std::initializer_list<ValueId> args, OperationKind kind = grh::op::registerWritePort,
+                  std::vector<std::string> edges = {"posedge"}) {
+    const auto writer = op(graph, kind, name, args);
+    const bool latch = kind == grh::op::latchWritePort;
+    graph.setAttr(writer, latch ? "latchSymbol" : "regSymbol", std::string(target));
+    graph.setAttr(writer, "writerOrder", priority);
+    if (!latch) graph.setAttr(writer, "eventEdge", std::move(edges));
+    return writer;
+}
+
+void stageOne(Graph& graph) {
+    simplify::importGraph(graph, 1);
+    simplify::normalizeGraph(graph, 1);
+    simplify::annotateActivity(graph, 1);
+    simplify::eliminateDeadCode(graph, 1);
+    const auto diagnostics = simplify::verifyGraph(graph, 1);
+    require(diagnostics.empty(), diagnostics.empty() ? "" : diagnostics.front());
+}
+
+void finish(Graph& graph, staged::Schedule& schedule) {
+    staged::orderGraph(graph, schedule, 1);
+    staged::buildBoundaries(graph, schedule, 1);
+    const auto diagnostics = staged::verifySchedule(graph, schedule, 1);
+    require(diagnostics.empty(), diagnostics.empty() ? "" : diagnostics.front());
+}
+
+staged::Schedule stageTwo(Graph& graph, std::size_t capacity = staged::defaultCapacity,
+                          staged::PartitionImprovement* improvement = nullptr,
+                          double duplicateEpsilon = staged::defaultDuplicateEpsilon,
+                          std::ostream* duplicateDecisions = nullptr,
+                          std::function<void(staged::Schedule&)> adjustPartition = {},
+                          std::size_t duplicateWakeCost = staged::defaultWakeCost) {
+    staged::Schedule schedule;
+    schedule.capacity = capacity;
+    schedule.cones = staged::classifyCones(graph, 1);
+    staged::coarsenGraph(graph, schedule, 1);
+    staged::partitionGraph(graph, schedule, 1);
+    if (adjustPartition)
+        adjustPartition(schedule);
+    staged::duplicateGraph(graph, schedule,
+                           {.epsilon = duplicateEpsilon, .maxMembers = capacity,
+                            .wakeCost = duplicateWakeCost}, 1, duplicateDecisions);
+    finish(graph, schedule);
+    const auto stats = staged::optimizeOrderedGraph(graph, schedule, 4);
+    if (improvement) *improvement = stats;
+    const auto diagnostics = staged::verifySchedule(graph, schedule, 4);
+    require(diagnostics.empty(), diagnostics.empty() ? "" : diagnostics.front());
+    return schedule;
+}
+
+std::vector<std::string> probes(const Graph& graph);
+Observation compare(Oracle& reference, ScheduleInterpreter& candidate, const Inputs& inputs, std::string context);
+
+struct DuplicateFixtureOperations {
+    OperationId producer;
+    OperationId firstConsumer;
+    OperationId secondConsumer;
+};
+
+DuplicateFixtureOperations makeDuplicateFixture(Design& design, Graph& graph, bool fillSecondConsumer)
+{
+    design.markAsTop("top");
+    const auto clk = input(graph, "clk");
+    const auto enable = input(graph, "enable");
+    const auto sharedInput = input(graph, "shared_input");
+    const auto producerRight = input(graph, "producer_right");
+    const auto secondExtra = input(graph, "second_extra");
+    state(graph, "first_state", logic(), "1'b0");
+    state(graph, "second_state", logic(), "1'b0");
+
+    const auto producer = op(graph, grh::op::bitXor, "shared_producer", {sharedInput, producerRight},
+                             {graph.createTemporaryValue(logic())});
+    const auto produced = graph.opResults(producer).front();
+    const auto first = graph.createTemporaryValue(logic());
+    const auto firstConsumer = op(graph, grh::op::mux, "first_consumer",
+                                  {sharedInput, produced, producerRight}, {first});
+    const auto second = graph.createTemporaryValue(logic());
+    const auto secondConsumer = op(graph, grh::op::bitXor, "second_consumer",
+                                   {produced, secondExtra}, {second});
+    auto secondData = second;
+    if (fillSecondConsumer) {
+        secondData = graph.createTemporaryValue(logic());
+        op(graph, grh::op::bitNot, "second_consumer_tail", {second}, {secondData});
+    }
+    write(graph, "first_write", "first_state", 0, {enable, first, clk});
+    write(graph, "second_write", "second_state", 0, {enable, secondData, clk});
+    stageOne(graph);
+    return {producer, firstConsumer, secondConsumer};
+}
+
+void makeDuplicatePartition(Graph& graph, staged::Schedule& schedule, bool capacityLimited)
+{
+    const auto producer = graph.findOperation("shared_producer");
+    const auto first = graph.findOperation("first_consumer");
+    const auto second = graph.findOperation("second_consumer");
+    const auto firstWriter = graph.findOperation("first_write");
+    const auto secondWriter = graph.findOperation("second_write");
+    const auto tail = capacityLimited ? graph.findOperation("second_consumer_tail") : OperationId{};
+    schedule.nodes.clear();
+    schedule.nodes.push_back({staged::NodeKind::Combinational, {}, {producer}});
+    schedule.nodes.push_back({staged::NodeKind::Write, staged::eventGate(graph, firstWriter), {first, firstWriter}});
+    if (capacityLimited)
+        schedule.nodes.push_back({staged::NodeKind::Write, staged::eventGate(graph, secondWriter), {second, tail, secondWriter}});
+    else
+        schedule.nodes.push_back({staged::NodeKind::Write, staged::eventGate(graph, secondWriter), {second, secondWriter}});
+
+    const std::unordered_set<OperationId, OperationIdHash> assigned{producer, first, second, tail, firstWriter, secondWriter};
+    for (const auto operation : schedule.units) {
+        if (assigned.contains(operation))
+            continue;
+        const auto kind = graph.opKind(operation);
+        if (staged::isWrite(kind))
+            schedule.nodes.push_back({staged::NodeKind::Write, staged::eventGate(graph, operation), {operation}});
+        else if (staged::isCall(kind))
+            schedule.nodes.push_back({staged::NodeKind::Call, staged::eventGate(graph, operation), {operation}});
+        else
+            schedule.nodes.push_back({staged::NodeKind::Combinational, {}, {operation}});
+    }
+}
+
+void testStageTwoDuplicateConsumers()
+{
+    Design referenceDesign;
+    auto& referenceGraph = referenceDesign.createGraph("top");
+    makeDuplicateFixture(referenceDesign, referenceGraph, false);
+    auto candidateDesign = referenceDesign.clone();
+    auto& candidateGraph = *candidateDesign.findGraph("top");
+    std::ostringstream decisions;
+    const auto schedule = stageTwo(candidateGraph, 4, nullptr, 1.0, &decisions,
+        [&](staged::Schedule& partition) { makeDuplicatePartition(candidateGraph, partition, false); });
+    const auto duplicateStats = schedule.duplicateMetrics ?
+        " before_nodes=" + std::to_string(schedule.duplicateMetrics->before.nodes) +
+        " before_edges=" + std::to_string(schedule.duplicateMetrics->before.edges) +
+        " published=" + std::to_string(schedule.duplicateMetrics->before.publishedValues) +
+        " c_op=" + std::to_string(schedule.duplicateMetrics->before.cOp) +
+        " absorbed=" + std::to_string(schedule.duplicateMetrics->absorbedConsumers) +
+        " removed=" + std::to_string(schedule.duplicateMetrics->removedNodes) : " no metrics";
+    std::string duplicateDetail;
+    for (const auto& copy : schedule.copies)
+        duplicateDetail += " copy=" + candidateGraph.operationDisplayName(copy.original) + "->" +
+                           candidateGraph.operationDisplayName(copy.copy);
+    for (staged::NodeId node = 0; node < schedule.nodes.size(); ++node) {
+        duplicateDetail += " node" + std::to_string(node) + "=";
+        for (const auto member : schedule.nodes[node].members)
+            duplicateDetail += candidateGraph.operationDisplayName(member) + "/";
+    }
+    require(schedule.duplicateMetrics && schedule.duplicateMetrics->removedNodes == 1 &&
+            schedule.duplicateMetrics->absorbedConsumers == 2 && !schedule.copies.empty(),
+            "shared producer was not removed after both consumers absorbed it:" + duplicateStats +
+            " copies=" + std::to_string(schedule.copies.size()) + duplicateDetail + " decisions=" + decisions.str());
+    const auto log = decisions.str();
+    std::istringstream rows(log);
+    std::string line;
+    std::getline(rows, line);
+    require(line == "producer_members,removed,destination_members,new_wake_sources,copied_members",
+            "duplicate decision log header is missing");
+    std::size_t includedWake = 0;
+    std::size_t additionalWake = 0;
+    unsigned destinations = 0;
+    while (std::getline(rows, line)) {
+        std::istringstream fields(line);
+        std::string producerMembers, removed, destinationMembers, wakes, copiedMembers;
+        std::getline(fields, producerMembers, ',');
+        std::getline(fields, removed, ',');
+        std::getline(fields, destinationMembers, ',');
+        std::getline(fields, wakes, ',');
+        std::getline(fields, copiedMembers, ',');
+        const auto value = static_cast<std::size_t>(std::stoull(wakes));
+        includedWake += value == 0;
+        additionalWake += value > 0;
+        ++destinations;
+    }
+    require(destinations == 2 && includedWake == 1 && additionalWake == 1,
+            "duplicate fixture must cover included and additional wake-source estimates");
+
+    Oracle oracle(referenceGraph, probes(referenceGraph), nullptr, true, &referenceDesign);
+    ScheduleInterpreter interpreter(candidateDesign, candidateGraph, schedule, probes(candidateGraph));
+    for (uint64_t index = 0; index < 24; ++index)
+        compare(oracle, interpreter,
+                {{"clk", index % 2}, {"enable", (index / 3) % 2},
+                 {"shared_input", (index / 5) % 2},
+                 {"producer_right", (index / 7) % 2},
+                 {"second_extra", (index / 11) % 2}},
+                "fully absorbed duplicate eval " + std::to_string(index));
+}
+
+void testStageTwoDuplicateCapacity()
+{
+    Design referenceDesign;
+    auto& referenceGraph = referenceDesign.createGraph("top");
+    const auto operations = makeDuplicateFixture(referenceDesign, referenceGraph, true);
+    auto candidateDesign = referenceDesign.clone();
+    auto& candidateGraph = *candidateDesign.findGraph("top");
+    std::ostringstream decisions;
+    const auto schedule = stageTwo(candidateGraph, 3, nullptr, 1.0, &decisions,
+        [&](staged::Schedule& partition) { makeDuplicatePartition(candidateGraph, partition, true); });
+    const auto capacityStats = schedule.duplicateMetrics ?
+        " nodes=" + std::to_string(schedule.duplicateMetrics->before.nodes) +
+        " absorbed=" + std::to_string(schedule.duplicateMetrics->absorbedConsumers) +
+        " removed=" + std::to_string(schedule.duplicateMetrics->removedNodes) : " no metrics";
+    require(schedule.duplicateMetrics && schedule.duplicateMetrics->removedNodes == 0 &&
+            schedule.duplicateMetrics->absorbedConsumers == 1 && schedule.copies.size() == 1,
+            "capacity-limited consumer should retain the producer while another absorbs a copy:" +
+            capacityStats + " copies=" + std::to_string(schedule.copies.size()) + " decisions=" + decisions.str());
+    const auto owner = [&](OperationId operation) {
+        for (staged::NodeId node = 0; node < schedule.nodes.size(); ++node)
+            if (std::ranges::find(schedule.nodes[node].members, operation) != schedule.nodes[node].members.end())
+                return node;
+        return staged::noNode;
+    };
+    const auto producer = candidateGraph.findOperation("shared_producer");
+    const auto firstConsumer = candidateGraph.findOperation("first_consumer");
+    const auto secondConsumer = candidateGraph.findOperation("second_consumer");
+    require(owner(producer) != staged::noNode && owner(producer) != owner(firstConsumer) &&
+            owner(producer) != owner(secondConsumer),
+            "capacity-limited producer must remain at its original node");
+    require(std::ranges::any_of(schedule.copies, [&](const auto& copy) {
+        return copy.original == producer &&
+               std::ranges::find(candidateGraph.opOperands(firstConsumer),
+                                 candidateGraph.opResults(copy.copy).front()) !=
+                   candidateGraph.opOperands(firstConsumer).end();
+    }), "eligible consumer did not receive the producer copy");
+
+    Oracle oracle(referenceGraph, probes(referenceGraph), nullptr, true, &referenceDesign);
+    ScheduleInterpreter interpreter(candidateDesign, candidateGraph, schedule, probes(candidateGraph));
+    for (uint64_t index = 0; index < 24; ++index)
+        compare(oracle, interpreter,
+                {{"clk", index % 2}, {"enable", (index / 3) % 2},
+                 {"shared_input", (index / 5) % 2},
+                 {"producer_right", (index / 7) % 2},
+                 {"second_extra", (index / 11) % 2}},
+                "capacity-limited duplicate eval " + std::to_string(index));
+}
+
+std::vector<std::string> probes(const Graph& graph) {
+    std::vector<std::string> names;
+    for (const auto id : graph.operations()) {
+        if (graph.opKind(id) == grh::op::registerDecl || graph.opKind(id) == grh::op::latch)
+            names.emplace_back(graph.getOperation(id).symbolText());
+    }
+    return names;
+}
+
+std::string mismatch(const auto& expected, const auto& actual) {
+    for (const auto& [name, value] : expected) {
+        const auto found = actual.find(name);
+        if (found == actual.end()) return " missing " + name;
+        if (found->second != value) return " " + name + " expected " + value + ", got " + found->second;
+    }
+    return actual.size() != expected.size() ? " extra observation" : "";
+}
+
+Observation compare(Oracle& reference, ScheduleInterpreter& candidate, const Inputs& inputs, std::string context) {
+    const auto expected = reference.eval(inputs);
+    const auto actual = candidate.eval(inputs);
+    require(expected.outputs == actual.outputs, context + " outputs" + mismatch(expected.outputs, actual.outputs));
+    require(expected.states == actual.states, context + " states" + mismatch(expected.states, actual.states));
+    if (expected.effects != actual.effects) {
+        std::string detail;
+        for (const auto& effect : expected.effects) detail += " expected(" + effect + ")";
+        for (const auto& effect : actual.effects) detail += " actual(" + effect + ")";
+        throw std::runtime_error(context + " effects" + detail);
+    }
+    const auto changes = [](auto rounds) {
+        rounds.erase(std::unique(rounds.begin(), rounds.end()), rounds.end());
+        return rounds;
+    };
+    require(changes(expected.rounds) == changes(actual.rounds), context + " round-end state changes differ");
+    return actual;
+}
+
+void addCalls(Graph& graph, ValueId clk, ValueId en, ValueId data, ValueId display) {
+    const auto foreign = op(graph, grh::op::dpicImport, "foreign");
+    graph.setAttr(foreign, "argsName", std::vector<std::string>{"data"});
+    graph.setAttr(foreign, "argsDirection", std::vector<std::string>{"input"});
+    graph.setAttr(foreign, "argsWidth", std::vector<int64_t>{8});
+    graph.setAttr(foreign, "argsSigned", std::vector<bool>{false});
+    graph.setAttr(foreign, "hasReturn", true);
+    graph.setAttr(foreign, "returnWidth", int64_t{8});
+    const auto plain = op(graph, grh::op::dpicImport, "foreign_void");
+    graph.setAttr(plain, "argsName", std::vector<std::string>{"data"});
+    graph.setAttr(plain, "argsDirection", std::vector<std::string>{"input"});
+    graph.setAttr(plain, "argsWidth", std::vector<int64_t>{8});
+    graph.setAttr(plain, "argsSigned", std::vector<bool>{false});
+    graph.setAttr(plain, "hasReturn", false);
+
+    const auto event = op(graph, grh::op::systemTask, "event_display", {en, data, clk});
+    graph.setAttr(event, "name", std::string("display"));
+    graph.setAttr(event, "eventEdge", std::vector<std::string>{"posedge"});
+    const auto task = op(graph, grh::op::systemTask, "comb_display", {en, data});
+    graph.setAttr(task, "name", std::string("display"));
+    const auto strobe = op(graph, grh::op::systemTask, "delayed_display", {en, display, clk});
+    graph.setAttr(strobe, "name", std::string("strobe"));
+    graph.setAttr(strobe, "eventEdge", std::vector<std::string>{"posedge"});
+    const auto result = graph.createTemporaryValue(logic(8));
+    const auto dpi = op(graph, grh::op::dpicCall, "event_dpi", {en, data, clk}, {result});
+    graph.setAttr(dpi, "targetImportSymbol", std::string("foreign"));
+    graph.setAttr(dpi, "eventEdge", std::vector<std::string>{"posedge"});
+    graph.bindOutputPort("held", result);
+    const auto voidDpi = op(graph, grh::op::dpicCall, "comb_dpi", {en, data});
+    graph.setAttr(voidDpi, "targetImportSymbol", std::string("foreign_void"));
+}
+
+void testSequential() {
+    Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const auto clk = input(graph, "clk");
+    const auto otherClk = input(graph, "other_clk");
+    const auto reset = input(graph, "reset");
+    const auto enable = input(graph, "enable");
+    const auto data = input(graph, "data", 8);
+    const auto index = input(graph, "index", 2);
+    const auto mask = input(graph, "mask", 8);
+    const auto one = constant(graph, "true", 1, "1'b1");
+    const auto zero = constant(graph, "zero", 8, "8'h00");
+    const auto byteOne = constant(graph, "inc", 8, "8'h01");
+    const auto maskAll = constant(graph, "full_mask", 8, "8'hff");
+    for (const std::string_view name : {"a", "b", "c", "q", "segmented", "interleaved", "reset_q"})
+        state(graph, name, logic(8), "8'h00");
+    state(graph, "l", logic(8), "8'h00", true);
+    state(graph, "mem", logic(16, {2}), "16'h0000");
+    const auto a = read(graph, "a", logic(8));
+    const auto b = read(graph, "b", logic(8));
+    const auto c = read(graph, "c", logic(8));
+    const auto q = read(graph, "q", logic(8));
+    const auto l = read(graph, "l", logic(8), true);
+    const auto selected = read(graph, "mem", logic(8), false, {index});
+    const auto nextQ = graph.createTemporaryValue(logic(8));
+    op(graph, grh::op::add, "counter_add", {q, byteOne}, {nextQ});
+    write(graph, "write_a", "a", 0, {one, data, clk});
+    write(graph, "write_b", "b", 0, {one, a, clk});
+    write(graph, "write_c", "c", 0, {one, b, clk});
+    write(graph, "write_q", "q", 0, {one, nextQ, clk});
+    write(graph, "segment_a", "segmented", 0, {one, data, clk});
+    write(graph, "segment_aa", "segmented", 1, {enable, byteOne, clk});
+    write(graph, "segment_b", "segmented", 2, {one, zero, otherClk});
+    write(graph, "interleave_a", "interleaved", 0, {one, data, clk});
+    write(graph, "interleave_b", "interleaved", 1, {one, zero, otherClk});
+    write(graph, "interleave_aa", "interleaved", 2, {enable, byteOne, clk});
+    write(graph, "write_reset", "reset_q", 0, {one, zero, reset});
+    write(graph, "write_normal", "reset_q", 1, {one, data, clk});
+    write(graph, "write_latch", "l", 0, {enable, data, maskAll}, grh::op::latchWritePort);
+    write(graph, "mem_data", "mem", 0, {one, index, data, clk}, grh::op::registerWriteArrayPort);
+    write(graph, "mem_overlay", "mem", 1, {one, index, l, mask, otherClk}, grh::op::registerWriteArrayMaskPort);
+    graph.bindOutputPort("chain", c);
+    graph.bindOutputPort("memory_peek", selected);
+    graph.bindOutputPort("latched", l);
+    addCalls(graph, clk, enable, data, q);
+    stageOne(graph);
+    const auto schedule = stageTwo(graph, 3);
+    Oracle oracle(graph, probes(graph), nullptr, true, &design);
+    ScheduleInterpreter interpreter(design, graph, schedule, probes(graph));
+    std::map<std::string, unsigned> counts;
+    std::vector<Inputs> trace{
+        {{"clk", 0}, {"other_clk", 0}, {"reset", 1}, {"enable", 1}, {"data", 17}, {"index", 1}, {"mask", 0xf0}},
+        {{"reset", 0}}, {{"clk", 1}, {"other_clk", 1}}, {{"clk", 0}, {"other_clk", 0}},
+        {{"reset", 1}}, {{"clk", 1}}, {{"clk", 0}, {"reset", 0}}, {{"clk", 1}},
+        {{"clk", 0}}, {{"clk", 1}}, {{"clk", 0}, {"enable", 0}}, {{"clk", 1}},
+        {{"clk", 0}, {"enable", 1}, {"data", 51}, {"index", 3}}, {{"clk", 1}},
+        {{"clk", 0}, {"index", 1}, {"mask", 0}}, {{"other_clk", 1}},
+    };
+    for (std::size_t index = 0; index < trace.size(); ++index) {
+        const auto observation = compare(oracle, interpreter, trace[index], "sequential eval " + std::to_string(index));
+        for (const auto& effect : observation.effects) ++counts[effect.substr(0, effect.find(':'))];
+        if (index == 2 || index == 4) {
+            const auto& resetValue = observation.states.at("reset_q");
+            require(slang::SVInt::fromString(resetValue).as<uint64_t>() == (index == 2 ? 17 : 0),
+                    "reset writer was not rearmed by the other write node at eval " + std::to_string(index) + ": " + resetValue);
+        }
+    }
+    require(counts == std::map<std::string, unsigned>{{"comb_display", 2}, {"comb_dpi", 2},
+               {"delayed_display", 5}, {"event_display", 5}, {"event_dpi", 5}}, "Unexpected call execution counts");
+}
+
+void testFourStateLatch() {
+    Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const auto clk = input(graph, "clk");
+    const auto on = input(graph, "on");
+    const auto unknown = constant(graph, "unknown", 1, "1'bx");
+    const auto one = constant(graph, "one", 1, "1'b1");
+    const auto enable = graph.createTemporaryValue(logic());
+    op(graph, grh::op::mux, "enable", {on, one, unknown}, {enable});
+    const auto data = constant(graph, "data", 4, "4'b011z");
+    const auto mask = constant(graph, "mask", 4, "4'bx01z");
+    const auto lowMask = constant(graph, "low_mask", 4, "4'bx011");
+    const auto updateLow = input(graph, "update_low");
+    const auto selectedMask = graph.createTemporaryValue(logic(4));
+    op(graph, grh::op::mux, "select_mask", {updateLow, lowMask, mask}, {selectedMask});
+
+    state(graph, "latch_state", logic(4), "4'b10z0", true);
+    state(graph, "sampled_state", logic(4), "4'b0000");
+    const auto latch = read(graph, "latch_state", logic(4), true);
+    const auto sampled = read(graph, "sampled_state", logic(4));
+    write(graph, "latch_write", "latch_state", 0, {enable, data, selectedMask}, grh::op::latchWritePort);
+    write(graph, "capture", "sampled_state", 0, {one, latch, clk});
+    graph.bindOutputPort("latched", latch);
+    graph.bindOutputPort("sampled", sampled);
+    const auto initial = constant(graph, "initial", 4, "4'b10z0");
+    const auto partial = constant(graph, "partial", 4, "4'b1010");
+    const auto complete = constant(graph, "complete", 4, "4'b101z");
+    const auto updated = graph.createTemporaryValue(logic(4));
+    const auto expected = graph.createTemporaryValue(logic(4));
+    op(graph, grh::op::mux, "updated_expected", {updateLow, complete, partial}, {updated});
+    op(graph, grh::op::mux, "expected", {on, updated, initial}, {expected});
+    const auto latchMatches = graph.createTemporaryValue(logic());
+    const auto sampledMatches = graph.createTemporaryValue(logic());
+    op(graph, grh::op::caseEq, "check_latch", {latch, expected}, {latchMatches});
+    op(graph, grh::op::caseEq, "check_sample", {sampled, expected}, {sampledMatches});
+    graph.bindOutputPort("latch_matches", latchMatches);
+    graph.bindOutputPort("sampled_matches", sampledMatches);
+    stageOne(graph);
+    const auto schedule = stageTwo(graph);
+    Oracle oracle(graph, probes(graph), nullptr, true, &design);
+    ScheduleInterpreter interpreter(design, graph, schedule, probes(graph));
+
+    const auto check = [&](const Inputs& inputs) {
+        const auto observation = compare(oracle, interpreter, inputs, "Four-state latch");
+        for (const auto name : {"latch_matches", "sampled_matches"})
+            require(slang::SVInt::fromString(observation.outputs.at(name)).as<unsigned>() == 1,
+                    std::string(name) + " differs for unknown latch controls or data");
+    };
+    check({{"clk", 1}, {"on", 0}, {"update_low", 0}});
+    compare(oracle, interpreter, {{"clk", 0}}, "Four-state latch falling edge");
+    check({{"clk", 1}, {"on", 1}});
+    compare(oracle, interpreter, {{"clk", 0}}, "Four-state latch falling edge");
+    check({{"clk", 1}, {"update_low", 1}});
+}
+
+void testPrivateReads() {
+    Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const auto clk = input(graph, "clk");
+    const auto en = input(graph, "en");
+    state(graph, "a", logic(8), "8'h12");
+    state(graph, "b", logic(8), "8'h34");
+    const auto a = read(graph, "a", logic(8));
+    const auto b = read(graph, "b", logic(8));
+    const auto wa = write(graph, "assign_a", "a", 0, {en, b, clk});
+    const auto wb = write(graph, "assign_b", "b", 0, {en, a, clk});
+    stageOne(graph);
+    staged::Schedule schedule;
+    schedule.cones = staged::classifyCones(graph, 1);
+    staged::coarsenGraph(graph, schedule, 1);
+    staged::partitionGraph(graph, schedule, 1);
+    for (auto& node : schedule.nodes) {
+        std::erase(node.members, graph.valueDef(a));
+        std::erase(node.members, graph.valueDef(b));
+        if (std::ranges::find(node.members, wa) != node.members.end()) node.members.insert(node.members.begin(), graph.valueDef(b));
+        if (std::ranges::find(node.members, wb) != node.members.end()) node.members.insert(node.members.begin(), graph.valueDef(a));
+    }
+    std::erase_if(schedule.nodes, [](const auto& node) { return node.members.empty(); });
+    finish(graph, schedule);
+    require(std::ranges::count_if(schedule.states, [](const auto& state) { return !state.nba.empty(); }) == 1,
+            "exchange with private state reads did not peel exactly one state");
+    Oracle oracle(graph, probes(graph), nullptr, true, &design);
+    ScheduleInterpreter interpreter(design, graph, schedule, probes(graph));
+    for (uint64_t index = 0; index < 12; ++index)
+        compare(oracle, interpreter, {{"clk", index % 2}, {"en", 1}}, "private exchange eval " + std::to_string(index));
+}
+
+void testCoalescedPrivateCones() {
+    Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const auto clk = input(graph, "clk");
+    const auto otherClk = input(graph, "other_clk");
+    const auto en = input(graph, "en");
+    const auto data = input(graph, "data", 8);
+    for (const auto name : {"a", "b", "c"})
+        state(graph, name, logic(8), "8'h00");
+    const auto a = read(graph, "a", logic(8));
+    const auto b = read(graph, "b", logic(8));
+    const auto nextA = graph.createTemporaryValue(logic(8));
+    const auto nextB = graph.createTemporaryValue(logic(8));
+    const auto visible = graph.createTemporaryValue(logic(8));
+    const auto add = op(graph, grh::op::add, "next_a", {a, data}, {nextA});
+    const auto xorB = op(graph, grh::op::bitXor, "next_b", {b, data}, {nextB});
+    const auto invert = op(graph, grh::op::bitNot, "visible", {data}, {visible});
+    const auto wa = write(graph, "write_a", "a", 0, {en, nextA, clk});
+    const auto wb = write(graph, "write_b", "b", 0, {en, nextB, clk});
+    const auto wc = write(graph, "write_c", "c", 0, {en, visible, otherClk});
+    graph.bindOutputPort("visible_out", visible);
+    stageOne(graph);
+    staged::PartitionImprovement stats;
+    const auto schedule = stageTwo(graph, 64, &stats);
+    const auto owner = [&](OperationId operation) {
+        for (staged::NodeId node = 0; node < schedule.nodes.size(); ++node)
+            if (std::ranges::find(schedule.nodes[node].members, operation) != schedule.nodes[node].members.end())
+                return node;
+        return staged::noNode;
+    };
+    const auto writeNode = owner(wa);
+    require(writeNode != staged::noNode && writeNode == owner(wb),
+            "Two independent same-gate writes should coalesce");
+    require(owner(add) == writeNode && owner(xorB) == writeNode &&
+            owner(graph.valueDef(a)) == writeNode && owner(graph.valueDef(b)) == writeNode,
+            "Both private state reads and computations must sink into their writer");
+    require(owner(wc) != writeNode && owner(invert) != owner(wc),
+            "Different gates and output-visible calculations must stay separate");
+    require(stats.privateMembers >= 4 && stats.mergedWrites >= 1 &&
+            stats.finalEdges < stats.initialEdges && stats.finalNodes < stats.initialNodes,
+            "Private cones and coalescing must lower the partition model in this fixture");
+    require(std::ranges::all_of(schedule.states, [](const auto& state) { return state.nba.empty(); }),
+            "Coalescing existing ordered nodes must not introduce NBA states");
+    Oracle oracle(graph, probes(graph), nullptr, true, &design);
+    ScheduleInterpreter interpreter(design, graph, schedule, probes(graph));
+    for (uint64_t index = 0; index < 64; ++index) {
+        compare(oracle, interpreter,
+                {{"clk", index % 2}, {"other_clk", (index / 3) % 2},
+                 {"en", (index / 5) % 2}, {"data", index * 7}},
+                "coalesced private cones eval " + std::to_string(index));
+    }
+}
+
+void testPrivateReadBarrier() {
+    Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const auto clk = input(graph, "clk");
+    const auto otherClk = input(graph, "other_clk");
+    const auto en = input(graph, "en");
+    const auto data = input(graph, "data", 8);
+    state(graph, "a", logic(8), "8'h12");
+    state(graph, "b", logic(8), "8'h34");
+    const auto a = read(graph, "a", logic(8));
+    const auto wa = write(graph, "write_a", "a", 0, {en, data, clk});
+    const auto wb = write(graph, "write_b", "b", 0, {en, a, otherClk});
+    stageOne(graph);
+    staged::Schedule schedule;
+    schedule.cones = staged::classifyCones(graph, 1);
+    schedule.units = {graph.valueDef(a), wa, wb};
+    schedule.nodes = {
+        {staged::NodeKind::Combinational, {}, {graph.valueDef(a)}},
+        {staged::NodeKind::Write, staged::eventGate(graph, wa), {wa}},
+        {staged::NodeKind::Write, staged::eventGate(graph, wb), {wb}}};
+    finish(graph, schedule);
+    require(schedule.compute == std::vector<staged::NodeId>{0, 1, 2},
+            "Read barrier fixture needs writer a before writer b");
+    const auto stats = staged::optimizeOrderedGraph(graph, schedule, 4);
+    require(stats.privateMembers == 0 && stats.mergedWrites == 0 &&
+            schedule.nodes.front().kind == staged::NodeKind::Combinational,
+            "A read that must precede an earlier writer cannot sink behind it");
+    const auto diagnostics = staged::verifySchedule(graph, schedule, 4);
+    require(diagnostics.empty(), diagnostics.empty() ? "" : diagnostics.front());
+    Oracle oracle(graph, probes(graph), nullptr, true, &design);
+    ScheduleInterpreter interpreter(design, graph, schedule, probes(graph));
+    for (uint64_t index = 0; index < 32; ++index) {
+        compare(oracle, interpreter,
+                {{"clk", index % 2}, {"other_clk", index % 2}, {"en", 1}, {"data", index * 11}},
+                "private read barrier eval " + std::to_string(index));
+    }
+}
+
+void testInterleavedWriteCoalescing() {
+    Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const auto clk = input(graph, "clk");
+    const auto en = input(graph, "en");
+    const auto data = input(graph, "data", 8);
+    state(graph, "a", logic(8), "8'h12");
+    state(graph, "b", logic(8), "8'h34");
+    const auto wa = write(graph, "write_a", "a", 0, {en, data, clk});
+    const auto visible = graph.createTemporaryValue(logic(8));
+    const auto invert = op(graph, grh::op::bitNot, "visible", {data}, {visible});
+    graph.bindOutputPort("visible_out", visible);
+    const auto wb = write(graph, "write_b", "b", 0, {en, visible, clk});
+    stageOne(graph);
+    staged::Schedule schedule;
+    schedule.cones = staged::classifyCones(graph, 1);
+    staged::coarsenGraph(graph, schedule, 1);
+    staged::partitionGraph(graph, schedule, 1);
+    finish(graph, schedule);
+    const auto stats = staged::optimizeOrderedGraph(graph, schedule, 4);
+    require(stats.crossedCombinational == 1 && stats.mergedWrites == 1 && stats.finalNodes == 2,
+            "An unrelated pure combination between same-gate writes must not prevent coalescing");
+    require(schedule.nodes[0].kind == staged::NodeKind::Combinational &&
+            schedule.nodes[0].members == std::vector{invert} &&
+            schedule.nodes[1].kind == staged::NodeKind::Write &&
+            schedule.nodes[1].members == std::vector{wa, wb},
+            "Only the two writes may be combined, after their data supplier");
+    const auto diagnostics = staged::verifySchedule(graph, schedule, 4);
+    require(diagnostics.empty(), diagnostics.empty() ? "" : diagnostics.front());
+    Oracle oracle(graph, probes(graph), nullptr, true, &design);
+    ScheduleInterpreter interpreter(design, graph, schedule, probes(graph));
+    for (uint64_t index = 0; index < 32; ++index) {
+        compare(oracle, interpreter,
+                {{"clk", index % 2}, {"en", (index / 5) % 2}, {"data", index * 13}},
+                "interleaved write coalescing eval " + std::to_string(index));
+    }
+}
+
+void testHeldNba() {
+    Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const auto clk = input(graph, "clk");
+    const auto otherClk = input(graph, "other_clk");
+    const auto en = input(graph, "en");
+    const auto data = input(graph, "data", 8);
+    const auto zero = constant(graph, "zero", 8, "8'h00");
+    state(graph, "q", logic(8), "8'h00");
+    const auto q = read(graph, "q", logic(8));
+    addCalls(graph, clk, en, data, q);
+    write(graph, "early_write", "q", 0, {en, data, clk});
+    write(graph, "second_gate", "q", 1, {en, zero, otherClk});
+    const auto held = graph.outputPortValue("held");
+    write(graph, "held_write", "q", 2, {en, held, clk});
+    stageOne(graph);
+    auto candidate = design.clone();
+    auto& candidateGraph = *candidate.findGraph("top");
+    const auto schedule = stageTwo(candidateGraph);
+    require(schedule.states.size() == 1 && schedule.states.front().nba.size() == 3,
+            "interleaved held-result writer was not scheduled in NBA");
+    Oracle oracle(graph, probes(graph), nullptr, true, &design);
+    ScheduleInterpreter interpreter(candidate, candidateGraph, schedule, probes(candidateGraph));
+    const auto trace = std::vector<Inputs>{
+        {{"clk", 0}, {"other_clk", 0}, {"en", 1}, {"data", 5}},
+        {{"clk", 1}, {"other_clk", 1}}, {{"clk", 0}, {"other_clk", 0}, {"data", 10}},
+        {{"other_clk", 1}}, {{"clk", 1}}, {{"clk", 0}, {"other_clk", 0}}, {{"clk", 1}, {"other_clk", 1}},
+    };
+    for (std::size_t i = 0; i < trace.size(); ++i) {
+        const auto obs = compare(oracle, interpreter, trace[i], "held NBA eval " + std::to_string(i));
+        if (i == 1 || i == 4 || i == 6)
+            require(obs.states.at("q") == obs.outputs.at("held"), "NBA missed the held result published by a call");
+    }
+}
+
+void testFixedPoint() {
+    for (const bool oscillates : {false, true}) {
+        Design design;
+        auto& graph = design.createGraph("top");
+        design.markAsTop("top");
+        const auto en = input(graph, "enable");
+        const auto out = graph.createValue(graph.internSymbol("result"), logic());
+        const auto local = graph.createTemporaryValue(logic());
+        graph.bindOutputPort("result", out);
+        if (oscillates) op(graph, grh::op::bitNot, "invert", {out}, {out});
+        else {
+            op(graph, grh::op::bitAnd, "feedback", {en, out}, {local});
+            op(graph, grh::op::bitOr, "drive", {en, local}, {out});
+        }
+        stageOne(graph);
+        require(design.graphs().size() == 2, "fixture did not create a fixed-point unit");
+        const auto schedule = stageTwo(graph, 1);
+        Oracle oracle(graph, {}, nullptr, true, &design, 8);
+        ScheduleInterpreter interpreter(design, graph, schedule, {}, true, 8);
+        if (oscillates) {
+            for (const auto& eval : {std::function<Observation()>([&] { return oracle.eval({}); }),
+                                    std::function<Observation()>([&] { return interpreter.eval({}); })}) {
+                bool rejected = false;
+                try {
+                    eval();
+                } catch (const std::runtime_error& error) {
+                    rejected = std::string_view(error.what()).find("fixed-point unit did not converge") != std::string_view::npos;
+                }
+                require(rejected, "oscillatory fixed-point unit must diagnose its iteration limit");
+            }
+        } else {
+            for (const uint64_t enable : {0, 1, 1, 0})
+                compare(oracle, interpreter, {{"enable", enable}}, "fixed-point");
+        }
+    }
+}
+
+struct Unsupported : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+void checkSupported(const Graph& graph) {
+    for (const auto value : graph.values())
+        if (graph.valueType(value) != ValueType::Logic) {
+            const auto producer = graph.valueDef(value);
+            const auto users = graph.valueUsers(value);
+            const bool displayLiteral = graph.valueType(value) == ValueType::String && producer &&
+                graph.opKind(producer) == grh::op::constant && !graph.valueIsOutput(value) && !graph.valueIsInout(value) &&
+                std::ranges::all_of(users, [&](const auto& use) {
+                    const auto op = use.operation;
+                    return graph.opKind(op) == wolvrix::lib::dialect::grhsim::op::systemTask &&
+                        graph.opOperands(op)[0] != value && graph.opOperands(op)[1] != value;
+                });
+            if (!displayLiteral) throw Unsupported("oracle requires Logic or static display text (" + graph.valueDisplayName(value) + ")");
+        }
+    if (graph.metadata("firrtl.externalInstanceOutputPorts"))
+        throw Unsupported("external instance outputs require a stimulus harness");
+    for (const auto id : graph.operations()) {
+        if (graph.opKind(id) != grh::op::registerDecl && graph.opKind(id) != grh::op::latch) continue;
+        if (grh::stateLogicalType(graph, id).kind != ValueType::Logic)
+            throw Unsupported("oracle requires Logic state (" + graph.operationDisplayName(id) + ")");
+        for (const auto& step : grh::stateInitSpec(graph, id))
+            if (step.kind == grh::InitKind::Readmem || step.kind == grh::InitKind::Random)
+                throw Unsupported("oracle requires constant/fill initialization (" + graph.operationDisplayName(id) + ")");
+    }
+}
+
+void testCheckpoint(const std::filesystem::path& path, const std::filesystem::path& original) {
+    auto design = LoadJson().loadFile(path);
+    auto reference = original.empty() ? design.clone() : LoadJson().loadFile(original);
+    for (const auto& top : design.topGraphs()) {
+        const auto& graph = *design.findGraph(top);
+        const auto& unpartitioned = *reference.findGraph(top);
+        checkSupported(unpartitioned);
+        const auto schedule = staged::readSchedule(graph);
+        Oracle oracle(unpartitioned, probes(unpartitioned), nullptr, true, &reference);
+        ScheduleInterpreter interpreter(design, graph, schedule, probes(graph));
+        uint64_t random = 417;
+        const auto next = [&] { random ^= random << 13; random ^= random >> 7; random ^= random << 17; return random; };
+        for (uint64_t step = 0; step < 32; ++step) {
+            const auto sample = [&](ValueId value) {
+                if (graph.valueWidth(value) == 1) return static_cast<uint64_t>((next() >> (step % 63)) & 1u);
+                if (step % 8 == 0) return uint64_t{0};
+                if (step % 8 == 1) return ~uint64_t{0};
+                return next();
+            };
+            Inputs inputs;
+            for (const auto& port : graph.inputPorts()) inputs.emplace(port.name, sample(port.value));
+            for (const auto& port : graph.inoutPorts()) inputs.emplace(port.name, sample(port.in));
+            compare(oracle, interpreter, inputs, top + " eval " + std::to_string(step));
+        }
+    }
+    std::cout << "32 evaluations per top graph matched\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        if (argc == 1) {
+            testStageTwoDuplicateConsumers();
+            testStageTwoDuplicateCapacity();
+            testSequential();
+            testFourStateLatch();
+            testPrivateReads();
+            testCoalescedPrivateCones();
+            testPrivateReadBarrier();
+            testInterleavedWriteCoalescing();
+            testHeldNba();
+            testFixedPoint();
+        } else if (argc >= 3 && std::string_view(argv[1]) == "--checkpoint") {
+            if (argc == 3) testCheckpoint(argv[2], {});
+            else if (argc == 4) testCheckpoint(argv[2], argv[3]);
+            else if (argc == 5 && std::string_view(argv[3]) == "--stage1") testCheckpoint(argv[2], argv[4]);
+            else throw std::invalid_argument("invalid --checkpoint arguments");
+        } else {
+            throw std::invalid_argument("usage: grhsim-partition-interpreter-test [--checkpoint stage2.json [stage1.json]]");
+        }
+    } catch (const Unsupported& error) {
+        std::cout << error.what() << '\n';
+        return 77;
+    } catch (const std::exception& error) {
+        const std::string_view message(error.what());
+        if (argc > 1 && (message.starts_with("Unsupported oracle op: ") || message.starts_with("Unsupported oracle system function: "))) {
+            std::cout << message << '\n';
+            return 77;
+        }
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

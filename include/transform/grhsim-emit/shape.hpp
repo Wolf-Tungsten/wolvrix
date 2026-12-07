@@ -1,0 +1,197 @@
+#ifndef WOLVRIX_TRANSFORM_GRHSIM_EMIT_SHAPE_HPP
+#define WOLVRIX_TRANSFORM_GRHSIM_EMIT_SHAPE_HPP
+
+#include "transform/grhsim-partition/partition.hpp"
+#include "transform/grhsim-emit/local.hpp"
+
+#include <cstdint>
+
+namespace wolvrix::lib::transform::emit {
+
+inline constexpr std::size_t activityWordBits = 64;
+inline constexpr std::size_t inlineActivityWords = 8;
+inline constexpr bool defaultInlineLimits = false;
+inline constexpr bool defaultActivityWordRegisters = false;
+inline constexpr bool defaultElidePerfCounters = false;
+// Bound the Clang backend's native operations above the largest model values.
+inline constexpr int32_t nativeWidthLimit = 131'072;
+// Bound the number of lane expressions emitted for a layout conversion.
+inline constexpr int32_t inlineReadLanes = 16;
+
+struct PublicationStats {
+    std::size_t forwardSites = 0; // Sites with both directions count in both.
+    std::size_t backwardSites = 0;
+    std::size_t forwardTargets = 0;
+    std::size_t backwardTargets = 0;
+    std::size_t eventResampleSites = 0;
+    std::size_t backwardStateSites = 0;
+    std::size_t rearmSites = 0;
+};
+
+struct ActivityPlan {
+    struct WordMask {
+        std::size_t word = 0;
+        std::uint64_t mask = 0;
+        std::uint64_t backward = 0;
+
+        bool operator==(const WordMask&) const = default;
+    };
+    struct ValueRow {
+        std::vector<WordMask> words;
+        std::size_t fallback = partition::noNode;
+        bool readsProducer = false;
+        bool eventResample = false;
+    };
+    struct StateWordMask {
+        std::size_t word = 0;
+        std::uint64_t readers = 0;
+        std::uint64_t writers = 0;
+    };
+    struct StateRow {
+        std::size_t begin = 0;
+        std::size_t count = 0;
+        std::size_t tableBegin = partition::noNode;
+        bool eventResample = false;
+    };
+
+    std::vector<std::size_t> slots; // Compute position by stage-two node.
+    std::vector<ValueRow> values; // Indexed by stage-two boundary.
+    std::vector<StateRow> states; // Indexed by stage-two state.
+    std::vector<StateWordMask> stateWords; // Sorted word masks within each state row.
+    std::size_t stateTableEntries = 0;
+    std::vector<std::vector<WordMask>> valueFallbacks;
+    PublicationStats publications;
+    bool preciseRoundContinuation = false;
+    bool observableEventPulses = false;
+    bool dynamicCounts = false;
+    bool activityWordRegisters = defaultActivityWordRegisters;
+    bool perfCounters = !defaultElidePerfCounters;
+
+    std::string markActive(std::string_view word, std::string_view mask) const;
+    std::string markComputeActive(std::size_t word, std::string_view mask,
+                                  std::uint64_t backward, std::size_t publisherWord) const;
+    std::string valueChanged(std::size_t boundary) const;
+    std::string valueTableChanged(std::size_t row) const;
+    std::span<const WordMask> valueMasks(std::size_t boundary) const;
+    std::span<const StateWordMask> stateMasks(std::size_t state) const;
+    WordMask stateMask(const StateWordMask& word, std::size_t writerSlot) const;
+    std::string stateChanged(std::size_t state, std::size_t writerSlot) const;
+};
+
+ActivityPlan buildActivityPlan(const core::Graph& graph, const partition::Schedule& schedule,
+                               std::size_t threads, bool preciseRoundContinuation = false);
+
+struct Statement {
+    struct ValueSite {
+        std::size_t line;
+        core::ValueId value;
+    };
+
+    core::OperationId operation; // Empty for port and runtime scaffolding.
+    std::string code;
+    // Table-driven batches represent several consecutive scheduled operations.
+    std::vector<core::OperationId> additionalOperations = {};
+    core::ValueId servedValue = {};
+    std::vector<ValueSite> valueSites = {};
+    std::vector<core::OperationId> provenanceOperations = {};
+};
+
+struct FixedPointShape {
+    core::OperationId operation;
+    std::string name;
+    std::string diagnostic; // Quoted C++ literal.
+    std::vector<Statement> body; // Each statement takes a bool& changed.
+};
+
+struct ReadShapeStats {
+    std::size_t directElementReads = 0;
+    std::size_t inlineRowReads = 0;
+    std::size_t borrowedRowReads = 0;
+    std::size_t nativePack = 0;
+    std::size_t nativeUnpack = 0;
+    std::size_t nativeArraySlices = 0;
+};
+
+struct DecodeShape {
+    struct Row {
+        std::size_t resultSlot = 0;
+        std::size_t wordEnd = 0;
+        bool eventResample = false;
+    };
+
+    partition::NodeId node = partition::noNode;
+    std::string input;
+    std::string resultPool;
+    std::size_t resultBase = 0;
+    std::vector<Row> rows;
+    std::vector<ActivityPlan::WordMask> words;
+};
+
+struct Shape {
+    struct NodeSegments {
+        std::vector<std::size_t> ends; // Statement offsets, in execution order.
+        std::vector<std::string> fields; // Caller-local storage shared by the segments.
+    };
+    struct OutputPort {
+        enum class Source { Input, Event, Compute };
+        core::ValueId value;
+        std::string member;
+        Source source;
+        bool direct = false;
+    };
+
+    struct Rewrites {
+        std::size_t elementConcats = 0;
+        std::size_t elementConversions = 0;
+        std::size_t guardedValues = 0;
+        std::size_t writeGroups = 0;
+        std::size_t writeGroupRuns = 0;
+        std::size_t groupedWrites = 0;
+        std::size_t scalarChangeCheckedWrites = 0;
+        std::size_t arrayChangeCheckedWrites = 0;
+        std::size_t decodeFamilies = 0;
+        std::size_t decodeComparisons = 0;
+        ReadShapeStats reads;
+    } rewrites;
+    std::string className;
+    std::string fileStem;
+    std::vector<std::string> publicMembers;
+    std::vector<std::string> members;
+    std::vector<std::string> declarations;
+    std::vector<Statement> initialize;
+    std::vector<Statement> input;
+    std::vector<Statement> event;
+    std::vector<std::size_t> eventBlockEnds;
+    std::vector<Statement> output;
+    std::vector<std::size_t> outputBlockEnds;
+    std::vector<Statement> afterOutput;
+    std::vector<OutputPort> outputPorts; // Populated for activity-driven output publication.
+    std::vector<Statement> dumpState;
+    std::vector<std::vector<Statement>> nodes; // Indexed by partition node ID.
+    std::vector<NodeSegments> nodeSegments;
+    std::vector<std::size_t> nodeDispatchStatements; // Statement count before local rewrites.
+    std::vector<std::uint8_t> nodeUsesActivityTables;
+    std::vector<std::string> nodePrologues; // Per-node activity-mask declarations.
+    std::vector<std::string> nodeEpilogues; // Per-node coalesced activity updates.
+    std::vector<std::vector<Statement>> nba; // Indexed by partition state ID.
+    std::vector<std::string> nodeGates; // C++ predicates indexed by node ID.
+    std::vector<core::ValueId> boundaryValues; // Stage-two boundary order.
+    std::vector<FixedPointShape> fixedPoints;
+    std::vector<DecodeShape> decodeFamilies; // Stage-two family order.
+    ActivityPlan activity;
+    int32_t maxNativeWidth = 0;
+    bool usesLargeBits = false;
+    bool deferredOutputs = false;
+};
+
+Shape buildShape(const core::Design& design, const core::Graph& graph,
+                 const partition::Schedule& schedule, std::size_t threads,
+                 std::size_t maxFunctionOps = 64, bool dynamicCounts = false,
+                 const LocalPlan* local = nullptr, bool preciseRoundContinuation = false,
+                 bool activityWordRegisters = defaultActivityWordRegisters,
+                 bool elidePerfCounters = defaultElidePerfCounters,
+                 bool segmentLargeSupernodes = false);
+
+} // namespace wolvrix::lib::transform::emit
+
+#endif

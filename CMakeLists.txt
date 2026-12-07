@@ -156,26 +156,26 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/activity_schedule.cpp
     lib/transform/grhsim/validation.cpp
     lib/transform/grhsim/grh-to-grhsim.cpp
-    lib/transform/grhsim-stage1/activity-model.cpp
-    lib/transform/grhsim-stage1/eliminate.cpp
-    lib/transform/grhsim-stage1/import.cpp
-    lib/transform/grhsim-stage1/normalize.cpp
-    lib/transform/grhsim-stage1/passes.cpp
-    lib/transform/grhsim-stage1/state-declarations.cpp
-    lib/transform/grhsim-stage1/verify.cpp
-    lib/transform/grhsim-stage2/checkpoint.cpp
-    lib/transform/grhsim-stage2/cones.cpp
-    lib/transform/grhsim-stage2/duplicate.cpp
-    lib/transform/grhsim-stage2/order.cpp
-    lib/transform/grhsim-stage2/partition.cpp
-    lib/transform/grhsim-stage2/passes.cpp
-    lib/transform/grhsim-stage2/verify.cpp
-    lib/transform/grhsim-stage3/passes.cpp
-    lib/transform/grhsim-stage3/local.cpp
-    lib/transform/grhsim-stage3/shape.cpp
-    lib/transform/grhsim-stage3/skeleton.cpp
-    lib/transform/grhsim-stage3/verify.cpp
-    lib/emit/grhsim-stage3/writer.cpp
+    lib/transform/grhsim-simplify/activity-model.cpp
+    lib/transform/grhsim-simplify/eliminate.cpp
+    lib/transform/grhsim-simplify/import.cpp
+    lib/transform/grhsim-simplify/normalize.cpp
+    lib/transform/grhsim-simplify/passes.cpp
+    lib/transform/grhsim-simplify/state-declarations.cpp
+    lib/transform/grhsim-simplify/verify.cpp
+    lib/transform/grhsim-partition/checkpoint.cpp
+    lib/transform/grhsim-partition/cones.cpp
+    lib/transform/grhsim-partition/duplicate.cpp
+    lib/transform/grhsim-partition/order.cpp
+    lib/transform/grhsim-partition/partition.cpp
+    lib/transform/grhsim-partition/passes.cpp
+    lib/transform/grhsim-partition/verify.cpp
+    lib/transform/grhsim-emit/passes.cpp
+    lib/transform/grhsim-emit/local.cpp
+    lib/transform/grhsim-emit/shape.cpp
+    lib/transform/grhsim-emit/skeleton.cpp
+    lib/transform/grhsim-emit/verify.cpp
+    lib/emit/grhsim-emit/writer.cpp
     lib/transform/event_exemption.cpp
     lib/transform/expr_opt.cpp
     lib/transform/used_bits.cpp
@@ -488,36 +488,36 @@ add_executable(grh-to-grhsim-tests tests/transform/test_grh_to_grhsim.cpp)
 target_link_libraries(grh-to-grhsim-tests PRIVATE wolvrix-lib)
 register_test_exe(grh-to-grhsim-tests)
 
-add_executable(grhsim-stage1-import-test tests/transform/test_grhsim_stage1_import.cpp)
-target_link_libraries(grhsim-stage1-import-test PRIVATE wolvrix-lib)
-register_test_exe(grhsim-stage1-import-test)
+add_executable(grhsim-simplify-import-test tests/transform/test_grhsim_simplify_import.cpp)
+target_link_libraries(grhsim-simplify-import-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-simplify-import-test)
 
-add_executable(grhsim-stage1-normalize-test tests/transform/test_grhsim_stage1_normalize.cpp)
-target_link_libraries(grhsim-stage1-normalize-test PRIVATE wolvrix-lib)
-register_test_exe(grhsim-stage1-normalize-test)
+add_executable(grhsim-simplify-normalize-test tests/transform/test_grhsim_simplify_normalize.cpp)
+target_link_libraries(grhsim-simplify-normalize-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-simplify-normalize-test)
 
-add_executable(grhsim-stage1-pass-tests tests/transform/test_grhsim_stage1_passes.cpp)
-target_link_libraries(grhsim-stage1-pass-tests PRIVATE wolvrix-lib)
-register_test_exe(grhsim-stage1-pass-tests)
+add_executable(grhsim-simplify-pass-tests tests/transform/test_grhsim_simplify_passes.cpp)
+target_link_libraries(grhsim-simplify-pass-tests PRIVATE wolvrix-lib)
+register_test_exe(grhsim-simplify-pass-tests)
 
-add_executable(grhsim-stage2-pass-tests tests/transform/test_grhsim_stage2_passes.cpp)
-target_link_libraries(grhsim-stage2-pass-tests PRIVATE wolvrix-lib)
-register_test_exe(grhsim-stage2-pass-tests)
+add_executable(grhsim-partition-pass-tests tests/transform/test_grhsim_partition_passes.cpp)
+target_link_libraries(grhsim-partition-pass-tests PRIVATE wolvrix-lib)
+register_test_exe(grhsim-partition-pass-tests)
 
-add_executable(grhsim-stage2-order-test tests/transform/test_grhsim_stage2_order.cpp)
-target_link_libraries(grhsim-stage2-order-test PRIVATE wolvrix-lib)
-register_test_exe(grhsim-stage2-order-test)
+add_executable(grhsim-partition-order-test tests/transform/test_grhsim_partition_order.cpp)
+target_link_libraries(grhsim-partition-order-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-partition-order-test)
 
-add_executable(grhsim-stage2-verify-test tests/transform/test_grhsim_stage2_verify.cpp)
-target_link_libraries(grhsim-stage2-verify-test PRIVATE wolvrix-lib)
-register_test_exe(grhsim-stage2-verify-test)
+add_executable(grhsim-partition-verify-test tests/transform/test_grhsim_partition_verify.cpp)
+target_link_libraries(grhsim-partition-verify-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-partition-verify-test)
 
-add_executable(grhsim-stage2-interpreter-test tests/transform/test_grhsim_stage2_interpreter.cpp)
-target_link_libraries(grhsim-stage2-interpreter-test PRIVATE wolvrix-lib)
-register_test_exe(grhsim-stage2-interpreter-test)
+add_executable(grhsim-partition-interpreter-test tests/transform/test_grhsim_partition_interpreter.cpp)
+target_link_libraries(grhsim-partition-interpreter-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-partition-interpreter-test)
 
-add_executable(grhsim-stage3-reference tests/transform/test_grhsim_stage3_reference.cpp)
-target_link_libraries(grhsim-stage3-reference PRIVATE wolvrix-lib)
+add_executable(grhsim-emit-reference tests/transform/test_grhsim_emit_reference.cpp)
+target_link_libraries(grhsim-emit-reference PRIVATE wolvrix-lib)
 
 add_executable(grhsim-transform-tests tests/transform/test_grhsim_transforms.cpp)
 target_link_libraries(grhsim-transform-tests PRIVATE wolvrix-lib)

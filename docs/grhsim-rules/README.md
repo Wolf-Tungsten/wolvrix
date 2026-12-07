@@ -15,30 +15,30 @@
 
 | 现有 pass | 去向 | 与 F55 §9.2 核对 |
 | --- | --- | --- |
-| `grhsim-stage1-project-two-state` | 化简 | 一致 |
-| `grhsim-stage1-import` | 化简 | 一致 |
-| `grhsim-stage1-normalize` | 化简，P-121～P-126 的结构改写待迁分图 | §9.2 列为化简，规则表进一步区分拆环所需位依赖 |
-| `grhsim-stage1-activity` | 撤下，分图指导模型接替职责 | 一致 |
-| `grhsim-stage1-eliminate` | 化简 | 一致 |
-| `grhsim-stage1-share` | 化简 | 一致 |
-| `grhsim-stage1-cheapen` | 化简，P-127～P-129 待迁分图 | §9.2 列为化简，规则表补列其中的结构取舍 |
-| `grhsim-stage1-state` | 化简，P-130～P-131 待迁分图 | §9.2 列为化简，规则表补列写口合并与分组取舍 |
-| `grhsim-stage1-decode` | 分图，P-120 | §9.2 暂列化简。行数门槛和排他选族决定提交给分图的结构候选 |
-| `grhsim-stage1-verify` | 化简 | 一致 |
-| `grhsim-stage1-model` | 撤下，分图指导模型接替职责 | 一致 |
-| `grhsim-stage2-cones` | 分图 | 一致 |
-| `grhsim-stage2-coarsen` | 分图 | 一致 |
-| `grhsim-stage2-partition` | 分图，含 P-132 的外部效果组合单元独立成节点 | 一致 |
-| `grhsim-stage2-duplicate` | 分图 | 一致 |
-| `grhsim-stage2-order` | 分图 | 一致 |
-| `grhsim-stage2-verify` | 分图 | 一致 |
-| `grhsim-stage2-model` | 撤下，分图指导模型接替职责 | 一致 |
-| `grhsim-stage3-local` | S-61～S-70 的等价改写迁化简，P-61～P-65 的状态版本复用、读写形态和缓存规划迁分图 | §9.2 逐条判定 |
-| `grhsim-stage3-shape` | S-31～S-34 的静态等价改写迁化简，存储、守卫、分段 P-92 和叶搬运 P-52 等形态选择迁分图，含 E-10 的固定映射留发射 | §9.2 逐条判定 |
-| `grhsim-stage3-verify` | 固定校验留发射，局部规则的专属校验随对应规则迁移 | §9.2 列为发射，规则表细化专属校验的去向 |
-| `grhsim-stage3-model` | 撤下，分图指导模型接替职责 | 一致 |
-| `grhsim-stage3-skeleton` | 批次、分派和内联等结构选择迁分图。按 P-92 段界写函数的 E-13、按既定活动字汇总续轮请求的 E-26，以及固定骨架和来源映射留发射 | §9.2 逐条判定 |
-| `grhsim-stage3-emit` | 含 E-10 运行时描述符实现的固定映射留发射，翻译单元分组 P-06、P-07 登记待迁分图 | §9.2 暂列发射，P-06、P-07 是否属于分图结构决定仍待定 |
+| `grhsim-simplify-project-two-state` | 化简 | 一致 |
+| `grhsim-simplify-import` | 化简 | 一致 |
+| `grhsim-simplify-normalize` | 化简，P-121～P-126 的结构改写待迁分图 | §9.2 列为化简，规则表进一步区分拆环所需位依赖 |
+| `grhsim-simplify-activity` | 撤下，分图指导模型接替职责 | 一致 |
+| `grhsim-simplify-eliminate` | 化简 | 一致 |
+| `grhsim-simplify-share` | 化简 | 一致 |
+| `grhsim-simplify-cheapen` | 化简，P-127～P-129 待迁分图 | §9.2 列为化简，规则表补列其中的结构取舍 |
+| `grhsim-simplify-state` | 化简，P-130～P-131 待迁分图 | §9.2 列为化简，规则表补列写口合并与分组取舍 |
+| `grhsim-simplify-decode` | 分图，P-120 | §9.2 暂列化简。行数门槛和排他选族决定提交给分图的结构候选 |
+| `grhsim-simplify-verify` | 化简 | 一致 |
+| `grhsim-simplify-model` | 撤下，分图指导模型接替职责 | 一致 |
+| `grhsim-partition-cones` | 分图 | 一致 |
+| `grhsim-partition-coarsen` | 分图 | 一致 |
+| `grhsim-partition-partition` | 分图，含 P-132 的外部效果组合单元独立成节点 | 一致 |
+| `grhsim-partition-duplicate` | 分图 | 一致 |
+| `grhsim-partition-order` | 分图 | 一致 |
+| `grhsim-partition-verify` | 分图 | 一致 |
+| `grhsim-partition-model` | 撤下，分图指导模型接替职责 | 一致 |
+| `grhsim-emit-local` | S-61～S-70 的等价改写迁化简，P-61～P-65 的状态版本复用、读写形态和缓存规划迁分图 | §9.2 逐条判定 |
+| `grhsim-emit-shape` | S-31～S-34 的静态等价改写迁化简，存储、守卫、分段 P-92 和叶搬运 P-52 等形态选择迁分图，含 E-10 的固定映射留发射 | §9.2 逐条判定 |
+| `grhsim-emit-verify` | 固定校验留发射，局部规则的专属校验随对应规则迁移 | §9.2 列为发射，规则表细化专属校验的去向 |
+| `grhsim-emit-model` | 撤下，分图指导模型接替职责 | 一致 |
+| `grhsim-emit-skeleton` | 批次、分派和内联等结构选择迁分图。按 P-92 段界写函数的 E-13、按既定活动字汇总续轮请求的 E-26，以及固定骨架和来源映射留发射 | §9.2 逐条判定 |
+| `grhsim-emit-emit` | 含 E-10 运行时描述符实现的固定映射留发射，翻译单元分组 P-06、P-07 登记待迁分图 | §9.2 暂列发射，P-06、P-07 是否属于分图结构决定仍待定 |
 
 现有行为与注册见 [化简表](simplify-rules.md#pass-清单)、[分图表](partition-rules.md#pass-清单)、[发射表](emit-rules.md#pass-清单)与 [pass 注册](../../lib/transform/pass_factory.cpp)。目标边界见 [F55 §9.2](../../../pdocs/firrtl-ingest/F55-event-model-and-pass-tuning.md#92-目标形态)。
 
@@ -58,7 +58,7 @@
 | `-unread` | 1 | 删除无人读状态，S-55 |
 | `-duplicate` | 1 | 合并转移等价标量状态，S-57 |
 | `-groups` | 1 | 生成候选写组注记，P-131、P-77 |
-| `-in-memory`，`run_stage2(in_memory=…)` | pass 关，独立阶段二和完整驱动开，`medium.py` 的阶段二重放显式关 | 选择阶段二调度的会话或图元数据保存方式，覆盖阶段二 |
+| `-in-memory`，`run_partition(in_memory=…)` | pass 关，独立阶段二和完整驱动开，`medium.py` 的阶段二重放显式关 | 选择阶段二调度的会话或图元数据保存方式，覆盖阶段二 |
 | `-activity-driven-outputs`，`--activity-driven-outputs`，`--event-staged-activity-driven-outputs`，`F54_ACTIVITY_DRIVEN_OUTPUTS` | 直接 cones 为 0，F54 Python 驱动省略时用 1，Make 变量空 | 改变输出和延迟显示实参的根及绑定、变化追踪和发布。P-02～P-04、P-41、P-107、P-81～P-83、P-93、E-02、E-11～E-12、E-71～E-73、E-94 |
 | `-capacity`，`--capacity`，`--max-supernode-nodes`，`F54_CAPACITY`，`XS_GRHSIM_MAX_SUPERNODE_NODES` | pass／独立入口／F54 Make／香山直接入口均为 64。根 Make 的 staged 路径优先传 F54 值，显式置空则用 `XS_GRHSIM_MAX_SUPERNODE_NODES`（默认 35） | 合并、复制、写分组容量。pass 接受 1 至 `INT64_MAX`，香山显式传值接受 1 至 2147483647。P-31～P-33、P-37～P-44、P-70～P-71、P-77、P-79～P-80、P-94～P-95 |
 | `-partition-mode`，`--partition-mode`，`--event-staged-partition-mode`，`F54_PARTITION_MODE` | pass `legacy`，Python 入口省略时不传，Make 空 | 选择 `legacy/equal/adjacent/graph` 合并路线，P-38～P-40、P-42～P-44、P-97。P-132 在四种模式均适用 |

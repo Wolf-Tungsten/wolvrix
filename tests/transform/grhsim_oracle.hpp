@@ -12,7 +12,7 @@
 #include "transform/grhsim/nba-schedule.hpp"
 #include "transform/grhsim/validation.hpp"
 #include "slang/numeric/SVInt.h"
-#include "transform/grhsim-stage1/stage1.hpp"
+#include "transform/grhsim-simplify/simplify.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -587,7 +587,7 @@ protected:
         const auto args = graph_.opOperands(op);
         const auto a = [&](std::size_t i) { return value(args[i]); };
         SVInt result;
-        if (kind == ::wolvrix::lib::transform::stage1::fixedPoint && stagedDesign_) {
+        if (kind == ::wolvrix::lib::transform::simplify::fixedPoint && stagedDesign_) {
             evaluateFixedPoint(op);
             return cache_.at(id);
         }

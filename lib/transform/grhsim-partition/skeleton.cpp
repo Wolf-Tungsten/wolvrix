@@ -20,11 +20,61 @@ using emit::ActivityPlan;
 using emit::activityWordBits;
 using emit::inlineActivityWords;
 
-enum class SkeletonStep { PlanSkeleton };
+enum class SkeletonStep { PlanSkeleton, PlanTranslationUnits };
 
 constexpr AgendaStep<SkeletonStep> skeletonAgenda[] = {
     {SkeletonStep::PlanSkeleton, {}, CandidateSelection::All, AgendaStop::AfterScan},
+    {SkeletonStep::PlanTranslationUnits, {}, CandidateSelection::All, AgendaStop::AfterScan},
 };
+
+void planTableGroups(emit::Skeleton& model, std::size_t maxTuFunctions, std::size_t maxTuTableEntries)
+{
+    for (std::size_t first = 0; first < model.tables.size();) {
+        std::size_t count = 0;
+        std::size_t entries = 0;
+        while (first + count < model.tables.size() && count < maxTuFunctions) {
+            const auto next = model.tables[first + count].entries.size();
+            if (next > maxTuTableEntries - entries) break;
+            entries += next;
+            ++count;
+        }
+        if (count == 0) throw std::logic_error("F54 table exceeds the translation-unit limit");
+        model.tableGroups.push_back({first, count});
+        first += count;
+    }
+}
+
+void planFunctionGroups(emit::Skeleton& model, const SkeletonOptions& options)
+{
+    constexpr std::size_t sourceBudget = 512 * 1024;
+    const auto& functions = model.functions;
+    for (std::size_t first = 0; first < functions.size();) {
+        std::size_t count = 0;
+        std::size_t bytes = 0;
+        while (first + count < functions.size() && count < options.maxTuFunctions) {
+            const auto& function = functions[first + count];
+            std::size_t next = 128 + function.name.size() + function.parameters.size();
+            for (const auto& statement : function.statements) {
+                next += statement.code.size() + 8;
+                if (options.dispatch == emit::ComputeDispatch::Straight) {
+                    // Account for indentation in multi-line dispatch groups.
+                    next += 4 * std::ranges::count(statement.code, '\n');
+                }
+            }
+            if (count > 0 && bytes + next > sourceBudget) break;
+            bytes += next;
+            ++count;
+        }
+        model.functionGroups.push_back({first, count});
+        first += count;
+    }
+}
+
+void planTranslationUnits(emit::Skeleton& model, const SkeletonOptions& options, std::size_t tableShardSize)
+{
+    planTableGroups(model, options.maxTuFunctions, tableShardSize);
+    planFunctionGroups(model, options);
+}
 
 using ValueSet = std::unordered_set<core::ValueId, core::ValueIdHash>;
 using OperationSet = std::unordered_set<core::OperationId, core::OperationIdHash>;
@@ -413,13 +463,15 @@ emit::Skeleton planSkeleton(const core::Graph& graph, const Schedule& schedule,
         throw std::invalid_argument("F54 shape and skeleton activity word and performance counter options must agree");
 
     emit::Skeleton skeleton;
+    std::size_t tableShardSize = 0;
     runAgenda(std::span<const AgendaStep<SkeletonStep>>{skeletonAgenda}, [&](const auto& step) {
         switch (step.work) {
         case SkeletonStep::PlanSkeleton: {
             namespace render = emit::skeleton_detail;
             skeleton = render::makeSkeleton(graph, schedule, shape, options, threads);
             render::addPublicApi(skeleton, shape, options);
-            render::addActivity(skeleton, shape.activity, options);
+            tableShardSize = skeleton_detail::activityTableShardSize(options);
+            render::addActivity(skeleton, shape.activity, options, tableShardSize);
             render::addInput(skeleton, shape, options.maxFunctionOps);
             render::addEvent(skeleton, shape, options.maxFunctionOps);
             render::addCompute(skeleton, schedule, shape, options, threads);
@@ -428,6 +480,9 @@ emit::Skeleton planSkeleton(const core::Graph& graph, const Schedule& schedule,
             render::addFixedPoints(skeleton, shape, options, threads);
             break;
         }
+        case SkeletonStep::PlanTranslationUnits:
+            planTranslationUnits(skeleton, options, tableShardSize);
+            break;
         }
     });
     return skeleton;

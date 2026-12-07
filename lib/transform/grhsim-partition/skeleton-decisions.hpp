@@ -99,7 +99,8 @@ namespace wolvrix::lib::transform::emit::skeleton_detail {
 Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& schedule, Shape& shape,
                       const partition::SkeletonOptions& options, std::size_t threads);
 void addPublicApi(Skeleton& model, Shape& shape, const partition::SkeletonOptions& options);
-void addActivity(Skeleton& model, const ActivityPlan& activity, const partition::SkeletonOptions& options);
+void addActivity(Skeleton& model, const ActivityPlan& activity, const partition::SkeletonOptions& options,
+                 std::size_t shardSize);
 void addInput(Skeleton& model, Shape& shape, std::size_t maxOps);
 void addEvent(Skeleton& model, Shape& shape, std::size_t maxOps);
 void addCompute(Skeleton& model, const partition::Schedule& schedule, Shape& shape,

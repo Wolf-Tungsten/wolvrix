@@ -612,54 +612,6 @@ void renderTables(std::ostream& out, std::string_view header, std::span<const Mo
     }
 }
 
-std::vector<std::span<const ModelTable>> tableGroups(const Skeleton& model)
-{
-    std::vector<std::span<const ModelTable>> groups;
-    std::size_t base = 0;
-    while (base < model.tables.size()) {
-        std::size_t count = 0;
-        std::size_t entries = 0;
-        while (base + count < model.tables.size() && count < model.maxTuFunctions) {
-            const auto next = model.tables[base + count].entries.size();
-            if (next > model.maxTuTableEntries - entries) break;
-            entries += next;
-            ++count;
-        }
-        if (count == 0) throw std::logic_error("F54 table exceeds the translation-unit limit");
-        groups.push_back(std::span(model.tables).subspan(base, count));
-        base += count;
-    }
-    return groups;
-}
-
-std::vector<std::span<const ModelFunction>> functionGroups(const Skeleton& model)
-{
-    constexpr std::size_t sourceBudget = 512 * 1024;
-    const auto functions = std::span(model.functions);
-    std::vector<std::span<const ModelFunction>> groups;
-    for (std::size_t base = 0; base < functions.size();) {
-        std::size_t count = 0;
-        std::size_t bytes = 0;
-        while (base + count < functions.size() && count < model.maxTuFunctions) {
-            const auto& function = functions[base + count];
-            std::size_t next = 128 + function.name.size() + function.parameters.size();
-            for (const auto& statement : function.statements) {
-                next += statement.code.size() + 8;
-                if (model.dispatch == ComputeDispatch::Straight) {
-                    // Account for indentation in multi-line dispatch groups.
-                    next += 4 * std::ranges::count(statement.code, '\n');
-                }
-            }
-            if (count > 0 && bytes + next > sourceBudget) break;
-            bytes += next;
-            ++count;
-        }
-        groups.push_back(functions.subspan(base, count));
-        base += count;
-    }
-    return groups;
-}
-
 void renderMakefile(std::ostream& out, std::string_view archive, std::span<const File> headers,
                     std::span<const File> sources)
 {
@@ -827,8 +779,6 @@ void writeDictionaries(const std::filesystem::path& directory, std::span<UnitPro
 
 void writeModel(const Skeleton& model, const std::filesystem::path& output, std::size_t threads)
 {
-    if (model.maxTuFunctions == 0 || model.maxTuTableEntries == 0)
-        throw std::invalid_argument("F54 emit limits must be positive");
     const auto archive = "lib" + model.fileStem + ".a";
     std::vector<File> headers{{model.fileStem + ".hpp"}, {model.fileStem + "_runtime.hpp"},
                               {model.fileStem + "_internal.hpp"}, {model.fileStem + "_tables.hpp"}};
@@ -837,9 +787,8 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
     const auto& runtime = headers[1].path;
     const auto& internal = headers[2].path;
     const auto& tables = headers[3].path;
-    const auto tableBatches = tableGroups(model);
-    const auto functionGroupsBySize = functionGroups(model);
-    const auto functionBatches = functionGroupsBySize.size();
+    const auto functionBatches = model.functionGroups.size();
+    const auto tableBatches = model.tableGroups.size();
 
     std::filesystem::create_directories(output);
     writeFile(output, headers[0], [&](auto& out) { renderHeader(out, model); });
@@ -849,18 +798,22 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
     if (model.usesLargeBits)
         writeFile(output, headers[4], [&](auto& out) { out << largeBitsHeader; });
 
-    std::vector<File> sources(functionBatches + tableBatches.size() + 2);
+    std::vector<File> sources(functionBatches + tableBatches + 2);
     const auto renderSource = [&](std::size_t i, ProvenanceWriter* provenance) {
         auto& source = sources[i];
         if (i < functionBatches) {
+            const auto [first, count] = model.functionGroups[i];
             source.path = model.fileStem + "_tu" + std::to_string(i) + ".cpp";
             writeFile(output, source, [&](auto& out) {
-                renderFunctions(out, model, functionGroupsBySize[i], internal, provenance);
+                renderFunctions(out, model, std::span(model.functions).subspan(first, count), internal, provenance);
             });
-        } else if (i < functionBatches + tableBatches.size()) {
+        } else if (i < functionBatches + tableBatches) {
             const auto batch = i - functionBatches;
+            const auto [first, count] = model.tableGroups[batch];
             source.path = model.fileStem + "_tables" + std::to_string(batch) + ".cpp";
-            writeFile(output, source, [&](auto& out) { renderTables(out, tables, tableBatches[batch]); });
+            writeFile(output, source, [&](auto& out) {
+                renderTables(out, tables, std::span(model.tables).subspan(first, count));
+            });
         } else if (i == sources.size() - 2) {
             source.path = model.fileStem + "_runtime.cpp";
             writeFile(output, source, [&](auto& out) { out << "#include \"" << runtime << "\"\n" << runtimeSource; });
@@ -880,7 +833,8 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
             units[i].firstLine = provenanceId(nextLine);
             // Reserve disjoint ranges using the maximum number of marks.
             // Clang accepts positive virtual line numbers up to INT32_MAX.
-            for (const auto& function : functionGroupsBySize[i]) {
+            const auto [first, count] = model.functionGroups[i];
+            for (const auto& function : std::span(model.functions).subspan(first, count)) {
                 nextLine += 3;
                 for (const auto& statement : function.statements)
                     nextLine += 1 + std::ranges::count(statement.code, '\n');

@@ -53,8 +53,6 @@
 | E-24 | 通用模型 API 的兼容入口 | `grhsim-partition-skeleton` | 发射 | 已实现 |
 | E-26 | Compute 入口合并活动字的续轮请求 | `grhsim-partition-skeleton` | 发射 | 已实现 |
 | E-25 | 精确续轮发布点的静态计数 | `grhsim-partition-shape`、`grhsim-partition-skeleton`、`grhsim-emit-emit` | 发射 | 已实现 |
-| P-06 | 函数翻译单元切分 | `grhsim-emit-emit` | 分图 | 待迁移 → 分图 |
-| P-07 | 活动表翻译单元切分 | `grhsim-emit-emit` | 分图 | 待迁移 → 分图 |
 | E-01 | 模型文件角色与清单 | `grhsim-emit-emit` | 发射 | 已实现 |
 | E-02 | 公开类和 Impl 的固定接口 | `grhsim-emit-emit` | 发射 | 已实现 |
 | E-03 | Impl 聚合构造与对齐分配 | `grhsim-emit-emit` | 发射 | 已实现 |
@@ -73,7 +71,7 @@
 | E-95 | 发射成员与改写统计 | `grhsim-emit-stats` | 发射 | 已实现 |
 | E-82 | 模型和端口名称与公开复位输入 | `grhsim-partition-shape` | 发射 | 已实现 |
 
-**复核记录**　2026-12-07 复核原表 119 条。范围为 S-31～S-34、S-61～S-70，P-06～P-07、P-11～P-23、P-45～P-51、P-61～P-65、P-81～P-93，E-01～E-09、E-11～E-25、E-31～E-52、E-70～E-82、E-90～E-95。修订 117 条，补录 3 条。F55 R17 将 S-61～S-70 和 P-61～P-65 迁入化简表与分图表。F55 R18 迁出形态规划规则 P-23、P-45～P-52、P-81～P-93 和局部化简规则 S-31～S-34。F55 R19 将 P-11～P-21 迁入分图表。
+**复核记录**　2026-12-07 复核原表 119 条。范围为 S-31～S-34、S-61～S-70，P-06～P-07、P-11～P-23、P-45～P-51、P-61～P-65、P-81～P-93，E-01～E-09、E-11～E-25、E-31～E-52、E-70～E-82、E-90～E-95。修订 117 条，补录 3 条。F55 R17 将 S-61～S-70 和 P-61～P-65 迁入化简表与分图表。F55 R18 迁出形态规划规则 P-23、P-45～P-52、P-81～P-93 和局部化简规则 S-31～S-34。F55 R19 将 P-11～P-21 迁入分图表。F55 R20 将 P-06、P-07 迁入分图表。
 
 条目按 F55 第 4.1、4.2 节登记。F54 P1 至 P5 表示正确性性质，带连字符的编号为规则。分段及帧字段规划见 [P-92](partition-rules.md#p-92-大超节点的函数分段)，固定的分段发射见 E-13。r60 的短摘录来自 `ptmp/firrtl-ingest/F54/logperf/r60/event-staged/model/`，ROB 的路径相对于 `ptmp/firrtl-ingest/F54/rob/`，其余补充样本来自 F54 对应轮次的已有产物。
 
@@ -672,34 +670,11 @@
 
 ## `grhsim-emit-emit` · 模型文件发射
 
-### P-06 · 函数翻译单元切分
-
-- **动作与依据**　沿 `Skeleton.functions` 的顺序贪心打包相邻函数，给各组命名为 `<stem>_tuN.cpp`，组号从 0 起。
-- **条件与约束**
-  - 仅在函数列表非空时形成函数组。每组最多 `maxTuFunctions` 个函数。第一个函数可以单独超过 512 KiB；已有函数时，加入下一函数会严格超过预算才结束本组。
-  - 每函数估算 128 字节加名称及参数串长度，每语句加正文长度和 8 字节。只有 `straight` 再按每个正文换行加 4 字节，来源指令另行生成。
-  - writer 入参要求 `maxTuFunctions` 和 `maxTuTableEntries` 均为正，否则在任何文件发射前拒绝；骨架入口及选项解析亦要求正的函数数预算。切分保留函数、调用和调度顺序。
-- **是否固定与归属**　决定函数的文件分组，待迁分图。
-- **开关与默认**　`grhsim-partition-skeleton` 接收 `-max-tu-functions=32`、`-dispatch=switch`。F54 独立驱动 `--max-tu-functions=32`、`--dispatch` 省略时沿用 pass。Make 的 `F54_MAX_TU_FUNCTIONS=32`、`F54_DISPATCH` 空，LogPerf 包装默认传 256 个函数。
-- **例子**　函数依次为 `A(x), B(y), C(z)`，各估算 200 KiB，函数数上限为 32。第一组收 `A,B`，第二组收 `C`，分别写到 `<stem>_tu0.cpp`、`<stem>_tu1.cpp`。
-- **代码位置**　`lib/emit/grhsim-emit/writer.cpp` 的 `functionGroups`、`writeModel`。`lib/transform/grhsim-partition/passes.cpp` 的 `applySkeletonOption` 设置参数，`lib/transform/grhsim-emit/skeleton.cpp` 的 `makeSkeleton` 将预算和分派形态传入 `Skeleton`。
-- **状态**　待迁移 → 分图。
-
-### P-07 · 活动表翻译单元切分
-
-- **动作与依据**　沿 `Skeleton.tables` 的顺序贪心打包相邻表，按表数和总表项数限制 `<stem>_tablesN.cpp` 的大小，组号从 0 起。
-- **条件与约束**　每组至多 `maxTuFunctions` 张表、`maxTuTableEntries` 个表项，恰等于上限可入组。两个上限必须为正，单表项数超限时报错。结构字段 `maxTuTableEntries` 的初值为 2048，正常骨架入口以 `max(65536, maxFunctionOps * maxTuFunctions)` 覆盖该值，先检查乘积是否超过 `size_t` 上限。表名、表内顺序及索引保持。
-- **是否固定与归属**　决定活动表的文件分组，待迁分图。
-- **开关与默认**　`grhsim-partition-skeleton`、F54 独立驱动和 Make 的函数操作数及 TU 函数数上限分别为 64 和 32。对应 `-max-function-ops`、`-max-tu-functions`，`--max-function-ops`、`--max-tu-functions`，`F54_MAX_FUNCTION_OPS`、`F54_MAX_TU_FUNCTIONS`。LogPerf 包装的 TU 函数数上限默认传 256。
-- **例子**　LogPerf r60 的值读者表依次有 894 个偏移、65536 个读者项、7360 个剩余读者项。65536 项的上限令三张表分别从 `grhsim_LogPerfEndpoint_tables0.cpp`、`grhsim_LogPerfEndpoint_tables1.cpp`、`grhsim_LogPerfEndpoint_tables2.cpp` 开始。
-- **代码位置**　`lib/emit/grhsim-emit/writer.cpp` 的 `tableGroups`、`writeModel`。`lib/transform/grhsim-partition/skeleton.cpp` 的 `activityTableShardSize` 计算表项预算，`planValueActivityTables`、`planStateActivityTable` 规划对应布局。`lib/transform/grhsim-emit/skeleton.cpp` 的 `addActivity` 把表及预算填入 `Skeleton`。
-- **状态**　待迁移 → 分图。
-
 ### E-01 · 模型文件角色与清单
 
 - **图结构与生成的 C++**　`Skeleton` 的名称、函数组、活动表组和类型能力标记形成公开头、内部头、运行时头和源、表头和分组源、函数组源和 API 源。普通函数体沿签名和语句顺序输出，语句的每条非空行增加四空格。生成 `Makefile` 和 `manifest.json`，清单的 `sources` 依次列函数组、表组、运行时和 API，`archive` 为拟归档的 `lib<stem>.a`。
 - **条件**
-  - 发射入口要求函数数与表项数的 TU 上限均为正，且每张表能单独装入 P-07 的表项预算。运行时头、内部头和表头随公开头固定写出，`usesLargeBits` 时再写大位宽头。普通函数正文逐行缩进，保留正文空行。
+  - 按 `Skeleton` 中已定的函数组和活动表组写源文件。运行时头、内部头和表头随公开头固定写出，`usesLargeBits` 时再写大位宽头。普通函数正文逐行缩进，保留正文空行。
   - 单文件以二进制先写 `.tmp`，写失败、无法取得长度、计行未读到 EOF 或改名失败时发射失败。计行以 65536 字节块统计换行。C++ 文件数、行数、字节数仅计清单中的头与源。精确续轮与来源追踪分别控制七类发布统计、四个来源字段。
   - F54 驱动在模型目录同级暂存。目标为符号链接、已有非目录、检查点目录或其祖先，或非空且禁覆盖时拒绝。HDLBits 别名仅在请求且目标别名头缺失时补写。发射成功后替换旧模型，发布时新目录改名失败会尝试恢复旧目录。
 - **是否固定与归属**　按给定分组和能力标记写产物，归发射。函数、活动表的分组决定见 P-06、P-07。
@@ -906,7 +881,7 @@
 | --- | --- | --- | --- | --- | --- |
 | `grhsim-partition-shape` 调用发射映射 | `lib/transform/grhsim-emit/shape.cpp`、`shape-internal.hpp` | 按已定存储、守卫和各操作形态构造语句 | E-10、E-17～E-19、E-25、E-31～E-52、E-70～E-82、E-90 | 发射 |
 | `grhsim-partition-skeleton` 调用固定骨架 | `lib/transform/grhsim-emit/skeleton.cpp` 的 `makeSkeleton`、`addPublicApi`、`addActivity`、`addInput`、`addEvent`、`addCompute`、`addNba`、`addOutput`、`addFixedPoints` | 按已定结构构造求值阶段、超节点入口、活动表索引、固定点入口和公开 API | P-22、E-11～E-26、E-90 | 发射 |
-| `grhsim-emit-emit` | `lib/emit/grhsim-emit/writer.cpp`、`lib/emit/grhsim-emit/runtime_text.hpp`、`lib/transform/grhsim-emit/passes.cpp` | 按模型骨架发出 C++ 源、头、Makefile、清单及辅助数据 | E-25、P-06、P-07、E-01、E-02、E-03、E-04、E-05、E-06、E-07、E-08、E-09、E-10、E-90 | 固定映射归发射。函数和表的翻译单元分组由代码现状补登记为分图决定。 |
+| `grhsim-emit-emit` | `lib/emit/grhsim-emit/writer.cpp`、`lib/emit/grhsim-emit/runtime_text.hpp`、`lib/transform/grhsim-emit/passes.cpp` | 按模型骨架及既定翻译单元分组发出 C++ 源、头、Makefile、清单及辅助数据 | E-25、E-01、E-02、E-03、E-04、E-05、E-06、E-07、E-08、E-09、E-10、E-90 | 发射 |
 | `grhsim-emit-verify` | `lib/transform/grhsim-emit/verify.cpp`、`lib/transform/grhsim-partition/local.cpp`、`lib/transform/grhsim-emit/passes.cpp` | 校验调度、局部计划和形态，按需写检查点 | E-90、E-91、E-92、E-93、E-94 | 发射。继续执行局部计划的专属校验 E-91。 |
 | `grhsim-emit-stats` | `lib/transform/grhsim-emit/passes.cpp`、`lib/transform/grhsim-partition/local.cpp` | 记录 Compute 成员和发射改写计数 | E-95 | 发射。 |
 
@@ -924,11 +899,10 @@
 | 独立流程输出目录 | 独立入口 `--output`、Make `F54_STAGE3_OUTPUT` | 独立入口必填，`run_f54_stage3` 默认 `$(F54_R03_WORK)/design` | 阶段检查点、模型统计、计时及生成模型的上级目录，模型放在其中的 `model/`。E-01、E-06～09、E-90、E-95 |
 | 香山模型输出目录 | `--emit-cpp-dir` | 缺省为 `<阶段产物目录>/model` | 设定生成模型目录，E-01、E-06～09 |
 | 香山阶段产物目录 | `--checkpoint-dir`、`F54_XS_GENERATION`（F54 香山包装） | 香山入口缺省为最终 GRH 同目录的 `event-staged/`；F54 香山包装传 `$(F54_XS_WORK)/generation` | 阶段检查点和统计的目录，并为模型目录提供默认上级。E-01、E-90、E-95 |
-| `-max-function-ops` | `--max-function-ops`、`--event-staged-max-function-ops`、`F54_MAX_FUNCTION_OPS` | 64，香山入口接受 1～2147483647 | 形态规划和骨架共用参数，控制函数批、作用域、表分片及超节点分段。P-07、P-11、P-14、P-23、P-89、P-92、E-12～15 |
-| `-max-tu-functions` | `--max-tu-functions`、`--event-staged-max-tu-functions`、`F54_MAX_TU_FUNCTIONS`，`LOGPERF_TU_FUNCTIONS` | 32，LogPerf 包装默认传 256，香山入口接受 1～2147483647 | 翻译单元的函数／表个数及活动表分片，P-06～07、P-14 |
+| `-max-function-ops` | `--max-function-ops`、`--event-staged-max-function-ops`、`F54_MAX_FUNCTION_OPS` | 64，香山入口接受 1～2147483647 | 形态规划和骨架共用参数，发射消费其确定的函数批、作用域和段界。E-12～E-15，分图开关见分图表 |
 | `-max-eval-rounds` | `--max-eval-rounds`、香山 `--max-round`、`F54_MAX_EVAL_ROUNDS` | pass 和独立入口 256，香山脚本通用入口 100000，F54 香山、ROB 及 LogPerf 包装传 256 | 求值收敛上限，E-11 |
 | `-max-fixed-point-rounds` | `grhsim-partition-skeleton` 直接指定 | 256 | 固定点迭代上限，E-15 |
-| `-dispatch` | `--dispatch`、`--event-staged-dispatch`、`F54_DISPATCH` | pass `switch`，F54 Python 缺省不转发，Make 空 | 选 `switch` 或 `straight`，影响扫描、内联、活动字和 TU 字节估计，P-06、P-15～19、P-21、E-23 |
+| `-dispatch` | `--dispatch`、`--event-staged-dispatch`、`F54_DISPATCH` | `grhsim-partition-skeleton` 默认 `switch`，F54 Python 缺省不转发，Make 空 | 固定骨架映射按已定分派形态传递来源标记，E-23，分图开关见分图表 |
 | `-round-continuation` | `--round-continuation`、`--event-staged-round-continuation`、`F54_ROUND_CONTINUATION` | `grhsim-partition-shape` 默认 `legacy`，F54 Python 缺省不转发，Make 空 | 选 `legacy` 或 `precise`，P-12～13、P-20～21、P-84～85、E-01、E-11、E-17～19、E-22、E-25、E-73、E-77、E-92 |
 | `-dynamic-counts` | `--dynamic-counts`、`--event-staged-dynamic-counts`、`F54_DYNAMIC_COUNTS` | 0 | `grhsim-partition-shape`、`grhsim-partition-skeleton`、`grhsim-emit-emit` 传同一值。加入计数，强制保留性能计数并关闭活动字局部寄存器形态，P-15～17、P-19、P-21、E-02、E-05～06、E-21～22、E-73～75、E-77、E-90 |
 | `-inline-limits` | `--inline-limits`、`--event-staged-inline-limits`、`F54_INLINE_LIMITS` | pass 0，F54 Python 缺省不转发，Make 空 | 启用带字节预算的 switch 内联选型，P-17 |
@@ -967,11 +941,7 @@
 
 ## 待迁移清单
 
-下表的逐字节判断均为推断，按 F55 第 9.1 节的默认配置评估。迁移时保留现有阈值、语句顺序以及名称分配方式。当前发射表有 2 条待迁移，均归分图。
-
-| 类别 | 规则 | 去向 | 逐字节一致的条件 |
-| --- | --- | --- | --- |
-| 翻译单元切分 | P-06～P-07 | 分图 | 保持文件分组、字节估算和表项预算。来源 TU 的虚拟行分配随分组改变。 |
+当前发射表有 0 条待迁移。
 
 ## 运行时保留分支
 

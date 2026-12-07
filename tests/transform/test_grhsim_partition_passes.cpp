@@ -1,4 +1,5 @@
 #include "core/op_definition.hpp"
+#include "../../lib/transform/grhsim-event-session.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
@@ -182,6 +183,22 @@ void testPartitionStatsAndRegistration()
     manager.addPass(std::move(skeletonPass));
     PassDiagnostics diagnostics;
     require(manager.run(f.design, diagnostics).success, "stage-three plan rejected the serialized schedule");
+    const auto& plan = requireSessionValue<transform::event_staged::SessionPlan>(
+        &session, transform::event_staged::planSessionKey(g));
+    require(plan.skeleton.has_value(), "skeleton pass did not publish a skeleton");
+    const auto& model = *plan.skeleton;
+    require(!model.functions.empty() && model.functionGroups.size() == model.functions.size(),
+            "the skeleton plan must put one function in each translation unit");
+    for (std::size_t i = 0; i < model.functionGroups.size(); ++i) {
+        const auto& group = model.functionGroups[i];
+        require(group.first == i && group.count == 1, "function translation units changed function order");
+    }
+    require(model.tableGroups.size() == model.tables.size(),
+            "the skeleton plan must put one activity table in each translation unit");
+    for (std::size_t i = 0; i < model.tableGroups.size(); ++i) {
+        const auto& group = model.tableGroups[i];
+        require(group.first == i && group.count == 1, "activity table translation units changed table order");
+    }
 }
 
 void testFixedPointCapacity()

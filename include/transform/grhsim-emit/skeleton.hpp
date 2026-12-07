@@ -54,6 +54,11 @@ struct ModelTable {
 };
 
 struct Skeleton {
+    struct TranslationUnit {
+        std::size_t first;
+        std::size_t count;
+    };
+
     std::string className;
     std::string fileStem;
     std::vector<std::string> publicMembers;
@@ -61,15 +66,14 @@ struct Skeleton {
     std::vector<std::string> declarations;
     std::vector<ModelFunction> functions;
     std::vector<ModelTable> tables;
+    std::vector<TranslationUnit> functionGroups;
+    std::vector<TranslationUnit> tableGroups;
     PublicationStats publications;
     bool preciseRoundContinuation = false;
-    std::size_t maxTuFunctions = 32;
-    std::size_t maxTuTableEntries = 2048;
     int32_t maxNativeWidth = 0;
     bool usesLargeBits = false;
     bool dynamicCounts = false;
     bool activityDrivenOutputs = false;
-    ComputeDispatch dispatch = ComputeDispatch::Switch;
     const core::Graph* provenanceGraph = nullptr;
     std::vector<core::detail::FirrtlProvenance> nodeProvenance;
     std::vector<partition::NodeId> computeProvenanceSlots;

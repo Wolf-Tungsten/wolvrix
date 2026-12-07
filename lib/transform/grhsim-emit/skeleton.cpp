@@ -248,10 +248,9 @@ void addMaskRows(Skeleton& model, const std::string& name, const plan::ActivityT
 
 } // namespace
 
-void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity, const SkeletonOptions& options)
+void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity, const SkeletonOptions& options,
+                                  std::size_t shardSize)
 {
-    const auto shardSize = plan::activityTableShardSize(options);
-    model.maxTuTableEntries = shardSize;
     const auto words = activity.slots.size() / activityWordBits +
         (activity.slots.size() % activityWordBits != 0);
     model.privateMembers.push_back("std::array<std::uint64_t, " + std::to_string(words) + "> active_{};");
@@ -976,12 +975,10 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
     model.publicMembers = std::move(shape.publicMembers);
     model.privateMembers = std::move(shape.members);
     model.declarations = std::move(shape.declarations);
-    model.maxTuFunctions = options.maxTuFunctions;
     model.maxNativeWidth = shape.maxNativeWidth;
     model.usesLargeBits = shape.usesLargeBits;
     model.dynamicCounts = options.dynamicCounts;
     model.activityDrivenOutputs = schedule.cones.activityDrivenOutputs;
-    model.dispatch = options.dispatch;
     model.publications = shape.activity.publications;
     model.preciseRoundContinuation = shape.activity.preciseRoundContinuation;
 

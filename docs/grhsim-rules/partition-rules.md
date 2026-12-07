@@ -7,6 +7,8 @@
 | P-03 | 求闭包并分配锥归属 | `grhsim-partition-cones` | 分图 | 已实现 | `classifyCones` |
 | P-04 | 标记跨相位和输出可见值 | `grhsim-partition-cones` | 分图 | 已实现 | `classifyCones` |
 | P-05 | 按副作用拓扑建立 Compute 单运算单位 | `grhsim-partition-coarsen` | 分图 | 已实现 | `coarsenGraph` |
+| P-06 | 函数翻译单元切分 | `grhsim-partition-skeleton` | 分图 | 已实现 | `PlanTranslationUnits` |
+| P-07 | 活动表翻译单元切分 | `grhsim-partition-skeleton` | 分图 | 已实现 | `PlanTranslationUnits` |
 | P-11 | 阶段语句分批和调度树 | `grhsim-partition-skeleton` | 分图 | 已实现 | `PlanSkeleton` |
 | P-12 | 边界值活动字内联与表回退 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
 | P-13 | 状态活动字内联与表回退 | `grhsim-partition-shape` / `grhsim-partition-skeleton` | 分图 | 已实现 | `PlanStorageAndScopes`、`PlanSkeleton` |
@@ -98,9 +100,9 @@
 
 `tryAction` 应用通过检查且判据为正的候选。`runCandidates` 在单个动作内支持按顺序应用全部合格候选（`All`），或每次取最大正判据（`Best`，判据并列保留先遇到的候选）。`AfterScan` 表示一次有序扫描，`NoApplicableCandidate` 表示持续扫描直至无法再应用动作。v0 沿用现有扫描路线。复制在初评排序后采用 `All`、`AfterScan`，每次应用前更新候选并重算判据和预算。
 
-[分图日程 v0 全表](README.md#分图日程-v0)登记从定锥到定序的全部步骤、各 pass 下的动作、候选挑选方式、停止条件与变体，也登记校验、统计、局部化简与读写规划、形态规划及骨架结构规划。前置准备和纯拓扑排序、压实、边界重建以日程步登记。上表每条规则对应一个或多个动作或日程步，P-100～P-110 属于独立校验规则。
+[分图日程 v0 全表](README.md#分图日程-v0)登记从定锥到定序的全部步骤、各 pass 下的动作、候选挑选方式、停止条件与变体，也登记校验、统计、局部化简与读写规划、形态规划、骨架结构及翻译单元规划。前置准备和纯拓扑排序、压实、边界重建以日程步登记。上表每条规则对应一个或多个动作或日程步，P-100～P-110 属于独立校验规则。
 
-外层驱动 `scripts/f54/partition.py` 的 `STEPS` 与 `run_partition` 按原 pass 顺序运行，`passes.cpp::StagePass::run` 分派给各 pass 的入口。分图 pass 内由 `partition.cpp::partitionAgenda`、`duplicate.cpp::duplicateAgenda`、`order.cpp::orderAgenda`、`order.cpp::orderedGraphAgenda`、`local.cpp::localAgenda`、`shape.cpp::shapeAgenda` 和 `skeleton.cpp::skeletonAgenda` 登记步骤，交由 `runAgenda` 逐步执行。`classifyCones` 与 `coarsenGraph` 保留准备算法。各 pass 之间通过会话或检查点传递调度。`scripts/f54/emit.py` 使用已验证的调度或从阶段二检查点恢复，在同一会话中依次进行局部规划、形态规划、发射校验、发射统计和骨架结构规划。
+外层驱动 `scripts/f54/partition.py` 的 `STEPS` 与 `run_partition` 按原 pass 顺序运行，`passes.cpp::StagePass::run` 分派给各 pass 的入口。分图 pass 内由 `partition.cpp::partitionAgenda`、`duplicate.cpp::duplicateAgenda`、`order.cpp::orderAgenda`、`order.cpp::orderedGraphAgenda`、`local.cpp::localAgenda`、`shape.cpp::shapeAgenda` 和 `skeleton.cpp::skeletonAgenda` 登记步骤，交由 `runAgenda` 逐步执行。`classifyCones` 与 `coarsenGraph` 保留准备算法。各 pass 之间通过会话或检查点传递调度。`scripts/f54/emit.py` 使用已验证的调度或从阶段二检查点恢复，在同一会话中依次进行局部规划、形态规划、发射校验、发射统计、骨架结构及翻译单元规划。
 
 ## 规则条目
 
@@ -155,6 +157,28 @@
 - **例子**。外层图有 `one=1'b1`、`a1=bitXor(u,v)`、`g=bitAnd(e,h)`、`c1=systemTask(one,g,a1)`、`a2=bitOr(u,v)`、`c2=systemTask(one,g,a2)`，其中 `u,v,e,h` 为一位输入。两任务皆为 `eventDriven=false` 的 `$display`，实参依次为恒真 `fire`、`callCond` 和显示值。单位顺序为 `[one] [g] [a1] [c1] [a2] [c2]`，其中 `c1` 在图中先于 `c2`。
 - **归属与状态**。已实现。分图建立后续候选的执行单元和定序基础，IR 运算数保持，依赖当前锥归属，依据静态结构。
 - **代码位置**。`lib/transform/grhsim-partition/partition.cpp` 的 `coarsenGraph`，同目录 `order.cpp` 的 `computeOperands`、`operationOrder`、`effectTopologicalOperations`，`cones.cpp` 的 `isDelayedDisplay`。入口见 `passes.cpp` 的 `StagePass::run`，调度存取见 `checkpoint.cpp` 的 `publishSchedule`、`readSchedule`。
+
+### P-06 · 函数翻译单元切分
+
+- **动作、依据与约束** 沿 `Skeleton.functions` 的顺序贪心打包相邻函数，将各组的起点和数量记入 `Skeleton.functionGroups`。写出器按组序写 `<stem>_tuN.cpp`，组号从 0 起。
+- **条件**
+  - 每组至多 `maxTuFunctions` 个函数。组内已有函数且加入下一函数后估算字节数严格大于 512 KiB 时结束本组。第一个函数即使独自超出字节预算也能入组。空列表无组。
+  - 每函数估算 128 字节加名称及参数串长度，每语句增加正文长度和 8 字节。`straight` 下每个正文换行再增加 4 字节，用于估计多行语句的缩进。来源指令由发射生成。
+- **开关与默认** `grhsim-partition-skeleton` 的 `-max-tu-functions` 默认 32，`-dispatch` 默认 `switch`。F54 独立驱动的 `--max-tu-functions` 同样默认 32，省略 `--dispatch` 时沿用 pass 默认。Make 的 `F54_MAX_TU_FUNCTIONS` 默认 32，`F54_DISPATCH` 默认空，LogPerf 包装的 `LOGPERF_TU_FUNCTIONS` 默认 256。函数数上限须为正。
+- **例子** 函数依次为 `A(x), B(y), C(z)`，各估算 200 KiB，函数数上限为 32。组 `[A,B]` 的合计为 400 KiB，加入 `C` 会达到 600 KiB。写出器将 `[A,B]` 和 `[C]` 分别写到 `<stem>_tu0.cpp` 和 `<stem>_tu1.cpp`。若函数数上限为 1，每个函数自成一组。
+- **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` 的 `skeletonAgenda`、`planTranslationUnits`、`planFunctionGroups`。同目录 `passes.cpp` 的 `applySkeletonOption` 解析相关选项。
+- **是否固定与归属** 分图按函数数和源码估算量确定文件边界。
+- **状态** 已实现。
+
+### P-07 · 活动表翻译单元切分
+
+- **动作、依据与约束** 沿 `Skeleton.tables` 的顺序贪心打包相邻表，将各组的起点和数量记入 `Skeleton.tableGroups`。写出器按组序写 `<stem>_tablesN.cpp`，组号从 0 起。
+- **条件** 每组至多 `maxTuFunctions` 张表，组内总表项数上限为 `max(65536, maxFunctionOps * maxTuFunctions)`。恰等于上限仍可入组，单张表超限则报错，空列表无组。两个选项均须为正，计算表项预算前检查乘积能否用 `size_t` 表示。P-14 按同一表项预算分片。
+- **开关与默认** `grhsim-partition-skeleton`、F54 独立驱动和 Make 的函数操作数及 TU 函数数上限分别为 64 和 32。对应 `-max-function-ops`、`-max-tu-functions`，`--max-function-ops`、`--max-tu-functions`，`F54_MAX_FUNCTION_OPS`、`F54_MAX_TU_FUNCTIONS`。LogPerf 包装的 `LOGPERF_TU_FUNCTIONS` 默认 256。
+- **例子** LogPerf r60 的值读者表依次有 894 个偏移、65536 个读者项、7360 个剩余读者项。65536 项的上限令三张表分别从 `grhsim_LogPerfEndpoint_tables0.cpp`、`grhsim_LogPerfEndpoint_tables1.cpp`、`grhsim_LogPerfEndpoint_tables2.cpp` 开始。
+- **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` 的 `activityTableShardSize` 计算表项预算，`skeletonAgenda` 登记分组步骤，`planTranslationUnits` 调用 `planTableGroups` 规划组边界。活动表如何形成见 P-14。
+- **是否固定与归属** 分图按表数和表项数确定文件边界。
+- **状态** 已实现。
 
 ### P-11 · 阶段语句分批和调度树
 
@@ -1106,7 +1130,7 @@
 | `grhsim-partition-stats` | `lib/transform/grhsim-partition/partition.cpp`、`passes.cpp`（同目录） | 输出边、超节点和复制的结构统计 | 见「分图结构统计」 | 分图 |
 | `grhsim-partition-local` | `lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::runLocal`，`lib/transform/grhsim-partition/local.cpp` 的 `localAgenda`、`buildLocalPlan`，`include/transform/grhsim-partition/local.hpp` | 在已定序的 Compute 超节点内调用化简规则集，规划重复状态读、聚合读写及局部缓存，提供 `LocalPlan` | P-61～P-65，调用 S-61～S-70 | 分图 |
 | `grhsim-partition-shape` | `lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::runShape`、`shape.cpp` 的 `planShape`、`shapeAgenda`、`planStorageAndScopes`、`skeleton.cpp` 的 `buildActivityPlan`，`include/transform/grhsim-partition/shape.hpp` | 选择活动行、持久和局部存储、守卫、分段和各操作的实现形态，交错调用局部化简与固定映射，产出 `Shape` | P-12～P-13、P-20～P-21、P-23、P-45～P-52、P-81～P-93，调用 S-31～S-34 | 分图 |
-| `grhsim-partition-skeleton` | `lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::runSkeleton`、`skeleton.cpp` 的 `planSkeleton`、`skeletonAgenda`，`include/transform/grhsim-partition/skeleton.hpp` | 规划函数批次、表分片、分派与内联，按原序调用固定骨架映射，产出 `Skeleton` | P-11、P-13～P-19、P-21，调用固定骨架和来源映射 | 分图 |
+| `grhsim-partition-skeleton` | `lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::runSkeleton`、同目录 `skeleton.cpp` 的 `planSkeleton`、`skeletonAgenda`、`planTranslationUnits`，`include/transform/grhsim-partition/skeleton.hpp` | 规划函数批次、表分片、分派与内联，按原序调用固定骨架映射，将翻译单元分组写入 `Skeleton` | P-06、P-07、P-11、P-13～P-19、P-21，调用固定骨架和来源映射 | 分图 |
 
 十个分图 pass 见 `lib/transform/pass_factory.cpp` 的 `availableTransformPasses`。它们经同文件的 `makePass` 和 `lib/transform/grhsim-partition/passes.cpp` 的 `makePartitionPass`、`StagePass::run` 分派。局部计划步按 F55 §8.4 在分图中调用化简规则库。`grhsim-partition-shape` 选择 P-92 段界及帧字段。E-13 按既定段界发出函数和调用。
 
@@ -1142,11 +1166,11 @@
 | 入口 `checkpoint-dir` | 整机 `--checkpoint-dir` | 缺省为 final GRH 的父目录下 `event-staged/`，控制阶段二检查点、模型和计时的上级目录。 |
 | 入口 `F54_PROVENANCE` | 环境变量 `F54_PROVENANCE`，LogPerf 包装的 `LOGPERF_PROVENANCE` | 进程未设时为关，LogPerf 包装默认传 `1`。值 `1` 启用 FIRRTL 来源，并让完整流程收集各阶段二 pass 的来源覆盖。P-70／P-71 克隆保留来源信息，来源统计也覆盖其他规则。 |
 | `grhsim-partition-shape -segment-large-supernodes=0/1` | `emit.py --segment-large-supernodes`，整机 `--event-staged-segment-large-supernodes`，`F54_SEGMENT_LARGE_SUPERNODES` | 两个入口缺省均省略，Make 默认空，pass 生效默认 0。skeleton 读取既定段界。见 P-92。 |
-| `grhsim-partition-shape`、`grhsim-partition-skeleton` 的 `-max-function-ops=N` | `emit.py --max-function-ops`，整机 `--event-staged-max-function-ops`，`F54_MAX_FUNCTION_OPS` | 默认 64，正整数，整机入口上限 `2147483647`。P-92 用它确定超节点段界，P-11 用于函数分批，P-14 用于表分片。 |
-| `grhsim-partition-skeleton -max-tu-functions=N` | `emit.py --max-tu-functions`，整机 `--event-staged-max-tu-functions`，`F54_MAX_TU_FUNCTIONS`、`LOGPERF_TU_FUNCTIONS` | 默认 32，LogPerf 包装默认 256，整机入口上限 `2147483647`。P-14 用于表分片，写出器读取同一预算做 P-06、P-07。 |
+| `grhsim-partition-shape`、`grhsim-partition-skeleton` 的 `-max-function-ops=N` | `emit.py --max-function-ops`，整机 `--event-staged-max-function-ops`，`F54_MAX_FUNCTION_OPS` | 默认 64，正整数，整机入口上限 `2147483647`。P-92 用于超节点段界，P-11 用于函数分批，P-07 和 P-14 共用由它计算的表项预算。 |
+| `grhsim-partition-skeleton -max-tu-functions=N` | `emit.py --max-tu-functions`，整机 `--event-staged-max-tu-functions`，`F54_MAX_TU_FUNCTIONS`、`LOGPERF_TU_FUNCTIONS` | 默认 32，LogPerf 包装默认 256，整机入口上限 `2147483647`。P-06、P-07 用它限制每组的函数数或表数，P-07、P-14 用它计算表项预算。 |
 | `grhsim-partition-skeleton -max-eval-rounds=N` | `emit.py --max-eval-rounds`，整机 `--max-round`，`F54_MAX_EVAL_ROUNDS` | pass 和独立入口默认 256，香山脚本通用入口默认 100000。F54 香山、ROB 和 LogPerf 包装默认传 256，固定求值入口见 E-11。 |
 | `grhsim-partition-skeleton -max-fixed-point-rounds=N` | 直接 pass 参数 | 默认 256，传给 E-15 固定点迭代入口。 |
-| `grhsim-partition-skeleton -dispatch=switch/straight` | `emit.py --dispatch`，整机 `--event-staged-dispatch`，`F54_DISPATCH` | 默认 `switch`，外围省略，Make 默认空，见 P-15～P-19、P-21。 |
+| `grhsim-partition-skeleton -dispatch=switch/straight` | `emit.py --dispatch`，整机 `--event-staged-dispatch`，`F54_DISPATCH` | 默认 `switch`，外围省略，Make 默认空，影响活动字规划及 TU 字节估算，见 P-06、P-15～P-19、P-21。 |
 | `grhsim-partition-skeleton -inline-limits=0/1` | `emit.py --inline-limits`，整机 `--event-staged-inline-limits`，`F54_INLINE_LIMITS` | 默认 0，外围省略，Make 默认空。动态计数关闭且开关为 1 时启用两种 switch 的字节预算，见 P-17。 |
 | `grhsim-partition-shape -round-continuation=legacy/precise` | `emit.py --round-continuation`，整机 `--event-staged-round-continuation`，`F54_ROUND_CONTINUATION` | 默认 `legacy`，外围省略，Make 默认空。P-84、P-85 消费既定的续轮和后向位。 |
 | `grhsim-partition-shape`、`grhsim-partition-skeleton`、`grhsim-emit-emit` 的 `-dynamic-counts=0/1` | `emit.py --dynamic-counts`，整机 `--event-staged-dynamic-counts`，`F54_DYNAMIC_COUNTS` | 默认 0。三处入口使用同一值。开启后关闭局部活动字和 switch 的预算内联，并保留性能计数。 |

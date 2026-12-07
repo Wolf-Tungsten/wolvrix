@@ -127,7 +127,7 @@ bool annotateWriteGroups(Graph& graph, std::size_t threads, bool enabled, StateS
 
 std::string stateCountKey(std::string_view point, std::string_view field)
 {
-    return "f54.state." + std::string(point) + "." + std::string(field);
+    return "grhsim.simplify.state." + std::string(point) + "." + std::string(field);
 }
 
 void publishStateCounts(Graph& graph, std::string_view point, const StateCounts& counts)
@@ -199,7 +199,7 @@ bool optimizeState(Graph& graph, std::size_t threads, const StateOptions& option
     publishStateCounts(graph, "before", before);
     publishStateCounts(graph, "after", after);
     for (const auto& [name, member] : stateCounters) {
-        const auto key = "f54.state." + std::string(name);
+        const auto key = "grhsim.simplify.state." + std::string(name);
         auto count = stats.*member;
         if (member != &StateStats::groups && member != &StateStats::groupedWrites)
             count += std::get<int64_t>(graph.metadata(key).value_or(int64_t{0}));
@@ -406,7 +406,7 @@ public:
                                 return graph->opKind(op) == fixedPoint;
                             });
                             for (std::size_t i = 0; i < assemblyRewrites.size(); ++i) {
-                                const auto prefix = "f54.r14." + std::string(assemblyRewriteNames[i]);
+                                const auto prefix = "grhsim.simplify.assembly." + std::string(assemblyRewriteNames[i]);
                                 assemblyRewrites[i][0] += std::get<int64_t>(
                                     graph->metadata(prefix + ".matches").value_or(int64_t{0}));
                                 assemblyRewrites[i][1] += std::get<int64_t>(
@@ -414,14 +414,14 @@ public:
                             }
                             for (std::size_t i = 0; i < readRewrites.size(); ++i)
                                 readRewrites[i] += std::get<int64_t>(graph->metadata(
-                                    "f54.read." + std::string(readRewriteNames[i])).value_or(int64_t{0}));
+                                    "grhsim.simplify.read." + std::string(readRewriteNames[i])).value_or(int64_t{0}));
                             if (graph->metadata(stateCountKey("before", "states"))) {
                                 state.present = true;
                                 accumulateStateCounts(*graph, "before", state.before);
                                 accumulateStateCounts(*graph, "after", state.after);
                                 for (const auto& [key, member] : stateCounters)
                                     state.stats.*member += std::get<int64_t>(*graph->metadata(
-                                        "f54.state." + std::string(key)));
+                                        "grhsim.simplify.state." + std::string(key)));
                             }
                         }
                         info(*graph, "stage-one operations=" + std::to_string(graph->operations().size()));

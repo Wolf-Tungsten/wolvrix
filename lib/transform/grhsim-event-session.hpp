@@ -23,7 +23,7 @@ struct SessionPlan {
 };
 
 inline std::string planSessionKey(const core::Graph& graph) {
-    return "f54.stage3.plan/" + graph.symbol();
+    return "grhsim.partition.plan/" + graph.symbol();
 }
 
 } // namespace wolvrix::lib::transform::event_staged

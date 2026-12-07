@@ -31,10 +31,10 @@ struct FirrtlCoverage {
     uint64_t truncated = 0;
 };
 
-inline constexpr std::string_view firrtlProvenanceKey = "f54.firrtl.provenance";
-inline constexpr std::string_view firrtlTruncationKey = "f54.firrtl.provenance-truncated";
-inline constexpr std::string_view firrtlSyntheticKey = "f54.firrtl.provenance-synthetic";
-inline constexpr std::string_view firrtlInstanceKey = "f54.firrtl.provenance-instance";
+inline constexpr std::string_view firrtlProvenanceKey = "grhsim.firrtl.provenance";
+inline constexpr std::string_view firrtlTruncationKey = "grhsim.firrtl.provenance-truncated";
+inline constexpr std::string_view firrtlSyntheticKey = "grhsim.firrtl.provenance-synthetic";
+inline constexpr std::string_view firrtlInstanceKey = "grhsim.firrtl.provenance-instance";
 
 inline bool isFirrtlProvenanceKey(std::string_view key) {
     return key == firrtlProvenanceKey || key == firrtlTruncationKey || key == firrtlSyntheticKey ||

@@ -11,9 +11,9 @@
 namespace wolvrix::lib::transform::partition {
 
 inline constexpr std::size_t minDecodeRows = 8;
-inline constexpr std::string_view decodeFamilyAttr = "f54.decode-family";
-inline constexpr std::string_view decodeFamilyCountMetadata = "f54.decode-family-count";
-inline constexpr std::string_view decodeComparisonCountMetadata = "f54.decode-comparison-count";
+inline constexpr std::string_view decodeFamilyAttr = "grhsim.partition.decode.family";
+inline constexpr std::string_view decodeFamilyCountMetadata = "grhsim.partition.decode.family-count";
+inline constexpr std::string_view decodeComparisonCountMetadata = "grhsim.partition.decode.comparison-count";
 
 struct DecodeRow {
     uint64_t constant;

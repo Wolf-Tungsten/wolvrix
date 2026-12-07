@@ -8,6 +8,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifndef WOLF_SV_EMIT_ARTIFACT_DIR
@@ -48,7 +49,8 @@ void checkBoth(const std::filesystem::path &path, const std::string &text) {
     require(stored(actual) == stored(expected), "file/text load differ: " + path.string());
 }
 
-void checkRejected(const std::filesystem::path &path, const std::string &text) {
+void checkRejected(const std::filesystem::path &path, const std::string &text,
+                   std::string_view expectedDiagnostic = {}) {
     writeFile(path, text);
     ::wolvrix::lib::core::LoadJson loader;
     std::string expectedError;
@@ -60,6 +62,7 @@ void checkRejected(const std::filesystem::path &path, const std::string &text) {
     catch (const std::exception &error) { actualError = error.what(); }
     require(!actualError.empty(), "file loader unexpectedly accepted invalid fixture");
     require(actualError == expectedError, "file/text diagnostics differ: " + actualError + " / " + expectedError);
+    require(expectedError.find(expectedDiagnostic) != std::string::npos, "unexpected diagnostic: " + expectedError);
 }
 
 void checkLegacyStaticActivity(const std::filesystem::path &path) {
@@ -76,9 +79,9 @@ void checkLegacyStaticActivity(const std::filesystem::path &path) {
     body.addOperand(op, input);
     body.addOperand(op, input);
     body.addResult(op, result);
-    body.setAttr(op, "f54.source", std::string("legacy-source"));
+    body.setAttr(op, "grhsim.simplify.source", std::string("legacy-source"));
     body.setAttr(op, "grhsim.activity", 0.75);
-    body.setMetadata("f54.value-sources", std::vector<std::string>{"array", "legacy-source"});
+    body.setMetadata("grhsim.simplify.value-sources", std::vector<std::string>{"array", "legacy-source"});
     body.setMetadata("f54.activity-default.extra", 0.5);
     const auto expected = stored(design);
 
@@ -170,6 +173,17 @@ int main() {
             checkBoth(directory / ("mode-" + std::to_string(index++) + ".json"), stored(design, mode));
         }
         checkLegacyStaticActivity(directory / "legacy-static-activity.json");
+        checkRejected(directory / "legacy-grhsim-metadata.json", R"json({"graphs":[{
+            "symbol":"g","metadata":{"f54.stage2.schedule":{"t":"int[]","vs":[1]}},
+            "declaredSymbols":[],"vals":[]
+          }],"declaredSymbols":[]})json",
+                      "Incompatible GRHSIM checkpoint: legacy graph metadata key 'f54.stage2.schedule'");
+        checkRejected(directory / "legacy-grhsim-op-attr.json", R"json({"graphs":[{
+            "symbol":"g","declaredSymbols":[],"vals":[],
+            "ports":{"in":[],"out":[],"inout":[]},
+            "ops":[{"id":1,"kind":"grh.assign","attrs":{"f54ReadInBounds":{"t":"bool","v":true}}}]
+          }],"declaredSymbols":[]})json",
+                      "Incompatible GRHSIM checkpoint: legacy operation attribute key 'f54ReadInBounds'");
 
         const std::string reordered = R"json({
           "tops":["g"], "aliases":{"alias":"g"}, "declaredSymbols":["design"],

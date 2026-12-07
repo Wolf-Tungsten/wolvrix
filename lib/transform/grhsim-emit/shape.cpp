@@ -1722,7 +1722,13 @@ OperationShape makeOperation(const Design& design, const Graph& graph, const Low
         const Boundaries noBoundaries;
         const ActivityPlan noActivity;
         const Lowering body(*bodyGraph, Phase::FixedPoint, names, names, noStates, noBoundaries, noActivity);
-        FixedPointShape fixed{op, name, quoteCpp(graph.operationDisplayName(op) + " (" + bodyName + ")"), {}};
+        // Keep the generated runtime diagnostic spelling until emitted strings are renamed.
+        auto diagnosticBodyName = bodyName;
+        if (diagnosticBodyName.starts_with(simplify::fixedPointBodyPrefix))
+            diagnosticBodyName.replace(0, simplify::fixedPointBodyPrefix.size(), "f54.fixedpoint.");
+        FixedPointShape fixed{
+            op, name, quoteCpp(graph.operationDisplayName(op) + " (" + diagnosticBodyName + ")"), {},
+        };
         for (const auto member : operations) {
             OperationShape fragments;
             if (!addAssembly(fragments, *bodyGraph, body, member, name)) {

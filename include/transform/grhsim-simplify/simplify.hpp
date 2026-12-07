@@ -12,16 +12,18 @@
 namespace wolvrix::lib::transform::simplify {
 
 inline constexpr auto fixedPoint = static_cast<core::OperationKind>(0x10020);
-inline constexpr std::string_view sourceAttr = "f54.source";
-inline constexpr std::string_view valueSourcesMetadata = "f54.value-sources";
-inline constexpr std::string_view importMetadata = "f54.stage1-imported";
+inline constexpr std::string_view sourceAttr = "grhsim.simplify.source";
+inline constexpr std::string_view valueSourcesMetadata = "grhsim.simplify.value-sources";
+inline constexpr std::string_view importMetadata = "grhsim.simplify.imported";
+inline constexpr std::string_view fixedPointBodyMetadata = "grhsim.simplify.fixed-point-body";
+inline constexpr std::string_view fixedPointBodyPrefix = "grhsim.simplify.fixedpoint.";
 inline constexpr std::array<std::string_view, 5> assemblyRewriteNames{
     "concat-slice", "array-element", "mux-slice", "field-compare", "dead-assembly",
 };
 // Per-axis facts for sliceArray and registerReadArrayPort. A constant of -1
 // denotes a dynamic axis. An in-bounds bit requires no runtime range check.
-inline constexpr std::string_view readConstantIndicesAttr = "f54ReadConstantIndices";
-inline constexpr std::string_view readInBoundsAttr = "f54ReadInBounds";
+inline constexpr std::string_view readConstantIndicesAttr = "grhsim.simplify.read.constant-indices";
+inline constexpr std::string_view readInBoundsAttr = "grhsim.simplify.read.in-bounds";
 inline constexpr std::array<std::string_view, 3> readRewriteNames{
     "constant-index", "range-proof", "array-mux",
 };
@@ -90,7 +92,7 @@ struct StateStats {
     int64_t groups = 0;
     int64_t groupedWrites = 0;
 };
-inline constexpr std::string_view writeGroupAttr = "f54.state.write-group";
+inline constexpr std::string_view writeGroupAttr = "grhsim.simplify.state.write-group";
 bool isAlwaysEnabled(const core::Graph& graph, core::ValueId enable);
 bool optimizeStateWrites(core::Graph& graph, std::size_t threads,
                          const StateOptions& options, bool preserveRounds, StateStats& stats);

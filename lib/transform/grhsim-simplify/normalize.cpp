@@ -28,8 +28,7 @@ namespace grh = dialect::grh;
 namespace op = dialect::grh::op;
 
 constexpr std::string_view bodyAttribute = "bodyGraph";
-constexpr std::string_view bodyMarker = "f54.fixedPointBody";
-constexpr std::string_view latchReadsNormalized = "f54.latch-reads-normalized";
+constexpr std::string_view latchReadsNormalized = "grhsim.simplify.latch-reads-normalized";
 
 using Component = std::vector<OperationId>;
 
@@ -1212,13 +1211,14 @@ void fillBody(const Graph& source, Graph& body, const Component& component, cons
         body.copyOpSrcLoc(replica, source, operation);
     }
     bodySources.publish(body);
-    body.setMetadata(bodyMarker, true);
+    body.setMetadata(fixedPointBodyMetadata, true);
 }
 
 OperationId prepareContraction(Graph& graph, FeedbackEdits& edits, const Component& component,
                                const Boundary& boundary, const ValueSources& sources,
                                std::vector<std::string>& created) {
-    const auto prefix = "f54.fixedpoint." + graph.symbol() + '.' + std::to_string(component.front().index);
+    const auto prefix = std::string(fixedPointBodyPrefix) + graph.symbol() + '.' +
+                        std::to_string(component.front().index);
     std::string name = prefix;
     for (std::size_t suffix = 1; graph.owner().findGraph(name); ++suffix)
         name = prefix + '.' + std::to_string(suffix);
@@ -1310,7 +1310,7 @@ bool normalizeGraph(Graph& graph, std::size_t threads) {
 std::string verifyFixedPoint(const Graph& graph, OperationId operation) {
     const auto name = readAttribute<std::string>(graph, operation, bodyAttribute);
     const auto* body = name ? graph.owner().findGraph(*name) : nullptr;
-    if (!body || body == &graph || !aTrueMetadata(*body, bodyMarker)) return "missing fixed-point body graph";
+    if (!body || body == &graph || !aTrueMetadata(*body, fixedPointBodyMetadata)) return "missing fixed-point body graph";
     if (std::ranges::find(graph.owner().topGraphs(), body->symbol()) != graph.owner().topGraphs().end())
         return "fixed-point body must be private";
     if (body->semanticTree() || !body->inoutPorts().empty() || !body->declaredSymbols().empty())

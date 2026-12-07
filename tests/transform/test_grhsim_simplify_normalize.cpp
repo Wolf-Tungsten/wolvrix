@@ -314,6 +314,8 @@ void testTrueLoop() {
     require(store.storeToString(serial) == checkpoint, "thread count changed fixed-point checkpoint bytes");
 
     const auto bodyName = readAttribute<std::string>(graph, fixed, "bodyGraph").value();
+    require(bodyName.starts_with("grhsim.simplify.fixedpoint.Top."),
+            "fixed-point body did not use the simplify graph symbol prefix");
     auto& body = *design.findGraph(bodyName);
     require(graph.metadata(simplify::valueSourcesMetadata) == AttributeValue(std::vector<std::string>{"left", "top.left"}),
             "private value sources remained in outer graph");

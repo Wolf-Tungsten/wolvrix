@@ -5,6 +5,7 @@
 #include "emit/grhsim/readable-store.hpp"
 #include "native/diagnostics/to_python.hpp"
 #include "native/session/storage.hpp"
+#include "transform/grhsim-simplify/simplify.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -62,9 +63,10 @@ namespace wolvrix::app::pybind
         }
         if (!wolvrix::lib::core::detail::firrtlProvenanceEnabled())
             return Py_BuildValue("{s:s,s:N}", "symbol", graph->symbol().c_str(), "metadata", metadata);
+        using wolvrix::lib::transform::simplify::fixedPointBodyMetadata;
         auto coverage = wolvrix::lib::core::detail::firrtlCoverage(*graph);
         for (const auto& [name, body] : design->graphs()) {
-            if (body.get() == graph || body->metadata("f54.fixedPointBody") !=
+            if (body.get() == graph || body->metadata(fixedPointBodyMetadata) !=
                     wolvrix::lib::core::AttributeValue(true)) continue;
             const auto detail = wolvrix::lib::core::detail::firrtlCoverage(*body);
             coverage.operations += detail.operations;

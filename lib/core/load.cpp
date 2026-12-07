@@ -1014,6 +1014,71 @@ namespace wolvrix::lib::core
                     throw std::runtime_error(std::string(context) + ": unknown field " + entry.first);
         }
 
+        // Recognize exact retired keys so unrelated user attributes remain loadable.
+        constexpr std::string_view legacyGrhsimGraphMetadata[] = {
+            "f54.decode-comparison-count",
+            "f54.decode-family-count",
+            "f54.fixedPointBody",
+            "f54.latch-reads-normalized",
+            "f54.r14.array-element.matches",
+            "f54.r14.array-element.removed-operations",
+            "f54.r14.concat-slice.matches",
+            "f54.r14.concat-slice.removed-operations",
+            "f54.r14.dead-assembly.matches",
+            "f54.r14.dead-assembly.removed-operations",
+            "f54.r14.field-compare.matches",
+            "f54.r14.field-compare.removed-operations",
+            "f54.r14.mux-slice.matches",
+            "f54.r14.mux-slice.removed-operations",
+            "f54.read.array-mux",
+            "f54.read.constant-index",
+            "f54.read.range-proof",
+            "f54.stage1-imported",
+            "f54.stage2.activity-driven-outputs",
+            "f54.stage2.decode-families",
+            "f54.stage2.duplicate-costs",
+            "f54.stage2.duplicate-counts",
+            "f54.stage2.epsilon",
+            "f54.stage2.schedule",
+            "f54.stage2.unbounded-writes",
+            "f54.state.after.states",
+            "f54.state.after.writes",
+            "f54.state.before.states",
+            "f54.state.before.writes",
+            "f54.state.coalesce",
+            "f54.state.duplicate",
+            "f54.state.grouped-writes",
+            "f54.state.groups",
+            "f54.state.identity",
+            "f54.state.invariant",
+            "f54.state.mutually-exclusive",
+            "f54.state.self-hold",
+            "f54.state.unread",
+            "f54.value-sources",
+        };
+        constexpr std::string_view legacyGrhsimOpAttrs[] = {
+            "f54.decode-family",
+            "f54.firrtl.provenance",
+            "f54.firrtl.provenance-instance",
+            "f54.firrtl.provenance-synthetic",
+            "f54.firrtl.provenance-truncated",
+            "f54.source",
+            "f54.state.write-group",
+            "f54ReadConstantIndices",
+            "f54ReadInBounds",
+        };
+
+        [[noreturn]] void rejectLegacyGrhsimCheckpoint(std::string_view context, std::string_view name)
+        {
+            throw std::runtime_error("Incompatible GRHSIM checkpoint: legacy " + std::string(context) +
+                                     " '" + std::string(name) + "'. Regenerate the checkpoint from source.");
+        }
+
+        bool isLegacyFixedPointBody(std::string_view symbol)
+        {
+            return symbol.starts_with("f54.fixedpoint.");
+        }
+
         std::optional<SrcLoc> parseSrcLoc(const JsonValue &json, std::string_view context)
         {
             const auto &object = json.asObject(context);
@@ -1227,6 +1292,14 @@ namespace wolvrix::lib::core
                     if (key == "f54.activity-default" || key == "f54.value-activities")
                     {
                         continue;
+                    }
+                    if (std::ranges::binary_search(legacyGrhsimGraphMetadata, key))
+                    {
+                        rejectLegacyGrhsimCheckpoint("graph metadata key", key);
+                    }
+                    if (key == "grhsim.simplify.fixed-point-body" && isLegacyFixedPointBody(graphSymbol))
+                    {
+                        rejectLegacyGrhsimCheckpoint("fixed-point body symbol", graphSymbol);
                     }
                     graph.setMetadata(key, parseAttributeValue(entry));
                 }
@@ -1947,7 +2020,20 @@ namespace wolvrix::lib::core
                             {
                                 continue;
                             }
-                            graph.setAttr(opId, attrName, parseAttributeValue(attrValue));
+                            if (std::ranges::binary_search(legacyGrhsimOpAttrs, attrName))
+                            {
+                                rejectLegacyGrhsimCheckpoint("operation attribute key", attrName);
+                            }
+                            auto attr = parseAttributeValue(attrValue);
+                            if (kindName == "grhsim.fixedPoint" && attrName == "bodyGraph")
+                            {
+                                if (const auto *body = std::get_if<std::string>(&attr);
+                                    body && isLegacyFixedPointBody(*body))
+                                {
+                                    rejectLegacyGrhsimCheckpoint("fixed-point body reference", *body);
+                                }
+                            }
+                            graph.setAttr(opId, attrName, std::move(attr));
                             ++opsAttrCount;
                         }
                         if (timingEnabled)
@@ -1966,6 +2052,10 @@ namespace wolvrix::lib::core
                         }
                         if (auto loc = parseSrcLoc(dbgIt->second, "operation.loc"))
                         {
+                            if (loc->origin == "transform" && loc->pass == "grhsim-stage1-import")
+                            {
+                                rejectLegacyGrhsimCheckpoint("operation source label", loc->pass);
+                            }
                             graph.setOpSrcLoc(opId, std::move(*loc));
                         }
                         if (timingEnabled)

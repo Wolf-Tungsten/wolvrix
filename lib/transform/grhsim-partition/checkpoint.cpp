@@ -11,12 +11,11 @@ namespace {
 using namespace core;
 using Rows = std::vector<int64_t>;
 constexpr int64_t version = 1;
-constexpr std::string_view epsilonKey = "f54.stage2.epsilon";
-constexpr std::string_view duplicateCountsKey = "f54.stage2.duplicate-counts";
-constexpr std::string_view legacyDuplicateCostsKey = "f54.stage2.duplicate-costs";
-constexpr std::string_view decodeKey = "f54.stage2.decode-families";
-constexpr std::string_view activityDrivenOutputsKey = "f54.stage2.activity-driven-outputs";
-constexpr std::string_view unboundedWritesKey = "f54.stage2.unbounded-writes";
+constexpr std::string_view epsilonKey = "grhsim.partition.epsilon";
+constexpr std::string_view duplicateCountsKey = "grhsim.partition.duplicate-counts";
+constexpr std::string_view decodeKey = "grhsim.partition.decode-families";
+constexpr std::string_view activityDrivenOutputsKey = "grhsim.partition.activity-driven-outputs";
+constexpr std::string_view unboundedWritesKey = "grhsim.partition.unbounded-writes";
 
 struct LocalIds {
     explicit LocalIds(const Graph& graph)
@@ -228,7 +227,6 @@ void publishSchedule(Graph& graph, const Schedule& schedule)
     } else {
         graph.eraseMetadata(duplicateCountsKey);
     }
-    graph.eraseMetadata(legacyDuplicateCostsKey);
     if (schedule.cones.activityDrivenOutputs)
         graph.setMetadata(activityDrivenOutputsKey, true);
     else

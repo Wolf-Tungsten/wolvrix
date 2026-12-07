@@ -3,6 +3,7 @@
 #include "../scalar-logic.hpp"
 #include "core/attributes.hpp"
 #include "dialect/grh/ops.hpp"
+#include "transform/grhsim-simplify/simplify.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -68,7 +69,7 @@ auto decodeOrder(const DecodeCandidate& candidate)
 
 bool annotateDecodeFamilies(Graph& graph)
 {
-    if (graph.metadata("f54.fixedPointBody") == AttributeValue(true))
+    if (graph.metadata(simplify::fixedPointBodyMetadata) == AttributeValue(true))
         return false;
     std::vector<DecodeCandidate> candidates;
     std::vector<OperationId> previouslyMarked;
@@ -134,7 +135,7 @@ std::vector<DecodeFamily> readDecodeFamilies(const Graph& graph)
     const auto* ops = comparisons ? std::get_if<int64_t>(&*comparisons) : nullptr;
     if (!total || *total <= 0 || !ops || *ops <= 0 || *total > *ops / static_cast<int64_t>(minDecodeRows) ||
         static_cast<uint64_t>(*ops) > graph.operations().size() ||
-        graph.metadata("f54.fixedPointBody") == AttributeValue(true))
+        graph.metadata(simplify::fixedPointBodyMetadata) == AttributeValue(true))
         throw std::invalid_argument("Invalid stage-one decode family census");
     std::vector<DecodeFamily> result(static_cast<std::size_t>(*total));
     int64_t found = 0;

@@ -62,7 +62,7 @@ struct Helper {
     core::detail::FirrtlProvenance provenance;
 };
 
-constexpr auto importSourceName = "grhsim-stage1-import";
+constexpr auto importSourceName = "grhsim-simplify-import";
 const LogicalType pulseType{ValueType::Logic, 1, false, LogicDomain::TwoState, {}};
 
 OperationKind translatedKind(OperationKind kind)

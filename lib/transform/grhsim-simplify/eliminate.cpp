@@ -849,7 +849,7 @@ bool annotateReadAccesses(Graph& graph, std::size_t threads, int64_t muxes)
             changed |= graph.eraseAttr(operation, readInBoundsAttr);
         }
     }
-    const auto countKey = [](std::size_t index) { return "f54.read." + std::string(readRewriteNames[index]); };
+    const auto countKey = [](std::size_t index) { return "grhsim.simplify.read." + std::string(readRewriteNames[index]); };
     const auto totalMuxes = std::get<int64_t>(graph.metadata(countKey(2)).value_or(int64_t{0})) + muxes;
     const std::array counts{constantReads, provenReads, totalMuxes};
     for (std::size_t i = 0; i < counts.size(); ++i) {
@@ -895,7 +895,7 @@ void addRewriteCounts(Graph& graph, const RewriteCounts& counts)
     for (std::size_t i = 0; i < counts.size(); ++i) {
         for (std::size_t j = 0; j < counts[i].size(); ++j) {
             if (!counts[i][j]) continue;
-            const auto key = "f54.r14." + std::string(assemblyRewriteNames[i]) +
+            const auto key = "grhsim.simplify.assembly." + std::string(assemblyRewriteNames[i]) +
                              (j == 0 ? ".matches" : ".removed-operations");
             const auto previous = std::get<int64_t>(graph.metadata(key).value_or(int64_t{0}));
             graph.setMetadata(key, previous + counts[i][j]);

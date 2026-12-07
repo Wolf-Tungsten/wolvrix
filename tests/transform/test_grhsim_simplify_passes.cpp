@@ -530,7 +530,7 @@ void checkStateOptimizations()
     Design baseline;
     makeStateGraph(baseline);
     const auto count = [](const Graph& graph, std::string_view feature) {
-        return std::get<int64_t>(graph.metadata("f54.state." + std::string(feature)).value_or(int64_t{0}));
+        return std::get<int64_t>(graph.metadata("grhsim.simplify.state." + std::string(feature)).value_or(int64_t{0}));
     };
     const auto group = [](const Graph& graph, std::string_view writer) {
         return readAttribute<int64_t>(graph, graph.findOperation(writer), simplify::writeGroupAttr);

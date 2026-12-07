@@ -190,7 +190,7 @@ public:
                 if (options_.inMemory) {
                     graph.eraseMetadata(checkpointMetadata);
                     setSessionValue(key, SessionSchedule{design().instanceId(), graph.id(),
-                                    design().revision(), std::move(schedule)}, "f54.stage2-schedule");
+                                    design().revision(), std::move(schedule)}, "grhsim.partition.schedule");
                 } else {
                     publishSchedule(graph, schedule);
                 }
@@ -383,7 +383,7 @@ private:
             eraseSessionValue(key);
             setSessionValue(key, event_staged::SessionPlan{&design(), graph.id(), design().revision(),
                                                           std::move(schedule)},
-                            "f54.stage3-plan");
+                            "grhsim.partition.plan");
             plan = getSessionValue<event_staged::SessionPlan>(key);
         }
         plan->shape.reset();

@@ -23,7 +23,7 @@ inline constexpr std::size_t defaultFixedCost = 0;
 inline constexpr std::size_t costPartitionBoundaryCost = 8;
 inline constexpr std::size_t costPartitionFixedCost = 40;
 inline constexpr double defaultDuplicateEpsilon = 0.0;
-inline constexpr std::string_view checkpointMetadata = "f54.stage2.schedule";
+inline constexpr std::string_view checkpointMetadata = "grhsim.partition.schedule";
 inline constexpr std::string_view statsVersion = "f54-m2-r02-v1";
 
 enum class Cone { Declaration, Event, Output, Compute };
@@ -144,7 +144,7 @@ struct SessionSchedule {
 };
 
 inline std::string scheduleSessionKey(const core::Graph& graph) {
-    return "f54.stage2.schedule/" + graph.symbol();
+    return "grhsim.partition.schedule/" + graph.symbol();
 }
 
 struct Stats {

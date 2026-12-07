@@ -727,7 +727,7 @@ public:
         shape.insert(shape.begin(), static_cast<int64_t>(operands.size()));
         for (const auto attr : graph.opAttrRange(op)) {
             const auto name = attr.key();
-            if (name == "f54.source" || detail::isFirrtlProvenanceKey(name))
+            if (name == "grhsim.simplify.source" || detail::isFirrtlProvenanceKey(name))
                 continue;
             if (!name.starts_with("firrtl.node.") && name != "originModules" &&
                 name != "grhsim.partition" && name != "grhsim.sampleBoundary" && name != "grhsim.activity")

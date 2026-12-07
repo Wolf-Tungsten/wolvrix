@@ -55,7 +55,7 @@ namespace wolvrix::lib::core
 
         bool firrtlProvenanceEnabled() {
             static const bool enabled = [] {
-                const auto* setting = std::getenv("F54_PROVENANCE");
+                const auto* setting = std::getenv("GRHSIM_TRACK_PROVENANCE");
                 return setting && std::string_view(setting) == "1";
             }();
             return enabled;

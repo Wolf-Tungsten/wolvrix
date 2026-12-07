@@ -431,7 +431,7 @@ void renderDynamicCounts(std::ostream& out, const Skeleton& model)
 
 std::string )cpp" << impl << R"cpp(dynamicCountPath()
 {
-    if (const auto* path = std::getenv("WOLVRIX_F54_COUNTS_PATH")) return path;
+    if (const auto* path = std::getenv("WOLVRIX_GRHSIM_COUNTS_PATH")) return path;
     return {};
 }
 
@@ -634,7 +634,7 @@ void renderMakefile(std::ostream& out, std::string_view archive, std::span<const
         << "$(ARCHIVE): $(OBJECTS) Makefile\n"
         << "\trm -f $@.tmp\n\t$(AR) rcs $@.tmp $(OBJECTS)\n\tmv $@.tmp $@\n\n"
         << "# Clang can share the internal declarations across the function TUs.\n"
-        << "ifeq ($(F54_MODEL_PCH),1)\n"
+        << "ifeq ($(GRHSIM_MODEL_PCH),1)\n"
         << "PCH := $(INTERNAL_HEADER).pch\n"
         << "MODEL_STEM := $(patsubst %_internal.hpp,%,$(INTERNAL_HEADER))\n"
         << "PCH_OBJECTS := $(filter $(MODEL_STEM)_tu%.o $(MODEL_STEM)_api.o,$(OBJECTS))\n"

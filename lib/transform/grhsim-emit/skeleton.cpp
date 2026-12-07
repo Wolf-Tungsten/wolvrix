@@ -264,9 +264,9 @@ void skeleton_detail::addActivity(Skeleton& model, const ActivityPlan& activity,
         model.privateMembers.push_back("static std::string dynamicCountPath();");
         model.privateMembers.push_back("std::string f54_count_path_ = dynamicCountPath();");
         model.privateMembers.push_back(
-            "std::uint64_t f54_count_offset_ = dynamicCountEnv(\"WOLVRIX_F54_COUNTS_EVAL_OFFSET\", 0);");
+            "std::uint64_t f54_count_offset_ = dynamicCountEnv(\"WOLVRIX_GRHSIM_COUNTS_EVAL_OFFSET\", 0);");
         model.privateMembers.push_back(
-            "std::uint64_t f54_count_stride_ = dynamicCountEnv(\"WOLVRIX_F54_COUNTS_EVALS_PER_CYCLE\", 1);");
+            "std::uint64_t f54_count_stride_ = dynamicCountEnv(\"WOLVRIX_GRHSIM_COUNTS_EVALS_PER_CYCLE\", 1);");
         model.privateMembers.push_back("void observeDynamicCounts();");
         model.privateMembers.push_back("void saveDynamicCounts(const char* suffix) const noexcept;");
         if (activity.preciseRoundContinuation) model.privateMembers.push_back(

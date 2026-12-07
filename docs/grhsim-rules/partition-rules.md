@@ -7,6 +7,17 @@
 | P-03 | 求闭包并分配锥归属 | `grhsim-partition-cones` | 分图 | 已实现 | `classifyCones` |
 | P-04 | 标记跨相位和输出可见值 | `grhsim-partition-cones` | 分图 | 已实现 | `classifyCones` |
 | P-05 | 按副作用拓扑建立 Compute 单运算单位 | `grhsim-partition-coarsen` | 分图 | 已实现 | `coarsenGraph` |
+| P-11 | 阶段语句分批和调度树 | `grhsim-partition-skeleton` | 分图 | 已实现 | `PlanSkeleton` |
+| P-12 | 边界值活动字内联与表回退 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-13 | 状态活动字内联与表回退 | `grhsim-partition-shape` / `grhsim-partition-skeleton` | 分图 | 已实现 | `PlanStorageAndScopes`、`PlanSkeleton` |
+| P-14 | 活动表分片和索引实现 | `grhsim-partition-skeleton` | 分图 | 已实现 | `PlanSkeleton` |
+| P-15 | 计算活动字的遍历形态 | `grhsim-partition-skeleton` | 分图 | 已实现 | `PlanSkeleton` |
+| P-16 | 活动字事件掩码及无门控专用入口 | `grhsim-partition-skeleton` | 分图 | 已实现 | `PlanSkeleton` |
+| P-17 | 计算超节点内联或独立函数 | `grhsim-partition-skeleton` | 分图 | 已实现 | `PlanSkeleton` |
+| P-18 | 顺排活动字的部分函数 | `grhsim-partition-skeleton` | 分图 | 已实现 | `PlanSkeleton` |
+| P-19 | 局部活动字与共享活动表的函数边界 | `grhsim-partition-skeleton` | 分图 | 已实现 | `PlanSkeleton` |
+| P-20 | 按后向目标与事件读者精确续轮 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-21 | 活动字的局部寄存器与成员数组选择 | `grhsim-partition-shape` / `grhsim-partition-skeleton` | 分图 | 已实现 | `PlanStorageAndScopes`、`PlanSkeleton` |
 | P-23 | 按操作数切分 Event 和 Output 锥作用域 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
 | P-30 | 唤醒源指纹与效果区间 | `grhsim-partition-partition` | 分图 | 已实现 | `InitialCombinational` 的准备 |
 | P-31 | 同源组合超节点合并 | `grhsim-partition-partition` | 分图 | 已实现 | `sameSourceMerge` |
@@ -79,7 +90,7 @@
 
 **复核记录**　2026-12-07 复核 P-01～P-05、P-30～P-44、P-70～P-80、P-92、P-94～P-97、P-100～P-110，共 47 条，修订 45 条，补登 P-132。
 
-**F55 R14**　2026-12-07 登记现有 48 条规则的动作或步骤对应关系，并完成日程 v0。F55 R17 在 v0 补登记局部化简与读写规划，复核并迁入 P-61～P-65。F55 R18 补登记形态规划，复核 P-23、P-45～P-52、P-81～P-93。
+**F55 R14**　2026-12-07 登记现有 48 条规则的动作或步骤对应关系，并完成日程 v0。F55 R17 在 v0 补登记局部化简与读写规划，复核并迁入 P-61～P-65。F55 R18 补登记形态规划，复核 P-23、P-45～P-52、P-81～P-93。F55 R19 复核并迁入 P-11～P-21，补登记骨架结构规划。
 
 ## 动作与日程
 
@@ -87,9 +98,9 @@
 
 `tryAction` 应用通过检查且判据为正的候选。`runCandidates` 在单个动作内支持按顺序应用全部合格候选（`All`），或每次取最大正判据（`Best`，判据并列保留先遇到的候选）。`AfterScan` 表示一次有序扫描，`NoApplicableCandidate` 表示持续扫描直至无法再应用动作。v0 沿用现有扫描路线。复制在初评排序后采用 `All`、`AfterScan`，每次应用前更新候选并重算判据和预算。
 
-[分图日程 v0 全表](README.md#分图日程-v0)登记从定锥到定序的全部步骤、各 pass 下的动作、候选挑选方式、停止条件与变体，也登记校验、统计、局部化简与读写规划，以及形态规划。前置准备和纯拓扑排序、压实、边界重建以日程步登记。上表每条规则对应一个或多个动作或日程步，P-100～P-110 属于独立校验规则。
+[分图日程 v0 全表](README.md#分图日程-v0)登记从定锥到定序的全部步骤、各 pass 下的动作、候选挑选方式、停止条件与变体，也登记校验、统计、局部化简与读写规划、形态规划及骨架结构规划。前置准备和纯拓扑排序、压实、边界重建以日程步登记。上表每条规则对应一个或多个动作或日程步，P-100～P-110 属于独立校验规则。
 
-外层驱动 `scripts/f54/partition.py` 的 `STEPS` 与 `run_partition` 按原 pass 顺序运行，`passes.cpp::StagePass::run` 分派给各 pass 的入口。分图 pass 内由 `partition.cpp::partitionAgenda`、`duplicate.cpp::duplicateAgenda`、`order.cpp::orderAgenda`、`order.cpp::orderedGraphAgenda` 与 `shape.cpp::shapeAgenda` 各自登记局部步骤，交由 `runAgenda` 逐步执行。`classifyCones` 与 `coarsenGraph` 保留准备算法。各 pass 之间通过会话或检查点传递调度。`scripts/f54/emit.py` 在同一会话中依次执行局部计划和形态规划，使用已验证的调度或从阶段二检查点恢复。
+外层驱动 `scripts/f54/partition.py` 的 `STEPS` 与 `run_partition` 按原 pass 顺序运行，`passes.cpp::StagePass::run` 分派给各 pass 的入口。分图 pass 内由 `partition.cpp::partitionAgenda`、`duplicate.cpp::duplicateAgenda`、`order.cpp::orderAgenda`、`order.cpp::orderedGraphAgenda`、`local.cpp::localAgenda`、`shape.cpp::shapeAgenda` 和 `skeleton.cpp::skeletonAgenda` 登记步骤，交由 `runAgenda` 逐步执行。`classifyCones` 与 `coarsenGraph` 保留准备算法。各 pass 之间通过会话或检查点传递调度。`scripts/f54/emit.py` 使用已验证的调度或从阶段二检查点恢复，在同一会话中依次进行局部规划、形态规划、发射校验、发射统计和骨架结构规划。
 
 ## 规则条目
 
@@ -144,6 +155,149 @@
 - **例子**。外层图有 `one=1'b1`、`a1=bitXor(u,v)`、`g=bitAnd(e,h)`、`c1=systemTask(one,g,a1)`、`a2=bitOr(u,v)`、`c2=systemTask(one,g,a2)`，其中 `u,v,e,h` 为一位输入。两任务皆为 `eventDriven=false` 的 `$display`，实参依次为恒真 `fire`、`callCond` 和显示值。单位顺序为 `[one] [g] [a1] [c1] [a2] [c2]`，其中 `c1` 在图中先于 `c2`。
 - **归属与状态**。已实现。分图建立后续候选的执行单元和定序基础，IR 运算数保持，依赖当前锥归属，依据静态结构。
 - **代码位置**。`lib/transform/grhsim-partition/partition.cpp` 的 `coarsenGraph`，同目录 `order.cpp` 的 `computeOperands`、`operationOrder`、`effectTopologicalOperations`，`cones.cpp` 的 `isDelayedDisplay`。入口见 `passes.cpp` 的 `StagePass::run`，调度存取见 `checkpoint.cpp` 的 `publishSchedule`、`readSchedule`。
+
+### P-11 · 阶段语句分批和调度树
+
+- **动作、依据与约束** 按形态原子语句或已有调用的数量切连续批，先建 `*_batch_0_N` 叶，再按需递归分批调用。用于输入、初始化存储、状态导出、Compute 活动字调用、NBA 写语句及状态调用、固定点迭代体、Compute 分段调用、Event/Output 多作用域调用及输出效果。批内保留语句次序及参数，状态导出叶保留 `const`。
+- **条件**
+  - 只有待分批项数严格大于当前上限才切。叶预算是正数 `maxFunctionOps` 项，此后各层为 `max(2, maxFunctionOps)` 项。单位是传入 `splitBody` 的语句或调用项，包装入口的初始化、返回和空指针守卫另计。
+  - 原子语句保持整体。Event/Output 块数至多 1 时直接保留整个作用域，两块及以上时只对其作用域调用列表分批。Compute 先按 P-92 的段界生成段函数，再对段调用规划批次。
+  - NBA 仅纳入非空状态。活动驱动输出模式分别省略空的 Output 入口和输出效果入口。分批叶沿用入口参数与限定符。
+- **开关与默认** pass `-max-function-ops=64`，F54 Python `--max-function-ops=64`，F54 Make `F54_MAX_FUNCTION_OPS=64`。
+- **例子** 65 条独立输入采样语句以默认预算切成 64 条、1 条两叶，`p_input()` 依次调用 `p_input_batch_0_0()` 和 `p_input_batch_0_1()`。若将预算设为 1，三条语句生成三个叶，下一层按 2 项切成两组。
+- **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` 的 `planBodyBatches`。发射以 `lib/transform/grhsim-emit/skeleton.cpp` 的 `splitBody` 消费层数及各层上限。
+- **是否固定与归属** 函数边界由项数作取舍，归分图。增加的调用随已定分区和实际调用频率而变。
+- **状态** 已实现。
+
+### P-12 · 边界值活动字内联与表回退
+
+- **动作、依据与约束** 边界值按读者所在活动字收集掩码。少量字保留原位掩码，超限放到同构回退表，按边界原顺序为相同 `(word, mask, backward)` 行分配同一索引。
+- **条件**
+  - 从分区登记的消费者中保留其 Compute 节点成员实际读取该值的槽。非锁存事件运算排除第 0 个操作数（事件门），锁存写保留第 0 个操作数（使能），延迟显示仅检查去门后的首项（调用使能）。无消费者或过滤后为空时没有活动字。单消费者有单独的掩码构造路径。
+  - 每字 64 位，按字号升序。不同目标字数为 1 至 8 时保留内联行，严格大于 8 才回退。仅精确模式下有 Compute 生产者时才计算后向位，发布槽自身包含在后向范围内。固定通知写法见 E-17。
+  - 回退索引按边界顺序分配，旋转 7 位再异或各字段散列，碰撞后比较整行。全行后向掩码均为零时每字存 2 项，按变化掩码置位。有任一后向位时每字存 3 项，判变后置完整读者掩码，并检查新增后向位。
+  - 普通值发布在 FixedPoint、Output 和写入局部槽的 Event 作用域绕过边界传播。无掩码、无表且无需 Event 重采样时走普通存储。同一普通 Compute 节点的多个边界结果复用同一回退行时，通知合并到节点尾序（P-85）。解码族的结果发布从活动计划取得掩码，统一使用解码族自己的逐结果偏移及掩码表（E-17）。
+- **开关与默认** 固定 `inlineActivityWords=8` 个字。`-round-continuation` 直接 pass 默认 `legacy`；F54 Python 缺省不转发；`F54_ROUND_CONTINUATION` 默认空。
+- **例子** 输入值 `x:UInt<1>` 的 Compute 读者为槽 `0,64,128,192,256,320,384,448,512`。九个字各有位掩码 `1` 且 `backward=0`，分配表行 `r`，输入实际变化时调用 `activateValue(r, ~std::uint64_t{0})`。另一输入若实际读者槽全同则复用 `r`。减去最后一个读者后使用八条内联置位。
+- **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` 的 `activityReads`、`wordMasks`、`buildActivityPlan`，由 `lib/transform/grhsim-partition/shape.cpp` 的 `planStorageAndScopes` 调用。
+- **是否固定与归属** 取舍。不复制 IR 运算，选择展开的置位还是表扫描。表扫描的执行量随边界变化率以及分区后的读者分布而变，归分图。
+- **状态** 已实现。
+
+### P-13 · 状态活动字内联与表回退
+
+- **动作、依据与约束** 状态读者和写者逐字合并。小行直接发射掩码，大行使用连续状态活动表，表每个目标字存 `(word, readers|writers)`。调用时按发布者槽屏蔽写者自身并保留自身读者，精确续轮还可分出后向前缀。
+- **条件**
+  - 活动字为 64 位。按状态的 Compute 读写者并集占用的字数选形态，严格大于 8 字时使用表。内联时逐字排除仅有写者身份的自身位，掩码为零的字省略。
+  - 表索引区间为 `[tableBegin, tableBegin + 2*count)`。写者字存在时以 `~writerBit | readers` 保留同字位，其他字全保留。NBA 使用无槽哨兵，保留全部位。
+  - 精确模式下，有 Compute 写者且满足以下任一条件时使用 `activateBackwardState`。目标字中有字号更小的字，或写者当字仍有后向位。表前缀包括所有更早的字，写者当字有后向位时也纳入。
+  - 写口实际改动状态后发通知，多叶写聚合为一次通知。同节点重复发布的同一状态表通知可放在尾序，精确续轮的强制条件见 P-20。
+- **开关与默认** 固定 `inlineActivityWords=8` 个字。`-round-continuation` 直接 pass 默认 `legacy`；F54 Python 缺省不转发；`F54_ROUND_CONTINUATION` 默认空。`-activity-word-registers` 直接 pass 默认 0，F54 Python 缺省不转发，`F54_ACTIVITY_WORD_REGISTERS` 默认空；动态计数关闭该形态，其三层默认均关闭。
+- **例子** 状态 `q:UInt<1>` 的写者槽 `64` 同时读 `q`，另外读者为 `0,128,192,256,320,384,448,512`。选择九字表，状态区间含 18 项，写者字保留 bit 0。精确模式的后向前缀包含字 0 和 1，传给 `activateBackwardState` 的 `end` 为 `begin+18`，`backwardEnd` 为 `begin+4`，`writerWord` 和 `writerBackward` 均为 `1`，`keepMask` 为全一。
+- **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` 的 `buildActivityPlan`、`appendStateWordMasks`、`ActivityPlan::stateMask`、`planStateTableChange`。状态回退行由 `planStateActivityTable` 排入表。
+- **是否固定与归属** 取舍。不复制 IR 运算，改变每次发布要执行的活动传播。收益受状态写入活动率和分区后的读写槽分布影响，选择内联或表，归分图。
+- **状态** 已实现。
+
+### P-14 · 活动表分片和索引实现
+
+- **动作、依据与约束** 数值表按 `shardSize` 连续分片。空表查找返回 0，单片直接下标，多片生成静态指针表并按商和余数取项。值读者表把各行首尾累计项数存入偏移表，各行项顺序连接。普通行每字两项，后向行每字三项。
+- **条件**
+  - `shardSize=max(65536, maxFunctionOps*maxTuFunctions)` 个 `std::size_t` 元素。骨架入口要求两参数为正，分片前检查乘积是否超过 `size_t` 上限。
+  - 有值回退行即生成普通偏移表和项索引函数，普通项可以为空。任一回退行含后向位时再生成后向表。普通和后向表共享行索引，另一种格式的行以相同起止偏移表示空行。
+  - 只有存在超限状态行时才生成状态项表，状态区间见 P-13。空项数组的查找函数返回 0，无数据片；非空数组按片数选择单片直接索引或多片指针数组。
+- **开关与默认** pass 的 `-max-function-ops`／`-max-tu-functions` 为 64／32，F54 Python `--max-function-ops`／`--max-tu-functions` 同值，F54 Make `F54_MAX_FUNCTION_OPS`／`F54_MAX_TU_FUNCTIONS` 同值。LogPerf 包装的 `LOGPERF_TU_FUNCTIONS=256` 覆盖 TU 函数上限，两参数均须为正数。
+- **例子** 默认分片大小 65536。65537 项分成 65536 项和 1 项两片，查找按 `data[index / 65536][index % 65536]` 取值。索引 65536 读第二片首项。
+- **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` 的 `planValueActivityTables`、`planStateActivityTable`、`activityTableShardSize`、`planActivityTable`、`planMaskRows`。翻译单元装箱见 P-07。
+- **是否固定与归属** 分片改变查表运算与生成的数据结构，归分图。阈值以静态项数为依据，运行开销随查表频率而变。
+- **状态** 已实现。
+
+### P-15 · 计算活动字的遍历形态
+
+- **动作、依据与约束** Compute 顺序按 64 槽分字。字入口以当前活动位和 P-16 所定门掩码跳空。普通 `switch` 取 `active_[w] & remaining` 的最低置位，通过 `remaining` 排除到该位为止的槽。局部活动字版用该槽之后的位重建 `pending`。`straight` 按字节、再按位依次测试。
+- **条件**
+  - `dispatch=switch` 且局部字生效才复制活动字，精确控制见 P-21。局部扫描中，满字且所有门为真时 `pending` 按活动字初始化，其余与 `eligible` 相交。处理后的 `pending` 只取更晚的位，最后一位之后直接为 0。
+  - 常规 `switch` 以 `eligible` 为初始 `remaining`，每步清选中位并从 `remaining` 去掉该位及其之前的位。外层仅在活动字与 `eligible` 交集非零时调用。
+  - `straight` 从字首每 8 槽切一组，尾组可不足 8 槽。组内有任一带门槽时组守卫叠加 `eligible`，槽带门时该位守卫叠加。各片入口都与 `eligible` 相交，分片见 P-18。
+  - 各形态执行前清位，门关时保留活动位。已越过的槽要等下轮，当前字中刚激活的靠后槽可在本轮执行。
+- **开关与默认** pass `-dispatch=switch`、`-activity-word-registers=0`、`-dynamic-counts=0`，F54 Python 前两项省略并沿用 pass 默认，动态计数默认关闭。F54 Make `F54_DISPATCH`、`F54_ACTIVITY_WORD_REGISTERS` 为空，`F54_DYNAMIC_COUNTS=0`。上层调用按 P-11 分批。
+- **例子** 活动字 0 槽 0 为无门组合，槽 1 为未触发的上升沿写组。两槽活动位均置位时，`eligible=0x1`。普通 `switch` 执行并清除 bit 0，bit 1 保留。`straight` 位守卫也只允许槽 0 执行。
+- **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` 的 `planComputeWord`、`straightGroupEnd`、`planStraightBit`。固定遍历结构由 `lib/transform/grhsim-emit/skeleton.cpp` 的三个活动字发射入口消费。
+- **是否固定与归属** 分派结构的取舍归分图。一字节分组依据 F54 R24 测得的活动字稀疏度，实际开销取决于活动率及槽分区。
+- **状态** 已实现。
+
+### P-16 · 活动字事件掩码及无门控专用入口
+
+- **动作、依据与约束** 同字内将门文本相同的槽合并成一个掩码，按文本顺序用 `|` 连接。`true` 项直接写掩码，其余项写成 `((gate) ? mask : 0ULL)`。满字且所有门为 `true` 的局部活动字 `switch` 用仅有 `pending` 的入口。
+- **条件**
+  - 每个已分配槽贡献 `1ULL << bit`，同门文本对应的掩码按位或，按门文本升序组合。无门的节点（包括走专用形态的解码族）门文本为 `true`。有门时按检测器列表顺序将结果条件用 `||` 连接。
+  - 省去 `eligible` 参数只适用于 `dispatch=switch`、局部字生效、整字为 64 槽且门文本集合恰为 `{"true"}`。常规 `switch` 和 `straight` 的入口保持资格掩码，即使是满字且全真。尾字的资格掩码只含已分配槽。
+- **开关与默认** 门掩码合并适用三种遍历形态，`dispatch`、`activity-word-registers`、`dynamic-counts` 三层默认见 P-15。
+- **例子** 同一活动字有三个槽，槽 0 门为 `true`，槽 1、2 的同一门文本为 `(clkRise != 0)`。按门文本排序后生成 `(((clkRise != 0)) ? 0x6ULL : 0ULL) | 0x1ULL`。局部活动字 `switch` 的字 0 有 64 个无门槽时，入口为 `if (const auto pending = active_[0])` 后接 `changed |= compute_word_0(pending);`。
+- **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` 的 `planComputeWord` 和 `planStraightBit`，`lib/transform/grhsim-emit/shape.cpp` 的 `gate` 提供门文本。
+- **是否固定与归属** 合并门判断和选择专用入口属于分派结构决定，归分图。门和槽的分区、活动率影响收益。
+- **状态** 已实现。
+
+### P-17 · 计算超节点内联或独立函数
+
+- **动作、依据与约束** 选中的节点体内联到 `switch` 的 `case` 或 `straight` 的位守卫。其余写出带 `[[gnu::noinline]]` 的 `compute_node_N`。普通 `switch` 和 `straight` 发出 `void compute_node_N(bool& changed)`。局部活动字版 `switch` 中，用活动表的节点发出 `bool compute_node_N()` 返回续轮标记，其余节点传入 `std::uint64_t activeWord`，返回 `std::pair<std::uint64_t, bool>` 表示新活动字与续轮标记。
+- **条件**
+  - 三种分派的内联候选均要求节点无分段端点且 `nodeDispatchStatements <= 8`。普通节点按发射语句数加局部省略项、减缓存语句计数，解码族计 1。
+  - 常规预筛要求各形态语句的 `additionalOperations` 为空。关闭动态计数且开启 `-inline-limits=1` 时，两种 `switch` 允许附加操作，再按各正文语句 `code.size()` 之和判定。单节点最多 4096 字节，每活动字已选内联正文累计最多 98304 字节。通过后才累计本节点大小。
+  - `straight` 始终用常规预筛，并要求缩进及换行后的内联正文最多 2048 字节，局部字引用若存在也计入。未通过适用筛选的节点独立发射。
+- **开关与默认** pass `-inline-limits=0`，F54 Python 省略并沿用 pass 默认，F54 Make `F54_INLINE_LIMITS` 为空。分派及计数默认见 P-15。
+- **例子** 普通 `switch` 开启字节预算时，节点正文正好 4096 字节且本字已用 94208 字节，满足其他条件即可内联。若正文为 4097 字节则生成独立节点函数，并以 `bool& changed` 传递续轮标记。
+- **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` 的 `isSmallComputeNode`、`InlineBudget::fits`、`fitsStraightInline`。语句计量所需的形态元数据来自 `lib/transform/grhsim-partition/shape.cpp` 的 `planStorageAndScopes`。
+- **是否固定与归属** 取舍静态语句数、正文大小及函数调用开销，归分图。收益随节点分区和执行频率变化。
+- **状态** 已实现。
+
+### P-18 · 顺排活动字的部分函数
+
+- **动作、依据与约束** `straight` 的字节组按生成文本大小装入部分函数。仅一部分时保留在活动字函数体内，多部分时为每片发射 `[[gnu::noinline]]` 函数，外层对当前活动字、该片槽掩码和 `eligible` 取交集以跳空。
+- **条件** 各组含 1 至 8 个连续槽。当前片已有组且并入下一组后文本总长度严格大于 24 KiB（24576 字节）时另开一片，单组保持整体。预算累加每组 `code.size()`，包括组守卫及其正文。`straight` 单槽内联的 2048 字节上限见 P-17。组保持槽序，各位守卫重读实时活动字。
+- **开关与默认** 设 `dispatch=straight` 时应用，三层默认见 P-15，字节预算为常量。
+- **例子** 若字 0 的首片包含槽 0 至 31，第一片入口为 `if (active_[0] & eligible & 0xffffffffULL)`，调用 `compute_word_0_part_0(eligible, changed);`。当前片大小 24000 字节时，下一组为 576 字节可并入，为 577 字节则另开一片。
+- **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` 的 `planStraightGroup` 记录部分边界与掩码，`lib/transform/grhsim-emit/skeleton.cpp` 的 `addStraightComputeWord` 消费。
+- **是否固定与归属** 片边界改变函数调用和跳空守卫，归分图。收益取决于各片活动率与 Compute 分区。
+- **状态** 已实现。
+
+### P-19 · 局部活动字与共享活动表的函数边界
+
+- **动作、依据与约束** 局部活动字 `switch` 执行需同步的节点前将清除选中位后的 `activeWord` 写回成员字，节点通过引用访问该字，执行后重载。同步的独立叶返回 `bool changed`。其余独立叶按值接收活动字并返回 `std::pair<std::uint64_t, bool>`。
+- **条件**
+  - `dispatch=switch` 且请求的局部活动字生效。按 `shape.nodeUsesActivityTables[N]` 决定同步。普通节点产生的值边界有回退行，或节点写入分配了状态表的状态，即标记同步。单次通知也计入，重复通知另按 P-85 规划合并。解码族只要任一结果有活动字就标记同步，含原本可内联的行。
+  - 同步节点先回写清除选中位后的字，内联正文在独立作用域内将 `activeWord` 绑定到成员字，独立叶在函数内绑定并返回续轮布尔量。调用后重载局部字。无需同步的独立叶按值更新并返回字与标记。独立叶均带 `[[gnu::noinline]]`。
+- **开关与默认** `dispatch`、`activity-word-registers`、`dynamic-counts` 三层默认见 P-15，动态计数使局部活动字关闭。
+- **例子** ROB `r49-output-combined/event-staged/model/grhsim_Rob_tu14.cpp` 的字 10 槽 0 写出 `active_[10] = activeWord;`、`changed |= compute_node_640();`、`activeWord = active_[10];`。同目录 `grhsim_Rob_tu19.cpp` 的字 20 槽 0 写出 `const auto result = compute_node_1280(activeWord);`、`activeWord = result.first;`、`changed |= result.second;`。
+- **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` 的 `planComputeWord` 选择局部扫描形态，`planLocalComputeBody` 选择内联和同步。`lib/transform/grhsim-partition/shape.cpp` 的 `planStorageAndScopes` 记录同步判据。`lib/transform/grhsim-emit/skeleton.cpp` 的 `addSwitchComputeWord` 消费结果。
+- **是否固定与归属** 同步和调用形式是分派结构取舍，归分图。代价随超节点的发布形态和执行频率变化。
+- **状态** 已实现。
+
+### P-20 · 按后向目标与事件读者精确续轮
+
+- **动作、依据与约束** 精确续轮为 Compute 发布计算有效后向位和 Event 重采样标记。新增有效后向位可请求续轮，Event 重采样在值实际变化时请求续轮。NBA 写、Event 读者或可观察脉冲可使状态变化强制续轮。传统写通知直接置 `changed=true`。
+- **条件**
+  - 精确模式且边界有 Compute 生产者时，较前字的后向范围覆盖全字，同字取到发布槽（含自身），较后字为空。只有实际读取的槽进入掩码。
+  - 精确模式沿 Event 锥扫描检测器及消费已识别脉冲值的操作。非锁存事件操作的第 0 个操作数用作门而忽略，Event 锥内的非检测器消费继续传播。其他操作数用途、输出和 inout 的 `out/oe` 均可使脉冲被观察。
+  - 值重采样需要脉冲不可观察、值边界有 Compute 生产者且被 Event 读取，并且定义位于 Event 锥外。即使没有 Compute 读者，也为该边界在实际判变后设置续轮。解码族只处理变化的旧、新槽并按各自的行做重采样。
+  - 状态实际变化后，精确模式若为 NBA 写、状态在 Event 锥被读取或脉冲可观察，任一条件成立即强制续轮。否则由新增有效后向位决定。传统状态通知直接置续轮标记。
+  - 门控副作用调用的再武装在精确且脉冲不可观察时使用自身后向位。其他情形只置活动位，脉冲可观察路径的确认轮来自实际状态改动。求值入口的收敛条件见 E-11，活动字汇总续轮请求见 E-26。
+- **开关与默认** `-round-continuation` 直接 pass 默认 `legacy`；F54 Python 缺省不转发；`F54_ROUND_CONTINUATION` 默认空。`-activity-word-registers` 直接 pass 默认 0，F54 Python 缺省不转发，`F54_ACTIVITY_WORD_REGISTERS` 默认空；动态计数关闭该形态，其三层默认均关闭。
+- **例子** Compute 槽 10 发布已变化的 `d`，槽 4 和 20 实际读取它。`mask=(1<<4)|(1<<20)`、`backward=(1<<4)`。关闭活动字寄存器且值无重采样标记时，`activateBackward(0, mask, backward)` 置两位，仅当槽 4 原先未活动才请求续轮。节点合并通知时用 P-84 归并后的掩码执行同一判断。
+- **代码位置** `lib/transform/grhsim-partition/skeleton.cpp` 的 `observesEventPulses`、`throughSlot`、`wordMasks`、`buildActivityPlan`、`planStateTableChange`。固定发布和续轮汇总见 E-17～E-19、E-26。
+- **是否固定与归属** 取舍。不复制 IR 运算，改变续轮检测和运行轮数。收益取决于活动率和发布者/读者顺序，约束为活动位不漏、读轮首状态、保留可观察事件脉冲语义，归分图。
+- **状态** 已实现。
+
+### P-21 · 活动字的局部寄存器与成员数组选择
+
+- **动作、依据与约束** 发布与当前发布者同一活动字且启用局部活动字时写 `activeWord`，其他字更新 `active_[word]` 或计数入口。后向掩码非零时使用对应 `activateBackward*`。`straight` 在节点内把 `activeWord` 绑定为成员数组引用。
+- **条件**
+  - 请求启用活动字寄存器且动态计数关闭后生效；骨架入口核对形态与骨架开关一致。局部 `switch` 复制活动字，`straight` 为各节点的成员字建立引用。
+  - 同字的内联通知写 `activeWord`；跨字、非 Compute 发布或功能关闭时使用成员活动表。后向掩码非零时用对应的后向 helper，否则仅置位。动态计数启用时成员活动沿计数入口置位。
+  - 全局表通知和解码族的按行活动表扫描访问成员表；局部 `switch` 的同步边界见 P-19。
+- **开关与默认** `-activity-word-registers` 直接 pass 默认 0，F54 Python 缺省不转发，`F54_ACTIVITY_WORD_REGISTERS` 默认空；动态计数关闭该形态，其三层默认均关闭。 `-round-continuation` 直接 pass 默认 `legacy`；F54 Python 缺省不转发；`F54_ROUND_CONTINUATION` 默认空。
+- **例子** 槽 5 发布者在字 0。逐字通知路径上，启用活动字寄存器且无后向位时，读者槽 7 由 `activeWord |= 0x80ULL` 置位，另一读者槽 65 由 `active_[1] |= 0x2ULL` 置位。开启动态计数时两处分别用 `countActive(0, 0x80ULL)`、`countActive(1, 0x2ULL)`。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `planStorageAndScopes` 记录有效局部活动字，`lib/transform/grhsim-partition/skeleton.cpp` 的 `planComputeWord` 选择字入口。`lib/transform/grhsim-emit/skeleton.cpp` 的 `ActivityPlan::markComputeActive` 及活动字发射入口按计划写出访问。
+- **是否固定与归属** 取舍。不复制 IR 运算。选择活动字存放及发布形式，收益随发布率和发布者/读者分区而变，归分图。
+- **状态** 已实现。
 
 ### P-30 唤醒源指纹与效果区间
 
@@ -741,7 +895,7 @@
 - **改什么／动作**　给一个 Compute 超节点的顺序体规划连续函数段。段间值放入调用者局部帧，同段临时值在段内声明，持久值沿用原存储。共享写守卫只求值一次，分段后各次受守卫的计算和写复用该结果。整个超节点仍由同一事件门和活动位调度，依次调用各段，已选择聚合的活动掩码和表通知在节点尾统一发布。
 - **条件与合法性检查／约束**　解码族走专用路径。沿已定序成员和写守卫的顺序下放语句。按成员位置切开时，连续数组写至多扫到本段尾，遇到不同守卫或需单独发射的缓存准备等条件即截断。段局部变量按生成语句实际引用所在段归位，跨段引用改用 `frame.`。后续 `verifyShape` 要求段尾严格递增、首段非空且末段覆盖全部语句，有帧字段时必须有段。对应 F54 P1～P4。
 - **依据与判据**　开关为真且原成员数严格大于 `maxFunctionOps` 才走分段路线。遍历到非零且整除上限的成员下标时尝试切段。共享守卫的私有生产者数达到上限（含等号）时，在采样守卫前尝试结束上一段，之后每处理满一批生产者再尝试切段。段尾以已生成语句数计，仅记录非空的新段尾。多于一个段尾或存在帧字段时保留段界，骨架按保留的段界生成调用。门槛按原成员计数，实际语句数随省略、缓存、守卫和数组写展开变化。
-- **开关与默认**　直接 `grhsim-partition-shape` 的 `-segment-large-supernodes` 默认 0，直接 `grhsim-partition-shape` 和 `grhsim-emit-skeleton` 的 `-max-function-ops` 默认 64，须为正整数。F54 Python 缺省省略分段开关并传 64。Make 的 `F54_SEGMENT_LARGE_SUPERNODES` 默认空，`F54_MAX_FUNCTION_OPS` 默认 64。
+- **开关与默认**　直接 `grhsim-partition-shape` 的 `-segment-large-supernodes` 默认 0，直接 `grhsim-partition-shape` 和 `grhsim-partition-skeleton` 的 `-max-function-ops` 默认 64，须为正整数。F54 Python 缺省省略分段开关并传 64。Make 的 `F54_SEGMENT_LARGE_SUPERNODES` 默认空，`F54_MAX_FUNCTION_OPS` 默认 64。
 - **例子**　开启分段并取 `maxFunctionOps=2`。设已定组合节点包含三个保留成员 `x=bitAnd(a,b), v=bitXor(x,c), y=bitOr(v,d)`，`a,b,c,d` 均为 8 位输入，`x,v` 各有局部结果槽，`y` 发布给外部。第一段计算 `x,v`，`v` 经帧传给第二段计算 `y`，`x` 留在第一段。两段共用原节点的唤醒。已有 ROB 计数模型 `ptmp/firrtl-ingest/F54/rob/r51/graph-count/model/grhsim_Rob_tu19.cpp` 中，同一个节点的两段调用如下。
 
   ```cpp
@@ -951,9 +1105,10 @@
 | `grhsim-partition-verify` | `lib/transform/grhsim-partition/verify.cpp`、`passes.cpp`、`checkpoint.cpp`（同目录） | 独立核对调度并可写 GRH 检查点 | P-100～P-110 | 分图 |
 | `grhsim-partition-stats` | `lib/transform/grhsim-partition/partition.cpp`、`passes.cpp`（同目录） | 输出边、超节点和复制的结构统计 | 见「分图结构统计」 | 分图 |
 | `grhsim-partition-local` | `lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::runLocal`，`lib/transform/grhsim-partition/local.cpp` 的 `localAgenda`、`buildLocalPlan`，`include/transform/grhsim-partition/local.hpp` | 在已定序的 Compute 超节点内调用化简规则集，规划重复状态读、聚合读写及局部缓存，提供 `LocalPlan` | P-61～P-65，调用 S-61～S-70 | 分图 |
-| `grhsim-partition-shape` | `lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::runShape`、`shape.cpp` 的 `planShape`、`shapeAgenda`、`planStorageAndScopes`，`include/transform/grhsim-partition/shape.hpp` | 选择持久和局部存储、守卫、分段和各操作的实现形态，交错调用局部化简与固定映射，产出 `Shape` | P-23、P-45～P-52、P-81～P-93，调用 S-31～S-34 | 分图 |
+| `grhsim-partition-shape` | `lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::runShape`、`shape.cpp` 的 `planShape`、`shapeAgenda`、`planStorageAndScopes`、`skeleton.cpp` 的 `buildActivityPlan`，`include/transform/grhsim-partition/shape.hpp` | 选择活动行、持久和局部存储、守卫、分段和各操作的实现形态，交错调用局部化简与固定映射，产出 `Shape` | P-12～P-13、P-20～P-21、P-23、P-45～P-52、P-81～P-93，调用 S-31～S-34 | 分图 |
+| `grhsim-partition-skeleton` | `lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::runSkeleton`、`skeleton.cpp` 的 `planSkeleton`、`skeletonAgenda`，`include/transform/grhsim-partition/skeleton.hpp` | 规划函数批次、表分片、分派与内联，按原序调用固定骨架映射，产出 `Skeleton` | P-11、P-13～P-19、P-21，调用固定骨架和来源映射 | 分图 |
 
-九个分图 pass 见 `lib/transform/pass_factory.cpp` 的 `availableTransformPasses`。它们经同文件的 `makePass` 和 `lib/transform/grhsim-partition/passes.cpp` 的 `makePartitionPass`、`StagePass::run` 分派。局部计划步按 F55 §8.4 在分图中调用化简规则库。`grhsim-partition-shape` 选择 P-92 段界及帧字段。E-13 按既定段界发出函数和调用。
+十个分图 pass 见 `lib/transform/pass_factory.cpp` 的 `availableTransformPasses`。它们经同文件的 `makePass` 和 `lib/transform/grhsim-partition/passes.cpp` 的 `makePartitionPass`、`StagePass::run` 分派。局部计划步按 F55 §8.4 在分图中调用化简规则库。`grhsim-partition-shape` 选择 P-92 段界及帧字段。E-13 按既定段界发出函数和调用。
 
 ## 开关清单
 
@@ -987,11 +1142,16 @@
 | 入口 `checkpoint-dir` | 整机 `--checkpoint-dir` | 缺省为 final GRH 的父目录下 `event-staged/`，控制阶段二检查点、模型和计时的上级目录。 |
 | 入口 `F54_PROVENANCE` | 环境变量 `F54_PROVENANCE`，LogPerf 包装的 `LOGPERF_PROVENANCE` | 进程未设时为关，LogPerf 包装默认传 `1`。值 `1` 启用 FIRRTL 来源，并让完整流程收集各阶段二 pass 的来源覆盖。P-70／P-71 克隆保留来源信息，来源统计也覆盖其他规则。 |
 | `grhsim-partition-shape -segment-large-supernodes=0/1` | `emit.py --segment-large-supernodes`，整机 `--event-staged-segment-large-supernodes`，`F54_SEGMENT_LARGE_SUPERNODES` | 两个入口缺省均省略，Make 默认空，pass 生效默认 0。skeleton 读取既定段界。见 P-92。 |
-| `grhsim-partition-shape`、`grhsim-emit-skeleton` 的 `-max-function-ops=N` | `emit.py --max-function-ops`，整机 `--event-staged-max-function-ops`，`F54_MAX_FUNCTION_OPS` | 默认 64，正整数，整机入口上限 `2147483647`。P-92 用它判定超节点是否切段以及段界。 |
+| `grhsim-partition-shape`、`grhsim-partition-skeleton` 的 `-max-function-ops=N` | `emit.py --max-function-ops`，整机 `--event-staged-max-function-ops`，`F54_MAX_FUNCTION_OPS` | 默认 64，正整数，整机入口上限 `2147483647`。P-92 用它确定超节点段界，P-11 用于函数分批，P-14 用于表分片。 |
+| `grhsim-partition-skeleton -max-tu-functions=N` | `emit.py --max-tu-functions`，整机 `--event-staged-max-tu-functions`，`F54_MAX_TU_FUNCTIONS`、`LOGPERF_TU_FUNCTIONS` | 默认 32，LogPerf 包装默认 256，整机入口上限 `2147483647`。P-14 用于表分片，写出器读取同一预算做 P-06、P-07。 |
+| `grhsim-partition-skeleton -max-eval-rounds=N` | `emit.py --max-eval-rounds`，整机 `--max-round`，`F54_MAX_EVAL_ROUNDS` | pass 和独立入口默认 256，香山脚本通用入口默认 100000。F54 香山、ROB 和 LogPerf 包装默认传 256，固定求值入口见 E-11。 |
+| `grhsim-partition-skeleton -max-fixed-point-rounds=N` | 直接 pass 参数 | 默认 256，传给 E-15 固定点迭代入口。 |
+| `grhsim-partition-skeleton -dispatch=switch/straight` | `emit.py --dispatch`，整机 `--event-staged-dispatch`，`F54_DISPATCH` | 默认 `switch`，外围省略，Make 默认空，见 P-15～P-19、P-21。 |
+| `grhsim-partition-skeleton -inline-limits=0/1` | `emit.py --inline-limits`，整机 `--event-staged-inline-limits`，`F54_INLINE_LIMITS` | 默认 0，外围省略，Make 默认空。动态计数关闭且开关为 1 时启用两种 switch 的字节预算，见 P-17。 |
 | `grhsim-partition-shape -round-continuation=legacy/precise` | `emit.py --round-continuation`，整机 `--event-staged-round-continuation`，`F54_ROUND_CONTINUATION` | 默认 `legacy`，外围省略，Make 默认空。P-84、P-85 消费既定的续轮和后向位。 |
-| `grhsim-partition-shape -dynamic-counts=0/1` | `emit.py --dynamic-counts`，整机 `--event-staged-dynamic-counts`，`F54_DYNAMIC_COUNTS` | 默认 0。与骨架和写出入口一致，开启时关闭局部活动字并保留性能计数。 |
-| `grhsim-partition-shape -activity-word-registers=0/1` | `emit.py --activity-word-registers`，整机 `--event-staged-activity-word-registers`，`F54_ACTIVITY_WORD_REGISTERS` | 默认 0，外围省略，Make 默认空。动态计数关闭该形态，见 P-21、P-84。 |
-| `grhsim-partition-shape -elide-perf-counters=0/1` | `emit.py --elide-perf-counters`，整机 `--event-staged-elide-perf-counters`，`F54_ELIDE_PERF_COUNTERS` | 默认 0，外围省略，Make 默认空。动态计数强制保留性能计数，见 E-21、E-74～E-75。 |
+| `grhsim-partition-shape`、`grhsim-partition-skeleton`、`grhsim-emit-emit` 的 `-dynamic-counts=0/1` | `emit.py --dynamic-counts`，整机 `--event-staged-dynamic-counts`，`F54_DYNAMIC_COUNTS` | 默认 0。三处入口使用同一值。开启后关闭局部活动字和 switch 的预算内联，并保留性能计数。 |
+| `grhsim-partition-shape`、`grhsim-partition-skeleton` 的 `-activity-word-registers=0/1` | `emit.py --activity-word-registers`，整机 `--event-staged-activity-word-registers`，`F54_ACTIVITY_WORD_REGISTERS` | 默认 0，外围省略，Make 默认空。动态计数关闭该形态，见 P-21、P-84。 |
+| `grhsim-partition-shape`、`grhsim-partition-skeleton` 的 `-elide-perf-counters=0/1` | `emit.py --elide-perf-counters`，整机 `--event-staged-elide-perf-counters`，`F54_ELIDE_PERF_COUNTERS` | 默认 0，外围省略，Make 默认空。动态计数强制保留性能计数，见 E-21、E-74～E-75。 |
 
 入口出处为 `scripts/f54/partition.py` 的 `main`、`partition_arguments`、`run_partition`，`scripts/f54/emit.py` 的 `main`、`add_partition_options`、`generate_staged`，`scripts/f54/reference.py` 的 `main`，`scripts/wolvrix_xs_grhsim.py` 的 `parse_args`、`run_event_staged`，以及 `scripts/f54/{simplify,partition,emit,xiangshan,rob-models,logperf}.mk` 和根 `Makefile`。`F54_PROVENANCE` 的开关读取见 `lib/core/wolvrix.cpp` 的 `detail::firrtlProvenanceEnabled`。分图读取画像的入口为 `-partition-profile`。运行时采集画像的参数属于采样流程。
 

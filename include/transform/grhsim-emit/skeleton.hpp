@@ -8,18 +8,6 @@ namespace wolvrix::lib::transform::emit {
 
 enum class ComputeDispatch { Switch, Straight };
 
-struct SkeletonOptions {
-    std::size_t maxFunctionOps = 64;
-    std::size_t maxTuFunctions = 32;
-    std::size_t maxEvalRounds = 256;
-    std::size_t maxFixedPointRounds = 256;
-    bool dynamicCounts = false;
-    ComputeDispatch dispatch = ComputeDispatch::Switch;
-    bool inlineLimits = defaultInlineLimits;
-    bool activityWordRegisters = defaultActivityWordRegisters;
-    bool elidePerfCounters = defaultElidePerfCounters;
-};
-
 enum class CppPurpose : std::uint8_t {
     Operation, PersistentLoad, Boundary, Activity, StateGuard, StateWrite,
     ArrayMemory, Dispatch, Call, Other
@@ -86,9 +74,6 @@ struct Skeleton {
     std::vector<core::detail::FirrtlProvenance> nodeProvenance;
     std::vector<partition::NodeId> computeProvenanceSlots;
 };
-
-Skeleton buildSkeleton(const core::Graph& graph, const partition::Schedule& schedule,
-                       Shape&& shape, const SkeletonOptions& options, std::size_t threads);
 
 } // namespace wolvrix::lib::transform::emit
 

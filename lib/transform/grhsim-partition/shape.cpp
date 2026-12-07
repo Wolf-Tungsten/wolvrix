@@ -1,4 +1,5 @@
 #include "transform/grhsim-partition/shape.hpp"
+#include "transform/grhsim-partition/skeleton.hpp"
 #include "transform/grhsim-partition/agenda.hpp"
 
 #include "core/attributes.hpp"
@@ -23,7 +24,6 @@ using emit::DecodeShape;
 using emit::Shape;
 using emit::Statement;
 using emit::activityWordBits;
-using emit::buildActivityPlan;
 using emit::inlineActivityWords;
 using emit::inlineReadLanes;
 

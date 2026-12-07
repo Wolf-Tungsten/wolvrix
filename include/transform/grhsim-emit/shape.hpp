@@ -53,13 +53,17 @@ struct ActivityPlan {
         std::size_t tableBegin = partition::noNode;
         bool eventResample = false;
     };
+    struct ValueTableRow {
+        std::vector<WordMask> words;
+        bool backward = false;
+    };
 
     std::vector<std::size_t> slots; // Compute position by stage-two node.
     std::vector<ValueRow> values; // Indexed by stage-two boundary.
     std::vector<StateRow> states; // Indexed by stage-two state.
     std::vector<StateWordMask> stateWords; // Sorted word masks within each state row.
     std::size_t stateTableEntries = 0;
-    std::vector<std::vector<WordMask>> valueFallbacks;
+    std::vector<ValueTableRow> valueFallbacks;
     PublicationStats publications;
     bool preciseRoundContinuation = false;
     bool observableEventPulses = false;
@@ -77,9 +81,6 @@ struct ActivityPlan {
     WordMask stateMask(const StateWordMask& word, std::size_t writerSlot) const;
     std::string stateChanged(std::size_t state, std::size_t writerSlot) const;
 };
-
-ActivityPlan buildActivityPlan(const core::Graph& graph, const partition::Schedule& schedule,
-                               std::size_t threads, bool preciseRoundContinuation = false);
 
 struct Statement {
     struct ValueSite {

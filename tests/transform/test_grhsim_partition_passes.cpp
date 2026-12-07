@@ -164,12 +164,24 @@ void testPartitionStatsAndRegistration()
         "-elide-perf-counters=0", "-segment-large-supernodes=1"};
     auto shapePass = transform::makePass(shape, shapeArguments, error);
     require(static_cast<bool>(shapePass), error);
+    constexpr std::string_view skeleton = "grhsim-partition-skeleton";
+    require(std::ranges::count(transform::availableTransformPasses(), skeleton) == 1,
+            "skeleton pass registration missing");
+    constexpr std::string_view skeletonArguments[]{"-top=top", "-threads=2", "-max-function-ops=1",
+        "-max-tu-functions=1", "-max-eval-rounds=2", "-max-fixed-point-rounds=2", "-dispatch=straight",
+        "-dynamic-counts=0", "-activity-word-registers=0", "-elide-perf-counters=0", "-inline-limits=0"};
+    auto verifyPass = transform::makePass("grhsim-emit-verify", {}, error);
+    require(static_cast<bool>(verifyPass), error);
+    auto skeletonPass = transform::makePass(skeleton, skeletonArguments, error);
+    require(static_cast<bool>(skeletonPass), error);
     SessionStore session;
     PassManager manager(PassManagerOptions{.session = &session});
     manager.addPass(std::move(pass));
     manager.addPass(std::move(shapePass));
+    manager.addPass(std::move(verifyPass));
+    manager.addPass(std::move(skeletonPass));
     PassDiagnostics diagnostics;
-    require(manager.run(f.design, diagnostics).success, "local or shape pass rejected the serialized schedule");
+    require(manager.run(f.design, diagnostics).success, "stage-three plan rejected the serialized schedule");
 }
 
 void testFixedPointCapacity()

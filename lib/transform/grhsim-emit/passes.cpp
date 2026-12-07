@@ -17,11 +17,10 @@ namespace {
 
 using namespace core;
 
-enum class Step { Verify, Stats, Skeleton, Emit };
+enum class Step { Verify, Stats, Emit };
 constexpr std::pair<std::string_view, Step> steps[] = {
     {"grhsim-emit-verify", Step::Verify},
     {"grhsim-emit-stats", Step::Stats},
-    {"grhsim-emit-skeleton", Step::Skeleton},
     {"grhsim-emit-emit", Step::Emit},
 };
 
@@ -32,7 +31,7 @@ struct Options {
     std::filesystem::path checkpoint;
     std::filesystem::path statsOutput;
     std::filesystem::path output;
-    SkeletonOptions skeleton;
+    bool dynamicCounts = false;
 };
 
 void makeParentDirectory(const std::filesystem::path& path)
@@ -246,20 +245,12 @@ public:
                                      plan->local ? &*plan->local : nullptr);
                     result.artifacts.push_back(options_.statsOutput.string());
                 }
-            } else if (options_.step == Step::Skeleton) {
-                if (!plan->shape)
-                    throw std::invalid_argument("Run grhsim-partition-shape again to rebuild the skeleton");
-                auto shape = std::move(*plan->shape);
-                plan->shape.reset();
-                plan->skeleton.reset();
-                plan->skeleton = buildSkeleton(graph, plan->schedule, std::move(shape), options_.skeleton,
-                                               options_.threads);
             } else {
                 if (!plan->skeleton)
-                    throw std::invalid_argument("Run grhsim-emit-skeleton in this session first");
-                if (plan->skeleton->dynamicCounts != options_.skeleton.dynamicCounts)
+                    throw std::invalid_argument("Run grhsim-partition-skeleton in this session first");
+                if (plan->skeleton->dynamicCounts != options_.dynamicCounts)
                     throw std::invalid_argument("F54 skeleton and emit dynamic counting options must agree");
-                if (options_.skeleton.dynamicCounts) {
+                if (options_.dynamicCounts) {
                     const auto path = options_.output / "dynamic-count-nodes.tsv";
                     writeDynamicCountMetadata(path, graph, plan->schedule);
                     result.artifacts.push_back(path.string());
@@ -321,42 +312,10 @@ bool applyOption(Options& options, std::string_view key, std::string_view value)
         options.output = value;
         return true;
     }
-    if (key == "-max-function-ops" && options.step == Step::Skeleton)
-        return positive(value, options.skeleton.maxFunctionOps);
-    if (key == "-dynamic-counts" &&
-        (options.step == Step::Skeleton || options.step == Step::Emit)) {
-        options.skeleton.dynamicCounts = value == "1";
+    if (key == "-dynamic-counts" && options.step == Step::Emit) {
+        options.dynamicCounts = value == "1";
         return value == "0" || value == "1";
     }
-    if (options.step == Step::Skeleton) {
-        bool* setting = nullptr;
-        if (key == "-activity-word-registers") setting = &options.skeleton.activityWordRegisters;
-        if (key == "-elide-perf-counters") setting = &options.skeleton.elidePerfCounters;
-        if (key == "-inline-limits") setting = &options.skeleton.inlineLimits;
-        if (setting) {
-            *setting = value == "1";
-            return value == "0" || value == "1";
-        }
-    }
-    if (options.step != Step::Skeleton)
-        return false;
-    if (key == "-dispatch") {
-        if (value == "switch") {
-            options.skeleton.dispatch = ComputeDispatch::Switch;
-            return true;
-        }
-        if (value == "straight") {
-            options.skeleton.dispatch = ComputeDispatch::Straight;
-            return true;
-        }
-        return false;
-    }
-    if (key == "-max-tu-functions")
-        return positive(value, options.skeleton.maxTuFunctions);
-    if (key == "-max-eval-rounds")
-        return positive(value, options.skeleton.maxEvalRounds);
-    if (key == "-max-fixed-point-rounds")
-        return positive(value, options.skeleton.maxFixedPointRounds);
     return false;
 }
 

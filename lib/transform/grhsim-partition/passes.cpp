@@ -3,6 +3,7 @@
 #include "../grhsim-event-session.hpp"
 #include "core/attributes.hpp"
 #include "transform/grhsim-partition/shape.hpp"
+#include "transform/grhsim-partition/skeleton.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <charconv>
@@ -17,14 +18,14 @@ namespace wolvrix::lib::transform::partition {
 namespace {
 using namespace core;
 
-enum class Step { Cones, Coarsen, Partition, Duplicate, Order, Verify, Stats, Local, Shape };
+enum class Step { Cones, Coarsen, Partition, Duplicate, Order, Verify, Stats, Local, Shape, Skeleton };
 
 constexpr std::pair<std::string_view, Step> steps[] = {
     {"grhsim-partition-cones", Step::Cones}, {"grhsim-partition-coarsen", Step::Coarsen},
     {"grhsim-partition-partition", Step::Partition}, {"grhsim-partition-duplicate", Step::Duplicate},
     {"grhsim-partition-order", Step::Order}, {"grhsim-partition-verify", Step::Verify},
     {"grhsim-partition-stats", Step::Stats}, {"grhsim-partition-local", Step::Local},
-    {"grhsim-partition-shape", Step::Shape},
+    {"grhsim-partition-shape", Step::Shape}, {"grhsim-partition-skeleton", Step::Skeleton},
 };
 
 struct ShapeOptions {
@@ -49,6 +50,7 @@ struct Options {
     DuplicateOptions duplication;
     LocalOptions local;
     ShapeOptions shape;
+    SkeletonOptions skeleton;
     bool inMemory = false;
     bool crossNodeValues = false;
     bool activityDrivenOutputs = false;
@@ -154,6 +156,10 @@ public:
             }
             if (options_.step == Step::Shape) {
                 runShape(graph);
+                return result;
+            }
+            if (options_.step == Step::Skeleton) {
+                runSkeleton(graph);
                 return result;
             }
             if (options_.inMemory && !session())
@@ -292,6 +298,7 @@ public:
                 case Step::Cones:
                 case Step::Local:
                 case Step::Shape:
+                case Step::Skeleton:
                     break;
             }
             if (cached) {
@@ -356,6 +363,23 @@ private:
                                options.dynamicCounts, plan.local ? &*plan.local : nullptr,
                                options.preciseRoundContinuation, options.activityWordRegisters,
                                options.elidePerfCounters, options.segmentLargeSupernodes);
+    }
+
+    void runSkeleton(const Graph& graph)
+    {
+        const auto key = event_staged::planSessionKey(graph);
+        auto* plan = getSessionValue<event_staged::SessionPlan>(key);
+        if (!plan || !plan->matches(graph))
+            throw std::invalid_argument("Run grhsim-partition-shape on the current checkpoint in this session first");
+        if (!plan->verified)
+            throw std::invalid_argument("Run grhsim-emit-verify in this session first");
+        if (!plan->shape)
+            throw std::invalid_argument("Run grhsim-partition-shape again to rebuild the skeleton");
+        auto shape = std::move(*plan->shape);
+        plan->shape.reset();
+        plan->skeleton.reset();
+        plan->skeleton = planSkeleton(graph, plan->schedule, std::move(shape), options_.skeleton,
+                                      options_.threads);
     }
 
     Graph& selectGraph()
@@ -428,6 +452,37 @@ bool applyShapeOption(ShapeOptions& options, std::string_view key, std::string_v
     *setting = value == "1";
     return true;
 }
+
+bool applySkeletonOption(SkeletonOptions& options, std::string_view key, std::string_view value)
+{
+    const auto maximum = std::numeric_limits<std::size_t>::max();
+    if (key == "-max-function-ops")
+        return parsePositive(value, options.maxFunctionOps, maximum);
+    if (key == "-max-tu-functions")
+        return parsePositive(value, options.maxTuFunctions, maximum);
+    if (key == "-max-eval-rounds")
+        return parsePositive(value, options.maxEvalRounds, maximum);
+    if (key == "-max-fixed-point-rounds")
+        return parsePositive(value, options.maxFixedPointRounds, maximum);
+    if (key == "-dispatch") {
+        if (value == "switch")
+            options.dispatch = emit::ComputeDispatch::Switch;
+        else if (value == "straight")
+            options.dispatch = emit::ComputeDispatch::Straight;
+        else
+            return false;
+        return true;
+    }
+    if (value != "0" && value != "1") return false;
+    bool* setting = nullptr;
+    if (key == "-dynamic-counts") setting = &options.dynamicCounts;
+    if (key == "-activity-word-registers") setting = &options.activityWordRegisters;
+    if (key == "-elide-perf-counters") setting = &options.elidePerfCounters;
+    if (key == "-inline-limits") setting = &options.inlineLimits;
+    if (!setting) return false;
+    *setting = value == "1";
+    return true;
+}
 } // namespace
 
 std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
@@ -445,6 +500,7 @@ std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
         const auto separator = argument.find('=');
         const auto key = argument.substr(0, separator);
         if (argument == "-in-memory" && options.step != Step::Local && options.step != Step::Shape &&
+            options.step != Step::Skeleton &&
             seen.insert(key).second) {
             options.inMemory = true;
             continue;
@@ -466,13 +522,16 @@ std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
                 options.top = value;
                 continue;
             }
-            const auto maxThreads = options.step == Step::Local || options.step == Step::Shape
+            const auto maxThreads = options.step == Step::Local || options.step == Step::Shape ||
+                                    options.step == Step::Skeleton
                 ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(INT64_MAX);
             if (key == "-threads" && parsePositive(value, options.threads, maxThreads))
                 continue;
             if (options.step == Step::Local && applyLocalOption(options.local, key, value))
                 continue;
             if (options.step == Step::Shape && applyShapeOption(options.shape, key, value))
+                continue;
+            if (options.step == Step::Skeleton && applySkeletonOption(options.skeleton, key, value))
                 continue;
             if (key == "-activity-driven-outputs" && options.step == Step::Cones &&
                 (value == "0" || value == "1")) {

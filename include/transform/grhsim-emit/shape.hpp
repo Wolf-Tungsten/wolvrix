@@ -102,7 +102,6 @@ struct FixedPointShape {
     std::string name;
     std::string diagnostic; // Quoted C++ literal.
     std::vector<Statement> body; // Each statement takes a bool& changed.
-    std::size_t diagnosticByteGrowth = 0;
 };
 
 struct ReadShapeStats {

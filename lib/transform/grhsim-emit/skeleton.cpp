@@ -732,7 +732,6 @@ void addFixedPoints(Skeleton& model, Shape& shape, const SkeletonOptions& option
             "    return changed;",
             "});"
         });
-        code[i].back().statements.front().diagnosticByteGrowth = fix.diagnosticByteGrowth;
     });
     for (auto& batch : code)
         appendFunctions(model.functions, std::move(batch));
@@ -740,7 +739,6 @@ void addFixedPoints(Skeleton& model, Shape& shape, const SkeletonOptions& option
 
 void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
 {
-    constexpr auto diagnosticByteGrowth = sizeof("GRHSIM") - sizeof("F54");
     model.publicMembers.push_back(model.className + "();");
     model.publicMembers.push_back("~" + model.className + "();");
     model.publicMembers.push_back(model.className + "(const " + model.className + "&) = delete;");
@@ -790,9 +788,8 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         "        return;",
         "    }",
         "}",
-        "throw std::runtime_error(\"GRHSIM event schedule did not converge\");"
+        "throw std::runtime_error(\"GRH event schedule did not converge\");"
     });
-    eval.back().diagnosticByteGrowth = diagnosticByteGrowth;
     if (shape.activity.perfCounters) {
         eval.insert(eval.begin() + 1, "++perf_.evalCount;");
         eval.insert(eval.begin() + 4, {"    perf_.round1Count += round == 0;",
@@ -811,14 +808,12 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     addFunction(model.functions, model.className + "::PerfCounters", "perf_counters", "",
                 {shape.activity.perfCounters ? "return perf_;" : "return {};"}, true, " const");
     addFunction(model.functions, "void", "set_runtime_profile_enabled", "bool enabled",
-                {"if (enabled) throw std::logic_error(\"GRHSIM runtime profiling is unsupported\");"}, true, "", "enabled");
-    model.functions.back().statements.front().diagnosticByteGrowth = diagnosticByteGrowth;
+                {"if (enabled) throw std::logic_error(\"GRH runtime profiling is unsupported\");"}, true, "", "enabled");
     addFunction(model.functions, "void", "dump_runtime_profile", "", {}, true, " const");
     addFunction(model.functions, "void", "configure_waveform", "bool enabled",
                 {"configure_waveform(enabled, nullptr);"}, true, "", "enabled");
     addFunction(model.functions, "void", "configure_waveform", "bool enabled, const char* path",
-                {"if (enabled) throw std::logic_error(\"GRHSIM waveform capture is unsupported\");"}, true, "", "enabled, path");
-    model.functions.back().statements.front().diagnosticByteGrowth = diagnosticByteGrowth;
+                {"if (enabled) throw std::logic_error(\"GRH waveform capture is unsupported\");"}, true, "", "enabled, path");
     addFunction(model.functions, "bool", "waveform_enabled", "", {"return false;"}, true, " const");
 }
 

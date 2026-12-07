@@ -68,11 +68,11 @@
 | 参数 | 默认或入口 | 作用与规则 | 接收 pass |
 | --- | --- | --- | --- |
 | `-top` | 省略时按各 pass 的选图顺序推导 | 选图 | `grhsim-simplify-*`、`grhsim-guide`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
-| `-threads` | 直接 pass 默认 1，F54 驱动默认 4 | 工作线程数 | `grhsim-simplify-*`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
-| `-require-dead-operation` | 关，F54 驱动显式开 | 只在存在死运算时运行删死，S-11 | `grhsim-simplify-fold` |
+| `-threads` | 直接 pass 默认 1，GRHSIM 驱动默认 4 | 工作线程数 | `grhsim-simplify-*`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
+| `-require-dead-operation` | 关，GRHSIM 驱动显式开 | 只在存在死运算时运行删死，S-11 | `grhsim-simplify-fold` |
 | `-coalesce`、`-self-hold`、`-identity`、`-invariant`、`-unread`、`-duplicate`、`-groups` | 均开 | 写口、声明及写组，S-18～S-22 | `grhsim-simplify-state` |
 | `-in-memory` | 直接 pass 关，完整驱动开 | 优先在会话中保存阶段二调度 | `grhsim-partition-{cones,coarsen,merge,duplicate,order,verify}`、`grhsim-stats -part=partition` |
-| `-activity-driven-outputs` | 直接 pass 关，F54 Python 默认开 | 输出与延迟实参的根、边界和发布，P-02、P-10、P-15、P-17、E-22 | `grhsim-partition-cones` |
+| `-activity-driven-outputs` | 直接 pass 关，GRHSIM Python 驱动默认开 | 输出与延迟实参的根、边界和发布，P-02、P-10、P-15、P-17、E-22 | `grhsim-partition-cones` |
 | `-partition-mode`、`-partition-profile` | `legacy`，画像默认空 | 组合合并及画像，P-01、P-04、P-05 | `grhsim-partition-merge` |
 | `-capacity`／`--capacity`、`-unbounded-same-source`、`-unbounded-writes` | 64，两项放宽均关 | 合并、复制和写组容量，P-01、P-04、P-05、P-06、P-09、P-11、P-12 | `grhsim-partition-merge` |
 | `-boundary-cost`、`-fixed-cost`、`-wake-cost` | 依分图模式和 pass 取值 | 发布、进入和陪跑代价，P-05、P-06 | `grhsim-partition-merge`、`grhsim-partition-duplicate` |
@@ -91,7 +91,7 @@
 | `-checkpoint`、`--no-checkpoints`、`--[no-]store-grh-checkpoints` | pass 路径空，驱动按入口决定是否写 | 校验通过时保存检查点 | `grhsim-simplify-verify`、`grhsim-partition-verify`、`grhsim-partition-verify-plan` |
 | `-output`、香山 `--emit-cpp-dir` | pass 必填，香山脚本可推导 | 模型发射和发布目录，E-23 | `grhsim-emit` |
 | `GRHSIM_TRACK_PROVENANCE`、`LOGPERF_PROVENANCE` | 默认关，LogPerf 包装默认开 | FIRRTL 来源、覆盖与旁表，E-24 | — |
-| `--from-stage2`、`--resume-from-flat-grh`、`--[no-]roundtrip-verify` | 默认关 | 检查点重放、扁平 GRH 恢复及往返核对，见[计划校验](emit-rules.md#校验清单) | — |
+| `--from-partition`、`--resume-from-flat-grh`、`--[no-]roundtrip-verify` | 默认关 | 检查点重放、扁平 GRH 恢复及往返核对，见[计划校验](emit-rules.md#校验清单) | — |
 | `WOLVRIX_GRHSIM_COUNTS_PATH`、`WOLVRIX_GRHSIM_COUNTS_EVAL_OFFSET`、`WOLVRIX_GRHSIM_COUNTS_EVALS_PER_CYCLE` | 空、0、1 | 运行时快照目录前缀与周期对齐，E-09 | — |
 | `GRHSIM_MODEL_PCH`、`CXX`、`CXXFLAGS`、`CPPFLAGS`、`AR` | 见发射表 | 生成模型的构建入口，E-25 | — |
 

@@ -30,7 +30,6 @@ struct ModelStatement {
     std::string code;
     std::shared_ptr<const CppOrigin> origin;
     std::vector<Site> sites; // Line offsets of nested statements in straight dispatch.
-    std::size_t diagnosticByteGrowth = 0; // Diagnostic spelling does not affect TU grouping.
 
     ModelStatement() = default;
     ModelStatement(const char* text) : code(text) {}

@@ -1724,8 +1724,6 @@ OperationShape makeOperation(const Design& design, const Graph& graph, const Low
         const Lowering body(*bodyGraph, Phase::FixedPoint, names, names, noStates, noBoundaries, noActivity);
         FixedPointShape fixed{
             op, name, quoteCpp(graph.operationDisplayName(op) + " (" + bodyName + ")"), {},
-            bodyName.starts_with(simplify::fixedPointBodyPrefix)
-                ? simplify::fixedPointBodyPrefix.size() - sizeof("f54.fixedpoint.") + 1 : 0,
         };
         for (const auto member : operations) {
             OperationShape fragments;

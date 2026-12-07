@@ -1,6 +1,7 @@
 #include "transform/grhsim-emit/emit.hpp"
 
 #include "../grhsim-event-session.hpp"
+#include "../grhsim-stats.hpp"
 #include "core/attributes.hpp"
 #include "emit/grhsim-emit/writer.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
@@ -17,18 +18,15 @@ namespace {
 
 using namespace core;
 
-enum class Step { Verify, Stats, Emit };
+enum class Step { Stats, Emit };
 constexpr std::pair<std::string_view, Step> steps[] = {
-    {"grhsim-emit-verify", Step::Verify},
-    {"grhsim-emit-stats", Step::Stats},
-    {"grhsim-emit-emit", Step::Emit},
+    {"grhsim-emit", Step::Emit},
 };
 
 struct Options {
     Step step;
     std::size_t threads = 1;
     std::string top;
-    std::filesystem::path checkpoint;
     std::filesystem::path statsOutput;
     std::filesystem::path output;
     bool dynamicCounts = false;
@@ -203,36 +201,8 @@ public:
             auto* plan = getSessionValue<event_staged::SessionPlan>(key);
             if (!plan || !plan->matches(graph))
                 throw std::invalid_argument("Run grhsim-partition-shape on the current checkpoint in this session first");
-            if (options_.step == Step::Verify) {
-                if (!plan->shape)
-                    throw std::invalid_argument("Run grhsim-partition-shape again to verify a consumed shape");
-                plan->verified = false;
-                plan->skeleton.reset();
-                const auto scheduleIssues = partition::verifySchedule(graph, plan->schedule, options_.threads);
-                const auto* local = plan->local ? &*plan->local : nullptr;
-                const auto localIssues = local ? verifyLocalPlan(graph, plan->schedule, *local, options_.threads)
-                                               : std::vector<std::string>{};
-                const auto shapeIssues = verifyShape(graph, plan->schedule, *plan->shape, options_.threads, local);
-                for (const auto* issues : {&scheduleIssues, &localIssues, &shapeIssues}) {
-                    for (const auto& issue : *issues)
-                        error(graph, issue);
-                    result.failed |= !issues->empty();
-                }
-                if (result.failed)
-                    return result;
-                if (!options_.checkpoint.empty()) {
-                    if (std::ranges::find(graph.metadata(), partition::checkpointMetadata, &AttrKV::key) ==
-                        graph.metadata().end())
-                        partition::publishSchedule(graph, plan->schedule);
-                    simplify::writeCheckpoint(design(), {graph.symbol()}, options_.checkpoint);
-                    result.artifacts.push_back(options_.checkpoint.string());
-                    plan->revision = design().revision();
-                }
-                plan->verified = true;
-                return result;
-            }
             if (!plan->verified)
-                throw std::invalid_argument("Run grhsim-emit-verify in this session first");
+                throw std::invalid_argument("Run grhsim-partition-verify-plan in this session first");
             if (options_.step == Step::Stats) {
                 const auto operations = std::accumulate(plan->schedule.nodes.begin(), plan->schedule.nodes.end(),
                     std::size_t{}, [](std::size_t total, const partition::Node& node) {
@@ -300,10 +270,6 @@ bool applyOption(Options& options, std::string_view key, std::string_view value)
     }
     if (key == "-threads")
         return positive(value, options.threads);
-    if (key == "-checkpoint" && options.step == Step::Verify) {
-        options.checkpoint = value;
-        return true;
-    }
     if (key == "-model-output" && options.step == Step::Stats) {
         options.statsOutput = value;
         return true;
@@ -319,18 +285,11 @@ bool applyOption(Options& options, std::string_view key, std::string_view value)
     return false;
 }
 
-} // namespace
-
-std::unique_ptr<core::Pass> makeEmitPass(std::string_view name,
-                                         std::span<const std::string_view> arguments,
-                                         std::string& error)
+std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
+                                      std::span<const std::string_view> arguments,
+                                      std::string& error)
 {
-    const auto step = std::ranges::find_if(steps, [name](const auto& entry) { return entry.first == name; });
-    if (step == std::end(steps)) {
-        error = "Unknown stage-three pass: " + std::string(name);
-        return nullptr;
-    }
-    Options options{.step = step->second};
+    Options options{.step = step};
     std::unordered_set<std::string_view> seen;
     for (const auto argument : arguments) {
         const auto separator = argument.find('=');
@@ -342,10 +301,34 @@ std::unique_ptr<core::Pass> makeEmitPass(std::string_view name,
         return nullptr;
     }
     if (options.step == Step::Emit && options.output.empty()) {
-        error = "grhsim-emit-emit requires -output=DIR";
+        error = "grhsim-emit requires -output=DIR";
         return nullptr;
     }
     return std::make_unique<StagePass>(name, std::move(options));
 }
 
+} // namespace
+
+std::unique_ptr<core::Pass> makeEmitPass(std::string_view name,
+                                        std::span<const std::string_view> arguments,
+                                        std::string& error)
+{
+    const auto step = std::ranges::find_if(steps, [name](const auto& entry) { return entry.first == name; });
+    if (step == std::end(steps)) {
+        error = "Unknown stage-three pass: " + std::string(name);
+        return nullptr;
+    }
+    return makePassForStep(name, step->second, arguments, error);
+}
+
 } // namespace wolvrix::lib::transform::emit
+
+namespace wolvrix::lib::transform::event_staged {
+
+std::unique_ptr<core::Pass> makeEmitStatsPass(std::span<const std::string_view> arguments,
+                                             std::string& error)
+{
+    return emit::makePassForStep(statsPassName, emit::Step::Stats, arguments, error);
+}
+
+} // namespace wolvrix::lib::transform::event_staged

@@ -73,7 +73,7 @@ void testGuidePass()
     options.session = &session;
     core::PassManager manager(options);
     std::string error;
-    auto pass = transform::makePass("grhsim-guide-model", {}, error);
+    auto pass = transform::makePass("grhsim-guide", {}, error);
     require(pass != nullptr, error);
     manager.addPass(std::move(pass));
     core::PassDiagnostics diagnostics;

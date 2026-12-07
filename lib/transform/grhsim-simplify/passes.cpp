@@ -1,5 +1,6 @@
 #include "transform/grhsim-simplify/simplify.hpp"
 
+#include "../grhsim-stats.hpp"
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "core/store.hpp"
@@ -235,13 +236,12 @@ const bool registered = [] {
 enum class Step { Projection, Import, Normalize, Eliminate, Share, Cheapen, State, Verify, Stats };
 
 constexpr std::pair<std::string_view, Step> steps[] = {
-    {"grhsim-simplify-project-two-state", Step::Projection},
+    {"grhsim-simplify-two-state", Step::Projection},
     {"grhsim-simplify-import", Step::Import}, {"grhsim-simplify-normalize", Step::Normalize},
-    {"grhsim-simplify-eliminate", Step::Eliminate},
+    {"grhsim-simplify-fold", Step::Eliminate},
     {"grhsim-simplify-share", Step::Share}, {"grhsim-simplify-cheapen", Step::Cheapen},
     {"grhsim-simplify-state", Step::State},
     {"grhsim-simplify-verify", Step::Verify},
-    {"grhsim-simplify-stats", Step::Stats},
 };
 
 struct Options {
@@ -473,35 +473,11 @@ private:
 
     Options options_;
 };
-} // namespace
-
-void writeCheckpoint(const core::Design& design, std::vector<std::string> tops,
-                     const std::filesystem::path& path)
+std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
+                                      std::span<const std::string_view> arguments,
+                                      std::string& error)
 {
-    StoreOptions options;
-    options.outputDir = path.parent_path().string();
-    options.outputFilename = path.filename().string();
-    options.topOverrides = std::move(tops);
-    options.emitSourceLocations = true;
-    StoreDiagnostics diagnostics;
-    if (!StoreJson(&diagnostics).store(design, options).success) {
-        std::string message = "Cannot write F54 checkpoint to " + path.string();
-        for (const auto& entry : diagnostics.messages())
-            message += ": " + entry.message;
-        throw std::runtime_error(message);
-    }
-}
-
-std::unique_ptr<core::Pass> makeSimplifyPass(std::string_view name,
-                                           std::span<const std::string_view> arguments,
-                                           std::string& error)
-{
-    const auto step = std::ranges::find_if(steps, [name](const auto& entry) { return entry.first == name; });
-    if (step == std::end(steps)) {
-        error = "Unknown stage-one pass: " + std::string(name);
-        return nullptr;
-    }
-    Options options{.step = step->second};
+    Options options{.step = step};
     std::unordered_set<std::string_view> seen;
     for (const auto argument : arguments) {
         const auto separator = argument.find('=');
@@ -546,4 +522,45 @@ std::unique_ptr<core::Pass> makeSimplifyPass(std::string_view name,
     return std::make_unique<StagePass>(name, std::move(options));
 }
 
+} // namespace
+
+void writeCheckpoint(const core::Design& design, std::vector<std::string> tops,
+                     const std::filesystem::path& path)
+{
+    StoreOptions options;
+    options.outputDir = path.parent_path().string();
+    options.outputFilename = path.filename().string();
+    options.topOverrides = std::move(tops);
+    options.emitSourceLocations = true;
+    StoreDiagnostics diagnostics;
+    if (!StoreJson(&diagnostics).store(design, options).success) {
+        std::string message = "Cannot write F54 checkpoint to " + path.string();
+        for (const auto& entry : diagnostics.messages())
+            message += ": " + entry.message;
+        throw std::runtime_error(message);
+    }
+}
+
+std::unique_ptr<core::Pass> makeSimplifyPass(std::string_view name,
+                                           std::span<const std::string_view> arguments,
+                                           std::string& error)
+{
+    const auto step = std::ranges::find_if(steps, [name](const auto& entry) { return entry.first == name; });
+    if (step == std::end(steps)) {
+        error = "Unknown stage-one pass: " + std::string(name);
+        return nullptr;
+    }
+    return makePassForStep(name, step->second, arguments, error);
+}
+
 } // namespace wolvrix::lib::transform::simplify
+
+namespace wolvrix::lib::transform::event_staged {
+
+std::unique_ptr<core::Pass> makeSimplifyStatsPass(std::span<const std::string_view> arguments,
+                                                 std::string& error)
+{
+    return simplify::makePassForStep(statsPassName, simplify::Step::Stats, arguments, error);
+}
+
+} // namespace wolvrix::lib::transform::event_staged

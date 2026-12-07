@@ -1,6 +1,7 @@
 #include "transform/grhsim-partition/partition.hpp"
 
 #include "../grhsim-event-session.hpp"
+#include "../grhsim-stats.hpp"
 #include "core/attributes.hpp"
 #include "transform/grhsim-partition/decode.hpp"
 #include "transform/grhsim-partition/shape.hpp"
@@ -19,15 +20,16 @@ namespace wolvrix::lib::transform::partition {
 namespace {
 using namespace core;
 
-enum class Step { Decode, Cones, Coarsen, Partition, Duplicate, Order, Verify, Stats, Local, Shape, Skeleton };
+enum class Step { Decode, Cones, Coarsen, Partition, Duplicate, Order, Verify, Stats, Local, Shape, VerifyPlan, Skeleton };
 
 constexpr std::pair<std::string_view, Step> steps[] = {
     {"grhsim-partition-decode", Step::Decode},
     {"grhsim-partition-cones", Step::Cones}, {"grhsim-partition-coarsen", Step::Coarsen},
-    {"grhsim-partition-partition", Step::Partition}, {"grhsim-partition-duplicate", Step::Duplicate},
+    {"grhsim-partition-merge", Step::Partition}, {"grhsim-partition-duplicate", Step::Duplicate},
     {"grhsim-partition-order", Step::Order}, {"grhsim-partition-verify", Step::Verify},
-    {"grhsim-partition-stats", Step::Stats}, {"grhsim-partition-local", Step::Local},
-    {"grhsim-partition-shape", Step::Shape}, {"grhsim-partition-skeleton", Step::Skeleton},
+    {"grhsim-partition-local", Step::Local},
+    {"grhsim-partition-shape", Step::Shape}, {"grhsim-partition-verify-plan", Step::VerifyPlan},
+    {"grhsim-partition-skeleton", Step::Skeleton},
 };
 
 struct ShapeOptions {
@@ -154,14 +156,21 @@ public:
             }
             auto& graph = selectGraph();
             if (graph.metadata(simplify::importMetadata) != AttributeValue(true) ||
-                graph.metadata("grhsim.model") != AttributeValue(std::string("event-staged")))
+                graph.metadata("grhsim.model") != AttributeValue(std::string("event-staged"))) {
+                if (options_.step == Step::VerifyPlan)
+                    throw std::invalid_argument("Stage three requires an imported event-staged graph");
                 throw std::invalid_argument("Stage two requires an imported event-staged graph " + graph.symbol());
+            }
             if (options_.step == Step::Local) {
                 runLocal(graph);
                 return result;
             }
             if (options_.step == Step::Shape) {
                 runShape(graph);
+                return result;
+            }
+            if (options_.step == Step::VerifyPlan) {
+                runVerifyPlan(graph, result);
                 return result;
             }
             if (options_.step == Step::Skeleton) {
@@ -305,6 +314,7 @@ public:
                 case Step::Cones:
                 case Step::Local:
                 case Step::Shape:
+                case Step::VerifyPlan:
                 case Step::Skeleton:
                     break;
             }
@@ -405,21 +415,57 @@ private:
                                options.elidePerfCounters, options.segmentLargeSupernodes);
     }
 
-    void runSkeleton(const Graph& graph)
+    event_staged::SessionPlan& requirePlan(const Graph& graph)
     {
         const auto key = event_staged::planSessionKey(graph);
         auto* plan = getSessionValue<event_staged::SessionPlan>(key);
         if (!plan || !plan->matches(graph))
             throw std::invalid_argument("Run grhsim-partition-shape on the current checkpoint in this session first");
-        if (!plan->verified)
-            throw std::invalid_argument("Run grhsim-emit-verify in this session first");
-        if (!plan->shape)
+        return *plan;
+    }
+
+    void runVerifyPlan(Graph& graph, PassResult& result)
+    {
+        auto& plan = requirePlan(graph);
+        if (!plan.shape)
+            throw std::invalid_argument("Run grhsim-partition-shape again to verify a consumed shape");
+        plan.verified = false;
+        plan.skeleton.reset();
+        const auto scheduleIssues = verifySchedule(graph, plan.schedule, options_.threads);
+        const auto* local = plan.local ? &*plan.local : nullptr;
+        const auto localIssues = local ? verifyLocalPlan(graph, plan.schedule, *local, options_.threads)
+                                       : std::vector<std::string>{};
+        const auto shapeIssues = verifyShape(graph, plan.schedule, *plan.shape, options_.threads, local);
+        for (const auto* issues : {&scheduleIssues, &localIssues, &shapeIssues}) {
+            for (const auto& issue : *issues)
+                error(graph, issue);
+            result.failed |= !issues->empty();
+        }
+        if (result.failed)
+            return;
+        if (!options_.checkpoint.empty()) {
+            if (std::ranges::find(graph.metadata(), checkpointMetadata, &AttrKV::key) ==
+                graph.metadata().end())
+                publishSchedule(graph, plan.schedule);
+            simplify::writeCheckpoint(design(), {graph.symbol()}, options_.checkpoint);
+            result.artifacts.push_back(options_.checkpoint.string());
+            plan.revision = design().revision();
+        }
+        plan.verified = true;
+    }
+
+    void runSkeleton(const Graph& graph)
+    {
+        auto& plan = requirePlan(graph);
+        if (!plan.verified)
+            throw std::invalid_argument("Run grhsim-partition-verify-plan in this session first");
+        if (!plan.shape)
             throw std::invalid_argument("Run grhsim-partition-shape again to rebuild the skeleton");
-        auto shape = std::move(*plan->shape);
-        plan->shape.reset();
-        plan->skeleton.reset();
-        plan->skeleton = planSkeleton(graph, plan->schedule, std::move(shape), options_.skeleton,
-                                      options_.threads);
+        auto shape = std::move(*plan.shape);
+        plan.shape.reset();
+        plan.skeleton.reset();
+        plan.skeleton = planSkeleton(graph, plan.schedule, std::move(shape), options_.skeleton,
+                                     options_.threads);
     }
 
     Graph& selectGraph()
@@ -427,7 +473,8 @@ private:
         if (!options_.top.empty()) {
             if (auto* graph = design().findGraph(options_.top))
                 return *graph;
-            throw std::invalid_argument("Unknown stage-two top " + options_.top);
+            const auto prefix = options_.step == Step::VerifyPlan ? "Unknown stage-three top " : "Unknown stage-two top ";
+            throw std::invalid_argument(prefix + options_.top);
         }
         if (graphKernel() && graphs().size() == 1)
             return *graphs().front();
@@ -435,7 +482,9 @@ private:
             return *design().findGraph(design().topGraphs().front());
         if (graphs().size() == 1)
             return *graphs().front();
-        throw std::invalid_argument("Stage two requires a single top graph or -top=NAME");
+        throw std::invalid_argument(options_.step == Step::VerifyPlan
+            ? "Stage three requires a single top graph or -top=NAME"
+            : "Stage two requires a single top graph or -top=NAME");
     }
 
     Options options_;
@@ -523,24 +572,17 @@ bool applySkeletonOption(SkeletonOptions& options, std::string_view key, std::st
     *setting = value == "1";
     return true;
 }
-} // namespace
-
-std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
-                                          std::span<const std::string_view> arguments,
-                                          std::string& error)
+std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
+                                      std::span<const std::string_view> arguments,
+                                      std::string& error)
 {
-    const auto step = std::ranges::find_if(steps, [name](const auto& entry) { return entry.first == name; });
-    if (step == std::end(steps)) {
-        error = "Unknown stage-two pass: " + std::string(name);
-        return nullptr;
-    }
-    Options options{.step = step->second};
+    Options options{.step = step};
     std::unordered_set<std::string_view> seen;
     for (const auto argument : arguments) {
         const auto separator = argument.find('=');
         const auto key = argument.substr(0, separator);
         if (argument == "-in-memory" && options.step != Step::Decode &&
-            options.step != Step::Local && options.step != Step::Shape &&
+            options.step != Step::Local && options.step != Step::Shape && options.step != Step::VerifyPlan &&
             options.step != Step::Skeleton &&
             seen.insert(key).second) {
             options.inMemory = true;
@@ -564,7 +606,7 @@ std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
                 continue;
             }
             const auto maxThreads = options.step == Step::Decode || options.step == Step::Local ||
-                                    options.step == Step::Shape ||
+                                    options.step == Step::Shape || options.step == Step::VerifyPlan ||
                                     options.step == Step::Skeleton
                 ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(INT64_MAX);
             if (key == "-threads" && parsePositive(value, options.threads, maxThreads))
@@ -625,7 +667,7 @@ std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
                     continue;
                 }
             }
-            if (key == "-checkpoint" && options.step == Step::Verify) {
+            if (key == "-checkpoint" && (options.step == Step::Verify || options.step == Step::VerifyPlan)) {
                 options.checkpoint = value;
                 continue;
             }
@@ -652,4 +694,28 @@ std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
     return std::make_unique<StagePass>(name, std::move(options));
 }
 
+} // namespace
+
+std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
+                                              std::span<const std::string_view> arguments,
+                                              std::string& error)
+{
+    const auto step = std::ranges::find_if(steps, [name](const auto& entry) { return entry.first == name; });
+    if (step == std::end(steps)) {
+        error = "Unknown stage-two pass: " + std::string(name);
+        return nullptr;
+    }
+    return makePassForStep(name, step->second, arguments, error);
+}
+
 } // namespace wolvrix::lib::transform::partition
+
+namespace wolvrix::lib::transform::event_staged {
+
+std::unique_ptr<core::Pass> makePartitionStatsPass(std::span<const std::string_view> arguments,
+                                                  std::string& error)
+{
+    return partition::makePassForStep(statsPassName, partition::Step::Stats, arguments, error);
+}
+
+} // namespace wolvrix::lib::transform::event_staged

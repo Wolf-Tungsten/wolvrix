@@ -84,7 +84,7 @@ void checkElimination()
 
     run(design, "grhsim-simplify-import");
     run(design, "grhsim-simplify-normalize");
-    run(design, "grhsim-simplify-eliminate");
+    run(design, "grhsim-simplify-fold");
     require(!graph.findValue("orphan") && !graph.findOperation("drive_orphan"), "Dead code remains");
     require(graph.findOperation("dpi_decl") == declaration && graph.findOperation("print") == task &&
             graph.findValue("unused") == dead && graph.findValue("visible") == visible &&
@@ -93,7 +93,7 @@ void checkElimination()
     for (const auto name : {"grhsim-simplify-share", "grhsim-simplify-cheapen", "grhsim-simplify-state",
                             "grhsim-simplify-verify"})
         run(design, name);
-    require(!run(design, "grhsim-simplify-stats"), "Statistics changed the graph");
+    require(!run(design, "grhsim-stats", {"-part=simplify"}), "Statistics changed the graph");
 }
 
 void checkBadGraph()
@@ -126,17 +126,17 @@ void checkDeadOperationBatch()
     value(graph, "unwritten");
 
     run(design, "grhsim-simplify-import");
-    require(run(design, "grhsim-simplify-eliminate", {"-require-dead-operation"}),
+    require(run(design, "grhsim-simplify-fold", {"-require-dead-operation"}),
             "A dead operation batch was skipped");
     require(!graph.findOperation("drive_orphan") && !graph.findValue("orphan") && !graph.findValue("unwritten"),
             "A dead operation batch did not remove all dead entities");
 
     const auto spare = value(graph, "spare");
     const auto revision = design.revision();
-    require(!run(design, "grhsim-simplify-eliminate", {"-require-dead-operation"}) &&
+    require(!run(design, "grhsim-simplify-fold", {"-require-dead-operation"}) &&
             revision == design.revision() && graph.findValue("spare") == spare,
             "A value-only batch was applied with the dead-operation requirement");
-    require(run(design, "grhsim-simplify-eliminate") && !graph.findValue("spare"),
+    require(run(design, "grhsim-simplify-fold") && !graph.findValue("spare"),
             "Default elimination did not apply a value-only batch");
 }
 
@@ -148,11 +148,11 @@ void checkProjection()
     const auto signal = graph.createValue(graph.internSymbol("signal"), 7, true, ValueType::Logic, {},
                                           LogicDomain::FourState);
     graph.bindInputPort("signal", signal);
-    require(run(design, "grhsim-simplify-project-two-state"), "Stage-one projection skipped four-state logic");
+    require(run(design, "grhsim-simplify-two-state"), "Stage-one projection skipped four-state logic");
     const auto type = graph.valueLogicalType(signal);
     require(type.domain == LogicDomain::TwoState && type.width == 7 && type.isSigned,
             "Two-state projection altered the value geometry");
-    require(!run(design, "grhsim-simplify-project-two-state"), "Two-state projection was not idempotent");
+    require(!run(design, "grhsim-simplify-two-state"), "Two-state projection was not idempotent");
 }
 
 void makeOptimizationGraph(Design& design)
@@ -273,7 +273,7 @@ void checkOptimizations()
     auto& before = *baseline.findGraph("dut");
     auto& after = *candidate.findGraph("dut");
     const auto initialOperations = after.operations().size();
-    require(run(candidate, "grhsim-simplify-eliminate"), "Constant folding did not remove its producers");
+    require(run(candidate, "grhsim-simplify-fold"), "Constant folding did not remove its producers");
     require(after.opKind(after.findOperation("fold_sum")) == grh::op::constant && !after.findOperation("two_op") &&
             !after.findOperation("three_op"), "Constant folding retained the original expression");
     require(run(candidate, "grhsim-simplify-share"), "CSE did not merge repeated expressions");
@@ -282,7 +282,7 @@ void checkOptimizations()
     require(!after.findOperation("zero_mux") && !after.findOperation("or_zero"),
             "Identity simplification did not propagate through the alias chain in one pass");
     require(run(candidate, "grhsim-simplify-state"), "Writer normalization made no progress");
-    while (run(candidate, "grhsim-simplify-eliminate") || run(candidate, "grhsim-simplify-share") ||
+    while (run(candidate, "grhsim-simplify-fold") || run(candidate, "grhsim-simplify-share") ||
            run(candidate, "grhsim-simplify-cheapen") || run(candidate, "grhsim-simplify-state")) {}
     require(!after.findOperation("copy_selected") && !after.findOperation("select_data") &&
             !after.findOperation("slice") && !after.findOperation("or_zero"), "Redundant data operations remain");
@@ -776,7 +776,7 @@ void checkFixedPointInterface()
     const auto operands = graph.opOperands(unit);
     require(operands.size() == 2 && operands[0] != operands[1], "Expected two distinct fixed-point inputs");
     const auto before = std::vector<ValueId>(operands.begin(), operands.end());
-    for (const auto pass : {"grhsim-simplify-eliminate", "grhsim-simplify-share", "grhsim-simplify-cheapen",
+    for (const auto pass : {"grhsim-simplify-fold", "grhsim-simplify-share", "grhsim-simplify-cheapen",
                             "grhsim-simplify-state", "grhsim-simplify-verify"})
         run(design, pass);
     require(std::ranges::equal(graph.opOperands(unit), before), "Optimization changed the fixed-point interface");

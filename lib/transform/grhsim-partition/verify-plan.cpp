@@ -1,16 +1,20 @@
-#include "transform/grhsim-emit/emit.hpp"
+#include "transform/grhsim-partition/shape.hpp"
 
-#include "../grhsim-partition/local-internal.hpp"
+#include "local-internal.hpp"
 #include "core/attributes.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <ranges>
 
-namespace wolvrix::lib::transform::emit {
+namespace wolvrix::lib::transform::partition {
 namespace {
 
 using namespace core;
+using emit::ActivityPlan;
+using emit::activityWordBits;
+using emit::Shape;
+using emit::Statement;
 
 void checkStatements(const Graph& graph, std::span<const OperationId> expected,
                      std::span<const Statement> shaped, std::string_view section,
@@ -392,4 +396,4 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
     return issues;
 }
 
-} // namespace wolvrix::lib::transform::emit
+} // namespace wolvrix::lib::transform::partition

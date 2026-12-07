@@ -177,10 +177,10 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-partition/shape.cpp
     lib/transform/grhsim-partition/skeleton.cpp
     lib/transform/grhsim-partition/verify.cpp
+    lib/transform/grhsim-partition/verify-plan.cpp
     lib/transform/grhsim-emit/passes.cpp
     lib/transform/grhsim-emit/shape.cpp
     lib/transform/grhsim-emit/skeleton.cpp
-    lib/transform/grhsim-emit/verify.cpp
     lib/emit/grhsim-emit/writer.cpp
     lib/transform/event_exemption.cpp
     lib/transform/expr_opt.cpp

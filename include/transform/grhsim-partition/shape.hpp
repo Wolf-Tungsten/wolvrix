@@ -15,6 +15,12 @@ emit::Shape planShape(const core::Design& design, const core::Graph& graph, cons
                      bool elidePerfCounters = emit::defaultElidePerfCounters,
                      bool segmentLargeSupernodes = false);
 
+std::vector<std::string> verifyLocalPlan(const core::Graph& graph, const Schedule& schedule,
+                                        const LocalPlan& plan, std::size_t threads);
+std::vector<std::string> verifyShape(const core::Graph& graph, const Schedule& schedule,
+                                   const emit::Shape& shape, std::size_t threads,
+                                   const LocalPlan* local = nullptr);
+
 } // namespace wolvrix::lib::transform::partition
 
 #endif

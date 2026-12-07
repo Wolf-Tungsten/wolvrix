@@ -5,7 +5,7 @@
 namespace wolvrix::lib::transform::guide {
 namespace {
 
-constexpr std::string_view passName = "grhsim-guide-model";
+constexpr std::string_view passName = "grhsim-guide";
 
 class GuideModelPass final : public core::Pass {
 public:

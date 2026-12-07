@@ -1,5 +1,6 @@
 #include "transform/pass_factory.hpp"
 
+#include "grhsim-stats.hpp"
 #include "transform/activity_schedule.hpp"
 #include "transform/alias_analysis.hpp"
 #include "transform/blackbox_guard.hpp"
@@ -74,30 +75,28 @@ namespace wolvrix::lib::transform
             "pattern-detect",
             "common-expr",
             "grh-to-grhsim",
-            "grhsim-simplify-project-two-state",
+            "grhsim-simplify-two-state",
             "grhsim-simplify-import",
             "grhsim-simplify-normalize",
-            "grhsim-simplify-eliminate",
+            "grhsim-simplify-fold",
             "grhsim-simplify-share",
             "grhsim-simplify-cheapen",
             "grhsim-simplify-state",
             "grhsim-partition-decode",
             "grhsim-simplify-verify",
-            "grhsim-simplify-stats",
-            "grhsim-guide-model",
+            "grhsim-stats",
+            "grhsim-guide",
             "grhsim-partition-cones",
             "grhsim-partition-coarsen",
-            "grhsim-partition-partition",
+            "grhsim-partition-merge",
             "grhsim-partition-duplicate",
             "grhsim-partition-order",
             "grhsim-partition-verify",
-            "grhsim-partition-stats",
             "grhsim-partition-local",
             "grhsim-partition-shape",
+            "grhsim-partition-verify-plan",
             "grhsim-partition-skeleton",
-            "grhsim-emit-verify",
-            "grhsim-emit-stats",
-            "grhsim-emit-emit",
+            "grhsim-emit",
             "event-exemption",
             "split-event-output",
             "activity-partition",
@@ -127,13 +126,42 @@ namespace wolvrix::lib::transform
                                    std::string &error)
     {
         std::string normalized = normalizePassName(name);
+        if (normalized == event_staged::statsPassName)
+        {
+            constexpr std::string_view selector = "-part=";
+            std::string_view part;
+            std::vector<std::string_view> options;
+            options.reserve(args.size());
+            for (const auto argument : args)
+            {
+                if (!argument.starts_with(selector))
+                {
+                    options.push_back(argument);
+                    continue;
+                }
+                if (!part.empty() || argument.size() == selector.size())
+                {
+                    error = "Invalid grhsim-stats option: " + std::string(argument);
+                    return nullptr;
+                }
+                part = argument.substr(selector.size());
+            }
+            if (part == "simplify")
+                return event_staged::makeSimplifyStatsPass(options, error);
+            if (part == "partition")
+                return event_staged::makePartitionStatsPass(options, error);
+            if (part == "emit")
+                return event_staged::makeEmitStatsPass(options, error);
+            error = "grhsim-stats requires -part=simplify|partition|emit";
+            return nullptr;
+        }
         if (normalized.starts_with("grhsim-simplify-"))
             return simplify::makeSimplifyPass(normalized, args, error);
-        if (normalized == "grhsim-guide-model")
+        if (normalized == "grhsim-guide")
             return guide::makeGuideModelPass(args, error);
         if (normalized.starts_with("grhsim-partition-"))
             return partition::makePartitionPass(normalized, args, error);
-        if (normalized.starts_with("grhsim-emit-"))
+        if (normalized == "grhsim-emit")
             return emit::makeEmitPass(normalized, args, error);
         const bool eventFreeActivity = normalized == "event-free-activity-partition";
         const bool activity = normalized == "activity-partition" || eventFreeActivity;

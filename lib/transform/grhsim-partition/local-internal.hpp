@@ -7,7 +7,7 @@
 
 namespace wolvrix::lib::transform::partition {
 
-// Rebuild each node's plan for the emission verifier without retaining a second full plan.
+// Rebuild each node for plan verification without retaining a second full plan.
 void replayLocalNodes(const core::Graph& graph, const Schedule& schedule, const LocalOptions& options,
                       std::size_t threads,
                       const std::function<void(std::size_t, const LocalNode&, const LocalStats&)>& check);

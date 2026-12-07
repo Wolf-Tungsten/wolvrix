@@ -60,7 +60,7 @@ struct Fixture {
               std::string_view capacity = "-capacity=1", std::string_view fixedCost = "-fixed-cost=0")
     {
         const std::string_view arguments[] = {threads, capacity, fixedCost};
-        const auto count = name == "grhsim-partition-partition" ? 3u : 1u;
+        const auto count = name == "grhsim-partition-merge" ? 3u : 1u;
         runPass(name, std::span(arguments, count));
     }
 
@@ -130,10 +130,11 @@ void testPartitionStatsAndRegistration()
     const auto in = f.input("in");
     const auto first = f.add(grh::op::bitNot, "first", {in});
     const auto second = f.add(grh::op::bitOr, "second", {f.value(first), f.value(first)});
-    for (const auto name : {"grhsim-partition-cones", "grhsim-partition-coarsen", "grhsim-partition-partition",
-                            "grhsim-partition-duplicate", "grhsim-partition-order", "grhsim-partition-verify",
-                            "grhsim-partition-stats"})
+    for (const auto name : {"grhsim-partition-cones", "grhsim-partition-coarsen", "grhsim-partition-merge",
+                            "grhsim-partition-duplicate", "grhsim-partition-order", "grhsim-partition-verify"})
         f.pass(name);
+    constexpr std::string_view statsArgs[]{"-threads=4", "-part=partition"};
+    f.runPass("grhsim-stats", statsArgs);
     const auto schedule = partition::readSchedule(g);
     require(schedule.capacity == 1 && schedule.nodes.size() == 2, "capacity should create two nodes");
     require(schedule.nodes[0].members == std::vector<OperationId>{first} &&
@@ -168,8 +169,19 @@ void testPartitionStatsAndRegistration()
     constexpr std::string_view skeletonArguments[]{"-top=top", "-threads=2", "-max-function-ops=1",
         "-max-tu-functions=1", "-max-eval-rounds=2", "-max-fixed-point-rounds=2", "-dispatch=straight",
         "-dynamic-counts=0", "-activity-word-registers=0", "-elide-perf-counters=0", "-inline-limits=0"};
-    auto verifyPass = transform::makePass("grhsim-emit-verify", {}, error);
+    constexpr std::string_view verify = "grhsim-partition-verify-plan";
+    require(std::ranges::count(transform::availableTransformPasses(), verify) == 1,
+            "plan verification pass registration missing");
+    auto verifyPass = transform::makePass(verify, {}, error);
     require(static_cast<bool>(verifyPass), error);
+    for (const auto name : {"grhsim-emit-verify", "grhsim-emit-emit", "grhsim-guide-model",
+                            "grhsim-partition-partition", "grhsim-simplify-eliminate",
+                            "grhsim-simplify-project-two-state"}) {
+        require(!transform::makePass(name, {}, error) &&
+                (error.starts_with("unknown pass: ") || error.starts_with("Unknown stage-one pass: ") ||
+                 error.starts_with("Unknown stage-two pass: ")),
+                "obsolete name must report an unknown pass: " + std::string(name));
+    }
     auto skeletonPass = transform::makePass(skeleton, skeletonArguments, error);
     require(static_cast<bool>(skeletonPass), error);
     SessionStore session;
@@ -275,7 +287,7 @@ void testFixedWakeCost()
         const auto e = f.input("e");
         const auto left = f.add(grh::op::bitAnd, "left", {a, b});
         const auto right = f.add(grh::op::bitOr, "right", {shared ? a : d, shared ? b : e, c});
-        for (const auto name : {"grhsim-partition-cones", "grhsim-partition-coarsen", "grhsim-partition-partition",
+        for (const auto name : {"grhsim-partition-cones", "grhsim-partition-coarsen", "grhsim-partition-merge",
                                 "grhsim-partition-duplicate", "grhsim-partition-order", "grhsim-partition-verify"})
             f.pass(name, threads, "-capacity=4", fixedCost);
         const auto schedule = partition::readSchedule(f.graph);
@@ -373,7 +385,7 @@ void testIndependentWriteCapacity()
         fixture.pass("grhsim-partition-cones");
         fixture.pass("grhsim-partition-coarsen");
         const std::string_view partitionOptions[] = {"-capacity=2", option};
-        fixture.runPass("grhsim-partition-partition", partitionOptions);
+        fixture.runPass("grhsim-partition-merge", partitionOptions);
         fixture.pass("grhsim-partition-order");
         fixture.pass("grhsim-partition-verify");
         const auto schedule = partition::readSchedule(graph);
@@ -461,7 +473,7 @@ void testWriteGroupDependency()
     write("y_first", "y", fire1, 0, 2);
     write("x_last", "x", fire1, 1, 2);
     write("y_last", "y", fire0, 1, 1);
-    for (const auto name : {"grhsim-partition-cones", "grhsim-partition-coarsen", "grhsim-partition-partition",
+    for (const auto name : {"grhsim-partition-cones", "grhsim-partition-coarsen", "grhsim-partition-merge",
                             "grhsim-partition-duplicate", "grhsim-partition-order", "grhsim-partition-verify"})
         f.pass(name, "-threads=4", "-capacity=8");
     const auto schedule = partition::readSchedule(graph);

@@ -5,7 +5,6 @@
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/grhsim-partition/local.hpp"
 #include "transform/grhsim-partition/shape.hpp"
-#include "transform/grhsim-emit/emit.hpp"
 
 #include "grhsim_partition_interpreter.hpp"
 
@@ -1723,7 +1722,7 @@ void checkLocalRewrites(const Graph& graph, const partition::Schedule& schedule)
     require(stats.loadElisions > 0, "Local fixture did not reuse a persistent load");
     require(stats.conditionElisions > 0 && stats.selectChains > 0 && stats.selectLogic >= 2,
             "Local fixture did not share conditions, simplify select chains and lower one-bit selects");
-    require(emit::verifyLocalPlan(graph, schedule, optimized, 4).empty(), "Valid local rewrite plan rejected");
+    require(partition::verifyLocalPlan(graph, schedule, optimized, 4).empty(), "Valid local rewrite plan rejected");
     const auto selector = graph.findValue("select_value_value");
     require(std::ranges::any_of(optimized.nodes, [&](const auto& node) {
         return std::ranges::count(node.loads, selector, &partition::LocalCache::value) == 1;
@@ -1750,7 +1749,7 @@ void checkLocalRewrites(const Graph& graph, const partition::Schedule& schedule)
         const auto member = std::ranges::find(members, packed);
         if (member == members.end()) continue;
         optimized.nodes[id].members[member - members.begin()].omit = true;
-        require(!emit::verifyLocalPlan(graph, schedule, optimized, 4).empty(),
+        require(!partition::verifyLocalPlan(graph, schedule, optimized, 4).empty(),
                 "Verifier accepted omission of a published value");
         return;
     }
@@ -1759,7 +1758,7 @@ void checkLocalRewrites(const Graph& graph, const partition::Schedule& schedule)
 
 void checkLocalCoverage(const Design& design, const Graph& graph, const partition::Schedule& schedule) {
     const auto plan = partition::buildLocalPlan(graph, schedule, {}, 4);
-    require(emit::verifyLocalPlan(graph, schedule, plan, 4).empty(), "Valid local coverage plan rejected");
+    require(partition::verifyLocalPlan(graph, schedule, plan, 4).empty(), "Valid local coverage plan rejected");
     const auto serial = partition::buildLocalPlan(graph, schedule, {}, 1);
     require(plan.nodes == serial.nodes && plan.byKind == serial.byKind,
             "Thread count changed the extended local rewrite plan");
@@ -1792,7 +1791,7 @@ void checkLocalCoverage(const Design& design, const Graph& graph, const partitio
             "The second guard did not separate its calculation from its round-entry state read");
 
     const auto shape = partition::planShape(design, graph, schedule, 4, 64, false, &plan);
-    require(emit::verifyShape(graph, schedule, shape, 4, &plan).empty(), "Valid local coverage shape rejected");
+    require(partition::verifyShape(graph, schedule, shape, 4, &plan).empty(), "Valid local coverage shape rejected");
     require(shape.rewrites.writeGroupRuns == 2, "Both shared write guards are required in the emitted fixture");
     const auto& statements = shape.nodes.at(id);
     const auto firstWrite = std::ranges::find(statements, write, &emit::Statement::operation);
@@ -1857,7 +1856,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         return;
     }
     auto shape = partition::planShape(design, graph, schedule, 4);
-    require(emit::verifyShape(graph, schedule, shape, 4).empty(), "Valid shape rejected");
+    require(partition::verifyShape(graph, schedule, shape, 4).empty(), "Valid shape rejected");
     const bool activityOutputs = name == "activity-outputs";
     const bool activityOutputsBaseline = name == "activity-outputs-baseline";
     const bool checkActivityOutputs = activityOutputs || activityOutputsBaseline;
@@ -1902,7 +1901,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         const auto split = partition::planShape(design, graph, schedule, 4, 4, false, nullptr, false,
                                              emit::defaultActivityWordRegisters,
                                              emit::defaultElidePerfCounters, true);
-        require(emit::verifyShape(graph, schedule, split, 4).empty(), "Segmented shape rejected");
+        require(partition::verifyShape(graph, schedule, split, 4).empty(), "Segmented shape rejected");
         require(split.nodeSegments[compute].ends.size() >= 32 &&
                 std::ranges::any_of(split.nodeSegments[compute].fields, [](const auto& field) {
                     return field.find("f54_l_") != std::string::npos;
@@ -2004,7 +2003,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
     }
     if (!shape.nodes.empty()) {
         shape.nodeGates.front().clear();
-        require(!emit::verifyShape(graph, schedule, shape, 4).empty(), "Missing event gate accepted");
+        require(!partition::verifyShape(graph, schedule, shape, 4).empty(), "Missing event gate accepted");
     }
     if (name == "schedule") {
         const auto q = graph.findOperation("reg_q");

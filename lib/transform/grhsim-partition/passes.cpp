@@ -226,7 +226,7 @@ public:
                     partitionGraph(graph, schedule, options_.threads,
                                    profile.is_open() ? &profile : nullptr, guideModel);
                     const auto& metrics = schedule.partitionMetrics;
-                    info(graph, "stage-two wake partition: equal=" + std::to_string(metrics.sourceMerges) +
+                    info(graph, "partition wake partition: equal=" + std::to_string(metrics.sourceMerges) +
                                 " private=" + std::to_string(metrics.privateMerges) +
                                 " beneficial=" + std::to_string(metrics.beneficialMerges) +
                                 " units=" + std::to_string(metrics.units) +
@@ -235,7 +235,7 @@ public:
                     std::size_t comparisons = 0;
                     for (const auto& family : schedule.decodeFamilies)
                         comparisons += family.rows.size();
-                    info(graph, "stage-two decoder families=" + std::to_string(schedule.decodeFamilies.size()) +
+                    info(graph, "partition decoder families=" + std::to_string(schedule.decodeFamilies.size()) +
                                 " comparisons=" + std::to_string(comparisons));
                     break;
                 }
@@ -256,31 +256,31 @@ public:
                         result.artifacts.push_back(options_.decisionsOutput.string());
                     }
                     if (const auto& metrics = schedule.duplicateMetrics)
-                        info(graph, "stage-two duplication: removed=" + std::to_string(metrics->removedNodes) +
+                        info(graph, "partition duplication: removed=" + std::to_string(metrics->removedNodes) +
                                     " added=" + std::to_string(metrics->addedOperations) +
                                     " scratch_bytes=" + std::to_string(metrics->scratchBytes));
                     break;
                 }
                 case Step::Order: {
                     const auto grouping = orderGraph(graph, schedule, options_.threads, guideModel);
-                    info(graph, "stage-two write grouping: merged_nodes=" + std::to_string(grouping.mergedNodes) +
+                    info(graph, "partition write grouping: merged_nodes=" + std::to_string(grouping.mergedNodes) +
                                 " capacity_splits=" + std::to_string(grouping.capacitySplits) +
                                 " dependency_splits=" + std::to_string(grouping.dependencySplits) +
                                 " terminal_splits=" + std::to_string(grouping.terminalSplits));
                     const auto improvement = optimizeOrderedGraph(graph, schedule, options_.threads, guideModel);
-                    info(graph, "stage-two private cones: moved=" + std::to_string(improvement.privateMembers) +
+                    info(graph, "partition private cones: moved=" + std::to_string(improvement.privateMembers) +
                                 " nodes=" + std::to_string(improvement.initialNodes) + "->" +
                                 std::to_string(improvement.privateNodes) + " E=" +
                                 std::to_string(improvement.initialEdges) + "->" +
                                 std::to_string(improvement.privateEdges));
-                    info(graph, "stage-two coalescing: writes=" + std::to_string(improvement.mergedWrites) +
+                    info(graph, "partition coalescing: writes=" + std::to_string(improvement.mergedWrites) +
                                 " combinational=" + std::to_string(improvement.mergedCombinational) +
                                 " crossed_combinational=" + std::to_string(improvement.crossedCombinational) +
                                 " nodes=" + std::to_string(improvement.privateNodes) + "->" +
                                 std::to_string(improvement.finalNodes) + " E=" +
                                 std::to_string(improvement.privateEdges) + "->" +
                                 std::to_string(improvement.finalEdges));
-                    info(graph, "stage-two write wake order: moved_write_nodes=0 blocked_write_nodes=" +
+                    info(graph, "partition write wake order: moved_write_nodes=0 blocked_write_nodes=" +
                                 std::to_string(improvement.readBeforeWriteNodes) +
                                 " blocked_state_wake_edges=" +
                                 std::to_string(improvement.readBeforeWriteWakeEdges));

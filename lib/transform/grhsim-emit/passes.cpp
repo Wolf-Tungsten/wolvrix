@@ -67,7 +67,7 @@ void writeStatsRecord(const std::filesystem::path& path, const partition::Schedu
     makeParentDirectory(path);
     std::ofstream output(path);
     output.imbue(std::locale::classic());
-    output << "{\n  \"version\": \"f54-m3-r37-v1\""
+    output << "{\n  \"version\": \"grhsim-emit-stats-v1\""
            << ",\n  \"operations\": " << operations
            << ",\n  \"local_rewrites\": ";
     const partition::LocalStats noRewrites;

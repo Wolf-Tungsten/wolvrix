@@ -813,10 +813,12 @@ int main(int argc, char** argv) {
         } else if (argc >= 3 && std::string_view(argv[1]) == "--checkpoint") {
             if (argc == 3) testCheckpoint(argv[2], {});
             else if (argc == 4) testCheckpoint(argv[2], argv[3]);
-            else if (argc == 5 && std::string_view(argv[3]) == "--stage1") testCheckpoint(argv[2], argv[4]);
+            else if (argc == 5 && std::string_view(argv[3]) == "--simplify-checkpoint") testCheckpoint(argv[2], argv[4]);
             else throw std::invalid_argument("invalid --checkpoint arguments");
         } else {
-            throw std::invalid_argument("usage: grhsim-partition-interpreter-test [--checkpoint stage2.json [stage1.json]]");
+            throw std::invalid_argument(
+                "usage: grhsim-partition-interpreter-test [--checkpoint partition.json "
+                "[simplify.json | --simplify-checkpoint simplify.json]]");
         }
     } catch (const Unsupported& error) {
         std::cout << error.what() << '\n';

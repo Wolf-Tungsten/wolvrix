@@ -24,7 +24,7 @@ inline constexpr std::size_t costPartitionBoundaryCost = 8;
 inline constexpr std::size_t costPartitionFixedCost = 40;
 inline constexpr double defaultDuplicateEpsilon = 0.0;
 inline constexpr std::string_view checkpointMetadata = "grhsim.partition.schedule";
-inline constexpr std::string_view statsVersion = "f54-m2-r02-v1";
+inline constexpr std::string_view statsVersion = "grhsim-partition-stats-v1";
 
 enum class Cone { Declaration, Event, Output, Compute };
 enum class NodeKind { Combinational, Write, Call };

@@ -20,7 +20,7 @@ namespace wolvrix::lib::transform::simplify {
 namespace {
 using namespace core;
 
-constexpr std::string_view statsVersion = "f54-m1-r01-v1";
+constexpr std::string_view statsVersion = "grhsim-simplify-stats-v1";
 namespace grh = dialect::grh;
 namespace sim = dialect::grhsim;
 

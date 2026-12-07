@@ -2,28 +2,28 @@
 
 | 规则表 | 登记范围 | 表内条数 | 表内待迁移 |
 | --- | --- | ---: | ---: |
-| [化简表](simplify-rules.md) | 导入、规范化、等价化简、状态改写、结构候选及超节点局部化简 | 68 | 12 |
+| [化简表](simplify-rules.md) | 导入、规范化、等价化简、状态改写、结构候选及超节点局部化简 | 68 | 9 |
 | [分图表](partition-rules.md) | 执行域、合并、边界、复制、定序、校验、局部读写、缓存、形态、骨架及翻译单元规划 | 87 | 0 |
 | [发射表](emit-rules.md) | 固定映射、骨架、校验和 C++ 发射 | 68 | 0 |
-| 跨表去重合计 | | 223 | 12 |
+| 跨表去重合计 | | 223 | 9 |
 
 运行时的调度模型（求值循环、超节点、活动位、就地写与 NBA、正确性性质与条款）单独成文：[调度模型](scheduling-model.md)。分图表的校验规则和发射表的调度骨架以它为准。
 
-表内条数按各表总表与正文对应的规则计。P-92 登记分段规划，E-13 登记按既定段界发射。规则编号按 F55 §4.1 分配，`S-nn` 为化简，`P-nn` 为分图，`E-nn` 为发射。已分配编号不复用，迁移期间保留在现有实现所在的表中。F54 的 P1～P5 为正确性性质编号。
+表内条数按各表总表与正文对应的有效编号计。P-92 登记分段规划，E-13 登记按既定段界发射。规则编号按 F55 §4.1 分配，`S-nn` 为化简，`P-nn` 为分图，`E-nn` 为发射。已分配编号不复用，迁移期间保留在现有实现所在的表中。F54 的 P1～P5 为正确性性质编号。
 
 ## 四段流水线与现有 pass 去向
 
-流水线顺序为 **化简 → 分图指导模型 → 分图 → 发射**。分图指导模型产生分图所需参数，分图决定结构，发射按已定结构生成 C++。下表覆盖当前注册的 25 个 pass。化简、分图和发射分别输出本段结构统计。静态活动率 pass 在规范化后、化简迭代前运行，供仍以活动率为判据的规则使用。
+流水线顺序为 **化简 → 分图指导模型 → 分图 → 发射**。分图指导模型产生分图所需参数，分图决定结构，发射按已定结构生成 C++。下表覆盖当前注册的 25 个 pass。化简、分图和发射分别输出本段结构统计。当前驱动在规范化后、化简迭代前运行静态活动率 pass。化简维护活动率注记，分图读取注记计算复制预算与候选成本，并在定序时传递逐值注记。
 
 | 现有 pass | 去向 | 与 F55 §9.2 核对 |
 | --- | --- | --- |
 | `grhsim-simplify-project-two-state` | 化简 | 一致 |
 | `grhsim-simplify-import` | 化简 | 一致 |
 | `grhsim-simplify-normalize` | 化简，P-121～P-126 的结构改写待迁分图 | §9.2 列为化简，规则表进一步区分拆环所需位依赖 |
-| `grhsim-guide-static-activity` | 分图指导模型，发布静态活动率注记 | 静态估计已归分图指导模型，供现有规则使用 |
+| `grhsim-guide-static-activity` | 分图指导模型，发布静态活动率注记 | 静态估计已归分图指导模型，注记供分图使用 |
 | `grhsim-simplify-eliminate` | 化简 | 一致 |
 | `grhsim-simplify-share` | 化简 | 一致 |
-| `grhsim-simplify-cheapen` | 化简，P-127～P-129 待迁分图 | 规则表细化 §9.2 |
+| `grhsim-simplify-cheapen` | 化简，S-71～S-73 使用静态成本 | 一致 |
 | `grhsim-simplify-state` | 化简，P-130～P-131 待迁分图 | §9.2 列为化简，规则表补列写口合并与分组取舍 |
 | `grhsim-simplify-decode` | 分图，P-120 | §9.2 暂列化简。行数门槛和排他选族决定提交给分图的结构候选 |
 | `grhsim-simplify-verify` | 化简 | 一致 |
@@ -131,7 +131,7 @@
 | `-activity-word-registers`，`--activity-word-registers`，`--event-staged-activity-word-registers`，`F54_ACTIVITY_WORD_REGISTERS` | 形态规划和骨架均默认 0，Make 空 | 允许在适用位置用局部活动字，P-15～P-16、P-19～P-21、P-84、E-19 |
 | `-elide-perf-counters`，`--elide-perf-counters`，`--event-staged-elide-perf-counters`，`F54_ELIDE_PERF_COUNTERS` | 形态规划和骨架均默认 0，Make 空 | 省性能计数，动态计数强制保留，E-21、E-74～E-75 |
 | `-segment-large-supernodes`，`--segment-large-supernodes`，`--event-staged-segment-large-supernodes`，`F54_SEGMENT_LARGE_SUPERNODES` | `grhsim-partition-shape` 默认 0，外围省略，Make 空 | 大节点分段及跨段帧，P-17、P-81、P-87、P-89、P-92、E-13 |
-| `F54_PROVENANCE`，`LOGPERF_PROVENANCE` | 进程未设时关，值 `1` 开，LogPerf 包装默认传 1 | 来源保留、覆盖检查、虚拟行和旁表，S-02、S-06～S-09、S-11、S-13、S-61～S-62、P-22、P-70～P-71、P-127～P-128、E-01、E-07～E-08、E-23、E-72、E-80、E-95 |
+| `F54_PROVENANCE`，`LOGPERF_PROVENANCE` | 进程未设时关，值 `1` 开，LogPerf 包装默认传 1 | 来源保留、覆盖检查、虚拟行和旁表，S-02、S-06～S-09、S-11、S-13、S-61～S-62、S-71～S-73、P-22、P-70～P-71、E-01、E-07～E-08、E-23、E-72、E-80、E-95 |
 | `-cross-node-values`，`WOLVRIX_F54_CROSS_NODE_VALUES` | pass 关，完整驱动仅环境值 `1` 打开，LogPerf staged 包装显式开启 | 分图统计 JSON 附加跨节点已发布值统计 |
 | `-model-output` | 各统计 pass 路径空，F54 驱动显式指定阶段内报告路径 | 结构统计 JSON，F54 驱动沿用各段的 `model.json` 路径 |
 | `-checkpoint`，`--no-checkpoints`，`--store-grh-checkpoints`／`--no-store-grh-checkpoints`，`F54_STAGE3_CHECKPOINTS`，`XS_GRHSIM_STORE_GRH_CHECKPOINTS` | pass 路径空，完整驱动默认写，两项 Make 变量默认 1，F54 香山、ROB 和 LogPerf 专用生成包装显式关 | 校验通过后写阶段检查点，E-90 及阶段一、二 verify |
@@ -174,17 +174,24 @@ F54 的独立生成、专用香山、ROB 和 LogPerf 目标有各自的转发列
 
 | 来源段 | 去向段 | 不重复条数 |
 | --- | --- | ---: |
-| 化简 | 分图 | 12 |
-| 合计 | | 12 |
+| 化简 | 分图 | 9 |
+| 合计 | | 9 |
 
 | 来源 → 去向 | 类别 | 规则 | 迁移风险 |
 | --- | --- | --- | --- |
 | 化简 → 分图 | 解码族候选 | P-120 | 保留候选门槛、行序与合法性约束。候选标注与 P-34 的原子调度及 P-91 的查找布局相连 |
 | 化简 → 分图 | 反馈内位片 | P-121～P-126 | 现有切点分析和片段物化共同展开位依赖，供 S-18 区分伪环与真环、S-20 收缩残余真环。迁移前需明确分析和物化各自的归属，以及化简如何保留所需的位依赖 |
-| 化简 → 分图 | 构造、切片和数组读选择 | P-127～P-129 | 旧活动率判据分别比较新增切片与消除的运算、逐字段展开与旧构造，以及叶读与根选择的成本。保留现有改写决策和边界候选 |
 | 化简 → 分图 | 写口合并和标注 | P-130～P-131 | 保持事件门、优先写序及独立使能。写组注记与 P-77 的依赖和终止边界相连 |
 
 P-22 沿用原编号，归固定发射。它依据已定成员汇总来源，与 E-07、E-08、E-23 一起记录调试信息。
+
+## 已并入的编号
+
+| 旧编号 | 新编号 | 状态 |
+| --- | --- | --- |
+| P-127 | [S-71](simplify-rules.md#s-71-将窄切片下推到多路选择的分支) | 已并入 S-71，旧编号停用 |
+| P-128 | [S-72](simplify-rules.md#s-72-将拼接或数组比较拆成逐字段比较) | 已并入 S-72，旧编号停用 |
+| P-129 | [S-73](simplify-rules.md#s-73-将数组读取结果的多路选择移到下标) | 已并入 S-73，旧编号停用 |
 
 ## 维护规则
 

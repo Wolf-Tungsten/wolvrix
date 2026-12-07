@@ -765,7 +765,7 @@ struct ArrayMuxPlan {
     std::vector<int64_t> shape;
     std::optional<std::size_t> varyingAxis;
     std::vector<ArrayMuxMember> members;
-    double readCost = 0.0;
+    std::size_t readCount = 0;
 };
 
 bool collectArrayMux(const Graph& graph, OperationId operation, ArrayMuxPlan& plan,
@@ -803,7 +803,7 @@ bool collectArrayMux(const Graph& graph, OperationId operation, ArrayMuxPlan& pl
             plan.varyingAxis = axis;
         }
         plan.members.push_back({operation});
-        plan.readCost += guide::activity(graph, operation) * guide::unitCost;
+        ++plan.readCount;
         return true;
     }
     if (kind != op::mux || !scalarIndex(graph, args[0]) || graph.valueWidth(args[0]) != 1 ||
@@ -840,12 +840,10 @@ int64_t rewriteArrayMuxes(Graph& graph, const Levels& levels,
         if (operation.index >= alive.size() || !alive[operation.index] || graph.opKind(operation) != op::mux)
             continue;
         ArrayMuxPlan plan;
-        const auto rate = guide::activity(graph, operation);
+        // Each old mux becomes an index mux. Only the leaf reads pay for the new read.
         if (!collectArrayMux(graph, operation, plan, protectedValue, 12) || !plan.varyingAxis ||
-            plan.readCost < rate * guide::unitCost) continue;
+            plan.readCount < 1) continue;
 
-        // Selector muxes retain their original costs. Only the new read is
-        // charged against the reads removed from the tree.
         const auto axis = *plan.varyingAxis;
         const auto indexType = graph.valueLogicalType(plan.indexes[axis]);
         std::vector<ValueId> selected;
@@ -1104,7 +1102,6 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
     for (const auto& shard : plans) for (const auto& [operation, rewrite] : shard) {
         if (rewrite.kind != AssemblyRewriteKind::MuxSlice && rewrite.kind != AssemblyRewriteKind::FieldCompare)
             continue;
-        const auto rate = guide::activity(graph, operation);
         const auto result = graph.opResults(operation).front();
         if (rewrite.kind == AssemblyRewriteKind::MuxSlice) {
             const auto base = graph.opOperands(operation).front();
@@ -1147,12 +1144,12 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
             // Read the current producer before creating any graph entities.
             const auto yes = graph.valueDef(inputs[1]);
             const auto no = graph.valueDef(inputs[2]);
-            if (added * rate > guide::activity(graph, mux) +
-                               (removesYes ? guide::activity(graph, yes) : 0.0) +
-                               (removesNo ? guide::activity(graph, no) : 0.0)) continue;
+            const int32_t removedCount = 1 + removesYes + removesNo;
+            if (added > removedCount) continue;
             core::detail::mergeFirrtlProvenance(graph, operation, mux);
             if (removesYes) core::detail::mergeFirrtlProvenance(graph, operation, yes);
             if (removesNo) core::detail::mergeFirrtlProvenance(graph, operation, no);
+            const auto rate = guide::activity(graph, operation);
             std::array args{inputs[0], pieces[0].value, pieces[1].value};
             for (std::size_t arm = 0; arm < pieces.size(); ++arm) {
                 if (direct(pieces[arm])) continue;
@@ -1164,16 +1161,9 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
             graph.replaceOperands(operation, args);
             graph.setOpKind(operation, op::mux);
             erase(mux, base);
-            int64_t removed = 1 - added;
-            if (removesYes) {
-                erase(yes, inputs[1]);
-                ++removed;
-            }
-            if (removesNo) {
-                erase(no, inputs[2]);
-                ++removed;
-            }
-            note(rewrite.kind, removed);
+            if (removesYes) erase(yes, inputs[1]);
+            if (removesNo) erase(no, inputs[2]);
+            note(rewrite.kind, removedCount - added);
         } else {
             const auto operands = graph.opOperands(operation);
             const std::array inputs{operands[0], operands[1]};
@@ -1206,7 +1196,8 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
                 if (a != b) pairs.push_back({a, b});
             }
             const auto added = pairs.empty() ? int64_t{0} : static_cast<int64_t>(pairs.size()) * 2 - 2;
-            if (added * rate > guide::activity(graph, leftDef) + guide::activity(graph, rightDef)) continue;
+            constexpr int64_t removedCount = 2;
+            if (added > removedCount) continue;
             core::detail::mergeFirrtlProvenance(graph, operation, leftDef);
             core::detail::mergeFirrtlProvenance(graph, operation, rightDef);
             const auto type = graph.valueLogicalType(result);
@@ -1218,6 +1209,7 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
                 graph.replaceOperands(operation, pairs.front());
             } else {
                 const auto reduce = equality ? op::bitAnd : op::bitOr;
+                const auto rate = guide::activity(graph, operation);
                 auto merged = addOp(kind, type, pairs.front(), rate, operation);
                 for (std::size_t i = 1; i < pairs.size(); ++i) {
                     const auto comparison = addOp(kind, type, pairs[i], rate, operation);
@@ -1232,7 +1224,7 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
             }
             erase(leftDef, inputs[0]);
             erase(rightDef, inputs[1]);
-            note(rewrite.kind, 2 - added);
+            note(rewrite.kind, removedCount - added);
         }
     }
     while (!dead.empty()) {

@@ -1,5 +1,6 @@
 #include "transform/grhsim-emit/emit.hpp"
 
+#include "../grhsim-event-session.hpp"
 #include "core/attributes.hpp"
 #include "emit/grhsim-emit/writer.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
@@ -16,9 +17,8 @@ namespace {
 
 using namespace core;
 
-enum class Step { Local, Shape, Verify, Stats, Skeleton, Emit };
+enum class Step { Shape, Verify, Stats, Skeleton, Emit };
 constexpr std::pair<std::string_view, Step> steps[] = {
-    {"grhsim-emit-local", Step::Local},
     {"grhsim-emit-shape", Step::Shape},
     {"grhsim-emit-verify", Step::Verify},
     {"grhsim-emit-stats", Step::Stats},
@@ -34,20 +34,8 @@ struct Options {
     std::filesystem::path statsOutput;
     std::filesystem::path output;
     SkeletonOptions skeleton;
-    LocalOptions local;
     bool preciseRoundContinuation = false;
     bool segmentLargeSupernodes = false;
-};
-
-struct Plan {
-    const Design* owner;
-    GraphId graph;
-    uint64_t revision;
-    partition::Schedule schedule;
-    std::optional<LocalPlan> local;
-    std::optional<Shape> shape;
-    bool verified = false;
-    std::optional<Skeleton> skeleton;
 };
 
 void makeParentDirectory(const std::filesystem::path& path)
@@ -56,7 +44,7 @@ void makeParentDirectory(const std::filesystem::path& path)
         std::filesystem::create_directories(path.parent_path());
 }
 
-void writeLocalStats(std::ostream& output, const LocalStats& stats)
+void writeLocalStats(std::ostream& output, const partition::LocalStats& stats)
 {
     output << "{"
            << "\n    \"width_elisions\": " << stats.maskElisions
@@ -80,7 +68,7 @@ void writeLocalStats(std::ostream& output, const LocalStats& stats)
 }
 
 void writeStatsRecord(const std::filesystem::path& path, const partition::Schedule& schedule,
-                      std::size_t operations, const Shape::Rewrites& rewrites, const LocalPlan* local)
+                      std::size_t operations, const Shape::Rewrites& rewrites, const partition::LocalPlan* local)
 {
     makeParentDirectory(path);
     std::ofstream output(path);
@@ -88,7 +76,7 @@ void writeStatsRecord(const std::filesystem::path& path, const partition::Schedu
     output << "{\n  \"version\": \"f54-m3-r37-v1\""
            << ",\n  \"operations\": " << operations
            << ",\n  \"local_rewrites\": ";
-    const LocalStats noRewrites;
+    const partition::LocalStats noRewrites;
     writeLocalStats(output, local ? local->stats : noRewrites);
     output << ",\n  \"local_rewrites_by_kind\": {";
     constexpr std::array kinds{"combinational", "write", "call"};
@@ -215,45 +203,34 @@ public:
             if (graph.metadata(simplify::importMetadata) != AttributeValue(true) ||
                 graph.metadata("grhsim.model") != AttributeValue(std::string("event-staged")))
                 throw std::invalid_argument("Stage three requires an imported event-staged graph");
-            const auto key = "f54.stage3.plan/" + graph.symbol();
+            const auto key = event_staged::planSessionKey(graph);
             const auto scheduleKey = partition::scheduleSessionKey(graph);
             auto* cached = getSessionValue<partition::SessionSchedule>(scheduleKey);
             const bool hasSchedule = cached && cached->matches(graph) && cached->verified;
-            auto* plan = getSessionValue<Plan>(key);
-            const bool hasPlan = plan && plan->owner == &design() && plan->graph == graph.id() &&
-                                 plan->revision == design().revision();
-            if (options_.step == Step::Local || options_.step == Step::Shape) {
+            auto* plan = getSessionValue<event_staged::SessionPlan>(key);
+            const bool hasPlan = plan && plan->matches(graph);
+            if (options_.step == Step::Shape) {
                 if (!session())
                     throw std::invalid_argument("Stage three requires a pass session from local through emit");
                 if (!hasPlan || hasSchedule) {
                     auto schedule = hasSchedule ? std::move(cached->schedule) : partition::readSchedule(graph);
                     if (hasSchedule) eraseSessionValue(scheduleKey);
                     eraseSessionValue(key);
-                    setSessionValue(key, Plan{&design(), graph.id(), design().revision(), std::move(schedule)},
+                    setSessionValue(key, event_staged::SessionPlan{&design(), graph.id(), design().revision(),
+                                                                  std::move(schedule)},
                                     "f54.stage3-plan");
-                    plan = getSessionValue<Plan>(key);
+                    plan = getSessionValue<event_staged::SessionPlan>(key);
                 }
                 plan->shape.reset();
                 plan->skeleton.reset();
                 plan->verified = false;
-                if (options_.step == Step::Local) {
-                    plan->local = buildLocalPlan(graph, plan->schedule, options_.local, options_.threads);
-                    const auto& stats = plan->local->stats;
-                    info(graph, "width=" + std::to_string(stats.maskElisions) +
-                        " cse=" + std::to_string(stats.cse) + " copy=" + std::to_string(stats.copy) +
-                        " dead=" + std::to_string(stats.dead) + " loads=" + std::to_string(stats.loadElisions) +
-                        " conditions=" + std::to_string(stats.conditionElisions) +
-                        " select_logic=" + std::to_string(stats.selectLogic) +
-                        " select_chains=" + std::to_string(stats.selectChains));
-                } else {
-                    plan->shape = buildShape(design(), graph, plan->schedule, options_.threads,
-                                             options_.skeleton.maxFunctionOps, options_.skeleton.dynamicCounts,
-                                             plan->local ? &*plan->local : nullptr,
-                                             options_.preciseRoundContinuation,
-                                             options_.skeleton.activityWordRegisters,
-                                             options_.skeleton.elidePerfCounters,
-                                             options_.segmentLargeSupernodes);
-                }
+                plan->shape = buildShape(design(), graph, plan->schedule, options_.threads,
+                                         options_.skeleton.maxFunctionOps, options_.skeleton.dynamicCounts,
+                                         plan->local ? &*plan->local : nullptr,
+                                         options_.preciseRoundContinuation,
+                                         options_.skeleton.activityWordRegisters,
+                                         options_.skeleton.elidePerfCounters,
+                                         options_.segmentLargeSupernodes);
                 return result;
             }
             if (!hasPlan)
@@ -363,22 +340,6 @@ bool applyOption(Options& options, std::string_view key, std::string_view value)
     }
     if (key == "-threads")
         return positive(value, options.threads);
-    if (options.step == Step::Local) {
-        if (value != "0" && value != "1") return false;
-        bool* setting = nullptr;
-        if (key == "-widths") setting = &options.local.widths;
-        if (key == "-cse") setting = &options.local.cse;
-        if (key == "-dead") setting = &options.local.dead;
-        if (key == "-selects") setting = &options.local.selects;
-        if (key == "-loads") setting = &options.local.loads;
-        if (key == "-known-bits") setting = &options.local.knownBits;
-        if (key == "-wide-slices") setting = &options.local.wideSlices;
-        if (key == "-aggregates") setting = &options.local.aggregates;
-        if (key == "-effect-nodes") setting = &options.local.effectNodes;
-        if (!setting) return false;
-        *setting = value == "1";
-        return true;
-    }
     if (key == "-checkpoint" && options.step == Step::Verify) {
         options.checkpoint = value;
         return true;

@@ -2,7 +2,7 @@
 #define WOLVRIX_TRANSFORM_GRHSIM_EMIT_SHAPE_HPP
 
 #include "transform/grhsim-partition/partition.hpp"
-#include "transform/grhsim-emit/local.hpp"
+#include "transform/grhsim-partition/local.hpp"
 
 #include <cstdint>
 
@@ -184,10 +184,13 @@ struct Shape {
     bool deferredOutputs = false;
 };
 
+partition::GuardedWrites planGuardedWrites(const core::Graph& graph, const partition::Node& node,
+                                           const partition::LocalValues& persistent);
+
 Shape buildShape(const core::Design& design, const core::Graph& graph,
                  const partition::Schedule& schedule, std::size_t threads,
                  std::size_t maxFunctionOps = 64, bool dynamicCounts = false,
-                 const LocalPlan* local = nullptr, bool preciseRoundContinuation = false,
+                 const partition::LocalPlan* local = nullptr, bool preciseRoundContinuation = false,
                  bool activityWordRegisters = defaultActivityWordRegisters,
                  bool elidePerfCounters = defaultElidePerfCounters,
                  bool segmentLargeSupernodes = false);

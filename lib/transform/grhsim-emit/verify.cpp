@@ -1,5 +1,6 @@
 #include "transform/grhsim-emit/emit.hpp"
 
+#include "../grhsim-partition/local-internal.hpp"
 #include "core/attributes.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
@@ -265,8 +266,36 @@ void checkOutputPorts(const Graph& graph, const partition::Schedule& schedule, c
 
 } // namespace
 
+std::vector<std::string> verifyLocalPlan(const Graph& graph, const partition::Schedule& schedule,
+                                        const partition::LocalPlan& plan, std::size_t threads)
+{
+    if (plan.nodes.size() != schedule.nodes.size())
+        return {"Stage-three local plan has the wrong node count"};
+    std::vector<partition::LocalStats> stats(schedule.nodes.size());
+    std::vector<std::uint8_t> changed(schedule.nodes.size());
+    // Re-derive each bounded expression, dominating substitute, and cache from
+    // the frozen schedule. Comparing one node at a time bounds scratch space.
+    partition::replayLocalNodes(graph, schedule, plan.options, threads,
+        [&](std::size_t i, const partition::LocalNode& node, const partition::LocalStats& nodeStats) {
+            changed[i] = plan.nodes[i] != node;
+            stats[i] = nodeStats;
+        });
+    std::vector<std::string> errors;
+    partition::LocalStats total;
+    std::array<partition::LocalStats, 3> byKind{};
+    for (std::size_t i = 0; i < stats.size(); ++i) {
+        if (changed[i])
+            errors.push_back("Invalid stage-three local rewrite in node " + std::to_string(i));
+        total += stats[i];
+        byKind[static_cast<std::size_t>(schedule.nodes[i].kind)] += stats[i];
+    }
+    if (total != plan.stats || byKind != plan.byKind)
+        errors.emplace_back("Stage-three local rewrite count does not match its node plans");
+    return errors;
+}
+
 std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedule& schedule,
-                                    const Shape& shape, std::size_t threads, const LocalPlan* local)
+                                    const Shape& shape, std::size_t threads, const partition::LocalPlan* local)
 {
     std::vector<std::string> issues;
     if (shape.nodes.size() != schedule.nodes.size() || shape.nodeGates.size() != schedule.nodes.size() ||
@@ -302,7 +331,7 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
                 sections[i].emplace_back(label + " has inconsistent segment boundaries");
             const auto& members = schedule.nodes[i].members;
             if (schedule.nodes[i].decodeFamily || !local ||
-                std::ranges::none_of(local->nodes[i].members, &LocalMember::omit)) {
+                std::ranges::none_of(local->nodes[i].members, &partition::LocalMember::omit)) {
                 checkStatements(graph, members, shape.nodes[i], label, sections[i]);
             } else if (local->nodes[i].members.size() != members.size()) {
                 sections[i].emplace_back(label + " has an inconsistent local member plan");

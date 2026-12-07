@@ -146,6 +146,21 @@ void testPartitionStatsAndRegistration()
     require(stats.edges == 1 && stats.combinational == 2, "wrong edge or node count");
     require(stats.sizes.size() == 1 && stats.sizes.at(1) == 2 && stats.nbaStates == 0,
             "wrong members histogram or NBA count");
+
+    constexpr std::string_view local = "grhsim-partition-local";
+    require(std::ranges::count(transform::availableTransformPasses(), local) == 1,
+            "local pass registration missing");
+    constexpr std::string_view arguments[]{"-top=top", "-threads=2", "-widths=0", "-cse=0",
+        "-dead=0", "-selects=0", "-loads=0", "-known-bits=0", "-wide-slices=0", "-aggregates=0",
+        "-effect-nodes=0"};
+    std::string error;
+    auto pass = transform::makePass(local, arguments, error);
+    require(static_cast<bool>(pass), error);
+    SessionStore session;
+    PassManager manager(PassManagerOptions{.session = &session});
+    manager.addPass(std::move(pass));
+    PassDiagnostics diagnostics;
+    require(manager.run(f.design, diagnostics).success, "local pass rejected the serialized schedule");
 }
 
 void testFixedPointCapacity()

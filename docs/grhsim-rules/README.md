@@ -2,10 +2,10 @@
 
 | 规则表 | 登记范围 | 表内条数 | 表内待迁移 |
 | --- | --- | ---: | ---: |
-| [化简表](simplify-rules.md) | 阶段一的导入、规范化、等价化简、状态改写及结构候选 | 54 | 12 |
-| [分图表](partition-rules.md) | 阶段二的执行域、合并、边界、复制、定序、校验，以及共用条目 P-92 | 48 | 1 |
-| [发射表](emit-rules.md) | 阶段三的局部计划、形态、骨架、校验和 C++ 发射，以及这些 pass 中尚待迁出的决定 | 122 | 54 |
-| 跨表去重合计 | | 223 | 66 |
+| [化简表](simplify-rules.md) | 导入、规范化、等价化简、状态改写、结构候选及超节点局部化简 | 64 | 12 |
+| [分图表](partition-rules.md) | 执行域、合并、边界、复制、定序、校验、局部读写与缓存规划，以及共用条目 P-92 | 53 | 1 |
+| [发射表](emit-rules.md) | 形态、骨架、校验和 C++ 发射，以及这些 pass 中尚待迁出的决定 | 107 | 39 |
+| 跨表去重合计 | | 223 | 51 |
 
 表内条数按各表总表与正文对应的规则计。P-92 在分图表与发射表共用一个编号，是跨表去重时唯一合并的条目。规则编号按 F55 §4.1 分配，`S-nn` 为化简，`P-nn` 为分图，`E-nn` 为发射。已分配编号不复用，迁移期间保留在现有实现所在的表中。F54 的 P1～P5 为正确性性质编号。
 
@@ -34,9 +34,9 @@
 | `grhsim-partition-order` | 分图 | 一致 |
 | `grhsim-partition-verify` | 分图 | 一致 |
 | `grhsim-partition-stats` | 分图，统计超节点、成员、边界和复制 | 旧成本统计已撤下 |
-| `grhsim-emit-local` | S-61～S-70 的等价改写迁化简，P-61～P-65 的状态版本复用、读写形态和缓存规划迁分图 | §9.2 逐条判定 |
+| `grhsim-partition-local` | 分图，规划状态版本复用、聚合读写和缓存 P-61～P-65，并调用化简规则库 S-61～S-70 | §8.4 的局部化简调用 |
 | `grhsim-emit-shape` | S-31～S-34 的静态等价改写迁化简，存储、守卫、分段 P-92 和叶搬运 P-52 等形态选择迁分图，含 E-10 的固定映射留发射 | §9.2 逐条判定 |
-| `grhsim-emit-verify` | 固定校验留发射，局部规则的专属校验随对应规则迁移 | §9.2 列为发射，规则表细化专属校验的去向 |
+| `grhsim-emit-verify` | 固定及局部计划校验由发射入口执行 | §9.2 列为发射，E-91 登记局部计划的专属校验 |
 | `grhsim-emit-stats` | 发射，统计 Compute 成员和改写 | 旧成本统计已撤下 |
 | `grhsim-emit-skeleton` | 批次、分派和内联等结构选择迁分图。按 P-92 段界写函数的 E-13、按既定活动字汇总续轮请求的 E-26，以及固定骨架和来源映射留发射 | §9.2 逐条判定 |
 | `grhsim-emit-emit` | 含 E-10 运行时描述符实现的固定映射留发射，翻译单元分组 P-06、P-07 登记待迁分图 | §9.2 暂列发射，P-06、P-07 是否属于分图结构决定仍待定 |
@@ -45,7 +45,7 @@
 
 ## 分图日程 v0
 
-本表按现有执行次序登记分图准备、结构动作、合法化与定序，以及后续的校验和统计。`scripts/f54/partition.py` 的 `STEPS` 依次调用各分图 pass，`lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::run` 分派具体入口。`partitionGraph`、`duplicateGraph`、`orderGraph` 和 `optimizeOrderedGraph` 各通过 `partitionAgenda`、`duplicateAgenda`、`orderAgenda` 和 `orderedGraphAgenda` 调用 `runAgenda`。`classifyCones` 和 `coarsenGraph` 是固定的前置准备步。完整驱动在上游运行 `grhsim-guide-static-activity` 发布原活动率注记，进入分图前运行 `grhsim-guide-model` 发布空采样结果。
+本表按现有执行次序登记分图准备、结构动作、合法化与定序，以及后续的校验、统计和局部规划。`scripts/f54/partition.py` 的 `STEPS` 依次调用阶段二的分图 pass，`lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::run` 分派具体入口。`partitionGraph`、`duplicateGraph`、`orderGraph` 和 `optimizeOrderedGraph` 各通过 `partitionAgenda`、`duplicateAgenda`、`orderAgenda` 和 `orderedGraphAgenda` 调用 `runAgenda`。`classifyCones` 和 `coarsenGraph` 是固定的前置准备步。`scripts/f54/emit.py` 在 shape 前运行 `grhsim-partition-local`，在各超节点内通过 `localAgenda` 执行局部步骤。完整驱动在上游运行 `grhsim-guide-static-activity` 发布原活动率注记，进入分图前运行 `grhsim-guide-model` 发布空采样结果。
 
 | 步 | 所在 pass | 动作及规则 | 挑选方式 | 停止条件 | 变体／可选项 |
 | --- | --- | --- | --- | --- | --- |
@@ -73,13 +73,14 @@
 | `RefreshOrderedGraph` | `grhsim-partition-order` | 合法化与定序 P-78、P-96、P-41 | 按最终顺序压实编号，更新副本目标，稳定前置非写成员，重建读者、重映射写者及边界 | 映射、边界和统计完成 | 固定启用 |
 | 校验 | `grhsim-partition-verify` | 校验 P-100～P-110 | 独立核对归属、门、顺序、NBA、激活、锥、副本、边界及解码族 | 检查完毕，失败则驱动停 | 校验通过可写检查点 |
 | 统计 | `grhsim-partition-stats` | [分图结构统计](partition-rules.md#分图结构统计) | 汇总节点、边、状态和可用的复制、解码统计 | 汇总完成，有输出路径时写 JSON | `cross-node-values` 默认关，开启时增加跨节点已发布值统计 |
-| `buildShape` 的可选分段步（待迁移） | `grhsim-emit-shape` / `grhsim-emit-skeleton` | P-92 | local 之后，shape 为成员数超限且走普通节点路径的超节点选段界，skeleton 消费段界 | 扫完成员及适用的守卫生产者 | `segment-large-supernodes` 默认关，`max-function-ops` 默认 64 |
+| `SimplifyAndPlanReadsWrites` 局部化简与读写规划 | `grhsim-partition-local` | `reuseStateRead` P-61、`planElementRead` P-62、`planRowReads` P-63、`planAggregateWrite` P-64、`planCaches` P-65，交错调用 S-61～S-70 | 各 Compute 节点先建立守卫与状态版本，按原成员顺序交错应用，再依次行投影、删死代码、规划缓存 | 完成节点内各趟扫描 | 九个局部布尔选项默认开，见[分图开关清单](partition-rules.md#开关清单) |
+| `buildShape` 的可选分段步（待迁移） | `grhsim-emit-shape` / `grhsim-emit-skeleton` | P-92 | `grhsim-partition-local` 之后，shape 为成员数超限且走普通节点路径的超节点选段界，skeleton 消费段界 | 扫完成员及适用的守卫生产者 | `segment-large-supernodes` 默认关，`max-function-ops` 默认 64 |
 
 本版动作沿用各自有序单趟扫描（`CandidateSelection::All`、`AgendaStop::AfterScan`），初始组合和效果步骤分别交错执行各自动作。成环剥离是定序中的合法化循环（`CandidateSelection::Best`、`AgendaStop::NoApplicableCandidate`），应用原状态优先键。分图模式、画像、容量和复制相关选项为各动作的变体或参数，检查点、会话存储、来源及统计开关仍按各 pass 的原入口生效。日程对应规则和参数的细节见[分图表](partition-rules.md)及其[开关清单](partition-rules.md#开关清单)。
 
 ## 开关汇总
 
-同一控制的 pass、命令行和 Make 入口合在一行。默认值按实际入口标示。独立入口指 F54 的阶段驱动脚本，香山入口指 `scripts/wolvrix_xs_grhsim.py`。命令行和可覆盖的 Make 变量只有经过对应脚本或目标转发才生效。P-132、P-52、E-10 和 E-26 均无独立开关。P-132 覆盖四种分图模式，P-52 消费 P-45 选定的表示，E-26 消费既定分派和续轮形态。
+同一控制的 pass、命令行和 Make 入口合在一行。默认值按实际入口标示。独立入口指 F54 的阶段驱动脚本，香山入口指 `scripts/wolvrix_xs_grhsim.py`。命令行和可覆盖的 Make 变量只有经过对应脚本或目标转发才生效。九个局部规划开关由 `grhsim-partition-local` 提供。P-132、P-52、E-10 和 E-26 均无独立开关。P-132 覆盖四种分图模式，P-52 消费 P-45 选定的表示，E-26 消费既定分派和续轮形态。
 
 | 名称与入口 | 默认值 | 作用及规则 |
 | --- | --- | --- |
@@ -113,7 +114,7 @@
 | `-loads` | 1 | 边界装载缓存与同状态版本读复用，P-61、P-65、E-80 |
 | `-known-bits` | 1 | 紧化位宽、已知常量、恒等式和选择，S-63～S-65、S-67、E-39 |
 | `-wide-slices` | 1 | 宽值局部位段投影，S-68 |
-| `-aggregates` | 1 | 常下标选臂、快照读取、单叶直接读写，S-69、P-62～P-64、P-90、E-40、E-75 |
+| `-aggregates` | 1 | 常下标选臂、快照读取、单叶直接读写，S-69、P-62～P-64，后续使用见 P-90、E-40、E-75 |
 | `-effect-nodes` | 1 | 将局部计划扩展到写及调用节点，S-61～S-70、P-61～P-65 |
 | `-max-function-ops`，`--max-function-ops`，`--event-staged-max-function-ops`，`F54_MAX_FUNCTION_OPS` | 64，香山入口接受 1～2147483647 | shape、skeleton 参数，控制批次、作用域、活动表上限和节点分段。P-07、P-11、P-14、P-17～P-18、P-23、P-89、P-92、E-12～E-15 |
 | `-max-tu-functions`，`--max-tu-functions`，`--event-staged-max-tu-functions`，`F54_MAX_TU_FUNCTIONS`，`LOGPERF_TU_FUNCTIONS` | 32，LogPerf 包装 256，香山入口接受 1～2147483647 | skeleton 参数，控制翻译单元函数和表数量、活动表分片。P-06、P-07、P-14 |
@@ -170,9 +171,9 @@ F54 的独立生成、专用香山、ROB 和 LogPerf 目标有各自的转发列
 | 来源段 | 去向段 | 不重复条数 |
 | --- | --- | ---: |
 | 化简 | 分图 | 12 |
-| 发射 | 化简 | 14 |
-| 发射 | 分图 | 40 |
-| 合计 | | 66 |
+| 发射 | 化简 | 4 |
+| 发射 | 分图 | 35 |
+| 合计 | | 51 |
 
 | 来源 → 去向 | 类别 | 规则 | 迁移风险 |
 | --- | --- | --- | --- |
@@ -180,8 +181,8 @@ F54 的独立生成、专用香山、ROB 和 LogPerf 目标有各自的转发列
 | 化简 → 分图 | 反馈内位片 | P-121～P-126 | 现有切点分析和片段物化共同展开位依赖，供 S-18 区分伪环与真环、S-20 收缩残余真环。迁移前需明确分析和物化各自的归属，以及化简如何保留所需的位依赖 |
 | 化简 → 分图 | 构造、切片和数组读选择 | P-127～P-129 | 旧活动率判据分别比较新增切片与消除的运算、逐字段展开与旧构造，以及叶读与根选择的成本。保留现有改写决策和边界候选 |
 | 化简 → 分图 | 写口合并和标注 | P-130～P-131 | 保持事件门、优先写序及独立使能。写组注记与 P-77 的依赖和终止边界相连 |
-| 发射 → 化简 | 静态事实和局部等价改写 | S-31～S-34、S-61～S-70 | 直接提前全图改写可能改变成员、公开值、槽名和来源。局部应用需保留可用性和可见性 |
-| 发射 → 分图 | 读取缓存、存储和表达式表示 | P-45～P-52、P-61～P-65、P-81～P-83、P-90～P-91、P-93 | 保留状态版本、缓存作用域、叶布局、位偏移、结果槽和发布边界 |
+| 发射 → 化简 | 静态等价改写 | S-31～S-34 | 直接提前全图改写可能改变成员、公开值、槽名和来源。局部应用需保留可用性和可见性 |
+| 发射 → 分图 | 读取缓存、存储和表达式表示 | P-45～P-52、P-81～P-83、P-90～P-91、P-93 | 保留状态版本、缓存作用域、叶布局、位偏移、结果槽和发布边界 |
 | 发射 → 分图 | 守卫、写批和活动通知 | P-12～P-13、P-20～P-21、P-84～P-89 | 保持守卫求值时机、成员顺序和状态唤醒。重新分组可能改变掩码、帧和续轮行为 |
 | 发射 → 分图 | 运行入口及代码边界 | P-11、P-14～P-19、P-23、P-92 | 保持调用顺序、函数签名、成员、活动字与共享帧的传递方式 |
 | 发射 → 分图 | 翻译单元切分 | P-06～P-07 | 归属待定。保持文件分组、字节估算和表项预算，代码分组会影响来源的虚拟行分配 |

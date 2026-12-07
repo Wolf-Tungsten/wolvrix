@@ -1,5 +1,6 @@
 #include "transform/grhsim-partition/partition.hpp"
 
+#include "../grhsim-event-session.hpp"
 #include "core/attributes.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
@@ -15,13 +16,13 @@ namespace wolvrix::lib::transform::partition {
 namespace {
 using namespace core;
 
-enum class Step { Cones, Coarsen, Partition, Duplicate, Order, Verify, Stats };
+enum class Step { Cones, Coarsen, Partition, Duplicate, Order, Verify, Stats, Local };
 
 constexpr std::pair<std::string_view, Step> steps[] = {
     {"grhsim-partition-cones", Step::Cones}, {"grhsim-partition-coarsen", Step::Coarsen},
     {"grhsim-partition-partition", Step::Partition}, {"grhsim-partition-duplicate", Step::Duplicate},
     {"grhsim-partition-order", Step::Order}, {"grhsim-partition-verify", Step::Verify},
-    {"grhsim-partition-stats", Step::Stats},
+    {"grhsim-partition-stats", Step::Stats}, {"grhsim-partition-local", Step::Local},
 };
 
 struct Options {
@@ -35,6 +36,7 @@ struct Options {
     std::size_t wakeCost = defaultWakeCost;
     std::size_t fixedCost = 0;
     DuplicateOptions duplication;
+    LocalOptions local;
     bool inMemory = false;
     bool crossNodeValues = false;
     bool activityDrivenOutputs = false;
@@ -134,6 +136,10 @@ public:
             if (graph.metadata(simplify::importMetadata) != AttributeValue(true) ||
                 graph.metadata("grhsim.model") != AttributeValue(std::string("event-staged")))
                 throw std::invalid_argument("Stage two requires an imported event-staged graph " + graph.symbol());
+            if (options_.step == Step::Local) {
+                runLocal(graph);
+                return result;
+            }
             if (options_.inMemory && !session())
                 throw std::invalid_argument("Stage two requires a session for -in-memory");
             const auto key = scheduleSessionKey(graph);
@@ -268,6 +274,7 @@ public:
                     return result;
                 }
                 case Step::Cones:
+                case Step::Local:
                     break;
             }
             if (cached) {
@@ -287,6 +294,37 @@ public:
     }
 
 private:
+    void runLocal(const Graph& graph)
+    {
+        if (!session())
+            throw std::invalid_argument("Stage three requires a pass session from local through emit");
+        const auto key = event_staged::planSessionKey(graph);
+        const auto scheduleKey = scheduleSessionKey(graph);
+        auto* cached = getSessionValue<SessionSchedule>(scheduleKey);
+        const bool hasSchedule = cached && cached->matches(graph) && cached->verified;
+        auto* plan = getSessionValue<event_staged::SessionPlan>(key);
+        if (!plan || !plan->matches(graph) || hasSchedule) {
+            auto schedule = hasSchedule ? std::move(cached->schedule) : readSchedule(graph);
+            if (hasSchedule) eraseSessionValue(scheduleKey);
+            eraseSessionValue(key);
+            setSessionValue(key, event_staged::SessionPlan{&design(), graph.id(), design().revision(),
+                                                          std::move(schedule)},
+                            "f54.stage3-plan");
+            plan = getSessionValue<event_staged::SessionPlan>(key);
+        }
+        plan->shape.reset();
+        plan->skeleton.reset();
+        plan->verified = false;
+        plan->local = buildLocalPlan(graph, plan->schedule, options_.local, options_.threads);
+        const auto& stats = plan->local->stats;
+        info(graph, "width=" + std::to_string(stats.maskElisions) +
+            " cse=" + std::to_string(stats.cse) + " copy=" + std::to_string(stats.copy) +
+            " dead=" + std::to_string(stats.dead) + " loads=" + std::to_string(stats.loadElisions) +
+            " conditions=" + std::to_string(stats.conditionElisions) +
+            " select_logic=" + std::to_string(stats.selectLogic) +
+            " select_chains=" + std::to_string(stats.selectChains));
+    }
+
     Graph& selectGraph()
     {
         if (!options_.top.empty()) {
@@ -306,17 +344,37 @@ private:
     Options options_;
 };
 
-bool parseNonnegative(std::string_view value, std::size_t& output)
+bool parseNonnegative(std::string_view value, std::size_t& output,
+                      std::size_t maximum = static_cast<std::size_t>(INT64_MAX))
 {
     const auto end = value.data() + value.size();
     const auto parsed = std::from_chars(value.data(), end, output);
     return parsed.ec == std::errc{} && parsed.ptr == end &&
-           output <= static_cast<std::size_t>(INT64_MAX);
+           output <= maximum;
 }
 
-bool parsePositive(std::string_view value, std::size_t& output)
+bool parsePositive(std::string_view value, std::size_t& output,
+                   std::size_t maximum = static_cast<std::size_t>(INT64_MAX))
 {
-    return parseNonnegative(value, output) && output > 0;
+    return parseNonnegative(value, output, maximum) && output > 0;
+}
+
+bool applyLocalOption(LocalOptions& options, std::string_view key, std::string_view value)
+{
+    if (value != "0" && value != "1") return false;
+    bool* setting = nullptr;
+    if (key == "-widths") setting = &options.widths;
+    if (key == "-cse") setting = &options.cse;
+    if (key == "-dead") setting = &options.dead;
+    if (key == "-selects") setting = &options.selects;
+    if (key == "-loads") setting = &options.loads;
+    if (key == "-known-bits") setting = &options.knownBits;
+    if (key == "-wide-slices") setting = &options.wideSlices;
+    if (key == "-aggregates") setting = &options.aggregates;
+    if (key == "-effect-nodes") setting = &options.effectNodes;
+    if (!setting) return false;
+    *setting = value == "1";
+    return true;
 }
 } // namespace
 
@@ -334,7 +392,7 @@ std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
     for (const auto argument : arguments) {
         const auto separator = argument.find('=');
         const auto key = argument.substr(0, separator);
-        if (argument == "-in-memory" && seen.insert(key).second) {
+        if (argument == "-in-memory" && options.step != Step::Local && seen.insert(key).second) {
             options.inMemory = true;
             continue;
         }
@@ -355,7 +413,11 @@ std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
                 options.top = value;
                 continue;
             }
-            if (key == "-threads" && parsePositive(value, options.threads))
+            const auto maxThreads = options.step == Step::Local ? std::numeric_limits<std::size_t>::max()
+                                                               : static_cast<std::size_t>(INT64_MAX);
+            if (key == "-threads" && parsePositive(value, options.threads, maxThreads))
+                continue;
+            if (options.step == Step::Local && applyLocalOption(options.local, key, value))
                 continue;
             if (key == "-activity-driven-outputs" && options.step == Step::Cones &&
                 (value == "0" || value == "1")) {

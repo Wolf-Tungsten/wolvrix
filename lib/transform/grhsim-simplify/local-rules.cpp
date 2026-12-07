@@ -1,39 +1,25 @@
-#include "transform/grhsim-emit/shape.hpp"
+#include "local-rules.hpp"
 
 #include "core/attributes.hpp"
 #include "core/detail/firrtl_provenance.hpp"
 #include "core/op_definition.hpp"
-#include "dialect/grh/ops.hpp"
-#include "dialect/grh/builders.hpp"
-#include "dialect/grhsim/ops.hpp"
-#include "transform/grhsim-simplify/simplify.hpp"
-
-#include "local-bits.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <limits>
 
-namespace wolvrix::lib::transform::emit {
-namespace {
+namespace wolvrix::lib::transform::simplify {
 
 using namespace core;
+using partition::LocalExpression;
+using partition::LocalMember;
+using partition::LocalSelect;
 namespace op = dialect::grh::op;
 
-using ValueSet = std::unordered_set<ValueId, ValueIdHash>;
+namespace {
+
 constexpr std::int32_t unknownWidth = std::numeric_limits<std::int32_t>::max();
 constexpr std::int32_t maxKnownBits = 4096;
-
-bool scalarLogic(const Graph& graph, ValueId value)
-{
-    return graph.valueType(value) == ValueType::Logic && graph.valueDomain(value) == LogicDomain::TwoState &&
-           graph.valueShape(value).empty();
-}
-
-bool nativeScalar(const Graph& graph, ValueId value)
-{
-    return scalarLogic(graph, value) && graph.valueWidth(value) <= 64;
-}
 
 bool supportsKnownBits(const Graph& graph, ValueId value)
 {
@@ -100,171 +86,25 @@ std::optional<std::uint64_t> constantBits(const Graph& graph, OperationId operat
     return bits.getRawPtr()[0];
 }
 
-struct Fact {
-    std::size_t member;
-    std::int32_t width;
-    std::optional<std::uint64_t> constant;
-    std::optional<KnownBits> bits;
-};
+} // namespace
 
-struct Expression {
-    OperationKind kind;
-    std::int32_t width;
-    bool isSigned;
-    std::uint64_t parameter;
-    OperationId state;
-    std::size_t region = 0;
-    std::size_t stateVersion = 0;
-
-    bool operator==(const Expression&) const = default;
-};
-
-struct AvailableExpression {
-    Expression expression;
-    OperationId operation;
-    ValueId result;
-};
-
-struct UseCount {
-    std::size_t first;
-    std::size_t count;
-    std::vector<OperationId> consumers;
-};
-
-struct Uses {
-    std::unordered_map<ValueId, std::size_t, ValueIdHash> indexes;
-    std::vector<std::pair<ValueId, UseCount>> ordered;
-
-    void add(ValueId value, std::size_t member, OperationId consumer)
-    {
-        const auto [found, inserted] = indexes.try_emplace(value, ordered.size());
-        if (inserted)
-            ordered.emplace_back(value, UseCount{member, 1});
-        else
-            ++ordered[found->second].second.count;
-        if (consumer) {
-            auto& consumers = ordered[found->second].second.consumers;
-            if (consumers.empty() || consumers.back() != consumer) consumers.push_back(consumer);
-        }
-    }
-};
-
-class NodePlanner {
-public:
-    NodePlanner(const Graph& graph, const partition::Node& node, const ValueSet& boundaries,
-                const ValueSet& visible, const LocalOptions& options)
-        : graph_(graph), node_(node), boundaries_(boundaries), visible_(visible), options_(options)
-    {}
-
-    std::pair<LocalNode, LocalStats> run();
-
-private:
-    std::int32_t width(ValueId value) const;
-    const Fact* fact(ValueId value) const;
-    bool removable(OperationId operation) const;
-    std::int32_t expressionWidth(OperationId operation, ValueId result, const LocalMember& rewrite,
-                                 std::optional<std::uint64_t> constant) const;
-    ValueId commonValue(OperationId operation, ValueId result, const Expression& expression);
-    KnownBits bits(ValueId value) const;
-    std::optional<KnownBits> knownResult(OperationId operation, ValueId result,
-                                        const LocalMember& rewrite) const;
-    std::int32_t knownExpressionWidth(OperationId operation, ValueId result) const;
-    ValueId knownIdentity(OperationId operation, ValueId result) const;
-    void saveExpression(LocalMember& rewrite, LocalExpression expression);
-    void planWideSlice(std::size_t index, OperationId operation, ValueId result, LocalMember& rewrite);
-    void planMember(std::size_t index);
-    void planSelect(std::size_t index, std::span<const ValueId> operands, ValueId result, LocalMember& rewrite);
-    template <typename Use>
-    void operands(OperationId operation, const LocalMember& rewrite, Use&& use) const;
-    void dropDead();
-    void planCaches();
-    bool published(ValueId value) const;
-    bool persistentOperand(ValueId value) const;
-    void planRegions();
-    void planAggregateRead(std::size_t index);
-    void planRowReads();
-    void planAggregateWrite(std::size_t index);
-    std::size_t guardOf(std::size_t member) const;
-    bool sameRegion(std::size_t first, std::size_t second) const;
-    std::size_t expressionRegion(std::size_t member) const;
-    bool availableIn(ValueId value, std::size_t member) const;
-
-    const Graph& graph_;
-    const partition::Node& node_;
-    const ValueSet& boundaries_;
-    const ValueSet& visible_;
-    const LocalOptions& options_;
-    LocalNode plan_;
-    LocalStats stats_;
-    std::unordered_map<ValueId, Fact, ValueIdHash> facts_;
-    std::unordered_multimap<std::size_t, AvailableExpression> expressions_;
-    std::vector<std::size_t> guards_;
-    std::vector<std::size_t> epochs_;
-    std::vector<std::size_t> stateVersions_;
-    std::unordered_map<OperationId, std::size_t, OperationIdHash> positions_;
-};
-
-void NodePlanner::planRegions()
+bool removableLocally(const Graph& graph, OperationId operation)
 {
-    if (node_.kind == partition::NodeKind::Combinational) {
-        if (options_.aggregates) {
-            for (std::size_t i = 0; i < node_.members.size(); ++i)
-                positions_.emplace(node_.members[i], i);
-        }
-        return;
-    }
-    const auto count = node_.members.size();
-    guards_.resize(count, partition::noNode);
-    epochs_.resize(count);
-    stateVersions_.resize(count);
-    positions_.reserve(count);
-    std::unordered_map<OperationId, std::size_t, OperationIdHash> writes;
-    std::size_t epoch = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-        const auto operation = node_.members[i];
-        positions_.emplace(operation, i);
-        epochs_[i] = epoch;
-        const auto kind = graph_.opKind(operation);
-        if (partition::isRead(kind)) {
-            const auto state = partition::stateDeclaration(graph_, operation);
-            if (const auto found = writes.find(state); found != writes.end())
-                stateVersions_[i] = found->second;
-        } else if (!removable(operation)) {
-            ++epoch;
-            if (partition::isWrite(kind))
-                writes[partition::stateDeclaration(graph_, operation)] = i + 1;
-        }
-    }
-    if (node_.kind != partition::NodeKind::Write)
-        return;
-    auto guards = planGuardedWrites(graph_, node_, visible_);
-    for (const auto& run : guards.runs) {
-        for (std::size_t i = run.begin; i < run.end; ++i)
-            guards_[i] = run.begin;
-        for (const auto member : run.producers)
-            guards_[member] = run.begin;
-    }
-    for (const auto& [write, producers] : guards.producers) {
-        const auto owner = positions_.at(write);
-        guards_[owner] = owner;
-        for (const auto member : producers)
-            guards_[member] = owner;
-    }
-    if (!guards.deferred.empty() || !guards.runs.empty())
-        plan_.guards = std::make_shared<const GuardedWrites>(std::move(guards));
+    const auto kind = graph.opKind(operation);
+    return kind != fixedPoint && (partition::isRead(kind) || operationEffect(graph, operation) == OpEffect::Pure);
 }
 
-std::size_t NodePlanner::guardOf(std::size_t member) const
+std::size_t LocalRules::guardOf(std::size_t member) const
 {
     return guards_.empty() ? partition::noNode : guards_[member];
 }
 
-bool NodePlanner::sameRegion(std::size_t first, std::size_t second) const
+bool LocalRules::sameRegion(std::size_t first, std::size_t second) const
 {
     return expressionRegion(first) == expressionRegion(second);
 }
 
-std::size_t NodePlanner::expressionRegion(std::size_t member) const
+std::size_t LocalRules::expressionRegion(std::size_t member) const
 {
     const auto guard = guardOf(member);
     if (guard != partition::noNode)
@@ -272,178 +112,42 @@ std::size_t NodePlanner::expressionRegion(std::size_t member) const
     return epochs_.empty() ? 0 : epochs_[member];
 }
 
-bool NodePlanner::availableIn(ValueId value, std::size_t member) const
+bool LocalRules::availableIn(ValueId value, std::size_t member) const
 {
     if (guards_.empty())
         return true;
-    const auto producer = positions_.find(graph_.valueDef(plan_.canonical(value)));
-    return producer == positions_.end() || guardOf(producer->second) == partition::noNode ||
+    const auto producer = positions_->find(graph_.valueDef(plan_.canonical(value)));
+    return producer == positions_->end() || guardOf(producer->second) == partition::noNode ||
            guardOf(producer->second) == guardOf(member);
 }
 
-void NodePlanner::planAggregateRead(std::size_t index)
+void LocalRules::simplifyArrayCreateRead(std::size_t index, std::size_t source, ValueId result,
+                                        std::span<const ValueId> args, OperationId create)
 {
-    const auto operation = node_.members[index];
-    auto& rewrite = plan_.members[index];
-    if (graph_.opKind(operation) != op::sliceArray || rewrite.omit ||
-        rewrite.replacement || rewrite.expression >= 0)
-        return;
-    const auto result = graph_.opResults(operation).front();
-    const auto args = graph_.opOperands(operation);
-    if (!scalarLogic(graph_, result) || args.size() < 2)
-        return;
-    const auto snapshot = args.front();
-    const auto type = graph_.valueLogicalType(snapshot);
-    if (type.shape.size() != args.size() - 1 || published(snapshot))
-        return;
-    const auto read = graph_.valueDef(snapshot);
-    if (!read)
-        return;
-    const auto users = graph_.valueUsers(snapshot);
-    if (users.size() != 1 || users.front().operation != operation)
-        return;
-    // The snapshot can be replaced by an element read only before any
-    // intervening effect and within the same guard.
-    const auto found = positions_.find(read);
-    if (found == positions_.end() || found->second >= index || !sameRegion(found->second, index))
-        return;
-    if (guardOf(index) != partition::noNode && epochs_[found->second] != epochs_[index])
-        return;
-    if (graph_.opKind(read) == op::registerReadPort) {
-        LocalExpression expression{op::sliceArray};
-        expression.state = partition::stateDeclaration(graph_, read);
-        for (const auto arg : args.subspan(1))
-            expression.parts.push_back({plan_.canonical(arg), 0, 0});
-        saveExpression(rewrite, std::move(expression));
-    } else if (graph_.opKind(read) == op::arrayCreate && args.size() == 2) {
-        const auto elements = graph_.opOperands(read);
-        const auto* constant = fact(args[1]);
-        std::optional<std::uint64_t> selected = constant ? constant->constant : std::nullopt;
-        if (!selected && nativeScalar(graph_, args[1])) {
-            const auto def = graph_.valueDef(args[1]);
-            if (def && graph_.opKind(def) == op::constant)
-                selected = constantBits(graph_, def, args[1]);
-        }
-        if (!selected || *selected >= elements.size())
-            return;
-        rewrite.replacement = plan_.canonical(elements[*selected]);
-        rewrite.expressionWidth = graph_.valueWidth(result);
-    } else {
-        return;
+    const auto elements = graph_.opOperands(create);
+    const auto* constant = fact(args[1]);
+    std::optional<std::uint64_t> selected = constant ? constant->constant : std::nullopt;
+    if (!selected && nativeScalar(graph_, args[1])) {
+        const auto def = graph_.valueDef(args[1]);
+        if (def && graph_.opKind(def) == op::constant)
+            selected = constantBits(graph_, def, args[1]);
     }
-    plan_.members[found->second].omit = true;
+    if (!selected || *selected >= elements.size())
+        return;
+    auto& rewrite = plan_.members[index];
+    rewrite.replacement = plan_.canonical(elements[*selected]);
+    rewrite.expressionWidth = graph_.valueWidth(result);
+    plan_.members[source].omit = true;
     ++stats_.aggregateReads;
 }
 
-void NodePlanner::planAggregateWrite(std::size_t index)
-{
-    const auto operation = node_.members[index];
-    const auto kind = graph_.opKind(operation);
-    namespace sim = dialect::grhsim::op;
-    if (kind != sim::registerWriteArrayPort && kind != sim::registerWriteArrayMaskPort)
-        return;
-    const auto state = partition::stateDeclaration(graph_, operation);
-    const auto type = dialect::grh::stateLogicalType(graph_, state);
-    const auto args = graph_.opOperands(operation);
-    const std::size_t dataSlot = args.size() - (kind == sim::registerWriteArrayMaskPort ? 2 : 1);
-    if (type.shape.size() != dataSlot - 2 || !scalarLogic(graph_, args[dataSlot]) ||
-        graph_.valueWidth(args[dataSlot]) != type.leafWidth())
-        return;
-    if (kind == sim::registerWriteArrayMaskPort && !scalarLogic(graph_, args.back()))
-        return;
-    plan_.members[index].directArrayWrite = true;
-    ++stats_.aggregateWrites;
-}
-
-void NodePlanner::planRowReads()
-{
-    // Preserve the row's snapshot whenever it is published or consumed across
-    // a guard or effect. Within one region each projection can load its lanes
-    // at the use site and the intermediate row can be dropped.
-    for (std::size_t index = 0; index < node_.members.size(); ++index) {
-        const auto read = node_.members[index];
-        auto& sourcePlan = plan_.members[index];
-        const auto kind = graph_.opKind(read);
-        if ((kind != op::sliceArray && !partition::isRead(kind)) || sourcePlan.omit ||
-            sourcePlan.replacement || sourcePlan.expression >= 0)
-            continue;
-        const auto result = graph_.opResults(read).front();
-        const auto type = graph_.valueLogicalType(result);
-        if (type.kind != ValueType::Logic || (type.shape.empty() && type.width <= 64) || published(result))
-            continue;
-        const auto users = graph_.valueUsers(result);
-        if (users.empty())
-            continue;
-        std::vector<std::pair<std::size_t, LocalExpression>> projections;
-        const auto readOperands = graph_.opOperands(read);
-        const bool stateRead = partition::isRead(kind);
-        const auto rowIndices = stateRead ? readOperands : readOperands.subspan(1);
-        const auto array = stateRead ? ValueId{} : plan_.canonical(readOperands.front());
-        const auto state = stateRead ? partition::stateDeclaration(graph_, read) : OperationId{};
-        // A packed partial state read can span several physical lanes even though
-        // its result type is scalar. Budget projections using the source lanes.
-        const auto leaf = kind == op::registerReadArrayPort && type.shape.empty()
-            ? dialect::grh::stateLogicalType(graph_, state).leafWidth() : type.leafWidth();
-        for (const auto& user : users) {
-            const auto found = positions_.find(user.operation);
-            if (found == positions_.end() || found->second <= index || user.operandIndex != 0 ||
-                !sameRegion(index, found->second) ||
-                (!epochs_.empty() && epochs_[index] != epochs_[found->second]))
-                break;
-            const auto useIndex = found->second;
-            const auto& usePlan = plan_.members[useIndex];
-            if (usePlan.omit || usePlan.replacement || usePlan.expression >= 0)
-                break;
-            const auto useKind = graph_.opKind(user.operation);
-            if (useKind != op::sliceArray && useKind != op::sliceStatic && useKind != op::assign)
-                break;
-            const auto useResult = graph_.opResults(user.operation).front();
-            if (!scalarLogic(graph_, useResult))
-                break;
-            const auto useWidth = graph_.valueWidth(useResult);
-            int64_t low = 0;
-            if (useKind == op::sliceStatic) {
-                low = readAttribute<int64_t>(graph_, user.operation, "sliceStart").value();
-                if (low < 0 || low >= type.width || useWidth > type.width - low)
-                    break;
-            }
-            if (useKind == op::assign && (type.shape.empty() || useWidth != type.width))
-                break;
-            if (useKind != op::sliceArray &&
-                (leaf > nativeWidthLimit || useWidth > nativeWidthLimit ||
-                 (low % leaf + useWidth + leaf - 1) / leaf > inlineReadLanes))
-                break;
-            LocalExpression expression{useKind};
-            expression.state = state;
-            expression.rowRead = read;
-            expression.array = array;
-            expression.readLow = low;
-            for (const auto arg : rowIndices)
-                expression.parts.push_back({plan_.canonical(arg), 0, 0});
-            if (useKind == op::sliceArray) {
-                const auto elementIndices = graph_.opOperands(user.operation).subspan(1);
-                for (const auto arg : elementIndices)
-                    expression.parts.push_back({plan_.canonical(arg), 0, 0});
-            }
-            projections.emplace_back(useIndex, std::move(expression));
-        }
-        if (projections.size() != users.size())
-            continue;
-        for (auto& [useIndex, expression] : projections)
-            saveExpression(plan_.members[useIndex], std::move(expression));
-        sourcePlan.omit = true;
-        ++stats_.rowReadsElided;
-        stats_.projectedReads += projections.size();
-    }
-}
-
-const Fact* NodePlanner::fact(ValueId value) const
+const LocalRules::Fact* LocalRules::fact(ValueId value) const
 {
     const auto found = facts_.find(plan_.canonical(value));
     return found == facts_.end() ? nullptr : &found->second;
 }
 
-std::int32_t NodePlanner::width(ValueId value) const
+std::int32_t LocalRules::width(ValueId value) const
 {
     if (!scalarLogic(graph_, value))
         return unknownWidth;
@@ -452,24 +156,13 @@ std::int32_t NodePlanner::width(ValueId value) const
     return graph_.valueWidth(value);
 }
 
-bool NodePlanner::published(ValueId value) const
+bool LocalRules::published(ValueId value) const
 {
     return boundaries_.contains(value) || visible_.contains(value) ||
            graph_.valueIsOutput(value) || graph_.valueIsInout(value);
 }
 
-bool NodePlanner::persistentOperand(ValueId value) const
-{
-    return nativeScalar(graph_, value) && (boundaries_.contains(value) || graph_.valueIsInput(value));
-}
-
-bool NodePlanner::removable(OperationId operation) const
-{
-    const auto kind = graph_.opKind(operation);
-    return kind != simplify::fixedPoint && (partition::isRead(kind) || operationEffect(graph_, operation) == OpEffect::Pure);
-}
-
-std::int32_t NodePlanner::expressionWidth(OperationId operation, ValueId result, const LocalMember& rewrite,
+std::int32_t LocalRules::expressionWidth(OperationId operation, ValueId result, const LocalMember& rewrite,
                                           std::optional<std::uint64_t> constant) const
 {
     const auto kind = graph_.opKind(operation);
@@ -566,7 +259,7 @@ std::int32_t NodePlanner::expressionWidth(OperationId operation, ValueId result,
     }
 }
 
-void NodePlanner::planSelect(std::size_t index, std::span<const ValueId> args, ValueId result,
+void LocalRules::planSelect(std::size_t index, std::span<const ValueId> args, ValueId result,
                              LocalMember& rewrite)
 {
     const auto condition = plan_.canonical(args[0]);
@@ -622,7 +315,7 @@ void NodePlanner::planSelect(std::size_t index, std::span<const ValueId> args, V
     ++stats_.selectLogic;
 }
 
-ValueId NodePlanner::commonValue(OperationId operation, ValueId result, const Expression& expression)
+ValueId LocalRules::commonValue(OperationId operation, ValueId result, const Expression& expression)
 {
     const auto args = graph_.opOperands(operation);
     auto hash = static_cast<std::size_t>(expression.kind);
@@ -650,14 +343,14 @@ ValueId NodePlanner::commonValue(OperationId operation, ValueId result, const Ex
     return {};
 }
 
-KnownBits NodePlanner::bits(ValueId value) const
+KnownBits LocalRules::bits(ValueId value) const
 {
     if (const auto* known = fact(value); known && known->bits)
         return *known->bits;
     return KnownBits(graph_.valueWidth(value));
 }
 
-std::optional<KnownBits> NodePlanner::knownResult(OperationId operation, ValueId result,
+std::optional<KnownBits> LocalRules::knownResult(OperationId operation, ValueId result,
                                                   const LocalMember& rewrite) const
 {
     const auto kind = graph_.opKind(operation);
@@ -796,7 +489,7 @@ std::optional<KnownBits> NodePlanner::knownResult(OperationId operation, ValueId
     }
 }
 
-std::int32_t NodePlanner::knownExpressionWidth(OperationId operation, ValueId result) const
+std::int32_t LocalRules::knownExpressionWidth(OperationId operation, ValueId result) const
 {
     const auto kind = graph_.opKind(operation);
     if (kind != op::bitAnd && kind != op::bitOr && kind != op::bitXor)
@@ -812,7 +505,7 @@ std::int32_t NodePlanner::knownExpressionWidth(OperationId operation, ValueId re
     return size - output.zero.countLeadingOnes();
 }
 
-ValueId NodePlanner::knownIdentity(OperationId operation, ValueId result) const
+ValueId LocalRules::knownIdentity(OperationId operation, ValueId result) const
 {
     const auto kind = graph_.opKind(operation);
     const auto args = graph_.opOperands(operation);
@@ -849,13 +542,7 @@ ValueId NodePlanner::knownIdentity(OperationId operation, ValueId result) const
     return {};
 }
 
-void NodePlanner::saveExpression(LocalMember& rewrite, LocalExpression expression)
-{
-    rewrite.expression = static_cast<std::int32_t>(plan_.expressions.size());
-    plan_.expressions.push_back(std::move(expression));
-}
-
-void NodePlanner::planWideSlice(std::size_t index, OperationId operation, ValueId result, LocalMember& rewrite)
+void LocalRules::planWideSlice(std::size_t index, OperationId operation, ValueId result, LocalMember& rewrite)
 {
     if (graph_.opKind(operation) != op::sliceStatic)
         return;
@@ -911,31 +598,25 @@ void NodePlanner::planWideSlice(std::size_t index, OperationId operation, ValueI
         for (const auto arg : inputs)
             expression.parts.push_back({plan_.canonical(arg), static_cast<int32_t>(low), size});
     }
-    saveExpression(rewrite, std::move(expression));
+    saveLocalExpression(plan_, rewrite, std::move(expression));
     plan_.members[source->member].omit = true;
     ++stats_.wideSlices;
 }
 
-void NodePlanner::planMember(std::size_t index)
+void LocalRules::reserve(std::size_t members)
 {
-    const auto operation = node_.members[index];
-    if (!removable(operation))
-        return;
-    const auto kind = graph_.opKind(operation);
-    const auto args = graph_.opOperands(operation);
-    const auto results = graph_.opResults(operation);
-    if (results.size() != 1 || !scalarLogic(graph_, results.front()))
-        return;
-    const auto result = results.front();
-    auto& rewrite = plan_.members[index];
-    const bool native = nativeScalar(graph_, result);
-    if (!native && !options_.knownBits && !options_.wideSlices)
-        return;
+    facts_.reserve(members);
+    if (options_.cse || options_.loads)
+        expressions_.reserve(members);
+}
+
+void LocalRules::simplifyMember(std::size_t index, OperationId operation, OperationKind kind,
+                                ValueId result, std::span<const ValueId> args, bool native)
+{
     const auto constant = native && kind == op::constant
         ? constantBits(graph_, operation, result) : std::nullopt;
-
-    const bool stateRead = partition::isRead(kind);
-    if (native && (stateRead ? options_.loads : options_.cse && commonExpression(kind))) {
+    if (native && options_.cse && commonExpression(kind)) {
+        auto& rewrite = plan_.members[index];
         if (kind == op::assign && sameNativeType(graph_, args.front(), result) && availableIn(args.front(), index)) {
             rewrite.replacement = plan_.canonical(args.front());
             ++stats_.copy;
@@ -948,20 +629,26 @@ void NodePlanner::planMember(std::size_t index)
                 expression.parameter = readAttribute<int64_t>(graph_, operation, "sliceStart").value();
             else if (kind == op::replicate)
                 expression.parameter = readAttribute<int64_t>(graph_, operation, "rep").value();
-            else if (stateRead) {
-                expression.state = partition::stateDeclaration(graph_, operation);
-                expression.stateVersion = stateVersions_.empty() ? 0 : stateVersions_[index];
-            }
             rewrite.replacement = commonValue(operation, result, expression);
-            if (rewrite.replacement.valid()) {
-                if (stateRead)
-                    ++stats_.loadElisions;
-                else
-                    ++stats_.cse;
-            }
+            if (rewrite.replacement.valid())
+                ++stats_.cse;
         }
     }
+    simplifyExpression(index, operation, result, args, native, constant);
+}
 
+void LocalRules::simplifyReadResult(std::size_t index, OperationId operation, ValueId result,
+                                    std::span<const ValueId> args, bool native)
+{
+    simplifyExpression(index, operation, result, args, native, std::nullopt);
+}
+
+void LocalRules::simplifyExpression(std::size_t index, OperationId operation, ValueId result,
+                                    std::span<const ValueId> args, bool native,
+                                    std::optional<std::uint64_t> constant)
+{
+    auto& rewrite = plan_.members[index];
+    const auto kind = graph_.opKind(operation);
     if (rewrite.replacement.valid() && !published(result)) {
         if (core::detail::firrtlProvenanceEnabled()) {
             if (const auto common = graph_.valueDef(rewrite.replacement))
@@ -984,7 +671,7 @@ void NodePlanner::planMember(std::size_t index)
         if (activeBits <= 64 && known->complete()) {
             LocalExpression expression{op::constant};
             expression.literal = known->one.toString(slang::LiteralBase::Hex, true, resultWidth);
-            saveExpression(rewrite, std::move(expression));
+            saveLocalExpression(plan_, rewrite, std::move(expression));
             if (kind == op::mux)
                 ++stats_.knownSelects;
             else
@@ -1024,39 +711,9 @@ void NodePlanner::planMember(std::size_t index)
     facts_.emplace(result, Fact{index, std::min(bound, normalized), knownConstant, std::move(known)});
 }
 
-template <typename Use>
-void NodePlanner::operands(OperationId operation, const LocalMember& rewrite, Use&& use) const
+void LocalRules::dropDead()
 {
-    if (rewrite.replacement.valid()) {
-        use(plan_.canonical(rewrite.replacement));
-        return;
-    }
-    if (const auto* expression = plan_.expression(rewrite)) {
-        if (expression->condition)
-            use(expression->condition);
-        if (expression->array)
-            use(expression->array);
-        for (const auto& part : expression->parts)
-            use(part.value);
-        return;
-    }
-    const auto args = graph_.opOperands(operation);
-    if (graph_.opKind(operation) != op::mux || args.size() != 3) {
-        for (const auto arg : args)
-            use(plan_.canonical(arg));
-        return;
-    }
-    use(plan_.canonical(args.front()));
-    if (rewrite.select == LocalSelect::Condition || rewrite.select == LocalSelect::NotCondition)
-        return;
-    use(plan_.canonical(rewrite.selectTrue.valid() ? rewrite.selectTrue : args[1]));
-    if (rewrite.select == LocalSelect::None)
-        use(plan_.canonical(rewrite.selectFalse.valid() ? rewrite.selectFalse : args[2]));
-}
-
-void NodePlanner::dropDead()
-{
-    ValueSet used;
+    LocalValueSet used;
     for (std::size_t index = node_.members.size(); index-- > 0;) {
         auto& rewrite = plan_.members[index];
         if (rewrite.omit)
@@ -1065,105 +722,17 @@ void NodePlanner::dropDead()
         const auto results = graph_.opResults(operation);
         if (!results.empty() && std::ranges::none_of(results, [&](ValueId result) {
                 return published(result) || used.contains(result);
-            }) && removable(operation)) {
+            }) && removableLocally(graph_, operation)) {
             rewrite.omit = true;
             ++stats_.dead;
             continue;
         }
-        operands(operation, rewrite, [&](ValueId operand) { used.emplace(operand); });
+        localOperands(graph_, plan_, operation, rewrite, [&](ValueId operand) { used.emplace(operand); });
     }
 }
 
-void NodePlanner::planCaches()
+void LocalRules::countMaskElisions()
 {
-    const bool provenance = core::detail::firrtlProvenanceEnabled();
-    std::unordered_map<std::size_t, Uses> conditionUses;
-    for (std::size_t i = 0; i < node_.members.size(); ++i) {
-        const auto operation = node_.members[i];
-        const auto& rewrite = plan_.members[i];
-        if (rewrite.omit || rewrite.replacement.valid() || rewrite.expression >= 0 || graph_.opKind(operation) != op::mux)
-            continue;
-        const auto condition = plan_.canonical(graph_.opOperands(operation).front());
-        if (nativeScalar(graph_, condition) && availableIn(condition, i))
-            conditionUses[guardOf(i)].add(condition, i, provenance ? operation : OperationId{});
-    }
-    if (options_.selects) {
-        for (const auto& [guard, uses] : conditionUses) {
-            for (const auto& [value, use] : uses.ordered) {
-                if (use.count > 1) {
-                    plan_.conditions.push_back({value, use.first, guard, use.consumers});
-                    stats_.conditionElisions += use.count - 1;
-                }
-            }
-        }
-    }
-    std::unordered_map<std::size_t, Uses> loadUses;
-    for (std::size_t i = 0; options_.loads && i < node_.members.size(); ++i) {
-        const auto operation = node_.members[i];
-        const auto& rewrite = plan_.members[i];
-        if (rewrite.omit || !removable(operation))
-            continue;
-        const auto guard = guardOf(i);
-        const auto condition = options_.selects && !rewrite.replacement.valid() && rewrite.expression < 0 &&
-            graph_.opKind(operation) == op::mux
-            ? plan_.canonical(graph_.opOperands(operation).front()) : ValueId{};
-        bool firstOperand = true;
-        operands(operation, rewrite, [&](ValueId operand) {
-            if (std::exchange(firstOperand, false) && condition == operand) {
-                const auto cache = conditionUses.find(guard);
-                if (cache != conditionUses.end()) {
-                    const auto found = cache->second.indexes.find(condition);
-                    if (found != cache->second.indexes.end() &&
-                        cache->second.ordered[found->second].second.first < i)
-                        return;
-                }
-            }
-            if (persistentOperand(operand))
-                loadUses[guard].add(operand, i, provenance ? operation : OperationId{});
-        });
-    }
-    for (const auto& [guard, uses] : loadUses) {
-        for (const auto& [value, use] : uses.ordered) {
-            if (use.count > 1) {
-                plan_.loads.push_back({value, use.first, guard, use.consumers});
-                stats_.loadElisions += use.count - 1;
-            }
-        }
-    }
-    std::ranges::stable_sort(plan_.loads, {}, &LocalCache::member);
-    std::ranges::sort(plan_.conditions, {}, &LocalCache::member);
-}
-
-std::pair<LocalNode, LocalStats> NodePlanner::run()
-{
-    stats_.members = node_.members.size();
-    plan_.members.resize(stats_.members);
-    const bool combinational = node_.kind == partition::NodeKind::Combinational;
-    if ((combinational || options_.effectNodes) &&
-        (options_.widths || options_.cse || options_.dead || options_.selects || options_.loads ||
-         options_.knownBits || options_.wideSlices || options_.aggregates) &&
-        std::ranges::none_of(node_.members, [&](OperationId operation) {
-            return graph_.opKind(operation) == simplify::fixedPoint ||
-                   (combinational && !removable(operation));
-        })) {
-        planRegions();
-        facts_.reserve(stats_.members);
-        if (options_.cse || options_.loads)
-            expressions_.reserve(stats_.members);
-        for (std::size_t i = 0; i < node_.members.size(); ++i) {
-            planMember(i);
-            if (options_.aggregates) {
-                planAggregateRead(i);
-                planAggregateWrite(i);
-            }
-        }
-        if (options_.aggregates)
-            planRowReads();
-        if (options_.dead)
-            dropDead();
-        if (options_.loads || options_.selects)
-            planCaches();
-    }
     for (std::size_t i = 0; i < node_.members.size(); ++i) {
         const auto& rewrite = plan_.members[i];
         if (rewrite.omit || rewrite.expressionWidth < 0)
@@ -1172,94 +741,6 @@ std::pair<LocalNode, LocalStats> NodePlanner::run()
         if (results.size() == 1 && graph_.valueWidth(results.front()) < 64)
             ++stats_.maskElisions;
     }
-    return {std::move(plan_), stats_};
 }
 
-ValueSet boundaryValues(const partition::Schedule& schedule)
-{
-    ValueSet boundaries;
-    boundaries.reserve(schedule.boundaries.size());
-    for (const auto& boundary : schedule.boundaries)
-        boundaries.emplace(boundary.value);
-    return boundaries;
-}
-
-} // namespace
-
-LocalStats& LocalStats::operator+=(const LocalStats& rhs)
-{
-    members += rhs.members;
-    maskElisions += rhs.maskElisions;
-    cse += rhs.cse;
-    copy += rhs.copy;
-    dead += rhs.dead;
-    loadElisions += rhs.loadElisions;
-    conditionElisions += rhs.conditionElisions;
-    selectLogic += rhs.selectLogic;
-    selectChains += rhs.selectChains;
-    knownConstants += rhs.knownConstants;
-    knownMasks += rhs.knownMasks;
-    knownIdentities += rhs.knownIdentities;
-    knownSelects += rhs.knownSelects;
-    wideSlices += rhs.wideSlices;
-    aggregateReads += rhs.aggregateReads;
-    rowReadsElided += rhs.rowReadsElided;
-    projectedReads += rhs.projectedReads;
-    aggregateWrites += rhs.aggregateWrites;
-    return *this;
-}
-
-LocalPlan buildLocalPlan(const Graph& graph, const partition::Schedule& schedule,
-                         const LocalOptions& options, std::size_t threads)
-{
-    const auto boundaries = boundaryValues(schedule);
-    auto visible = boundaries;
-    visible.insert(schedule.cones.visible.begin(), schedule.cones.visible.end());
-    LocalPlan plan;
-    plan.options = options;
-    plan.nodes.resize(schedule.nodes.size());
-    std::vector<LocalStats> stats(schedule.nodes.size());
-    simplify::parallelFor(schedule.nodes.size(), threads, [&](std::size_t i) {
-        auto result = NodePlanner(graph, schedule.nodes[i], boundaries, visible, options).run();
-        plan.nodes[i] = std::move(result.first);
-        stats[i] = result.second;
-    });
-    for (std::size_t i = 0; i < stats.size(); ++i) {
-        plan.stats += stats[i];
-        plan.byKind[static_cast<std::size_t>(schedule.nodes[i].kind)] += stats[i];
-    }
-    return plan;
-}
-
-std::vector<std::string> verifyLocalPlan(const Graph& graph, const partition::Schedule& schedule,
-                                        const LocalPlan& plan, std::size_t threads)
-{
-    if (plan.nodes.size() != schedule.nodes.size())
-        return {"Stage-three local plan has the wrong node count"};
-    const auto boundaries = boundaryValues(schedule);
-    auto visible = boundaries;
-    visible.insert(schedule.cones.visible.begin(), schedule.cones.visible.end());
-    std::vector<LocalStats> stats(schedule.nodes.size());
-    std::vector<std::uint8_t> changed(schedule.nodes.size());
-    simplify::parallelFor(schedule.nodes.size(), threads, [&](std::size_t i) {
-        // Re-derive each bounded expression, dominating substitute, and cache from
-        // the frozen schedule. Comparing one node at a time bounds scratch space.
-        const auto expected = NodePlanner(graph, schedule.nodes[i], boundaries, visible, plan.options).run();
-        changed[i] = plan.nodes[i] != expected.first;
-        stats[i] = expected.second;
-    });
-    std::vector<std::string> errors;
-    LocalStats total;
-    std::array<LocalStats, 3> byKind{};
-    for (std::size_t i = 0; i < stats.size(); ++i) {
-        if (changed[i])
-            errors.push_back("Invalid stage-three local rewrite in node " + std::to_string(i));
-        total += stats[i];
-        byKind[static_cast<std::size_t>(schedule.nodes[i].kind)] += stats[i];
-    }
-    if (total != plan.stats || byKind != plan.byKind)
-        errors.emplace_back("Stage-three local rewrite count does not match its node plans");
-    return errors;
-}
-
-} // namespace wolvrix::lib::transform::emit
+} // namespace wolvrix::lib::transform::simplify

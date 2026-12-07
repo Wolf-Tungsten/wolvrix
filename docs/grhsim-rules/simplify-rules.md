@@ -57,7 +57,18 @@
 | P-131 | 按同一事件门和使能标记写组 | `grhsim-simplify-state` | 分图 | 待迁移至分图 |
 | P-120 | 标注共用输入的等值解码族 | `grhsim-simplify-decode` | 分图 | 待迁移至分图 |
 
-**复核记录**　2026-12-07 复核 S-01～S-30、S-46～S-57、P-120～P-131，共 54 条，修订 53 条。
+| S-61 | 去掉同型复制 | `grhsim-partition-local` 调用化简规则集 | 化简 | 已实现 |
+| S-62 | 合并相同纯表达式 | `grhsim-partition-local` 调用化简规则集 | 化简 | 已实现 |
+| S-63 | 推导表达式位宽，省掉结果掩码 | `grhsim-partition-local` 调用化简规则集 | 化简 | 已实现 |
+| S-64 | 已知位折叠为常量 | `grhsim-partition-local` 调用化简规则集 | 化简 | 已实现 |
+| S-65 | 用已知位消去恒等运算 | `grhsim-partition-local` 调用化简规则集 | 化简 | 已实现 |
+| S-66 | 折叠同条件的嵌套选择 | `grhsim-partition-local` 调用化简规则集 | 化简 | 已实现 |
+| S-67 | 选择常量臂改写为布尔式 | `grhsim-partition-local` 调用化简规则集 | 化简 | 已实现 |
+| S-68 | 消去宽表达式上的单用切片 | `grhsim-partition-local` 调用化简规则集 | 化简 | 已实现 |
+| S-69 | 常索引选中数组构造的单个输入 | `grhsim-partition-local` 调用化简规则集 | 化简 | 已实现 |
+| S-70 | 删除无可见使用的局部结果 | `grhsim-partition-local` 调用化简规则集 | 化简 | 已实现 |
+
+**复核记录**　2026-12-07 复核 S-01～S-30、S-46～S-57、P-120～P-131，共 54 条，修订 53 条。F55 R17 另复核并迁入 S-61～S-70。
 
 例子使用操作数顺序，分号后的名字或键值表示属性。下标和位段写法是对应 GRH 操作的简写。所有代码位置以 `wolvrix/` 为根。
 
@@ -730,6 +741,133 @@
 - **例子**　设 `i:u3`，`c0…c7` 是零操作数 `constant` 分别产出 `3'h0` 至 `3'h7`。八个 `eq(i,c0)…eq(i,c7)` 分别产出 `b0…b7:u1`，八个比较均标为族 0，图级计数分别为 1 族、8 行。若再加入 ID 较大的 `eq(c3,i)`，它仍保留在图中，同一位模式只标注原 `eq(i,c3)`。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `literal`、`indexMask`、`scalarIndex`、`decodeCandidate`、`decodeOrder`、`annotateDecodeFamilies`、`readDecodeFamilies`。入口 `lib/transform/grhsim-simplify/passes.cpp` · `StagePass::run`，门槛 `include/transform/grhsim-simplify/simplify.hpp` · `minDecodeRows`。消费处为 `lib/transform/grhsim-simplify/verify.cpp` · `verifyGraph`、`lib/transform/grhsim-partition/partition.cpp` · `partitionGraph` 和 `lib/transform/grhsim-partition/verify.cpp` · `verifySchedule`。
 - **归属与状态**　分图，待迁移至分图（推断）。八行门槛和排他候选选择决定哪些比较可作为同一专用调度节点。标注本身保留原运算，匹配仅用静态信息。F55 §9.2 暂列该 pass 归化简。
+
+## 超节点局部化简 · 由 `grhsim-partition-local` 调用
+
+分图日程在已定序的 Compute 超节点内调用本规则集，记录供后续使用的局部改写。共享的进入条件和成员扫描次序见[分图表](partition-rules.md#局部化简与读写规划)。
+
+### S-61 · 去掉同型复制
+
+- **匹配与结果** 同型 `assign(x)` 改用规范化后的 `x`。未发布结果登记别名并省略复制，已发布结果用替身执行原发布。替身在局部计划内解析，发布值仍保留原定义位置。
+- **条件** 单结果。运算须可移除，原操作数和结果都是无形状二态逻辑，同位宽同符号且各 ≤64 位。没有守卫表时规范源可用。有守卫表时，规范源没有本节点定义（如输入或其他节点的结果），或其本节点定义无守卫或与复制同守卫，才可用。发布根为边界、锥可见值、输出和双向端口。
+- **开关与默认** `-cse=1`、`-effect-nodes=1`。`F54_PROVENANCE=1` 且未发布结果的替身有定义时，局部计划登记被省略操作的来源。若替身定义由本节点的常规路径发射，来源附到该定义的语句。环境变量省略时默认关闭，LogPerf 的 Make 包装默认传 1。
+- **例子** 输入 `x,d:UInt<8>`，节点内部未发布的 `u=assign(x)` 只供 `add(u,d)` 使用，改用 `add(x,d)`。
+- **代码位置** `lib/transform/grhsim-simplify/local-rules.cpp`，`LocalRules::simplifyMember`、`simplifyExpression`、`availableIn`、`published` 及 `sameNativeType`。消费处为 `lib/transform/grhsim-emit/shape.cpp` 的 `Lowering::value`、`pure`、`buildShape` 内的 `lowerWrites`。
+- **是否固定与归属** 固定等价化简，省一份复制。作用域限制保证定义可用。
+- **状态**　已实现。
+
+### S-62 · 合并相同纯表达式
+
+- **匹配与结果** 同超节点用操作种类、结果宽度及符号、作用域、有序规范操作数和附加参数查重。附加参数是常量物化后的位型、静态切片起点或重复次数。数组切片的键包含有序规范索引，以操作数记录。后定义用已有结果，发布根照常发布。
+- **条件**
+  - 可移除的单一无形状二态结果，宽度 ≤64 位。支持常量、复制、加减乘除余、位逻辑、三种移位、选择、拼接、重复、三种切片、普通／case／wildcard 相等比较、关系比较、逻辑和归约。
+  - 常量须有可物化的 `constValue`。`assign` 若已按 S-61 直接替换，跳过表达式查重。
+  - 同守卫共用查重域。其他成员在组合节点共用一个域，在其余节点按不可移除成员分隔时间段。
+- **开关与默认** `-cse=1`、`-effect-nodes=1`。被省略操作的来源按 S-61 附到已有定义。
+- **例子** 无符号 16 位 `a,b`，同域且未发布的 `u=bitXor(a,b)`、`v=bitXor(a,b)` 原供 `w=bitOr(u,v)` 使用，保留 `u` 并改用 `bitOr(u,u)`。
+- **代码位置** `lib/transform/grhsim-simplify/local-rules.cpp`，`commonExpression`、`booleanResult`、`constantBits` 及 `LocalRules::commonValue`、`simplifyMember`、`simplifyExpression`、`published`、`expressionRegion`。消费处同 S-61。
+- **是否固定与归属** 固定共享同域的等价纯运算，省去重复求值。
+- **状态**　已实现。
+
+### S-63 · 推导表达式位宽，省掉结果掩码
+
+- **匹配与结果** 可证明表达式的有效位宽上界不超过声明位宽时登记 `expressionWidth`。使用该标记发布 ≤64 位无形状逻辑存储时，采用目标类型转换。普通 `concat` 经拼接汇编路径发布，未传入此标记。
+- **条件**
+  - 运算可移除且仅有一个 ≤64 位无形状二态结果。已经登记别名并省略的结果提前退出。位宽证明也用于后续成员的事实表，`-widths` 控制是否把证明登记到该成员的 `expressionWidth` 供发射使用。
+  - 替身用其上界。比较、逻辑、归约和选择的布尔式用 1，普通选择取改写后两臂上界的最大值。状态读用声明宽度，原常量或物化的已知位常量用实际有效位数。
+  - 无重叠的静态切片取 0。其余仅 ≤64 位标量二态源按起点平移上界，负界归 0。拼接要求所有输入均为 ≤64 位无形状二态值，逐段累加声明宽度并取非零段最高有效位。同类源上的重复取末次偏移加源界，非正次数或零源取 0。
+  - 以下分支均要求首操作数是 ≤64 位无形状二态值。复制仅在可能为负且结果增宽时视为界未知。逻辑右移、动态切片及非负算术右移沿用源界。左移零值取 0，局部常量事实给出的移位量 ≥ 源与结果宽度最大值时取 0，其余已知量加到源界，未知量无上界证明。
+  - 以下二元分支也要求第二操作数是 ≤64 位无形状二态值。与取较小界，或／异或取较大界，加法取较大界加一（任一界为 0 时取较大界），乘法取两界之和（任一界为 0 时取 0），除余取左界。两端都有符号时，可能为负的操作数视为界未知，除余任一可能为负即界未知。
+  - 基础界超过结果位宽、有已知位事实，而且既无替身也无自定义表达式时，可以补证。仅支持两操作数均为 ≤64 位无形状二态值且至少一端无符号的与／或／异或，在结果及两操作数宽度的最大值下计前导已知零。
+- **开关与默认** `-widths=1`，附加证明用 `-known-bits=1`，写和调用节点由 `-effect-nodes=1` 控制。
+- **例子** 无符号 6 位 `x,y` 的 `u=add(x,y)` 声明为 7 位。表达式最大为 126，上界为 7，因此保留 `std::uint8_t` 转换并省位掩码 `& 0x7fULL`。
+- **代码位置** `lib/transform/grhsim-simplify/local-rules.cpp`，`LocalRules::expressionWidth`、`knownExpressionWidth`、`width`、`simplifyExpression` 及 `boundedWidth`、`booleanResult`。消费处为 `lib/transform/grhsim-emit/shape.cpp` 的 `Lowering::pure`、`publish`、`makeOperation`、`addAssembly`。
+- **是否固定与归属** 由静态位宽上界固定消去冗余掩码。归化简的是等价证明，C++ 的转换和清理由 E-32 发射。
+- **状态**　已实现。
+
+### S-64 · 已知位折叠为常量
+
+- **匹配与结果** 以已知零位、已知一位推导结果。可移除的非恒量运算尚无值替换且每位均已知时，用显式位宽的无符号十六进制常量替代。原常量的 X/Z 在分析中压为零。
+- **条件**
+  - 单一结果及普通运算的每个操作数均为 ≤4,096 位无形状二态逻辑，且有操作数。原常量和已有值替身单独提供位事实。仅当每位均已知且最高置一位的零基位置加一 ≤64 时，生成替代常量。全零值的有效位数为 0。
+  - 常量、复制、与／或／异或／同或、静态切片、拼接和选择可提供位事实，复制按源符号位扩展，按位非另要求结果宽 ≤ 源宽。选择条件未知时，仅保留两臂共有的已知零或一。
+  - 三种移位和动态切片要求移位量全部已知，左移以源宽和结果宽的最大值为上界，其余以源宽为上界。带符号算术右移越界时重复符号位，其余越界补零。
+  - 布尔与／或／非、与／或及其取反归约可根据已知位推导真值。相等族在同一规范值时判等，出现一对相反的已知位时判不等，双方完全已知且无相反位时判等。关系比较只在两端完全已知时求值，且仅在双有符号时作有符号比较。异或／同或归约在这里仅产生未知的布尔位事实。
+- **开关与默认** `-known-bits=1`、`-effect-nodes=1`。
+- **例子** 未知无符号 8 位 `x` 与 `k=8'h00`，`bitAnd(x,k)` → `8'h00`。同一二态值 `eq(x,x)` → `1'h1`。
+- **代码位置** `lib/transform/grhsim-simplify/local-rules.cpp`，`LocalRules::knownResult`、`bits`、`simplifyExpression` 及 `supportsKnownBits`、`constantBits`。`lib/transform/grhsim-simplify/local-bits.hpp`，`KnownBits::{constant,complete,truth,resize,slice}`、`localConstantBits`、`localBitwise`。消费处为 `lib/transform/grhsim-emit/shape.cpp` 的 `Lowering::pure`、`literal`。
+- **是否固定与归属** 固定等价改写，用常量消去求值。
+- **状态**　已实现。
+
+### S-65 · 用已知位消去恒等运算
+
+- **匹配与结果** 条件有已知置一位或全部已知为零的 `mux(c,t,f)` 使用选中臂。对与／或，另一端完全已知，且该常量可能强制修改的位已分别证明为零／一时，使用原值。对异或，另一端须恒零。
+- **条件**
+  - 运算可移除，只有一个结果，结果及所有操作数均为 ≤4,096 位无形状二态逻辑。需要已知位事实，且尚未选出值替身。有可物化常量时优先走 S-64。
+  - 替身与结果同宽同符号。位运算可各试一次两端，另一端按结果宽度调整，仅两输入皆有符号时使用符号扩展。选择的条件必须能由已知位判真或判假。
+  - 替换仍在原成员位置赋值或发布，后续 S-70 可省去无使用的结果。
+- **开关与默认** `-known-bits=1`、`-effect-nodes=1`。
+- **例子** 本节点先定义常量 `4'h0` 和 `8'h0f`。无符号 4 位输入 `x` 与高零拼成无符号 8 位 `v=concat(4'h0,x)`，`bitAnd(v,8'h0f)` → `v`。本节点先定义 1 位常量 `1'b1`，未知的无符号 8 位 `data,hold` 参与 `mux(1'b1,data,hold)` → `data`。
+- **代码位置** `lib/transform/grhsim-simplify/local-rules.cpp`，`LocalRules::knownIdentity`、`knownResult`、`simplifyExpression`。`lib/transform/grhsim-simplify/local-bits.hpp`，`KnownBits::{truth,resize,complete}`。消费处为 `lib/transform/grhsim-emit/shape.cpp` 的 `Lowering::pure`。
+- **是否固定与归属** 由静态位信息证明恒等，省去原运算。
+- **状态**　已实现。
+
+### S-66 · 折叠同条件的嵌套选择
+
+- **匹配与结果** 外层一臂由同条件的内层 `mux` 定义，外层该臂改用内层对应的可达操作数，两臂分别检查。内层仍为普通选择且已折叠该臂时，沿用已折叠的臂。内层已有布尔形态时，检查原始对应臂。
+- **条件** 外层有单一无形状二态结果且 ≤64 位，无值替换及自定义表达式。内层定义须能由事实表找到，与外层同域，使用同一规范条件，无值替换及自定义表达式。外层原臂和选中操作数均为 ≤64 位无形状二态，位宽与符号相同，选中操作数在外层位置可用。
+- **开关与默认** `-selects=1`、`-effect-nodes=1`。
+- **例子** `z=mux(c,mux(c,a,b),d)`，`c` 为 1 位，`a,b,d` 为无符号 8 位，内外两选择同域，改用 `z=mux(c,a,d)`。内层无其他使用时由 S-70 省略。
+- **代码位置** `lib/transform/grhsim-simplify/local-rules.cpp`，`LocalRules::simplifyExpression`、`planSelect`、`fact`、`sameRegion`、`availableIn` 及 `sameNativeType`。消费处为 `lib/transform/grhsim-emit/shape.cpp` 的 `Lowering::pure`。
+- **是否固定与归属** 固定可达性化简，可消除内层选择。
+- **状态**　已实现。
+
+### S-67 · 选择常量臂改写为布尔式
+
+- **匹配与结果** 对 1 位 `mux(c,t,f)`，以 `p=(c!=0)` 表示条件。真臂为 1、假臂为 0 时改用 `p`，真臂为 0、假臂为 1 时改用 `!p`。真臂为 1 或 0 时分别取 `p | f` 或 `!p & f`，假臂为 1 或 0 时分别取 `!p | t` 或 `p & t`。两臂为相同常量且仍走此分支时，使用真臂为常量的形式。
+- **条件** 外层无值替代及自定义表达式，先处理 S-66。条件和两臂均为 ≤64 位无形状二态，两臂有效位宽上界各 ≤1 位。常量来自局部事实表。已知位可先将同值常量臂整体折叠。
+- **开关与默认** `-selects=1`、`-effect-nodes=1`。默认启用的 `-known-bits` 可提前消费部分匹配。
+- **例子** 节点内先定义 `k=1'b0`，`c,data` 为未知 1 位值，`mux(c,k,data)` 计划为 `!(c!=0) & data`。真、假臂分别引用节点内的一位 `1`、`0` 常量且条件未知时，计划为 `c!=0`。
+- **代码位置** `lib/transform/grhsim-simplify/local-rules.cpp`，`LocalRules::simplifyExpression`、`planSelect`、`width`、`fact`。消费处为 `lib/transform/grhsim-emit/shape.cpp` 的 `Lowering::pure`、`predicate`。
+- **是否固定与归属** 以固定布尔等式缩短一个选择。
+- **状态**　已实现。
+
+### S-68 · 消去宽表达式上的单用切片
+
+- **匹配与结果** 拼接的切片完全落在一个输入时取该输入的相对位段。按位非先取位段再取反。按位与／或／异或／同或及选择只下推低位切片。省去原宽表达式。
+- **条件**
+  - 消费者为可移除的静态切片，产生无形状二态单结果且无值替身及自定义表达式。
+  - 源为 >64 位无形状二态且未发布，图中的唯一使用来自该切片。源有同域的局部事实，源计划未省略、无值替身及自定义表达式，且未改成布尔式。投影使用源运算的原始操作数，再解析其规范值。
+  - `0 ≤ low < 源宽` 且 `结果宽 ≤ 源宽 − low`。源运算各实参均为可用的无形状二态值。拼接要求单个输入覆盖全段，其他支持的运算要求每个数据实参覆盖全段，选择条件仅参加类型和可用性检查。
+- **开关与默认** `-wide-slices=1`、`-effect-nodes=1`。
+- **例子** 无符号 64 位 `hi,lo` 组成未发布的 `wide=concat(hi,lo)`，唯一用户 `sliceStatic(wide,low=72,width=8)` 改为 `sliceStatic(hi,low=8,width=8)`，省略 `wide`。
+- **代码位置** `lib/transform/grhsim-simplify/local-rules.cpp`，`LocalRules::simplifyExpression`、`planWideSlice`、`published`、`availableIn`，同目录 `local-rules.hpp` 的 `saveLocalExpression`。消费处为 `lib/transform/grhsim-emit/shape.cpp` 的 `Lowering::pure`。
+- **是否固定与归属** 只改写可省去宽构造或缩小位运算的单用表达式。对双输入和选择限零起点，避免重复引入移位。
+- **状态**　已实现。
+
+### S-69 · 常索引选中数组构造的单个输入
+
+- **匹配与结果** 一维 `arrayCreate` 仅有一个常索引 `sliceArray` 使用时，取读取位置对应的构造实参的规范值，省略原构造。替身写入 `sliceArray` 的成员计划，读取仍保留原结果位置。
+- **条件**
+  - `sliceArray` 尚未省略，且无值替身和自定义表达式，产生无形状二态结果。
+  - 构造结果未发布，秩与索引数均为 1，只在该读取处使用。构造定义在本节点内、先于读取且与之同域。守卫内还要求副作用时间段相同。
+  - 优先取规范索引的局部常量事实。没有该事实时，认直接由原始 `constant` 定义的 ≤64 位无形状二态索引，定义可以在其他节点。索引按无符号位型读取，须小于构造实参数。
+- **开关与默认** `-aggregates=1`、`-effect-nodes=1`。
+- **例子** 同节点内未发布的 `r=arrayCreate(a,b)`，`a,b` 是 8 位，唯一用户 `u=sliceArray(r,1'b1)` 原位从 `b` 取值，省略 `r`。
+- **代码位置** `lib/transform/grhsim-simplify/local-rules.cpp` 的 `LocalRules::simplifyArrayCreateRead`、`fact` 及 `constantBits`。共用匹配在 `lib/transform/grhsim-partition/local.cpp` 的 `NodePlanner::planAggregateRead`。消费处为 `lib/transform/grhsim-emit/shape.cpp` 的 `Lowering::pure`。
+- **是否固定与归属** 以静态索引选择等价操作数并消去构造。
+- **状态**　已实现。
+
+### S-70 · 删除无可见使用的局部结果
+
+- **匹配与结果** 在 P-63 行投影之后、P-65 缓存规划之前，逆序走访仍保留的成员，从使用位置标活操作数。至少有一个结果、所有结果均未使用且未发布的纯运算或状态读可省略。不动点、无结果成员及副作用成员保留。
+- **条件** 读入实际使用的值替身、局部表达式条件／底数组／部件和已缩短选择的操作数。边界、锥可见值、输出和双向端口是根。
+- **开关与默认** `-dead=1`、`-effect-nodes=1`。
+- **例子** 8 位 `a,b` 形成未发布的 `t=bitXor(a,b)`，另有 `out=bitAnd(a,b)`。`t` 无使用时省略 `bitXor`，保留输出及 `bitAnd`。
+- **代码位置** `lib/transform/grhsim-simplify/local-rules.cpp` 的 `LocalRules::dropDead`、`published` 和 `removableLocally`，同目录 `local-rules.hpp` 的 `localOperands`。消费处为 `lib/transform/grhsim-emit/shape.cpp` 的 `buildShape` 内 `lowerWrites`。
+- **是否固定与归属** 删除无可观察结果的求值。
+- **状态**　已实现。
+
 
 ## Pass 清单
 

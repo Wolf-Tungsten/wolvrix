@@ -1,9 +1,9 @@
-#ifndef WOLVRIX_TRANSFORM_GRHSIM_EMIT_LOCAL_HPP
-#define WOLVRIX_TRANSFORM_GRHSIM_EMIT_LOCAL_HPP
+#ifndef WOLVRIX_TRANSFORM_GRHSIM_PARTITION_LOCAL_HPP
+#define WOLVRIX_TRANSFORM_GRHSIM_PARTITION_LOCAL_HPP
 
 #include "transform/grhsim-partition/partition.hpp"
 
-namespace wolvrix::lib::transform::emit {
+namespace wolvrix::lib::transform::partition {
 
 struct LocalOptions {
     bool widths = true;
@@ -60,7 +60,7 @@ struct LocalMember {
 struct LocalCache {
     core::ValueId value;
     std::size_t member = 0;
-    std::size_t guard = partition::noNode;
+    std::size_t guard = noNode;
     std::vector<core::OperationId> consumers;
 
     bool operator==(const LocalCache&) const = default;
@@ -85,9 +85,6 @@ struct GuardedWrites {
 
     bool operator==(const GuardedWrites&) const = default;
 };
-
-GuardedWrites planGuardedWrites(const core::Graph& graph, const partition::Node& node,
-                               const LocalValues& persistent);
 
 struct LocalNode {
     std::vector<LocalMember> members;
@@ -146,11 +143,9 @@ struct LocalPlan {
     std::array<LocalStats, 3> byKind;
 };
 
-LocalPlan buildLocalPlan(const core::Graph& graph, const partition::Schedule& schedule,
+LocalPlan buildLocalPlan(const core::Graph& graph, const Schedule& schedule,
                          const LocalOptions& options, std::size_t threads);
-std::vector<std::string> verifyLocalPlan(const core::Graph& graph, const partition::Schedule& schedule,
-                                        const LocalPlan& plan, std::size_t threads);
 
-} // namespace wolvrix::lib::transform::emit
+} // namespace wolvrix::lib::transform::partition
 
 #endif

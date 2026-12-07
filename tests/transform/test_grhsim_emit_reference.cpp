@@ -3,7 +3,7 @@
 #include "core/store.hpp"
 #include "dialect/grh/builders.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
-#include "transform/grhsim-emit/local.hpp"
+#include "transform/grhsim-partition/local.hpp"
 #include "transform/grhsim-emit/emit.hpp"
 #include "transform/grhsim-guide/static-activity.hpp"
 
@@ -1721,8 +1721,8 @@ void writeRoundActivity(std::ostream& out, std::string_view policy, std::size_t 
 }
 
 void checkLocalRewrites(const Graph& graph, const partition::Schedule& schedule) {
-    auto optimized = emit::buildLocalPlan(graph, schedule, {}, 4);
-    const auto serial = emit::buildLocalPlan(graph, schedule, {}, 1);
+    auto optimized = partition::buildLocalPlan(graph, schedule, {}, 4);
+    const auto serial = partition::buildLocalPlan(graph, schedule, {}, 1);
     require(optimized.nodes == serial.nodes && optimized.stats == serial.stats,
             "Thread count changed the local rewrite plan");
     const auto& stats = optimized.stats;
@@ -1735,23 +1735,23 @@ void checkLocalRewrites(const Graph& graph, const partition::Schedule& schedule)
     require(emit::verifyLocalPlan(graph, schedule, optimized, 4).empty(), "Valid local rewrite plan rejected");
     const auto selector = graph.findValue("select_value_value");
     require(std::ranges::any_of(optimized.nodes, [&](const auto& node) {
-        return std::ranges::count(node.loads, selector, &emit::LocalCache::value) == 1;
+        return std::ranges::count(node.loads, selector, &partition::LocalCache::value) == 1;
     }), "Local fixture did not share its published selector load");
 
-    using Counter = std::size_t emit::LocalStats::*;
-    const auto checkDisabled = [&](bool emit::LocalOptions::*option, std::initializer_list<Counter> counters) {
-        emit::LocalOptions options;
+    using Counter = std::size_t partition::LocalStats::*;
+    const auto checkDisabled = [&](bool partition::LocalOptions::*option, std::initializer_list<Counter> counters) {
+        partition::LocalOptions options;
         options.*option = false;
-        const auto plan = emit::buildLocalPlan(graph, schedule, options, 4);
+        const auto plan = partition::buildLocalPlan(graph, schedule, options, 4);
         for (const auto counter : counters)
             require(plan.stats.*counter == 0, "Disabled local rewrite was still applied");
     };
-    checkDisabled(&emit::LocalOptions::widths, {&emit::LocalStats::maskElisions});
-    checkDisabled(&emit::LocalOptions::cse, {&emit::LocalStats::cse, &emit::LocalStats::copy});
-    checkDisabled(&emit::LocalOptions::dead, {&emit::LocalStats::dead});
-    checkDisabled(&emit::LocalOptions::loads, {&emit::LocalStats::loadElisions});
-    checkDisabled(&emit::LocalOptions::selects, {&emit::LocalStats::conditionElisions,
-                                                &emit::LocalStats::selectChains, &emit::LocalStats::selectLogic});
+    checkDisabled(&partition::LocalOptions::widths, {&partition::LocalStats::maskElisions});
+    checkDisabled(&partition::LocalOptions::cse, {&partition::LocalStats::cse, &partition::LocalStats::copy});
+    checkDisabled(&partition::LocalOptions::dead, {&partition::LocalStats::dead});
+    checkDisabled(&partition::LocalOptions::loads, {&partition::LocalStats::loadElisions});
+    checkDisabled(&partition::LocalOptions::selects, {&partition::LocalStats::conditionElisions,
+                                                &partition::LocalStats::selectChains, &partition::LocalStats::selectLogic});
 
     const auto packed = graph.findOperation("packed");
     for (partition::NodeId id = 0; id < schedule.nodes.size(); ++id) {
@@ -1767,12 +1767,12 @@ void checkLocalRewrites(const Graph& graph, const partition::Schedule& schedule)
 }
 
 void checkLocalCoverage(const Design& design, const Graph& graph, const partition::Schedule& schedule) {
-    const auto plan = emit::buildLocalPlan(graph, schedule, {}, 4);
+    const auto plan = partition::buildLocalPlan(graph, schedule, {}, 4);
     require(emit::verifyLocalPlan(graph, schedule, plan, 4).empty(), "Valid local coverage plan rejected");
-    const auto serial = emit::buildLocalPlan(graph, schedule, {}, 1);
+    const auto serial = partition::buildLocalPlan(graph, schedule, {}, 1);
     require(plan.nodes == serial.nodes && plan.byKind == serial.byKind,
             "Thread count changed the extended local rewrite plan");
-    const auto stats = [&](partition::NodeKind kind) -> const emit::LocalStats& {
+    const auto stats = [&](partition::NodeKind kind) -> const partition::LocalStats& {
         return plan.byKind.at(static_cast<std::size_t>(kind));
     };
     const auto& comb = stats(partition::NodeKind::Combinational);
@@ -1813,9 +1813,9 @@ void checkLocalCoverage(const Design& design, const Graph& graph, const partitio
             savedRead->code.find_first_not_of(" \r\n\t") != std::string::npos,
             "The second write must use the state captured before the first write in emitted order");
 
-    emit::LocalOptions off;
+    partition::LocalOptions off;
     off.knownBits = off.wideSlices = off.aggregates = off.effectNodes = false;
-    const auto disabled = emit::buildLocalPlan(graph, schedule, off, 4);
+    const auto disabled = partition::buildLocalPlan(graph, schedule, off, 4);
     require(disabled.stats.knownConstants == 0 && disabled.stats.knownMasks == 0 &&
             disabled.stats.knownIdentities == 0 && disabled.stats.knownSelects == 0 &&
             disabled.stats.wideSlices == 0 && disabled.stats.aggregateReads == 0 && disabled.stats.aggregateWrites == 0,
@@ -1881,7 +1881,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
     const bool signedIndexRead = name == "signed-index-read";
     const bool innerArrayBounds = name == "inner-array-bounds";
     if (partialFlatArrayRead) {
-        const auto plan = emit::buildLocalPlan(graph, schedule, {}, 4);
+        const auto plan = partition::buildLocalPlan(graph, schedule, {}, 4);
         require(plan.stats.rowReadsElided == 1 && plan.stats.projectedReads == 1,
                 "Cross-lane slice did not project its private flat array read");
     }

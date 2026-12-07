@@ -569,7 +569,7 @@ public:
              std::span<const std::size_t> aggregatedWords = {},
              const PublicationRows* valuePublications = nullptr,
              const PublicationRows* statePublications = nullptr,
-             const LocalNode* localPlan = nullptr,
+             const partition::LocalNode* localPlan = nullptr,
              const ValueNames* loads = nullptr, const ValueNames* conditions = nullptr)
         : graph_(graph), phase_(phase), primary_(primary), compute_(compute),
           states_(states), boundaries_(boundaries), activity_(activity), node_(node),
@@ -693,12 +693,12 @@ public:
                guarded(difference(), store() + activity_.valueChanged(boundary->second)) + "}\n";
     }
 
-    Statement make(OperationId operation, bool nba = false, const LocalMember* local = nullptr) const;
+    Statement make(OperationId operation, bool nba = false, const partition::LocalMember* local = nullptr) const;
     bool arrayWrite(OperationId operation) const;
     std::vector<Statement> arrayWrites(std::span<const OperationId> operations,
                                        bool nba, std::size_t maxFunctionOps,
                                        bool sharedEnable = false,
-                                       std::span<const LocalMember> rewrites = {}) const;
+                                       std::span<const partition::LocalMember> rewrites = {}) const;
     std::optional<Assembly> assembly(OperationId operation, std::string_view accumulator) const;
     std::string systemTask(OperationId operation, const Lowering& output) const;
     std::pair<std::string, std::string> dpi(OperationId operation) const;
@@ -732,11 +732,11 @@ private:
         const auto found = outputPublications_->find(id);
         return found == outputPublications_->end() ? nullptr : &found->second;
     }
-    std::string pure(OperationId operation, ValueId result, const LocalMember* local) const;
+    std::string pure(OperationId operation, ValueId result, const partition::LocalMember* local) const;
     std::string arrayRead(ValueId result, const LogicalType& type, const Address& access,
                           std::string_view array, int32_t expressionWidth) const;
     std::string projectedRead(OperationId op, ValueId result, const LogicalType& type,
-                              const LocalExpression& expression, int32_t expressionWidth) const;
+                              const partition::LocalExpression& expression, int32_t expressionWidth) const;
     std::string write(OperationId operation, bool nba,
                       std::span<const std::string> operands = {}, std::string_view preparation = {},
                       bool sharedEnable = false, bool direct = false) const;
@@ -772,7 +772,7 @@ private:
     std::span<const std::size_t> aggregatedWords_;
     const PublicationRows* valuePublications_;
     const PublicationRows* statePublications_;
-    const LocalNode* localPlan_;
+    const partition::LocalNode* localPlan_;
     const ValueNames* loads_;
     const ValueNames* conditions_;
     ReadShapeStats* readStats_ = nullptr;
@@ -806,7 +806,7 @@ std::string Lowering::arrayRead(ValueId result, const LogicalType& type, const A
 }
 
 std::string Lowering::projectedRead(OperationId op, ValueId result, const LogicalType& type,
-                                    const LocalExpression& expression, int32_t expressionWidth) const {
+                                    const partition::LocalExpression& expression, int32_t expressionWidth) const {
     const auto read = expression.rowRead;
     const auto& source = expression.state ? states_.at(expression.state).type
         : graph_.valueLogicalType(expression.array);
@@ -829,7 +829,7 @@ std::string Lowering::projectedRead(OperationId op, ValueId result, const Logica
     return publish(result, readOrZero(access, std::move(bits), type), expressionWidth);
 }
 
-std::string Lowering::pure(OperationId op, ValueId result, const LocalMember* local) const {
+std::string Lowering::pure(OperationId op, ValueId result, const partition::LocalMember* local) const {
     const auto kind = graph_.opKind(op);
     const auto args = graph_.opOperands(op);
     const auto type = storageType(graph_, result, elements_);
@@ -1007,14 +1007,14 @@ std::string Lowering::pure(OperationId op, ValueId result, const LocalMember* lo
         const auto test = predicate(args[0]);
         const auto onTrue = [&] { return local && local->selectTrue ? value(local->selectTrue) : operand(1); };
         const auto onFalse = [&] { return local && local->selectFalse ? value(local->selectFalse) : operand(2); };
-        switch (local ? local->select : LocalSelect::None) {
-        case LocalSelect::And: return publishResult("(" + test + " & " + onTrue() + ")");
-        case LocalSelect::Or: return publishResult("(" + test + " | " + onTrue() + ")");
-        case LocalSelect::AndNot: return publishResult("(!" + test + " & " + onTrue() + ")");
-        case LocalSelect::OrNot: return publishResult("(!" + test + " | " + onTrue() + ")");
-        case LocalSelect::Condition: return publishResult(test);
-        case LocalSelect::NotCondition: return publishResult("!" + test);
-        case LocalSelect::None: return publishResult("(" + test + " ? " + onTrue() + " : " + onFalse() + ")");
+        switch (local ? local->select : partition::LocalSelect::None) {
+        case partition::LocalSelect::And: return publishResult("(" + test + " & " + onTrue() + ")");
+        case partition::LocalSelect::Or: return publishResult("(" + test + " | " + onTrue() + ")");
+        case partition::LocalSelect::AndNot: return publishResult("(!" + test + " & " + onTrue() + ")");
+        case partition::LocalSelect::OrNot: return publishResult("(!" + test + " | " + onTrue() + ")");
+        case partition::LocalSelect::Condition: return publishResult(test);
+        case partition::LocalSelect::NotCondition: return publishResult("!" + test);
+        case partition::LocalSelect::None: return publishResult("(" + test + " ? " + onTrue() + " : " + onFalse() + ")");
         }
         throw std::invalid_argument("Invalid stage-three local selection");
     }
@@ -1538,7 +1538,7 @@ bool Lowering::arrayWrite(OperationId op) const {
 std::vector<Statement> Lowering::arrayWrites(std::span<const OperationId> operations,
                                              bool nba, std::size_t maxFunctionOps,
                                              bool sharedEnable,
-                                             std::span<const LocalMember> rewrites) const {
+                                             std::span<const partition::LocalMember> rewrites) const {
     struct Row {
         std::vector<std::string> names;
         std::vector<std::size_t> indices;
@@ -1896,7 +1896,7 @@ std::pair<std::string, std::string> Lowering::dpi(OperationId op) const {
     return {std::move(declaration), guarded(guard, body)};
 }
 
-Statement Lowering::make(OperationId op, bool nba, const LocalMember* local) const {
+Statement Lowering::make(OperationId op, bool nba, const partition::LocalMember* local) const {
     try {
         const auto kind = graph_.opKind(op);
         if (partition::isWrite(kind)) return {op, write(op, nba, {}, {}, false, local && local->directArrayWrite)};
@@ -2032,7 +2032,7 @@ void addConeFields(Storage& storage, const Graph& graph, std::span<const Operati
 ValueNames localValues(const Graph& graph, std::span<const OperationId> operations,
                        const ValueNames& persistent, std::string_view prefix,
                        std::vector<Statement>& statements, const ElementWidths& elements,
-                       const ValueSet& deferred = {}, const LocalNode* local = nullptr,
+                       const ValueSet& deferred = {}, const partition::LocalNode* local = nullptr,
                        std::size_t* removedDeclarations = nullptr)
 {
     ValueNames names;
@@ -2224,7 +2224,7 @@ private:
 
 ValueNames segmentValues(const Graph& graph, std::span<const OperationId> operations,
                          const ValueNames& persistent, const ElementWidths& elements,
-                         const GuardedWrites& guards, const LocalNode* local, SegmentLocals& slots)
+                         const partition::GuardedWrites& guards, const partition::LocalNode* local, SegmentLocals& slots)
 {
     ValueSet privateWrites;
     for (const auto& [write, producers] : guards.producers)
@@ -2251,9 +2251,9 @@ std::optional<int64_t> writeGroupId(const Graph& graph, OperationId op) {
 
 } // namespace
 
-GuardedWrites planGuardedWrites(const Graph& graph, const partition::Node& node,
-                               const LocalValues& persistent) {
-    GuardedWrites plan;
+partition::GuardedWrites planGuardedWrites(const Graph& graph, const partition::Node& node,
+                               const partition::LocalValues& persistent) {
+    partition::GuardedWrites plan;
     if (node.kind != partition::NodeKind::Write) return plan;
     OperationPositions positions;
     positions.reserve(node.members.size());
@@ -2379,7 +2379,7 @@ bool addAssembly(OperationShape& result, const Graph& graph, const Lowering& low
 
 OperationShape makeOperation(const Design& design, const Graph& graph, const Lowering& lowering,
                              const Lowering& output, OperationId op, Phase phase, bool nba = false,
-                             const LocalMember* local = nullptr) {
+                             const partition::LocalMember* local = nullptr) {
     OperationShape result;
     const auto kind = graph.opKind(op);
     const std::string prefix = phase == Phase::Compute ? "f54_c" : phase == Phase::Event ? "f54_e" : "f54_o";
@@ -2517,7 +2517,7 @@ std::string gate(const Graph& graph, const Lowering& event, const partition::Gat
 
 Shape buildShape(const Design& design, const Graph& graph, const partition::Schedule& schedule,
                  std::size_t threads, std::size_t maxFunctionOps, bool dynamicCounts,
-                 const LocalPlan* localPlan, bool preciseRoundContinuation,
+                 const partition::LocalPlan* localPlan, bool preciseRoundContinuation,
                  bool activityWordRegisters, bool elidePerfCounters, bool segmentLargeSupernodes) {
     if (maxFunctionOps == 0) throw std::invalid_argument("F54 function operation limit must be positive");
     Shape shape;
@@ -2720,12 +2720,12 @@ Shape buildShape(const Design& design, const Graph& graph, const partition::Sche
     lowerDeferredOutputs(shape, graph, output, publications, dirtyOutputs);
     const Lowering nba(graph, Phase::Compute, computeNames, computeNames, states, boundaries, shape.activity,
                        partition::noNode, false, nullptr, &elements);
-    LocalValues persistentValues;
+    partition::LocalValues persistentValues;
     for (const auto& [value, name] : computeNames)
         persistentValues.emplace(value);
 
     const auto lower = [&](const Lowering& scope, OperationId op, Phase phase, bool peeled = false,
-                           const LocalMember* local = nullptr) {
+                           const partition::LocalMember* local = nullptr) {
         try {
             return makeOperation(design, graph, scope, output, op, phase, peeled, local);
         } catch (const std::exception& error) {
@@ -2734,11 +2734,11 @@ Shape buildShape(const Design& design, const Graph& graph, const partition::Sche
         }
     };
     const auto lowerWrites = [&](const Lowering& scope, std::span<const OperationId> operations,
-                                 ShapeBatch& batch, bool peeled, const GuardedWrites& guards,
-                                 const LocalNode* local = nullptr, ValueNames* loads = nullptr,
+                                 ShapeBatch& batch, bool peeled, const partition::GuardedWrites& guards,
+                                 const partition::LocalNode* local = nullptr, ValueNames* loads = nullptr,
                                  ValueNames* conditions = nullptr, std::size_t* omitted = nullptr,
                                  SegmentLocals* slots = nullptr, std::vector<std::size_t>* ends = nullptr) {
-        const auto emitCache = [&](const Lowering& reader, const LocalCache& cache, bool predicate,
+        const auto emitCache = [&](const Lowering& reader, const partition::LocalCache& cache, bool predicate,
                                    ValueNames& names) {
             auto name = std::string(predicate ? "f54_condition_" : "f54_load_") + number(cache.value.index);
             const auto expression = predicate ? condition(reader.value(cache.value)) : reader.storage(cache.value);
@@ -2757,14 +2757,14 @@ Shape buildShape(const Design& design, const Graph& graph, const partition::Sche
             names.insert_or_assign(cache.value, std::move(name));
             return code;
         };
-        const auto outerCache = [&](const LocalCache& cache, bool predicate, ValueNames& names) {
+        const auto outerCache = [&](const partition::LocalCache& cache, bool predicate, ValueNames& names) {
             Statement statement{{}, emitCache(scope, cache, predicate, names)};
             statement.provenanceOperations = cache.consumers;
             batch.statements.push_back(std::move(statement));
         };
-        std::unordered_multimap<std::size_t, const LocalCache*> guardedLoads, guardedConditions;
-        std::vector<const LocalCache*> outerLoads, outerConditions;
-        const auto rewrites = local ? std::span<const LocalMember>(local->members) : std::span<const LocalMember>{};
+        std::unordered_multimap<std::size_t, const partition::LocalCache*> guardedLoads, guardedConditions;
+        std::vector<const partition::LocalCache*> outerLoads, outerConditions;
+        const auto rewrites = local ? std::span<const partition::LocalMember>(local->members) : std::span<const partition::LocalMember>{};
         const auto direct = [&](std::size_t index) {
             return local && rewrites[index].directArrayWrite;
         };
@@ -2772,7 +2772,7 @@ Shape buildShape(const Design& design, const Graph& graph, const partition::Sche
             return local ? rewrites.subspan(begin, count) : rewrites;
         };
         if (local) {
-            const auto split = [](const std::vector<LocalCache>& caches, auto& outer, auto& inner) {
+            const auto split = [](const std::vector<partition::LocalCache>& caches, auto& outer, auto& inner) {
                 for (const auto& cache : caches) {
                     if (cache.guard == partition::noNode) outer.push_back(&cache);
                     else inner.emplace(cache.member, &cache);
@@ -3035,7 +3035,7 @@ Shape buildShape(const Design& design, const Graph& graph, const partition::Sche
             }
             const auto aggregated = std::span(words).first(wordCount <= inlineActivityWords ? wordCount : 0);
             const auto* rewrite = localPlan ? &localPlan->nodes.at(slot) : nullptr;
-            const auto fallback = rewrite && rewrite->guards ? GuardedWrites{}
+            const auto fallback = rewrite && rewrite->guards ? partition::GuardedWrites{}
                                                              : planGuardedWrites(graph, node, persistentValues);
             const auto& guards = rewrite && rewrite->guards ? *rewrite->guards : fallback;
             const bool splitNode = segmentLargeSupernodes && node.members.size() > maxFunctionOps;

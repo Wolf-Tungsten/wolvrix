@@ -1,9 +1,9 @@
-#ifndef WOLVRIX_TRANSFORM_GRHSIM_EMIT_LOCAL_BITS_HPP
-#define WOLVRIX_TRANSFORM_GRHSIM_EMIT_LOCAL_BITS_HPP
+#ifndef WOLVRIX_TRANSFORM_GRHSIM_SIMPLIFY_LOCAL_BITS_HPP
+#define WOLVRIX_TRANSFORM_GRHSIM_SIMPLIFY_LOCAL_BITS_HPP
 
 #include "slang/numeric/SVInt.h"
 
-namespace wolvrix::lib::transform::emit {
+namespace wolvrix::lib::transform::simplify {
 
 struct KnownBits {
     slang::SVInt zero;
@@ -76,6 +76,6 @@ inline KnownBits localBitwise(core::OperationKind kind, const KnownBits& a, cons
     return {std::move(equal), std::move(different)};
 }
 
-} // namespace wolvrix::lib::transform::emit
+} // namespace wolvrix::lib::transform::simplify
 
 #endif

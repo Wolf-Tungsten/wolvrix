@@ -94,7 +94,7 @@ namespace wolvrix::lib::transform
             "grhsim-partition-order",
             "grhsim-partition-verify",
             "grhsim-partition-stats",
-            "grhsim-emit-local",
+            "grhsim-partition-local",
             "grhsim-emit-shape",
             "grhsim-emit-verify",
             "grhsim-emit-stats",

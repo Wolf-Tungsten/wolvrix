@@ -5,7 +5,6 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
-#include "transform/grhsim-guide/static-activity.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <algorithm>
@@ -268,10 +267,6 @@ std::vector<NodeId> peelWriters(Graph& graph, Schedule& schedule, Owners& owners
             value = graph.createTemporaryValue(graph.valueLogicalType(use.value));
             graph.addOperand(operation, use.value);
             graph.addResult(operation, value);
-            guide::setActivity(graph, operation, 0.0);
-            const auto rate = guide::activity(graph, use.value);
-            if (rate != guide::activity(graph, value))
-                guide::setActivity(graph, value, rate);
             schedule.cones.operations.emplace(operation, Cone::Compute);
             schedule.units.push_back(operation);
             owners.set(operation, schedule.nodes.size());

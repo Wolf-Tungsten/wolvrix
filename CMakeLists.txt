@@ -166,7 +166,6 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-simplify/verify.cpp
     lib/transform/grhsim-guide/model.cpp
     lib/transform/grhsim-guide/passes.cpp
-    lib/transform/grhsim-guide/static-activity.cpp
     lib/transform/grhsim-partition/checkpoint.cpp
     lib/transform/grhsim-partition/cones.cpp
     lib/transform/grhsim-partition/decode.cpp

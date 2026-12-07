@@ -62,6 +62,39 @@ void checkRejected(const std::filesystem::path &path, const std::string &text) {
     require(actualError == expectedError, "file/text diagnostics differ: " + actualError + " / " + expectedError);
 }
 
+void checkLegacyStaticActivity(const std::filesystem::path &path) {
+    core::Design design;
+    auto &graph = design.createGraph("top");
+    auto &body = design.createGraph("body");
+    design.markAsTop("top");
+    const auto input = body.createValue(body.internSymbol("input"), 1, false);
+    const auto result = body.createValue(body.internSymbol("array"), 2, false, core::ValueType::Logic,
+                                         std::vector<int64_t>{2});
+    body.bindInputPort("input", input);
+    body.bindOutputPort("array", result);
+    const auto op = body.createOperation(dialect::grh::op::arrayCreate, body.internSymbol("assemble"));
+    body.addOperand(op, input);
+    body.addOperand(op, input);
+    body.addResult(op, result);
+    body.setAttr(op, "f54.source", std::string("legacy-source"));
+    body.setAttr(op, "grhsim.activity", 0.75);
+    body.setMetadata("f54.value-sources", std::vector<std::string>{"array", "legacy-source"});
+    body.setMetadata("f54.activity-default.extra", 0.5);
+    const auto expected = stored(design);
+
+    graph.setMetadata("f54.activity-default", 1.0);
+    body.setMetadata("f54.activity-default", 1.0);
+    body.setMetadata("f54.value-activities", std::vector<std::string>{"array", "0.25"});
+    body.setAttr(op, "f54.activity", 0.25);
+    const auto legacy = stored(design);
+    require(legacy != expected, "fixture did not serialize legacy activity attributes");
+    writeFile(path, legacy);
+
+    core::LoadJson loader;
+    require(stored(loader.load(legacy)) == expected, "text load changed the checkpoint beyond legacy activity");
+    require(stored(loader.loadFile(path)) == expected, "file load changed the checkpoint beyond legacy activity");
+}
+
 ::wolvrix::lib::core::Design fixture() {
     ::wolvrix::lib::core::Design design;
     auto &graph = design.createGraph("top");
@@ -136,6 +169,7 @@ int main() {
                                 ::wolvrix::lib::core::JsonPrintMode::Pretty}) {
             checkBoth(directory / ("mode-" + std::to_string(index++) + ".json"), stored(design, mode));
         }
+        checkLegacyStaticActivity(directory / "legacy-static-activity.json");
 
         const std::string reordered = R"json({
           "tops":["g"], "aliases":{"alias":"g"}, "declaredSymbols":["design"],

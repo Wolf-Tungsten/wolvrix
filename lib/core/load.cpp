@@ -1220,8 +1220,17 @@ namespace wolvrix::lib::core
             if (const auto tree = graphObj.find("semanticTree"); tree != graphObj.end())
                 parseSemanticTree(graph, tree->second);
             if (const auto metadata = graphObj.find("metadata"); metadata != graphObj.end())
-                for (const auto& [key, entry] : metadata->second.asObject("graph.metadata"))
+            {
+                for (const auto &[key, entry] : metadata->second.asObject("graph.metadata"))
+                {
+                    // Retired static-activity annotations can occur in old staged checkpoints.
+                    if (key == "f54.activity-default" || key == "f54.value-activities")
+                    {
+                        continue;
+                    }
                     graph.setMetadata(key, parseAttributeValue(entry));
+                }
+            }
             ++totalGraphs;
             if (timingEnabled)
             {
@@ -1934,6 +1943,10 @@ namespace wolvrix::lib::core
                         graph.reserveOpAttrCapacity(opId, attrsObj.size());
                         for (const auto &[attrName, attrValue] : attrsObj)
                         {
+                            if (attrName == "f54.activity")
+                            {
+                                continue;
+                            }
                             graph.setAttr(opId, attrName, parseAttributeValue(attrValue));
                             ++opsAttrCount;
                         }

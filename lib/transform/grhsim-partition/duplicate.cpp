@@ -3,7 +3,6 @@
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/ops.hpp"
-#include "transform/grhsim-guide/static-activity.hpp"
 #include "transform/grhsim-partition/agenda.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
@@ -30,7 +29,7 @@ struct Candidate {
     std::vector<Destination> destinations;
     std::size_t users = 0;
     std::size_t publishedValues = 0;
-    double cost = 0;
+    std::size_t members = 0;
     double score = 0;
     bool phaseVisible = false;
 };
@@ -79,7 +78,7 @@ bool canReceive(const Graph& graph, const Node& node)
 }
 
 struct Gain {
-    double work;
+    long double work;
     double benefit;
     double cost;
 };
@@ -101,7 +100,7 @@ constexpr AgendaStep<DuplicateStep> duplicateAgenda[] = {
 Gain estimate(const DuplicateOptions& options, const Candidate& candidate,
               const Schedule& schedule, bool remove)
 {
-    const auto members = schedule.nodes[candidate.producer].members.size();
+    const auto members = candidate.members;
     const auto net = candidate.destinations.size() - static_cast<std::size_t>(remove);
     double benefit = 0;
     double cost = static_cast<double>(members) * net;
@@ -113,7 +112,7 @@ Gain estimate(const DuplicateOptions& options, const Candidate& candidate,
     if (remove)
         benefit += static_cast<double>(options.fixedCost) +
                    static_cast<double>(options.boundaryCost) * candidate.publishedValues;
-    return {candidate.cost * net, benefit, cost};
+    return {static_cast<long double>(members) * net, benefit, cost};
 }
 
 double duplicateScore(const Gain& gain)
@@ -235,11 +234,10 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
         }
     }
 
-    const long double budget = static_cast<long double>(options.epsilon) *
-                               guide::sumOperationActivity(graph, threads);
     auto& metrics = *schedule.duplicateMetrics;
     const auto capacity = schedule.capacityLimit();
     const auto operations = graph.operations();
+    const long double budget = static_cast<long double>(options.epsilon) * operations.size();
     const auto maxIndex = operations.empty() ? 0 :
         std::ranges::max(operations, {}, &OperationId::index).index;
     std::vector<NodeId> owners(static_cast<std::size_t>(maxIndex) + 1, noNode);
@@ -269,10 +267,10 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
             return;
         auto& candidate = candidates[producer];
         candidate.producer = producer;
+        candidate.members = size;
         WakeSources incoming{};
         std::vector<std::pair<NodeId, uint32_t>> users;
         for (const auto member : source.members) {
-            candidate.cost += guide::activity(graph, member) * guide::unitCost;
             for (const auto value : graph.opOperands(member))
                 if (ownerOf(graph, owners, value) != producer)
                     addSource(incoming, value.index, false);

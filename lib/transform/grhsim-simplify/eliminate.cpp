@@ -1,7 +1,5 @@
 #include "transform/grhsim-simplify/simplify.hpp"
 
-#include "transform/grhsim-guide/static-activity.hpp"
-
 #include "../constant_index.hpp"
 #include "../logic_eval.hpp"
 #include "../scalar-logic.hpp"
@@ -26,7 +24,7 @@ namespace sim = dialect::grhsim;
 bool hasValueMetadata(const Graph& graph)
 {
     return std::ranges::any_of(graph.metadata(), [](const auto& entry) {
-        return entry.key == valueSourcesMetadata || entry.key == guide::valueActivitiesMetadata;
+        return entry.key == valueSourcesMetadata;
     });
 }
 
@@ -156,10 +154,8 @@ bool commitAliases(Graph& graph, Aliases& aliases)
         if (!graph.eraseOpUnchecked(operation) || !graph.eraseValue(result))
             throw std::runtime_error("Cannot erase a redundant operation and its result");
     }
-    if (hasMetadata) {
+    if (hasMetadata)
         pruneValueMetadata(graph, valueSourcesMetadata, removed);
-        pruneValueMetadata(graph, guide::valueActivitiesMetadata, removed);
-    }
     return true;
 }
 
@@ -200,10 +196,8 @@ bool removeNamedCopies(Graph& graph, const std::vector<uint8_t>& protectedValue,
         if (!graph.eraseValue(source)) throw std::runtime_error("Cannot remove a forwarded temporary");
         changed = true;
     }
-    if (!removed.empty()) {
+    if (!removed.empty())
         pruneValueMetadata(graph, valueSourcesMetadata, removed);
-        pruneValueMetadata(graph, guide::valueActivitiesMetadata, removed);
-    }
     return changed;
 }
 
@@ -424,8 +418,8 @@ bool foldConstants(Graph& graph, std::size_t threads)
         auto text = bits.toString(base, true, bits.getBitWidth());
         std::vector<std::string> attrs;
         for (const auto attr : graph.opAttrRange(operation))
-            if (attr.key() != sourceAttr && attr.key() != guide::activityAttr &&
-                !core::detail::isFirrtlProvenanceKey(attr.key())) attrs.emplace_back(attr.key());
+            if (attr.key() != sourceAttr && !core::detail::isFirrtlProvenanceKey(attr.key()))
+                attrs.emplace_back(attr.key());
         for (const auto& attr : attrs) graph.eraseAttr(operation, attr);
         graph.replaceOperands(operation, {});
         graph.setOpKind(operation, op::constant);
@@ -465,7 +459,7 @@ std::size_t hashAttribute(AttrValueView value)
 
 bool semanticAttribute(std::string_view key)
 {
-    return key != sourceAttr && key != guide::activityAttr && !core::detail::isFirrtlProvenanceKey(key);
+    return key != sourceAttr && !core::detail::isFirrtlProvenanceKey(key);
 }
 
 std::size_t expressionHash(const Graph& graph, OperationId operation, const Aliases& aliases)
@@ -782,7 +776,6 @@ int64_t rewriteArrayMuxes(Graph& graph, const Levels& levels,
             graph.replaceOperands(selector, args);
             graph.addResult(selector, index);
             core::detail::mergeFirrtlProvenance(graph, selector, member.operation);
-            guide::setActivity(graph, selector, guide::activity(graph, member.operation));
             selected.push_back(index);
         }
         plan.indexes[axis] = selected.back();
@@ -800,10 +793,8 @@ int64_t rewriteArrayMuxes(Graph& graph, const Levels& levels,
         }
         ++matches;
     }
-    if (hasMetadata && !removedValues.empty()) {
+    if (hasMetadata && !removedValues.empty())
         pruneValueMetadata(graph, valueSourcesMetadata, removedValues);
-        pruneValueMetadata(graph, guide::valueActivitiesMetadata, removedValues);
-    }
     return matches;
 }
 
@@ -981,13 +972,12 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
             throw std::runtime_error("Cannot erase a redundant assembly operation");
     };
     auto addOp = [&](OperationKind kind, const LogicalType& type,
-                     std::span<const ValueId> operands, double rate, OperationId source) {
+                     std::span<const ValueId> operands, OperationId source) {
         const auto operation = graph.createTemporaryOperation(kind);
         const auto result = graph.createTemporaryValue(type);
         graph.replaceOperands(operation, operands);
         graph.addResult(operation, result);
         core::detail::mergeFirrtlProvenance(graph, operation, source);
-        guide::setActivity(graph, operation, rate);
         return result;
     };
     for (const auto& shard : plans) for (const auto& [operation, rewrite] : shard) {
@@ -1071,11 +1061,10 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
             core::detail::mergeFirrtlProvenance(graph, operation, mux);
             if (removesYes) core::detail::mergeFirrtlProvenance(graph, operation, yes);
             if (removesNo) core::detail::mergeFirrtlProvenance(graph, operation, no);
-            const auto rate = guide::activity(graph, operation);
             std::array args{inputs[0], pieces[0].value, pieces[1].value};
             for (std::size_t arm = 0; arm < pieces.size(); ++arm) {
                 if (direct(pieces[arm])) continue;
-                args[arm + 1] = addOp(op::sliceStatic, type, std::span(&pieces[arm].value, 1), rate, operation);
+                args[arm + 1] = addOp(op::sliceStatic, type, std::span(&pieces[arm].value, 1), operation);
                 setExtraction(graph, graph.valueDef(args[arm + 1]), pieces[arm]);
             }
             graph.eraseAttr(operation, "sliceStart");
@@ -1131,16 +1120,15 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
                 graph.replaceOperands(operation, pairs.front());
             } else {
                 const auto reduce = equality ? op::bitAnd : op::bitOr;
-                const auto rate = guide::activity(graph, operation);
-                auto merged = addOp(kind, type, pairs.front(), rate, operation);
+                auto merged = addOp(kind, type, pairs.front(), operation);
                 for (std::size_t i = 1; i < pairs.size(); ++i) {
-                    const auto comparison = addOp(kind, type, pairs[i], rate, operation);
+                    const auto comparison = addOp(kind, type, pairs[i], operation);
                     const std::array args{merged, comparison};
                     if (i + 1 == pairs.size()) {
                         graph.replaceOperands(operation, args);
                         graph.setOpKind(operation, reduce);
                     } else {
-                        merged = addOp(reduce, type, args, rate, operation);
+                        merged = addOp(reduce, type, args, operation);
                     }
                 }
             }
@@ -1163,10 +1151,8 @@ bool rewriteAssemblies(Graph& graph, const std::vector<uint8_t>& protectedValue,
         erase(operation, value);
         note(AssemblyRewriteKind::DeadAssembly, 1);
     }
-    if (hasMetadata && !removedValues.empty()) {
+    if (hasMetadata && !removedValues.empty())
         pruneValueMetadata(graph, valueSourcesMetadata, removedValues);
-        pruneValueMetadata(graph, guide::valueActivitiesMetadata, removedValues);
-    }
     addRewriteCounts(graph, counts);
     return std::ranges::any_of(counts, [](const auto& count) { return count[0] != 0; });
 }
@@ -1335,10 +1321,8 @@ bool eliminateDeadCode(Graph& graph, std::size_t threads, bool requireDeadOperat
         if (hasMetadata) removed.insert(graph.valueDisplayName(value));
         if (!graph.eraseValue(value)) throw std::runtime_error("Cannot erase dead value");
     }
-    if (hasMetadata) {
+    if (hasMetadata)
         pruneValueMetadata(graph, valueSourcesMetadata, removed);
-        pruneValueMetadata(graph, guide::valueActivitiesMetadata, removed);
-    }
     return !deadOps.empty() || !deadValues.empty();
 }
 
@@ -1470,8 +1454,8 @@ bool compatibleMask(const Graph& graph, ValueId lhs, ValueId rhs)
 }
 
 ValueId addWriteExpression(Graph& graph, OperationKind kind, const LogicalType& type,
-                           std::initializer_list<ValueId> operands, double rate,
-                           OperationId source, OperationId additionalSource)
+                           std::initializer_list<ValueId> operands, OperationId source,
+                           OperationId additionalSource)
 {
     const auto operation = graph.createTemporaryOperation(kind);
     const auto result = graph.createTemporaryValue(type);
@@ -1479,7 +1463,6 @@ ValueId addWriteExpression(Graph& graph, OperationKind kind, const LogicalType& 
     graph.addResult(operation, result);
     core::detail::mergeFirrtlProvenance(graph, operation, source, true);
     core::detail::mergeFirrtlProvenance(graph, operation, additionalSource);
-    guide::setActivity(graph, operation, rate);
     return result;
 }
 
@@ -1567,14 +1550,13 @@ bool rewriteHolds(Graph& graph, std::size_t threads, std::span<Writer> writers,
         }
         if (!rewrite.data) continue;
         const auto mux = graph.valueDef(writer.data);
-        const auto rate = guide::activity(graph, mux);
         auto enable = rewrite.condition;
         if (rewrite.invert)
-            enable = addWriteExpression(graph, op::logicNot, graph.valueLogicalType(enable), {enable}, rate,
+            enable = addWriteExpression(graph, op::logicNot, graph.valueLogicalType(enable), {enable},
                                         writer.operation, mux);
         if (enable != writer.enable && !allOnes(literal(graph, writer.enable)))
             enable = addWriteExpression(graph, op::bitAnd, graph.valueLogicalType(enable),
-                                        {writer.enable, enable}, rate, writer.operation, mux);
+                                        {writer.enable, enable}, writer.operation, mux);
         core::detail::mergeFirrtlProvenance(graph, writer.operation, mux);
         graph.replaceOperand(writer.operation, writer.enableSlot, enable);
         graph.replaceOperand(writer.operation, writer.dataSlot, rewrite.data);
@@ -1597,10 +1579,8 @@ bool rewriteHolds(Graph& graph, std::size_t threads, std::span<Writer> writers,
         if (!graph.eraseOpUnchecked(mux) || !graph.eraseValue(result))
             throw std::runtime_error("Cannot erase a guarded write's unused mux");
     }
-    if (!removed.empty()) {
+    if (!removed.empty())
         pruneValueMetadata(graph, valueSourcesMetadata, removed);
-        pruneValueMetadata(graph, guide::valueActivitiesMetadata, removed);
-    }
     return changed;
 }
 
@@ -1712,15 +1692,14 @@ bool coalesceWriters(Graph& graph, std::size_t threads, std::span<const Writer> 
                 if (!combined) combined = existingEnableUnion(graph, enable, writer.enable);
                 // Each removed writer can introduce at most one operation.
                 if (distinct && !combined) break;
-                const auto rate = guide::activity(graph, writers[end - 1].operation);
                 if (distinct)
                     data = addWriteExpression(graph, op::mux, graph.valueLogicalType(data),
-                                              {writer.enable, writer.data, data}, rate,
+                                              {writer.enable, writer.data, data},
                                               writer.operation, writers[end - 1].operation);
                 if (exclusive && combined == always && always) ++stats.mutuallyExclusive;
                 enable = combined ? combined :
                     addWriteExpression(graph, op::bitOr, graph.valueLogicalType(enable),
-                                       {enable, writer.enable}, rate, writer.operation, writers[end - 1].operation);
+                                       {enable, writer.enable}, writer.operation, writers[end - 1].operation);
             }
             if (end > begin + 1) {
                 commit(begin, end, enable, data);

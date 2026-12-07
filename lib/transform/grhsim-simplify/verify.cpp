@@ -1,6 +1,5 @@
 #include "transform/grhsim-simplify/simplify.hpp"
 
-#include "transform/grhsim-guide/static-activity.hpp"
 #include "transform/grhsim-partition/decode.hpp"
 
 #include "core/attributes.hpp"
@@ -9,8 +8,6 @@
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 
-#include <charconv>
-#include <cmath>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -24,11 +21,6 @@ namespace sim = dialect::grhsim;
 
 using ValueSet = std::unordered_set<ValueId, ValueIdHash>;
 using OpIndex = std::unordered_map<OperationId, std::size_t, OperationIdHash>;
-
-bool validRate(double rate)
-{
-    return std::isfinite(rate) && rate >= 0.0 && rate <= 1.0;
-}
 
 bool preImportOperation(OperationKind kind)
 {
@@ -78,7 +70,7 @@ std::string verifyFire(const Graph& graph, OperationId operation)
     return {};
 }
 
-void verifyRows(const Graph& graph, std::string_view key, bool rates,
+void verifyRows(const Graph& graph, std::string_view key,
                 const std::unordered_set<std::string>& names, std::vector<std::string>& issues)
 {
     const auto metadata = graph.metadata(key);
@@ -93,14 +85,7 @@ void verifyRows(const Graph& graph, std::string_view key, bool rates,
     for (std::size_t i = 0; i < rows->size(); i += 2) {
         const auto& value = (*rows)[i];
         const auto& data = (*rows)[i + 1];
-        bool valid = names.contains(value) && !data.empty();
-        if (rates) {
-            double rate = 0;
-            const auto end = data.data() + data.size();
-            const auto result = std::from_chars(data.data(), end, rate);
-            valid = valid && result.ec == std::errc{} && result.ptr == end && validRate(rate);
-        }
-        if (!valid || !seen.emplace(value, rates ? std::string_view{} : std::string_view(data)).second)
+        if (!names.contains(value) || data.empty() || !seen.emplace(value, data).second)
             issues.push_back(value + ": invalid or repeated annotation in " + std::string(key));
     }
 }
@@ -120,9 +105,6 @@ std::vector<std::string> verifyGraph(const Graph& graph, std::size_t threads)
         issues.push_back("Stage one retains semantic bindings or boundaries");
     if (const auto problem = graph.validateUseLists(); !problem.empty())
         issues.push_back(problem);
-    const auto rate = graph.metadata(guide::activityMetadata);
-    if (!rate || !std::holds_alternative<double>(*rate) || !validRate(std::get<double>(*rate)))
-        issues.push_back("Invalid or missing default activity rate");
     const auto declarationProblems = graph.validateDeclaredSymbols();
     issues.insert(issues.end(), declarationProblems.begin(), declarationProblems.end());
     try {
@@ -185,8 +167,7 @@ std::vector<std::string> verifyGraph(const Graph& graph, std::size_t threads)
         }
     });
     const std::unordered_set<std::string> names(valueNames.begin(), valueNames.end());
-    verifyRows(graph, valueSourcesMetadata, false, names, issues);
-    verifyRows(graph, guide::valueActivitiesMetadata, true, names, issues);
+    verifyRows(graph, valueSourcesMetadata, names, issues);
 
     std::vector<std::string> operationIssues(operations.size());
     std::vector<std::vector<std::size_t>> predecessors(operations.size());
@@ -221,9 +202,6 @@ std::vector<std::string> verifyGraph(const Graph& graph, std::size_t threads)
                 auto type = grh::stateLogicalType(graph, operation);
                 grh::validateInitSpec(type, grh::explicitStateInitSpec(graph, operation));
             }
-            const auto activityRate = readAttribute<double>(graph, operation, guide::activityAttr);
-            if (!activityRate || !validRate(*activityRate))
-                throw std::runtime_error("invalid or missing operation activity rate");
             if (const auto attribute = graph.opAttrRange(operation).find(sourceAttr)) {
                 const auto owned = attribute->value().toOwned();
                 const auto* source = std::get_if<std::vector<std::string>>(&owned);

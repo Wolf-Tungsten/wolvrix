@@ -2,7 +2,6 @@
 #include "core/op_definition.hpp"
 #include "core/store.hpp"
 #include "dialect/grh/ops.hpp"
-#include "transform/grhsim-guide/static-activity.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/pass_factory.hpp"
 
@@ -15,7 +14,6 @@ namespace {
 using namespace wolvrix::lib::core;
 namespace grh = wolvrix::lib::dialect::grh;
 namespace transform = wolvrix::lib::transform;
-namespace guide = transform::guide;
 namespace simplify = transform::simplify;
 
 void require(bool condition, std::string_view message)
@@ -58,14 +56,14 @@ bool run(Design& design, std::string_view name, std::initializer_list<std::strin
     return result.changed;
 }
 
-void checkActivityAndElimination()
+void checkElimination()
 {
     Design design;
     auto& graph = design.createGraph("dut");
     design.markAsTop("dut");
     graph.bindInputPort("in", value(graph, "in"));
     const auto output = value(graph, "out");
-    const auto outputOp = constant(graph, "drive_out", output);
+    constant(graph, "drive_out", output);
     graph.bindOutputPort("out", output);
     const auto visible = value(graph, "visible");
     constant(graph, "drive_visible", visible);
@@ -86,14 +84,6 @@ void checkActivityAndElimination()
 
     run(design, "grhsim-simplify-import");
     run(design, "grhsim-simplify-normalize");
-    run(design, "grhsim-guide-static-activity");
-    require(guide::activity(graph, output) == guide::defaultActivity, "Value default rate is missing");
-    require(guide::activity(graph, outputOp) == guide::defaultActivity, "Operation default rate is missing");
-    guide::setActivity(graph, output, 0.25);
-    guide::setActivity(graph, outputOp, 0.5);
-    guide::setActivity(graph, unrelated, 0.75);
-    require(guide::activity(graph, output) == 0.25, "Value override is missing");
-    require(guide::activity(graph, outputOp) == 0.5, "Operation override is missing");
     run(design, "grhsim-simplify-eliminate");
     require(!graph.findValue("orphan") && !graph.findOperation("drive_orphan"), "Dead code remains");
     require(graph.findOperation("dpi_decl") == declaration && graph.findOperation("print") == task &&
@@ -117,16 +107,10 @@ void checkBadGraph()
     graph.addResult(operation, wire);
     graph.bindOutputPort("out", wire);
     run(design, "grhsim-simplify-import");
-    run(design, "grhsim-guide-static-activity");
     const auto cycle = simplify::verifyGraph(graph, 4);
     require(std::ranges::any_of(cycle, [](const auto& message) {
         return message.find("feedback_op") != std::string::npos && message.find("cycle") != std::string::npos;
     }), "A cycle was accepted or its operation was not identified");
-    graph.setAttr(operation, guide::activityAttr, 2.0);
-    const auto invalidRate = simplify::verifyGraph(graph, 4);
-    require(std::ranges::any_of(invalidRate, [](const auto& message) {
-        return message.find("feedback_op") != std::string::npos && message.find("activity") != std::string::npos;
-    }), "Invalid operation rate was accepted");
 }
 
 void checkDeadOperationBatch()
@@ -138,12 +122,10 @@ void checkDeadOperationBatch()
     constant(graph, "drive_out", output);
     graph.bindOutputPort("out", output);
     const auto orphan = value(graph, "orphan");
-    const auto driver = constant(graph, "drive_orphan", orphan);
+    constant(graph, "drive_orphan", orphan);
     value(graph, "unwritten");
 
     run(design, "grhsim-simplify-import");
-    run(design, "grhsim-guide-static-activity");
-    guide::setActivity(graph, driver, 0.0);
     require(run(design, "grhsim-simplify-eliminate", {"-require-dead-operation"}),
             "A dead operation batch was skipped");
     require(!graph.findOperation("drive_orphan") && !graph.findValue("orphan") && !graph.findValue("unwritten"),
@@ -285,7 +267,7 @@ void checkOptimizations()
     Design candidate;
     for (auto* design : {&baseline, &candidate}) {
         makeOptimizationGraph(*design);
-        for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize", "grhsim-guide-static-activity"})
+        for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"})
             run(*design, pass);
     }
     auto& before = *baseline.findGraph("dut");
@@ -486,7 +468,7 @@ void makeStateGraph(Design& design)
     fixture.write("group_write_other_gate", "group_other_gate", 0, {enable, b, reset});
     fixture.write("group_write_other_enable", "group_other_enable", 0, {select, b, clock});
 
-    for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize", "grhsim-guide-static-activity"})
+    for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"})
         run(design, pass);
 }
 
@@ -641,7 +623,7 @@ void checkWriteSideEffect()
         const auto display = fixture.op(grh::op::systemTask, "display_q", {one, state});
         graph.setAttr(display, "name", std::string("display"));
         graph.setAttr(display, "procKind", std::string("always_comb"));
-        for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize", "grhsim-guide-static-activity"})
+        for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"})
             run(*design, pass);
     }
     run(after, "grhsim-simplify-state");
@@ -698,7 +680,7 @@ void checkWriteEventReplay(bool unread)
         fixture.read("captured");
         fixture.write("capture", "captured", 0, {enabled, one, generated});
 
-        for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize", "grhsim-guide-static-activity"})
+        for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"})
             run(*design, pass);
     }
     run(after, "grhsim-simplify-state");
@@ -741,7 +723,7 @@ void checkUnreadWithInitialTask()
         graph.setAttr(display, "name", std::string("display"));
         graph.setAttr(display, "procKind", std::string("initial"));
         graph.setAttr(display, "hasTiming", false);
-        for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize", "grhsim-guide-static-activity"})
+        for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"})
             run(*design, pass);
     }
     run(after, "grhsim-simplify-state");
@@ -785,7 +767,7 @@ void checkFixedPointInterface()
     create(grh::op::assign, "copy_right", right, {input});
     create(grh::op::bitAnd, "drive_q", q, {r, left});
     create(grh::op::bitOr, "drive_r", r, {q, right});
-    for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize", "grhsim-guide-static-activity"})
+    for (const auto pass : {"grhsim-simplify-import", "grhsim-simplify-normalize"})
         run(design, pass);
     const auto operations = graph.operations();
     const auto fixed = std::ranges::find_if(operations, [&](OperationId id) { return graph.opKind(id) == simplify::fixedPoint; });
@@ -804,7 +786,7 @@ void checkFixedPointInterface()
 int main()
 {
     try {
-        checkActivityAndElimination();
+        checkElimination();
         checkBadGraph();
         checkDeadOperationBatch();
         checkProjection();

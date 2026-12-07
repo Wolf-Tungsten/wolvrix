@@ -1,0 +1,1246 @@
+#include "transform/grhsim-partition/shape.hpp"
+#include "transform/grhsim-partition/agenda.hpp"
+
+#include "core/attributes.hpp"
+#include "core/op_definition.hpp"
+#include "dialect/grh/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
+#include "../grhsim-emit/shape-internal.hpp"
+#include "shape-decisions.hpp"
+
+#include <array>
+#include <bit>
+#include <charconv>
+#include <stdexcept>
+
+namespace wolvrix::lib::transform::partition {
+using namespace core;
+namespace grh = dialect::grh;
+namespace sim = dialect::grhsim;
+using namespace emit::shape_detail;
+using emit::ActivityPlan;
+using emit::DecodeShape;
+using emit::Shape;
+using emit::Statement;
+using emit::activityWordBits;
+using emit::buildActivityPlan;
+using emit::inlineActivityWords;
+using emit::inlineReadLanes;
+
+namespace shape_detail {
+
+RowRead planRowRead(const LogicalType& type) {
+    if (type.shape.empty()) return RowRead::Element;
+    return type.width / type.leafWidth() > inlineReadLanes ? RowRead::Borrow : RowRead::Inline;
+}
+
+Concat planConcat(const Graph& graph, std::span<const ValueId> args,
+                  const LogicalType& type, const ElementWidths* elements) {
+    if (!type.shape.empty() || largeWidth(type.width)) return Concat::Flat;
+    if (type.width > 4096 && std::ranges::all_of(args, [&](ValueId arg) {
+            return storageType(graph, arg, elements).shape.empty();
+        }))
+        return Concat::PairTree;
+    constexpr int32_t wordWidth = 64;
+    if (type.width > wordWidth && args.size() >= wordWidth && std::ranges::all_of(args, [&](ValueId arg) {
+            const auto source = storageType(graph, arg, elements);
+            return source.shape.empty() && source.width <= wordWidth;
+        }))
+        return Concat::WordGroups;
+    return Concat::Flat;
+}
+
+bool useRepeatFill(const Graph& graph, std::span<const ValueId> args,
+                   const LogicalType& type, const ElementWidths* elements) {
+    if (type.shape.empty() || args.empty() ||
+        !std::ranges::all_of(args, [&](ValueId arg) { return arg == args.front(); }))
+        return false;
+    const auto source = storageType(graph, args.front(), elements);
+    return source.shape.empty() && source.width == type.leafWidth() &&
+           type.width / source.width == static_cast<int64_t>(args.size());
+}
+
+ConcatLeaf planConcatLeaf(const LogicalType& type, const LogicalType& source, int32_t offset) {
+    if (type.shape.empty()) {
+        if (source.shape.empty()) return ConcatLeaf::Shift;
+        if (!largeWidth(type.width) && source.width / source.leafWidth() <= inlineReadLanes &&
+            !largeWidth(source.leafWidth()))
+            return ConcatLeaf::NativePack;
+    } else if (offset % type.leafWidth() == 0 && source.leafWidth() == type.leafWidth()) {
+        return source.shape.empty() ? ConcatLeaf::StoreLeaf : ConcatLeaf::CopyLeaves;
+    }
+    return ConcatLeaf::CopyBits;
+}
+
+bool useTaskArgumentTable(std::size_t args, bool hasFormat) {
+    constexpr std::size_t tableThreshold = 128;
+    return args + hasFormat >= tableThreshold;
+}
+
+ArrayConstant planArrayConstant(const slang::SVInt& bits, const LogicalType& type) {
+    if (bits == slang::SVInt(type.width, 0, type.isSigned)) return ArrayConstant::Zero;
+    const auto leaf = type.leafWidth();
+    const auto count = type.width / leaf;
+    const auto first = bits.slice(leaf - 1, 0);
+    for (auto i = 1; i < count; ++i)
+        if (bits.slice((i + 1) * leaf - 1, i * leaf) != first)
+            return ArrayConstant::List;
+    return ArrayConstant::Fill;
+}
+
+bool useScalarPublication(const LogicalType& type, bool observed) {
+    return !observed && type.shape.empty() && type.kind == ValueType::Logic && type.width <= 64;
+}
+
+bool useBitRangeWrite(const LogicalType& leaf, bool array) {
+    return (array || leaf.kind == ValueType::Logic) && leaf.width > 64;
+}
+
+std::size_t dataOperand(const Graph& graph, OperationId op) {
+    const auto kind = graph.opKind(op);
+    const bool masked = kind == sim::op::latchWritePort || kind == sim::op::registerWriteMaskPort ||
+                        kind == sim::op::registerWriteArrayMaskPort;
+    return graph.opOperands(op).size() - (masked ? 2 : 1);
+}
+
+ValueId writeEnable(const Graph& graph, OperationId op) {
+    const auto slot = graph.opKind(op) == sim::op::latchWritePort ? 0 : 1;
+    return graph.opOperands(op)[slot];
+}
+
+} // namespace shape_detail
+
+using shape_detail::dataOperand;
+using shape_detail::writeEnable;
+
+LogicalType storageType(const Graph& graph, ValueId value, const ElementWidths* elements) {
+    auto type = graph.valueLogicalType(value);
+    if (elements) {
+        if (const auto found = elements->find(value); found != elements->end()) {
+            type.shape = {type.width / found->second};
+        }
+    }
+    return type;
+}
+
+bool coalescesPublication(const PublicationRows* rows, std::size_t row) {
+    if (!rows) return false;
+    const auto entry = rows->find(row);
+    return entry != rows->end() && entry->second;
+}
+
+bool inlineProjection(const LogicalType& source, const LogicalType& dest,
+                      int64_t from, int64_t count) {
+    return source.kind == ValueType::Logic && dest.kind == ValueType::Logic &&
+           !largeWidth(source.leafWidth()) && !largeWidth(dest.leafWidth()) &&
+           dest.width / dest.leafWidth() <= inlineReadLanes &&
+           (from % source.leafWidth() + count + source.leafWidth() - 1) /
+               source.leafWidth() <= inlineReadLanes;
+}
+
+namespace {
+
+enum class ShapeStep { PlanStorageAndScopes };
+
+constexpr AgendaStep<ShapeStep> shapeAgenda[] = {
+    {ShapeStep::PlanStorageAndScopes, {}, CandidateSelection::All, AgendaStop::AfterScan},
+};
+
+using OperationPositions = std::unordered_map<OperationId, std::size_t, OperationIdHash>;
+
+class ElementPlanner {
+public:
+    explicit ElementPlanner(const Graph& graph)
+        : graph_(graph), ports_(simplify::externalPortValues(graph)) {}
+
+    ElementWidths run() {
+        for (const auto op : graph_.operations()) {
+            const auto kind = graph_.opKind(op);
+            if (kind != grh::op::concat && kind != grh::op::assign) continue;
+            const auto result = graph_.opResults(op).front();
+            if (graph_.valueWidth(result) > 64)
+                width(result);
+        }
+        std::erase_if(widths_, [](const auto& entry) { return entry.second == 0; });
+        return std::move(widths_);
+    }
+
+private:
+    // A packed result may take on an element representation only when all of
+    // its consumers can preserve it. Encapsulated fixed-point graphs are
+    // opaque. Their operations do not occur in this analysis.
+    int32_t width(ValueId value) {
+        if (const auto found = widths_.find(value); found != widths_.end()) return found->second;
+        const auto type = graph_.valueLogicalType(value);
+        if (type.kind != ValueType::Logic) return 0;
+        if (!type.shape.empty()) return type.leafWidth();
+        if (type.width <= 64) return 0;
+        const auto def = graph_.valueDef(value);
+        if (!def || graph_.valueIsOutput(value) || graph_.valueIsInout(value) ||
+            ports_.contains(value))
+            return 0;
+        const auto kind = graph_.opKind(def);
+        if (kind != grh::op::concat && kind != grh::op::assign) return 0;
+        if (kind == grh::op::assign) {
+            const auto source = graph_.valueLogicalType(graph_.opOperands(def).front());
+            if (source.kind != ValueType::Logic || source.width != type.width) return 0;
+        }
+
+        const auto users = graph_.valueUsers(value);
+        if (users.empty()) return 0;
+        int32_t leaf = 0;
+        for (const auto& user : users) {
+            const auto consumer = graph_.opKind(user.operation);
+            if (consumer != grh::op::assign && consumer != grh::op::concat) {
+                leaf = 0;
+                break;
+            }
+            const auto result = graph_.opResults(user.operation).front();
+            if (consumer == grh::op::assign && graph_.valueWidth(result) != type.width) {
+                leaf = 0;
+                break;
+            }
+            const auto next = width(result);
+            if (!next || (leaf && leaf != next) || type.width % next != 0) {
+                leaf = 0;
+                break;
+            }
+            leaf = next;
+        }
+        widths_.emplace(value, leaf);
+        return leaf;
+    }
+
+    const Graph& graph_;
+    ValueSet ports_;
+    ElementWidths widths_;
+};
+
+class Storage {
+public:
+    explicit Storage(std::string prefix) : prefix_(std::move(prefix)) {}
+
+    std::string add(const std::string& type) {
+        const auto [entry, inserted] = byType_.try_emplace(type, pools_.size());
+        if (inserted) pools_.push_back({type, 0});
+        auto& pool = pools_[entry->second];
+        return storageCellName(prefix_, entry->second, pool.cells++);
+    }
+
+    void declare(Shape& shape) const {
+        for (std::size_t i = 0; i < pools_.size(); ++i) {
+            const auto& pool = pools_[i];
+            declareStoragePool(shape, prefix_, i, pool.type, pool.cells);
+        }
+    }
+
+private:
+    std::string prefix_;
+    struct Pool {
+        std::string type;
+        std::size_t cells;
+    };
+    std::unordered_map<std::string, std::size_t> byType_;
+    std::vector<Pool> pools_;
+};
+
+void planPublication(PublicationRows& rows, std::size_t row) {
+    const auto [entry, inserted] = rows.try_emplace(row, false);
+    if (!inserted) entry->second = true;
+}
+
+struct StorageCell {
+    std::string pool;
+    std::size_t index;
+};
+
+std::optional<StorageCell> storageCell(std::string_view name) {
+    if (!name.starts_with("f54_storage_") || !name.ends_with(']')) return std::nullopt;
+    const auto bracket = name.find('[');
+    if (bracket == std::string_view::npos) return std::nullopt;
+    std::size_t index = 0;
+    const auto parsed = std::from_chars(name.data() + bracket + 1, name.data() + name.size() - 1, index);
+    if (parsed.ec != std::errc{} || parsed.ptr != name.data() + name.size() - 1) return std::nullopt;
+    return StorageCell{std::string(name.substr(0, bracket)), index};
+}
+
+void planDecoderLookup(const simplify::DecodeFamily& family, DecodeShape& result) {
+    const auto& rows = family.rows;
+    result.first = rows.front().constant;
+    result.span = rows.back().constant - result.first;
+    if (result.span < rows.size() * 2) {
+        if (result.span + 1 == rows.size()) return;
+        result.lookup = DecodeShape::Lookup::SlotTable;
+        result.slots.reserve(result.span + 1);
+        std::size_t row = 0;
+        for (std::uint64_t offset = 0; offset <= result.span; ++offset) {
+            const auto match = row < rows.size() && rows[row].constant - result.first == offset;
+            result.slots.push_back(match ? ++row : 0);
+        }
+        return;
+    }
+
+    result.lookup = DecodeShape::Lookup::SparseTree;
+    auto& branches = result.branches;
+    const auto leafBase = rows.size() - 1;
+    branches.reserve(leafBase);
+    const auto build = [&](const auto& self, std::size_t begin, std::size_t end) -> std::size_t {
+        if (end - begin == 1) return leafBase + begin;
+        const auto bit = std::bit_floor(rows[begin].constant ^ rows[end - 1].constant);
+        const auto middle = std::partition_point(rows.begin() + begin, rows.begin() + end,
+            [bit](const simplify::DecodeRow& row) { return (row.constant & bit) == 0; }) - rows.begin();
+        const auto branch = branches.size();
+        branches.push_back({bit, 0, 0});
+        const auto zero = self(self, begin, middle);
+        const auto one = self(self, middle, end);
+        branches[branch] = {bit, zero, one};
+        return branch;
+    };
+    build(build, 0, rows.size());
+}
+
+DecodeShape planDecoder(const simplify::DecodeFamily& family, partition::NodeId node,
+                        const ValueNames& names, const Boundaries& boundaries,
+                        const ActivityPlan& activity) {
+    DecodeShape result;
+    result.node = node;
+    result.input = names.at(family.input);
+    result.rows.reserve(family.rows.size());
+    for (const auto& item : family.rows) {
+        const auto cell = storageCell(names.at(item.result));
+        if (!cell)
+            throw std::logic_error("Decoder result has no persistent storage slot");
+        if (result.rows.empty()) {
+            result.resultPool = cell->pool;
+            result.resultBase = cell->index;
+        }
+        if (cell->pool != result.resultPool || cell->index != result.resultBase + result.rows.size())
+            throw std::logic_error("Decoder result storage is not contiguous");
+        bool eventResample = false;
+        if (const auto boundary = boundaries.find(item.result); boundary != boundaries.end()) {
+            const auto masks = activity.valueMasks(boundary->second);
+            result.words.insert(result.words.end(), masks.begin(), masks.end());
+            eventResample = activity.values[boundary->second].eventResample;
+        }
+        result.rows.push_back({cell->index, result.words.size(), eventResample});
+    }
+    planDecoderLookup(family, result);
+    return result;
+}
+
+void addConeFields(Storage& storage, const Graph& graph, std::span<const OperationId> operations,
+                   const ValueSet& externallyRead, const Boundaries& boundaries,
+                   std::size_t blockSize, ValueNames& names, const ElementWidths& elements)
+{
+    OperationPositions positions;
+    positions.reserve(operations.size());
+    for (std::size_t i = 0; i < operations.size(); ++i)
+        positions.emplace(operations[i], i / blockSize);
+    for (std::size_t i = 0; i < operations.size(); ++i) {
+        const auto block = i / blockSize;
+        for (const auto value : graph.opResults(operations[i])) {
+            bool persist = externallyRead.contains(value) || boundaries.contains(value);
+            if (!persist) {
+                for (const auto& user : graph.valueUsers(value)) {
+                    const auto found = positions.find(user.operation);
+                    if (found != positions.end() && found->second != block) {
+                        persist = true;
+                        break;
+                    }
+                }
+            }
+            if (persist && !names.contains(value))
+                names.emplace(value, storage.add(privateType(storageType(graph, value, &elements))));
+        }
+    }
+}
+
+ValueNames localValues(const Graph& graph, std::span<const OperationId> operations,
+                       const ValueNames& persistent, std::string_view prefix,
+                       std::vector<Statement>& statements, const ElementWidths& elements,
+                       const ValueSet& deferred = {}, const partition::LocalNode* local = nullptr,
+                       std::size_t* removedDeclarations = nullptr)
+{
+    ValueNames names;
+    for (std::size_t i = 0; i < operations.size(); ++i) {
+        const auto operation = operations[i];
+        for (const auto value : graph.opResults(operation)) {
+            if (persistent.contains(value)) continue;
+            if (local && local->members[i].omit) {
+                *removedDeclarations += !deferred.contains(value);
+                continue;
+            }
+            auto name = std::string(prefix) + number(value.index);
+            if (!deferred.contains(value))
+                statements.push_back({{}, declareLocal(privateType(storageType(graph, value, &elements)), name)});
+            names.emplace(value, std::move(name));
+        }
+    }
+    return names;
+}
+
+bool externallyObservesOutputs(const Graph& graph, OperationId op) {
+    const auto kind = graph.opKind(op);
+    if (kind == sim::op::dpicCall) return true;
+    if (kind != sim::op::systemTask) return false;
+    const auto name = readAttribute<std::string>(graph, op, "name").value_or("");
+    auto task = std::string_view(name);
+    if (task.starts_with('$')) task.remove_prefix(1);
+    return task == "finish" || task == "stop" || task == "fatal";
+}
+
+// Mark references as they are lowered so segmentation can find the exact
+// live values, including the operands introduced by local rewrites.
+class SegmentLocals {
+public:
+    std::string add(std::string type, std::string name) {
+        const auto slot = values_.size();
+        values_.push_back({std::move(type), std::move(name)});
+        return "\x1f" + number(slot) + "\x1f";
+    }
+
+    void finish(std::vector<Statement>& statements, std::vector<std::size_t> ends,
+                Shape::NodeSegments& segments) {
+        std::size_t begin = 0;
+        for (std::size_t segment = 0; segment < ends.size(); ++segment) {
+            for (; begin < ends[segment]; ++begin) {
+                shape_detail::visitSegmentReferences(statements[begin].code, values_, [&](auto, auto, auto& value) {
+                    if (value.first == partition::noNode) value.first = segment;
+                    else value.shared |= value.first != segment;
+                });
+            }
+        }
+        renderSegmentStorage(statements, ends, values_, segments);
+        if (ends.size() > 1 || !segments.fields.empty()) segments.ends = std::move(ends);
+    }
+
+private:
+    std::vector<shape_detail::SegmentValue> values_;
+};
+
+ValueNames segmentValues(const Graph& graph, std::span<const OperationId> operations,
+                         const ValueNames& persistent, const ElementWidths& elements,
+                         const partition::GuardedWrites& guards, const partition::LocalNode* local, SegmentLocals& slots)
+{
+    ValueSet privateWrites;
+    for (const auto& [write, producers] : guards.producers)
+        for (const auto member : producers)
+            privateWrites.insert(graph.opResults(operations[member]).front());
+    ValueNames names;
+    for (std::size_t i = 0; i < operations.size(); ++i) {
+        if (local && local->members[i].omit) continue;
+        for (const auto value : graph.opResults(operations[i])) {
+            if (persistent.contains(value)) continue;
+            auto name = "f54_l_" + number(value.index);
+            if (!privateWrites.contains(value))
+                name = slots.add(privateType(storageType(graph, value, &elements)), std::move(name));
+            names.emplace(value, std::move(name));
+        }
+    }
+    return names;
+}
+
+std::optional<int64_t> writeGroupId(const Graph& graph, OperationId op) {
+    if (!partition::isWrite(graph.opKind(op))) return std::nullopt;
+    return readAttribute<int64_t>(graph, op, simplify::writeGroupAttr);
+}
+
+} // namespace
+
+GuardedWrites planGuardedWrites(const Graph& graph, const Node& node,
+                                const LocalValues& persistent) {
+    partition::GuardedWrites plan;
+    if (node.kind != partition::NodeKind::Write) return plan;
+    OperationPositions positions;
+    positions.reserve(node.members.size());
+    for (std::size_t i = 0; i < node.members.size(); ++i)
+        positions.emplace(node.members[i], i);
+
+    std::vector<std::size_t> runForMember;
+    for (std::size_t i = 0; i < node.members.size();) {
+        const auto begin = i++;
+        const auto id = writeGroupId(graph, node.members[begin]);
+        if (!id) continue;
+        const auto enable = writeEnable(graph, node.members[begin]);
+        while (i < node.members.size() && writeGroupId(graph, node.members[i]) == id &&
+               writeEnable(graph, node.members[i]) == enable)
+            ++i;
+        if (i - begin < 2) continue;
+        if (runForMember.empty()) runForMember.resize(node.members.size(), partition::noNode);
+        std::fill(runForMember.begin() + begin, runForMember.begin() + i, plan.runs.size());
+        plan.runs.push_back({begin, i, *id, enable, {}});
+    }
+
+    if (!plan.runs.empty()) {
+        std::unordered_map<OperationId, std::size_t, OperationIdHash> firstWrites;
+        for (std::size_t i = 0; i < node.members.size(); ++i) {
+            const auto op = node.members[i];
+            if (partition::isWrite(graph.opKind(op)))
+                firstWrites.try_emplace(partition::stateDeclaration(graph, op), i);
+        }
+        // Propagate ownership backwards through the local data cone. A value
+        // is eligible only when every use is already inside the same guard.
+        for (std::size_t i = node.members.size(); i-- > 0;) {
+            if (runForMember[i] != partition::noNode) continue;
+            const auto op = node.members[i];
+            const auto kind = graph.opKind(op);
+            const auto results = graph.opResults(op);
+            if (results.size() != 1 || persistent.contains(results.front()) || kind == simplify::fixedPoint)
+                continue;
+            const auto value = results.front();
+            auto run = partition::noNode;
+            bool privateToRun = true;
+            const auto users = graph.valueUsers(value);
+            for (const auto& use : users) {
+                const auto user = positions.find(use.operation);
+                if (user == positions.end()) {
+                    privateToRun = false;
+                    break;
+                }
+                const auto useRun = runForMember[user->second];
+                if (user->second <= i || useRun == partition::noNode ||
+                    (run != partition::noNode && useRun != run) || value == plan.runs[useRun].enable) {
+                    privateToRun = false;
+                    break;
+                }
+                run = useRun;
+            }
+            if (!privateToRun || run == partition::noNode) continue;
+            if (partition::isRead(kind)) {
+                // Reads inside the guard must still see the round-entry
+                // state. Any earlier write in this node forbids the move.
+                const auto state = partition::stateDeclaration(graph, op);
+                const auto first = firstWrites.find(state);
+                if (first != firstWrites.end() && first->second < plan.runs[run].begin) continue;
+            } else if (operationEffect(graph, op) != OpEffect::Pure) {
+                continue;
+            }
+            runForMember[i] = run;
+            plan.runs[run].producers.push_back(i);
+            plan.deferred.insert(value);
+        }
+        for (auto& run : plan.runs) std::ranges::reverse(run.producers);
+    }
+
+    for (std::size_t i = 0; i < node.members.size(); ++i) {
+        const auto write = node.members[i];
+        if (!partition::isWrite(graph.opKind(write)) ||
+            (!runForMember.empty() && runForMember[i] != partition::noNode)) continue;
+        auto consumer = write;
+        auto slot = dataOperand(graph, write);
+        auto candidate = graph.opOperands(write)[slot];
+        std::vector<std::size_t> producers;
+        while (graph.valueWidth(candidate) >= 128 && !persistent.contains(candidate)) {
+            const auto users = graph.valueUsers(candidate);
+            const auto def = graph.valueDef(candidate);
+            if (users.size() != 1 || users.front().operation != consumer ||
+                users.front().operandIndex != slot || !positions.contains(def) ||
+                positions.at(def) >= positions.at(consumer))
+                break;
+            const auto kind = graph.opKind(def);
+            if (kind != grh::op::assign && kind != grh::op::concat &&
+                kind != grh::op::arrayCreate && kind != grh::op::combArrayUpdate &&
+                kind != grh::op::replicate && kind != grh::op::mux)
+                break;
+            // These pure producers consume already sampled values. In
+            // particular, their state reads stay in the original position.
+            producers.push_back(positions.at(def));
+            plan.deferred.insert(candidate);
+            if (kind != grh::op::assign) break;
+            consumer = def;
+            slot = 0;
+            candidate = graph.opOperands(def).front();
+        }
+        if (!producers.empty()) {
+            std::ranges::reverse(producers);
+            plan.producers.emplace(write, std::move(producers));
+        }
+    }
+    return plan;
+}
+
+namespace {
+
+bool arrayWrite(const Graph& graph, const States& states, OperationId op) {
+    return partition::isWrite(graph.opKind(op)) &&
+        !states.at(partition::stateDeclaration(graph, op)).type.shape.empty();
+}
+
+std::vector<Statement> arrayWrites(const Graph& graph, const Lowering& lowering,
+                                  std::span<const OperationId> operations, bool nba,
+                                  std::size_t maxFunctionOps, bool sharedEnable,
+                                  std::span<const LocalMember> rewrites) {
+    const auto direct = [&](std::size_t index) {
+        return !rewrites.empty() && rewrites[index].directArrayWrite;
+    };
+    const auto plan = [&](std::size_t index) {
+        const auto op = operations[index];
+        ArrayWriteRow row;
+        const auto args = graph.opOperands(op);
+        const bool latch = graph.opKind(op) == sim::op::latchWritePort;
+        const bool skipFire = !nba && !latch;
+        row.names.reserve(args.size());
+        row.indices.resize(args.size());
+        for (std::size_t slot = 0; slot < args.size(); ++slot) {
+            if ((skipFire && slot == 0) || (sharedEnable && slot == (latch ? 0 : 1))) {
+                row.names.emplace_back();
+                continue;
+            }
+            auto name = lowering.value(args[slot]);
+            if (const auto cell = storageCell(name)) {
+                row.names.push_back(arrayWriteOperand(cell->pool, slot));
+                row.indices[slot] = cell->index;
+            } else {
+                row.names.push_back(std::move(name));
+            }
+        }
+        row.body = lowering.write(op, nba, row.names, {}, sharedEnable, direct(index));
+        return row;
+    };
+    std::vector<Statement> statements;
+    std::size_t irregularBegin = 0;
+    const auto flushIrregular = [&](std::size_t end) {
+        while (irregularBegin < end) {
+            const auto count = std::min(maxFunctionOps, end - irregularBegin);
+            const auto batch = operations.subspan(irregularBegin, count);
+            std::string body;
+            for (std::size_t j = 0; j < count; ++j)
+                body += lowering.write(batch[j], nba, {}, {}, sharedEnable, direct(irregularBegin + j));
+            statements.push_back(arrayWriteBatch(batch, std::move(body)));
+            irregularBegin += count;
+        }
+    };
+    // An enclosing enable splits otherwise regular tables into shorter runs.
+    const std::size_t minRows = sharedEnable ? 2 : 8;
+    for (std::size_t begin = 0; begin < operations.size();) {
+        std::vector<ArrayWriteRow> rows;
+        rows.push_back(plan(begin));
+        std::size_t end = begin + 1;
+        for (; end < operations.size(); ++end) {
+            auto next = plan(end);
+            if (next.names != rows.front().names || next.body != rows.front().body) break;
+            rows.push_back(std::move(next));
+        }
+        if (rows.size() >= minRows) {
+            flushIrregular(begin);
+            // Hoist invariant slots out of the table. Other slots read the
+            // indicated typed storage cells in the original write order.
+            std::vector<std::size_t> columns;
+            auto names = rows.front().names;
+            const auto args = graph.opOperands(operations[begin]);
+            for (std::size_t slot = 0; slot < names.size(); ++slot) {
+                if (names[slot].empty()) continue; // The node or enclosing group handles this predicate.
+                const auto first = rows.front().indices[slot];
+                if (std::ranges::all_of(rows, [&](const ArrayWriteRow& row) { return row.indices[slot] == first; })) {
+                    names[slot] = lowering.value(args[slot]);
+                } else {
+                    const auto cell = storageCell(lowering.value(args[slot]));
+                    names[slot] = arrayWriteOperand(cell->pool, columns.size());
+                    columns.push_back(slot);
+                }
+            }
+            const auto write = lowering.write(operations[begin], nba, names, {}, sharedEnable, direct(begin));
+            statements.push_back(arrayWriteBatch(operations.subspan(begin, rows.size()),
+                                                 arrayWriteLoop(rows, columns, write)));
+            irregularBegin = end;
+        }
+        begin = end;
+    }
+    flushIrregular(operations.size());
+    return statements;
+}
+
+Shape planStorageAndScopes(const Design& design, const Graph& graph, const Schedule& schedule,
+                           std::size_t threads, std::size_t maxFunctionOps, bool dynamicCounts,
+                           const LocalPlan* localPlan, bool preciseRoundContinuation,
+                           bool activityWordRegisters, bool elidePerfCounters, bool segmentLargeSupernodes) {
+    if (maxFunctionOps == 0) throw std::invalid_argument("F54 function operation limit must be positive");
+    Shape shape;
+    shape.activity = buildActivityPlan(graph, schedule, threads, preciseRoundContinuation);
+    shape.activity.dynamicCounts = dynamicCounts;
+    shape.activity.activityWordRegisters = activityWordRegisters && !dynamicCounts;
+    shape.activity.perfCounters = !elidePerfCounters || dynamicCounts;
+    const auto elements = ElementPlanner(graph).run();
+    for (const auto& [value, width] : elements) {
+        if (graph.opKind(graph.valueDef(value)) == grh::op::concat)
+            ++shape.rewrites.elementConcats;
+        else
+            ++shape.rewrites.elementConversions;
+    }
+    nameModel(shape, graph);
+    for (const auto& name : design.graphOrder()) {
+        const auto& scope = *design.findGraph(name);
+        for (const auto id : scope.values()) {
+            const auto detail = scope.valueLogicalType(id);
+            if (&scope == &graph && detail.domain == LogicDomain::FourState)
+                requireTwoState(detail, scope.valueDisplayName(id));
+            if (detail.kind == ValueType::Logic && detail.leafWidth() > 64) {
+                const auto width = detail.leafWidth();
+                if (largeWidth(width))
+                    shape.usesLargeBits = true;
+                else
+                    shape.maxNativeWidth = std::max(shape.maxNativeWidth, (width + 63) / 64 * 64);
+            }
+        }
+    }
+
+    States states;
+    Storage stateStorage("f54_state_");
+    for (std::size_t i = 0; i < schedule.states.size(); ++i) {
+        const auto declaration = schedule.states[i].declaration;
+        const auto type = grh::stateLogicalType(graph, declaration);
+        if (type.kind == ValueType::Logic && type.leafWidth() > 64) {
+            const auto width = type.leafWidth();
+            if (largeWidth(width))
+                shape.usesLargeBits = true;
+            else
+                shape.maxNativeWidth = std::max(shape.maxNativeWidth, width);
+        }
+        StateShape state{type, stateStorage.add(privateType(type)), i};
+        states.emplace(declaration, std::move(state));
+        addState(shape, graph, declaration, states.at(declaration));
+    }
+    for (const auto op : graph.operations()) {
+        if (!partition::isWrite(graph.opKind(op))) continue;
+        const auto& state = states.at(partition::stateDeclaration(graph, op));
+        if (state.type.shape.empty())
+            ++shape.rewrites.scalarChangeCheckedWrites;
+        else
+            ++shape.rewrites.arrayChangeCheckedWrites;
+    }
+    // Clear the pools before applying per-declaration initializers.
+    Shape statePools;
+    stateStorage.declare(statePools);
+    shape.members = std::move(statePools.members);
+    shape.initialize.insert(shape.initialize.begin(),
+                            std::make_move_iterator(statePools.initialize.begin()),
+                            std::make_move_iterator(statePools.initialize.end()));
+    Boundaries boundaries;
+    shape.boundaryValues.reserve(schedule.boundaries.size());
+    boundaries.reserve(schedule.boundaries.size());
+    for (std::size_t i = 0; i < schedule.boundaries.size(); ++i) {
+        const auto value = schedule.boundaries[i].value;
+        shape.boundaryValues.push_back(value);
+        boundaries.emplace(value, i);
+    }
+
+    std::vector<Port> inputs(graph.inputPorts().begin(), graph.inputPorts().end());
+    std::vector<Port> outputs(graph.outputPorts().begin(), graph.outputPorts().end());
+    for (const auto& port : graph.inoutPorts()) {
+        inputs.push_back({port.name + "_in", port.in});
+        outputs.push_back({port.name + "_out", port.out});
+        outputs.push_back({port.name + "_oe", port.oe});
+    }
+    std::unordered_set<std::string> ports;
+    ValueNames computeNames, eventNames, outputNames;
+    Storage persistent("f54_storage_");
+    std::vector<std::string> inputMembers;
+    inputMembers.reserve(inputs.size());
+    for (const auto& port : inputs) inputMembers.push_back(addPublicPort(shape, graph, port, ports));
+
+    OutputPublications publications;
+    std::size_t dirtyOutputs = 0;
+    if (schedule.cones.activityDrivenOutputs) {
+        // A terminating task or DPI callback can observe the public model
+        // before eval has published this evaluation's outputs.
+        shape.deferredOutputs = std::ranges::any_of(graph.operations(), [&](OperationId op) {
+            return externallyObservesOutputs(graph, op);
+        });
+        ValueSet decoded;
+        for (const auto& family : schedule.decodeFamilies)
+            for (const auto& row : family.rows)
+                decoded.insert(row.result);
+        shape.outputPorts.reserve(outputs.size());
+        publications.reserve(outputs.size());
+        for (const auto& port : outputs) {
+            using Source = Shape::OutputPort::Source;
+            const auto member = addPublicPort(shape, graph, port, ports);
+            const auto def = graph.valueDef(port.value);
+            const auto source = !def ? Source::Input :
+                schedule.cones.operations.at(def) == partition::Cone::Event ? Source::Event : Source::Compute;
+            const auto type = graph.valueLogicalType(port.value);
+            auto [entry, inserted] = publications.try_emplace(port.value);
+            auto& publication = entry->second;
+            if (inserted && shape.deferredOutputs) publication.dirty = dirtyOutputs++;
+            const bool direct = !shape.deferredOutputs && publication.direct.empty() && !decoded.contains(port.value) &&
+                                publicType(type) == privateType(storageType(graph, port.value, &elements));
+            if (direct) {
+                publication.direct = member;
+                (source == Source::Event ? eventNames : computeNames).emplace(port.value, member);
+            } else {
+                publication.mirrors.push_back(member);
+            }
+            shape.outputPorts.push_back({port.value, member, source, direct});
+        }
+    }
+
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        const auto& port = inputs[i];
+        const auto type = graph.valueLogicalType(port.value);
+        auto [entry, inserted] = computeNames.try_emplace(port.value);
+        if (inserted) entry->second = persistent.add(privateType(type));
+        const auto publication = publications.find(port.value);
+        shape.input.push_back({{}, inputCode(inputMembers[i], entry->second, type,
+            activation(shape.activity, boundaries, port.value),
+            publication == publications.end() ? nullptr : &publication->second,
+            publication != publications.end() && !publication->second.direct.empty()), {}, port.value});
+    }
+    for (const auto& node : schedule.nodes) {
+        if (node.decodeFamily) {
+            const auto& family = schedule.decodeFamilies.at(*node.decodeFamily);
+            for (const auto& row : family.rows) {
+                const auto [entry, inserted] = computeNames.try_emplace(row.result);
+                if (!inserted)
+                    throw std::logic_error("Decoder result already has a Compute storage slot");
+                entry->second = persistent.add("std::uint8_t");
+            }
+            ++shape.rewrites.decodeFamilies;
+            shape.rewrites.decodeComparisons += family.rows.size();
+            continue;
+        }
+        for (const auto op : node.members) {
+            const auto kind = graph.opKind(op);
+            const bool held = kind == sim::op::dpicCall ||
+                (kind == sim::op::systemFunction && grh::systemFunctionEffect(graph, op) == "sample");
+            for (const auto value : graph.opResults(op)) {
+                if (!held && !boundaries.contains(value))
+                    continue;
+                auto [entry, inserted] = computeNames.try_emplace(value);
+                if (inserted) entry->second = persistent.add(privateType(storageType(graph, value, &elements)));
+            }
+        }
+    }
+    ValueSet gateResults;
+    for (const auto& node : schedule.nodes)
+        for (const auto detector : node.gate)
+            gateResults.insert(graph.opResults(detector).front());
+    for (const auto& state : schedule.states)
+        for (const auto op : state.nba) {
+            const auto operands = graph.opOperands(op);
+            gateResults.insert(operands.begin(), operands.end());
+        }
+    ValueSet outputReads;
+    for (const auto& port : outputs) outputReads.insert(port.value);
+    for (const auto operation : graph.operations()) {
+        if (partition::isDelayedDisplay(graph, operation)) {
+            const auto args = graph.opOperands(operation).subspan(2);
+            outputReads.insert(args.begin(), args.end());
+        }
+    }
+    if (schedule.cones.activityDrivenOutputs) gateResults.insert(outputReads.begin(), outputReads.end());
+    addConeFields(persistent, graph, schedule.cones.event, gateResults, boundaries,
+                  maxFunctionOps, eventNames, elements);
+    addConeFields(persistent, graph, schedule.cones.output, outputReads, {}, maxFunctionOps, outputNames, elements);
+    persistent.declare(shape);
+    if (!schedule.decodeFamilies.empty())
+        addDecoderSelection(shape, schedule.decodeFamilies.size());
+    for (const auto& [id, name] : eventNames) computeNames.try_emplace(id, name);
+    // Only actual Event-only values use Event storage from within Compute.
+    // Shared Event and Compute operations own two independently sampled values.
+    const auto event = Lowering(graph, Phase::Event, eventNames, computeNames, states, boundaries, shape.activity,
+                                partition::noNode, false, nullptr, &elements).withOutputPublications(publications);
+    const auto output = Lowering(graph, Phase::Output, outputNames, computeNames, states, boundaries, shape.activity,
+                                 partition::noNode, false, nullptr, &elements).withOutputPublications(publications);
+    lowerDeferredOutputs(shape, graph, output, publications, dirtyOutputs);
+    const Lowering nba(graph, Phase::Compute, computeNames, computeNames, states, boundaries, shape.activity,
+                       partition::noNode, false, nullptr, &elements);
+    partition::LocalValues persistentValues;
+    for (const auto& [value, name] : computeNames)
+        persistentValues.emplace(value);
+
+    const auto lower = [&](const Lowering& scope, OperationId op, Phase phase, bool peeled = false,
+                           const partition::LocalMember* local = nullptr) {
+        try {
+            return makeOperation(design, graph, scope, output, op, phase, peeled, local);
+        } catch (const std::exception& error) {
+            throw std::invalid_argument(graph.operationDisplayName(op) + " [" +
+                std::string(toString(graph.opKind(op))) + "]: " + error.what());
+        }
+    };
+    const auto lowerWrites = [&](const Lowering& scope, std::span<const OperationId> operations,
+                                 ShapeBatch& batch, bool peeled, const partition::GuardedWrites& guards,
+                                 const partition::LocalNode* local = nullptr, ValueNames* loads = nullptr,
+                                 ValueNames* conditions = nullptr, std::size_t* omitted = nullptr,
+                                 SegmentLocals* slots = nullptr, std::vector<std::size_t>* ends = nullptr) {
+        const auto emitCache = [&](const Lowering& reader, const partition::LocalCache& cache, bool predicate,
+                                   ValueNames& names) {
+            auto name = std::string(predicate ? "f54_condition_" : "f54_load_") + number(cache.value.index);
+            const auto expression = predicate ? condition(reader.value(cache.value)) : reader.storage(cache.value);
+            const bool scoped = slots && (cache.guard == partition::noNode ||
+                std::ranges::any_of(guards.runs, [&](const auto& run) { return run.begin == cache.guard; }));
+            if (scoped) {
+                // A guarded cache and an outer cache of the same value may
+                // both be live in a segment.
+                if (cache.guard != partition::noNode) name += "_" + number(cache.guard);
+                const auto type = predicate ? "bool" : privateType(storageType(graph, cache.value, &elements));
+                name = slots->add(type, std::move(name));
+            }
+            const auto code = cacheAssignment(name, expression, predicate, scoped);
+            names.insert_or_assign(cache.value, std::move(name));
+            return code;
+        };
+        const auto outerCache = [&](const partition::LocalCache& cache, bool predicate, ValueNames& names) {
+            Statement statement{{}, emitCache(scope, cache, predicate, names)};
+            statement.provenanceOperations = cache.consumers;
+            batch.statements.push_back(std::move(statement));
+        };
+        std::unordered_multimap<std::size_t, const partition::LocalCache*> guardedLoads, guardedConditions;
+        std::vector<const partition::LocalCache*> outerLoads, outerConditions;
+        const auto rewrites = local ? std::span<const partition::LocalMember>(local->members) : std::span<const partition::LocalMember>{};
+        const auto direct = [&](std::size_t index) {
+            return local && rewrites[index].directArrayWrite;
+        };
+        const auto rewriteRange = [&](std::size_t begin, std::size_t count) {
+            return local ? rewrites.subspan(begin, count) : rewrites;
+        };
+        if (local) {
+            const auto split = [](const std::vector<partition::LocalCache>& caches, auto& outer, auto& inner) {
+                for (const auto& cache : caches) {
+                    if (cache.guard == partition::noNode) outer.push_back(&cache);
+                    else inner.emplace(cache.member, &cache);
+                }
+            };
+            split(local->loads, outerLoads, guardedLoads);
+            split(local->conditions, outerConditions, guardedConditions);
+        }
+        const auto emitGuardCaches = [&](const Lowering& reader, std::size_t member,
+                                         ValueNames& privateLoads, ValueNames& privateConditions) {
+            std::string code;
+            const auto [loadBegin, loadEnd] = guardedLoads.equal_range(member);
+            for (auto it = loadBegin; it != loadEnd; ++it)
+                code += emitCache(reader, *it->second, false, privateLoads);
+            const auto [conditionBegin, conditionEnd] = guardedConditions.equal_range(member);
+            for (auto it = conditionBegin; it != conditionEnd; ++it)
+                code += emitCache(reader, *it->second, true, privateConditions);
+            return code;
+        };
+        const auto emitProducer = [&](const Lowering& reader, std::size_t member, bool assembly,
+                                      bool declare = true) {
+            const auto* rewrite = local ? &local->members[member] : nullptr;
+            if (rewrite && rewrite->omit) return std::string{};
+            const auto producer = operations[member];
+            const auto result = graph.opResults(producer).front();
+            const auto name = reader.storage(result);
+            if (assembly && (!rewrite || (!rewrite->replacement && rewrite->expression < 0))) {
+                if (auto construction = reader.assembly(producer, name))
+                    return declareAssembly(*construction, name);
+            }
+            auto code = declare ? declareLocal(privateType(storageType(graph, result, &elements)), name)
+                                : std::string{};
+            auto lowered = lower(reader, producer, Phase::Compute, false, rewrite);
+            for (const auto& statement : lowered.statements) code += statement.code;
+            return code;
+        };
+        ValueNames privateLoads, privateConditions;
+        auto inside = scope.withCaches(privateLoads, privateConditions);
+        std::size_t cacheStatements = 0;
+        std::size_t loadIndex = 0, conditionIndex = 0, runIndex = 0;
+        std::string runEnabled;
+        const auto endSegment = [&] {
+            const auto size = batch.statements.size();
+            if (size != 0 && (ends->empty() || ends->back() != size))
+                ends->push_back(size);
+        };
+        for (std::size_t i = 0; i < operations.size();) {
+            const auto begin = i++;
+            const auto op = operations[begin];
+            if (slots && begin != 0 && begin % maxFunctionOps == 0) endSegment();
+            const auto chunkEnd = slots ? begin + std::min(maxFunctionOps - begin % maxFunctionOps,
+                                                              operations.size() - begin) : operations.size();
+            if (local) {
+                if (local->members[begin].omit) {
+                    ++*omitted;
+                    continue;
+                }
+                while (loadIndex < outerLoads.size() && outerLoads[loadIndex]->member == begin) {
+                    outerCache(*outerLoads[loadIndex++], false, *loads);
+                    ++cacheStatements;
+                }
+                while (conditionIndex < outerConditions.size() && outerConditions[conditionIndex]->member == begin) {
+                    outerCache(*outerConditions[conditionIndex++], true, *conditions);
+                    ++cacheStatements;
+                }
+            }
+            if (runIndex < guards.runs.size() && guards.runs[runIndex].begin <= begin) {
+                const auto& run = guards.runs[runIndex];
+                const auto first = batch.statements.size();
+                std::string preparation;
+                if (run.begin == begin) {
+                    privateLoads = loads ? *loads : ValueNames{};
+                    privateConditions = conditions ? *conditions : ValueNames{};
+                    if (slots) {
+                        runEnabled = slots->add("bool", "f54_write_enabled_" + number(begin));
+                        if (run.producers.size() >= maxFunctionOps) endSegment();
+                        batch.statements.push_back({{}, assignment(runEnabled, scope.predicate(run.enable))});
+                        std::size_t count = 0;
+                        for (const auto producer : run.producers) {
+                            auto code = emitGuardCaches(inside, producer, privateLoads, privateConditions);
+                            code += emitProducer(inside, producer, false, false);
+                            if (!code.empty())
+                                batch.statements.push_back({{}, guarded(runEnabled, code)});
+                            if (++count % maxFunctionOps == 0) endSegment();
+                        }
+                    } else {
+                        preparation = openGuard(scope.predicate(run.enable));
+                        for (const auto producer : run.producers) {
+                            preparation += emitGuardCaches(inside, producer, privateLoads, privateConditions);
+                            preparation += emitProducer(inside, producer, false);
+                        }
+                    }
+                    batch.guardedValues += run.producers.size();
+                    batch.groupedWrites += run.end - run.begin;
+                    batch.writeGroupIds.push_back(run.id);
+                }
+                preparation += emitGuardCaches(inside, begin, privateLoads, privateConditions);
+                const auto firstWrite = batch.statements.size();
+                if (operations.size() > maxFunctionOps && arrayWrite(graph, states, op)) {
+                    while (i < std::min(run.end, chunkEnd) && arrayWrite(graph, states, operations[i]) &&
+                           !guardedLoads.contains(i) && !guardedConditions.contains(i)) ++i;
+                    auto statements = arrayWrites(graph, inside, operations.subspan(begin, i - begin),
+                                                        false, maxFunctionOps, true, rewriteRange(begin, i - begin));
+                    for (auto& statement : statements) batch.statements.push_back(std::move(statement));
+                } else {
+                    batch.statements.push_back(inside.groupWrite(op, direct(begin)));
+                }
+                if (slots) {
+                    // The enable is sampled once even if writes mutate the
+                    // storage from which it was computed.
+                    batch.statements[firstWrite].code.insert(0, openGuard(runEnabled) + preparation);
+                    batch.statements.back().code += closeGuard;
+                } else {
+                    batch.statements[first].code.insert(0, preparation);
+                }
+                if (i == run.end) {
+                    if (!slots) batch.statements.back().code += closeGuard;
+                    ++runIndex;
+                }
+                continue;
+            }
+            if (const auto found = guards.producers.find(op); found != guards.producers.end()) {
+                privateLoads = loads ? *loads : ValueNames{};
+                privateConditions = conditions ? *conditions : ValueNames{};
+                std::string preparation;
+                for (const auto producer : found->second) {
+                    preparation += emitGuardCaches(inside, producer, privateLoads, privateConditions);
+                    preparation += emitProducer(inside, producer, true);
+                }
+                preparation += emitGuardCaches(inside, begin, privateLoads, privateConditions);
+                batch.statements.push_back(scope.guardedWrite(op, preparation, direct(begin)));
+                batch.guardedValues += found->second.size();
+                continue;
+            }
+            const auto results = graph.opResults(op);
+            if (results.size() == 1 && guards.deferred.contains(results.front())) {
+                // Retain the operation's scheduled position for shape
+                // verification. The guarded writer emits its construction.
+                batch.statements.push_back({op, "\n"});
+                continue;
+            }
+            if (operations.size() > maxFunctionOps && arrayWrite(graph, states, op)) {
+                const auto limit = std::min(chunkEnd, runIndex < guards.runs.size() ? guards.runs[runIndex].begin
+                                                                                   : operations.size());
+                while (i < limit && arrayWrite(graph, states, operations[i]) &&
+                       !guards.producers.contains(operations[i]) &&
+                       (loadIndex == outerLoads.size() || outerLoads[loadIndex]->member != i) &&
+                       (conditionIndex == outerConditions.size() || outerConditions[conditionIndex]->member != i)) ++i;
+                if (i - begin > maxFunctionOps || (slots && i - begin > 1)) {
+                    auto statements = arrayWrites(graph, scope, operations.subspan(begin, i - begin), peeled,
+                                                        maxFunctionOps, false, rewriteRange(begin, i - begin));
+                    for (auto& statement : statements) batch.statements.push_back(std::move(statement));
+                    continue;
+                }
+            }
+            for (auto j = begin; j < i; ++j) {
+                auto lowered = lower(scope, operations[j], Phase::Compute, peeled,
+                                     local ? &local->members[j] : nullptr);
+                if (local && !local->provenanceAliases.empty()) {
+                    if (const auto common = local->provenanceAliases.find(operations[j]);
+                        common != local->provenanceAliases.end()) {
+                        for (auto& statement : lowered.statements)
+                            statement.provenanceOperations.insert(statement.provenanceOperations.end(),
+                                common->second.begin(), common->second.end());
+                    }
+                }
+                append(batch, std::move(lowered));
+            }
+        }
+        if (slots) endSegment();
+        return cacheStatements;
+    };
+    const auto blocks = [maxFunctionOps](std::size_t operations) {
+        return operations / maxFunctionOps + (operations % maxFunctionOps != 0);
+    };
+    const auto eventCount = blocks(schedule.cones.event.size());
+    const auto outputCount = blocks(schedule.cones.output.size());
+    const auto nodeCount = schedule.nodes.size();
+    const auto stateCount = schedule.states.size();
+    const auto& activitySlots = shape.activity.slots;
+    std::vector<ShapeBatch> eventShapes(eventCount), outputShapes(outputCount);
+    std::vector<ShapeBatch> nodeShapes(nodeCount), nbaShapes(stateCount);
+    const auto lowerCone = [&](std::size_t block, std::span<const OperationId> operations,
+                               Phase phase, const ValueNames& persistent, ShapeBatch& batch) {
+        const auto begin = block * maxFunctionOps;
+        const auto members = operations.subspan(begin, std::min(maxFunctionOps, operations.size() - begin));
+        const auto local = localValues(graph, members, persistent,
+                                       phase == Phase::Event ? "f54_el_" : "f54_ol_", batch.statements, elements);
+        const Lowering scope(graph, phase, persistent, computeNames, states, boundaries, shape.activity, partition::noNode,
+                             false, &local, &elements);
+        const auto counted = scope.withReadStats(batch.reads).withOutputPublications(publications);
+        for (const auto operation : members)
+            append(batch, lower(counted, operation, phase));
+    };
+    shape.nodes.resize(nodeCount);
+    shape.nodeSegments.resize(nodeCount);
+    shape.nodeDispatchStatements.resize(nodeCount);
+    shape.nodeUsesActivityTables.resize(nodeCount);
+    shape.nodeGates.resize(nodeCount);
+    shape.nodePrologues.resize(nodeCount);
+    shape.nodeEpilogues.resize(nodeCount);
+    shape.decodeFamilies.resize(schedule.decodeFamilies.size());
+    simplify::parallelFor(eventCount + outputCount + nodeCount + stateCount, threads, [&](std::size_t slot) {
+        if (slot < eventCount) {
+            lowerCone(slot, schedule.cones.event, Phase::Event, eventNames, eventShapes[slot]);
+            return;
+        }
+        slot -= eventCount;
+        if (slot < outputCount) {
+            lowerCone(slot, schedule.cones.output, Phase::Output, outputNames, outputShapes[slot]);
+            return;
+        }
+        slot -= outputCount;
+        if (slot < nodeCount) {
+            const auto& node = schedule.nodes[slot];
+            auto& batch = nodeShapes[slot];
+            if (node.decodeFamily) {
+                const auto family = *node.decodeFamily;
+                auto& layout = shape.decodeFamilies.at(family);
+                layout = planDecoder(schedule.decodeFamilies.at(family), slot, computeNames, boundaries, shape.activity);
+                batch.statements.push_back(lowerDecoder(schedule.decodeFamilies[family], node, layout, shape.activity,
+                                                        graph, publications));
+                shape.nodeGates[slot] = gate(graph, event, node.gate);
+                shape.nodeDispatchStatements[slot] = 1;
+                shape.nodeUsesActivityTables[slot] = !layout.words.empty();
+                return;
+            }
+            std::array<std::size_t, inlineActivityWords + 1> words{};
+            std::array<std::uint64_t, inlineActivityWords + 1> backwardMasks{};
+            std::size_t wordCount = 0;
+            PublicationRows valuePublications, statePublications;
+            for (const auto op : node.members) {
+                if (partition::isWrite(graph.opKind(op))) {
+                    const auto state = states.at(partition::stateDeclaration(graph, op)).index;
+                    if (shape.activity.states[state].tableBegin != partition::noNode)
+                        planPublication(statePublications, state);
+                }
+                for (const auto id : graph.opResults(op)) {
+                    const auto boundary = boundaries.find(id);
+                    if (boundary == boundaries.end() || schedule.boundaries[boundary->second].producer != slot)
+                        continue;
+                    const auto& row = shape.activity.values[boundary->second];
+                    if (row.fallback != partition::noNode) {
+                        planPublication(valuePublications, row.fallback);
+                        continue;
+                    }
+                    if (row.readsProducer || wordCount > inlineActivityWords) continue;
+                    for (const auto& mask : row.words) {
+                        const auto end = words.begin() + wordCount;
+                        const auto found = std::find(words.begin(), end, mask.word);
+                        if (found == end)
+                            words[wordCount++] = mask.word;
+                        backwardMasks[found - words.begin()] |= mask.backward;
+                        if (wordCount > inlineActivityWords) break;
+                    }
+                }
+            }
+            const auto aggregated = std::span(words).first(wordCount <= inlineActivityWords ? wordCount : 0);
+            const auto* rewrite = localPlan ? &localPlan->nodes.at(slot) : nullptr;
+            const auto fallback = rewrite && rewrite->guards ? partition::GuardedWrites{}
+                                                             : planGuardedWrites(graph, node, persistentValues);
+            const auto& guards = rewrite && rewrite->guards ? *rewrite->guards : fallback;
+            const bool splitNode = segmentLargeSupernodes && node.members.size() > maxFunctionOps;
+            auto* segments = splitNode ? &shape.nodeSegments[slot] : nullptr;
+            SegmentLocals segmentLocals;
+            std::vector<std::size_t> ends;
+            std::size_t omitted = 0;
+            const auto local = splitNode
+                ? segmentValues(graph, node.members, computeNames, elements, guards, rewrite, segmentLocals)
+                : localValues(graph, node.members, computeNames, "f54_l_", batch.statements,
+                              elements, guards.deferred, rewrite, &omitted);
+            ValueNames loads, conditions;
+            const auto activitySlot = activitySlots[slot];
+            shape.nodeUsesActivityTables[slot] = !valuePublications.empty() || !statePublications.empty();
+            const Lowering compute(graph, Phase::Compute, computeNames, computeNames, states,
+                                   boundaries, shape.activity, activitySlot, !node.gate.empty(), &local,
+                                   &elements, aggregated, &valuePublications, &statePublications,
+                                   rewrite, &loads, &conditions);
+            for (std::size_t i = 0; i < aggregated.size(); ++i)
+                appendActivityAccumulator(shape.activity, activitySlot, aggregated[i], backwardMasks[i],
+                                         shape.nodePrologues[slot], shape.nodeEpilogues[slot], segments);
+            // The dispatcher consumes activity only after this node returns.
+            auto& prologue = shape.nodePrologues[slot];
+            auto& epilogue = shape.nodeEpilogues[slot];
+            appendPublications(valuePublications, "f54_value_changed_", prologue, epilogue,
+                [&](std::size_t row) { return shape.activity.valueTableChanged(row); }, segments);
+            appendPublications(statePublications, "f54_state_changed_", prologue, epilogue,
+                [&](std::size_t state) { return shape.activity.stateChanged(state, activitySlot); }, segments);
+            shape.nodeGates[slot] = gate(graph, event, node.gate);
+            const auto scope = compute.withReadStats(batch.reads).withOutputPublications(publications)
+                                      .withSegmentFrame(splitNode);
+            const auto cacheStatements = lowerWrites(scope, node.members, batch, false, guards, rewrite,
+                &loads, &conditions, &omitted, splitNode ? &segmentLocals : nullptr, splitNode ? &ends : nullptr);
+            shape.nodeDispatchStatements[slot] = batch.statements.size() + omitted - cacheStatements;
+            if (segments) segmentLocals.finish(batch.statements, std::move(ends), *segments);
+            return;
+        }
+        slot -= nodeCount;
+        lowerWrites(nba.withReadStats(nbaShapes[slot].reads), schedule.states[slot].nba, nbaShapes[slot], true, {});
+    });
+
+    std::unordered_set<std::string> declarations;
+    mergeCone(shape, shape.event, shape.eventBlockEnds, eventShapes, declarations);
+    mergeCone(shape, shape.output, shape.outputBlockEnds, outputShapes, declarations);
+    if (!schedule.cones.activityDrivenOutputs) {
+        for (const auto& port : outputs) {
+            const auto member = addPublicPort(shape, graph, port, ports);
+            shape.afterOutput.push_back({{}, outputCode(member, output.value(port.value), graph.valueLogicalType(port.value)),
+                                         {}, port.value});
+        }
+    }
+    std::unordered_set<int64_t> writeGroupIds;
+    for (std::size_t i = 0; i < nodeCount; ++i) {
+        writeGroupIds.insert(nodeShapes[i].writeGroupIds.begin(), nodeShapes[i].writeGroupIds.end());
+        finishBatch(shape, nodeShapes[i], declarations);
+        shape.nodes[i] = std::move(nodeShapes[i].statements);
+        if (std::ranges::any_of(schedule.nodes[i].members, [&](OperationId op) {
+            return graph.opKind(op) == sim::op::systemFunction && grh::systemFunctionEffect(graph, op) == "sample";
+        })) activateSampleNode(shape, activitySlots[i]);
+    }
+    shape.rewrites.writeGroups = writeGroupIds.size();
+    shape.nba.resize(stateCount);
+    for (std::size_t i = 0; i < stateCount; ++i) {
+        finishBatch(shape, nbaShapes[i], declarations);
+        shape.nba[i] = std::move(nbaShapes[i].statements);
+    }
+    return shape;
+}
+
+} // namespace
+
+Shape planShape(const Design& design, const Graph& graph, const Schedule& schedule,
+                std::size_t threads, std::size_t maxFunctionOps, bool dynamicCounts,
+                const LocalPlan* localPlan, bool preciseRoundContinuation,
+                bool activityWordRegisters, bool elidePerfCounters, bool segmentLargeSupernodes) {
+    Shape shape;
+    runAgenda(std::span<const AgendaStep<ShapeStep>>{shapeAgenda}, [&](const auto& step) {
+        switch (step.work) {
+        case ShapeStep::PlanStorageAndScopes:
+            shape = planStorageAndScopes(design, graph, schedule, threads, maxFunctionOps, dynamicCounts,
+                                         localPlan, preciseRoundContinuation, activityWordRegisters,
+                                         elidePerfCounters, segmentLargeSupernodes);
+            break;
+        }
+    });
+    return shape;
+}
+
+} // namespace wolvrix::lib::transform::partition

@@ -17,9 +17,8 @@ namespace {
 
 using namespace core;
 
-enum class Step { Shape, Verify, Stats, Skeleton, Emit };
+enum class Step { Verify, Stats, Skeleton, Emit };
 constexpr std::pair<std::string_view, Step> steps[] = {
-    {"grhsim-emit-shape", Step::Shape},
     {"grhsim-emit-verify", Step::Verify},
     {"grhsim-emit-stats", Step::Stats},
     {"grhsim-emit-skeleton", Step::Skeleton},
@@ -34,8 +33,6 @@ struct Options {
     std::filesystem::path statsOutput;
     std::filesystem::path output;
     SkeletonOptions skeleton;
-    bool preciseRoundContinuation = false;
-    bool segmentLargeSupernodes = false;
 };
 
 void makeParentDirectory(const std::filesystem::path& path)
@@ -204,40 +201,12 @@ public:
                 graph.metadata("grhsim.model") != AttributeValue(std::string("event-staged")))
                 throw std::invalid_argument("Stage three requires an imported event-staged graph");
             const auto key = event_staged::planSessionKey(graph);
-            const auto scheduleKey = partition::scheduleSessionKey(graph);
-            auto* cached = getSessionValue<partition::SessionSchedule>(scheduleKey);
-            const bool hasSchedule = cached && cached->matches(graph) && cached->verified;
             auto* plan = getSessionValue<event_staged::SessionPlan>(key);
-            const bool hasPlan = plan && plan->matches(graph);
-            if (options_.step == Step::Shape) {
-                if (!session())
-                    throw std::invalid_argument("Stage three requires a pass session from local through emit");
-                if (!hasPlan || hasSchedule) {
-                    auto schedule = hasSchedule ? std::move(cached->schedule) : partition::readSchedule(graph);
-                    if (hasSchedule) eraseSessionValue(scheduleKey);
-                    eraseSessionValue(key);
-                    setSessionValue(key, event_staged::SessionPlan{&design(), graph.id(), design().revision(),
-                                                                  std::move(schedule)},
-                                    "f54.stage3-plan");
-                    plan = getSessionValue<event_staged::SessionPlan>(key);
-                }
-                plan->shape.reset();
-                plan->skeleton.reset();
-                plan->verified = false;
-                plan->shape = buildShape(design(), graph, plan->schedule, options_.threads,
-                                         options_.skeleton.maxFunctionOps, options_.skeleton.dynamicCounts,
-                                         plan->local ? &*plan->local : nullptr,
-                                         options_.preciseRoundContinuation,
-                                         options_.skeleton.activityWordRegisters,
-                                         options_.skeleton.elidePerfCounters,
-                                         options_.segmentLargeSupernodes);
-                return result;
-            }
-            if (!hasPlan)
-                throw std::invalid_argument("Run grhsim-emit-shape on the current checkpoint in this session first");
+            if (!plan || !plan->matches(graph))
+                throw std::invalid_argument("Run grhsim-partition-shape on the current checkpoint in this session first");
             if (options_.step == Step::Verify) {
                 if (!plan->shape)
-                    throw std::invalid_argument("Run grhsim-emit-shape again to verify a consumed shape");
+                    throw std::invalid_argument("Run grhsim-partition-shape again to verify a consumed shape");
                 plan->verified = false;
                 plan->skeleton.reset();
                 const auto scheduleIssues = partition::verifySchedule(graph, plan->schedule, options_.threads);
@@ -279,7 +248,7 @@ public:
                 }
             } else if (options_.step == Step::Skeleton) {
                 if (!plan->shape)
-                    throw std::invalid_argument("Run grhsim-emit-shape again to rebuild the skeleton");
+                    throw std::invalid_argument("Run grhsim-partition-shape again to rebuild the skeleton");
                 auto shape = std::move(*plan->shape);
                 plan->shape.reset();
                 plan->skeleton.reset();
@@ -352,24 +321,18 @@ bool applyOption(Options& options, std::string_view key, std::string_view value)
         options.output = value;
         return true;
     }
-    if (key == "-max-function-ops" && (options.step == Step::Shape || options.step == Step::Skeleton))
+    if (key == "-max-function-ops" && options.step == Step::Skeleton)
         return positive(value, options.skeleton.maxFunctionOps);
-    if (key == "-round-continuation" && options.step == Step::Shape) {
-        options.preciseRoundContinuation = value == "precise";
-        return value == "legacy" || value == "precise";
-    }
     if (key == "-dynamic-counts" &&
-        (options.step == Step::Shape || options.step == Step::Skeleton || options.step == Step::Emit)) {
+        (options.step == Step::Skeleton || options.step == Step::Emit)) {
         options.skeleton.dynamicCounts = value == "1";
         return value == "0" || value == "1";
     }
-    if (options.step == Step::Shape || options.step == Step::Skeleton) {
+    if (options.step == Step::Skeleton) {
         bool* setting = nullptr;
         if (key == "-activity-word-registers") setting = &options.skeleton.activityWordRegisters;
         if (key == "-elide-perf-counters") setting = &options.skeleton.elidePerfCounters;
-        if (key == "-segment-large-supernodes" && options.step == Step::Shape)
-            setting = &options.segmentLargeSupernodes;
-        if (key == "-inline-limits" && options.step == Step::Skeleton) setting = &options.skeleton.inlineLimits;
+        if (key == "-inline-limits") setting = &options.skeleton.inlineLimits;
         if (setting) {
             *setting = value == "1";
             return value == "0" || value == "1";

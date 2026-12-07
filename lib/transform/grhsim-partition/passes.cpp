@@ -2,6 +2,7 @@
 
 #include "../grhsim-event-session.hpp"
 #include "core/attributes.hpp"
+#include "transform/grhsim-partition/shape.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <charconv>
@@ -16,13 +17,23 @@ namespace wolvrix::lib::transform::partition {
 namespace {
 using namespace core;
 
-enum class Step { Cones, Coarsen, Partition, Duplicate, Order, Verify, Stats, Local };
+enum class Step { Cones, Coarsen, Partition, Duplicate, Order, Verify, Stats, Local, Shape };
 
 constexpr std::pair<std::string_view, Step> steps[] = {
     {"grhsim-partition-cones", Step::Cones}, {"grhsim-partition-coarsen", Step::Coarsen},
     {"grhsim-partition-partition", Step::Partition}, {"grhsim-partition-duplicate", Step::Duplicate},
     {"grhsim-partition-order", Step::Order}, {"grhsim-partition-verify", Step::Verify},
     {"grhsim-partition-stats", Step::Stats}, {"grhsim-partition-local", Step::Local},
+    {"grhsim-partition-shape", Step::Shape},
+};
+
+struct ShapeOptions {
+    std::size_t maxFunctionOps = 64;
+    bool dynamicCounts = false;
+    bool preciseRoundContinuation = false;
+    bool activityWordRegisters = emit::defaultActivityWordRegisters;
+    bool elidePerfCounters = emit::defaultElidePerfCounters;
+    bool segmentLargeSupernodes = false;
 };
 
 struct Options {
@@ -37,6 +48,7 @@ struct Options {
     std::size_t fixedCost = 0;
     DuplicateOptions duplication;
     LocalOptions local;
+    ShapeOptions shape;
     bool inMemory = false;
     bool crossNodeValues = false;
     bool activityDrivenOutputs = false;
@@ -138,6 +150,10 @@ public:
                 throw std::invalid_argument("Stage two requires an imported event-staged graph " + graph.symbol());
             if (options_.step == Step::Local) {
                 runLocal(graph);
+                return result;
+            }
+            if (options_.step == Step::Shape) {
+                runShape(graph);
                 return result;
             }
             if (options_.inMemory && !session())
@@ -275,6 +291,7 @@ public:
                 }
                 case Step::Cones:
                 case Step::Local:
+                case Step::Shape:
                     break;
             }
             if (cached) {
@@ -294,7 +311,7 @@ public:
     }
 
 private:
-    void runLocal(const Graph& graph)
+    event_staged::SessionPlan& preparePlan(const Graph& graph)
     {
         if (!session())
             throw std::invalid_argument("Stage three requires a pass session from local through emit");
@@ -315,14 +332,30 @@ private:
         plan->shape.reset();
         plan->skeleton.reset();
         plan->verified = false;
-        plan->local = buildLocalPlan(graph, plan->schedule, options_.local, options_.threads);
-        const auto& stats = plan->local->stats;
+        return *plan;
+    }
+
+    void runLocal(const Graph& graph)
+    {
+        auto& plan = preparePlan(graph);
+        plan.local = buildLocalPlan(graph, plan.schedule, options_.local, options_.threads);
+        const auto& stats = plan.local->stats;
         info(graph, "width=" + std::to_string(stats.maskElisions) +
             " cse=" + std::to_string(stats.cse) + " copy=" + std::to_string(stats.copy) +
             " dead=" + std::to_string(stats.dead) + " loads=" + std::to_string(stats.loadElisions) +
             " conditions=" + std::to_string(stats.conditionElisions) +
             " select_logic=" + std::to_string(stats.selectLogic) +
             " select_chains=" + std::to_string(stats.selectChains));
+    }
+
+    void runShape(const Graph& graph)
+    {
+        auto& plan = preparePlan(graph);
+        const auto& options = options_.shape;
+        plan.shape = planShape(design(), graph, plan.schedule, options_.threads, options.maxFunctionOps,
+                               options.dynamicCounts, plan.local ? &*plan.local : nullptr,
+                               options.preciseRoundContinuation, options.activityWordRegisters,
+                               options.elidePerfCounters, options.segmentLargeSupernodes);
     }
 
     Graph& selectGraph()
@@ -376,6 +409,25 @@ bool applyLocalOption(LocalOptions& options, std::string_view key, std::string_v
     *setting = value == "1";
     return true;
 }
+
+bool applyShapeOption(ShapeOptions& options, std::string_view key, std::string_view value)
+{
+    if (key == "-max-function-ops")
+        return parsePositive(value, options.maxFunctionOps, std::numeric_limits<std::size_t>::max());
+    if (key == "-round-continuation") {
+        options.preciseRoundContinuation = value == "precise";
+        return value == "legacy" || value == "precise";
+    }
+    if (value != "0" && value != "1") return false;
+    bool* setting = nullptr;
+    if (key == "-dynamic-counts") setting = &options.dynamicCounts;
+    if (key == "-activity-word-registers") setting = &options.activityWordRegisters;
+    if (key == "-elide-perf-counters") setting = &options.elidePerfCounters;
+    if (key == "-segment-large-supernodes") setting = &options.segmentLargeSupernodes;
+    if (!setting) return false;
+    *setting = value == "1";
+    return true;
+}
 } // namespace
 
 std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
@@ -392,7 +444,8 @@ std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
     for (const auto argument : arguments) {
         const auto separator = argument.find('=');
         const auto key = argument.substr(0, separator);
-        if (argument == "-in-memory" && options.step != Step::Local && seen.insert(key).second) {
+        if (argument == "-in-memory" && options.step != Step::Local && options.step != Step::Shape &&
+            seen.insert(key).second) {
             options.inMemory = true;
             continue;
         }
@@ -413,11 +466,13 @@ std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
                 options.top = value;
                 continue;
             }
-            const auto maxThreads = options.step == Step::Local ? std::numeric_limits<std::size_t>::max()
-                                                               : static_cast<std::size_t>(INT64_MAX);
+            const auto maxThreads = options.step == Step::Local || options.step == Step::Shape
+                ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(INT64_MAX);
             if (key == "-threads" && parsePositive(value, options.threads, maxThreads))
                 continue;
             if (options.step == Step::Local && applyLocalOption(options.local, key, value))
+                continue;
+            if (options.step == Step::Shape && applyShapeOption(options.shape, key, value))
                 continue;
             if (key == "-activity-driven-outputs" && options.step == Step::Cones &&
                 (value == "0" || value == "1")) {

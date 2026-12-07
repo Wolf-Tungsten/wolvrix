@@ -2,12 +2,12 @@
 
 | 规则表 | 登记范围 | 表内条数 | 表内待迁移 |
 | --- | --- | ---: | ---: |
-| [化简表](simplify-rules.md) | 导入、规范化、等价化简、状态改写、结构候选及超节点局部化简 | 64 | 12 |
-| [分图表](partition-rules.md) | 执行域、合并、边界、复制、定序、校验、局部读写与缓存规划，以及共用条目 P-92 | 53 | 1 |
-| [发射表](emit-rules.md) | 形态、骨架、校验和 C++ 发射，以及这些 pass 中尚待迁出的决定 | 107 | 39 |
-| 跨表去重合计 | | 223 | 51 |
+| [化简表](simplify-rules.md) | 导入、规范化、等价化简、状态改写、结构候选及超节点局部化简 | 68 | 12 |
+| [分图表](partition-rules.md) | 执行域、合并、边界、复制、定序、校验、局部读写、缓存和形态规划 | 74 | 0 |
+| [发射表](emit-rules.md) | 固定映射、骨架、校验和 C++ 发射，以及尚待迁出的决定 | 81 | 13 |
+| 跨表去重合计 | | 223 | 25 |
 
-表内条数按各表总表与正文对应的规则计。P-92 在分图表与发射表共用一个编号，是跨表去重时唯一合并的条目。规则编号按 F55 §4.1 分配，`S-nn` 为化简，`P-nn` 为分图，`E-nn` 为发射。已分配编号不复用，迁移期间保留在现有实现所在的表中。F54 的 P1～P5 为正确性性质编号。
+表内条数按各表总表与正文对应的规则计。P-92 登记分段规划，E-13 登记按既定段界发射。规则编号按 F55 §4.1 分配，`S-nn` 为化简，`P-nn` 为分图，`E-nn` 为发射。已分配编号不复用，迁移期间保留在现有实现所在的表中。F54 的 P1～P5 为正确性性质编号。
 
 ## 四段流水线与现有 pass 去向
 
@@ -35,7 +35,7 @@
 | `grhsim-partition-verify` | 分图 | 一致 |
 | `grhsim-partition-stats` | 分图，统计超节点、成员、边界和复制 | 旧成本统计已撤下 |
 | `grhsim-partition-local` | 分图，规划状态版本复用、聚合读写和缓存 P-61～P-65，并调用化简规则库 S-61～S-70 | §8.4 的局部化简调用 |
-| `grhsim-emit-shape` | S-31～S-34 的静态等价改写迁化简，存储、守卫、分段 P-92 和叶搬运 P-52 等形态选择迁分图，含 E-10 的固定映射留发射 | §9.2 逐条判定 |
+| `grhsim-partition-shape` | 分图，规划存储、守卫、分段与各操作形态，调用局部化简 S-31～S-34 和固定发射映射 | §8.4、§9.2。E-10 等映射在规划扫描中调用 |
 | `grhsim-emit-verify` | 固定及局部计划校验由发射入口执行 | §9.2 列为发射，E-91 登记局部计划的专属校验 |
 | `grhsim-emit-stats` | 发射，统计 Compute 成员和改写 | 旧成本统计已撤下 |
 | `grhsim-emit-skeleton` | 批次、分派和内联等结构选择迁分图。按 P-92 段界写函数的 E-13、按既定活动字汇总续轮请求的 E-26，以及固定骨架和来源映射留发射 | §9.2 逐条判定 |
@@ -45,7 +45,7 @@
 
 ## 分图日程 v0
 
-本表按现有执行次序登记分图准备、结构动作、合法化与定序，以及后续的校验、统计和局部规划。`scripts/f54/partition.py` 的 `STEPS` 依次调用阶段二的分图 pass，`lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::run` 分派具体入口。`partitionGraph`、`duplicateGraph`、`orderGraph` 和 `optimizeOrderedGraph` 各通过 `partitionAgenda`、`duplicateAgenda`、`orderAgenda` 和 `orderedGraphAgenda` 调用 `runAgenda`。`classifyCones` 和 `coarsenGraph` 是固定的前置准备步。`scripts/f54/emit.py` 在 shape 前运行 `grhsim-partition-local`，在各超节点内通过 `localAgenda` 执行局部步骤。完整驱动在上游运行 `grhsim-guide-static-activity` 发布原活动率注记，进入分图前运行 `grhsim-guide-model` 发布空采样结果。
+本表按现有执行次序登记分图准备、结构动作、合法化与定序，以及后续的校验、统计和局部规划。`scripts/f54/partition.py` 的 `STEPS` 依次调用阶段二的分图 pass，`lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::run` 分派具体入口。`partitionGraph`、`duplicateGraph`、`orderGraph` 和 `optimizeOrderedGraph` 各通过 `partitionAgenda`、`duplicateAgenda`、`orderAgenda` 和 `orderedGraphAgenda` 调用 `runAgenda`。`classifyCones` 和 `coarsenGraph` 是固定的前置准备步。`scripts/f54/emit.py` 先通过 `grhsim-partition-local` 和 `localAgenda` 规划各超节点局部读写，再通过 `grhsim-partition-shape` 运行 `shapeAgenda`。完整驱动在上游运行 `grhsim-guide-static-activity` 发布原活动率注记，进入分图前运行 `grhsim-guide-model` 发布空采样结果。
 
 | 步 | 所在 pass | 动作及规则 | 挑选方式 | 停止条件 | 变体／可选项 |
 | --- | --- | --- | --- | --- | --- |
@@ -74,7 +74,7 @@
 | 校验 | `grhsim-partition-verify` | 校验 P-100～P-110 | 独立核对归属、门、顺序、NBA、激活、锥、副本、边界及解码族 | 检查完毕，失败则驱动停 | 校验通过可写检查点 |
 | 统计 | `grhsim-partition-stats` | [分图结构统计](partition-rules.md#分图结构统计) | 汇总节点、边、状态和可用的复制、解码统计 | 汇总完成，有输出路径时写 JSON | `cross-node-values` 默认关，开启时增加跨节点已发布值统计 |
 | `SimplifyAndPlanReadsWrites` 局部化简与读写规划 | `grhsim-partition-local` | `reuseStateRead` P-61、`planElementRead` P-62、`planRowReads` P-63、`planAggregateWrite` P-64、`planCaches` P-65，交错调用 S-61～S-70 | 各 Compute 节点先建立守卫与状态版本，按原成员顺序交错应用，再依次行投影、删死代码、规划缓存 | 完成节点内各趟扫描 | 九个局部布尔选项默认开，见[分图开关清单](partition-rules.md#开关清单) |
-| `buildShape` 的可选分段步（待迁移） | `grhsim-emit-shape` / `grhsim-emit-skeleton` | P-92 | `grhsim-partition-local` 之后，shape 为成员数超限且走普通节点路径的超节点选段界，skeleton 消费段界 | 扫完成员及适用的守卫生产者 | `segment-large-supernodes` 默认关，`max-function-ops` 默认 64 |
+| `PlanStorageAndScopes` 形态规划 | `grhsim-partition-shape` | P-23、P-45～P-52、P-81～P-93，交错调用 S-31～S-34 和固定发射映射 | 先按根图和已定调度规划存储，随后分 Event、Output、Compute、NBA 按各自原顺序遍历。Compute 内规划活动聚合、守卫、写批及可选段界 | 各阶段扫描及形态记录归并完成 | `segment-large-supernodes` 默认关，`max-function-ops` 默认 64 |
 
 本版动作沿用各自有序单趟扫描（`CandidateSelection::All`、`AgendaStop::AfterScan`），初始组合和效果步骤分别交错执行各自动作。成环剥离是定序中的合法化循环（`CandidateSelection::Best`、`AgendaStop::NoApplicableCandidate`），应用原状态优先键。分图模式、画像、容量和复制相关选项为各动作的变体或参数，检查点、会话存储、来源及统计开关仍按各 pass 的原入口生效。日程对应规则和参数的细节见[分图表](partition-rules.md)及其[开关清单](partition-rules.md#开关清单)。
 
@@ -116,17 +116,17 @@
 | `-wide-slices` | 1 | 宽值局部位段投影，S-68 |
 | `-aggregates` | 1 | 常下标选臂、快照读取、单叶直接读写，S-69、P-62～P-64，后续使用见 P-90、E-40、E-75 |
 | `-effect-nodes` | 1 | 将局部计划扩展到写及调用节点，S-61～S-70、P-61～P-65 |
-| `-max-function-ops`，`--max-function-ops`，`--event-staged-max-function-ops`，`F54_MAX_FUNCTION_OPS` | 64，香山入口接受 1～2147483647 | shape、skeleton 参数，控制批次、作用域、活动表上限和节点分段。P-07、P-11、P-14、P-17～P-18、P-23、P-89、P-92、E-12～E-15 |
+| `-max-function-ops`，`--max-function-ops`，`--event-staged-max-function-ops`，`F54_MAX_FUNCTION_OPS` | 64，香山入口接受 1～2147483647 | `grhsim-partition-shape`、`grhsim-emit-skeleton` 共用参数，控制批次、作用域、活动表上限和节点分段。P-07、P-11、P-14、P-17～P-18、P-23、P-89、P-92、E-12～E-15 |
 | `-max-tu-functions`，`--max-tu-functions`，`--event-staged-max-tu-functions`，`F54_MAX_TU_FUNCTIONS`，`LOGPERF_TU_FUNCTIONS` | 32，LogPerf 包装 256，香山入口接受 1～2147483647 | skeleton 参数，控制翻译单元函数和表数量、活动表分片。P-06、P-07、P-14 |
 | `-max-eval-rounds`，`--max-eval-rounds`，`--max-round`，`F54_MAX_EVAL_ROUNDS` | pass／独立入口默认 256，香山脚本默认 100000，F54 香山、ROB、LogPerf 包装默认传 256 | 求值收敛上限，E-11 |
 | `-max-fixed-point-rounds` | 256 | 固定点内部迭代上限，E-15 |
 | `-dispatch`，`--dispatch`，`--event-staged-dispatch`，`F54_DISPATCH` | skeleton 默认 `switch`，外围省略，Make 空 | 切换 `switch`／`straight`，影响扫描、内联、活动字和 TU 估算，P-06、P-15～P-19、P-21、E-23。E-26 按选定入口汇总续轮请求 |
-| `-round-continuation`，`--round-continuation`，`--event-staged-round-continuation`，`F54_ROUND_CONTINUATION` | shape 默认 `legacy`，外围省略，Make 空 | 切换 `legacy`／`precise`，P-12～P-13、P-20～P-21、P-84～P-85、E-01、E-11、E-17～E-19、E-22、E-25～E-26、E-73、E-77、E-92 |
-| `-dynamic-counts`，`--dynamic-counts`，`--event-staged-dynamic-counts`，`F54_DYNAMIC_COUNTS` | 0 | shape、skeleton、emit 须一致。插桩并保留性能计数，关闭活动字寄存器或预算内联等形态，P-15～P-17、P-19、P-21、E-02、E-05～E-06、E-21～E-22、E-73～E-75、E-77、E-90 |
+| `-round-continuation`，`--round-continuation`，`--event-staged-round-continuation`，`F54_ROUND_CONTINUATION` | `grhsim-partition-shape` 默认 `legacy`，外围省略，Make 空 | 切换 `legacy`／`precise`，P-12～P-13、P-20～P-21、P-84～P-85、E-01、E-11、E-17～E-19、E-22、E-25～E-26、E-73、E-77、E-92 |
+| `-dynamic-counts`，`--dynamic-counts`，`--event-staged-dynamic-counts`，`F54_DYNAMIC_COUNTS` | 0 | `grhsim-partition-shape`、`grhsim-emit-skeleton` 和 `grhsim-emit-emit` 须一致。插桩并保留性能计数，关闭活动字寄存器或预算内联等形态，P-15～P-17、P-19、P-21、E-02、E-05～E-06、E-21～E-22、E-73～E-75、E-77、E-90 |
 | `-inline-limits`，`--inline-limits`，`--event-staged-inline-limits`，`F54_INLINE_LIMITS` | skeleton 默认 0，外围省略，Make 空 | 动态计数关闭时为 switch 启用带字节预算的内联选型，P-17 |
-| `-activity-word-registers`，`--activity-word-registers`，`--event-staged-activity-word-registers`，`F54_ACTIVITY_WORD_REGISTERS` | pass 0，Make 空 | 允许在适用位置用局部活动字，P-15～P-16、P-19～P-21、P-84、E-19 |
-| `-elide-perf-counters`，`--elide-perf-counters`，`--event-staged-elide-perf-counters`，`F54_ELIDE_PERF_COUNTERS` | pass 0，Make 空 | 省性能计数，动态计数强制保留，E-21、E-74～E-75 |
-| `-segment-large-supernodes`，`--segment-large-supernodes`，`--event-staged-segment-large-supernodes`，`F54_SEGMENT_LARGE_SUPERNODES` | shape 默认 0，外围省略，Make 空 | 大节点分段及跨段帧，P-17、P-81、P-87、P-89、P-92、E-13 |
+| `-activity-word-registers`，`--activity-word-registers`，`--event-staged-activity-word-registers`，`F54_ACTIVITY_WORD_REGISTERS` | 形态规划和骨架均默认 0，Make 空 | 允许在适用位置用局部活动字，P-15～P-16、P-19～P-21、P-84、E-19 |
+| `-elide-perf-counters`，`--elide-perf-counters`，`--event-staged-elide-perf-counters`，`F54_ELIDE_PERF_COUNTERS` | 形态规划和骨架均默认 0，Make 空 | 省性能计数，动态计数强制保留，E-21、E-74～E-75 |
+| `-segment-large-supernodes`，`--segment-large-supernodes`，`--event-staged-segment-large-supernodes`，`F54_SEGMENT_LARGE_SUPERNODES` | `grhsim-partition-shape` 默认 0，外围省略，Make 空 | 大节点分段及跨段帧，P-17、P-81、P-87、P-89、P-92、E-13 |
 | `F54_PROVENANCE`，`LOGPERF_PROVENANCE` | 进程未设时关，值 `1` 开，LogPerf 包装默认传 1 | 来源保留、覆盖检查、虚拟行和旁表，S-02、S-06～S-09、S-11、S-13、S-61～S-62、P-22、P-70～P-71、P-127～P-128、E-01、E-07～E-08、E-23、E-72、E-80、E-95 |
 | `-cross-node-values`，`WOLVRIX_F54_CROSS_NODE_VALUES` | pass 关，完整驱动仅环境值 `1` 打开，LogPerf staged 包装显式开启 | 分图统计 JSON 附加跨节点已发布值统计 |
 | `-model-output` | 各统计 pass 路径空，F54 驱动显式指定阶段内报告路径 | 结构统计 JSON，F54 驱动沿用各段的 `model.json` 路径 |
@@ -166,14 +166,13 @@ F54 的独立生成、专用香山、ROB 和 LogPerf 目标有各自的转发列
 
 ## 待迁移规则
 
-按规则的现有实现段统计。发射表的 P-92 与分图表的 P-92 是同一条从发射迁往分图的规则，汇总只计一次。
+按规则的现有实现段统计。
 
 | 来源段 | 去向段 | 不重复条数 |
 | --- | --- | ---: |
 | 化简 | 分图 | 12 |
-| 发射 | 化简 | 4 |
-| 发射 | 分图 | 35 |
-| 合计 | | 51 |
+| 发射 | 分图 | 13 |
+| 合计 | | 25 |
 
 | 来源 → 去向 | 类别 | 规则 | 迁移风险 |
 | --- | --- | --- | --- |
@@ -181,10 +180,8 @@ F54 的独立生成、专用香山、ROB 和 LogPerf 目标有各自的转发列
 | 化简 → 分图 | 反馈内位片 | P-121～P-126 | 现有切点分析和片段物化共同展开位依赖，供 S-18 区分伪环与真环、S-20 收缩残余真环。迁移前需明确分析和物化各自的归属，以及化简如何保留所需的位依赖 |
 | 化简 → 分图 | 构造、切片和数组读选择 | P-127～P-129 | 旧活动率判据分别比较新增切片与消除的运算、逐字段展开与旧构造，以及叶读与根选择的成本。保留现有改写决策和边界候选 |
 | 化简 → 分图 | 写口合并和标注 | P-130～P-131 | 保持事件门、优先写序及独立使能。写组注记与 P-77 的依赖和终止边界相连 |
-| 发射 → 化简 | 静态等价改写 | S-31～S-34 | 直接提前全图改写可能改变成员、公开值、槽名和来源。局部应用需保留可用性和可见性 |
-| 发射 → 分图 | 读取缓存、存储和表达式表示 | P-45～P-52、P-81～P-83、P-90～P-91、P-93 | 保留状态版本、缓存作用域、叶布局、位偏移、结果槽和发布边界 |
-| 发射 → 分图 | 守卫、写批和活动通知 | P-12～P-13、P-20～P-21、P-84～P-89 | 保持守卫求值时机、成员顺序和状态唤醒。重新分组可能改变掩码、帧和续轮行为 |
-| 发射 → 分图 | 运行入口及代码边界 | P-11、P-14～P-19、P-23、P-92 | 保持调用顺序、函数签名、成员、活动字与共享帧的传递方式 |
+| 发射 → 分图 | 活动通知 | P-12～P-13、P-20～P-21 | 保留活动字行、后向位、重采样与续轮标记，以及局部活动字的同步边界 |
+| 发射 → 分图 | 运行入口及代码边界 | P-11、P-14～P-19 | 保持调用顺序、函数签名、成员、活动字与共享帧的传递方式 |
 | 发射 → 分图 | 翻译单元切分 | P-06～P-07 | 归属待定。保持文件分组、字节估算和表项预算，代码分组会影响来源的虚拟行分配 |
 
 P-22 沿用原编号，归固定发射。它依据已定成员汇总来源，与 E-07、E-08、E-23 一起记录调试信息。

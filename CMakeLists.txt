@@ -161,6 +161,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-simplify/local-rules.cpp
     lib/transform/grhsim-simplify/normalize.cpp
     lib/transform/grhsim-simplify/passes.cpp
+    lib/transform/grhsim-simplify/shape-rules.cpp
     lib/transform/grhsim-simplify/state-declarations.cpp
     lib/transform/grhsim-simplify/verify.cpp
     lib/transform/grhsim-guide/model.cpp
@@ -173,6 +174,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-partition/local.cpp
     lib/transform/grhsim-partition/partition.cpp
     lib/transform/grhsim-partition/passes.cpp
+    lib/transform/grhsim-partition/shape.cpp
     lib/transform/grhsim-partition/verify.cpp
     lib/transform/grhsim-emit/passes.cpp
     lib/transform/grhsim-emit/shape.cpp

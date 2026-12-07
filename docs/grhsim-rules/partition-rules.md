@@ -7,6 +7,7 @@
 | P-03 | 求闭包并分配锥归属 | `grhsim-partition-cones` | 分图 | 已实现 | `classifyCones` |
 | P-04 | 标记跨相位和输出可见值 | `grhsim-partition-cones` | 分图 | 已实现 | `classifyCones` |
 | P-05 | 按副作用拓扑建立 Compute 单运算单位 | `grhsim-partition-coarsen` | 分图 | 已实现 | `coarsenGraph` |
+| P-23 | 按操作数切分 Event 和 Output 锥作用域 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
 | P-30 | 唤醒源指纹与效果区间 | `grhsim-partition-partition` | 分图 | 已实现 | `InitialCombinational` 的准备 |
 | P-31 | 同源组合超节点合并 | `grhsim-partition-partition` | 分图 | 已实现 | `sameSourceMerge` |
 | P-32 | 同源合并不限容量 | `grhsim-partition-partition` | 分图 | 已实现 | `sameSourceMerge` 的无上限变体 |
@@ -22,6 +23,14 @@
 | P-42 | graph 合并数据邻居和共同读者 | `grhsim-partition-partition` | 分图 | 已实现 | `graphCostMerge` |
 | P-43 | equal 只做初始合并及私有并入 | `grhsim-partition-partition` | 分图 | 已实现 | `AdjacentCost`、`GraphCost` 的 equal 跳过变体 |
 | P-44 | 计入一次超节点进入的固定代价 | `grhsim-partition-partition` | 分图 | 已实现 | `adjacentCostMerge`、`graphCostMerge` |
+| P-45 | 串接值采用元素表示 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-46 | 数组读整行展开或借用 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-47 | 元素投影展开或调用位段复制 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-48 | 位串拼接的平铺、字内汇聚与配对树 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-49 | 重复叶的汇编改为填充 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-50 | 大参数系统任务改用描述符表 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-51 | 数组常量的零初始化、填充与列举 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-52 | 选择拼接操作数的叶搬运形态 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
 | P-61 | 共享同一状态版本的重复读 | `grhsim-partition-local` | 分图 | 已实现 | `reuseStateRead` |
 | P-62 | 从整数组状态快照改为单叶直读 | `grhsim-partition-local` | 分图 | 已实现 | `planElementRead` |
 | P-63 | 把未发布的行快照拆成消费处投影 | `grhsim-partition-local` | 分图 | 已实现 | `planRowReads` |
@@ -38,7 +47,19 @@
 | P-78 | 节点内先供数和读状态，再按写序执行 | `grhsim-partition-order` | 分图 | 已实现 | `LegalizeAndOrder`、`RefreshOrderedGraph` |
 | P-79 | 将私有组合运算下沉到后续写节点 | `grhsim-partition-order` | 分图 | 已实现 | `sinkPrivateCalculation` |
 | P-80 | 跨至多八个组合节点推迟兼容写 | `grhsim-partition-order` | 分图 | 已实现 | `DelayCompatibleWrites` |
-| P-92 | 大超节点的函数分段 | `grhsim-emit-shape` / `grhsim-emit-skeleton` | 分图 | 待迁移 → 分图 | `buildShape` 的可选分段步（待迁移） |
+| P-81 | 选择持久槽、锥局部值与超节点局部值 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-82 | 为活动驱动输出选择直写、镜像和收敛后发布 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-83 | 选择边界值发布的变化检测方式 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-84 | 合并超节点内的活动字更新 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-85 | 合并重复的值表或状态表通知 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-86 | 用同组同使能的相邻写建立共享守卫段 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-87 | 将专属生产者移入共享写守卫段 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-88 | 将孤立写的宽数据构造移入写守卫 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-89 | 连续数组写选择表驱动或非内联批 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-90 | 选择宽写口的位段比较形态 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-91 | 从常量密度选择解码查找结构 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-92 | 大超节点的函数分段 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
+| P-93 | 同型输入镜像的单叶条件写 | `grhsim-partition-shape` | 分图 | 已实现 | `PlanStorageAndScopes` |
 | P-94 | 解除写组和写节点容量上限 | `grhsim-partition-partition` / `grhsim-partition-order` | 分图 | 已实现 | `GroupAnnotatedWrites`、`sinkPrivateCalculation`、`DelayCompatibleWrites`、`mergeAdjacentWrites` 的无上限变体 |
 | P-95 | 收缩相邻的无标注同门写节点 | `grhsim-partition-order` | 分图 | 已实现 | `mergeAdjacentWrites` |
 | P-96 | 压缩空节点并重建读写者调度 | `grhsim-partition-order` | 分图 | 已实现 | `GroupAnnotatedWrites`、`LegalizeAndOrder`、`RefreshOrderedGraph` |
@@ -58,7 +79,7 @@
 
 **复核记录**　2026-12-07 复核 P-01～P-05、P-30～P-44、P-70～P-80、P-92、P-94～P-97、P-100～P-110，共 47 条，修订 45 条，补登 P-132。
 
-**F55 R14**　2026-12-07 登记现有 48 条规则的动作或步骤对应关系，并完成日程 v0。F55 R17 在 v0 补登记局部化简与读写规划，复核并迁入 P-61～P-65。
+**F55 R14**　2026-12-07 登记现有 48 条规则的动作或步骤对应关系，并完成日程 v0。F55 R17 在 v0 补登记局部化简与读写规划，复核并迁入 P-61～P-65。F55 R18 补登记形态规划，复核 P-23、P-45～P-52、P-81～P-93。
 
 ## 动作与日程
 
@@ -66,9 +87,9 @@
 
 `tryAction` 应用通过检查且判据为正的候选。`runCandidates` 在单个动作内支持按顺序应用全部合格候选（`All`），或每次取最大正判据（`Best`，判据并列保留先遇到的候选）。`AfterScan` 表示一次有序扫描，`NoApplicableCandidate` 表示持续扫描直至无法再应用动作。v0 沿用现有扫描路线。复制在初评排序后采用 `All`、`AfterScan`，每次应用前更新候选并重算判据和预算。
 
-[分图日程 v0 全表](README.md#分图日程-v0)登记从定锥到定序的全部步骤、各 pass 下的动作、候选挑选方式、停止条件与变体，也登记校验、统计、局部化简与读写规划，以及待迁移的 P-92。前置准备和纯拓扑排序、压实、边界重建以日程步登记。上表每条规则对应一个或多个动作或日程步，P-100～P-110 属于独立校验规则。
+[分图日程 v0 全表](README.md#分图日程-v0)登记从定锥到定序的全部步骤、各 pass 下的动作、候选挑选方式、停止条件与变体，也登记校验、统计、局部化简与读写规划，以及形态规划。前置准备和纯拓扑排序、压实、边界重建以日程步登记。上表每条规则对应一个或多个动作或日程步，P-100～P-110 属于独立校验规则。
 
-外层驱动 `scripts/f54/partition.py` 的 `STEPS` 与 `run_partition` 按原 pass 顺序运行，`passes.cpp::StagePass::run` 分派给各 pass 的入口。分图 pass 内由 `partition.cpp::partitionAgenda`、`duplicate.cpp::duplicateAgenda`、`order.cpp::orderAgenda` 与 `order.cpp::orderedGraphAgenda` 各自登记局部步骤，交由 `runAgenda` 逐步执行。`classifyCones` 与 `coarsenGraph` 保留准备算法。各 pass 之间通过会话或检查点传递调度。局部计划步由 `scripts/f54/emit.py` 在形态规划前调用，读取同一会话中的已验证调度或从阶段二检查点恢复。
+外层驱动 `scripts/f54/partition.py` 的 `STEPS` 与 `run_partition` 按原 pass 顺序运行，`passes.cpp::StagePass::run` 分派给各 pass 的入口。分图 pass 内由 `partition.cpp::partitionAgenda`、`duplicate.cpp::duplicateAgenda`、`order.cpp::orderAgenda`、`order.cpp::orderedGraphAgenda` 与 `shape.cpp::shapeAgenda` 各自登记局部步骤，交由 `runAgenda` 逐步执行。`classifyCones` 与 `coarsenGraph` 保留准备算法。各 pass 之间通过会话或检查点传递调度。`scripts/f54/emit.py` 在同一会话中依次执行局部计划和形态规划，使用已验证的调度或从阶段二检查点恢复。
 
 ## 规则条目
 
@@ -280,7 +301,7 @@
 
 各节点先确定守卫、效果区间和状态版本，再按原成员序交错调用等价改写和结构规划。重复状态读 P-61 与等价表达式共享 S-62 共用查重机制，单叶直读 P-62 与数组构造消除 S-69 共用匹配条件，在每个成员的表达式改写后与单叶直写 P-64 依序执行。成员扫描之后依次运行行投影 P-63、死代码消除 S-70、装载和谓词缓存 P-65，再统计保留成员的掩码省略。
 
-直接 pass 的局部布尔选项默认均为 `1`，F54 Python 和 Make 包装沿用这些默认值。发射的 `buildShape` 消费计划，`grhsim-emit-verify` 执行 E-91 的专属校验。
+直接 pass 的局部布尔选项默认均为 `1`，F54 Python 和 Make 包装沿用这些默认值。`grhsim-partition-shape` 消费计划，`grhsim-emit-verify` 执行 E-91 的专属校验。
 
 ### P-61 · 共享同一状态版本的重复读
 
@@ -303,7 +324,7 @@
 - **约束** F54 P1、P4。延后读取至使用处仍须处于快照有效的守卫和时间段。
 - **开关与默认** `-aggregates=1`、`-effect-nodes=1`。
 - **例子** 16×8 位数组状态 `A`，`v=registerReadPort(A)` 的唯一用户为同域的 `u=sliceArray(v,i)`，`i` 为无符号 4 位，所有值均在有效范围内。省略 `v`，`u` 按 `i` 直接读状态叶。
-- **代码位置** `lib/transform/grhsim-partition/local.cpp` 的 `NodePlanner::planAggregateRead`、`planElementRead`、`planRegions`。`lib/transform/grhsim-emit/shape.cpp`，`Lowering::pure`、`arrayRead`、`appendReadIndexes`、`readAddress`。
+- **代码位置** `lib/transform/grhsim-partition/local.cpp` 的 `NodePlanner::planAggregateRead`、`planElementRead`、`planRegions`。`lib/transform/grhsim-emit/shape.cpp`，`Lowering::pure`、`arrayRead`、`readAddress`。
 - **是否固定与归属** 消费者是否在同一分区、读取是否可以延后，决定整数组快照的存储形态。
 - **状态**　已实现。
 
@@ -314,7 +335,7 @@
 - **约束** F54 P1、P4。按所有使用统一选择，任一消费者跨作用域、跨时间段或超出预算就保留快照。
 - **开关与默认** `-aggregates=1`、`-effect-nodes=1`。
 - **例子** 状态 `A` 的形状为 4×2，单叶 56 位，`i` 为无符号 3 位行索引。`r=registerReadArrayPort(A,i)` 产生未发布的 112 位标量行，唯一用户为同域的 `sliceStatic(r,low=48,width=24)`。投影从同一行的前叶取高 8 位、后叶取低 16 位重拼，省略 `r`。`i` 越界时结果为零。对应现有 `partial-flat-array-read` 用例。
-- **代码位置** `lib/transform/grhsim-partition/local.cpp` 的 `NodePlanner::planRowReads`、`planRegions`。`lib/transform/grhsim-emit/shape.cpp`，`Lowering::pure`、`projectedRead`、`arrayRead`、`appendReadIndexes`、`readAddress`、`projectNative`、`readOrZero`。常数在 `include/transform/grhsim-emit/shape.hpp`。
+- **代码位置** `lib/transform/grhsim-partition/local.cpp` 的 `NodePlanner::planRowReads`、`planRegions`。`lib/transform/grhsim-emit/shape.cpp`，`Lowering::pure`、`projectedRead`、`arrayRead`、`readAddress`、`projectNative`、`readOrZero`。地址折叠实现见 S-31。常数在 `include/transform/grhsim-emit/shape.hpp`。
 - **是否固定与归属** 可用多个消费处投影换掉快照，可能重复地址计算、界检查和读叶，收益依当前分区。
 - **状态**　已实现。
 
@@ -328,7 +349,7 @@
 - **约束** F54 P2、P3。保持运行守卫、地址检查、写序和变化后通知。
 - **开关与默认** `-aggregates=1`、`-effect-nodes=1`。
 - **例子** `writeArrayMask(A,fire,en,i,j,data,mask)`，`A` 为 2×4×8 位，`fire,en` 分别为一位事件门及写使能，`i,j` 是 1、2 位索引，`data,mask` 为 8 位。当门和使能均成立时按掩码更新扁平槽 `i*4+j`。
-- **代码位置** `lib/transform/grhsim-partition/local.cpp`，`NodePlanner::planAggregateWrite`。`lib/transform/grhsim-emit/shape.cpp`，`Lowering::write`、`groupWrite`、`guardedWrite`、`makeOperation`、`buildShape` 内的 `lowerWrites`。
+- **代码位置** `lib/transform/grhsim-partition/local.cpp`，`NodePlanner::planAggregateWrite`。`lib/transform/grhsim-emit/shape.cpp`，`Lowering::write`、`groupWrite`、`guardedWrite`、`makeOperation`。`lib/transform/grhsim-partition/shape.cpp` 的 `planStorageAndScopes` 内 `lowerWrites`。
 - **是否固定与归属** 依据数据表示、索引和叶布局选择写入形态。
 - **状态**　已实现。
 
@@ -339,7 +360,7 @@
 - **约束** F54 P1、P4。按当前超节点和守卫的可用性引用局部缓存。
 - **开关与默认** `-loads=1` 控制装载，`-selects=1` 控制条件缓存，`-effect-nodes=1` 控制写与调用节点。
 - **例子** 输入 `x:u8`、条件 `c:u1`，同一守卫作用域中有两条保留的 `a=mux(c,x,y)`、`b=mux(c,z,x)`，其中 `y,z:u8`。两条式子共用首次 `x` 装载和首次 `c != 0`。
-- **代码位置** `lib/transform/grhsim-partition/local.cpp` 的 `NodePlanner::planCaches`、`persistentOperand`、`Uses::add`，`lib/transform/grhsim-simplify/local-rules.hpp` 的 `localOperands`。`lib/transform/grhsim-emit/shape.cpp`，`Lowering::value`、`predicate`、`buildShape` 内的 `lowerWrites`、`emitCache`。固定发射见 E-80。
+- **代码位置** `lib/transform/grhsim-partition/local.cpp` 的 `NodePlanner::planCaches`、`persistentOperand`、`Uses::add`，`lib/transform/grhsim-simplify/local-rules.hpp` 的 `localOperands`。`lib/transform/grhsim-emit/shape.cpp`，`Lowering::value`、`predicate`。`lib/transform/grhsim-partition/shape.cpp` 的 `planStorageAndScopes` 内 `lowerWrites`、`emitCache`。固定发射见 E-80。
 - **是否固定与归属** 局部变量的收益取决于分区后的实际使用次数及守卫安排。
 - **状态**　已实现。
 
@@ -453,12 +474,274 @@
 - **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `optimizeOrderedGraph` 中的 `DelayCompatibleWrites` 步。
 - **归属与状态**　分图，已实现。通过当前分区、门和大小决定组形态，不复制运算，不读画像。
 
+### P-23 按操作数切分 Event 和 Output 锥作用域
+
+- **动作、依据与约束** 在已有的 Event 或 Output 锥内沿排定操作序作连续块，每块最多 `maxFunctionOps` 个原图操作。无持久存储的块内结果在块入口声明，跨块结果由 P-81 分配持久槽。保持 Event 在轮首采样，Output 在收敛后执行（F54 P1、P4）。
+- **条件**
+  - `maxFunctionOps` 须为正。空锥为零块，其余块数为原图操作数除以上限后向上取整。
+  - 有同锥跨块使用、外部读取或列入该锥边界的结果取得或复用持久槽。各块入口声明其余结果。
+  - 块尾登记累计形态语句数，相邻块尾允许相同。至少两个块时，E-12 按块尾发出独立作用域函数。零块或单块沿用统一阶段入口。
+- **是否固定与归属** 有取舍，归分图。无图运算复制，可能引入跨块存储和调用。阈值与已定锥分区决定边界，无画像输入，开销随执行该阶段的频率变化。
+- **开关与默认** `-max-function-ops` 在直接 pass、F54 Python 和 Make 均默认 64 个原图操作。
+- **例子** 上限为 2。Event 锥依次含一位值 `u=bitXor(clk,g)`、`v=bitOr(u,reset)`、`e=edgeDetect(v; posedge)`。前两项组成首块，`u` 留在首块，跨块使用的 `v` 取得持久槽。第二块读取 `v` 并更新边沿历史。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `planStorageAndScopes` 内 `blocks`、`lowerCone`，以及同文件的 `addConeFields`。固定映射由发射的 `mergeCone`、`addCone` 执行，见 E-12。
+- **状态**　已实现。
+
+### P-45 串接值采用元素表示
+
+- **动作** 将可分道的宽位串改为等位宽的扁平叶数组表示。沿 `assign` 和 `concat` 的所有用户递归推导共同叶宽，后续相应操作可以直接传递元素。
+- **依据、条件与约束**
+  - 从根图中 `concat` 或 `assign` 的 >64 位首结果出发。递归遇到已有形状的 Logic 值时直接取其叶宽，即使它是端口、位宽 ≤64 或没有定义或用户。固定点内图不参与。
+  - 拟改变表示的值须是 >64 位无形状 Logic，由 `concat` 或 `assign` 定义且有用户，并排除外部端口、输出和 inout。若由 `assign` 定义，其源须为同总宽 Logic。
+  - 每个用户须为 `assign` 或 `concat`，其中 `assign` 的结果须与该值等宽。每个用户结果递归得出的叶宽须非零、彼此一致并整除该值总宽。成功后将存储形状设为 `{总宽 / 叶宽}`。保持位序和跨边界语义（F54 P1、P2）。
+- **是否固定与归属** 分图。无图运算复制，改变复制、打包和解包的数量。实际执行量取决于用户、分区与活动次数，且同时改变存储和边界形态。
+- **开关与默认** 无，满足条件即用元素表示。
+- **例子** `t : UInt<128> = concat(high:UInt<64>, low:UInt<64>)`，唯一用户 `a : UInt<64>[2] = assign(t)`。原 `t` 是 `unsigned _BitInt(128)`，改为 `std::array<std::uint64_t, 2>`，叶 0 传 `low`、叶 1 传 `high`，后续 `assign` 可直接用元素。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `ElementPlanner::run`、`ElementPlanner::width`、`storageType`。新形态供 `planStorageAndScopes`、`localValues` 和 `segmentValues` 使用。
+- **状态**　已实现。
+
+### P-46 数组读整行展开或借用
+
+- **动作** 单叶直接装载；短行展开逐元素构造；长行先借用源数组的连续指针，越界选择静态全零行，消费方需要实际数组时才拷贝。
+- **依据、条件与约束**
+  - `sliceArray` 及局部计划选中的数组直读或 `sliceArray` 行投影进入 `arrayRead`。状态源带数组形状和索引时，除去结果为无形状 Logic 且宽过状态叶的打包分支（P-47），也进入 `arrayRead`。标量状态及无索引整状态直接转发。
+  - 无形状结果取偏移处一个叶。有形状结果的叶数 `type.width / type.leafWidth()` ≤16 时逐叶构造，>16 时借用数组偏移处的指针。地址带守卫时，标量或短行选择同型零值，长行选择 lambda 内静态全零行的指针。
+  - 指针只用于当次发布，实际写入目标时用 `std::copy`。固定点、公开观察、动态变化计数或有效边界通知触发比较时，以借用源和目的数组的全部叶判变（具体覆盖见 P-83）。保持 F54 P1、P2、P4。
+- **是否固定与归属** 分图。改变叶装载和物化位置。局部槽中的长行在发布时复制，持久发布可先和借用源比较再复制。收益受分区及活动率影响。
+- **开关与默认** 无。
+- **例子** `row = sliceArray(a:UInt<8>[4][17], i:UInt<3>)`，选 `i < 4 ? a.data() + i*17 : zero.data()`。尾维 16 时发射 `std::array<std::uint8_t,16>{a[i*16], a[i*16+1], …, a[i*16+15]}`，越界为同型零数组。ROB r56 `grhsim_Rob_tu210.cpp` 摘录长行借用 `const auto* next = f54_l_1017058.data() + (0);`，`std::copy(next, next + f54_l_6609158.size(), f54_l_6609158.begin());`。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `shape_detail::planRowRead`。发射由 `Lowering::arrayRead`、`Lowering::projectedRead` 和 `Lowering::publish` 执行。
+- **状态**　已实现。
+
+### P-47 元素投影展开或调用位段复制
+
+- **动作** 在元素形态的赋值、静态切片、数组状态读的打包中，在逐叶装载、移位、遮罩和拼接，与零初始化临时量加 `f54_runtime::copyBits` 之间选择。拼接到位串时也逐项判断数组操作数能否展开。
+- **依据、条件与约束**
+  - 普通赋值、静态切片和状态读打包的投影要求两端均为 Logic、叶宽各 ≤131072 位，目标叶数和源覆盖叶数各 ≤16。源覆盖叶数为 `(from % sourceLeaf + count + sourceLeaf - 1) / sourceLeaf`（整数除法），阈值按整叶计。
+  - `assign` 只在存储形状不同、且未命中 S-34 的直接转发时选择投影。展开取两端总宽较小值，回退复制取目标总宽。`sliceStatic` 在有重叠且至少一端有存储形状时选择投影，起点和长度取重叠范围。
+  - 数组状态读须有索引，且结果为无形状 Logic、比源叶宽，才选择打包。展开和回退均使用结果总宽，地址有守卫时越界得零。已由局部计划选中的位段投影（P-63）直接发出原生投影。
+  - `concat` 的单项展开要求位串目标和数组源。目标总宽及源叶宽各 ≤131072 位，源叶数 ≤16。其余数组源在位串目标上走 `copyBits`。
+- **是否固定与归属** 分图。选择显式生成运算还是运行时循环，影响生成体量和动态开销，收益受执行频率及分区影响，无源图运算复制。
+- **开关与默认** 无。
+- **例子** `sliceStatic(a:UInt<8>[4], sliceStart=4) -> UInt<16>` 展开源叶 0 的高 4 位、叶 1 和叶 2 的低 4 位。若 `a:UInt<8>[32]` 且结果为 `UInt<132>`，覆盖 17 叶，发射 `f54_runtime::copyBits(sliced, 132, 0, a, 8, 4, 132);`。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `inlineProjection`、`shape_detail::planConcatLeaf`。消费方为发射的 `Lowering::pure`、`Lowering::assembly` 和 `projectNative`。
+- **状态**　已实现。
+
+### P-48 位串拼接的平铺、字内汇聚与配对树
+
+- **动作** 从按低位到高位的全宽移位或运算，选择先形成相邻配对树，或先汇聚成 64 位字再移入原生宽结果。
+- **依据、条件与约束**
+  - 仅 `concat` 的无形状存储结果参与。先检查配对树，要求结果宽 >4096 且 ≤131072 位、所有操作数的存储均无形状。按高低相邻项合并，奇数尾项直接晋级。最后的单项直接赋给结果。
+  - 未选配对树时，结果宽 >64 且 ≤131072 位、实参数量 ≥64、每个实参均为 ≤64 位的无形状存储，才按低位向高位累入 64 位字。每个填满的字并入结果，越过字边界的高位结转。尾字仅在有剩余位时并入。
+  - 无形状结果的其余情形逐实参处理。位串实参转宽后移位并入，数组实参按 P-47 投影或复制。元素形态的结果见 P-49、P-52。
+- **是否固定与归属** 分图。重组并可能增加窄运算、中间量，减少全宽操作；依据是静态宽度和元数，执行收益取决于活动率，形态会改变函数体量与分区成本。
+- **开关与默认** 无，两阈值直接生效。
+- **例子** 拼接 `(a[0],…,a[64])`，每项 64 位，结果 4160 位，先如 `unsigned _BitInt(128) t0 = (static_cast<unsigned _BitInt(128)>(a[0]) << 64) | static_cast<unsigned _BitInt(128)>(a[1]);`。若 65 项都是 2 位，则先把各项累入 64 位的字，依次并入结果的偏移 0、64、128。F54 R54 `regression-final/reference/directed/very-wide/model/grhsim_top_tu0.cpp` 的真实配对以 `f54_l_4:UInt<79199>` 为高部，`f54_storage_0[0]:UInt<64>` 为低部，生成 `const unsigned _BitInt(79263) f54_c_assembly_2_part_0 = (static_cast<unsigned _BitInt(79263)>(f54_l_4) << 64) | static_cast<unsigned _BitInt(79263)>(f54_storage_0[0]);`。同一组产物中的 `regression-final/reference/directed/native-wide-concat/model/grhsim_top_tu0.cpp` 汇聚低 3 位 `f54_storage_2[0]` 和其上的 64 位 `f54_storage_1[0]`，实际写出 `f54_c_assembly_2_word |= static_cast<std::uint64_t>(f54_storage_1[0]) << 3;`。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `shape_detail::planConcat`。`Lowering::assembly` 发射既定拼接形态。
+- **状态**　已实现。
+
+### P-49 重复叶的汇编改为填充
+
+- **动作** `concat` 或 `arrayCreate` 输出选用元素形态时，把同一叶值的多个逐元素赋值改为一次 `.fill`。
+- **依据、条件与约束** `concat` 或 `arrayCreate` 的目标存储有形状，操作数非空且各项为同一 ValueId。源存储必须是位串，宽度等于目标叶宽，重复数等于目标总宽除以源宽。保持所有叶的位模式。
+- **是否固定与归属** 分图。源图不复制，但由多条发射语句改为库填充。效果随叶数组形态、编译和活动率变化，元素表示本身由分图形态决定。
+- **开关与默认** 无。
+- **例子** `arrayCreate(x:UInt<8>, x, x, x) -> UInt<8>[4]` 从 `bits[0]=x; bits[1]=x; bits[2]=x; bits[3]=x;` 合成 `bits.fill(x);`。ROB r56 `grhsim_Rob_tu65.cpp` 摘录 `f54_c_assembly_5312858.fill(f54_load_4973635);`，目标是 352 项的 `std::array<std::uint64_t, 352>`。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `shape_detail::useRepeatFill`。`Lowering::assembly` 发射填充调用。
+- **状态**　已实现。
+
+### P-50 大参数系统任务改用描述符表
+
+- **动作** 将逐实参发出的 `arg` 初始值列表替换为静态来源表、运行时池基址和调用方提供的描述符缓冲区。
+- **依据、条件与约束**
+  - 任务名去掉一个前导 `$` 后须在 E-46 的支持列表内，过程类型须允许发射。参数数按 `opOperands().subspan(2)` 长度加可选 `sim::kLiteralFormat` 存在位计算，达到 128 用表。运行时格式操作数已计入该区间。FIRRTL `printf` 降成的 `write` 使用此字面量属性。形态判断按属性是否存在计数，空字符串也计一项。
+  - 存在格式字面量时用独立静态 `std::string_view` 描述首项。其余按基址表达式去重。`f54_storage_N[k]` 用池基址和槽号，此前缀下缺少左括号或右括号未在末尾时报错。其他值用自身地址和槽 0。按 Logic、String、Real 选择装载函数。
+  - `monitor/fmonitor` 和 `strobe/fstrobe` 在回调中从 Output 作用域读取。monitor 家族调用 `showMonitorArguments`，strobe 家族及立即执行任务调用 `taskArguments`。
+- **是否固定与归属** 分图。运行时可能增加间接装载，无图运算复制，收益依赖任务次数和可共享存储的分区，静态阈值选择参数形态。
+- **开关与默认** 无。
+- **例子** FIRRTL `printf` 降成 `systemTask(fire, enable, x0, …, x126)`，其中 `name=write`、`firrtl.effectKind=printf`，`sim::kLiteralFormat` 存放字面格式，数据是 127 个 `UInt<8>` 值。发射后得到 `ArgumentSource task_sources[]` 与 `Argument task_values[128]`，再调用 `collectArguments(task_values, task_bases, task_sources, 128)`。只有 126 个同型数据值时，用字面格式和逐个 `arg(x_i, 8, false)` 组成初始值列表。r60 `grhsim_LogPerfEndpoint_tu242.cpp` 摘录 `f54_runtime::collectArguments(task_values, task_bases, task_sources, 2001);`。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `shape_detail::useTaskArgumentTable`。合法性入口为 `lib/dialect/grhsim/ops.cpp` 的 `taskVerifier`，发射由 `Lowering::systemTask`、`Lowering::taskArgumentTable` 完成。
+- **状态**　已实现。
+
+### P-51 数组常量的零初始化、填充与列举
+
+- **动作** 数组常量全零时用值初始化；所有叶相同且非零时用立即调用的 lambda 填充；其余低叶向高叶逐项列举。
+- **依据、条件与约束** `parseBits` 按目标符号和位宽解释并调整 Logic 字面量，再把未知位压为零。带发射存储形状的目标才逐叶生成。String 及 Real 先走各自的字面量路径，无形状 Logic 直接发位串。全零优先于均一判断，单叶非零数组也满足均一。其余按低叶向高叶列举。
+- **是否固定与归属** 分图。选择生成形态并可能引入临时数组和运行时填充。没有图运算复制，实际开销取决于存储在何处及其执行频率。
+- **开关与默认** 无。
+- **例子** `constant(UInt<8>[4], 32'h03030303)` 产生 `[] { std::array<std::uint8_t, 4> data; data.fill(static_cast<std::uint8_t>(((0x3ULL) & 0xffULL))); return data; }()`，若位模式为 `32'h04030201` 则列出叶 1、2、3、4。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `shape_detail::planArrayConstant`。发射的 `literal`、`parseBits` 处理字面值和固定映射。
+- **状态**　已实现。
+
+### P-52 选择拼接操作数的叶搬运形态
+
+- **动作** 拼接结果已采用元素表示时，逐操作数选择直接赋叶、复制连续叶或复制位段。
+- **依据与条件**
+  - 元素存储的 `concat` 先尝试 P-49 的整结果重复填充。其余按最低位操作数起累积位偏移，逐项搬运。
+  - 偏移为目标叶宽整数倍且源存储叶宽等于目标叶宽时，位串源赋一个叶，元素源用 `std::copy` 从该叶开始写入。偏移未对齐或叶宽不同时使用 `copyBits`，从源位 0 起复制源总宽（位）。位串结果中的数组操作数见 P-47。
+- **约束** 保持拼接的低位到高位顺序和每项的位宽。
+- **是否固定与归属** 叶搬运的选择依赖存储形态及对齐关系，影响执行的拷贝操作与函数体量，归分图。
+- **开关与默认** 无独立开关，消费 P-45 的表示选择。
+- **例子** ROB r56 on 的 `grhsim_Rob_tu131.cpp` 中，`f54_storage_34[0]` 是 352 位低部，其上的一叶数组 `f54_l_6041336` 拷入叶 1。代码为 `f54_c_assembly_6486422[0] = f54_storage_34[0];` 及 `std::copy(f54_l_6041336.begin(), f54_l_6041336.end(), f54_c_assembly_6486422.data() + 1);`。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `shape_detail::planConcatLeaf`、`storageType`，发射的 `Lowering::assembly` 消费形态决定。
+- **状态** 已实现。
+
+### P-81 选择持久槽、锥局部值与超节点局部值
+
+- **动作** Compute 为边界值、DPI 调用结果、采样系统函数结果及输入分配或复用持久槽。Event 和 Output 按外读、跨块使用及已绑定公开成员选择持久存储。其余仍需存储的值按阶段和守卫声明局部槽。
+- **依据与条件**
+  - 输入可复用 P-82 绑定的公开成员。普通 Compute 仅为边界结果和 held 结果新建持久槽，held 指 `dpicCall` 和 `effect=sample` 的系统函数结果。输入先入槽，解码行和普通成员随后按超节点原序处理。解码行单独获得连续 `std::uint8_t` 槽，已有同值 Compute 槽时报错。
+  - Event、Output 仅为外部读取、被同一锥其他块消费或是 Event 的分图边界的结果新建持久槽。两者可分别沿用本阶段已有的同值槽。Event 外读包括门检测结果、NBA 全部操作数，并在活动驱动输出模式纳入公开输出和延迟显示槽 2 起的数据。Output 外读始终包括后两类。
+  - Compute 已有同值槽时优先使用自己的槽，否则可引用 Event 槽。普通局部跳过持久槽和已省略的结果，推迟到写守卫的局部值在守卫中声明。分段时仅实际跨段引用的局部槽进入帧，独立写守卫的专属生产者在守卫中声明，见 P-92。
+- **约束** F54 P1、P2、P4。跨块值可存活，门控值只在本节点有效，Event 的读仍按轮首采样。
+- **开关与默认** `-max-function-ops` 在直接 pass、F54 Python 和 Make 均默认 64 个原图操作。`-segment-large-supernodes` 直接 pass 默认 0，F54 Python 缺省不转发，`F54_SEGMENT_LARGE_SUPERNODES` 默认空。
+- **例子** Event 第 1 块末尾计算 `u=bitXor(clk,reset)`，第 2 块执行 `v=bitAnd(u,en)` 后以 `v` 做 `edgeDetect`。`clk,reset,en,u,v` 均为 1 位，`u` 因跨块使用有持久槽。若两个位运算同块，且 `u` 无外读且不在阶段二边界集合中，`u` 使用局部槽。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `planStorageAndScopes`、`addConeFields`、`localValues`、`segmentValues`、`SegmentLocals::finish`。发射的 `Lowering::storage` 读取槽。
+- **是否固定与归属** 以使用者和函数分区决定存储及跨边界传递。无源图复制，无画像输入，边界传递量随活动率变化。
+- **状态**　已实现。
+
+### P-82 为活动驱动输出选择直写、镜像和收敛后发布
+
+- **动作** 启用活动驱动输出后，以图值建输出发布记录。能直写时首个同型公开成员兼作主存储，其余为镜像。图中有任意 DPI 调用、`finish`、`stop` 或 `fatal` 时，全部输出使用各值的脏位在收敛后更新。未启用时在 Output 锥后统一写端口。
+- **依据与条件**
+  - 仅在活动驱动输出模式建立发布记录，包括双向端口的 `_out` 和 `_oe`。按无定义、Event 定义或其他定义区分输入、Event 和 Compute 来源。
+  - 全图任一 `dpicCall`，或任一名称为 `finish`、`stop`、`fatal` 的 `systemTask`，即启用延迟发布。名称允许一个前导 `$`，判断与运行使能无关。同值的多个延迟端口共用一个脏位。
+  - 直写要求未启用延迟发布、同值尚无直写成员、同值非解码结果，且公开类型等于实际的私有存储类型。其余端口登记为镜像。普通结果仅在发布目的槽与该值的 Compute 槽相同且有发布记录时更新镜像或脏位，采样输入和解码行各走专用发布路径。
+- **约束** F54 P1、P2、P5。求值过程中能够终止或进入宿主的回调可能读取公开数据，延迟策略保留上一轮已发布值的可观察性。
+- **开关与默认** `schedule.cones.activityDrivenOutputs` 由分图交入。直接 cones 默认 0，F54 Python 省略时为 1，`F54_ACTIVITY_DRIVEN_OUTPUTS` 默认空。
+- **例子** 无符号 8 位 `r=add(a,b)` 接 `outA,outB`，且无上述副作用。首个可用成员 `model_.outA` 作主槽，结果变化时赋给 `outB`。若增加 `dpi(fire,enable,r)`，`r` 使用私有槽并在收敛后同时赋给两个端口。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `planStorageAndScopes`、`externallyObservesOutputs`，输出绑定记录在 `Shape::outputPorts`，固定转换见 E-71～E-73。
+- **是否固定与归属** 在存储共享、立即镜像和收敛后发布之间选择，可能增加复制和脏位操作。布局与活动率影响收益。当前取舍由类型、锥、观察者决定。
+- **状态**　已实现。
+
+### P-83 选择边界值发布的变化检测方式
+
+- **动作** 有活动掩码、值表回退或 Event 重采样标记的 Compute 边界，窄二态标量可无条件写回并以 `0 − 比较结果` 形成零或全一掩码。其他类型、已观察的公开源槽在变化分支内写回。借用数组经 `std::equal` 判变、`std::copy` 拷贝。已观察的 Real 槽按 64 位表示比较。
+- **依据与条件**
+  - 无条件写回要求在有活动槽的 Compute 节点中发布边界，目标为 ≤64 位无形状 Logic，且该目的槽未被输出发布记录观察。观察的判据是该值有发布记录且目的槽等于其 Compute 持久槽。
+  - 无边界、Output、使用独立存储的 Event，或同时无活动通知及 Event 重采样的边界，走普通路径。普通路径对观察槽先比较再写入和发布。动态计数仅在 Compute 节点内且目的槽为该值的 Compute 持久槽时记录变化。
+  - 其他有通知的发布先判变再存储并通知。借用数组比较和复制覆盖目的槽的全部叶。固定点体先走 E-78 的变化反馈。
+- **约束** F54 P1、P2。变化才唤醒边界使用者；观察路径须保持写端口的类型变换和发布时机。
+- **开关与默认** `-dynamic-counts` 在直接 pass、F54 Python 和 `F54_DYNAMIC_COUNTS` 均默认关闭。
+- **例子** `r=add(x,y)`，`x,y,r` 均为 8 位。持久 `r` 无公开观察者且读者掩码为 4 时，形态为 `const auto change_mask = -static_cast<std::uint64_t>(next != r); r = next;`，通知掩码为 `change_mask & 4ULL`。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `shape_detail::useScalarPublication`。发射由 `Lowering::publish` 依既定形态写出。
+- **是否固定与归属** 在条件与无条件写、值式和指针式复制间取舍。无图复制，比较与存储成本随位宽、分区和变化率改变。
+- **状态**　已实现。
+
+### P-84 合并超节点内的活动字更新
+
+- **动作** 把值发布的变化掩码 OR 入 `f54_active_mask_<槽>_<字>`。节点退出逐字发布，分段时以帧字段累积。精确续轮使用该字所有聚合行的后向掩码并集。
+- **依据与条件** 只在普通节点收集该节点生产的边界，解码族使用专用发射。排除回退表行和 `ActivityPlan::ValueRow::readsProducer` 为真的整行。后者由边界的分图消费者列表是否含生产者决定。按首次遇到的目标字顺序登记。不同目标字至多 8 个时聚合，出现第 9 个时取消该节点全部字的聚合。
+- **约束** F54 P2。分派器在节点返回后消费活动字。会唤醒生产者自身的行单独处理以留待下次消费。
+- **开关与默认** 无独立开关。`-segment-large-supernodes` 直接 pass 默认 0，F54 Python 缺省不转发，`F54_SEGMENT_LARGE_SUPERNODES` 默认空。`-round-continuation` 直接 pass 默认 `legacy`，F54 Python 缺省不转发，`F54_ROUND_CONTINUATION` 默认空。发布代码按活动字寄存器和动态计数设置变化，两者默认均为 0，见 P-15。
+- **例子** LogPerf r60 `grhsim_LogPerfEndpoint_tu51.cpp` 的节点 7901 用 `f54_active_mask_7901_1006 |= change_mask & 1048576ULL;` 累积字 1006 第 20 位，退出用 `active_[1006] |= f54_active_mask_7901_1006;`。输入结果见 E-73。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `planStorageAndScopes` 普通节点扫描。发射的 `Lowering::publish` 使用已选聚合字，骨架的 `ActivityPlan::markComputeActive` 写出置位。
+- **是否固定与归属** 根据分区、扇出和反向位选择临时聚合，添加局部 OR 以减少活动存储访问，收益取决于活动率。无图运算复制或画像输入。
+- **状态**　已实现。
+
+### P-85 合并重复的值表或状态表通知
+
+- **动作** 同一超节点内多次引用同一值表回退行或状态活动表行时，累积一个变化布尔值。退出时仅在该值为真时调用通知。分段时布尔值放入帧。
+- **依据与条件**
+  - 限普通 Compute 超节点。至少两个本节点生产的边界结果引用同一值回退表行，或至少两个状态写口指向同一个需表回退的状态。不同值可共用同一回退行，状态按声明索引计数。尾部先发布重复的值表行，再发布重复的状态通知。两类各按行索引升序。
+  - 每个发布或写口照常独立判变、存储和维护 Event 重采样或计数，仅延后合并后的活动表通知。解码族和 NBA 各走专用路径。
+- **约束** F54 P2、P3。通知的并集不能漏读者，不改写入顺序，也不以最终值覆盖中间的变化判断。
+- **开关与默认** 无独立开关。`-segment-large-supernodes` 直接 pass 默认 0，F54 Python 缺省不转发，`F54_SEGMENT_LARGE_SUPERNODES` 默认空。`-round-continuation` 直接 pass 默认 `legacy`，F54 Python 缺省不转发，`F54_ROUND_CONTINUATION` 默认空。
+- **例子** 普通 Write 超节点内，两个写口 `registerWritePort(f,e0,d0; q)`、`registerWritePort(f,e1,d1; q)` 都写 8 位状态 `q`，其读写目标占 9 个活动字，已分配状态表行。任一写实际改变状态就将同一个 `f54_state_changed_N` 置真。节点退出时若该标志为真，通知该行一次。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `planPublication`、`coalescesPublication`、`planStorageAndScopes` 普通节点扫描。`lib/transform/grhsim-emit/shape-internal.hpp` 的 `appendPublications` 和发射的 `Lowering::publish`、`Lowering::write` 应用记录。
+- **是否固定与归属** 根据同节点的重复表行选择合并，可能添加布尔写和分支。收益依赖分区与变化率。无图运算复制和画像输入。
+- **状态**　已实现。
+
+### P-86 用同组同使能的相邻写建立共享守卫段
+
+- **动作** 写超节点内，连续至少两个具有相同 `f54.state.write-group` 属性及相同使能 ValueId 的写口共用使能守卫，段内不再逐写读使能。分段形态先采样使能，跨片段引用时保存在帧中。
+- **依据与条件**
+  - 仅扫描 `NodeKind::Write` 原成员。相邻成员均须为写口，携带相同的 `int64_t` 属性 `f54.state.write-group`。缺标注、非写口、组号或使能 ValueId 改变均结束候选段。
+  - 锁存写的使能取操作数 0，其余写取操作数 1。至少两条写才成段。各写保留自己的掩码与索引有效性检查。
+- **约束** F54 P1、P3、P4。组内写序按原节点；守卫段使能只采样一次，即使段内状态变化；写口的掩码和索引条件仍分别保留。
+- **开关与默认** 无阶段三独立开关。局部计划缺少守卫记录时由 shape 重算。`-segment-large-supernodes` 直接 pass 默认 0，F54 Python 缺省不转发，`F54_SEGMENT_LARGE_SUPERNODES` 默认空。
+- **例子** Write 节点中，8 位状态 `q` 的相邻写口 `registerWritePort(fire,en,d0; q)`、`registerWritePort(fire,en,d1; q)` 同带组 7，共用可变使能 `en`。发射一个 `if (en != 0)` 包住依次判变的两次写。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `planGuardedWrites`、`writeGroupId`、`writeEnable`、`planStorageAndScopes` 内的 `lowerWrites`，同目录 `local.cpp` 的 `NodePlanner::planRegions`。发射的 `Lowering::groupWrite`、`Lowering::write` 消费守卫。
+- **是否固定与归属** 选出相邻写段并合并守卫，可能增加跨段临时值，无图运算复制，收益依赖使能活动与分区。
+- **状态**　已实现。
+
+### P-87 将专属生产者移入共享写守卫段
+
+- **动作** 自节点尾向首，把只供同一共享段的单结果生产者移入该段守卫，按原拓扑次序执行。
+- **依据与条件**
+  - 先有 P-86 共享段。候选须尚未归入守卫，恰有一个非持久结果，为状态读或纯操作，并排除固定点。
+  - 结果至少有一个用途。每个用途均须位于本节点更后的成员，且已归入同一共享段。结果不能是该段采样的使能。逆序扫描让已迁入的生产者也成为同段使用者。
+  - 状态读仅在节点无该状态写口，或该状态首写不早于段首时迁入。发射跳过局部计划已省略的生产者。
+- **约束** F54 P1、P4。守卫外不可见被推迟结果。守卫内状态读先于可能更新其状态的写。
+- **开关与默认** 有 P-86 共享段即尝试。优先使用局部守卫记录，缺少记录时由 shape 重算。`-effect-nodes` 直接 local pass 默认 1，F54 Python 与 Make 无独立转发。分段形态及三层默认见 P-92。
+- **例子** Write 节点先计算 8 位 `u=add(a,b)`，随后相邻写口 `registerWritePort(fire,en,u; q)`、`registerWritePort(fire,en,v; q)` 共用组 7。若 `u` 无持久槽且只供第一条写的数据槽，就在共享守卫内的两次写之前计算。若更早的 `a=registerReadPort(; s)` 只供 `u`、无持久槽且段前无对 `s` 的写，也可迁入。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `planGuardedWrites`、`planStorageAndScopes` 内的 `lowerWrites`、`emitProducer`，同目录 `local.cpp` 的 `NodePlanner::planRegions`。
+- **是否固定与归属** 变更执行区域，不复制运算。省下的执行数取决于使能真假频率及写分区，无画像输入。
+- **状态**　已实现。
+
+### P-88 将孤立写的宽数据构造移入写守卫
+
+- **动作** 在共享段外，沿写口数据输入向上追独占生产者，移动宽复制链和至多一条末端构造。状态读留在原位，推迟的旧位置作为覆盖验证占位。
+- **依据与条件**
+  - 扫描 Write 超节点中尚未归入共享段的写口。从数据槽启动追踪，锁存写和两种显式掩码写取倒数第二槽，其余取末槽。
+  - 每一步的值须宽至少 128 位且无持久槽，仅用于当前消费者的指定槽。定义须在本节点且严格早于消费者。
+  - 可移动的定义为 `assign`、`concat`、`arrayCreate`、`combArrayUpdate`、`replicate` 或 `mux`。接受 `assign` 后追其操作数 0，接受其余任一形态后停止。至少接受一个生产者才记录。
+- **约束** F54 P1、P3、P4。保持写顺序，写口数据依赖仍引用在原位置采样的状态值。可见的结果不迁入。
+- **开关与默认** 无独立开关，优先用 local 记录，缺少记录时由 shape 重算。`-effect-nodes` 直接 local pass 默认 1，F54 Python 和 Make 无独立转发。
+- **例子** `q` 为 128 位状态，`t=concat(hi,lo)`，`hi,lo` 各 64 位；`u=assign(t)` 唯一供 `write(q,fire,en,u)`。将 `t,u` 移进 `en` 守卫并保持顺序。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `planGuardedWrites`、`dataOperand`、`planStorageAndScopes` 内的 `lowerWrites`、`emitProducer`，同目录 `local.cpp` 的 `NodePlanner::planRegions`。发射的 `Lowering::guardedWrite` 写出准备语句。
+- **是否固定与归属** 按阈值、节点与独占使用条件选择延迟执行，不复制运算，省下的计算取决于使能活动率及分区。
+- **状态**　已实现。
+
+### P-89 连续数组写选择表驱动或非内联批
+
+- **动作** 大节点或 NBA 状态写区间内，识别连续且 C++ 写体相同的数组写。相同形态的连续写可发成表循环，进入批发射的其他写按函数操作数上限装入依次调用的 `noinline` 引用捕获 lambda。
+- **依据与条件**
+  - 当前 Compute 节点或单一状态的 NBA 列表总操作数须严格大于 `maxFunctionOps`。候选须为有形状状态的连续写。
+  - 普通组遇共享段、需延迟计算数据的写口、下一个外层缓存入口或片段边界结束。只有连续写数大于上限，或已分段且连续写数至少为 2 时才发写批。
+  - 共享组在同一守卫段和片段中收集，遇下一个守卫缓存入口结束。此路径即使只收一条也交给写批发射。
+  - 忽略由外层处理的事件门和使能槽，并将可识别的持久池索引参数化。连续子段的操作数名列表和生成写体须一致。普通至少 8 行、共享至少 2 行才可成表。表内只放变化的池索引，无变化列时按重复次数循环。其余每批最多 `maxFunctionOps` 条。两种批都用立即调用的 `noinline` lambda。
+- **约束** F54 P2、P3、P4。保持原写序、各参数消费时机、写范围和变化通知；Compute 的事件门与共享使能仍在外面。
+- **开关与默认** `-max-function-ops` 在直接 pass、F54 Python 和 Make 均默认 64 个原图操作。`-segment-large-supernodes` 直接 pass 默认 0，F54 Python 缺省不转发，`F54_SEGMENT_LARGE_SUPERNODES` 默认空。
+- **例子** ROB r56 on `grhsim_Rob_tu309.cpp` 的 `compute_node_20378` 包含超过批阈值的连续数组写。批中一个同型子段的 8 行 `static constexpr std::size_t write_rows[][2]` 从 `{84478,63,}` 到 `{84485,70,}`，每行从 `f54_storage_0[row[0]]` 取使能、`f54_storage_2[row[1]]` 取索引。数据槽 `f54_storage_1[1150]` 各行相同，写体直接引用。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `storageCell`、`arrayWrite`、`arrayWrites`、`planStorageAndScopes` 内的 `lowerWrites`。发射由 `Lowering::write`、`arrayWriteLoop`、`arrayWriteBatch` 完成。
+- **是否固定与归属** 依据写体、布局、区间长度与守卫选择布局，可能加运行时表读取和调用。无图写口复制，体量与执行收益依赖分区和活动率。
+- **状态**　已实现。
+
+### P-90 选择宽写口的位段比较形态
+
+- **动作** 标量 Logic 写和数组通用途径均在目的叶宽严格大于 64 位时先调用 `stateDiffers`，随后在变化分支内赋值。其余一般写先构造 `next` 再比较。由 P-64 选出的单叶直写始终对 `next != cell` 判变。
+- **依据与条件**
+  - 无形状目标须是 Logic 且宽度严格大于 64 位。数据和掩码位偏移均为 0。无掩码时变化分支直接赋数据，有掩码时归一化合成值。
+  - 有形状目标优先检查 P-64 的直写标志。直写比较 `next != cell`。通用路径仅在目标叶宽严格大于 64 位时比较位段。多叶数据用对应叶的位偏移，单叶或数据宽等于叶宽的广播填充用 0。掩码位偏移在单叶时为 0。
+  - 通用宽叶无掩码且数据存储叶宽等于目标叶宽时，变化分支直接赋源叶。锁存写始终带掩码。
+- **约束** F54 P2、P3。以同一有效掩码计算变化并更新，维持发布和写序。
+- **开关与默认** 64 位为固定界限。`-aggregates` 直接 local pass 默认 1，F54 Python 和 Make 无独立转发。
+- **例子** 无掩码的 `registerWritePort(fire,en,d; q)` 中，若 `q,d` 是 352 位无形状 Logic，则在使能守卫内以 `stateDiffers<352,352>(q,d,0)` 判变，再赋 `q=d`。若宽度是 32 位，则先归一化 `d` 得 `next`，再比较 `next != q`。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `shape_detail::useBitRangeWrite`。固定写体由发射的 `Lowering::write` 生成，运行时比较映射见 E-52。
+- **是否固定与归属** 依据值宽与状态片选择先判差异或先构造候选值，可能增加逐字比较；实际成本随数据变化率和存储形态变化，无图运算复制与画像输入。
+- **状态**　已实现。
+
+### P-91 从常量密度选择解码查找结构
+
+- **动作** 把已识别的互斥比较族的输入翻译成序号（0 表示无命中）。连续常量用偏移直接产生序号，带孔的密集常量用偏移查 `slots`，稀疏常量用压缩二叉树。
+- **依据与条件**
+  - 仅用阶段二已分配给超节点的解码族。常量行非空，按无符号常量严格升序，输入转为 `std::uint64_t`。令 `span=最大常量−最小常量`。
+  - `span < 2 * 行数` 走密集分支。若 `span+1 == 行数`，命中序号为偏移加一，否则查 `uint32_t` 槽表，空洞为 0。两者均要求无符号偏移 `offset <= span`。
+  - `span >= 2 * 行数` 走稀疏树。各区间按首尾常量异或的最高置位分叉，叶上的完整常量相等才返回该行序号。
+- **约束** F54 P2。保持每个原相等比较的真假，只有变动的行发布。
+- **开关与默认** 阶段三无独立密度参数，解码族由前段给出。
+- **例子** `x` 为无符号 16 位，八个一位结果 `q_i=eq(x,c_i)` 使用同宽常量 `10,11,13,14,15,16,17,18`，八条比较已被阶段二编成同一个解码节点。用 `offset=x-10` 和 `slots={1,2,0,3,4,5,6,7,8}`，`x=12` 的序号为 0，八个比较均为假。末行常量从 18 改成 100 时，跨度为 90，选择稀疏树。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `planDecoder`、`planDecoderLookup`，记录在 `DecodeShape`。发射的 `lowerDecoder`、`decoderLookup` 消费解码布局。
+- **是否固定与归属** 选择不同计算和数据结构，可能引入查表与比较。开销随命中分布、执行频率及布局变化，无实时画像。
+- **状态**　已实现。
+
 ### P-92 大超节点的函数分段
 
 - **改什么／动作**　给一个 Compute 超节点的顺序体规划连续函数段。段间值放入调用者局部帧，同段临时值在段内声明，持久值沿用原存储。共享写守卫只求值一次，分段后各次受守卫的计算和写复用该结果。整个超节点仍由同一事件门和活动位调度，依次调用各段，已选择聚合的活动掩码和表通知在节点尾统一发布。
-- **条件与合法性检查／约束**　解码族走专用路径。沿已定序成员和写守卫的顺序下放语句。按成员位置切开时，连续数组写至多扫到本段尾，遇到不同守卫或需单独发射的缓存准备等条件即截断。段局部变量按生成语句实际引用所在段归位，跨段引用改用 `frame.`。后续 `verifyShape` 要求段尾严格递增、首段非空且末段覆盖全部语句，有帧字段时必须有段。对应 F54 约束三、五、六、七（推断）。
+- **条件与合法性检查／约束**　解码族走专用路径。沿已定序成员和写守卫的顺序下放语句。按成员位置切开时，连续数组写至多扫到本段尾，遇到不同守卫或需单独发射的缓存准备等条件即截断。段局部变量按生成语句实际引用所在段归位，跨段引用改用 `frame.`。后续 `verifyShape` 要求段尾严格递增、首段非空且末段覆盖全部语句，有帧字段时必须有段。对应 F54 P1～P4。
 - **依据与判据**　开关为真且原成员数严格大于 `maxFunctionOps` 才走分段路线。遍历到非零且整除上限的成员下标时尝试切段。共享守卫的私有生产者数达到上限（含等号）时，在采样守卫前尝试结束上一段，之后每处理满一批生产者再尝试切段。段尾以已生成语句数计，仅记录非空的新段尾。多于一个段尾或存在帧字段时保留段界，骨架按保留的段界生成调用。门槛按原成员计数，实际语句数随省略、缓存、守卫和数组写展开变化。
-- **开关与默认**　直接 shape 的 `-segment-large-supernodes` 默认 0，直接 shape／skeleton 的 `-max-function-ops` 默认 64，须为正整数。F54 Python 缺省省略分段开关并传 64。Make 的 `F54_SEGMENT_LARGE_SUPERNODES` 默认空，`F54_MAX_FUNCTION_OPS` 默认 64。
+- **开关与默认**　直接 `grhsim-partition-shape` 的 `-segment-large-supernodes` 默认 0，直接 `grhsim-partition-shape` 和 `grhsim-emit-skeleton` 的 `-max-function-ops` 默认 64，须为正整数。F54 Python 缺省省略分段开关并传 64。Make 的 `F54_SEGMENT_LARGE_SUPERNODES` 默认空，`F54_MAX_FUNCTION_OPS` 默认 64。
 - **例子**　开启分段并取 `maxFunctionOps=2`。设已定组合节点包含三个保留成员 `x=bitAnd(a,b), v=bitXor(x,c), y=bitOr(v,d)`，`a,b,c,d` 均为 8 位输入，`x,v` 各有局部结果槽，`y` 发布给外部。第一段计算 `x,v`，`v` 经帧传给第二段计算 `y`，`x` 留在第一段。两段共用原节点的唤醒。已有 ROB 计数模型 `ptmp/firrtl-ingest/F54/rob/r51/graph-count/model/grhsim_Rob_tu19.cpp` 中，同一个节点的两段调用如下。
 
   ```cpp
@@ -467,8 +750,21 @@
   compute_node_853_segment_1(changed, f54_count_changed, frame);
   ```
 
-- **代码位置**　`lib/transform/grhsim-emit/shape.cpp` 的 `buildShape`（含 `lowerWrites`）、`segmentValues`、`SegmentLocals::finish`、`appendPublications`，同目录 `skeleton.cpp` 的 `takeComputeBody`、`addCompute`、`verify.cpp::verifyShape`、`passes.cpp` 的 `makeEmitPass`、`applyOption`，`scripts/f54/emit.py` 的 `run_emit`。
-- **归属与状态**　分图，待迁移至分图。当前按分区后的成员数及守卫布局在单函数和连续函数段之间选择。IR 运算数及副本数保持，生成代码可新增调用和帧访问。分段判定只用静态信息，动态开销随超节点的实际活动变化。与[发射规则表](emit-rules.md)共用 P-92。既定段界到 C++ 的映射见 E-13。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 的 `planStorageAndScopes`（含 `lowerWrites`）、`segmentValues`、`SegmentLocals::finish`，同目录 `passes.cpp` 的 `StagePass::runShape`、`applyShapeOption`。发射的 `renderSegmentStorage` 生成声明及引用，E-13 消费段界，`lib/transform/grhsim-emit/verify.cpp` 的 `verifyShape` 校验段尾及帧字段。
+- **归属与状态**　分图，已实现。当前按分区后的成员数及守卫布局在单函数和连续函数段之间选择。IR 运算数及副本数保持，生成代码可新增调用和帧访问。分段判定只用静态信息，动态开销随超节点的实际活动变化。既定段界到 C++ 的映射见 [E-13](emit-rules.md#e-13--已定超节点分段与共享帧)。
+
+### P-93 同型输入镜像的单叶条件写
+
+- **动作** 对数组输入逐叶采样。若私有目标与一个公开输出复用存储，仅在叶变化时写入。其余数组输入逐叶写并累计变化。采样结束后，任一叶变化才发一次活动通告，并发布适用的值镜像。
+- **依据与条件**
+  - 输入值有数组形状，且绑定某个活动驱动输出作为其非空 `publication.direct`。由 P-82 在输出未延迟发布、该值尚无直写绑定、该值为非解码结果且公开与私有 C++ 存储类型相同的情况下选出。
+  - 源索引按公开数组各轴展开，目的槽按扁平索引写入。普通数组输入每叶累积变化并赋值。无形状输入走标量判变路径。
+- **约束** F54 P2。每次求值采样一次，数组任一叶变化都通告一次，避免漏标。
+- **开关与默认** 无独立开关。活动驱动输出直接 cones 默认 0，F54 Python 省略时为 1，`F54_ACTIVITY_DRIVEN_OUTPUTS` 默认空。
+- **例子** 图输入 `in` 与输出 `out` 同取一个 `UInt<8>[4]` 值，启用活动驱动输出，图没有使输出延迟发布的调用。`out` 是该值唯一公开输出，公开与私有类型均为 `std::array<std::uint8_t, 4>`。每叶发射 `if (model_.out[i] != next) { model_.out[i] = next; input_changed = true; }`。
+- **代码位置** `lib/transform/grhsim-partition/shape.cpp` 中 `planStorageAndScopes` 的输入槽与输出绑定计划。发射的 `inputCode` 写出单叶检查和通知。
+- **是否固定与归属** 依据已有存储分区选择值检查与存储形态，无图运算复制。分支和写入频率受输入变化率影响。
+- **状态**　已实现。
 
 ### P-94 解除写组和写节点容量上限
 
@@ -655,8 +951,9 @@
 | `grhsim-partition-verify` | `lib/transform/grhsim-partition/verify.cpp`、`passes.cpp`、`checkpoint.cpp`（同目录） | 独立核对调度并可写 GRH 检查点 | P-100～P-110 | 分图 |
 | `grhsim-partition-stats` | `lib/transform/grhsim-partition/partition.cpp`、`passes.cpp`（同目录） | 输出边、超节点和复制的结构统计 | 见「分图结构统计」 | 分图 |
 | `grhsim-partition-local` | `lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::runLocal`，`lib/transform/grhsim-partition/local.cpp` 的 `localAgenda`、`buildLocalPlan`，`include/transform/grhsim-partition/local.hpp` | 在已定序的 Compute 超节点内调用化简规则集，规划重复状态读、聚合读写及局部缓存，提供 `LocalPlan` | P-61～P-65，调用 S-61～S-70 | 分图 |
+| `grhsim-partition-shape` | `lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::runShape`、`shape.cpp` 的 `planShape`、`shapeAgenda`、`planStorageAndScopes`，`include/transform/grhsim-partition/shape.hpp` | 选择持久和局部存储、守卫、分段和各操作的实现形态，交错调用局部化简与固定映射，产出 `Shape` | P-23、P-45～P-52、P-81～P-93，调用 S-31～S-34 | 分图 |
 
-七个阶段二 pass 见 `lib/transform/pass_factory.cpp` 的 `availableTransformPasses`。它们经同文件的 `makePass` 和 `lib/transform/grhsim-partition/passes.cpp` 的 `makePartitionPass`、`StagePass::run` 分派。局部计划步按 F55 §8.4 在分图中调用化简规则库。P-92 由 `grhsim-emit-shape` 选择段界，由 `grhsim-emit-skeleton` 消费段界。按 §4.2 的结构决定条款，分段规划归分图。按既定段界发射 C++ 对应 E-13。
+九个分图 pass 见 `lib/transform/pass_factory.cpp` 的 `availableTransformPasses`。它们经同文件的 `makePass` 和 `lib/transform/grhsim-partition/passes.cpp` 的 `makePartitionPass`、`StagePass::run` 分派。局部计划步按 F55 §8.4 在分图中调用化简规则库。`grhsim-partition-shape` 选择 P-92 段界及帧字段。E-13 按既定段界发出函数和调用。
 
 ## 开关清单
 
@@ -689,8 +986,12 @@
 | 阶段二 Make 工作目录 | `F54_R02_WORK` | 默认 `$(REPO_ROOT)/ptmp/firrtl-ingest/F54/rounds/R02`，定义独立阶段二生成输出根及临时文件路径。 |
 | 入口 `checkpoint-dir` | 整机 `--checkpoint-dir` | 缺省为 final GRH 的父目录下 `event-staged/`，控制阶段二检查点、模型和计时的上级目录。 |
 | 入口 `F54_PROVENANCE` | 环境变量 `F54_PROVENANCE`，LogPerf 包装的 `LOGPERF_PROVENANCE` | 进程未设时为关，LogPerf 包装默认传 `1`。值 `1` 启用 FIRRTL 来源，并让完整流程收集各阶段二 pass 的来源覆盖。P-70／P-71 克隆保留来源信息，来源统计也覆盖其他规则。 |
-| shape `-segment-large-supernodes=0/1` | `emit.py --segment-large-supernodes`，整机 `--event-staged-segment-large-supernodes`，`F54_SEGMENT_LARGE_SUPERNODES` | 两个入口缺省均省略，Make 默认空，pass 生效默认 0。skeleton 读取既定段界。见 P-92。 |
-| shape、skeleton `-max-function-ops=N` | `emit.py --max-function-ops`，整机 `--event-staged-max-function-ops`，`F54_MAX_FUNCTION_OPS` | 默认 64，正整数，整机入口上限 `2147483647`。P-92 用它判定超节点是否切段以及段界。 |
+| `grhsim-partition-shape -segment-large-supernodes=0/1` | `emit.py --segment-large-supernodes`，整机 `--event-staged-segment-large-supernodes`，`F54_SEGMENT_LARGE_SUPERNODES` | 两个入口缺省均省略，Make 默认空，pass 生效默认 0。skeleton 读取既定段界。见 P-92。 |
+| `grhsim-partition-shape`、`grhsim-emit-skeleton` 的 `-max-function-ops=N` | `emit.py --max-function-ops`，整机 `--event-staged-max-function-ops`，`F54_MAX_FUNCTION_OPS` | 默认 64，正整数，整机入口上限 `2147483647`。P-92 用它判定超节点是否切段以及段界。 |
+| `grhsim-partition-shape -round-continuation=legacy/precise` | `emit.py --round-continuation`，整机 `--event-staged-round-continuation`，`F54_ROUND_CONTINUATION` | 默认 `legacy`，外围省略，Make 默认空。P-84、P-85 消费既定的续轮和后向位。 |
+| `grhsim-partition-shape -dynamic-counts=0/1` | `emit.py --dynamic-counts`，整机 `--event-staged-dynamic-counts`，`F54_DYNAMIC_COUNTS` | 默认 0。与骨架和写出入口一致，开启时关闭局部活动字并保留性能计数。 |
+| `grhsim-partition-shape -activity-word-registers=0/1` | `emit.py --activity-word-registers`，整机 `--event-staged-activity-word-registers`，`F54_ACTIVITY_WORD_REGISTERS` | 默认 0，外围省略，Make 默认空。动态计数关闭该形态，见 P-21、P-84。 |
+| `grhsim-partition-shape -elide-perf-counters=0/1` | `emit.py --elide-perf-counters`，整机 `--event-staged-elide-perf-counters`，`F54_ELIDE_PERF_COUNTERS` | 默认 0，外围省略，Make 默认空。动态计数强制保留性能计数，见 E-21、E-74～E-75。 |
 
 入口出处为 `scripts/f54/partition.py` 的 `main`、`partition_arguments`、`run_partition`，`scripts/f54/emit.py` 的 `main`、`add_partition_options`、`generate_staged`，`scripts/f54/reference.py` 的 `main`，`scripts/wolvrix_xs_grhsim.py` 的 `parse_args`、`run_event_staged`，以及 `scripts/f54/{simplify,partition,emit,xiangshan,rob-models,logperf}.mk` 和根 `Makefile`。`F54_PROVENANCE` 的开关读取见 `lib/core/wolvrix.cpp` 的 `detail::firrtlProvenanceEnabled`。分图读取画像的入口为 `-partition-profile`。运行时采集画像的参数属于采样流程。
 

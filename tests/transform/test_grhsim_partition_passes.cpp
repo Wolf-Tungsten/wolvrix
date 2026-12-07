@@ -156,11 +156,20 @@ void testPartitionStatsAndRegistration()
     std::string error;
     auto pass = transform::makePass(local, arguments, error);
     require(static_cast<bool>(pass), error);
+    constexpr std::string_view shape = "grhsim-partition-shape";
+    require(std::ranges::count(transform::availableTransformPasses(), shape) == 1,
+            "shape pass registration missing");
+    constexpr std::string_view shapeArguments[]{"-top=top", "-threads=2", "-max-function-ops=1",
+        "-dynamic-counts=0", "-round-continuation=legacy", "-activity-word-registers=0",
+        "-elide-perf-counters=0", "-segment-large-supernodes=1"};
+    auto shapePass = transform::makePass(shape, shapeArguments, error);
+    require(static_cast<bool>(shapePass), error);
     SessionStore session;
     PassManager manager(PassManagerOptions{.session = &session});
     manager.addPass(std::move(pass));
+    manager.addPass(std::move(shapePass));
     PassDiagnostics diagnostics;
-    require(manager.run(f.design, diagnostics).success, "local pass rejected the serialized schedule");
+    require(manager.run(f.design, diagnostics).success, "local or shape pass rejected the serialized schedule");
 }
 
 void testFixedPointCapacity()

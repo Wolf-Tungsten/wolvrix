@@ -67,8 +67,12 @@
 | S-68 | 消去宽表达式上的单用切片 | `grhsim-partition-local` 调用化简规则集 | 化简 | 已实现 |
 | S-69 | 常索引选中数组构造的单个输入 | `grhsim-partition-local` 调用化简规则集 | 化简 | 已实现 |
 | S-70 | 删除无可见使用的局部结果 | `grhsim-partition-local` 调用化简规则集 | 化简 | 已实现 |
+| S-31 | 已知范围的地址折叠与检查省略 | `grhsim-partition-shape` 调用化简规则集 | 化简 | 已实现 |
+| S-32 | 从移位量位宽证明不会越界 | `grhsim-partition-shape` 调用化简规则集 | 化简 | 已实现 |
+| S-33 | 折掉无重叠静态切片 | `grhsim-partition-shape` 调用化简规则集 | 化简 | 已实现 |
+| S-34 | 消去同叶宽的扁平数组转换 | `grhsim-partition-shape` 调用化简规则集 | 化简 | 已实现 |
 
-**复核记录**　2026-12-07 复核 S-01～S-30、S-46～S-57、P-120～P-131，共 54 条，修订 53 条。F55 R17 另复核并迁入 S-61～S-70。
+**复核记录**　2026-12-07 复核 S-01～S-30、S-46～S-57、P-120～P-131，共 54 条，修订 53 条。F55 R17 另复核并迁入 S-61～S-70。F55 R18 复核并迁入 S-31～S-34。
 
 例子使用操作数顺序，分号后的名字或键值表示属性。下标和位段写法是对应 GRH 操作的简写。所有代码位置以 `wolvrix/` 为根。
 
@@ -752,7 +756,7 @@
 - **条件** 单结果。运算须可移除，原操作数和结果都是无形状二态逻辑，同位宽同符号且各 ≤64 位。没有守卫表时规范源可用。有守卫表时，规范源没有本节点定义（如输入或其他节点的结果），或其本节点定义无守卫或与复制同守卫，才可用。发布根为边界、锥可见值、输出和双向端口。
 - **开关与默认** `-cse=1`、`-effect-nodes=1`。`F54_PROVENANCE=1` 且未发布结果的替身有定义时，局部计划登记被省略操作的来源。若替身定义由本节点的常规路径发射，来源附到该定义的语句。环境变量省略时默认关闭，LogPerf 的 Make 包装默认传 1。
 - **例子** 输入 `x,d:UInt<8>`，节点内部未发布的 `u=assign(x)` 只供 `add(u,d)` 使用，改用 `add(x,d)`。
-- **代码位置** `lib/transform/grhsim-simplify/local-rules.cpp`，`LocalRules::simplifyMember`、`simplifyExpression`、`availableIn`、`published` 及 `sameNativeType`。消费处为 `lib/transform/grhsim-emit/shape.cpp` 的 `Lowering::value`、`pure`、`buildShape` 内的 `lowerWrites`。
+- **代码位置** `lib/transform/grhsim-simplify/local-rules.cpp`，`LocalRules::simplifyMember`、`simplifyExpression`、`availableIn`、`published` 及 `sameNativeType`。消费处为 `lib/transform/grhsim-emit/shape.cpp` 的 `Lowering::value`、`pure` 和 `lib/transform/grhsim-partition/shape.cpp` 的 `planStorageAndScopes` 内 `lowerWrites`。
 - **是否固定与归属** 固定等价化简，省一份复制。作用域限制保证定义可用。
 - **状态**　已实现。
 
@@ -864,10 +868,57 @@
 - **条件** 读入实际使用的值替身、局部表达式条件／底数组／部件和已缩短选择的操作数。边界、锥可见值、输出和双向端口是根。
 - **开关与默认** `-dead=1`、`-effect-nodes=1`。
 - **例子** 8 位 `a,b` 形成未发布的 `t=bitXor(a,b)`，另有 `out=bitAnd(a,b)`。`t` 无使用时省略 `bitXor`，保留输出及 `bitAnd`。
-- **代码位置** `lib/transform/grhsim-simplify/local-rules.cpp` 的 `LocalRules::dropDead`、`published` 和 `removableLocally`，同目录 `local-rules.hpp` 的 `localOperands`。消费处为 `lib/transform/grhsim-emit/shape.cpp` 的 `buildShape` 内 `lowerWrites`。
+- **代码位置** `lib/transform/grhsim-simplify/local-rules.cpp` 的 `LocalRules::dropDead`、`published` 和 `removableLocally`，同目录 `local-rules.hpp` 的 `localOperands`。消费处为 `lib/transform/grhsim-partition/shape.cpp` 的 `planStorageAndScopes` 内 `lowerWrites`。
 - **是否固定与归属** 删除无可观察结果的求值。
 - **状态**　已实现。
 
+
+## 形态规划时的局部化简 · 由 `grhsim-partition-shape` 调用
+
+### S-31 · 已知范围的地址折叠与检查省略
+
+- **匹配与结果** 将范围内的常量读索引折叠为常数偏移，对已有界内证明的动态索引省略检查。有符号状态数组读的边界语义见 E-40。
+- **条件**
+  - `sliceArray` 和有索引的状态读适用，也包括局部计划选中的直读和行投影。行投影分别取原行读和消费操作的属性，按索引顺序拼接。
+  - 缺项分别取常量哨兵 `-1` 和未证明。常量仅在 `0 <= c < limit` 时计入常数偏移并跳过该轴的动态检查。其他情形保留动态索引，只有 `readInBoundsAttr` 的值恰为 1 才省该轴检查。
+  - `limit` 通常为轴长。有符号 `registerReadArrayPort` 索引宽 `w` 在 1–63 位时取 `min(轴长, 2^(w-1))`，比较以私有无符号位模式为准。每轴步长为后续维长之积，步长为 1 省乘法，常量偏移为 0 省加法。所有项省去时发出偏移 `0`。
+- **是否固定与归属** 化简。移除运算，不复制，与画像、活动率、分区无关，选择已知等价的简式。
+- **开关与默认** 无，依据图上已有属性。
+- **例子** `sliceArray(a:UInt<8>[4][8], i:UInt<2>, j=3)`，`i` 标有界。从检查 `i < 4 && j < 8` 后取 `a[i*8+j]`，到直接取 `a[static_cast<std::size_t>(i)*8+3]`。
+- **代码位置** `lib/transform/grhsim-simplify/` 下的 `shape-rules.cpp` 的 `appendReadIndexes`、`shape-rules.hpp` 的 `foldReadAddress`。发射的 `Lowering::pure` 和 `Lowering::projectedRead` 按结果拼出地址。
+- **状态**　已实现。
+
+### S-32 · 从移位量位宽证明不会越界
+
+- **匹配与结果** 动态移位或动态切片的移位量最大值一定小于运算宽度时，从守卫和越界结果改为直接移位。
+- **条件**
+  - 进入普通 `shl/lShr/aShr/sliceDynamic` 分支后，条件为 `shiftWidth < 32 && (1ULL << shiftWidth) <= width`，两个宽度均以位计。左移取 `width=max(源宽, 结果宽)`，其余取源宽。移位量按无符号位模式计算上界。
+  - 条件不满足时保留 `shift < width` 检查。越界分支对有符号源的 `aShr` 按源符号产生全 1 或 0，其余产生 0。省去检查后仍按结果形态转换并发布。
+- **是否固定与归属** 化简。省比较和分支，无复制，无画像、活动率、分区依赖，在等价形态中选择。
+- **开关与默认** 无。
+- **例子** `r:UInt<32> = lShr(x:UInt<32>, s:UInt<5>)`。生成的移位子表达式为 `(static_cast<std::uint32_t>(x) >> static_cast<unsigned>(s))`。若 `s:UInt<6>` 则另生成 `s < 32 ? … : 0`。
+- **代码位置** `lib/transform/grhsim-simplify/` 下的 `shape-rules.hpp` 的 `shiftAlwaysInRange`，发射的 `Lowering::pure` 消费证明。
+- **状态**　已实现。
+
+### S-33 · 折掉无重叠静态切片
+
+- **匹配与结果** 静态切片与源范围无交集时，位串发布 `0`，有元素形状时发布目标私有数组类型的 `{}`。
+- **条件** 进入普通 `sliceStatic` 分支后，`sliceStart >= 源宽` 或 `sliceStart <= -结果宽` 时折为零。已有局部值替换或投影时先按其形态发射。
+- **是否固定与归属** 化简。只删运算，无复制，无画像、活动率、分区依赖，选择按位等价的简式。
+- **开关与默认** 无。
+- **例子** 无局部替换或投影时，`sliceStatic(x:UInt<8>, sliceStart=8, width=4)` 和 `sliceStatic(x:UInt<8>, sliceStart=-4, width=4)` 均发布 `0`。
+- **代码位置** `lib/transform/grhsim-simplify/` 下的 `shape-rules.hpp` 的 `sliceHasNoOverlap`，发射的 `Lowering::pure` 消费证明。
+- **状态**　已实现。
+
+### S-34 · 消去同叶宽的扁平数组转换
+
+- **匹配与结果** 源和目标形状不同但总宽及叶宽分别相同的数组赋值，直接转发扁平叶数组。
+- **条件** 进入普通 `assign` 分支后，按发射存储形状比较（含 P-45 选出的形状）。两端的形状均非空且彼此不同，总宽、叶宽分别相等时直接转发。相同形状沿普通赋值路径发射。其余形状转换见 P-47。
+- **是否固定与归属** 化简。只删搬运运算，无复制。条件中的存储形状可能由分图选出，此时可在分图后局部调用同一化简规则。适用后收益不依赖负载画像、活动率或分区。
+- **开关与默认** 无。
+- **例子** `assign(x:UInt<8>[2][2]) -> UInt<8>[4]`，从通用位段转换变为直接转发同一个 `std::array<std::uint8_t, 4>`。
+- **代码位置** `lib/transform/grhsim-simplify/` 下的 `shape-rules.hpp` 的 `sameFlatArrayLayout`，发射的 `Lowering::pure` 消费证明。
+- **状态**　已实现。
 
 ## Pass 清单
 
@@ -886,6 +937,7 @@
 | `grhsim-simplify-decode` | `lib/transform/grhsim-simplify/eliminate.cpp` · `annotateDecodeFamilies`、`readDecodeFamilies` | 标注分图可整体调度的比较族，并诊断族及比较数 | P-120 | 分图，§9.2 暂列化简 |
 | `grhsim-simplify-verify` | `lib/transform/grhsim-simplify/verify.cpp` · `verifyGraph`、`verifyFire`、`verifyRows`；`lib/transform/grhsim-simplify/passes.cpp` · `StagePass::run`、`writeCheckpoint` | 验证已导入的图、端口和 use-list、操作定义、状态初始化及稳定符号、来源和活动率注记、解码族、索引证明、事件门、唯一写序与检测器身份、固定点子图及外图无环性。任选输出含来源位置的检查点 | — | 化简，一致 |
 | `grhsim-simplify-stats` | `lib/transform/grhsim-simplify/passes.cpp` · `StagePass::run`、`writeStats` | 任选 JSON 输出运算数、固定点数、构造及读取改写和状态统计。F54 驱动沿用 `stage1/model.json` 及报告版本字段 | — | 化简统计 |
+| `grhsim-partition-shape` 内局部调用 | `lib/transform/grhsim-simplify/shape-rules.hpp`、`shape-rules.cpp` | 按已有索引事实折叠地址、按位宽省越界检查或折零、直用同布局扁平数组 | S-31～S-34 | 化简。按分图形态规划的原扫描就地调用 |
 
 现有驱动 `scripts/f54/simplify.py` 的 `run_simplify`、`optimization_loop` 按需投影，依次导入、规范化、运行 `grhsim-guide-static-activity`，再按 `eliminate → share → cheapen → state` 最多运行两轮。全轮无改动时提前结束。驱动记录规范化后的计数、每轮改动结果和 `state` 的结构统计，最后运行解码标注、验证和统计。F55 §3.1 的目标是运行至无规则可用。
 

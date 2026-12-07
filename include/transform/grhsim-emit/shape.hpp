@@ -113,6 +113,12 @@ struct ReadShapeStats {
 };
 
 struct DecodeShape {
+    enum class Lookup { Offset, SlotTable, SparseTree };
+    struct Branch {
+        std::uint64_t bit;
+        std::size_t zero;
+        std::size_t one;
+    };
     struct Row {
         std::size_t resultSlot = 0;
         std::size_t wordEnd = 0;
@@ -125,6 +131,11 @@ struct DecodeShape {
     std::size_t resultBase = 0;
     std::vector<Row> rows;
     std::vector<ActivityPlan::WordMask> words;
+    Lookup lookup = Lookup::Offset;
+    std::uint64_t first = 0;
+    std::uint64_t span = 0;
+    std::vector<std::uint32_t> slots;
+    std::vector<Branch> branches;
 };
 
 struct Shape {
@@ -183,17 +194,6 @@ struct Shape {
     bool usesLargeBits = false;
     bool deferredOutputs = false;
 };
-
-partition::GuardedWrites planGuardedWrites(const core::Graph& graph, const partition::Node& node,
-                                           const partition::LocalValues& persistent);
-
-Shape buildShape(const core::Design& design, const core::Graph& graph,
-                 const partition::Schedule& schedule, std::size_t threads,
-                 std::size_t maxFunctionOps = 64, bool dynamicCounts = false,
-                 const partition::LocalPlan* local = nullptr, bool preciseRoundContinuation = false,
-                 bool activityWordRegisters = defaultActivityWordRegisters,
-                 bool elidePerfCounters = defaultElidePerfCounters,
-                 bool segmentLargeSupernodes = false);
 
 } // namespace wolvrix::lib::transform::emit
 

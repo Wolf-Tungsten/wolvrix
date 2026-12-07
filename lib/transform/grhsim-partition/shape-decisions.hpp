@@ -1,0 +1,70 @@
+#ifndef WOLVRIX_TRANSFORM_GRHSIM_PARTITION_SHAPE_DECISIONS_HPP
+#define WOLVRIX_TRANSFORM_GRHSIM_PARTITION_SHAPE_DECISIONS_HPP
+
+#include "transform/grhsim-partition/shape.hpp"
+
+#include "slang/numeric/SVInt.h"
+
+#include <charconv>
+
+namespace wolvrix::lib::transform::partition {
+
+using ValueNames = std::unordered_map<core::ValueId, std::string, core::ValueIdHash>;
+using ValueSet = std::unordered_set<core::ValueId, core::ValueIdHash>;
+using ElementWidths = std::unordered_map<core::ValueId, int32_t, core::ValueIdHash>;
+using Boundaries = std::unordered_map<core::ValueId, std::size_t, core::ValueIdHash>;
+using PublicationRows = std::map<std::size_t, bool>; // Row index to whether it occurs more than once.
+
+core::LogicalType storageType(const core::Graph& graph, core::ValueId value, const ElementWidths* elements);
+bool inlineProjection(const core::LogicalType& source, const core::LogicalType& dest,
+                      int64_t from, int64_t count);
+bool coalescesPublication(const PublicationRows* rows, std::size_t row);
+
+namespace shape_detail {
+
+enum class RowRead { Element, Inline, Borrow };
+enum class Concat { Flat, PairTree, WordGroups };
+enum class ConcatLeaf { Shift, NativePack, StoreLeaf, CopyLeaves, CopyBits };
+enum class ArrayConstant { Zero, Fill, List };
+
+struct SegmentValue {
+    std::string type;
+    std::string name;
+    std::size_t first = noNode;
+    bool shared = false;
+};
+
+// Lowering puts a slot marker at each reference. Walk exactly the markers in
+// the rendered statement, including references made by local rewrites.
+template <typename Values, typename Reference>
+void visitSegmentReferences(std::string_view code, Values&& values, Reference reference) {
+    constexpr char marker = '\x1f';
+    for (std::size_t offset = 0; (offset = code.find(marker, offset)) != std::string_view::npos;) {
+        const auto end = code.find(marker, offset + 1);
+        if (end == std::string_view::npos) break;
+        std::size_t index;
+        const auto parsed = std::from_chars(code.data() + offset + 1, code.data() + end, index);
+        if (parsed.ec == std::errc{} && parsed.ptr == code.data() + end && index < values.size())
+            reference(offset, end + 1, values[index]);
+        offset = end + 1;
+    }
+}
+
+RowRead planRowRead(const core::LogicalType& type);
+Concat planConcat(const core::Graph& graph, std::span<const core::ValueId> args,
+                  const core::LogicalType& type, const ElementWidths* elements);
+bool useRepeatFill(const core::Graph& graph, std::span<const core::ValueId> args,
+                   const core::LogicalType& type, const ElementWidths* elements);
+ConcatLeaf planConcatLeaf(const core::LogicalType& type, const core::LogicalType& source,
+                          int32_t offset);
+bool useTaskArgumentTable(std::size_t args, bool hasFormat);
+ArrayConstant planArrayConstant(const slang::SVInt& bits, const core::LogicalType& type);
+bool useScalarPublication(const core::LogicalType& type, bool observed);
+bool useBitRangeWrite(const core::LogicalType& leaf, bool array);
+
+std::size_t dataOperand(const core::Graph& graph, core::OperationId op);
+
+} // namespace shape_detail
+} // namespace wolvrix::lib::transform::partition
+
+#endif

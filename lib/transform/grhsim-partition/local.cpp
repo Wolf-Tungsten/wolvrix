@@ -4,7 +4,7 @@
 #include "core/detail/firrtl_provenance.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grhsim/ops.hpp"
-#include "transform/grhsim-emit/shape.hpp"
+#include "transform/grhsim-partition/shape.hpp"
 #include "transform/grhsim-partition/agenda.hpp"
 
 #include "../grhsim-simplify/local-rules.hpp"
@@ -135,7 +135,7 @@ void NodePlanner::planRegions()
     }
     if (node_.kind != NodeKind::Write)
         return;
-    auto guards = emit::planGuardedWrites(graph_, node_, visible_);
+    auto guards = planGuardedWrites(graph_, node_, visible_);
     for (const auto& run : guards.runs) {
         for (std::size_t i = run.begin; i < run.end; ++i)
             guards_[i] = run.begin;

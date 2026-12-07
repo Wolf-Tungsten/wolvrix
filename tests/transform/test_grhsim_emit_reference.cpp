@@ -4,6 +4,7 @@
 #include "dialect/grh/builders.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/grhsim-partition/local.hpp"
+#include "transform/grhsim-partition/shape.hpp"
 #include "transform/grhsim-emit/emit.hpp"
 #include "transform/grhsim-guide/static-activity.hpp"
 
@@ -1800,7 +1801,7 @@ void checkLocalCoverage(const Design& design, const Graph& graph, const partitio
             !node.guards->deferred.contains(value("source_read_late")),
             "The second guard did not separate its calculation from its round-entry state read");
 
-    const auto shape = emit::buildShape(design, graph, schedule, 4, 64, false, &plan);
+    const auto shape = partition::planShape(design, graph, schedule, 4, 64, false, &plan);
     require(emit::verifyShape(graph, schedule, shape, 4, &plan).empty(), "Valid local coverage shape rejected");
     require(shape.rewrites.writeGroupRuns == 2, "Both shared write guards are required in the emitted fixture");
     const auto& statements = shape.nodes.at(id);
@@ -1865,7 +1866,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         writeTerminationReference(design, graph, schedule, output);
         return;
     }
-    auto shape = emit::buildShape(design, graph, schedule, 4);
+    auto shape = partition::planShape(design, graph, schedule, 4);
     require(emit::verifyShape(graph, schedule, shape, 4).empty(), "Valid shape rejected");
     const bool activityOutputs = name == "activity-outputs";
     const bool activityOutputsBaseline = name == "activity-outputs-baseline";
@@ -1908,7 +1909,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         const auto compute = owner(sum), write = owner(guardedWrite);
         require(schedule.nodes[compute].members.size() >= 129 &&
                 schedule.nodes[write].members.size() > 4, "Fixture did not form both large nodes");
-        const auto split = emit::buildShape(design, graph, schedule, 4, 4, false, nullptr, false,
+        const auto split = partition::planShape(design, graph, schedule, 4, 4, false, nullptr, false,
                                              emit::defaultActivityWordRegisters,
                                              emit::defaultElidePerfCounters, true);
         require(emit::verifyShape(graph, schedule, split, 4).empty(), "Segmented shape rejected");
@@ -1952,7 +1953,7 @@ void writeReference(const std::filesystem::path& checkpoint, const std::filesyst
         }
         require(tableWrites >= 4096 && irregularWrites >= 64,
                 "Array write fixture did not exercise both regular and irregular paths");
-        const auto serial = emit::buildShape(design, graph, schedule, 1);
+        const auto serial = partition::planShape(design, graph, schedule, 1);
         require(serial.nodes.size() == shape.nodes.size(), "Thread count changed array-write partition");
         for (std::size_t i = 0; i < shape.nodes.size(); ++i) {
             const auto& expected = serial.nodes[i];

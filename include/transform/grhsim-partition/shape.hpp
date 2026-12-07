@@ -1,0 +1,20 @@
+#ifndef WOLVRIX_TRANSFORM_GRHSIM_PARTITION_SHAPE_HPP
+#define WOLVRIX_TRANSFORM_GRHSIM_PARTITION_SHAPE_HPP
+
+#include "transform/grhsim-emit/shape.hpp"
+
+namespace wolvrix::lib::transform::partition {
+
+GuardedWrites planGuardedWrites(const core::Graph& graph, const Node& node, const LocalValues& persistent);
+
+emit::Shape planShape(const core::Design& design, const core::Graph& graph, const Schedule& schedule,
+                     std::size_t threads, std::size_t maxFunctionOps = 64,
+                     bool dynamicCounts = false, const LocalPlan* local = nullptr,
+                     bool preciseRoundContinuation = false,
+                     bool activityWordRegisters = emit::defaultActivityWordRegisters,
+                     bool elidePerfCounters = emit::defaultElidePerfCounters,
+                     bool segmentLargeSupernodes = false);
+
+} // namespace wolvrix::lib::transform::partition
+
+#endif

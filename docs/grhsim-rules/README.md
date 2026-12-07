@@ -43,6 +43,40 @@
 
 现有行为与注册见 [化简表](simplify-rules.md#pass-清单)、[分图表](partition-rules.md#pass-清单)、[发射表](emit-rules.md#pass-清单)与 [pass 注册](../../lib/transform/pass_factory.cpp)。目标边界见 [F55 §9.2](../../../pdocs/firrtl-ingest/F55-event-model-and-pass-tuning.md#92-目标形态)。
 
+## 分图日程 v0
+
+本表按现有执行次序登记分图准备、结构动作、合法化与定序，以及后续的校验和统计。`scripts/f54/partition.py` 的 `STEPS` 依次调用各分图 pass，`lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::run` 分派具体入口。`partitionGraph`、`duplicateGraph`、`orderGraph` 和 `optimizeOrderedGraph` 各通过 `partitionAgenda`、`duplicateAgenda`、`orderAgenda` 和 `orderedGraphAgenda` 调用 `runAgenda`。`classifyCones` 和 `coarsenGraph` 是固定的前置准备步。完整驱动在上游运行 `grhsim-guide-static-activity` 发布原活动率注记，进入分图前运行 `grhsim-guide-model` 发布空采样结果。
+
+| 步 | 所在 pass | 动作及规则 | 挑选方式 | 停止条件 | 变体／可选项 |
+| --- | --- | --- | --- | --- | --- |
+| `classifyCones` 定锥 | `grhsim-partition-cones` | 准备 P-01～P-04 | 枚举根，分别逆 SSA 走三个锥，逆拓扑补 Compute，按拓扑记归属与相位，按值枚举记可见性 | 根与回溯项耗尽后补扫一次，外层图成环报错 | `activityDrivenOutputs` 改变输出及延迟任务实参的根，直接 pass 默认关，F54 Python 缺省开 |
+| `coarsenGraph` 粗化 | `grhsim-partition-coarsen` | 准备 P-05 | 从外部效果根发起 SSA 深度优先遍历，随后访问其余操作，仅保留 Compute 单运算单位 | 扫完外层操作，遇访问中的生产者报错 | 固定启用 |
+| `InitialCombinational` | `grhsim-partition-partition` | 准备及单置 P-30、P-33、P-132，`decodeFamilyMerge` P-34，`sameSourceMerge` P-31、P-32 | 按效果区间、指纹、原单位位置排序。解码族归入专用节点，其余尝试同源合并。不能并入时当即新建节点 | 扫完组合单元，空单位表预先返回 | `unboundedSameSource` 默认关，开启时允许同源合并突破容量 |
+| `InitialEffects` | `grhsim-partition-partition` | `writeGroup` P-01、P-35，`callSingleton` P-01、P-36 | 按原 Compute 单位序交错应用全部适用动作，写口按状态声明和规范门共组，首次遇键时建节点，调用单置 | 扫完单位 | 固定启用 |
+| `PrivateProducers` | `grhsim-partition-partition` | `privateProducerMerge` P-37 | 逆组合单位序，按当前 owner 寻找唯一读者，应用全部合法候选 | 扫完候选 | 固定启用 |
+| `RebuildCombinational` | `grhsim-partition-partition` | P-97 | 按原单位序重填成员，组合依赖拓扑排序在多个节点就绪时优先小节点号 | 排完存活组合节点，遇环报错 | legacy 且固定代价为 0 时沿用原指纹，其余重算 |
+| `AdjacentCost` | `grhsim-partition-partition` | `adjacentCostMerge` P-38～P-40、P-44 | 按组合拓扑序试相邻候选，接受全部通过判据的候选，合并后保留前项 | 扫完相邻项 | legacy（默认）、adjacent、graph 启用，equal 跳过（P-43）。adjacent、graph 可用画像，缺省用静态估计 |
+| `GraphCost` | `grhsim-partition-partition` | `graphCostMerge` P-39、P-40、P-42、P-44 | 枚举数据邻居和共享值的连续读者，排序去重，以当前代表及秩确定两侧，应用全部通过判据及成环检查的候选 | 扫完候选表，每对至多检查 256 条邻接记录 | 仅 graph 启用，equal 跳过两项代价合并（P-43） |
+| `CompactPartition` | `grhsim-partition-partition` | 固定收尾 | 按组合拓扑序压实非空组合节点，并按原编号附加效果节点 | 扫完节点 | 固定启用 |
+| `DuplicateProducers` | `grhsim-partition-duplicate` | `duplicateProducer` P-70、P-71，统计边界 P-41 | 初评按收益除以 `max(1,代价)` 降序、生产者编号升序排列，逐个排除已参与节点，重新算收益、代价和预算，应用全部通过判据的候选 | 单趟扫完有正分候选，每个节点最多参与一次接受变更 | `epsilon` 默认 0，跳过复制。启用决定表时可只做相同的前后统计。预算非零则做复制前后边界统计并清空临时边界 |
+| `PrepareStateAccess` | `grhsim-partition-order` | 准备 P-01、P-72 | 按图序登记状态、端口及 owner，按 `writerOrder` 排序并标出交错门 | 扫完状态与运算 | 固定启用 |
+| `PeelInterleavedWriters` | `grhsim-partition-order` | P-72、P-74 | 按状态序及写口序收集交错门对应的所有写口，整批剥离并准备发布 | 一次批量剥离 | 固定启用 |
+| `BuildDependencies` | `grhsim-partition-order` | P-75 | 建立跨 owner 数据边、状态读写约束和外部效果边 | 建完依赖图 | 固定启用 |
+| `PeelCyclicWriters` | `grhsim-partition-order` | P-73～P-75 | 从强连通分量中取可剥离状态，标量先、位宽小先、状态编号小先，每次剥离一个并增量更新 | 无环时停，剩余纯数据或效果环时报错 | 固定启用 |
+| `ComputeTopologicalOrder` | `grhsim-partition-order` | 合法化与定序 P-76 | 就绪写优先，其次其他就绪节点，同类按编号升序，取出已建的状态读写者表 | 就绪队列耗尽 | 固定启用 |
+| `GroupAnnotatedWrites` | `grhsim-partition-order` | P-77、P-94、P-96 | 沿初始 Compute 顺序归并同标注同门写组，遇出边及终止任务期限、门或容量不合、已扫尽组内成员时发出待发节点。有合并时随即重建就地状态的写者列表 | 一次扫描及待发组清空 | `unboundedWrites` 默认关，开启时解除写口数上限 |
+| `LegalizeAndOrder` | `grhsim-partition-order` | 合法化与定序 P-78、P-96、P-41 | 更新副本 owner，按原编号压实非空节点，重映射 Compute 顺序、读写者及副本目标，节点内按原拓扑位置和写序定序，构造边界 | 排序和映射完成，不完整的 Compute 顺序报错 | 固定启用 |
+| `AnalyzeOrderedGraph` | `grhsim-partition-order` | P-79 的准备 | 按成员收集权重、纯度、写组标注、使用者、状态读写位置及可见性 | 扫完节点 | 固定启用 |
+| `SinkPrivateComputations` | `grhsim-partition-order` | `sinkPrivateCalculation` P-79、P-94，边界 P-41 | 逆 Compute 顺序、逆成员序，按当前 owner 和容量逐个下沉符合使用者及读先于写条件的运算，随后落实成员并刷新边界 | 一次逆序扫描 | `unboundedWrites` 默认关，开启时解除目标权重上限 |
+| `DelayCompatibleWrites` | `grhsim-partition-order` | P-80、P-94 | 按正序暂存同门兼容无标注写和纯组合间隙，推迟写节点为下一步收缩备序 | 一次正序扫描，每组累计至多跨 8 个组合节点 | `unboundedWrites` 默认关，开启时解除组权重上限 |
+| `ContractAdjacentWrites` | `grhsim-partition-order` | `mergeAdjacentWrites` P-95、P-94 | 按重排后顺序收缩相邻的兼容无标注同门写节点 | 一次扫描 | `unboundedWrites` 默认关，开启时解除合并权重上限 |
+| `RefreshOrderedGraph` | `grhsim-partition-order` | 合法化与定序 P-78、P-96、P-41 | 按最终顺序压实编号，更新副本目标，稳定前置非写成员，重建读者、重映射写者及边界 | 映射、边界和统计完成 | 固定启用 |
+| 校验 | `grhsim-partition-verify` | 校验 P-100～P-110 | 独立核对归属、门、顺序、NBA、激活、锥、副本、边界及解码族 | 检查完毕，失败则驱动停 | 校验通过可写检查点 |
+| 统计 | `grhsim-partition-stats` | [分图结构统计](partition-rules.md#分图结构统计) | 汇总节点、边、状态和可用的复制、解码统计 | 汇总完成，有输出路径时写 JSON | `cross-node-values` 默认关，开启时增加跨节点已发布值统计 |
+| `buildShape` 的可选分段步（待迁移） | `grhsim-emit-shape` / `grhsim-emit-skeleton` | P-92 | local 之后，shape 为成员数超限且走普通节点路径的超节点选段界，skeleton 消费段界 | 扫完成员及适用的守卫生产者 | `segment-large-supernodes` 默认关，`max-function-ops` 默认 64 |
+
+本版动作沿用各自有序单趟扫描（`CandidateSelection::All`、`AgendaStop::AfterScan`），初始组合和效果步骤分别交错执行各自动作。成环剥离是定序中的合法化循环（`CandidateSelection::Best`、`AgendaStop::NoApplicableCandidate`），应用原状态优先键。分图模式、画像、容量和复制相关选项为各动作的变体或参数，检查点、会话存储、来源及统计开关仍按各 pass 的原入口生效。日程对应规则和参数的细节见[分图表](partition-rules.md)及其[开关清单](partition-rules.md#开关清单)。
+
 ## 开关汇总
 
 同一控制的 pass、命令行和 Make 入口合在一行。默认值按实际入口标示。独立入口指 F54 的阶段驱动脚本，香山入口指 `scripts/wolvrix_xs_grhsim.py`。命令行和可覆盖的 Make 变量只有经过对应脚本或目标转发才生效。P-132、P-52、E-10 和 E-26 均无独立开关。P-132 覆盖四种分图模式，P-52 消费 P-45 选定的表示，E-26 消费既定分派和续轮形态。

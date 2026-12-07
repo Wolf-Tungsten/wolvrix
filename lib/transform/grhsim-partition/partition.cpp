@@ -448,6 +448,7 @@ enum class PartitionStep {
     RebuildCombinational,
     AdjacentCost,
     GraphCost,
+    CompactPartition,
 };
 
 constexpr std::string_view decodeFamilyAction = "decodeFamilyMerge";
@@ -455,18 +456,22 @@ constexpr std::string_view sameSourceAction = "sameSourceMerge";
 constexpr std::string_view privateProducerAction = "privateProducerMerge";
 constexpr std::string_view adjacentCostAction = "adjacentCostMerge";
 constexpr std::string_view graphCostAction = "graphCostMerge";
+constexpr std::string_view writeGroupAction = "writeGroup";
+constexpr std::string_view callSingletonAction = "callSingleton";
 constexpr std::string_view initialActions[] = {decodeFamilyAction, sameSourceAction};
+constexpr std::string_view effectActions[] = {writeGroupAction, callSingletonAction};
 constexpr std::string_view privateActions[] = {privateProducerAction};
 constexpr std::string_view adjacentActions[] = {adjacentCostAction};
 constexpr std::string_view graphActions[] = {graphCostAction};
 
 constexpr AgendaStep<PartitionStep> partitionAgenda[] = {
     {PartitionStep::InitialCombinational, initialActions, CandidateSelection::All, AgendaStop::AfterScan},
-    {PartitionStep::InitialEffects, {}, CandidateSelection::All, AgendaStop::AfterScan},
+    {PartitionStep::InitialEffects, effectActions, CandidateSelection::All, AgendaStop::AfterScan},
     {PartitionStep::PrivateProducers, privateActions, CandidateSelection::All, AgendaStop::AfterScan},
     {PartitionStep::RebuildCombinational, {}, CandidateSelection::All, AgendaStop::AfterScan},
     {PartitionStep::AdjacentCost, adjacentActions, CandidateSelection::All, AgendaStop::AfterScan},
     {PartitionStep::GraphCost, graphActions, CandidateSelection::All, AgendaStop::AfterScan},
+    {PartitionStep::CompactPartition, {}, CandidateSelection::All, AgendaStop::AfterScan},
 };
 
 } // namespace
@@ -678,20 +683,37 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     };
     // Assign effect nodes by the original topological order. Node IDs still
     // break ties between independent effects in the existing order pass.
-    const auto initialEffects = [&] {
-        for (uint32_t i = 0; i < units.size(); ++i) {
-            const auto& row = rows[i];
-            if (row.kind == NodeKind::Combinational)
-                continue;
-            auto destination = schedule.nodes.size();
-            auto gate = eventGate(graph, units[i]);
-            if (row.kind == NodeKind::Write) {
+    const auto initialEffects = [&](const Step& step) {
+        const Action writeGroup{
+            writeGroupAction,
+            [&](const ActionContext&, uint32_t i) { return rows[i].kind == NodeKind::Write; },
+            alwaysWorthwhile,
+            [&](uint32_t i) {
+                auto destination = schedule.nodes.size();
+                auto gate = eventGate(graph, units[i]);
                 const auto state = stateDeclaration(graph, units[i]);
                 destination = writers[state.index].try_emplace(gate, destination).first->second;
-            }
-            if (destination == schedule.nodes.size())
-                registerNode(row.kind, std::move(gate), i);
-            schedule.nodes[destination].members.push_back(units[i]);
+                if (destination == schedule.nodes.size())
+                    registerNode(rows[i].kind, std::move(gate), i);
+                schedule.nodes[destination].members.push_back(units[i]);
+            },
+        };
+        const Action callSingleton{
+            callSingletonAction,
+            [&](const ActionContext&, uint32_t i) { return rows[i].kind == NodeKind::Call; },
+            alwaysWorthwhile,
+            [&](uint32_t i) {
+                registerNode(rows[i].kind, eventGate(graph, units[i]), i);
+                schedule.nodes.back().members.push_back(units[i]);
+            },
+        };
+        const bool groupWrites = step.enables(writeGroup.name);
+        const bool createCalls = step.enables(callSingleton.name);
+        for (uint32_t i = 0; i < units.size(); ++i) {
+            if (groupWrites && tryAction(context, writeGroup, i))
+                continue;
+            if (createCalls)
+                tryAction(context, callSingleton, i);
         }
     };
 
@@ -964,24 +986,27 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
                 return positions[operation.index];
             });
     };
+    const auto compactPartition = [&] {
+        std::vector<Node> compacted;
+        compacted.reserve(schedule.nodes.size());
+        for (const auto node : topological)
+            if (!schedule.nodes[node].members.empty())
+                compacted.push_back(std::move(schedule.nodes[node]));
+        for (std::size_t i = combCount; i < schedule.nodes.size(); ++i)
+            compacted.push_back(std::move(schedule.nodes[i]));
+        schedule.nodes = std::move(compacted);
+    };
     runAgenda(std::span<const Step>{partitionAgenda}, [&](const Step& step) {
         switch (step.work) {
         case PartitionStep::InitialCombinational: initialCombinational(step); break;
-        case PartitionStep::InitialEffects: initialEffects(); break;
+        case PartitionStep::InitialEffects: initialEffects(step); break;
         case PartitionStep::PrivateProducers: privateProducers(step); break;
         case PartitionStep::RebuildCombinational: rebuildCombinational(); break;
         case PartitionStep::AdjacentCost: adjacentCost(step); break;
         case PartitionStep::GraphCost: graphCost(step); break;
+        case PartitionStep::CompactPartition: compactPartition(); break;
         }
     });
-    std::vector<Node> compacted;
-    compacted.reserve(schedule.nodes.size());
-    for (const auto node : topological)
-        if (!schedule.nodes[node].members.empty())
-            compacted.push_back(std::move(schedule.nodes[node]));
-    for (std::size_t i = combCount; i < schedule.nodes.size(); ++i)
-        compacted.push_back(std::move(schedule.nodes[i]));
-    schedule.nodes = std::move(compacted);
 }
 
 void buildBoundaries(const Graph& graph, Schedule& schedule, std::size_t threads)

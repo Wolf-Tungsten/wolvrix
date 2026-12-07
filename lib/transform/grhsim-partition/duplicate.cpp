@@ -4,6 +4,7 @@
 #include "core/op_definition.hpp"
 #include "dialect/grh/ops.hpp"
 #include "transform/grhsim-guide/static-activity.hpp"
+#include "transform/grhsim-partition/agenda.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <algorithm>
@@ -83,6 +84,20 @@ struct Gain {
     double cost;
 };
 
+struct Proposal {
+    const Candidate* candidate;
+    bool remove;
+    Gain gain;
+};
+
+enum class DuplicateStep { DuplicateProducers };
+
+constexpr std::string_view duplicateProducerAction = "duplicateProducer";
+constexpr std::string_view duplicateActions[] = {duplicateProducerAction};
+constexpr AgendaStep<DuplicateStep> duplicateAgenda[] = {
+    {DuplicateStep::DuplicateProducers, duplicateActions, CandidateSelection::All, AgendaStop::AfterScan},
+};
+
 Gain estimate(const DuplicateOptions& options, const Candidate& candidate,
               const Schedule& schedule, bool remove)
 {
@@ -99,6 +114,11 @@ Gain estimate(const DuplicateOptions& options, const Candidate& candidate,
         benefit += static_cast<double>(options.fixedCost) +
                    static_cast<double>(options.boundaryCost) * candidate.publishedValues;
     return {candidate.cost * net, benefit, cost};
+}
+
+double duplicateScore(const Gain& gain)
+{
+    return gain.benefit > gain.cost ? gain.benefit / std::max(1.0, gain.cost) : 0.0;
 }
 
 DuplicateCensus census(const Schedule& schedule)
@@ -187,7 +207,7 @@ void absorb(Graph& graph, Schedule& schedule, const Candidate& candidate, bool r
 } // namespace
 
 void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& options,
-                    std::size_t threads, std::ostream* decisions, const guide::Model&)
+                    std::size_t threads, std::ostream* decisions, const guide::Model& model)
 {
     if (!std::isfinite(options.epsilon) || options.epsilon < 0 || options.epsilon > 1 ||
         !options.maxMembers)
@@ -320,8 +340,8 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
             });
         }
         const auto gain = estimate(options, candidate, schedule, remove && !candidate.destinations.empty());
-        if (!candidate.destinations.empty() && gain.benefit > gain.cost)
-            candidate.score = gain.benefit / std::max(1.0, gain.cost);
+        if (!candidate.destinations.empty())
+            candidate.score = duplicateScore(gain);
     });
 
     metrics.scratchBytes = owners.capacity() * sizeof(NodeId) + visible.capacity() +
@@ -337,26 +357,46 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
     // scored operands and capacity valid and avoids copying a copy.
     std::vector<uint8_t> touched(nodeCount);
     long double used = 0;
-    for (auto& candidate : candidates) {
-        if (touched[candidate.producer])
-            continue;
-        std::erase_if(candidate.destinations, [&](const Destination& destination) {
-            return touched[destination.node];
+    const ActionContext context{schedule, model};
+    const Action duplicateProducer{
+        duplicateProducerAction,
+        [&](const ActionContext&, const Proposal& proposal) {
+            // Structural legality was checked during candidate construction.
+            // Enumeration removes conflicts before recomputing the proposal.
+            return !(used + proposal.gain.work > budget);
+        },
+        [](const ActionContext&, const Proposal& proposal) {
+            return duplicateScore(proposal.gain);
+        },
+        [&](const Proposal& proposal) {
+            const auto& candidate = *proposal.candidate;
+            const bool remove = proposal.remove;
+            absorb(graph, schedule, candidate, remove, decisions);
+            used += proposal.gain.work;
+            metrics.removedNodes += remove;
+            metrics.absorbedConsumers += candidate.destinations.size();
+            touched[candidate.producer] = 1;
+            for (const auto& destination : candidate.destinations)
+                touched[destination.node] = 1;
+        },
+    };
+    runAgenda(std::span<const AgendaStep<DuplicateStep>>{duplicateAgenda}, [&](const auto& step) {
+        runCandidates<Proposal>(step, context, duplicateProducer, [&](auto consider) {
+            // Keep the initial rank even if a previous application makes
+            // some destinations unavailable. Only recheck the current gain.
+            for (auto& candidate : candidates) {
+                if (touched[candidate.producer])
+                    continue;
+                std::erase_if(candidate.destinations, [&](const Destination& destination) {
+                    return touched[destination.node];
+                });
+                if (candidate.destinations.empty())
+                    continue;
+                const bool remove = !candidate.phaseVisible && candidate.destinations.size() == candidate.users;
+                consider({&candidate, remove, estimate(options, candidate, schedule, remove)});
+            }
         });
-        if (candidate.destinations.empty())
-            continue;
-        const bool remove = !candidate.phaseVisible && candidate.destinations.size() == candidate.users;
-        const auto gain = estimate(options, candidate, schedule, remove);
-        if (gain.benefit <= gain.cost || used + gain.work > budget)
-            continue;
-        absorb(graph, schedule, candidate, remove, decisions);
-        used += gain.work;
-        metrics.removedNodes += remove;
-        metrics.absorbedConsumers += candidate.destinations.size();
-        touched[candidate.producer] = 1;
-        for (const auto& destination : candidate.destinations)
-            touched[destination.node] = 1;
-    }
+    });
     metrics.addedOperations = schedule.copies.size();
     buildBoundaries(graph, schedule, threads);
     metrics.after = census(schedule);

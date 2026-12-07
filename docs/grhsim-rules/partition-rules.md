@@ -1,74 +1,69 @@
 # GRHSIM-event 分图规则
 
-| 编号 | 名称 | 现在所在的 pass | 归属判定 | 状态 |
-| --- | --- | --- | --- | --- |
-| P-01 | 抽取事件根及事件门 | `grhsim-partition-cones` / `grhsim-partition-partition` | 分图 | 已实现 |
-| P-02 | 输出与延迟任务实参的执行域 | `grhsim-partition-cones` | 分图 | 已实现 |
-| P-03 | 求闭包并分配锥归属 | `grhsim-partition-cones` | 分图 | 已实现 |
-| P-04 | 标记跨相位和输出可见值 | `grhsim-partition-cones` | 分图 | 已实现 |
-| P-05 | 按副作用拓扑建立 Compute 单运算单位 | `grhsim-partition-coarsen` | 分图 | 已实现 |
-| P-30 | 唤醒源指纹与效果区间 | `grhsim-partition-partition` | 分图 | 已实现 |
-| P-31 | 同源组合超节点合并 | `grhsim-partition-partition` | 分图 | 已实现 |
-| P-32 | 同源合并不限容量 | `grhsim-partition-partition` | 分图 | 已实现 |
-| P-33 | 固定点主体加权与超限隔离 | `grhsim-partition-partition` | 分图 | 已实现 |
-| P-34 | 等值比较族成为原子超节点 | `grhsim-partition-partition` | 分图 | 已实现 |
-| P-35 | 同状态同事件门写口成组 | `grhsim-partition-partition` | 分图 | 已实现 |
-| P-36 | 调用独立成超节点 | `grhsim-partition-partition` | 分图 | 已实现 |
-| P-37 | 私有生产者并入唯一组合读者 | `grhsim-partition-partition` | 分图 | 已实现 |
-| P-38 | legacy 按代价合并相邻节点 | `grhsim-partition-partition` | 分图 | 已实现 |
-| P-39 | adjacent 按静态频次合并相邻节点 | `grhsim-partition-partition` | 分图 | 已实现 |
-| P-40 | 用负载画像决定合并 | `grhsim-partition-partition` | 分图 | 已实现 |
-| P-41 | 物化跨超节点及跨阶段边界 | `grhsim-partition-order` / `grhsim-partition-duplicate` | 分图 | 已实现 |
-| P-42 | graph 合并数据邻居和共同读者 | `grhsim-partition-partition` | 分图 | 已实现 |
-| P-43 | equal 只做初始合并及私有并入 | `grhsim-partition-partition` | 分图 | 已实现 |
-| P-44 | 计入一次超节点进入的固定代价 | `grhsim-partition-partition` | 分图 | 已实现 |
-| P-70 | 保留生产者，向部分消费者复制 | `grhsim-partition-duplicate` | 分图 | 已实现 |
-| P-71 | 撤去生产者超节点，移入原件和副本 | `grhsim-partition-duplicate` | 分图 | 已实现 |
-| P-72 | 交错事件门的写口整体剥离到 NBA | `grhsim-partition-order` | 分图 | 已实现 |
-| P-73 | 依赖成环时按状态剥离到 NBA | `grhsim-partition-order` | 分图 | 已实现 |
-| P-74 | 为 NBA 移出或显式发布写口操作数 | `grhsim-partition-order` | 分图 | 已实现 |
-| P-75 | 建立数据、状态反依赖和外部效果边 | `grhsim-partition-order` | 分图 | 已实现 |
-| P-76 | 就绪写优先的 Compute 拓扑顺序 | `grhsim-partition-order` | 分图 | 已实现 |
-| P-77 | 同标注写组按依赖和终止任务截断 | `grhsim-partition-order` | 分图 | 已实现 |
-| P-78 | 节点内先供数和读状态，再按写序执行 | `grhsim-partition-order` | 分图 | 已实现 |
-| P-79 | 将私有组合运算下沉到后续写节点 | `grhsim-partition-order` | 分图 | 已实现 |
-| P-80 | 跨至多八个组合节点推迟兼容写 | `grhsim-partition-order` | 分图 | 已实现 |
-| P-92 | 大超节点的函数分段 | `grhsim-emit-shape` / `grhsim-emit-skeleton` | 分图 | 待迁移 → 分图 |
-| P-94 | 解除写组和写节点容量上限 | `grhsim-partition-partition` / `grhsim-partition-order` | 分图 | 已实现 |
-| P-95 | 收缩相邻的无标注同门写节点 | `grhsim-partition-order` | 分图 | 已实现 |
-| P-96 | 压缩空节点并重建读写者调度 | `grhsim-partition-order` | 分图 | 已实现 |
-| P-97 | 私有移动后重建组合节点顺序和指纹 | `grhsim-partition-partition` | 分图 | 已实现 |
-| P-100 | 校验同状态同门的写口共组 | `grhsim-partition-verify` | 分图 | 已实现 |
-| P-101 | 校验门控节点的成员和出边 | `grhsim-partition-verify` | 分图 | 已实现 |
-| P-102 | 校验同状态的写序与事件门交错 | `grhsim-partition-verify` | 分图 | 已实现 |
-| P-103 | 校验数据、状态读和效果先后 | `grhsim-partition-verify` | 分图 | 已实现 |
-| P-104 | 校验执行归属、节点类别与事件门 | `grhsim-partition-verify` | 分图 | 已实现 |
-| P-105 | 校验 NBA 状态与组合发布 | `grhsim-partition-verify` | 分图 | 已实现 |
-| P-106 | 校验状态唤醒集合与方向 | `grhsim-partition-verify` | 分图 | 已实现 |
-| P-107 | 校验各阶段锥和可见值 | `grhsim-partition-verify` | 分图 | 已实现 |
-| P-108 | 校验副本及目标归属 | `grhsim-partition-verify` | 分图 | 已实现 |
-| P-109 | 校验传值边界及唤醒方向 | `grhsim-partition-verify` | 分图 | 已实现 |
-| P-110 | 校验解码族及对应节点 | `grhsim-partition-verify` | 分图 | 已实现 |
-| P-132 | 单置带外部效果的组合运算 | `grhsim-partition-partition` | 分图 | 已实现 |
+| 编号 | 名称 | 现在所在的 pass | 归属判定 | 状态 | 对应动作／日程步 |
+| --- | --- | --- | --- | --- | --- |
+| P-01 | 抽取事件根及事件门 | `grhsim-partition-cones` / `grhsim-partition-partition` / `grhsim-partition-order` | 分图 | 已实现 | `classifyCones`、`writeGroup`、`callSingleton`、`PrepareStateAccess` |
+| P-02 | 输出与延迟任务实参的执行域 | `grhsim-partition-cones` | 分图 | 已实现 | `classifyCones`（输出执行域变体） |
+| P-03 | 求闭包并分配锥归属 | `grhsim-partition-cones` | 分图 | 已实现 | `classifyCones` |
+| P-04 | 标记跨相位和输出可见值 | `grhsim-partition-cones` | 分图 | 已实现 | `classifyCones` |
+| P-05 | 按副作用拓扑建立 Compute 单运算单位 | `grhsim-partition-coarsen` | 分图 | 已实现 | `coarsenGraph` |
+| P-30 | 唤醒源指纹与效果区间 | `grhsim-partition-partition` | 分图 | 已实现 | `InitialCombinational` 的准备 |
+| P-31 | 同源组合超节点合并 | `grhsim-partition-partition` | 分图 | 已实现 | `sameSourceMerge` |
+| P-32 | 同源合并不限容量 | `grhsim-partition-partition` | 分图 | 已实现 | `sameSourceMerge` 的无上限变体 |
+| P-33 | 固定点主体加权与超限隔离 | `grhsim-partition-partition` | 分图 | 已实现 | `InitialCombinational` 的准备及单置 |
+| P-34 | 等值比较族成为原子超节点 | `grhsim-partition-partition` | 分图 | 已实现 | `decodeFamilyMerge` |
+| P-35 | 同状态同事件门写口成组 | `grhsim-partition-partition` | 分图 | 已实现 | `writeGroup` |
+| P-36 | 调用独立成超节点 | `grhsim-partition-partition` | 分图 | 已实现 | `callSingleton` |
+| P-37 | 私有生产者并入唯一组合读者 | `grhsim-partition-partition` | 分图 | 已实现 | `privateProducerMerge` |
+| P-38 | legacy 按代价合并相邻节点 | `grhsim-partition-partition` | 分图 | 已实现 | `adjacentCostMerge` 的 legacy 变体 |
+| P-39 | adjacent 按静态频次合并相邻节点 | `grhsim-partition-partition` | 分图 | 已实现 | `adjacentCostMerge`、`graphCostMerge` |
+| P-40 | 用负载画像决定合并 | `grhsim-partition-partition` | 分图 | 已实现 | `adjacentCostMerge`、`graphCostMerge` 的画像变体 |
+| P-41 | 物化跨超节点及跨阶段边界 | `grhsim-partition-order` / `grhsim-partition-duplicate` | 分图 | 已实现 | `DuplicateProducers` 的统计、`LegalizeAndOrder`、`SinkPrivateComputations`、`RefreshOrderedGraph` |
+| P-42 | graph 合并数据邻居和共同读者 | `grhsim-partition-partition` | 分图 | 已实现 | `graphCostMerge` |
+| P-43 | equal 只做初始合并及私有并入 | `grhsim-partition-partition` | 分图 | 已实现 | `AdjacentCost`、`GraphCost` 的 equal 跳过变体 |
+| P-44 | 计入一次超节点进入的固定代价 | `grhsim-partition-partition` | 分图 | 已实现 | `adjacentCostMerge`、`graphCostMerge` |
+| P-70 | 保留生产者，向部分消费者复制 | `grhsim-partition-duplicate` | 分图 | 已实现 | `duplicateProducer`（保留生产者） |
+| P-71 | 撤去生产者超节点，移入原件和副本 | `grhsim-partition-duplicate` | 分图 | 已实现 | `duplicateProducer`（移入原件） |
+| P-72 | 交错事件门的写口整体剥离到 NBA | `grhsim-partition-order` | 分图 | 已实现 | `PrepareStateAccess`、`PeelInterleavedWriters` |
+| P-73 | 依赖成环时按状态剥离到 NBA | `grhsim-partition-order` | 分图 | 已实现 | `PeelCyclicWriters` |
+| P-74 | 为 NBA 移出或显式发布写口操作数 | `grhsim-partition-order` | 分图 | 已实现 | `PeelInterleavedWriters`、`PeelCyclicWriters` |
+| P-75 | 建立数据、状态反依赖和外部效果边 | `grhsim-partition-order` | 分图 | 已实现 | `BuildDependencies`、`PeelCyclicWriters` |
+| P-76 | 就绪写优先的 Compute 拓扑顺序 | `grhsim-partition-order` | 分图 | 已实现 | `ComputeTopologicalOrder` |
+| P-77 | 同标注写组按依赖和终止任务截断 | `grhsim-partition-order` | 分图 | 已实现 | `GroupAnnotatedWrites` |
+| P-78 | 节点内先供数和读状态，再按写序执行 | `grhsim-partition-order` | 分图 | 已实现 | `LegalizeAndOrder`、`RefreshOrderedGraph` |
+| P-79 | 将私有组合运算下沉到后续写节点 | `grhsim-partition-order` | 分图 | 已实现 | `sinkPrivateCalculation` |
+| P-80 | 跨至多八个组合节点推迟兼容写 | `grhsim-partition-order` | 分图 | 已实现 | `DelayCompatibleWrites` |
+| P-92 | 大超节点的函数分段 | `grhsim-emit-shape` / `grhsim-emit-skeleton` | 分图 | 待迁移 → 分图 | `buildShape` 的可选分段步（待迁移） |
+| P-94 | 解除写组和写节点容量上限 | `grhsim-partition-partition` / `grhsim-partition-order` | 分图 | 已实现 | `GroupAnnotatedWrites`、`sinkPrivateCalculation`、`DelayCompatibleWrites`、`mergeAdjacentWrites` 的无上限变体 |
+| P-95 | 收缩相邻的无标注同门写节点 | `grhsim-partition-order` | 分图 | 已实现 | `mergeAdjacentWrites` |
+| P-96 | 压缩空节点并重建读写者调度 | `grhsim-partition-order` | 分图 | 已实现 | `GroupAnnotatedWrites`、`LegalizeAndOrder`、`RefreshOrderedGraph` |
+| P-97 | 私有移动后重建组合节点顺序和指纹 | `grhsim-partition-partition` | 分图 | 已实现 | `RebuildCombinational` |
+| P-100 | 校验同状态同门的写口共组 | `grhsim-partition-verify` | 分图 | 已实现 | 校验（`verify`） |
+| P-101 | 校验门控节点的成员和出边 | `grhsim-partition-verify` | 分图 | 已实现 | 校验（`verify`） |
+| P-102 | 校验同状态的写序与事件门交错 | `grhsim-partition-verify` | 分图 | 已实现 | 校验（`verify`） |
+| P-103 | 校验数据、状态读和效果先后 | `grhsim-partition-verify` | 分图 | 已实现 | 校验（`verify`） |
+| P-104 | 校验执行归属、节点类别与事件门 | `grhsim-partition-verify` | 分图 | 已实现 | 校验（`verify`） |
+| P-105 | 校验 NBA 状态与组合发布 | `grhsim-partition-verify` | 分图 | 已实现 | 校验（`verify`） |
+| P-106 | 校验状态唤醒集合与方向 | `grhsim-partition-verify` | 分图 | 已实现 | 校验（`verify`） |
+| P-107 | 校验各阶段锥和可见值 | `grhsim-partition-verify` | 分图 | 已实现 | 校验（`verify`） |
+| P-108 | 校验副本及目标归属 | `grhsim-partition-verify` | 分图 | 已实现 | 校验（`verify`） |
+| P-109 | 校验传值边界及唤醒方向 | `grhsim-partition-verify` | 分图 | 已实现 | 校验（`verify`） |
+| P-110 | 校验解码族及对应节点 | `grhsim-partition-verify` | 分图 | 已实现 | 校验（`verify`） |
+| P-132 | 单置带外部效果的组合运算 | `grhsim-partition-partition` | 分图 | 已实现 | `InitialCombinational` 的单置 |
 
 **复核记录**　2026-12-07 复核 P-01～P-05、P-30～P-44、P-70～P-80、P-92、P-94～P-97、P-100～P-110，共 47 条，修订 45 条，补登 P-132。
 
-## 合并动作与日程
+**F55 R14**　2026-12-07 登记现有 48 条规则的动作或步骤对应关系，并完成日程 v0。
 
-动作接口在 `include/transform/grhsim-partition/agenda.hpp`。调用方按步枚举候选，`Action` 提供名称、合法性检查、判据和局部修改。判据可读当前分区、其中的分图参数和只读 `guide::Model`。本版沿用唤醒指纹及可选的负载画像。操作数、所有者、权重以及候选图沿用已有结构。
+## 动作与日程
 
-`lib/transform/grhsim-partition/partition.cpp` 的 `partitionAgenda` 登记六步，由 `runAgenda` 调用各步。`tryAction` 应用通过检查且判据为正的候选。`runCandidates` 在单个动作内支持顺序应用或每次取最大正判据，判据并列时保留先遇到的候选。本版按顺序应用并各扫一遍。
+动作接口在 `include/transform/grhsim-partition/agenda.hpp`。调用方按步枚举候选，`Action` 提供名称、合法性检查、判据和局部修改。由 `ActionContext` 提供当前分区、其中的分图参数和只读 `guide::Model`。本版沿用唤醒指纹、静态活动率及可选的负载画像。操作数、所有者、权重以及候选图沿用已有结构。
 
-| 步 | 启用动作及规则 | 挑选方式 | 停止条件 |
-| --- | --- | --- | --- |
-| `InitialCombinational` | `decodeFamilyMerge`（P-34）、`sameSourceMerge`（P-31、P-32） | 全部应用。按 P-30 的顺序扫描，已登记的解码族成员按族归入，其余单元尝试同源合并，失败则新建节点。初始可移动性见 P-33、P-132 | 扫完组合单元 |
-| `InitialEffects` | P-01、P-35、P-36 | 按原单位顺序处理写口和调用，登记事件门 | 扫完单位 |
-| `PrivateProducers` | `privateProducerMerge`（P-37） | 全部应用。逆组合单位序，按当前所有者寻找唯一读者 | 扫完候选 |
-| `RebuildCombinational` | P-97 | 按原单位次序重填成员，按模式重算指纹，以节点号打破拓扑队列并列 | 排完存活组合节点，遇环报错 |
-| `AdjacentCost` | `adjacentCostMerge`（P-38～P-40、P-44） | 全部应用。legacy、adjacent、graph 按组合拓扑序尝试，合并成功后保留前项 | 扫完候选 |
-| `GraphCost` | `graphCostMerge`（P-39、P-40、P-42、P-44） | 全部应用。graph 按排序去重后的原候选对逐个尝试，以当前代表及秩确定两侧 | 扫完候选 |
+`tryAction` 应用通过检查且判据为正的候选。`runCandidates` 在单个动作内支持按顺序应用全部合格候选（`All`），或每次取最大正判据（`Best`，判据并列保留先遇到的候选）。`AfterScan` 表示一次有序扫描，`NoApplicableCandidate` 表示持续扫描直至无法再应用动作。v0 沿用现有扫描路线。复制在初评排序后采用 `All`、`AfterScan`，每次应用前更新候选并重算判据和预算。
 
-`equal` 跳过两项代价动作（P-43）。日程结束后压实组合节点并附加效果节点。
+[分图日程 v0 全表](README.md#分图日程-v0)登记从定锥到定序的全部步骤、各 pass 下的动作、候选挑选方式、停止条件与变体，也登记校验、统计和待迁移的 P-92。前置准备和纯拓扑排序、压实、边界重建以日程步登记。上表每条规则对应一个或多个动作或日程步，P-100～P-110 属于独立校验规则。
+
+外层驱动 `scripts/f54/partition.py` 的 `STEPS` 与 `run_partition` 按原 pass 顺序运行，`passes.cpp::StagePass::run` 分派给各 pass 的入口。分图 pass 内由 `partition.cpp::partitionAgenda`、`duplicate.cpp::duplicateAgenda`、`order.cpp::orderAgenda` 与 `order.cpp::orderedGraphAgenda` 各自登记局部步骤，交由 `runAgenda` 逐步执行。`classifyCones` 与 `coarsenGraph` 保留准备算法。各 pass 之间继续按原会话或检查点传递调度。
 
 ## 规则条目
 
@@ -82,7 +77,7 @@
 - **开关与默认**。固定启用。
 - **例子**。`f1=edgeDetect(clk)`、`f2=edgeDetect(rst)`、`or1=bitOr(f2,f1)`、`fire=bitOr(or1,f2)`、`w=registerWritePort(fire,en,d)`，`clk/rst` 为一位输入，两个检测器都是 `posedge`，历史初值为 `1'b0`，在轮首采样并无条件更新历史。`en` 为一位使能，`d` 为 `q` 的新值，`w` 的状态目标为 `q`，`writerOrder=0`。分类后 `f1,f2,or1,fire` 进入 Event，`w` 属于 Compute，写超节点事件门为 `[f1,f2]`（假定 `f1` 的操作 ID 在先）。
 - **归属与状态**。已实现。分图决定轮首执行域和写超节点的门身份，运算数及调用次数保持，判据取图结构，依据静态结构。
-- **代码位置**。抽取见 `lib/transform/grhsim-partition/cones.cpp` 的 `hasFire`、`eventGate`、`classifyCones`、`walk`。规范门用于同目录 `partition.cpp::partitionGraph` 的 `InitialEffects` 步、`order.cpp::orderGraph` 和 `verify.cpp::Facts::Facts`。
+- **代码位置**。抽取见 `lib/transform/grhsim-partition/cones.cpp` 的 `hasFire`、`eventGate`、`classifyCones`、`walk`。规范门用于同目录 `partition.cpp::partitionGraph` 的 `InitialEffects` 步（`writeGroup`、`callSingleton` 动作）、`order.cpp::orderGraph` 的状态端口准备及 `verify.cpp::Facts::Facts`。
 
 ### P-02 输出与延迟任务实参的执行域
 
@@ -181,7 +176,7 @@
 - **条件及合法性检查**　覆盖 `isWrite` 识别的五种边沿寄存器写口和锁存器写口。状态目标分别用 `regSymbol` 或 `latchSymbol` 查找，属性缺失或目标无法解析时报错。锁存器用空门，边沿写口取第 0 操作数解门。P-72～P-78 处理后续写序、定序和必要的 NBA 剥离。推断对应 F54 约束一、二、三、五、七。
 - **开关与默认**　四种模式均运行。初始成组不受容量、画像或 `-unbounded-writes` 控制。后续相关容量见 P-94。
 - **例子**　`w0=registerWriteMaskPort(f,e0,d0,m0)`、`w1=registerWriteMaskPort(f,e1,d1,m1)` 写同一寄存器 `q`，写序为 0、1。`f` 是 `edgeDetect(clk)`，`e0/e1` 为一位使能，`d0/d1` 和 `m0/m1` 与 `q` 同宽。得到一个 Write 节点 `[w0,w1]`。写同一 `q` 的 `w2=registerWriteMaskPort(g,e2,d2,m2)` 若 `g` 来自另一检测器，则另建节点。
-- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph` 中的 `InitialEffects` 步、`GateLess::operator()`，同目录 `cones.cpp` 的 `isWrite`、`hasFire`、`eventGate`、`stateDeclaration`，写目标由 `lib/dialect/grhsim/ops.cpp` 的 `writerTarget` 解析。已实现。
+- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph` 中的 `InitialEffects` 步内的 `writeGroup` 动作、`GateLess::operator()`，同目录 `cones.cpp` 的 `isWrite`、`hasFire`、`eventGate`、`stateDeclaration`，写目标由 `lib/dialect/grhsim/ops.cpp` 的 `writerTarget` 解析。已实现。
 - **归属判定**　分图。按状态目标和门确定初始写节点结构。
 
 ### P-36 调用独立成超节点
@@ -191,7 +186,7 @@
 - **条件及合法性检查**　每个调用使用自己的节点。门链条件见 P-01。推断对应 F54 约束二、三、四、七。
 - **开关与默认**　四种模式固定启用，无独立开关。
 - **例子**　`systemTask(f,ena,va)` 是 `$display`，`r=dpicCall(f,enb,vb)` 的导入签名有一个输入和一个结果，两调均 `eventDriven=true`。`f` 是 `edgeDetect(clk)`，`ena/enb` 是一位调用条件，`va/vb` 是实参。得到两个同门 Call 节点。若另一个 Compute 节点读取 `r`，P-41 记录由后一调用节点发布。
-- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph` 中的 `InitialEffects` 步，同目录 `cones.cpp` 的 `isCall`、`hasFire`、`eventGate`。已实现。
+- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph` 中的 `InitialEffects` 步内的 `callSingleton` 动作，同目录 `cones.cpp` 的 `isCall`、`hasFire`、`eventGate`。已实现。
 - **归属判定**　分图。决定调用的隔离结构及其事件门。
 
 ### P-37 私有生产者并入唯一组合读者
@@ -281,7 +276,7 @@
 - **依据与判据**　令 `m` 为生产者成员数，`r` 为接受者数，`u_d` 为接受者 `d` 使用的不同生产者结果数，`w_d` 为新唤醒源估计，`B/F/W` 为发布、进入节点、唤醒的代价权重。用 P-30 的散列和按位或构造指纹。生产者按本节点外部操作数的值 ID 计源，接受者按本节点外部操作数的值 ID 和状态读的声明 ID 计源，并排除生产者结果。生产者输入指纹空时取 0，否则接受者四个 64 位通道中任一占用 `>56` 位时取 256，其余取 P-38 的 `sourceWeight`。初评若并非所有消费者均合格，逐个剔除 `B·u_d ≤ m + W·(dstSize_d+m)·w_d` 的接受者。总收益 `B·Σu_d`，总代价 `m·r + W·Σ[(dstSize_d+m)·w_d]`。有接受者且收益严格大于代价才给分，分为 `收益/max(1,代价)`，等分按生产者编号升序。按评分顺序跳过已参与的生产者，剔除已参与的接受者，再按整个方案重算收益、代价和预算。累计新增工作 `r·Σactivity(member)` 须在预算内。预算为 `epsilon` 乘以复制前全图运算的活动率之和，单运算成本为 1。活动率依次取运算属性 `f54.activity`、图元数据 `f54.activity-default` 或默认 1。
 - **开关与默认**　直接 pass 的 `-epsilon` 默认 0，须为有限数且在 `[0,1]` 内，0 时跳过变换。`-max-members=4`、`-boundary-cost=4` 均须正整数，`-fixed-cost=4`、`-wake-cost=1` 均可为 0。四个参数仅可在直接 duplicate 入口设置，外围同名分图代价只传给 partition。`-decisions-output` 默认空，指定路径时写接受决定和前后统计，`epsilon=0` 时 CSV 只有表头，前后统计相同。F54 Python 缺省省略 epsilon，独立阶段二 `--duplicate-decisions` 默认关。整机／ROB 的 Make 变量 `F54_DUPLICATE_EPSILON` 缺省未设，LogPerf 包装显式传 0。
 - **例子**　活动驱动输出开启，取 `equal` 模式、容量 64 和 8 位输入 `a,b,x`，其中 `x` 使两节点指纹不同。分区为 `P:[v=bitAnd(a,b)]`、`D:[t=bitXor(v,x), z=bitAnd(t,a), y=bitOr(z,b)]`。无事件的 `systemTask(one,cond,v){name="$display"}` 另读 `v`，`one` 为恒真 fire，`cond` 为一位调用条件，只有 `y` 接输出。`D` 已独立读 `a,b`，故 `u_D=1,w_D=0`，按默认代价权重得收益 4、代价 1。开启复制且剩余预算至少 1 时，D 克隆 `v'=bitAnd(a,b)` 并以 `v'` 代替 `t` 的首操作数，调用仍读原 `v`。
-- **代码位置**　`lib/transform/grhsim-partition/duplicate.cpp` 的 `cheapValue`、`cheapOperation`、`ownerOf`、`canReceive`、`estimate`、`absorb`、`census`、`duplicateGraph`，同目录 `partition.cpp` 的 `addSource`、`sourceWeight`、`buildBoundaries`，`passes.cpp` 的 `makePartitionPass`、`StagePass::run`，`include/transform/grhsim-partition/partition.hpp` 的 `DuplicateOptions`、`Schedule::capacityLimit`，`lib/transform/grhsim-guide/static-activity.cpp` 的 `guide::activity`、`graphActivity`、`guide::sumOperationActivity`。
+- **代码位置**　`lib/transform/grhsim-partition/duplicate.cpp` 的 `cheapValue`、`cheapOperation`、`ownerOf`、`canReceive`、`estimate`、`duplicateScore`、`absorb`、`census`、`duplicateAgenda` 的 `DuplicateProducers` 步及 `duplicateGraph` 的 `duplicateProducer` 动作，同目录 `partition.cpp` 的 `addSource`、`sourceWeight`、`buildBoundaries`，`passes.cpp` 的 `makePartitionPass`、`StagePass::run`，`include/transform/grhsim-partition/partition.hpp` 的 `DuplicateOptions`、`Schedule::capacityLimit`，`lib/transform/grhsim-guide/static-activity.cpp` 的 `guide::activity`、`graphActivity`、`guide::sumOperationActivity`。
 - **归属与状态**　分图，已实现。增加同一计算的独立副本，在保留发布和复制之间取舍。取舍依赖消费者分区、估计唤醒和活动率预算。
 
 ### P-71 撤去生产者超节点，移入原件和副本
@@ -291,7 +286,7 @@
 - **依据与判据**　沿用 P-70 符号，令 `p` 为有异节点消费者的不同生产者结果数。总收益 `B·Σu_d + F + B·p`，总代价 `m·(r−1) + W·Σ[(dstSize_d+m)·w_d]`，预算增量为 `(r−1)·Σactivity(member)`。初评整组都能接收时直接按此式评分，允许整组收益覆盖个别消费者的开销。按 P-70 排序和取舍，剔除已参与的接受者后，若还有接受者但已非全体，则用 P-70 保留生产者的总量公式，直接重算这批接受者，不再逐个筛收益。
 - **开关与默认**　与 P-70 相同，`-epsilon` 默认为 0。
 - **例子**　活动驱动输出开启，取 `equal` 模式和容量 64，`P:[v=bitAnd(a,b)]` 只有两个组合消费者 `D_i:[t_i=bitXor(v,x_i), z_i=bitAnd(t_i,a), y_i=bitOr(z_i,b)]`（`i=1,2`）。`a,b,x_i` 均为 8 位输入，仅 `y_i` 接输出，取使三节点指纹不同的 `x_i`，且 D1 编号较小。两消费者均独立读 `a,b`。按默认代价权重得收益 `4·2+4+4=16`、代价 `1·(2−1)=1`。开启复制且剩余预算至少 1 时，D1 接收原 `v`，D2 克隆 `v'=bitAnd(a,b)` 并以 `v'` 代替 `t_2` 的首操作数，P 清空。
-- **代码位置**　候选和默认值同 P-70。搬移及清空见 `lib/transform/grhsim-partition/duplicate.cpp` 的 `estimate`、`absorb`、`duplicateGraph`，定序与压缩见同目录 `order.cpp` 的 `orderGraph`、`optimizeOrderedGraph`。
+- **代码位置**　候选和默认值同 P-70。搬移及清空见 `lib/transform/grhsim-partition/duplicate.cpp` 的 `estimate`、`absorb`、`duplicateGraph` 的 `duplicateProducer` 动作，定序与压缩见同目录 `order.cpp` 的 `orderGraph`、`optimizeOrderedGraph`。
 - **归属与状态**　分图，已实现。可增加运算副本，也可只搬移原件；依赖当前分区、估计唤醒和活动率预算决定是否省去生产者单元。
 
 ### P-72 交错事件门的写口整体剥离到 NBA
@@ -301,7 +296,7 @@
 - **依据与判据**　按 `writerOrder` 排序，只有门发生变化时才插入已见门集合，重复插入失败即剥离。没有活动率或大小阈值。
 - **开关与默认**　定序时固定执行。
 - **例子**　位宽 8 的寄存器 `q` 有 `write(fA,en0,d0,q,order=0)`、`write(fB,en1,d1,q,order=1)`、`write(fA,en2,d2,q,order=2)`。操作数依次是 fire、一位使能、8 位数据，`q` 和序号为属性。`fA`、`fB` 来自不同边沿检测器，`enᵢ`、`dᵢ` 已由组合节点发布。门序列 A/B/A 使三个写口按 0、1、2 进入 `NBA(q)`。
-- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `orderGraph`、`peelWriters`、`DependencyGraph::updateWriters`，同目录 `cones.cpp` 的 `eventGate`、`stateDeclaration`。
+- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `orderGraph` 的 `PrepareStateAccess`、`PeelInterleavedWriters` 步及 `peelWriters`、`DependencyGraph::updateWriters`，同目录 `cones.cpp` 的 `eventGate`、`stateDeclaration`。
 - **归属与状态**　分图，已实现。选择写的阶段并更改节点归属，由写口及门的拓扑关系决定。剥离本身搬移已有写口，发布运算见 P-74。
 
 ### P-73 依赖成环时按状态剥离到 NBA
@@ -311,7 +306,7 @@
 - **依据与判据**　全图取最小字典序键 `(!shape.empty(), LogicalType.width, 状态编号)`。先标量后数组，位宽较小者优先，前两项相同则取图遍历中先登记的状态声明。迭代到无状态候选且无残留环。
 - **开关与默认**　定序时固定执行。
 - **例子**　标量寄存器 `a,b` 均为 8 位，`a` 先声明。两个节点为 `A:[rb=read(b),write(f,eA,rb,a,order=0)]` 和 `B:[ra=read(a),write(f,eB,ra,b,order=0)]`，写参数为 fire、使能、数据，目标状态和序号为属性。两条读先于写边互成环，优先选 `a`。改为组合节点 `[rb=read(b)]` 和 `[eA'=assign(eA)]`，其中 `rb` 的组合节点排在 B 前，NBA 保存 `write(f,eA',rb,a,order=0)`。`eA` 为输入端口。
-- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `stronglyConnected`、`chooseState`、`orderGraph`、`peelWriters`、`DependencyGraph::update`、`DependencyGraph::updateWriters`。
+- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `stronglyConnected`、`chooseState`、`orderGraph` 的 `PeelCyclicWriters` 步、`peelWriters`、`DependencyGraph::update`、`DependencyGraph::updateWriters`。
 - **归属与状态**　分图，已实现。依据当前分区的环和状态形状选择就地写或 NBA，剥离步骤保留写口个数，不读画像。
 
 ### P-74 为 NBA 移出或显式发布写口操作数
@@ -321,7 +316,7 @@
 - **依据与判据**　按是否有 Compute 组合生产者、可搬移的纯/读状态生产者判定，无法跟随的直接操作数用 `assign`。无性能阈值。
 - **开关与默认**　由 P-72 或 P-73 触发。
 - **例子**　一次剥离收到节点 `W:[r=read(q), d=bitAnd(r,x), writeArrayMask(f,e,i,d,m,A,order=0)]`。`q` 为标量状态，`x` 为和 `r` 同宽的输入。写口的操作数依次是边沿火信号 `f`、一位使能 `e`、索引 `i`、数据 `d` 和同宽掩码 `m`。`A` 为状态属性，`e,i,m` 从端口直供。改为组合节点 `[r=read(q),d=bitAnd(r,x)]`，另建 `e'=assign(e)`、`i'=assign(i)`、`m'=assign(m)` 的三个组合节点，NBA 记录 `writeArrayMask(f,e',i',d,m',A,order=0)`。
-- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `firstDataOperand`、`peelWriters`、`orderGraph`、`DependencyGraph::update`，同目录 `partition.cpp` 的 `buildBoundaries`，`lib/transform/grhsim-guide/static-activity.cpp` 的 `guide::activity`、`guide::setActivity`。
+- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `firstDataOperand`、`peelWriters`、`orderGraph` 的两步剥离、`DependencyGraph::update`，同目录 `partition.cpp` 的 `buildBoundaries`，`lib/transform/grhsim-guide/static-activity.cpp` 的 `guide::activity`、`guide::setActivity`。
 - **归属与状态**　分图，已实现。由定序后的分区选择直接供值、移出节点或新增发布运算。新增的 `assign` 用来保证阶段可用性，不以画像收益为条件。
 
 ### P-75 建立数据、状态反依赖和外部效果边
@@ -331,7 +326,7 @@
 - **依据与判据**　以实际操作数、状态声明、写顺序、效果排序和 owner 为判据。节点外数据生产者及状态读者去重，无活动率阈值。
 - **开关与默认**　定序时固定执行。
 - **例子**　`N0:[r=read(s),d=add(r,x)]`、`N1:[write(fA,eA,d,s,order=0)]`、`N2:[write(fB,eB,b,s,order=1)]`，两个 write 的操作数为不同门的 fire、使能、数据。记录数据边 `N0→N1`、反依赖 `N0→N1`、写顺序 `N1→N2`。若图枚举顺序中先有 `N3:[systemTask(f,e,fd,v)]`（`$fstrobe` 的 fire、调用条件、描述符和显示值），后有 `N4:[fd=systemFunction(path)]`（`$fopen` 的字符串路径 `path` 和返回的 32 位描述符 `fd`），则建立 `N3→N4` 效果边。`fd` 在槽 2，仅供收敛后显示读取。
-- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `orderGraph`、`computeOperands`、`operationOrder`、`collectNodeInputs`、`DependencyGraph::DependencyGraph`、`DependencyGraph::update`、`DependencyGraph::updateWriters`，同目录 `cones.cpp` 的 `isDelayedDisplay`、`stateDeclaration`。
+- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `orderGraph` 的 `BuildDependencies`、`PeelCyclicWriters` 步及 `computeOperands`、`operationOrder`、`collectNodeInputs`、`DependencyGraph::DependencyGraph`、`DependencyGraph::update`、`DependencyGraph::updateWriters`，同目录 `cones.cpp` 的 `isDelayedDisplay`、`stateDeclaration`。
 - **归属与状态**　分图，已实现。依据节点归属和状态阶段决定约束边，不改变图运算数量或形态，不读画像。
 
 ### P-76 就绪写优先的 Compute 拓扑顺序
@@ -341,7 +336,7 @@
 - **依据与判据**　维护两个最小节点编号堆，写节点堆非空即取该堆最小，否则取其他堆最小。两堆均空即结束。
 - **开关与默认**　定序时固定执行。
 - **例子**　`N0:[d=bitAnd(a,b)]` 给 `N2:[write(f,e,d,q,order=0)]` 供数，`N1:[y=bitOr(c,d0)]` 与它们无边。起初 N0、N1 就绪，取 N0 后 N2 就绪，产出顺序 `[N0,N2,N1]`。
-- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `computeOrder`、`orderGraph`。
+- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `computeOrder`、`orderGraph` 的 `ComputeTopologicalOrder` 步。
 - **归属与状态**　分图，已实现。依据当前分区的依赖边，在多个合法序列之间决定扫描顺序，无运算复制或活动率输入。
 
 ### P-77 同标注写组按依赖和终止任务截断
@@ -351,7 +346,7 @@
 - **依据与判据**　容量单位为写口数，默认上限 64。合并要求 `pending.size + next.size ≤ limit`，待发节点达到 `≥limit` 即发出，现有超限节点整节点保留。P-94 控制有效上限。
 - **开关与默认**　写组标注由 P-131 提供。容量和无上限开关由 partition 调度传入，pass、F54 Python 及 Make 默认见 P-94。
 - **例子**　`N0:[write(f,e,d0,q0,order=0)]`、`N2:[write(f,e,d1,q1,order=0)]` 有同一组标注，共用 fire `f` 和使能 `e`，`d0`、`d1` 与各自状态同宽。`N1:[d1=add(a,b)]` 为 N2 供数，容量至少 2 且无出边期限时，`[N0,N1,N2]` 变为 `[N1,N0+N2]`。若改由带返回值的 `dpicCall(f,c,b)` 为 N2 供数，且它之前有 `systemTask(f,c)`（`name="$finish"`），效果边使终止任务先于 DPI 调用。此时在终止任务前发 N0，N2 单独保留。调用的前两槽为 fire、调用使能，DPI 的 `b` 为数据实参。
-- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `groupWrites`、`orderGraph`，组标注由 `lib/transform/grhsim-simplify/passes.cpp` 的 `annotateWriteGroups` 产生。
+- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `groupWrites`、`orderGraph` 的 `GroupAnnotatedWrites` 步，组标注由 `lib/transform/grhsim-simplify/passes.cpp` 的 `annotateWriteGroups` 产生。
 - **归属与状态**　分图，已实现。根据写组标注、门、当前分区的期限和容量决定合并，不新增运算；标注自身的生成在阶段一。
 
 ### P-78 节点内先供数和读状态，再按写序执行
@@ -361,7 +356,7 @@
 - **依据与判据**　普通成员键 `(false,0,原拓扑位置)`，写口键 `(true,writerOrder,原拓扑位置)`。
 - **开关与默认**　定序时固定执行。
 - **例子**　一节点最初列为 `[write(f,e1,d1,q,order=1), r=read(q), d0=add(r,x), write(f,e0,d0,q,order=0)]`。`f` 是同一个边沿门，`e0,e1` 是一位使能，`q`、`x`、`d1` 为等宽标量。两个写口的操作数依次为 fire、使能、新值，`q` 和 `order` 表示写口属性。排序后为 `[r,d0,write(f,e0,d0,q,order=0),write(f,e1,d1,q,order=1)]`。
-- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `operationOrder`、`orderGraph`、`optimizeOrderedGraph`。
+- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `operationOrder`、`orderGraph` 的 `LegalizeAndOrder` 步、`optimizeOrderedGraph` 的 `RefreshOrderedGraph` 步。
 - **归属与状态**　分图，已实现。按已有节点内成员和写序决定执行顺序，不增加运算，不读画像。
 
 ### P-79 将私有组合运算下沉到后续写节点
@@ -371,7 +366,7 @@
 - **依据与判据**　目标当前权重 `< limit` 才能接收，每搬一运算目标加 1、源减 1。节点权重以成员数起算，解码族权重为 1，`fixedPoint` 权重为 `max(1,子图运算数)`，缺失 `bodyGraph` 所指子图时报错。上游按本次扫描更新后的 owner 重新检查共同使用节点。
 - **开关与默认**　默认上限 64。容量和无上限开关由 partition 调度传入，pass、F54 Python 及 Make 默认见 P-94。
 - **例子**　初始 `C:[r=read(q),t=add(r,x)]`、`W:[write(f,e,t,q,order=0)]`，`r,t` 无外部使用，W 是 q 首写。逆序先搬 t，后搬 r，得到 `W:[r=read(q),t=add(r,x),write(f,e,t,q,order=0)]`，C 清空。
-- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `optimizeOrderedGraph`，同目录 `partition.cpp` 的 `buildBoundaries`。
+- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `optimizeOrderedGraph` 中的 `SinkPrivateComputations` 步和 `sinkPrivateCalculation` 动作，同目录 `partition.cpp` 的 `buildBoundaries`。
 - **归属与状态**　分图，已实现。不复制运算。收益和是否可做取决于使用者分区、写门和排序位置；它把运算移入门控写超节点。
 
 ### P-80 跨至多八个组合节点推迟兼容写
@@ -381,7 +376,7 @@
 - **依据与判据**　纯组合间隙只在 `已跨过数 + 暂存间隙数 < 8` 时接收下一节点。上限为每组累计 8 个组合节点，兼容写可以跨过恰好 8 个，提交后计数清零。权重沿用 P-79 的搬移后权重。
 - **开关与默认**　容量和无上限开关由 partition 调度传入，pass、F54 Python 及 Make 默认见 P-94。跨越上限 8 为常数。
 - **例子**　初始 `[W0:[write(f,e0,d0,q0,order=0)], C:[d1=add(x,y)], W1:[write(f,e1,d1,q1,order=0)]]`，`d1` 也绑定输出端口，P-79 后仍在 C。两个写同门，`e0`、`e1` 为不同的一位使能，均无组标注。合计权重 2，容量至少 2，C 被移到 W0 之前，顺序为 `[C,W0,W1]`。
-- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `optimizeOrderedGraph`。
+- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `optimizeOrderedGraph` 中的 `DelayCompatibleWrites` 步。
 - **归属与状态**　分图，已实现。通过当前分区、门和大小决定组形态，不复制运算，不读画像。
 
 ### P-92 大超节点的函数分段
@@ -418,7 +413,7 @@
 - **条件与合法性检查／约束**　双方均为 Write 节点，成员只含纯运算、状态读和写口，所有写口均无 `writeGroup` 标注。两个已有成员序列顺接，再稳定地分出读与写；沿用原合法顺序保证读先于写（推断），对应 F54 约束二、三、五、六、七。
 - **开关与默认**　order 中固定运行。容量和无上限开关由 partition 调度传入，pass、F54 Python 及 Make 默认见 P-94。
 - **例子**　已定序的 `W0:[r=registerReadPort() 读 q1, registerWritePort(f,e0,r) 写 q0]`、`W1:[registerWritePort(f,e1,b) 写 q1]` 连续，`f` 为同一门，`e0,e1` 为不同的一位使能，`r,b` 为同宽数据。各写口 `writerOrder=0`，均无组标注，容量至少 3。收缩为 `[r=registerReadPort(), registerWritePort(f,e0,r) 写 q0, registerWritePort(f,e1,b) 写 q1]`，`r` 在对 `q1` 的写之前取得轮首值。
-- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `optimizeOrderedGraph`。
+- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `optimizeOrderedGraph` 中的 `ContractAdjacentWrites` 步和 `mergeAdjacentWrites` 动作。
 - **归属与状态**　分图，已实现。根据当前顺序、写口门和容量选择合组，涉及分区及门控活动，不读画像，无新增运算或副本。
 
 ### P-96 压缩空节点并重建读写者调度
@@ -428,7 +423,7 @@
 - **依据与判据**　第一次压缩保留非空节点的编号相对次序，第二次令 `schedule.compute=[0,1,…]`。每节点对同一状态的多次读只记一项，同一状态的多个写节点并到一起也只记一项。
 - **开关与默认**　定序时固定执行。
 - **例子**　N1 为空，N0 为 `[r=read(q),d=bitNot(r)]`，N2 为 `[write(f,e,d,q,order=0)]`。初始 Compute `[N0,N2]`、`q:{readers=[0],writers=[2]}`，首轮压缩后变为 `[N0,N1]`、`q:{readers=[0],writers=[1]}`。若后处理又把两步私有计算搬入写节点，则只余 `N0:[r=read(q),d=bitNot(r),write(f,e,d,q,order=0)]`、`q:{readers=[0],writers=[0]}`。
-- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `orderGraph`、`groupWrites`、`optimizeOrderedGraph`、`DependencyGraph::takeAccess`、`Owners::at`。
+- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `orderGraph` 的 `GroupAnnotatedWrites`、`LegalizeAndOrder` 步、`groupWrites`、`optimizeOrderedGraph` 的 `RefreshOrderedGraph` 步、`DependencyGraph::takeAccess`、`Owners::at`。
 - **归属与状态**　分图，已实现。把既定分区落实到调度及状态激活关系，无运算增加和画像输入。
 
 ### P-97 私有移动后重建组合节点顺序和指纹
@@ -582,7 +577,7 @@
 | `grhsim-partition-coarsen` | `lib/transform/grhsim-partition/partition.cpp`、`order.cpp`（同目录） | 为每个 Compute 操作建立单运算单位，继承带效果依赖的顺序 | P-05 | 分图 |
 | `grhsim-partition-partition` | `lib/transform/grhsim-partition/partition.cpp`、`cones.cpp`（同目录） | 选择组合超节点并为写口和调用建节点 | P-01、P-30～P-40、P-42～P-44、P-94、P-97、P-132 | 分图 |
 | `grhsim-partition-duplicate` | `lib/transform/grhsim-partition/duplicate.cpp`、`partition.cpp`（同目录） | 有预算时复制或吸收小的组合节点，复用边界构造做统计 | P-41、P-70～P-71 | 分图 |
-| `grhsim-partition-order` | `lib/transform/grhsim-partition/order.cpp`、`partition.cpp`（同目录） | 处理 NBA、确定顺序、整理写组和私有计算、构造边界 | P-41、P-72～P-80、P-94～P-96 | 分图 |
+| `grhsim-partition-order` | `lib/transform/grhsim-partition/order.cpp`、`partition.cpp`（同目录） | 处理 NBA、确定顺序、整理写组和私有计算、构造边界 | P-01、P-41、P-72～P-80、P-94～P-96 | 分图 |
 | `grhsim-partition-verify` | `lib/transform/grhsim-partition/verify.cpp`、`passes.cpp`、`checkpoint.cpp`（同目录） | 独立核对调度并可写 GRH 检查点 | P-100～P-110 | 分图 |
 | `grhsim-partition-stats` | `lib/transform/grhsim-partition/partition.cpp`、`passes.cpp`（同目录） | 输出边、超节点和复制的结构统计 | 见「分图结构统计」 | 分图 |
 
@@ -624,28 +619,8 @@
 
 入口出处为 `scripts/f54/partition.py` 的 `main`、`partition_arguments`、`run_partition`，`scripts/f54/emit.py` 的 `main`、`add_partition_options`、`generate_staged`，`scripts/f54/reference.py` 的 `main`，`scripts/wolvrix_xs_grhsim.py` 的 `parse_args`、`run_event_staged`，以及 `scripts/f54/{simplify,partition,emit,xiangshan,rob-models,logperf}.mk` 和根 `Makefile`。`F54_PROVENANCE` 的开关读取见 `lib/core/wolvrix.cpp` 的 `detail::firrtlProvenanceEnabled`。分图读取画像的入口为 `-partition-profile`。运行时采集画像的参数属于采样流程。
 
-## 现有的日程
+## 统计字段与待确认
 
-步骤 3～5 由上文的合并日程驱动。
-
-| 步 | 启用规则 | 挑选方式 | 停止条件 |
-| --- | --- | --- | --- |
-| 1. cones | P-01～P-04 | 枚举根，分别逆 SSA 走三个锥。逆拓扑补 Compute，按拓扑序记锥归属和相位列表，再按值枚举顺序记可见值 | 根与回溯项耗尽后补扫一次。外层图成环时报错 |
-| 2. coarsen | P-05 | 从外部效果根发起 SSA 深度优先遍历，随后访问其余操作，仅保留 Compute 单运算单位 | 扫完外层操作。遇访问中的生产者时报错 |
-| 3. partition 建初始节点 | P-30～P-36、P-132 | 按效果区间、指纹、原单位位置扫描组合单元。解码族和外部效果组合单元占专用节点。写口与调用按原单位顺序处理 | 扫完初始单位。空单位表直接返回 |
-| 4. partition 私有并入 | P-37、P-97 | 逆组合单位序选唯一目的节点，按当前 owner 重填成员，按模式决定是否重算指纹，再拓扑排列非空组合节点 | 逆序扫描一遍后排完存活组合节点。拓扑序缺项则报错 |
-| 5. partition 代价合并 | P-38～P-40、P-42～P-44 | equal 跳过代价合并。legacy、adjacent、graph 按组合拓扑序做相邻扫描。graph 继续枚举数据邻居和共享值的连续读者，排序去重后按当前 owner 和拓扑秩逐对尝试。最后压实组合节点并接上写和调用节点 | 扫完相邻项和适用的候选表。graph 每对至多检查 256 条邻接记录，拒绝该对后继续扫描 |
-| 6. duplicate | P-41、P-70、P-71 | 预算默认 0，仅显式请求决定表时做前后统计。预算非零时独立评分，按收益除以 max(1,代价) 降序、生产者编号升序选取，去掉冲突后重算总收益、代价和预算 | 扫完有分候选。每个节点最多参与一次接受变更 |
-| 7. order 合法化 | P-72～P-78、P-41、P-94、P-96 | 先批量剥离写门交错的状态并建依赖，再反复选取依赖环中的状态剥离并增量更新。就绪写优先出队，随后归并标注写组、压缩空节点、排列节点成员并构造边界 | 无环时结束剥离。剩余纯数据或效果环时报错。写组扫描一次 |
-| 8. order 整理分区 | P-79～P-80、P-94～P-96、P-41 | 逆序下沉私有计算，延迟兼容的无标注写，收缩连续写节点，再按最终顺序压实编号并刷新读写者、副本目标和边界 | 各趟顺序扫描结束。每组累计跨过至多 8 个组合节点 |
-| 9. verify | P-100～P-110 | 依图和调度核对归属、门、顺序、NBA、激活、锥、副本、边界和解码族。校验通过时可保存检查点 | 检查完毕，有诊断或异常则 pass 失败，F54 脚本在失败处停 |
-| 10. stats | 见「分图结构统计」 | 汇总边界、超节点、状态及可用的复制和解码统计 | 汇总完成，有路径参数时写 JSON |
-| 11. 阶段三分段 | P-92 | local 之后，shape 在开关启用、成员数严格超过门槛且走普通节点路径时选段界。skeleton 用保留的段界生成函数及调用 | 扫完节点成员和适用的守卫生产者。分段开关默认为 0 |
-
-调用次序见 `scripts/f54/partition.py` 的 `STEPS`、`run_partition` 和 `scripts/f54/emit.py` 的 `STEPS`、`run_emit`。完整驱动在上游运行 `grhsim-guide-static-activity` 写入 P-70、P-71 所用的活动率注记。进入分图前运行 `grhsim-guide-model`，发布空采样结果。代价合并可使用静态唤醒代理量或旧节点边际执行频率，F55 §8.4 的全局日程属于后续计划。
-
-## 未归类与待确认
-
-`lib/transform/grhsim-partition/order.cpp` 的 `optimizeOrderedGraph` 会统计受读先于写约束的写节点与状态唤醒边。`lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::run` 固定打印 `moved_write_nodes=0`，`PartitionImprovement::mergedCombinational` 也未在该函数内递增。这两个输出字段当前没有对应的变换动作。
+`lib/transform/grhsim-partition/order.cpp` 的 `optimizeOrderedGraph` 会统计受读先于写约束的写节点与状态唤醒边。`lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::run` 固定打印 `moved_write_nodes=0`，`PartitionImprovement::mergedCombinational` 也未在该函数内递增。这两个固定输出字段属于统计，没有相应的结构变换。
 
 `lib/transform/grhsim-partition/partition.cpp` 的 `PartitionProfile::frequency` 使用边际执行率，并把不同旧节点的事件按独立处理。计数输入无法验证实际共现，公式及输入缺失时的回退见 P-40。

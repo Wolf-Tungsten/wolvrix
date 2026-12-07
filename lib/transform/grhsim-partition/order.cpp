@@ -1,4 +1,4 @@
-#include "transform/grhsim-partition/partition.hpp"
+#include "transform/grhsim-partition/agenda.hpp"
 
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
@@ -690,6 +690,47 @@ StateId chooseState(const Graph& graph, const Schedule& schedule,
     return noState;
 }
 
+enum class OrderStep {
+    PrepareStateAccess,
+    PeelInterleavedWriters,
+    BuildDependencies,
+    PeelCyclicWriters,
+    ComputeTopologicalOrder,
+    GroupAnnotatedWrites,
+    LegalizeAndOrder,
+};
+
+constexpr AgendaStep<OrderStep> orderAgenda[] = {
+    {OrderStep::PrepareStateAccess, {}, CandidateSelection::All, AgendaStop::AfterScan},
+    {OrderStep::PeelInterleavedWriters, {}, CandidateSelection::All, AgendaStop::AfterScan},
+    {OrderStep::BuildDependencies, {}, CandidateSelection::All, AgendaStop::AfterScan},
+    {OrderStep::PeelCyclicWriters, {}, CandidateSelection::Best, AgendaStop::NoApplicableCandidate},
+    {OrderStep::ComputeTopologicalOrder, {}, CandidateSelection::All, AgendaStop::AfterScan},
+    {OrderStep::GroupAnnotatedWrites, {}, CandidateSelection::All, AgendaStop::AfterScan},
+    {OrderStep::LegalizeAndOrder, {}, CandidateSelection::All, AgendaStop::AfterScan},
+};
+
+enum class OrderedGraphStep {
+    AnalyzeOrderedGraph,
+    SinkPrivateComputations,
+    DelayCompatibleWrites,
+    ContractAdjacentWrites,
+    RefreshOrderedGraph,
+};
+
+constexpr std::string_view sinkPrivateAction = "sinkPrivateCalculation";
+constexpr std::string_view mergeWritesAction = "mergeAdjacentWrites";
+constexpr std::string_view sinkPrivateActions[] = {sinkPrivateAction};
+constexpr std::string_view mergeWritesActions[] = {mergeWritesAction};
+
+constexpr AgendaStep<OrderedGraphStep> orderedGraphAgenda[] = {
+    {OrderedGraphStep::AnalyzeOrderedGraph, {}, CandidateSelection::All, AgendaStop::AfterScan},
+    {OrderedGraphStep::SinkPrivateComputations, sinkPrivateActions, CandidateSelection::All, AgendaStop::AfterScan},
+    {OrderedGraphStep::DelayCompatibleWrites, {}, CandidateSelection::All, AgendaStop::AfterScan},
+    {OrderedGraphStep::ContractAdjacentWrites, mergeWritesActions, CandidateSelection::All, AgendaStop::AfterScan},
+    {OrderedGraphStep::RefreshOrderedGraph, {}, CandidateSelection::All, AgendaStop::AfterScan},
+};
+
 } // namespace
 
 std::vector<OperationId> orderedEffects(const Graph& graph)
@@ -729,115 +770,150 @@ WriteGrouping orderGraph(Graph& graph, Schedule& schedule, std::size_t threads, 
         }
     }
     Owners owners(graph, schedule.nodes);
-    simplify::parallelFor(states.size(), threads, [&](StateId state) {
-        auto& info = states[state];
-        auto& ports = info.ports;
-        std::ranges::sort(ports, {}, &Port::order);
-        std::set<Gate, decltype([](const Gate& left, const Gate& right) {
-            return std::lexicographical_compare(left.begin(), left.end(), right.begin(), right.end(),
-                [](OperationId a, OperationId b) { return a.index < b.index; });
-        })> seen;
-        const Gate* previous = nullptr;
-        for (const auto& port : ports) {
-            if ((!previous || *previous != port.gate) && !seen.insert(port.gate).second)
-                info.peeled = true;
-            previous = &port.gate;
-        }
-    });
-    std::vector<OperationId> interleaved;
-    for (const auto& state : states)
-        if (state.peeled)
-            for (const auto& port : state.ports)
-                interleaved.push_back(port.operation);
-    Publications publications;
-    peelWriters(graph, schedule, owners, interleaved, publications);
-
-    const auto operationsByOrder = operationOrder(graph);
-    DependencyGraph dependencies(graph, schedule, owners, states, operationsByOrder.effects,
-                                 readerStates, threads);
-    while (true) {
-        const auto state = chooseState(graph, schedule, states, dependencies.outgoing(), threads);
-        if (state == noState)
-            break;
-        states[state].peeled = true;
-        std::vector<OperationId> writers;
-        for (const auto& port : states[state].ports)
-            writers.push_back(port.operation);
-        const auto touched = peelWriters(graph, schedule, owners, writers, publications);
-        dependencies.update(graph, schedule, owners, state, states, readerStates, touched);
-    }
-    schedule.compute = computeOrder(schedule.nodes, dependencies.outgoing());
-    schedule.states = dependencies.takeAccess();
-    const auto grouping = groupWrites(graph, schedule, owners, dependencies.outgoing());
-    if (grouping.mergedNodes) {
-        // Before private sinking, the merged nodes contain only write ports.
-        // Use the original ports to rebuild their ownership.
-        for (StateId id = 0; id < schedule.states.size(); ++id) {
-            auto& access = schedule.states[id];
-            if (states[id].peeled)
-                continue;
-            access.writers.clear();
-            for (const auto& port : states[id].ports)
-                access.writers.push_back(owners.at(port.operation));
-            sortUnique(access.writers);
-        }
-    }
-    for (auto& copy : schedule.copies)
-        copy.destination = owners.at(copy.copy);
-
-    // Stable IDs keep updates local. Compact the empty nodes only after ordering.
-    std::vector<NodeId> remap(schedule.nodes.size(), noNode);
-    NodeId next = 0;
-    for (NodeId node = 0; node < schedule.nodes.size(); ++node) {
-        if (!schedule.nodes[node].members.empty()) {
-            remap[node] = next++;
-            if (remap[node] != node)
-                schedule.nodes[remap[node]] = std::move(schedule.nodes[node]);
-        }
-    }
-    if (schedule.compute.size() != next)
-        throw std::logic_error("incomplete Compute order without a dependency cycle");
-    schedule.nodes.resize(next);
-    for (auto& node : schedule.compute)
-        node = remap[node];
-    for (auto& state : schedule.states) {
-        for (auto& node : state.readers)
-            node = remap[node];
-        for (auto& node : state.writers)
-            node = remap[node];
-    }
-    for (auto& copy : schedule.copies)
-        copy.destination = remap[copy.destination];
-
-    const auto orderedOperations = graph.operations();
-    const auto maxIndex = orderedOperations.empty() ? 0 :
-        std::ranges::max(orderedOperations, {}, &OperationId::index).index;
-    std::vector<std::size_t> positions(static_cast<std::size_t>(maxIndex) + 1, noNode);
-    for (std::size_t i = 0; i < operationsByOrder.all.size(); ++i)
-        positions[operationsByOrder.all[i].index] = i;
-    auto nextPosition = operationsByOrder.all.size();
-    for (const auto operation : orderedOperations)
-        if (positions[operation.index] == noNode)
-            positions[operation.index] = nextPosition++;
-    simplify::parallelFor(schedule.nodes.size(), threads, [&](NodeId node) {
-        auto& members = schedule.nodes[node].members;
-        const auto key = [&](OperationId operation) {
-            const auto order = std::as_const(writerOrders).find(operation);
-            const auto position = positions[operation.index];
-            if (order == writerOrders.end())
-                return std::tuple{false, int64_t{0}, position};
-            return std::tuple{true, order->second, position};
-        };
-        std::ranges::sort(members, [&](OperationId left, OperationId right) {
-            return key(left) < key(right);
+    const auto prepareStateAccess = [&] {
+        simplify::parallelFor(states.size(), threads, [&](StateId state) {
+            auto& info = states[state];
+            auto& ports = info.ports;
+            std::ranges::sort(ports, {}, &Port::order);
+            std::set<Gate, decltype([](const Gate& left, const Gate& right) {
+                return std::lexicographical_compare(left.begin(), left.end(), right.begin(), right.end(),
+                    [](OperationId a, OperationId b) { return a.index < b.index; });
+            })> seen;
+            const Gate* previous = nullptr;
+            for (const auto& port : ports) {
+                if ((!previous || *previous != port.gate) && !seen.insert(port.gate).second)
+                    info.peeled = true;
+                previous = &port.gate;
+            }
         });
+    };
+
+    Publications publications;
+    const auto peelInterleavedWriters = [&] {
+        std::vector<OperationId> interleaved;
+        for (const auto& state : states)
+            if (state.peeled)
+                for (const auto& port : state.ports)
+                    interleaved.push_back(port.operation);
+        peelWriters(graph, schedule, owners, interleaved, publications);
+    };
+
+    OperationOrder operationsByOrder;
+    std::optional<DependencyGraph> dependencies;
+    const auto buildDependencies = [&] {
+        operationsByOrder = operationOrder(graph);
+        dependencies.emplace(graph, schedule, owners, states, operationsByOrder.effects,
+                             readerStates, threads);
+    };
+
+    const auto peelCyclicWriters = [&] {
+        while (true) {
+            const auto state = chooseState(graph, schedule, states, dependencies->outgoing(), threads);
+            if (state == noState)
+                break;
+            states[state].peeled = true;
+            std::vector<OperationId> writers;
+            for (const auto& port : states[state].ports)
+                writers.push_back(port.operation);
+            const auto touched = peelWriters(graph, schedule, owners, writers, publications);
+            dependencies->update(graph, schedule, owners, state, states, readerStates, touched);
+        }
+    };
+
+    const auto computeTopologicalOrder = [&] {
+        schedule.compute = computeOrder(schedule.nodes, dependencies->outgoing());
+        schedule.states = dependencies->takeAccess();
+    };
+
+    WriteGrouping grouping;
+    const auto groupAnnotatedWrites = [&] {
+        grouping = groupWrites(graph, schedule, owners, dependencies->outgoing());
+        if (grouping.mergedNodes) {
+            // Before private sinking, the merged nodes contain only write ports.
+            // Use the original ports to rebuild their ownership.
+            for (StateId id = 0; id < schedule.states.size(); ++id) {
+                auto& access = schedule.states[id];
+                if (states[id].peeled)
+                    continue;
+                access.writers.clear();
+                for (const auto& port : states[id].ports)
+                    access.writers.push_back(owners.at(port.operation));
+                sortUnique(access.writers);
+            }
+        }
+    };
+
+    const auto legalizeAndOrder = [&] {
+        for (auto& copy : schedule.copies)
+            copy.destination = owners.at(copy.copy);
+
+        // Stable IDs keep updates local. Compact the empty nodes only after ordering.
+        std::vector<NodeId> remap(schedule.nodes.size(), noNode);
+        NodeId next = 0;
+        for (NodeId node = 0; node < schedule.nodes.size(); ++node) {
+            if (!schedule.nodes[node].members.empty()) {
+                remap[node] = next++;
+                if (remap[node] != node)
+                    schedule.nodes[remap[node]] = std::move(schedule.nodes[node]);
+            }
+        }
+        if (schedule.compute.size() != next)
+            throw std::logic_error("incomplete Compute order without a dependency cycle");
+        schedule.nodes.resize(next);
+        for (auto& node : schedule.compute)
+            node = remap[node];
+        for (auto& state : schedule.states) {
+            for (auto& node : state.readers)
+                node = remap[node];
+            for (auto& node : state.writers)
+                node = remap[node];
+        }
+        for (auto& copy : schedule.copies)
+            copy.destination = remap[copy.destination];
+
+        const auto orderedOperations = graph.operations();
+        const auto maxIndex = orderedOperations.empty() ? 0 :
+            std::ranges::max(orderedOperations, {}, &OperationId::index).index;
+        std::vector<std::size_t> positions(static_cast<std::size_t>(maxIndex) + 1, noNode);
+        for (std::size_t i = 0; i < operationsByOrder.all.size(); ++i)
+            positions[operationsByOrder.all[i].index] = i;
+        auto nextPosition = operationsByOrder.all.size();
+        for (const auto operation : orderedOperations)
+            if (positions[operation.index] == noNode)
+                positions[operation.index] = nextPosition++;
+        simplify::parallelFor(schedule.nodes.size(), threads, [&](NodeId node) {
+            auto& members = schedule.nodes[node].members;
+            const auto key = [&](OperationId operation) {
+                const auto order = std::as_const(writerOrders).find(operation);
+                const auto position = positions[operation.index];
+                if (order == writerOrders.end())
+                    return std::tuple{false, int64_t{0}, position};
+                return std::tuple{true, order->second, position};
+            };
+            std::ranges::sort(members, [&](OperationId left, OperationId right) {
+                return key(left) < key(right);
+            });
+        });
+        buildBoundaries(graph, schedule, threads);
+    };
+
+    using Step = AgendaStep<OrderStep>;
+    runAgenda(std::span<const Step>{orderAgenda}, [&](const Step& step) {
+        switch (step.work) {
+        case OrderStep::PrepareStateAccess: prepareStateAccess(); break;
+        case OrderStep::PeelInterleavedWriters: peelInterleavedWriters(); break;
+        case OrderStep::BuildDependencies: buildDependencies(); break;
+        case OrderStep::PeelCyclicWriters: peelCyclicWriters(); break;
+        case OrderStep::ComputeTopologicalOrder: computeTopologicalOrder(); break;
+        case OrderStep::GroupAnnotatedWrites: groupAnnotatedWrites(); break;
+        case OrderStep::LegalizeAndOrder: legalizeAndOrder(); break;
+        }
     });
-    buildBoundaries(graph, schedule, threads);
     return grouping;
 }
 
 PartitionImprovement optimizeOrderedGraph(const Graph& graph, Schedule& schedule,
-                                          std::size_t threads, const guide::Model&)
+                                          std::size_t threads, const guide::Model& model)
 {
     const auto capacity = schedule.unboundedWrites ? std::numeric_limits<std::size_t>::max()
                                                    : schedule.capacityLimit();
@@ -852,22 +928,10 @@ PartitionImprovement optimizeOrderedGraph(const Graph& graph, Schedule& schedule
     stats.initialNodes = schedule.nodes.size();
     stats.initialEdges = edgeCount();
     Owners owners(graph, schedule.nodes);
+    const ActionContext context{schedule, model};
+    using Step = AgendaStep<OrderedGraphStep>;
     std::vector<std::size_t> position(schedule.nodes.size());
-    for (std::size_t i = 0; i < schedule.compute.size(); ++i)
-        position[schedule.compute[i]] = i;
-
-    // A state read may be delayed only to a site which still precedes every
-    // in-place writer, including a read in the destination writer itself.
     std::unordered_map<OperationId, std::size_t, OperationIdHash> firstWriter;
-    firstWriter.reserve(schedule.states.size());
-    for (const auto& state : schedule.states) {
-        auto first = noNode;
-        for (const auto writer : state.writers)
-            first = std::min(first, position[writer]);
-        firstWriter.emplace(state.declaration, first);
-    }
-    const std::unordered_set<ValueId, ValueIdHash> visible(
-        schedule.cones.visible.begin(), schedule.cones.visible.end());
     struct Candidate {
         OperationId user;
         bool multiple = false;
@@ -879,254 +943,313 @@ PartitionImprovement optimizeOrderedGraph(const Graph& graph, Schedule& schedule
         std::vector<Candidate> candidates;
     };
     std::vector<NodeAnalysis> analysis(schedule.nodes.size());
-    simplify::parallelFor(schedule.nodes.size(), threads, [&](NodeId node) {
-        const auto& source = schedule.nodes[node];
-        auto& row = analysis[node];
-        if (source.decodeFamily) {
-            row.weight = 1;
-            return;
+
+    const auto analyzeOrderedGraph = [&] {
+        for (std::size_t i = 0; i < schedule.compute.size(); ++i)
+            position[schedule.compute[i]] = i;
+
+        // A state read may be delayed only to a site which still precedes every
+        // in-place writer, including a read in the destination writer itself.
+        firstWriter.reserve(schedule.states.size());
+        for (const auto& state : schedule.states) {
+            auto first = noNode;
+            for (const auto writer : state.writers)
+                first = std::min(first, position[writer]);
+            firstWriter.emplace(state.declaration, first);
         }
-        row.weight = source.members.size();
-        if (source.kind == NodeKind::Combinational)
-            row.candidates.resize(source.members.size());
-        for (std::size_t i = 0; i < source.members.size(); ++i) {
-            const auto operation = source.members[i];
-            const auto effect = operationEffect(graph, operation);
-            const auto kind = graph.opKind(operation);
-            const bool pure = effect == OpEffect::Pure || isRead(kind);
-            const bool writer = isWrite(kind);
-            row.pure &= pure || writer;
-            if (writer)
-                row.annotatedWrite |= readAttribute<int64_t>(graph, operation, simplify::writeGroupAttr).has_value();
-            if (graph.opKind(operation) == simplify::fixedPoint) {
-                const auto name = readAttribute<std::string>(graph, operation, "bodyGraph").value();
-                const auto* body = graph.owner().findGraph(name);
-                if (!body)
-                    throw std::invalid_argument("Missing fixed-point body " + name);
-                row.weight += std::max<std::size_t>(1, body->operations().size()) - 1;
-                // The fixed-point unit is already indivisible.
-                continue;
+        const std::unordered_set<ValueId, ValueIdHash> visible(
+            schedule.cones.visible.begin(), schedule.cones.visible.end());
+        simplify::parallelFor(schedule.nodes.size(), threads, [&](NodeId node) {
+            const auto& source = schedule.nodes[node];
+            auto& row = analysis[node];
+            if (source.decodeFamily) {
+                row.weight = 1;
+                return;
             }
-            if (source.kind != NodeKind::Combinational || !pure)
-                continue;
-            Candidate candidate;
-            bool escapes = false;
-            for (const auto result : graph.opResults(operation)) {
-                if (visible.contains(result)) {
-                    escapes = true;
-                    break;
+            row.weight = source.members.size();
+            if (source.kind == NodeKind::Combinational)
+                row.candidates.resize(source.members.size());
+            for (std::size_t i = 0; i < source.members.size(); ++i) {
+                const auto operation = source.members[i];
+                const auto effect = operationEffect(graph, operation);
+                const auto kind = graph.opKind(operation);
+                const bool pure = effect == OpEffect::Pure || isRead(kind);
+                const bool writer = isWrite(kind);
+                row.pure &= pure || writer;
+                if (writer)
+                    row.annotatedWrite |= readAttribute<int64_t>(graph, operation, simplify::writeGroupAttr).has_value();
+                if (graph.opKind(operation) == simplify::fixedPoint) {
+                    const auto name = readAttribute<std::string>(graph, operation, "bodyGraph").value();
+                    const auto* body = graph.owner().findGraph(name);
+                    if (!body)
+                        throw std::invalid_argument("Missing fixed-point body " + name);
+                    row.weight += std::max<std::size_t>(1, body->operations().size()) - 1;
+                    // The fixed-point unit is already indivisible.
+                    continue;
                 }
-                for (const auto& use : graph.valueUsers(result)) {
-                    if (owners.find(use.operation) == noNode) {
+                if (source.kind != NodeKind::Combinational || !pure)
+                    continue;
+                Candidate candidate;
+                bool escapes = false;
+                for (const auto result : graph.opResults(operation)) {
+                    if (visible.contains(result)) {
                         escapes = true;
                         break;
                     }
-                    if (!candidate.user)
-                        candidate.user = use.operation;
-                    else if (candidate.user != use.operation)
-                        candidate.multiple = true;
-                }
-                if (escapes)
-                    break;
-            }
-            if (!escapes)
-                row.candidates[i] = candidate;
-        }
-    });
-
-    // Sink private computations into a later write node in reverse dependency
-    // order. All outside consumers and the phase-visible values are excluded.
-    // The sequential commit makes ownership and capacity decisions deterministic.
-    std::vector<std::vector<OperationId>> moved(schedule.nodes.size());
-    for (auto it = schedule.compute.rbegin(); it != schedule.compute.rend(); ++it) {
-        const auto source = *it;
-        const auto& members = schedule.nodes[source].members;
-        auto& row = analysis[source];
-        for (std::size_t i = row.candidates.size(); i > 0; --i) {
-            const auto candidate = row.candidates[i - 1];
-            if (!candidate.user)
-                continue;
-            const auto destination = owners.find(candidate.user);
-            if (destination == noNode || schedule.nodes[destination].kind != NodeKind::Write ||
-                !analysis[destination].pure || analysis[destination].weight >= capacity ||
-                position[destination] <= position[source])
-                continue;
-            const auto operation = members[i - 1];
-            if (candidate.multiple) {
-                bool local = true;
-                for (const auto result : graph.opResults(operation)) {
                     for (const auto& use : graph.valueUsers(result)) {
-                        if (owners.find(use.operation) != destination) {
-                            local = false;
+                        if (owners.find(use.operation) == noNode) {
+                            escapes = true;
                             break;
                         }
+                        if (!candidate.user)
+                            candidate.user = use.operation;
+                        else if (candidate.user != use.operation)
+                            candidate.multiple = true;
                     }
-                    if (!local)
+                    if (escapes)
                         break;
                 }
-                if (!local)
-                    continue;
+                if (!escapes)
+                    row.candidates[i] = candidate;
             }
-            if (isRead(graph.opKind(operation)) &&
-                position[destination] > firstWriter.at(stateDeclaration(graph, operation)))
-                continue;
-            owners.set(operation, destination);
-            moved[destination].push_back(operation);
-            ++analysis[destination].weight;
-            --row.weight;
-            ++stats.privateMembers;
-        }
-    }
-    simplify::parallelFor(schedule.nodes.size(), threads, [&](NodeId node) {
-        auto& members = schedule.nodes[node].members;
-        if (schedule.nodes[node].kind == NodeKind::Combinational) {
-            std::erase_if(members, [&](OperationId operation) { return owners.find(operation) != node; });
-        } else if (!moved[node].empty()) {
-            // These upstream operations cannot depend on an original private
-            // value in the write node because it has no outgoing data edges.
-            members.insert(members.begin(), moved[node].rbegin(), moved[node].rend());
-        }
-    });
-    stats.privateNodes = std::ranges::count_if(schedule.nodes, [](const auto& node) {
-        return !node.members.empty();
-    });
-    if (stats.privateMembers)
-        buildBoundaries(graph, schedule, threads);
-    stats.privateEdges = edgeCount();
-
-    // Writes can be delayed across pure combinational nodes: they publish no
-    // data and the existing order forbids a later Compute read of any state
-    // they write. A different gate, external effect or capacity limit ends
-    // the candidate group. Delaying across a bounded gap keeps nearby writes
-    // eligible even when the ready-write policy interleaved their suppliers.
-    std::vector<NodeId> reordered;
-    reordered.reserve(stats.privateNodes);
-    std::vector<NodeId> pendingWrites;
-    std::vector<NodeId> gap;
-    std::size_t pendingWeight = 0;
-    std::size_t crossed = 0;
-    const auto flush = [&] {
-        reordered.insert(reordered.end(), pendingWrites.begin(), pendingWrites.end());
-        reordered.insert(reordered.end(), gap.begin(), gap.end());
-        pendingWrites.clear();
-        gap.clear();
-        pendingWeight = 0;
-        crossed = 0;
-    };
-    constexpr std::size_t maxCrossedCombinational = 8;
-    for (const auto node : schedule.compute) {
-        const auto& source = schedule.nodes[node];
-        const auto& row = analysis[node];
-        if (source.members.empty())
-            continue;
-        if (source.kind == NodeKind::Write && row.pure && !row.annotatedWrite) {
-            if (!pendingWrites.empty() &&
-                (schedule.nodes[pendingWrites.front()].gate != source.gate ||
-                 pendingWeight > capacity || row.weight > capacity - pendingWeight)) {
-                flush();
-            }
-            if (!gap.empty()) {
-                reordered.insert(reordered.end(), gap.begin(), gap.end());
-                crossed += gap.size();
-                stats.crossedCombinational += gap.size();
-                gap.clear();
-            }
-            pendingWrites.push_back(node);
-            pendingWeight += row.weight;
-        } else if (source.kind == NodeKind::Combinational && row.pure && !pendingWrites.empty() &&
-                   crossed + gap.size() < maxCrossedCombinational) {
-            gap.push_back(node);
-        } else {
-            flush();
-            reordered.push_back(node);
-        }
-    }
-    flush();
-
-    // Contract consecutive nodes in the resulting valid topological order.
-    // Consecutive writes have no outgoing data values, and moving all reads
-    // before all writes preserves the round-entry state semantics.
-    std::vector<Node> compacted;
-    compacted.reserve(stats.privateNodes);
-    std::vector<NodeId> remap(schedule.nodes.size(), noNode);
-    std::size_t weight = 0;
-    bool compatible = false;
-    for (const auto node : reordered) {
-        auto& source = schedule.nodes[node];
-        const auto& row = analysis[node];
-        if (source.members.empty())
-            continue;
-        if (compatible && row.pure && !row.annotatedWrite && source.kind == NodeKind::Write &&
-            compacted.back().kind == source.kind && compacted.back().gate == source.gate &&
-            weight <= capacity && row.weight <= capacity - weight) {
-            auto& destination = compacted.back().members;
-            destination.insert(destination.end(), source.members.begin(), source.members.end());
-            weight += row.weight;
-            ++stats.mergedWrites;
-        } else {
-            compacted.push_back(std::move(source));
-            weight = row.weight;
-            compatible = row.pure && !row.annotatedWrite;
-        }
-        remap[node] = compacted.size() - 1;
-    }
-    for (auto& copy : schedule.copies)
-        copy.destination = remap[owners.at(copy.copy)];
-    schedule.nodes = std::move(compacted);
-    schedule.compute.resize(schedule.nodes.size());
-    for (NodeId node = 0; node < schedule.nodes.size(); ++node)
-        schedule.compute[node] = node;
-
-    // Rebuild reader lists from actual ownership, as a moved private state
-    // read no longer belongs to the old combinational node. Write lists can
-    // simply be remapped because the optimization only merges existing writes.
-    std::vector<std::vector<OperationId>> nodeReads(schedule.nodes.size());
-    simplify::parallelFor(schedule.nodes.size(), threads, [&](NodeId node) {
-        auto& members = schedule.nodes[node].members;
-        if (schedule.nodes[node].kind == NodeKind::Write) {
-            std::stable_partition(members.begin(), members.end(), [&](OperationId operation) {
-                return !isWrite(graph.opKind(operation));
-            });
-        }
-        auto& reads = nodeReads[node];
-        for (const auto operation : members)
-            if (isRead(graph.opKind(operation)))
-                reads.push_back(stateDeclaration(graph, operation));
-        std::ranges::sort(reads, {}, &OperationId::index);
-        reads.erase(std::unique(reads.begin(), reads.end()), reads.end());
-    });
-    std::unordered_map<OperationId, State*, OperationIdHash> stateByDeclaration;
-    stateByDeclaration.reserve(schedule.states.size());
-    for (auto& state : schedule.states) {
-        stateByDeclaration.emplace(state.declaration, &state);
-        state.readers.clear();
-        for (auto& node : state.writers)
-            node = remap[node];
-        sortUnique(state.writers);
-    }
-    for (NodeId node = 0; node < nodeReads.size(); ++node)
-        for (const auto declaration : nodeReads[node])
-            stateByDeclaration.at(declaration)->readers.push_back(node);
-    buildBoundaries(graph, schedule, threads);
-    stats.finalNodes = schedule.nodes.size();
-    stats.finalEdges = edgeCount();
-
-    // A combinational reader of an in-place state must still sample it at
-    // round entry, so every write-to-reader wake edge must point backward.
-    std::vector<bool> blockedWrites(schedule.nodes.size());
-    for (const auto& state : schedule.states) {
-        if (state.writers.empty())
-            continue;
-        const auto readers = std::ranges::count_if(state.readers, [&](NodeId reader) {
-            return schedule.nodes[reader].kind == NodeKind::Combinational;
         });
-        if (readers == 0)
-            continue;
-        stats.readBeforeWriteWakeEdges += readers * state.writers.size();
-        for (const auto writer : state.writers)
-            blockedWrites[writer] = true;
-    }
-    stats.readBeforeWriteNodes = std::ranges::count(blockedWrites, true);
+    };
+
+    const auto sinkPrivateComputations = [&](const Step& step) {
+        // Sink private computations into a later write node in reverse dependency
+        // order. All outside consumers and the phase-visible values are excluded.
+        // The sequential commit makes ownership and capacity decisions deterministic.
+        struct PrivateMove {
+            NodeId source;
+            NodeId destination;
+            OperationId operation;
+            bool multiple;
+        };
+        std::vector<std::vector<OperationId>> moved(schedule.nodes.size());
+        const Action sinkPrivateCalculation{
+            sinkPrivateAction,
+            [&](const ActionContext& context, const PrivateMove& candidate) {
+                const auto [source, destination, operation, multiple] = candidate;
+                if (destination == noNode || context.partition.nodes[destination].kind != NodeKind::Write ||
+                    !analysis[destination].pure || analysis[destination].weight >= capacity ||
+                    position[destination] <= position[source])
+                    return false;
+                if (multiple) {
+                    for (const auto result : graph.opResults(operation))
+                        for (const auto& use : graph.valueUsers(result))
+                            if (owners.find(use.operation) != destination)
+                                return false;
+                }
+                return !isRead(graph.opKind(operation)) ||
+                    position[destination] <= firstWriter.at(stateDeclaration(graph, operation));
+            },
+            alwaysWorthwhile,
+            [&](const PrivateMove& candidate) {
+                const auto source = candidate.source;
+                const auto destination = candidate.destination;
+                const auto operation = candidate.operation;
+                owners.set(operation, destination);
+                moved[destination].push_back(operation);
+                ++analysis[destination].weight;
+                --analysis[source].weight;
+                ++stats.privateMembers;
+            },
+        };
+        runCandidates<PrivateMove>(step, context, sinkPrivateCalculation, [&](auto consider) {
+            for (auto it = schedule.compute.rbegin(); it != schedule.compute.rend(); ++it) {
+                const auto source = *it;
+                const auto& members = schedule.nodes[source].members;
+                const auto& row = analysis[source];
+                for (std::size_t i = row.candidates.size(); i > 0; --i) {
+                    const auto candidate = row.candidates[i - 1];
+                    if (candidate.user) {
+                        const auto destination = owners.find(candidate.user);
+                        consider({source, destination, members[i - 1], candidate.multiple});
+                    }
+                }
+            }
+        });
+        simplify::parallelFor(schedule.nodes.size(), threads, [&](NodeId node) {
+            auto& members = schedule.nodes[node].members;
+            if (schedule.nodes[node].kind == NodeKind::Combinational) {
+                std::erase_if(members, [&](OperationId operation) { return owners.find(operation) != node; });
+            } else if (!moved[node].empty()) {
+                // These upstream operations cannot depend on an original private
+                // value in the write node because it has no outgoing data edges.
+                members.insert(members.begin(), moved[node].rbegin(), moved[node].rend());
+            }
+        });
+        stats.privateNodes = std::ranges::count_if(schedule.nodes, [](const auto& node) {
+            return !node.members.empty();
+        });
+        if (stats.privateMembers)
+            buildBoundaries(graph, schedule, threads);
+        stats.privateEdges = edgeCount();
+    };
+
+    std::vector<NodeId> reordered;
+    const auto delayCompatibleWrites = [&] {
+        // Writes can be delayed across pure combinational nodes: they publish no
+        // data and the existing order forbids a later Compute read of any state
+        // they write. A different gate, external effect or capacity limit ends
+        // the candidate group. Delaying across a bounded gap keeps nearby writes
+        // eligible even when the ready-write policy interleaved their suppliers.
+        reordered.reserve(stats.privateNodes);
+        std::vector<NodeId> pendingWrites;
+        std::vector<NodeId> gap;
+        std::size_t pendingWeight = 0;
+        std::size_t crossed = 0;
+        const auto flush = [&] {
+            reordered.insert(reordered.end(), pendingWrites.begin(), pendingWrites.end());
+            reordered.insert(reordered.end(), gap.begin(), gap.end());
+            pendingWrites.clear();
+            gap.clear();
+            pendingWeight = 0;
+            crossed = 0;
+        };
+        constexpr std::size_t maxCrossedCombinational = 8;
+        for (const auto node : schedule.compute) {
+            const auto& source = schedule.nodes[node];
+            const auto& row = analysis[node];
+            if (source.members.empty())
+                continue;
+            if (source.kind == NodeKind::Write && row.pure && !row.annotatedWrite) {
+                if (!pendingWrites.empty() &&
+                    (schedule.nodes[pendingWrites.front()].gate != source.gate ||
+                     pendingWeight > capacity || row.weight > capacity - pendingWeight)) {
+                    flush();
+                }
+                if (!gap.empty()) {
+                    reordered.insert(reordered.end(), gap.begin(), gap.end());
+                    crossed += gap.size();
+                    stats.crossedCombinational += gap.size();
+                    gap.clear();
+                }
+                pendingWrites.push_back(node);
+                pendingWeight += row.weight;
+            } else if (source.kind == NodeKind::Combinational && row.pure && !pendingWrites.empty() &&
+                       crossed + gap.size() < maxCrossedCombinational) {
+                gap.push_back(node);
+            } else {
+                flush();
+                reordered.push_back(node);
+            }
+        }
+        flush();
+    };
+
+    std::vector<Node> compacted;
+    std::vector<NodeId> remap;
+    const auto contractAdjacentWrites = [&](const Step& step) {
+        // Contract consecutive nodes in the resulting valid topological order.
+        // Consecutive writes have no outgoing data values, and moving all reads
+        // before all writes preserves the round-entry state semantics.
+        compacted.reserve(stats.privateNodes);
+        remap.assign(schedule.nodes.size(), noNode);
+        std::size_t weight = 0;
+        bool compatible = false;
+        const Action mergeAdjacentWrites{
+            mergeWritesAction,
+            [&](const ActionContext& context, NodeId candidate) {
+                const auto& source = context.partition.nodes[candidate];
+                const auto& row = analysis[candidate];
+                return compatible && row.pure && !row.annotatedWrite && source.kind == NodeKind::Write &&
+                    compacted.back().kind == source.kind && compacted.back().gate == source.gate &&
+                    weight <= capacity && row.weight <= capacity - weight;
+            },
+            alwaysWorthwhile,
+            [&](NodeId candidate) {
+                const auto& source = schedule.nodes[candidate];
+                auto& destination = compacted.back().members;
+                destination.insert(destination.end(), source.members.begin(), source.members.end());
+                weight += analysis[candidate].weight;
+                ++stats.mergedWrites;
+            },
+        };
+        const bool mergeEnabled = step.enables(mergeAdjacentWrites.name);
+        for (const auto node : reordered) {
+            auto& source = schedule.nodes[node];
+            const auto& row = analysis[node];
+            if (source.members.empty())
+                continue;
+            if (!mergeEnabled || !tryAction(context, mergeAdjacentWrites, node)) {
+                compacted.push_back(std::move(source));
+                weight = row.weight;
+                compatible = row.pure && !row.annotatedWrite;
+            }
+            remap[node] = compacted.size() - 1;
+        }
+    };
+
+    const auto refreshOrderedGraph = [&] {
+        for (auto& copy : schedule.copies)
+            copy.destination = remap[owners.at(copy.copy)];
+        schedule.nodes = std::move(compacted);
+        schedule.compute.resize(schedule.nodes.size());
+        for (NodeId node = 0; node < schedule.nodes.size(); ++node)
+            schedule.compute[node] = node;
+
+        // Rebuild reader lists from actual ownership, as a moved private state
+        // read no longer belongs to the old combinational node. Write lists can
+        // simply be remapped because the optimization only merges existing writes.
+        std::vector<std::vector<OperationId>> nodeReads(schedule.nodes.size());
+        simplify::parallelFor(schedule.nodes.size(), threads, [&](NodeId node) {
+            auto& members = schedule.nodes[node].members;
+            if (schedule.nodes[node].kind == NodeKind::Write) {
+                std::stable_partition(members.begin(), members.end(), [&](OperationId operation) {
+                    return !isWrite(graph.opKind(operation));
+                });
+            }
+            auto& reads = nodeReads[node];
+            for (const auto operation : members)
+                if (isRead(graph.opKind(operation)))
+                    reads.push_back(stateDeclaration(graph, operation));
+            std::ranges::sort(reads, {}, &OperationId::index);
+            reads.erase(std::unique(reads.begin(), reads.end()), reads.end());
+        });
+        std::unordered_map<OperationId, State*, OperationIdHash> stateByDeclaration;
+        stateByDeclaration.reserve(schedule.states.size());
+        for (auto& state : schedule.states) {
+            stateByDeclaration.emplace(state.declaration, &state);
+            state.readers.clear();
+            for (auto& node : state.writers)
+                node = remap[node];
+            sortUnique(state.writers);
+        }
+        for (NodeId node = 0; node < nodeReads.size(); ++node)
+            for (const auto declaration : nodeReads[node])
+                stateByDeclaration.at(declaration)->readers.push_back(node);
+        buildBoundaries(graph, schedule, threads);
+        stats.finalNodes = schedule.nodes.size();
+        stats.finalEdges = edgeCount();
+
+        // A combinational reader of an in-place state must still sample it at
+        // round entry, so every write-to-reader wake edge must point backward.
+        std::vector<bool> blockedWrites(schedule.nodes.size());
+        for (const auto& state : schedule.states) {
+            if (state.writers.empty())
+                continue;
+            const auto readers = std::ranges::count_if(state.readers, [&](NodeId reader) {
+                return schedule.nodes[reader].kind == NodeKind::Combinational;
+            });
+            if (readers == 0)
+                continue;
+            stats.readBeforeWriteWakeEdges += readers * state.writers.size();
+            for (const auto writer : state.writers)
+                blockedWrites[writer] = true;
+        }
+        stats.readBeforeWriteNodes = std::ranges::count(blockedWrites, true);
+    };
+
+    runAgenda(std::span<const Step>{orderedGraphAgenda}, [&](const Step& step) {
+        switch (step.work) {
+        case OrderedGraphStep::AnalyzeOrderedGraph: analyzeOrderedGraph(); break;
+        case OrderedGraphStep::SinkPrivateComputations: sinkPrivateComputations(step); break;
+        case OrderedGraphStep::DelayCompatibleWrites: delayCompatibleWrites(); break;
+        case OrderedGraphStep::ContractAdjacentWrites: contractAdjacentWrites(step); break;
+        case OrderedGraphStep::RefreshOrderedGraph: refreshOrderedGraph(); break;
+        }
+    });
     return stats;
 }
 

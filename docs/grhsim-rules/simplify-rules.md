@@ -66,7 +66,11 @@
 ### S-01 四态 Logic 类型投影到二态
 
 - **匹配与结果**　将四态 Logic 值和 `grh.registerDecl`／`grh.latch` 的四态 Logic 状态类型标为二态。保留宽度、符号性、形状及字面量文本。声明经 `setStateLogicalType` 写回 `width`、`isSigned`、`valueType`、`domain` 及非空 `shape`。
-- **条件**　图带 `f54.stage1-imported=true` 时拒绝执行。扫描图的所有值，包括端口值、操作结果和成形 Logic 数组。只改四态 Logic。
+- **条件**
+
+  - 所选图带 `f54.stage1-imported=true` 时拒绝执行。投影遍历图的所有值，包括端口值、操作结果和成形 Logic 数组。
+  - 对寄存器和锁存器声明先解析逻辑类型。声明须有 `[1, INT32_MAX]` 范围内的 `width` 和布尔 `isSigned`，种类及域须可解析，缺省分别按 Logic 和四态识别。非空形状只用于 Logic 寄存器，须满足 S-12 的轴长约束。
+  - 仅四态 Logic 值及声明参与改写，无匹配时报告未改动。
 - **开关与默认**　直接入口须显式运行 `grhsim-stage1-project-two-state`。F54 Python 独立阶段一的 `run_stage1(project_two_state=False)` 默认关，`generate_staged` 和 medium 驱动显式传 `True`；从阶段二重放时跳过阶段一。`run_f54_stage1` 沿用独立阶段一默认，专用 staged 生成目标沿用 `generate_staged` 默认；根 Make 的 `XS_FIRRTL_SIMULATION_MODEL` 默认为 `event`，设为 `event-staged` 才走该投影入口。
 - **例子**　`constant(){constValue="2'bx1"}` 的结果 `x` 从两位无符号四态 Logic 变成同宽无符号二态 Logic，字面量文本保持 `"2'bx1"`。`registerDecl @q(){width=2,isSigned=false,domain="4state"}` 写回 `width=2,isSigned=false,valueType=logic,domain="2state"`。
 - **代码位置**　`lib/transform/grhsim-stage1/passes.cpp` `projectTwoState`、`imported`、`StagePass::run`，`lib/dialect/grh/builders.cpp` `stateLogicalType`、`setStateLogicalType`。
@@ -74,21 +78,31 @@
 
 ## 导入 · grhsim-stage1-import
 
-以下规则共同要求 use-list 一致、运算均为未分图的合法 GRH、结果定义无冲突，并拒绝黑盒、未展开实例及未解析 XMR。没有 `grhsim.model` 才能导入，已有 `f54.stage1-imported=true` 时直接返回。换方言的操作拒绝 `event_edges`、`TriggerSpec`、`triggerMode` 旧注记。直接运行 `import` 时开启下列规则，F54 Python 阶段一直接调用该 pass，Make 沿用所调用的 Python 入口。FIRRTL 详细来源的控制见 S-13。
+已有 `f54.stage1-imported=true` 时直接返回，其余图须没有 `grhsim.model`。导入校验 use-list、值的逻辑类型和语义节点引用。运算须为未分图的合法 GRH，结果必须由当前运算定义，黑盒、未展开实例及未解析 XMR 均被拒绝。换方言的操作拒绝 `event_edges`、`TriggerSpec`、`triggerMode` 旧注记。`clkPolarity` 若存在，仅系统任务及 DPI 调用可用，值须与唯一边沿一致。直接运行 `import` 时开启下列规则，F54 Python 阶段一直接调用该 pass，Make 沿用所调用的 Python 入口。FIRRTL 详细来源的控制见 S-13。
 
 ### S-02 事件列表转成共享检测器及事件门
 
 - **匹配与结果**　用尾部触发值与 `eventEdge` 配对，按 `(ValueId.index, ValueId.generation, edge)` 排序去重。每对在全图共享一个 `grhsim.edgeDetect(signal)`，产出无符号二态一位脉冲。按排序用 `grh.bitOr(累积脉冲, 当前脉冲)` 左折，缓存键是两个脉冲值的 `index`。单边沿直接使用检测器的脉冲。
-- **条件**　只处理寄存器写及系统任务、DPI 调用的非空事件列表。每个触发值是一位无形状 Logic，边沿为 `posedge`、`negedge` 或 `both`，事件槽需留出首位条件。检测器固定 `sampleScope="event-round"`、`historyUpdate="unconditional"`，每轮采样，见 F54 §2.1–2.3。
+- **条件**
+
+  - 匹配寄存器写、系统任务或 DPI 调用的非空 `eventEdge` 列表，还须满足 S-04 或 S-06 的写口或调用条件。边沿项数须小于操作数总数，首位留给使能或调用条件。
+  - 每个触发值是一位无形状 Logic，域和符号性均不限。边沿须为 `posedge`、`negedge` 或 `both`。
+  - 检测器的 `prevInit` 依 S-03 生成，固定 `sampleScope="event-round"` 和 `historyUpdate="unconditional"`，每轮采样，见 F54 §2.1–2.3。
 - **开关与默认**　运行 `import` 即启用。
-- **例子**　对同一状态 `q` 的两条写，首条操作数为 `(en,d0,rst,clk,rst)`、`eventEdge=[negedge,posedge,negedge]`、`writerOrder=0`，次条为 `(en,d1,clk,rst)`、`eventEdge=[posedge,negedge]`、`writerOrder=1`。`en,clk,rst` 为一位 Logic，`d0,d1` 与 `q` 同型。若 `clk` 的 ID 先于 `rst`，两条分别改成 `(fire,en,d0)`、`(fire,en,d1)`，共用 `fire=bitOr(edgeDetect(clk){edge=posedge},edgeDetect(rst){edge=negedge})`。
+- **例子**　对同一寄存器 `@q` 的两条 `registerWritePort`，首条操作数为 `(en,d0,rst,clk,rst)`、`eventEdge=[negedge,posedge,negedge]`、`writerOrder=0`，次条为 `(en,d1,clk,rst)`、`eventEdge=[posedge,negedge]`、`writerOrder=1`。`en,clk,rst` 为一位无形状 Logic 图输入，`d0,d1` 与 `q` 同型。若 `clk` 的 ID 先于 `rst`，两条分别改成 `(fire,en,d0)`、`(fire,en,d1)`，共用 `fire=bitOr(edgeDetect(clk){edge=posedge},edgeDetect(rst){edge=negedge})`。两检测器的历史初值均为零，采样范围和更新策略取本条固定值。
 - **代码位置**　`lib/transform/grhsim-stage1/import.cpp` `Event::operator<`、`planConversion`、`importGraph`、`makeHelper`，`lib/dialect/grhsim/ops.cpp` `edgeVerifier`、`isFire`。
 - **归属与状态**　化简，已实现。显式建立原有边沿判断与析取，IR 增加检测器和析取节点，同一检测或 OR 前缀共享，未复制计算。规范门的形成不依赖画像、活动率或分区，也不决定写口同组。
 
 ### S-03 事件历史初值显式化
 
 - **匹配与结果**　每个检测器的历史取其触发值的静态初值，并以带宽度、保留符号性的一位十六进制字面量写入 `prevInit`。求不到值时用 `1'h0`，并置 `prevInitFallback=true`。
-- **条件**　Logic 图输入、inout 输入侧及可解析的外部实例输出按零求值，其余无定义值按二态零／四态 X。常量按值类型解析，普通寄存器或锁存器读要求声明恰有一个 `Constant` 初始化步骤。递归求值要求运算为纯且所有操作数均可求值，遇环、非 Logic 或无法求值时回退。覆盖 `assign`、算术、比较、位运算、逻辑、归约、移位、`mux`、`concat`、`arrayCreate`、`replicate` 和静态／动态／数组切片。此处在转换前求值，原 `grh.systemFunction` 注册为外部效果。结果按位宽和符号属性调整，二态清除未知位。
+- **条件**
+
+  - Logic 图输入、inout 输入侧及按元数据解析到的外部实例输出优先按零求值。其余无定义值按二态零或四态 X。`constant` 的数值文本须可解析，支持独立的 X/Z、`?` 及无尺寸 `'0`、`'1`。解析异常中止导入。
+  - 普通寄存器或锁存器的整值读要求声明的有效初始化恰有一个 `const` 步骤。索引状态读不进入这条路径。
+  - 递归求值要求纯运算及全部操作数均可求值。单输入 `assign` 直接取位串，其余经过单 Logic 结果的求值器，支持算术、比较、位运算、逻辑、归约、移位、`mux`、`concat`、`arrayCreate`、`replicate` 和静态、动态、数组切片。
+  - 复制次数须为正，静态切片须满足 `0 ≤ sliceStart ≤ sliceEnd`，动态切片宽度须为正。数组切片的源值须带形状，索引数须为 1 至数组秩，且各索引须可转为 `uint64_t`，结果宽度须等于所取子数组的位宽。
+  - 遇环、非 Logic、非纯运算、未支持的操作或求值器无结果时回退。求值发生在转换前，`grh.systemFunction` 此时属于外部效果。成功结果按值的位宽和符号性调整，二态清除未知位。
 - **开关与默认**　运行 `import` 即启用。
 - **例子**　输入 `clk:u1` 初值为 `0`，`sig=bitNot(clk)` 初值为 `1`，`edgeDetect(sig){edge=posedge}` 得 `prevInit="1'h1"`。若 `sig` 改由不支持静态求值的有副作用调用结果驱动，则得 `prevInit="1'h0",prevInitFallback=true`。
 - **代码位置**　`lib/transform/grhsim-stage1/import.cpp` `InitialValue::get`、`InitialValue::evaluate`、`literalBits`、`serializeLiteral`、`importGraph`，`lib/transform/const_fold.cpp` `detail::evaluateLogicOperation`、`foldOperation`，`lib/dialect/grh/ops.cpp` `SystemFunctionDefination`，`lib/dialect/grhsim/ops.cpp` `edgeVerifier`。
@@ -97,9 +111,15 @@
 ### S-04 寄存器写口显式带事件门
 
 - **匹配与结果**　五种 `grh` 寄存器写口转成同名 `grhsim` 写口，移除尾部事件值并在首位加 `fire`，随后是使能、各轴索引（若有）、数据、掩码（若有）。保留状态符号和 `writerOrder`。删除 `eventEdge`、`clkPolarity`、`firrtl.clockOperand`、`firrtl.asyncResetOperand`。
-- **条件**　至少一个触发边沿，使能是一位无形状 Logic，同目标 `writerOrder` 非负且唯一。数据的值种类及逻辑域与声明相同，掩码须为同域 Logic。整写的数据、掩码宽度为状态总位宽；索引写使用 1 到数组秩个索引，按每个已索引轴的长度除总位宽得到写入宽度；填充写要求数组，导入的 GRH 填充数据恰为元素宽度。GRHSIM 验证器另接受整数组宽度的填充数据。
+- **条件**
+
+  - `regSymbol` 须为非空且解析到 `grh.registerDecl`，写口无结果，`writerOrder` 非负且对同一目标唯一。使能是一位无形状 Logic。
+  - `eventEdge` 至少一项，尾部触发操作数逐项满足 S-02。整写和填充写在事件尾部前恰有使能及数据，带掩码的整写另有一项掩码。`firrtl.eventExempt` 仅可用于 `single-clock` 图，导入要求普通 GRH 图。
+  - 数据种类及域须与导入后的声明一致，掩码须为同域 Logic。整写的数据和掩码等于状态总位宽。
+  - 索引写有 1 至数组秩个 Logic 索引，成形索引按 S-08 转成平面视图。数据和掩码位宽等于状态总位宽依次除以每个已索引轴的长度。
+  - 填充写要求数组，源 GRH 数据恰为叶元素位宽。GRHSIM 写口的验证器也接受整数组位宽的填充数据。
 - **开关与默认**　运行 `import` 即启用。
-- **例子**　以下五种模式均设 `eventEdge=[posedge]`，`clk:u1` 替换为 `f=edgeDetect(clk){edge=posedge}`。`en:u1` 是使能，`x:u8` 是写入数据，`m:u8` 是位掩码，`i:u2` 是 `@a`（四个 8 位元素）的索引。
+- **例子**　设 `@q` 为 8 位二态 Logic 寄存器，`@a` 为四个 8 位二态 Logic 元素的寄存器。`en:u1` 是使能，`x:u8` 是写入数据，`m:u8` 是位掩码，`i:u2` 是索引，`clk:u1` 是图输入。以下五种模式的源操作均有 `eventEdge=[posedge]`，共用输出 `f=edgeDetect(clk){edge=posedge,prevInit="1'h0",sampleScope=event-round,historyUpdate=unconditional}`。
 
   - `grh.registerWritePort(en,x,clk){regSymbol=q,writerOrder=0}` → `grhsim.registerWritePort(f,en,x){regSymbol=q,writerOrder=0}`。
   - `grh.registerWriteMaskPort(en,x,m,clk){regSymbol=q,writerOrder=1}` → `grhsim.registerWriteMaskPort(f,en,x,m){regSymbol=q,writerOrder=1}`。
@@ -111,17 +131,25 @@
 
 ### S-05 锁存器写保留电平使能
 
-- **匹配与结果**　`grh.latchWritePort(enable,data,mask)` 换成 `grhsim.latchWritePort(enable,data,mask)`，以原使能为电平条件，保留三个操作数、`latchSymbol` 和 `writerOrder`。
-- **条件**　无边沿列表，使能是一位无形状 Logic。数据与声明的值种类、宽度及域一致，掩码是同宽同域的 Logic，`writerOrder` 非负且对该状态唯一。
+- **匹配与结果**　`grh.latchWritePort(enable,data,mask)` 换成 `grhsim.latchWritePort(enable,data,mask)`，以原使能为电平条件，保留三个操作数、`latchSymbol` 和 `writerOrder`。删除空 `eventEdge` 和旧 `clkPolarity`、`firrtl.clockOperand`、`firrtl.asyncResetOperand` 注记。
+- **条件**
+
+  - `latchSymbol` 须为非空且解析到无形状的 `grh.latch`，`writerOrder` 非负且对该状态唯一。写口恰有三个操作数且无结果，`eventEdge` 缺省或为空。
+  - 使能是一位无形状 Logic。数据与导入后的声明的值种类、总位宽及域一致，掩码是同宽同域的 Logic。
 - **开关与默认**　运行 `import` 即启用。
-- **例子**　`grh.latchWritePort(en:u1,new:u8,mask:u8){latchSymbol=l,writerOrder=0}` → `grhsim.latchWritePort(en,new,mask){latchSymbol=l,writerOrder=0}`。
+- **例子**　设 `@l` 为 8 位二态 Logic 锁存器。`grh.latchWritePort(en:u1,new:u8,mask:u8){latchSymbol=l,writerOrder=0}` → `grhsim.latchWritePort(en,new,mask){latchSymbol=l,writerOrder=0}`。
 - **代码位置**　`lib/transform/grhsim-stage1/import.cpp` `translatedKind`、`planConversion`、`importGraph`，`lib/dialect/grh/ops.cpp` `LatchWritePortDefination::verify`，`lib/dialect/grhsim/ops.cpp` `writerVerifier`、`writerTarget`。
 - **归属与状态**　化简，已实现。固定方言形式，不增加或复制运算，不依赖活动率、画像、分区或调度形态。
 
 ### S-06 系统任务及 DPI 调用显式带事件门
 
 - **匹配与结果**　`grh.systemTask` 和 `grh.dpicCall` 转为同名 `grhsim` 操作。去掉尾部事件值，在调用条件前插入 `fire`，后接原调用参数，DPI 结果 ID 保留。`eventDriven` 按事件列表设定。缺省 `procKind` 按是否有事件取 `always` 或 `always_comb`，缺省 `hasTiming` 等于 `eventDriven`。无事件的调用共享零操作数二态一位常量 `1'h1` 作为门。
-- **条件**　调用条件是无形状 Logic，宽条件按 S-07 归约。已给出的 `procKind` 和 `hasTiming` 经检查后保留，分别为非空字符串和布尔值。`clkPolarity` 若存在须与唯一边沿匹配，转换后移除 `eventEdge`、`clkPolarity`、`firrtl.clockOperand`、`firrtl.asyncResetOperand`。系统任务的名称非空且无结果。字面格式仅用于 FIRRTL `printf` 导入所得 `write`。DPI 目标须解析为匹配的导入签名（S-09）。
+- **条件**
+
+  - 首操作数为无形状 Logic 调用条件，宽条件按 S-07 归约。`eventEdge` 缺省或为空时允许无事件调用，有事件时按 S-02 检查尾部。`firrtl.eventExempt` 仅可用于 `single-clock` 图，导入要求普通 GRH 图。
+  - `procKind` 和 `hasTiming` 如提供，分别须是非空字符串和布尔值。`clkPolarity` 如提供，须与唯一边沿匹配。转换移除 `eventEdge`、`clkPolarity`、`firrtl.clockOperand`、`firrtl.asyncResetOperand`。
+  - 系统任务的 `name` 非空且无结果。若提供字符串 `grhsim.literalFormat`，任务须同时满足 `name="write"` 和 `firrtl.effectKind="printf"`。
+  - DPI 的 `targetImportSymbol` 须非空、可解析到 `grh.dpicImport` 且签名匹配。参数和结果的数量、顺序和类型按 S-09 校验。
 - **开关与默认**　运行 `import` 即启用。
 - **例子**　`grh.systemTask(ok:u1,msg:u8,clk:u1){name=strobe,eventEdge=[posedge]}` → `grhsim.systemTask(fire,ok,msg){name=strobe,eventDriven=true,procKind=always,hasTiming=true}`，其中 `fire:u1=edgeDetect(clk){edge=posedge,prevInit="1'h0",sampleScope=event-round,historyUpdate=unconditional}`，`clk` 是图输入，按 S-03 以零参与初值求值。`grh.dpicCall(ok,a:u8){targetImportSymbol=foreign} → r:u8` → `grhsim.dpicCall(constant(){constValue="1'h1"},ok,a){targetImportSymbol=foreign,eventDriven=false,procKind=always_comb,hasTiming=false} → r:u8`，这里 `foreign` 接收一个无符号 8 位参数并返回无符号 8 位结果。
 - **代码位置**　`lib/transform/grhsim-stage1/import.cpp` `translatedKind`、`planConversion`、`planDpi`、`makeHelper`、`importGraph`，`lib/dialect/grhsim/ops.cpp` `taskVerifier`、`dpiVerifier`、`validConsumerFire`。
@@ -130,7 +158,7 @@
 ### S-07 宽调用条件压为一位归约
 
 - **匹配与结果**　系统任务或 DPI 调用的条件宽度大于一时，以 `grh.reduceOr(condition)` 作为一位无符号、同逻辑域的条件。
-- **条件**　输入为 Logic 且形状为空。归约作用于导入前首位条件。导入后的 `fire` 独占首位，归约结果占第二位。
+- **条件**　调用通过 S-06 的导入检查，首位条件为大于一位的无形状 Logic。已有一位的条件直接沿用。归约结果占第二位，`fire` 占首位。
 - **开关与默认**　运行 `import` 即启用。
 - **例子**　无事件的 `grh.systemTask(cond:u2,x:u8){name=display}` → `grhsim.systemTask(constant(){constValue="1'h1"},reduceOr(cond),x){name=display,eventDriven=false,procKind=always_comb,hasTiming=false}`。
 - **代码位置**　`lib/transform/grhsim-stage1/import.cpp` `planConversion`、`importGraph`、`makeHelper`。
@@ -139,9 +167,12 @@
 ### S-08 数组写索引显式取平面整数视图
 
 - **匹配与结果**　对于带形状的写索引，以 `grh.assign(index)` 取得去掉 `shape` 的 Logic 视图，保留位宽、符号性和逻辑域，张量状态及写入数据仍保留各自形状。
-- **条件**　适用于 `registerWriteArrayPort`、`registerWriteArrayMaskPort` 的索引槽，即使能和数据之间依轴排列的 1 到数组秩个索引。GRH 允许成形索引按平面整数读取，GRHSIM 写口要求无形状 Logic 索引，索引宽度和符号性沿用源值。
+- **条件**
+
+  - 写口通过 S-04 的导入检查。仅 `registerWriteArrayPort`、`registerWriteArrayMaskPort` 的索引槽参与，索引位于使能与数据之间，按轴顺序排列，数量为 1 至数组秩。
+  - 每个索引须为 Logic，带形状时生成视图，无形状时直接沿用。写口验证要求转换后的索引均为无形状 Logic。
 - **开关与默认**　运行 `import` 即启用。
-- **例子**　`grh.registerWriteArrayMaskPort(en:u1,idx:logic<2,shape=[2]>,x:u8,m:u8,clk:u1){regSymbol=a,writerOrder=0,eventEdge=[posedge]}` → `grhsim.registerWriteArrayMaskPort(edgeDetect(clk){edge=posedge},en,assign(idx):u2,x,m){regSymbol=a,writerOrder=0}`，其中 `@a` 为四个 8 位元素。
+- **例子**　设 `@a` 有四个 8 位二态 Logic 元素，`clk:u1` 为图输入，`idx` 为两位无符号二态 Logic 且 `shape=[2]`，`f=edgeDetect(clk){edge=posedge,prevInit="1'h0",sampleScope=event-round,historyUpdate=unconditional}`。`grh.registerWriteArrayMaskPort(en:u1,idx,x:u8,m:u8,clk){regSymbol=a,writerOrder=0,eventEdge=[posedge]}` → `grhsim.registerWriteArrayMaskPort(f,en,assign(idx):u2,x,m){regSymbol=a,writerOrder=0}`。
 - **代码位置**　`lib/transform/grhsim-stage1/import.cpp` `planConversion`、`importGraph`、`makeHelper`，`lib/dialect/grh/ops.cpp` `verifyRegisterWrite`，`lib/dialect/grhsim/ops.cpp` `writerVerifier`。
 - **归属与状态**　化简，已实现。增加 IR 视图节点，保留原位模式，不复制原值计算。同一源索引在多个写口可得到多个视图。视图规则由槽位语义决定，与画像、活动率、分区无关。
 
@@ -156,8 +187,12 @@
 
 ### S-10 系统函数显式记载副作用及采样身份
 
-- **匹配与结果**　`grh.systemFunction` 转成 `grhsim.systemFunction`，保留参数和结果，设置 `effect=pure`、`sample` 或 `external`。非纯函数若缺 `sampleId`，填 `grhsim.sample/<操作展示名>`，若缺 `sampleScope`，填 `eval`。已有属性保留，非纯函数的 `sampleId`、`sampleScope` 如提供则须为非空字符串。
-- **条件**　名称非空、恰一结果、无事件列表。纯函数名白名单要求 `hasSideEffects=false`（缺省也是 `false`），包括 `clog2`、`bits`、计数和类型转换、数学函数。`random`、`urandom`、`urandom_range`、`time`、`realtime` 是 `sample`，其余是 `external`。图的副作用接口对 `sample` 与 `external` 都返回 `OpEffect::External`。
+- **匹配与结果**　`grh.systemFunction` 转成 `grhsim.systemFunction`，保留参数和结果，按分类写入 `effect`。非纯函数若缺 `sampleId`，填 `grhsim.sample/<操作展示名>`，若缺 `sampleScope`，填 `eval`。
+- **条件**
+
+  - 名称非空，恰一结果，`eventEdge` 缺省或为空。`hasSideEffects` 若提供须为布尔值。`sampleId` 和 `sampleScope` 若提供须为字符串，非纯函数还要求非空。转换后校验 `effect` 与分类一致。
+  - 函数名在纯函数白名单且 `hasSideEffects=false`（含缺省）时分类为 `pure`。白名单包括 `clog2`、`bits`、计数和类型转换、数学函数。
+  - `random`、`urandom`、`urandom_range`、`time`、`realtime` 分类为 `sample`，其余未归入 `pure` 的函数分类为 `external`。图的副作用接口对 `sample` 和 `external` 均返回 `OpEffect::External`。
 - **开关与默认**　运行 `import` 即启用。
 - **例子**　`grh.systemFunction(x:u8){name=clog2} → n:u32` → `grhsim.systemFunction(x){name=clog2,effect=pure} → n:u32`。`grh.systemFunction @rand(){name=random} → v:s32` → `grhsim.systemFunction @rand(){name=random,effect=sample,sampleId="grhsim.sample/rand",sampleScope=eval} → v:s32`。
 - **代码位置**　`lib/transform/grhsim-stage1/import.cpp` `planConversion`、`importGraph`，`include/dialect/grh/system_function.hpp` `systemFunctionEffect`、`isPureSystemFunction`、`isSampledSystemFunction`，`lib/dialect/grhsim/ops.cpp` `functionEffect`、`functionVerifier`。
@@ -166,7 +201,10 @@
 ### S-11 缺驱动 Logic 值补域默认常量
 
 - **匹配与结果**　无定义但有用户、为输出或 inout 的 Logic 值，直接绑定为零操作数 `grh.constant` 的原 ID 结果。二态用 `W'h0`，四态用 `W'hx`，`W` 为总位宽。无驱动的非 Logic 报错。
-- **条件**　排除图输入、inout 输入侧和由 `firrtl.externalInstanceOutputPorts` 指明的可解析外部实例输出。inout 输入侧若有内部驱动，导入报错。
+- **条件**
+
+  - 值须无定义，且有用户、为图输出或有 inout 标记，任一即符合使用条件。没有这些用途的无定义值不补常量。
+  - 图输入、inout 输入侧和由 `firrtl.externalInstanceOutputPorts` 字符串列表解析到的外部实例输出均排除。外部名称解析不到值时略过该项。inout 输入侧已有内部驱动时，导入报错。
 - **开关与默认**　运行 `import` 即启用。新增常量的 FIRRTL 合成来源受 `F54_PROVENANCE` 控制，三层默认见 S-13。
 - **例子**　无生产者的 `z:logic<4state,8>` 连接输出 `out` → `constant(){constValue="8'hx"} → z → out`。同宽二态改用 `8'h0`。
 - **代码位置**　`lib/transform/grhsim-stage1/import.cpp` `importGraph`，`lib/core/wolvrix.cpp` `detail::firrtlProvenanceEnabled`、`detail::markFirrtlSynthetic`。
@@ -175,8 +213,18 @@
 ### S-12 状态声明类型和 InitSpec 显式化
 
 - **匹配与结果**　对原 GRH 寄存器和锁存器声明写回 `width`、`isSigned`、`valueType`、`domain` 及非空 `shape`，以类型化的 `initSpec*` 属性保存初始化步骤。缺 `valueType` 时从各读口的相同结果种类推定声明种类。Real/String 归一为宽度一、无符号、四态域字段。
-- **声明条件**　声明宽度须在 `[1, INT32_MAX]`，须有 `isSigned`。缺省种类为 Logic、缺省域为四态。只有 Logic 寄存器可有形状，各轴长度为正，其积整除总位宽。
-- **初始化条件**　无显式步骤时，标量用 `const`，数组用 `fill`。默认值为二态 Logic 或 Real 的 `0`、四态 Logic 的 `x`、String 的空字符串。显式 InitSpec 各属性数组等长，步骤为 `const`、`fill`、`random`、`readmem`。设叶元素数为 `N`，须有 `0 ≤ start ≤ N`、`0 ≤ count ≤ N-start`，单位均为叶元素。缺省起点和数量分别按 0 和 `N` 参与首步覆盖判定，序列化为 `-1`。缺省种子序列化为 `0` 且 `initSpecHasSeeds=false`。`fill` 和 `readmem` 限数组，`readmem` 需非空文件及 `hex` 或 `bin`。随机填充标记限 `fill`，种子限 `random` 或随机 `fill`。`const` 和非随机 `fill` 须提供值，String 可为空。数组首步为 `readmem`，或首步为其他非 `const` 且起点非零或数量小于 `N`，先补默认 `fill`。
+- **声明条件**
+
+  - 声明宽度须在 `[1, INT32_MAX]`，须有布尔 `isSigned`。`valueType` 和 `domain` 如提供须可解析，缺省分别为 Logic 和四态。
+  - 锁存器无 `shape` 属性。寄存器若提供 `shape`，须为非空正整数列表且为 Logic，各轴长度之积须能以 `int64_t` 表示并整除总位宽。
+  - 同一声明的普通及索引寄存器读或锁存器读的结果种类须一致。推定种类后再次归一化状态类型并校验 InitSpec。
+- **初始化条件**
+
+  - 未提供任何 `initSpec*` 属性时，标量用 `const`，数组用 `fill`。默认值为二态 Logic 或 Real 的 `0`、四态 Logic 的 `x`、String 的空字符串。
+  - 提供显式 InitSpec 时，`initSpecKinds` 及其余八组属性均须存在、类型正确且长度相同，至少一个初始化步骤。种类为 `const`、`fill`、`random`、`readmem`。
+  - 设叶元素数为 `N`，每个显式起点须满足 `0 ≤ start ≤ N`，每个显式数量须满足 `0 ≤ count ≤ N-start`，单位均为叶元素，校验数量时缺省起点按 0。起点和数量均以 `-1` 表示缺省，小于 `-1` 的编码被拒绝。缺省种子编码为 `0` 且 `initSpecHasSeeds=false`。
+  - `fill` 和 `readmem` 限数组，`readmem` 需非空文件及 `hex` 或 `bin`。随机填充标记限 `fill`，种子限 `random` 或随机 `fill`。`const` 和非随机 `fill` 须提供值，String 可为空。
+  - 数组首步为 `readmem` 时先补默认 `fill`。首步为其他非 `const` 且起点不为 0 或数量不为 `N` 时也补默认 `fill`，判定时缺省起点和数量分别按 0 和 `N`。
 - **开关与默认**　运行 `import` 即启用。
 - **例子**　`grh.registerDecl @a` 声明 `width=32,isSigned=false,shape=[4],domain="2state"`，其 InitSpec 是 `[readmem(file="a.hex",format=hex,start=1,count=2)]`。导入后声明加 `valueType=logic`，`initSpecKinds=[fill,readmem]`、`initSpecValues=["0",""]`、`initSpecStarts=[-1,1]`、`initSpecCounts=[-1,2]`，其余字段保留原 readmem 信息并为首步补默认字段。
 - **代码位置**　`lib/transform/grhsim-stage1/import.cpp` `importGraph`，`lib/dialect/grh/builders.cpp` `stateLogicalType`、`setStateLogicalType`、`stateInitSpec`、`explicitStateInitSpec`、`setStateInitSpec`、`validateInitSpec`、`parseKind`、`kindName`，`lib/core/wolvrix.cpp` `LogicalType::validate`、`LogicalType::normalized`、`LogicalType::leafWidth`。
@@ -184,8 +232,12 @@
 
 ### S-13 语义节点所有权转为来源注记
 
-- **匹配与结果**　操作保存排序去重的源节点全名 `f54.source`，值保存到图级 `f54.value-sources` 的交替 `[值名,源名,…]` 列表。有来源的临时值固化其名字。检测器和事件门合并消费者来源，调用条件和操作数视图继承原操作来源，缺驱动常量继承其结果值的节点来源。移除语义树成员和 `semanticPortNames`、`semanticPortNodes`。导入后设置 `f54.stage1-imported=true` 和 `grhsim.model="event-staged"`。
-- **条件**　所有成员引用须解析至有效语义节点。FIRRTL 来源开启时给新增辅助操作标记 `f54.firrtl.provenance-synthetic=true`。合并的 FIRRTL 来源按文件、行号、实例、模块、Scala 位置排序去重，最多保留 8 条，每条序列化为文件、模块、实例、行号、Scala 位置，另记截断数。
+- **匹配与结果**　操作保存排序去重的源节点全名 `f54.source`，值保存到图级 `f54.value-sources` 的交替 `[值名,源名,…]` 列表。有来源且尚未绑定符号的值固化其展示名。边沿检测器、OR 事件门和无事件调用共用的常量一合并消费者来源，调用条件和操作数视图继承原操作来源，缺驱动常量继承其结果值的节点来源。移除语义树成员和 `semanticPortNames`、`semanticPortNodes`。导入后设置 `f54.stage1-imported=true` 和 `grhsim.model="event-staged"`。
+- **条件**
+
+  - 所有成员引用须解析到具有非空全名的语义节点。操作和值有来源时才写入对应来源行，有至少一行值来源时才写图级属性。语义树有成员时才执行成员清除。
+  - FIRRTL 详细来源开启时，新增辅助操作标记 `f54.firrtl.provenance-synthetic=true`。已有明细属性须按每条五字段编码，行号须可解析为 `uint32_t`。回退的实例注记须含换行分隔符，回退位置仅取 `ingest-firrtl` 且行号非零的条目。
+  - 合并的 FIRRTL 来源按文件、行号、实例、模块、Scala 位置排序去重，最多保留 8 条，每条序列化为文件、模块、实例、行号、Scala 位置，有截断时另计截断数。
 - **开关与默认**　运行 `import` 即启用一般来源注记。进程未设 `F54_PROVENANCE` 时关闭 FIRRTL 详细来源，首次读取时缓存，仅 `1` 开启。F54 Python 继承进程环境。阶段一 Make 目标沿用环境，LogPerf staged 包装另有 `LOGPERF_PROVENANCE`，默认为 `1` 并传给 `F54_PROVENANCE`。
 - **例子**　`grh.bitNot(a)` 的结果还未绑定符号，展示名为 `tmp_val_42`。该操作和结果同属节点 `cpu`。导入后操作带 `f54.source=["cpu"]`，结果获内部符号 `tmp_val_42`，图带 `f54.value-sources=["tmp_val_42","cpu"]`，语义节点成员移除。
 - **代码位置**　`lib/transform/grhsim-stage1/import.cpp` `sourceNames`、`canonicalize`、`storeSources`、`storeValueSources`、`publishHelper`、`importGraph`，`lib/core/wolvrix.cpp` `detail::firrtlProvenanceEnabled`、`detail::firrtlProvenance`、`detail::mergeFirrtlProvenance`、`detail::addFirrtlProvenance`、`detail::markFirrtlSynthetic`、`Graph::replaceSemanticNodes`。
@@ -198,7 +250,11 @@
 ### S-14 显式表示锁存器透明读
 
 - **匹配与结果**　将有同目标 `grhsim.latchWritePort(enable,data,mask)` 的 `grh.latchReadPort(){latchSymbol=q}` 原地改成 `mux(enable,updated,saved)`。新增无操作数状态读取得 `saved`。保留原读取结果及写口，全掩码时 `updated=data`，部分掩码由 S-15／S-16 合并。四态读结果使选择条件改用 `caseEq(enable,1'b1)`。
-- **条件**　按解析到的锁存器声明匹配，多个写口指向同一声明时报错，无对应写口的读原样保留。成对的读写须通过操作定义校验，包括目标类型和位宽、标量一位使能、数据与掩码宽度及逻辑域、非负 `writerOrder`。全掩码须为直接常量 `'1`，或按掩码的符号性调整到掩码位宽后全已知且全为 1 的字面值。
+- **条件**
+  - 按字符串 `latchSymbol` 解析出的目标匹配。任何锁存器写口目标缺失或找不到、多个写口解析到同一目标，均报错。读口缺少字符串 `latchSymbol` 也报错。有对应写口的读即使在 SCC 外也会展开，无对应写口的读原样保留。
+  - 成对的读必须无操作数、单结果，目标必须是锁存器声明，读结果宽度须等于声明宽度。声明提供 `valueType` 或 `domain` 时，读结果须分别匹配值种类或逻辑域。
+  - 写口恰有 `enable,data,mask` 三个操作数且无结果。`enable` 为一位无形状 Logic，可带符号，可为任一逻辑域。`data` 与声明同种类、同宽、同域。`mask` 为与声明同宽同域的 Logic。`writerOrder` 为非负整数。
+  - 全掩码只认直接 `constant`。`'1` 直接视为全一。`'0`、`x`、`z`、`'x`、`'z`、这些未知字面值的大写形式和 `?` 直接走部分掩码路径。其余字面值按掩码符号性和位宽调整后须全已知且全为 1。
 - **开关与默认**　随规范化 pass 自动执行。至少展开一个读且规范化成功后写布尔图注记 `f54.latch-reads-normalized=true`，已有该注记时跳过透明读步骤。
 - **例子**　二态两位 `L=latchReadPort(){latchSymbol=q}`，同声明有 `latchWritePort(en,d,2'b11){latchSymbol=q,writerOrder=0}`，`en` 为一位 → `saved=latchReadPort(){latchSymbol=q}`，`L=mux(en,d,saved)`。
 - **代码位置**　`lib/transform/grhsim-stage1/normalize.cpp` 的 `aTrueMetadata`、`planTransparentLatchReads`、`isFullLatchMask`、`TransparentLatchRead::expand`、`TransparentLatchRead::emit`、`normalizeGraph`。定义校验见 `lib/dialect/grh/ops.cpp` 的 `LatchReadPortDefination::verify` 及 `lib/dialect/grhsim/ops.cpp` 的 `writerVerifier`、`writerTarget`。
@@ -207,7 +263,7 @@
 ### S-15 二态锁存器的掩码合并
 
 - **匹配与结果**　S-14 的二态部分掩码读取将 `updated` 设为 `bitXor(saved,bitAnd(bitXor(data,saved),mask))`，外层仍以 `enable` 选择更新值或快照。
-- **条件**　读结果为二态，`isFullLatchMask` 返回假。三个中间位运算沿用原读结果的完整类型。
+- **条件**　须满足 S-14 的配对和校验条件，读结果为二态且 `isFullLatchMask` 返回假。变量掩码和任何经 `assign` 转接的掩码均走该路径。三个中间位运算沿用原读结果的完整类型。
 - **开关与默认**　随 S-14。
 - **例子**　声明 `q` 为三位二态，`L=latchReadPort(){latchSymbol=q}`，`latchWritePort(en,3'b101,3'b011){latchSymbol=q,writerOrder=0}` → `L=mux(en,bitXor(saved,bitAnd(bitXor(3'b101,saved),3'b011)),saved)`，其中 `saved=latchReadPort(){latchSymbol=q}`。当 `saved=3'b010` 且 `en=1` 时，`L=3'b001`。
 - **代码位置**　`lib/transform/grhsim-stage1/normalize.cpp` 的 `isFullLatchMask`、`TransparentLatchRead::expand`、`TransparentLatchRead::emit`。
@@ -216,7 +272,7 @@
 ### S-16 四态锁存器的逐位掩码合并
 
 - **匹配与结果**　S-14 的四态部分掩码读取对每位求 `mux(caseEq(mask[i],1'b1),data[i],saved[i])`，从高到低 `concat` 为 `updated`。掩码为 X/Z 时保持该位，选中的 Z 数据沿所选分支传递。
-- **条件**　读结果为四态，`isFullLatchMask` 返回假。所有位操作结果均为一位四态。宽值每位用 `sliceStatic` 提取，一位值直接取用，仍生成单输入 `concat`。
+- **条件**　须满足 S-14 的配对和校验条件，读结果为四态且 `isFullLatchMask` 返回假。变量掩码和任何经 `assign` 转接的掩码均走该路径。新建的位级辅助值为一位无符号平面四态 Logic。宽值用 `sliceStatic` 逐位提取，读结果宽度为 1 时直接使用原操作数并生成单输入 `concat`。
 - **开关与默认**　随 S-14。
 - **例子**　`L=latchReadPort(){latchSymbol=q}`，`q` 为两位四态，写口为 `latchWritePort(en,2'bz0,2'b1x){latchSymbol=q,writerOrder=0}`。得到 `hi=mux(caseEq(1'b1,1'b1),1'bz,saved[1])`、`lo=mux(caseEq(1'bx,1'b1),1'b0,saved[0])`、`L=mux(caseEq(en,1'b1),concat(hi,lo),saved)`。其中 `saved=latchReadPort(){latchSymbol=q}`，例中以其值表示 `mask` 和 `data` 的静态切片。`en=1` 且 `saved=2'b01` 时 `L=2'bz1`。
 - **代码位置**　`lib/transform/grhsim-stage1/normalize.cpp` 的 `isFullLatchMask`、`TransparentLatchRead::expand`、`TransparentLatchRead::bitType`、`TransparentLatchRead::slice`、`TransparentLatchRead::emit`。
@@ -225,7 +281,10 @@
 ### S-17 反馈内索引状态读分离为快照和选择
 
 - **匹配与结果**　将环内 `registerReadArrayPort(i0,…){regSymbol=s}` 改为从无操作数 `registerReadPort(){regSymbol=s}` 的整状态快照 `sliceArray(snapshot,i0,…)`。快照继承原读结果的种类、域和符号性，并采用声明的总宽度和形状。切片采用后缀形状，有原平坦结果视图时用 `assign(sliced)` 保留原结果类型。改写后重算 SCC。
-- **条件**　索引数为 1 至状态秩，含两端，超出时报错。每轴仅将宽度严格小于 `bit_width(轴长-1)+1` 位的有符号索引扩展到该宽度，方法是取最高位并重复拼在原索引高侧，结果为无符号平面视图，负值的无符号位模式越界。
+- **条件**
+  - 运算须在透明读展开后检测出的循环 SCC 内。规范化要求索引数为 1 至状态秩，含两端，超出时报错。
+  - 按 GRH 定义，`regSymbol` 须指向寄存器声明，单一读结果的值种类和逻辑域分别匹配声明中显式给出的 `valueType` 和 `domain`。结果宽度为声明总宽逐轴除以已索引各轴的长度，形状可平坦或等于未索引的后缀形状。带形状索引按平面整数使用，验证器可给出警告。
+  - 每轴只扩展宽度严格小于 `bit_width(轴长-1)+1` 位的有符号索引。重复最高位并拼在原索引高侧，得到同域、无符号的平面索引，使扩展后的负值位模式大于等于轴长。其余索引直接沿用。
 - **开关与默认**　随规范化 pass 自动执行。
 - **例子**　`s` 形状 `[4,2]`、每叶两位。`r=registerReadArrayPort(i){regSymbol=s}` 为四位平坦值，`i=sliceStatic(r){sliceStart=0,sliceEnd=1}` 为两位有符号值，二者成环。分离状态读后得到 `snapshot=registerReadPort(){regSymbol=s}`、`idx=concat(sliceStatic(i){sliceStart=1,sliceEnd=1},i)`、`row=sliceArray(snapshot,idx)`、`r=assign(row)`，`row` 形状为 `[2]`，后续仍会处理组合环。
 - **代码位置**　`lib/transform/grhsim-stage1/normalize.cpp` 的 `expandIndexedRead`、`normalizeGraph`、`cyclicComponents`。原操作和生成的读及切片约束见 `lib/dialect/grh/ops.cpp` 的 `RegisterReadArrayPortDefination::verifyInGraph`、`RegisterReadPortDefination::verifyInGraph`、`SliceArrayDefination::verifyInGraph`。
@@ -234,8 +293,12 @@
 ### S-18 按静态位映射拆开伪环
 
 - **匹配与结果**　对环内 `assign`、`concat`、`arrayCreate`、`replicate`、`sliceStatic`、已知合法偏移的 `sliceDynamic` 和已知合法坐标的 `sliceArray` 建立结果区间到输入区间的映射。物化时片段直接取对应源，单片复用原操作，多片由原操作按高至低 `concat` 保留原结果和类型。跨域转接用单输入 `concat`，同域用 `assign`。新片段为同域无符号平面值，保留可用来源。
-- **条件**　单结果正宽 Logic。`assign` 单输入且等宽，`concat`／`arrayCreate` 各输入为正宽 Logic、总宽匹配，按高位到低位依次取 `concat` 的输入、逆序取 `arrayCreate` 的输入。`replicate` 单输入、宽度正且整除结果宽度。静态切片起点非负、含两端的长度等于结果宽度。动态位切片已知偏移在 `0…输入宽度−结果宽度` 内。静态数组切片要求每个前缀坐标小于对应轴长，逐轴以 `stride/=轴长`、`offset+=坐标×stride` 计算位偏移，元素 0 在最低位。三种切片选中的整段均须在输入范围内。
-- **物化判据**　仅为能建投影的 SCC 内结果维护切点，并沿映射双向传播至闭包。新增内部切点、不可达数组行、数组更新或全填充移位均可使整个 SCC 的 `SplitPlan::useful` 置真，此时物化其中所有已规划投影并重算 SCC。常量偏移至多检查 16 层定义，穿透等宽 Logic `assign`，拒绝 X/Z 和有符号负值，超过 64 个有效位的已知非负值饱和到 `UINT64_MAX`。
+- **条件**
+  - 投影要求单结果正宽 Logic。`assign` 单输入且等宽。`concat`／`arrayCreate` 各输入为正宽 Logic，总宽等于结果宽度。按高位到低位依次取 `concat` 的输入、逆序取 `arrayCreate` 的输入。`replicate` 单输入，其正宽度可整除结果宽度。
+  - 静态位切片需要两个整数属性 `sliceStart`、`sliceEnd`，起点非负，终点大于等于起点，含两端的长度等于结果宽度。动态位切片有两个操作数，获证常量偏移在 `0…输入宽度−结果宽度` 内，含两端。
+  - 静态数组切片的索引数不得超过数组秩。所有前缀坐标须获证为非负且小于对应轴长。逐轴计算 `stride/=轴长`、`offset+=坐标×stride`，元素 0 在最低位。三种切片所选的整段均须在输入范围内。
+  - 常量偏移至多检查 16 层定义，穿透等宽单输入 Logic `assign`。在生产者宽度、符号性下调整字面值，再按最终索引的符号性解释。缺定义、缺少字符串字面值、解析失败、X/Z 或有符号负值均无法证明常量。超过 64 个有效位的已知非负值饱和到 `UINT64_MAX`。
+- **物化判据**　只为能建投影的 SCC 内结果维护切点。映射两端都可建投影时，在映射区间内部双向传播切点至闭包。新增内部切点、不可达数组行、数组更新或没有数据位映射的 `Shift` 投影均可使整个 SCC 的 `SplitPlan::useful` 置真，包括 S-19 的全符号位填充和 `mod(data,1)`。此时物化其中所有已规划投影并重算 SCC。
 - **开关与默认**　随规范化 pass 自动执行。
 - **例子**　`a=arrayCreate(x,h)` 的形状为 `[2]`，`x,h` 均为两位，`low=sliceArray(a,1'b0)`，`h=bitNot(low)` → `p0=assign(x)`，`p1=assign(h)`，`low=assign(p0)`，`h=bitNot(low)`，`a=concat(p1,p0)` 保留原形状。
 - **代码位置**　`lib/transform/grhsim-stage1/normalize.cpp` 的 `arrayOffset`、`planProjection`、`planSplit`、`Materializer::split`、`Materializer::view`、`Materializer::forward`、`Materializer::project`、`Materializer::emit`、`ValueSources::copy`、`normalizeGraph`。常量判定见 `lib/transform/constant_index.hpp` 的 `boundedConstantIndex`、`constantIndexImpl`。
@@ -244,7 +307,10 @@
 ### S-19 常量移位与二次幂除余的静态位投影
 
 - **匹配与结果**　为环内静态 `shl`、`lShr`、`aShr` 建立移位后的输入位映射。无输入映射的片段填零，或在带符号输入的 `aShr` 中转接／复制符号位。`div(data,2^k)` 采用逻辑右移的位映射，`mod(data,2^k)` 仅使用低 `k` 位，其余填零。除数为 1 时余数全零。
-- **条件**　单结果正宽 Logic，两操作数，数据与结果等宽。移位量以 S-18 的有界常量解析取得，并夹到结果位宽。仅带符号输入且非零移位的 `aShr` 建符号位填充。除余须是无符号数据、二态两输入、除数宽度 ≤ 结果宽度，`constantIndex` 取出的除数须为已知非负、可用 `uint64_t` 表示且恰有一个置位。与 S-18 共用 SCC 物化判据。
+- **条件**
+  - 单结果正宽 Logic，恰有两个操作数，数据与结果等宽。与 S-18 共用 SCC 物化判据。
+  - 移位量以 S-18 的有界常量解析取得。实际位移 `min(移位量,结果位宽)` 严格小于结果位宽时才有数据位映射。`aShr` 同时满足数据带符号且位移非零时，用最高位填充。静态移位的数据与结果可跨域，映射片段按 S-18 转接。
+  - 除余的数据须无符号，两输入须二态，除数宽度 ≤ 结果宽度。`constantIndex` 取出的除数须为已知非负、可用 `uint64_t` 表示且恰有一个置位。允许值非负的有符号除数。`k=0` 时 `div` 转接全部数据，`mod` 无数据位映射。
 - **开关与默认**　随规范化 pass 自动执行。
 - **例子**　`q:u4=shl(d,3'd2)`，`tap:u2=sliceStatic(q){sliceStart=0,sliceEnd=1}`，`d:u4=concat(tap,x)`，输入 `x:u2`。拆分后 `q0=constant(2'd0)`、`tap=assign(q0)`、`d0=assign(x)`、`d1=assign(tap)`、`q1=assign(d0)`、`d=concat(d1,d0)`、`q=concat(q1,q0)`。
 - **代码位置**　`lib/transform/grhsim-stage1/normalize.cpp` 的 `planProjection`、`planSplit`、`Materializer::split`、`Materializer::project`、`Materializer::view`、`Materializer::forward`、`Materializer::constant`。`lib/transform/constant_index.hpp` 的 `constantIndex`、`boundedConstantIndex`、`constantIndexImpl`。
@@ -253,7 +319,7 @@
 ### P-121 逐位运算按片段执行
 
 - **动作**　对环内 `bitAnd`、`bitOr`、`bitXor`、`bitXnor`、`bitNot` 的每个结果片段，以同一运算处理对应的输入片段。多片按高至低拼接为整值原结果。
-- **依据**　单结果正宽 Logic，所有输入为等宽 Logic。沿一一对应的位区间双向传播切点，按 S-18 的 SCC 物化判据决定是否改写。
+- **依据**　单结果正宽 Logic，所有输入为与结果等宽的 Logic。按操作定义，`bitNot` 为一输入，其余为两输入。沿一一对应的位区间双向传播切点，按 S-18 的 SCC 物化判据决定是否改写。
 - **约束**　片段保留逻辑域，整值保留类型和结果身份。所拆运算为纯操作，拆后重算 SCC。
 - **开关与默认**　随规范化 pass 自动执行。
 - **例子**　两位 `a=concat(hi,x)`、`b=bitXor(a,c)`，`hi=sliceStatic(b){sliceStart=0,sliceEnd=0}`，`x` 为一位输入、`c=constant(2'b01)` → `a0=assign(x)`、`a1=assign(hi)`、`b0=bitXor(a0,c[0])`、`b1=bitXor(a1,c[1])`、`hi=assign(b0)`、`a=concat(a1,a0)`、`b=concat(b1,b0)`。`c[0]` 和 `c[1]` 由静态切片取得。
@@ -263,7 +329,7 @@
 ### P-122 整值多路选择按片段执行
 
 - **动作**　将环内 `mux(sel,t,f)` 的两支按相同位区间拆开，各片段共用原选择器，再拼回原结果。
-- **依据**　三操作数，选择器一位，两分支与结果等宽，结果为正宽 Logic。沿两支的一一位关系传播切点，按 S-18 的 SCC 物化判据决定是否改写。
+- **依据**　恰有三个操作数和一个正宽 Logic 结果。选择器一位，两分支与结果等宽。沿两支的一一位关系传播切点，选择器直接复用，按 S-18 的 SCC 物化判据决定是否改写。
 - **约束**　保留原选择器及其逻辑域和选择语义。所拆运算为纯操作，拆后重算 SCC。
 - **开关与默认**　随规范化 pass 自动执行。
 - **例子**　`pack:u2=concat(tap,x)`，`y:u2=mux(en,pack,c)`，`tap:u1=sliceStatic(y){sliceStart=0,sliceEnd=0}`。`en` 和 `x` 为一位输入，`c:u2=constant(2'b01)`。拆分后 `y0=mux(en,x,c[0])`，`y1=mux(en,tap,c[1])`，`tap=assign(y0)`，`y=concat(y1,y0)`，同时保留 `pack` 的原结果。`c[0]` 和 `c[1]` 由静态切片取得，例中省略等宽别名。
@@ -273,7 +339,10 @@
 ### P-123 动态数组读取重组为片段数组
 
 - **动作**　对环内未获得静态偏移的 `sliceArray(base,i0,…)`，从每个可达行提取同一结果片段，高行至低行拼成原索引前缀形状的新数组。不可达行共享该片段宽度的零值。沿用原索引读取，若片段结果带形状，先读平面值，再转接到原形状。
-- **依据**　单结果正宽 Logic，索引数为 1 至数组秩，基值位宽为结果宽度的正整数倍，沿索引前缀逐轴除以轴长得到的宽度与结果相同。可达行从 0 起，逐轴计算 `旧行号×轴长+下标`。已知轴取有界常量。未知轴宽 `w<31` 位时取 `0…2^w-1`，其余取 `0…总行数−1`，两端均含。每步按 `[0,总行数)` 裁剪展平行号，允许保守包含单轴界外下标。按 S-18 的 SCC 物化判据决定是否改写。
+- **依据**
+  - `arrayOffset` 未得到静态偏移时进入本路径，包括至少一轴无法证明为常量、已知坐标单轴越界两种情形。已获得合法坐标时走 S-18 的静态映射。
+  - 单结果正宽 Logic，索引数为 1 至数组秩。基值位宽为结果宽度的正整数倍，沿索引前缀逐轴除以轴长后等于结果宽度。原操作的 GRH 校验还要求结果形状等于未索引的后缀形状。
+  - 可达行从 0 起，逐轴计算 `旧行号×轴长+下标`。已知轴取有界常量。未知轴宽 `w<31` 位时取 `0…2^w−1`，其余取 `0…总行数−1`，两端均含。每步按 `[0,总行数)` 裁剪展平行号，允许保守包含单轴界外下标。按 S-18 的 SCC 物化判据决定是否改写。
 - **约束**　保留前缀坐标几何和原索引，重算 SCC。
 - **开关与默认**　随规范化 pass 自动执行。
 - **例子**　`a=arrayCreate(x0,x1,x0,feedback)`，`a` 形状 `[4]`、每叶一位，`r=sliceArray(a,idx)`，`feedback=bitNot(r)`，`x0`、`x1`、`idx` 为一位二态输入。`idx` 可取 0 或 1。省略等宽别名后，`a_read=concat(z,z,x1,x0)`，`z=constant(1'd0)`，`r=sliceArray(a_read,idx)`，`a=concat(feedback,x0,x1,x0)` 保留原形状。
@@ -283,10 +352,13 @@
 ### P-124 有序数组更新拆为每片段的选择链
 
 - **动作**　环内 `combArrayUpdate(base,enable0,indices0…,data0,…){indexCounts}` 按坐标将每组数据映射到一个数组区间。跳过使能已知为 0 或任一坐标已知越界的组。对每片从后向前搜集覆盖该片的组，遇最后一个静态无条件覆盖时用其数据替代基值并截去更早更新。其余组按原顺序构造 `mux(guard,payload,prior)`、每个动态轴以 `eq(index,coordinate)` 逐项与原使能相与。无须选择时直接转接。
-- **依据**　单结果正宽 Logic，通过 `verifyCombArrayUpdate`。基值为有形状 Logic，结果与基值类型完全相同，至少一组更新。每组索引数为零至秩，`indexCounts` 按组声明个数。使能为无符号一位标量 Logic，索引为无符号正宽标量 Logic，基值二态时两者须二态，数据类型须等于选中后缀的类型。按 S-18 的有界常量识别索引，动态轴宽 `w<63` 位时遍历 `[0,min(轴长,2^w))`，其余遍历整轴。使能以无饱和的 `constantIndex` 识别 0 和 1。数组更新本身即可触发该 SCC 的物化。
+- **依据**
+  - 单结果正宽 Logic。基值为有效的有形状 Logic，结果与基值类型完全相同。`indexCounts` 必须为非空整数列表，每项为零至秩，操作数须恰好是基值及列表指定的全部 `enable,indices…,data` 组。零索引组选中整数组。布局或类型校验失败时报错。
+  - 使能为无符号一位标量 Logic，索引为无符号正宽标量 Logic。基值二态时两者须二态，数据须与选中后缀的完整类型一致。
+  - 使能以无饱和的 `constantIndex` 识别 0 和 1。按 S-18 的有界常量识别索引，动态轴宽 `w<63` 位时遍历 `[0,min(轴长,2^w))`，其余遍历整轴。数组更新本身即可触发该 SCC 的物化，包括所有更新组均被跳过时。
 - **约束**　保留更新顺序和片段内的数据对应关系。四态路径使用 `eq`、`bitAnd` 和 `mux` 表达原条件。更新对象为纯组合数组值，拆后重算 SCC。
 - **开关与默认**　随规范化 pass 自动执行。
-- **例子**　`old0=sliceArray(a,1'b0)`，`a=combArrayUpdate(a,1'b1,1'b0,old0,1'b1,1'b0,x,1'b1,1'b1,y){indexCounts=[1,1,1]}`，`a` 形状 `[2]`，`old0,x,y` 各一位 → `a0=assign(x)`、`a1=assign(y)`、`a=concat(a1,a0)`，`old0=assign(a0)`。若末尾再有动态 `(en,i,d)` 且三者均为一位同域无符号输入，第 0 片改为 `a0=mux(bitAnd(en,eq(i,1'b0)),d,x)`。
+- **例子**　`old0=sliceArray(a,1'b0)`，`a=combArrayUpdate(a,1'b1,1'b0,old0,1'b1,1'b0,x,1'b1,1'b1,y){indexCounts=[1,1,1]}`，`a` 为形状 `[2]` 的二态无符号 Logic，`old0,x,y` 为同类型的单叶值 → `a0=assign(x)`、`a1=assign(y)`、`a=concat(a1,a0)`，`old0=assign(a0)`。若末尾再有动态组 `(en,i,d)`，把 `indexCounts` 改为 `[1,1,1,1]`，三者均为一位同域无符号输入，第 0 片改为 `a0=mux(bitAnd(en,eq(i,1'b0)),d,x)`。
 - **归属与状态**　分图，待迁移至分图（推断）。展开可增加比较和选择，执行收益取决于活动率和分区。当前依据 SCC 与静态地址范围处理。
 - **代码位置**　`lib/transform/grhsim-stage1/normalize.cpp` 的 `planArrayWrites`、`planProjection`、`planSplit`、`Materializer::split`、`Materializer::project`、`Materializer::update`、`Materializer::view`、`Materializer::forward`、`Materializer::constant`、`normalizeGraph`。`lib/dialect/grh/ops.cpp` 的 `verifyCombArrayUpdate`、`CombArrayUpdateView`、`checkEntry`。`lib/transform/constant_index.hpp` 的 `constantIndex`、`boundedConstantIndex`、`constantIndexImpl`。
 
@@ -303,8 +375,11 @@
 ### P-126 动态移位与位切片使用可达窗口
 
 - **动作**　环内 `shl(data,offset)`、`lShr(data,offset)`、`sliceDynamic(data,offset)` 的每个结果片段只读可到达该片段的数据窗口，沿用原偏移。窗口比结果片段宽时，移位后以静态切片取对应位段。动态切片总是直接以片段宽度作 `sliceWidth`。
-- **依据**　单结果正宽 Logic，两操作数均为正宽 Logic，偏移经 S-18 的有界常量识别未得值。逻辑移位要求数据和结果等宽同域，动态位切片要求结果宽度 ≤ 数据宽度。偏移宽 `w<31` 位时，最大偏移为 `min(数据宽度,2^w-1)` 位，其余取数据宽度。对 `[lo,hi)`，左移数据窗口为 `[max(0,lo−最大偏移),hi)`，逻辑右移或动态切片为 `[lo,min(数据宽度,hi+最大偏移))`。
-- **约束**　仅当数据也可建投影时，沿数据和结果双向传播窗口对应的切点，外端点也参与传播，目标切点限于宽度内侧。物化由 S-18 的判据控制，拆后重算 SCC。
+- **依据**
+  - 单结果正宽 Logic，恰有两个操作数且均为正宽 Logic。偏移经 S-18 的有界常量识别未得值。已知但越界的 `sliceDynamic` 偏移和偏移未获证的 `aShr` 均跳过本投影。
+  - `shl`、`lShr` 要求数据和结果等宽同域。`sliceDynamic` 要求结果宽度 ≤ 数据宽度。偏移宽 `w<31` 位时，最大偏移为 `min(数据宽度,2^w−1)` 位，其余取数据宽度。
+  - 对 `[lo,hi)`，左移数据窗口为 `[max(0,lo−最大偏移),hi)`，逻辑右移或动态切片为 `[lo,min(数据宽度,hi+最大偏移))`。
+- **约束**　仅当数据也可建投影时，为数据和结果建立双向切点传播边。边两端的整值外端点也会参与传播，新增目标切点始终限于宽度内侧。物化由 S-18 的判据控制，拆后重算 SCC。
 - **开关与默认**　随规范化 pass 自动执行。
 - **例子**　两位 `a=concat(tap,x)`、`r=shl(a,k)`、`tap=sliceStatic(r){sliceStart=0,sliceEnd=0}`，`x,k,tap` 均为一位 → `r0=shl(x,k)`、`tap=assign(r0)`、`a=concat(tap,x)`、`shifted=shl(concat(tap,x),k)`、`r1=sliceStatic(shifted){sliceStart=1,sliceEnd=1}`、`r=concat(r1,r0)`。例中省略等宽别名。
 - **归属与状态**　分图，待迁移至分图（推断）。按窗口可引入多次移位或切片，执行收益取决于活动率和分区。当前依据 SCC、位宽和偏移的静态可达范围处理。
@@ -312,8 +387,12 @@
 
 ### S-20 纯组合强连通分量收缩为固定点
 
-- **匹配与结果**　对透明读展开、索引读分离和位投影后剩余的每个最大循环 SCC，生成 `grhsim.fixedPoint(in0,…){bodyGraph=…}`。外部输入去重，外部使用、端口绑定或声明的结果保留外图身份，其余运算结果只留在私有子图。子图边界按顺序命名 `in0…`、`out0…`，操作和值保留来源位置，汇总运算来源并转移私有值来源。
-- **条件**　数据依赖图上的多节点 SCC 或自环。成员须都是纯操作，禁止嵌套固定点。子图写 `f54.fixedPointBody=true`。随后 `verify` 校验子图的私有性、在当前外图中的所有者唯一性、无 SemanticTree／inout／声明、边界端口名及类型、值绑定、成员定义与纯度，以及全部成员恰为同一个循环 SCC。
+- **匹配与结果**　对透明读展开、索引读分离和位投影后剩余的每个最大循环 SCC，生成 `grhsim.fixedPoint(in0,…){bodyGraph=…}`。外部输入去重。被分量外使用、绑定图端口、登记为 FIRRTL 外部实例端口或带声明符号的结果保留外图身份，其余结果只留在私有子图。子图边界按顺序命名 `in0…`、`out0…`，操作和值保留来源位置，汇总运算来源并转移私有值来源。
+- **条件**
+  - 数据依赖图上的多节点 SCC 或自环。成员须是已注册的纯操作，禁止嵌套固定点。子图写 `f54.fixedPointBody=true`。
+  - 阶段一 `verify` 要求子图存在、区别于外图、未列为顶层图、在当前外图中只有一个所有者，且无 SemanticTree、inout 或声明。
+  - 子图输入按顺序命名为 `in0`、`in1` 等，须与外图操作数逐项同型且数量一致。输入绑定到无定义且有内部使用的值，内外两侧均要求唯一。子图输出按顺序命名为 `out0`、`out1` 等，须与外图结果逐项同型且数量一致，并绑定不同的内部已定义值。输入与输出均可为空。
+  - 每个成员须通过操作定义和图内校验，所有操作数均为本子图内已定义或已绑定输入的值。全部值类型有效，且所有成员恰好构成一个循环 SCC。
 - **开关与默认**　随规范化 pass 自动执行。
 - **例子**　`x:u1` 为输入，`u:u1=bitXor(x,v)`，`v:u1=bitNot(u)`，`y:u1=assign(u)` 为输出。收缩后外图为 `u=fixedPoint(x){bodyGraph=B}`、`y=assign(u)`。私有 `B` 内 `u'=bitXor(in0,v')`、`v'=bitNot(u')`，一位输出 `out0` 绑定 `u'`，一位输入 `in0` 对应外部 `x`。
 - **代码位置**　`lib/transform/grhsim-stage1/normalize.cpp` 的 `cyclicComponents`、`externalValue`、`collectBoundary`、`fillBody`、`prepareContraction`、`normalizeGraph`、`ValueSources::copy`、`ValueSources::erase`、`ValueSources::publish`、`verifyFixedPoint`。`lib/transform/grhsim-stage1/passes.cpp` 的 `StageOperation::verify` 对接操作定义校验，`lib/transform/grhsim-stage1/verify.cpp` 的 `verifyGraph` 调用并检查所有者，端口枚举用 `lib/transform/grhsim-stage1/eliminate.cpp` 的 `externalPortValues`。
@@ -324,19 +403,26 @@
 ### S-21 删除不可达运算和值
 
 - **匹配与结果**　以除 Pure／ReadState 外的运算和已声明运算为运算根，以端口、已声明值和可解析外部实例端口为值根。保留活值的定义、活运算的全部操作数和结果。删除其余运算及值，并清理已删值的 `f54.value-sources` 和 `f54.value-activities` 记录。
-- **条件**　启用 `-require-model-decrease` 时，须有待删除运算，且整批删除后 `C_op` 严格下降。`C_op = Σ(activity × 1.0)`，每个运算活动率必须有限且在 `[0,1]`，依次取运算注记、图默认率、`1.0`。运行顺序为先删除、再折常量，有折叠后再次删除。
+- **条件**　图须已导入，并选中为 pass 的目标图。运行顺序为先删除、再折常量，发生折叠后再次删除。
+  - 默认可单独删除失去定义和使用的未保留值，即使本批没有待删运算。
+  - 启用 `-require-model-decrease` 时，两次删除均须有待删运算，且整批删除后 `C_op` 严格下降。`C_op = Σ(activity × 1.0)`，模型求值要求运算活动率为 `[0,1]` 内的有限值，依次取运算注记、图默认率、`1.0`。
+  - 删除沿依赖回溯。若删除后仍有外图环，后续折叠会报错。
 - **开关与默认**　直接 pass 的 `-require-model-decrease` 默认关。F54 Python 的 `optimization_loop` 每次调用 `eliminate` 都显式打开，Make 沿用该驱动，无对应变量。
-- **例子**　`dead = xor(a:u8, b:u8)` 仅定义未声明的无使用临时值 `dead`，可见输出 `out = add(a:u8, c:u8)`。改写删除 `xor` 及 `dead`，保留端口 `a`、`b`、`c` 和 `out = add(a,c)`。`xor` 率为 `1.0` 时启用门槛也会删除，率为 `0.0` 且它是唯一死运算时启用门槛则保留。
+- **例子**　`dead = bitXor(a:u8,b:u8)` 仅定义未声明且无使用的临时值 `dead`，输出为 `out = add(a,c:u8)`。删去 `bitXor` 和 `dead`，保留端口 `a`、`b`、`c` 及 `out = add(a,c)`。启用模型门槛时，若 `bitXor` 是唯一死运算，其活动率为 `1.0` 可删除，为 `0.0` 则保留。
 - **代码位置**　`lib/transform/grhsim-stage1/passes.cpp` 的 `makeStage1Pass`、`StagePass::run`，`lib/transform/grhsim-stage1/eliminate.cpp` 的 `eliminateGraph`、`eliminateDeadCode`、`externalPortValues`、`pruneValueMetadata`，`lib/transform/grhsim-stage1/activity-model.cpp` 的 `evaluateModel`、`activity`、`graphActivity`。
 - **归属与状态**　化简，已实现。删除不会新增或复制运算，根和依赖静态决定，与分区无关。可选旧模型门槛用活动率判定是否严格减少代理成本，零率删除的代理成本持平，规则没有增量结构取舍。
 
 ### S-22 折叠全常量的纯运算
 
-- **匹配与结果**　按拓扑层求值。把全常量操作数的单结果纯运算原地替换为 `constant`，保留结果 ID、逻辑类型、来源和活动率。已知位写十六进制，含未知位写二进制，两态结果将 X/Z 展平为零。后续死代码消除回收多余的输入常量。
-- **条件**　外图须无环，运算须有至少一个操作数。排除已声明运算、`fixedPoint`、`sliceStatic`、`sliceDynamic`、`caseEq/Ne`、`wildcardEq/Ne`。输入与结果为无形状 Logic，位宽 ≤4096 位，字面值排除空串和以 `"` 或 `$` 开头的文本。至少一个操作数恰有一次使用且值未受保护（见 S-23）、定义未声明、定义的活动率 >0。算术和二元位运算的结果宽度至多为较宽操作数的位宽，`bitNot` 和移位的结果宽度至多为首操作数的位宽，`mux` 两臂位宽与结果相同。
+- **匹配与结果**　按拓扑层求值。把全常量操作数的单结果纯运算原地替换为 `constant`，保留结果 ID、逻辑类型和 `f54.source`、`f54.activity`、FIRRTL 来源属性。按结果宽度和符号性写 `constValue`，全已知值用十六进制，含未知位的值用二进制，两态结果先将 X/Z 展平为零。后续死代码消除回收多余的输入常量。
+- **条件**　已导入的外图须在初次删除后无环。常量定义先登记字面值，待折叠运算另须满足以下条件。
+  - 运算符号未声明，恰有一个结果，至少有一个操作数，效果为 Pure。排除 `fixedPoint`、`sliceStatic`、`sliceDynamic`、`caseEq/Ne`、`wildcardEq/Ne`。结果可为受保护值，其 ID 保留。
+  - 输入与结果均为无形状 Logic，宽度至多 4096 位。每个输入须有可解析的常量字面值或由前序折叠得到。字面值排除空串和以 `"` 或 `$` 开头的文本，数值解析异常会使 pass 报错。
+  - 至少一个操作数恰有一次使用，值未受 S-23 所列保护，有定义且定义符号未声明、活动率 `> 0`。
+  - 算术和二元位运算的结果宽度至多为较宽操作数的位宽，`bitNot` 和移位结果宽度至多为首操作数的位宽，`mux` 两臂位宽与结果相同。`replicate` 还须有正整数 `rep`。求值器须返回结果。
 - **覆盖运算**　`add/sub/mul/div/mod`，`eq/ne/lt/le/gt/ge`，`bitAnd/Or/Xor/Xnor/Not`，`logicAnd/Or/Not`，`reduceAnd/Or/Xor/Nand/Nor/Xnor`，`shl/lShr/aShr`，`assign`、`concat`、`replicate`、`mux`。共享求值器的系统函数分支仅接受 `grh.systemFunction` 的 `clog2`，导入后是 `grhsim.systemFunction`。`arrayCreate` 的结果和 `sliceArray` 的基值有形状，在此受无形状条件约束。
 - **开关与默认**　执行 `eliminate` 即启用。F54 Python 固定在优化循环调用，Make 沿用其默认。`-require-model-decrease` 作用于 S-21 的两次死代码删除。
-- **例子**　两个未保护临时常量 `x = constant(8'h03)`、`y = constant(8'h04)` 只被 `out:u8 = add(x,y)` 使用。先得到 `out:u8 = constant(8'h07)`，再删除 `x`、`y` 的定义和值。
+- **例子**　活动率均为 `1.0` 的两个未保护临时常量 `x:u8 = constant(8'h3)`、`y:u8 = constant(8'h4)` 各只被 `out:u8 = add(x,y)` 使用一次。先得到 `out:u8 = constant(8'h7)`，再删除 `x`、`y` 的定义和值。
 - **代码位置**　`lib/transform/grhsim-stage1/eliminate.cpp` 的 `eliminateGraph`、`foldConstants`、`topologicalLevels`、`literal`、`protectedValues`，`lib/transform/const_fold.cpp` 的 `detail::evaluateLogicOperation`、`foldOperation`、`isFoldable`。
 - **归属与状态**　化简，已实现。常量代替纯计算，没有新增或复制运算，计算含义与分区和负载画像无关。正活动率条件要求至少一个可删除的操作数带来严格的旧模型收益。
 
@@ -345,9 +431,12 @@
 ### S-23 共享完全等价的单结果运算
 
 - **匹配与结果**　同一拓扑层内按运算种类、按序排列的代表操作数、完整结果类型和语义属性判等。以当前已登记的等价代表中结果 ID 索引最小者替换可删结果，重连后移除重复定义、结果和该值的图级注记。`f54.source`、`f54.activity` 和 FIRRTL 来源属性不参加等价比较。
-- **条件**　外图须无环。运算仅有一个结果，类型注册允许 CSE、效果为纯计算或状态读，且运算符号未声明，排除 `fixedPoint`。被替换结果须未受保护且运算活动率 >0。输入、输出、双向端口、已声明值、可解析外部实例端口值及 `edgeDetect` 或 `fixedPoint` 的操作数受保护；满足候选条件的受保护结果或零活动率结果也可充当代表。
+- **条件**　已导入的外图须无环。
+  - 运算恰有一个结果，注册定义允许 CSE，效果为 Pure 或 ReadState，运算符号未声明，并且种类不是 `fixedPoint`。
+  - 被替换结果须未受保护，定义运算活动率 `> 0`，且本层已登记完全等价的代表。候选条件成立时，受保护结果或零活动率结果均可登记为代表。
+  - 输入、输出、双向端口、已声明值、可解析外部实例端口值，以及用作 `edgeDetect` 或 `fixedPoint` 操作数的值均受保护。
 - **开关与默认**　执行 `share` 即启用。F54 Python 固定在优化循环调用，Make 沿用其默认。
-- **例子**　两条 `x:u8 = add(a:u8,b:u8)`、`y:u8 = add(a,b)` 中，`x`、`y` 都是临时值，`x` 的定义先进入当前层的代表表，`y` 的定义活动率为 `1.0`。`out:u8 = xor(x,y)` 变为 `out = xor(x,x)`，删除 `y` 和第二条 `add`。
+- **例子**　两条 `x:u8 = add(a:u8,b:u8)`、`y:u8 = add(a,b)` 中，`x`、`y` 都是临时值，`x` 的定义先进入当前层的代表表，`y` 的定义活动率为 `1.0`。`out:u8 = bitXor(x,y)` 变为 `out = bitXor(x,x)`，删除 `y` 和第二条 `add`。
 - **代码位置**　`lib/transform/grhsim-stage1/eliminate.cpp` 的 `shareGraph`、`topologicalLevels`、`cseCandidate`、`expressionHash`、`equivalent`、`canonical`、`semanticAttribute`、`protectedValues`、`commitAliases`、`pruneValueMetadata`，`lib/core/op_definition.cpp` 的 `canCseOperation`，`lib/core/wolvrix.cpp` 的 `Graph::replaceAllUses`。
 - **归属与状态**　化简，已实现。删除重复项且不复制运算，使用静态等价判据，没有分区或扇出取舍，活动率只用于拒绝零成本删除。现有实现以拓扑层为代表表边界。
 
@@ -367,45 +456,51 @@
 ### S-25 删除确定的多路选择
 
 - **匹配与结果**　`mux(cond,yes,no)` 两臂的代表值相同时转接到该值。选择端的代表值为已知常量时，按 OR 归约是否为真转接到对应臂。
-- **条件**　S-24 的通用转接条件。常量路径要求 `literal` 找到有数值字面量的标量 Logic 常量定义，位宽至多 4096。按值的位宽和符号调整字面量，二态值将 X/Z 投影为零，随后须无未知位。
+- **条件**　S-24 的通用转接条件。先检查两臂的代表值，命中后只对该候选做完整类型检查。两臂代表值不同时，选择端的代表值须由 `constant` 直接定义，类型为标量 Logic、位宽至多 4096 位。`literal` 排除空串和以 `"` 或 `$` 开头的文本。按声明位宽与符号调整后，二态值将 X/Z 投影为零，随后须无未知位。
 - **开关与默认**　见本节入口约定。
-- **例子**　`a:u8`、`b:u8` 为输入。临时 `tmp:u8 = mux(1'b0,a,b)` 的消费者 `out:u8 = xor(tmp,a)` 改成 `out = xor(b,a)` 并删除 `tmp`。若 `tmp = mux(c:u1,a,a)`，则改为 `out = xor(a,a)`。
+- **例子**　`a:u8`、`b:u8` 为输入，`c0:u1 = constant(1'b0)`。临时 `tmp:u8 = mux(c0,a,b)` 的消费者 `out:u8 = bitXor(tmp,a)` 改成 `out = bitXor(b,a)` 并删除 `tmp`。若 `tmp = mux(c:u1,a,a)`，则改为 `out = bitXor(a,a)`。
 - **代码位置**　`lib/transform/grhsim-stage1/eliminate.cpp` 的 `cheaperOperand`、`literal` 及 S-24 的转接路径。
 - **归属与状态**　化简，已实现。静态唯一的结果替代 mux，正活动率门槛约束旧模型中的零成本删除。
 
 ### S-26 消除等宽静态切片或对齐到拼接整字段的切片
 
 - **匹配与结果**　从零起点取源值全宽时转接到源值的代表值。若该代表值由 `concat` 定义，从最低位对应的末操作数往前找，对齐到单一字段完整宽度时返回该字段的代表值。
-- **条件**　S-24 的通用转接条件。全宽形式要求 `sliceStart = 0` 且源和结果等宽。整字段形式要求 `sliceStart >= 0`，字段起点等于 `sliceStart`，字段宽度等于结果宽度。这一路径使用起点和结果宽度，S-46 的构造提取另校验 `sliceEnd`。
+- **条件**　S-24 的通用转接条件。两种形式均可处理四态值。进入切片转接分支后，`sliceStart` 缺失或类型不是整数时会报错。
+  - 全宽形式优先。`sliceStart = 0` 且源代表值和结果等宽时直接选源，交给通用的完整类型检查。
+  - 整字段形式要求源代表值由 `concat` 定义，`sliceStart >= 0`，字段起点等于 `sliceStart`，字段宽度等于结果宽度。扫描越过起点即停止。
+  - 两种形式均以 `sliceStart` 和结果宽度判断。S-46 的构造提取另外校验 `sliceEnd`，且在本规则前运行。
 - **开关与默认**　见本节入口约定。
-- **例子**　临时 `y:u8 = sliceStatic(x:u8,start=0,end=7)` 转接为 `x`。`p:u16 = concat(hi:u8,lo:u8)` 时，临时 `y:u8 = sliceStatic(p,start=8,end=15)` 转接为 `hi`，其消费者 `out = xor(y,lo)` 改用 `xor(hi,lo)`。
+- **例子**　临时 `y:u8 = sliceStatic(x:u8,start=0,end=7)` 转接为 `x`。另设 `hi`、`lo`、`y` 均为八位无符号四态 Logic，`p` 为十六位无符号四态 Logic。`p = concat(hi,lo)` 后，临时 `y = sliceStatic(p,start=8,end=15)` 转接为 `hi`，其消费者 `out = bitXor(y,lo)` 改用 `bitXor(hi,lo)`。
 - **代码位置**　`lib/transform/grhsim-stage1/eliminate.cpp` 的 `cheaperOperand` 及 S-24 的转接路径。
 - **归属与状态**　化简，已实现。静态对齐的切片可直接转接，正活动率门槛约束旧模型中的零成本删除。
 
 ### S-27 消除单个位归约和幂等二元运算
 
 - **匹配与结果**　`reduceAnd/Or/Xor` 的单个位操作数直接成为结果。`bitAnd/Or(x,x)` 以及单个位 `logicAnd/Or(x,x)` 都转接到 `x`，二元形式比较操作数的代表值。
-- **条件**　S-24 的通用转接条件。结果及原操作数为二态标量 Logic，归约的原操作数宽度为 1。
+- **条件**　S-24 的通用转接条件。结果及原操作数均为二态标量 Logic。归约恰有一个操作数，原操作数宽度为 1。幂等分支恰有两个操作数，`logicAnd/Or` 的共同代表值宽度为 1。
 - **开关与默认**　见本节入口约定。
-- **例子**　`t:u8 = bitAnd(a:u8,a)` 且 `out:u8 = xor(t,b:u8)`，改写后 `out = xor(a,b)`。临时 `v:u1 = reduceXor(c:u1)` 转接到 `c`。
+- **例子**　临时 `t:u8 = bitAnd(a:u8,a)` 且 `out:u8 = bitXor(t,b:u8)`，改写后 `out = bitXor(a,b)`。临时 `v:u1 = reduceXor(c:u1)` 转接到 `c`。
 - **代码位置**　`lib/transform/grhsim-stage1/eliminate.cpp` 的 `cheaperOperand` 及 S-24 的转接路径。
 - **归属与状态**　化简，已实现。静态恒等式删运算，正活动率门槛约束旧模型中的零成本删除。
 
 ### S-28 消去二元运算的单位元
 
 - **匹配与结果**　`bitOr/bitXor/add(x,0)`、`mul(x,1)`、`bitAnd(x,全一)`，以及单个位 `x` 的 `logicOr(x,0)`、`logicAnd(x,已知非零值)` 均可转接到 `x`，也可交换两端。`sub/shl/lShr/aShr(x,0)` 仅接受右侧为零。
-- **条件**　S-24 的通用转接条件。结果和原操作数为二态标量 Logic。`bitAnd` 的全一常量位宽至少等于 `x` 的位宽。以 `literal` 解析代表值，位宽至多 4096，X/Z 投影为零后判位模式，`one` 以 `uint64_t` 转换结果判断是否为 1。先尝试右操作数为常量，若已找到候选则由外层检查候选的完整类型。
+- **条件**　S-24 的通用转接条件。结果和两个原操作数均为二态标量 Logic。
+  - 用 `literal` 解析常量操作数的代表值，位宽至多 4096 位。X/Z 投影为零后再判位模式。`one` 要求转换为 `uint64_t` 后等于 1。
+  - `bitAnd` 的全一常量位宽至少等于 `x` 的位宽。逻辑运算的另一端代表值须为一位。
+  - S-27 的幂等分支优先。随后先以右操作数为常量试单位元和 S-29 的吸收元，没找到候选才交换两端再试。已有候选由外层做完整类型检查，类型不合即放弃这条运算。
 - **开关与默认**　见本节入口约定。
-- **例子**　`t:u8 = shl(x:u8,8'h00)`、`u:u8 = bitAnd(t,8'hff)`、`v:u8 = mul(8'h01,u)` 均为临时定义，消费者 `out = xor(v,y:u8)` 改为 `out = xor(x,y)`。
+- **例子**　`t:u8 = shl(x:u8,8'h00)`、`u:u8 = bitAnd(t,8'hff)`、`v:u8 = mul(8'h01,u)` 均为临时定义，三个字面量各由 `constant` 定义。消费者 `out = bitXor(v,y:u8)` 改为 `out = bitXor(x,y)`。
 - **代码位置**　`lib/transform/grhsim-stage1/eliminate.cpp` 的 `cheaperOperand`、`literal`、`zero`、`one`、`allOnes` 及 S-24 的转接路径。
 - **归属与状态**　化简，已实现。静态恒等式删运算，正活动率门槛约束旧模型中的零成本删除。
 
 ### S-29 以已有吸收常量替代二元运算
 
 - **匹配与结果**　`mul(x,0)`、`bitAnd(x,0)` 和 `bitOr(x,全一)` 转接到相应常量值，允许常量在任一端。
-- **条件**　S-24 的通用转接条件。结果和原操作数为二态标量 Logic，`literal` 的位宽上限为 4096，`zero`、`allOnes` 检查 X/Z 投影为零后的位模式。先试右常量，`bitOr` 在选候选时即检查常量与结果的完整类型。对 `bitAnd`，同一端的全一单位元分支先于零吸收元分支。
+- **条件**　沿用 S-28 的二态、标量、操作数个数、常量解析及候选顺序。`zero`、`allOnes` 检查 X/Z 投影为零后的位模式。`bitOr` 在选候选时即检查常量与结果的完整类型。`mul`、`bitAnd` 的零吸收元由外层检查常量与结果的完整类型，同一端先试单位元。
 - **开关与默认**　见本节入口约定。
-- **例子**　`z:u8 = constant(8'h00)`，临时 `t:u8 = mul(a:u8,z)`，`out = xor(t,b:u8)`。改写为 `out = xor(z,b)`，删除 `t` 及 `mul`。
+- **例子**　`z:u8 = constant(8'h00)`，临时 `t:u8 = mul(a:u8,z)`，`out = bitXor(t,b:u8)`。改写为 `out = bitXor(z,b)`，删除 `t` 及 `mul`。
 - **代码位置**　`lib/transform/grhsim-stage1/eliminate.cpp` 的 `cheaperOperand`、`literal`、`zero`、`allOnes` 及 S-24 的转接路径。
 - **归属与状态**　化简，已实现。用已有常量删运算，正活动率门槛约束旧模型中的零成本删除。
 
@@ -421,7 +516,10 @@
 ### S-46 从拼接的单一字段提取位段
 
 - **匹配与结果**　两态 `sliceStatic(concat(...),start,end)` 的范围落在一个字段内时，改为从该字段相对偏移切片。取整字段时，结果未保护且完整类型一致则直接转接，否则原地改为 `assign` 留原结果。沿等宽、同逻辑域的 Logic `assign` 链查找拼接，链上可改变符号或 shape。
-- **条件**　拼接非空，结果和各字段为二态 Logic，各字段位宽为正，其和等于拼接宽度。最低位从拼接末操作数计。切片结果为二态 Logic，运算符号未声明，`0 <= start <= base.width - result.width` 且 `end = start + result.width - 1`。字段的定义不能是该切片。计划须缩窄相对底层构造的取值宽度或改用不同于原基值的字段。
+- **条件**
+  - 拼接非空，结果和各字段为二态 Logic，各字段位宽为正，其和等于拼接宽度。最低位从拼接末操作数计，切片须完整落在一个字段内。
+  - 切片结果为二态 Logic，切片运算符号未声明。`0 <= sliceStart <= base.width - result.width`，`sliceEnd = sliceStart + result.width - 1`。
+  - 字段的定义不能是该切片。须缩窄相对底层构造的取值宽度，或改用不同于原基值的字段。
 - **开关与默认**　见本节入口约定。
 - **例子**　`p:u16 = concat(h:u8,l:u8)`，`out:u4 = sliceStatic(p,start=10,end=13)`，改为 `out = sliceStatic(h,start=2,end=5)`，仅供此处的未保护 `p` 可按 S-48 回收。
 - **代码位置**　`lib/transform/grhsim-stage1/eliminate.cpp` 的 `cheapenGraph`、`rewriteAssemblies`、`assemblyLayouts`、`bitsView`、`throughViews`、`extractionOffset`、`fieldSlice`、`protectedValues`、`setExtraction`、`setCopy`、`commitAliases`。
@@ -438,27 +536,30 @@
 
 ### P-127 将窄切片下推到多路选择的分支
 
-- **动作**　`sliceStatic(mux(c,a,b),lo,hi)` 在原结果位置改为窄 `mux`，各臂取相同范围的位段。可沿等宽视图找到构造中含整段的字段，按相对偏移取值。删除旧宽 mux，符合独占条件的旧臂定义一并删除。
+- **动作**　`sliceStatic(mux(c,a,b),lo,hi)` 在原结果位置改为窄 `mux`，各臂取相同范围的位段。可沿等宽视图找到构造中含整段的字段，按相对偏移取值。删除旧宽 mux，符合独占条件的旧臂定义一并删除。启用详细 FIRRTL 来源时，将被删定义的来源合并到改写后的运算，新切片也继承该来源。
 - **依据**　每个非直接复用的臂新增一个切片，活动率取原切片的值。`新增切片数 × 原切片活动率 <= 原 mux 活动率 + 可删臂定义活动率之和`。直接复用要求字段偏移为 0 且完整类型等于结果。可删臂未保护、定义未声明、仅由旧 mux 使用，且新两臂和条件都无需它。同一旧值只记一次。
-- **约束与条件**　未声明的静态切片直接取二态宽 mux，范围满足 S-46 的静态偏移检查且结果严格小于源宽。mux 值未保护、定义未声明且仅供该切片。提交时重查 mux 和独占关系。两臂为等于 mux 结果宽度的二态标量 Logic，源与结果无 shape。分图后需保持 F54 P1/P2 的可见性和激活。
-- **开关与默认**　见本节入口约定。
+- **约束与条件**
+  - 未声明的静态切片直接取二态宽 mux，范围满足 S-46 的静态偏移检查且结果严格小于源宽。mux 值未保护、定义未声明且仅供该切片。提交时重查 mux 和独占关系。
+  - 两臂为等于 mux 结果宽度的二态标量 Logic，源与切片结果无 shape。若臂内字段的代表值已被前序改写删除，回退到从原臂切片，再计算新增和可删除的代价。
+  - 分图后需保持 F54 P1/P2 的可见性和激活。
+- **开关与默认**　见本节入口约定。详细来源随 `F54_PROVENANCE` 传播，默认见 S-13。
 - **例子**　`a:u16`、`b:u16`、`c:u1` 为输入，临时 `m:u16 = mux(c,a,b)` 仅供 `out:u8 = sliceStatic(m,start=0,end=7)`。两者活动率分别为 `1` 和 `0.5` 时，改为 `loA:u8 = sliceStatic(a,0,7)`、`loB:u8 = sliceStatic(b,0,7)`、`out = mux(c,loA,loB)`，运算从 2 条增为 3 条。统一活动率 `1` 时，此例不通过。
 - **代码位置**　`lib/transform/grhsim-stage1/eliminate.cpp` 的 `cheapenGraph`、`rewriteAssemblies`、`extractionOffset`、`exclusivelyUsed`、`protectedValues`、`assemblyLayouts`、`throughViews`、`fieldSlice`、`canonical`、`setExtraction`。
 - **归属与状态**　分图，待迁移至分图。可能复制切片并增加运算数，取舍依赖活动率，现行规则直接在外图上作决定。
 
 ### P-128 将拼接或数组比较拆成逐字段比较
 
-- **动作**　同类 `concat` 或 `arrayCreate` 的整体 `eq/ne/caseEq/caseNe/wildcardEq/wildcardNe` 拆为同类逐字段比较，跳过代表值相同的字段对。等类用 `bitAnd` 串联，不等类用 `bitOr`。剩 0 对时用常量 `1'h1` 或 `1'h0`，剩 1 对时直接比较该对。保留原结果并删除两侧构造。
+- **动作**　同类 `concat` 或 `arrayCreate` 的整体 `eq/ne/caseEq/caseNe/wildcardEq/wildcardNe` 拆为同类逐字段比较，跳过代表值相同的字段对。等类用 `bitAnd` 串联，不等类用 `bitOr`。剩 0 对时用常量 `1'h1` 或 `1'h0`，剩 1 对时直接比较该对。保留原结果并删除两侧构造。启用详细 FIRRTL 来源时，两侧构造的来源合并到改写后的运算，新比较和连接运算也继承该来源。
 - **依据**　剩 `k` 对时，新增运算数为 `max(0, 2k-2)`，原比较的操作槽保留。新增运算沿用原比较活动率。`新增数 × 原比较活动率 <= 两个构造活动率之和`。
 - **约束与条件**　原比较未声明，结果宽 1 位、二态。两侧值不同、完整类型相同，均未保护，定义未声明且专供该比较。初筛可沿等宽视图找构造，提交时直接查当前两操作数的布局，要求构造同种、字段数相同且至少 2。对应字段的代表值仍存活、完整类型一致且无 shape。分图后需保持 F54 P1/P2 的可见性和激活。
-- **开关与默认**　见本节入口约定。
+- **开关与默认**　见本节入口约定。详细来源随 `F54_PROVENANCE` 传播，默认见 S-13。
 - **例子**　`L:u16 = concat(aHi:u8,aLo:u8)`、`R:u16 = concat(bHi:u8,bLo:u8)` 为临时值，只供 `out:u1 = eq(L,R)`。活动率均为 `1` 时，改为 `eLo:u1 = eq(aLo,bLo)`、`eHi:u1 = eq(aHi,bHi)`、`out = bitAnd(eLo,eHi)`，删除 `L`、`R`。若改用两侧各 3 个不同的同型字段，比较率为 `0.5`、构造率为 `1`，则 3 条运算可改成 5 条。
 - **代码位置**　`lib/transform/grhsim-stage1/eliminate.cpp` 的 `cheapenGraph`、`rewriteAssemblies`、`assemblyLayouts`、`throughViews`、`exclusivelyUsed`、`protectedValues`、`canonical`。
 - **归属与状态**　分图，待迁移至分图。整体与逐字段之间有结构取舍，可能增加运算，现由活动率决定。
 
 ### S-48 回收提取改写产生的死构造
 
-- **匹配与结果**　以 S-46、S-47 改写前的基值和各下标的定义为待查项。递归删除失去使用的构造、位级赋值视图和常量及其结果，每删一个定义继续查它的操作数。
+- **匹配与结果**　以 S-46、S-47 改写前的基值和各下标的定义为待查项。递归删除失去使用的构造、位级赋值视图和常量及其结果，每删一个定义继续查它的操作数。若图中有 `f54.value-sources` 或 `f54.value-activities`，按被删值的显示名清理对应记录。
 - **条件**　值在保护快照中未受保护，当前定义与待查项一致，值仍存在且无使用，定义符号未声明。仅接受 `concat`、`arrayCreate`、`constant` 或输入与结果均为 Logic 且位宽和逻辑域相同的 `assign`。
 - **开关与默认**　见本节入口约定。
 - **例子**　`A:logic<16,[2]> = arrayCreate(a:u8,b:u8)`、`i:u1 = constant(1'b0)` 为临时值，仅供未受保护的 `t:u8 = sliceArray(A,i)`。转接到 `a` 后删除 `A` 的构造和 `i` 的常量定义。
@@ -478,7 +579,10 @@
 ### S-49 标注数组读的静态下标
 
 - **匹配与结果**　对 `sliceArray(base,index...)` 或 `registerReadArrayPort(index...,regSymbol=state)`，在 `f54ReadConstantIndices` 记录每个获证界内的静态下标，未知记 `-1`。同时以 `f54ReadInBounds` 记录每轴是否获证界内，成立为 `1`。两个列表长度等于下标数，所有轴均无证明时清除两属性。
-- **条件**　索引为正位宽的二态标量 Logic，轴长为正。轴长取基值或声明状态 shape。共享常量解析检查至多 16 个定义，即至多 15 层等宽 Logic `assign` 加常量，按下标的符号解释位模式，拒绝 X/Z 和有符号负值，超过 64 个有效位时报 `uint64_t` 最大值，严格小于界才接受。直接状态读取有符号下标时，轴界取轴长与符号位界的较小值，见 S-50。常量解析未成功时可由 S-50 的位事实证明常量。
+- **条件**
+  - 索引为正位宽的二态标量 Logic，轴长为正，取基值或状态声明的 shape。普通 `sliceArray` 的界为轴长，直接状态读的有符号索引按 S-50 收紧。
+  - 共享解析检查至多 16 个定义，即至多 15 层单输入等宽 Logic `assign` 加常量。按常量生产值的符号调整位宽，再按最终下标的符号解释位模式。该解析拒绝 X/Z 和有符号负值，超过 64 个有效位时返回 `uint64_t` 最大值。所得数值须严格小于界。
+  - 共享解析没有返回数值时，S-50 的位事实仍可证明静态下标。该路径可把二态常量的 X/Z 投影为零，也可用无符号位模式认定普通 `sliceArray` 的有符号索引。
 - **开关与默认**　见本节入口约定。
 - **例子**　`A:logic<32,[2,2]>`，`i:u1 = constant(1'b1)`，`j:u3` 输入，`out:u8 = sliceArray(A,i,j)` 添加 `f54ReadConstantIndices=[1,-1]` 与 `f54ReadInBounds=[1,0]`。第一轴构成 2 个元素的固定偏移。
 - **代码位置**　`lib/transform/grhsim-stage1/eliminate.cpp` 的 `cheapenGraph`、`annotateReadAccesses`、`readIndex`、`readAxes`、`verifyReadAccess`，`lib/transform/constant_index.hpp` 的 `boundedConstantIndex`、`constantIndexImpl`。验证入口及消费位置同 S-50。
@@ -487,8 +591,11 @@
 ### S-50 标注数组读的动态下标范围
 
 - **匹配与结果**　用 S-49 的两属性记录界内证明。若只证明动态轴界内，记 `f54ReadConstantIndices` 该轴为 `-1`、`f54ReadInBounds` 为 `1`。位分析中可置位与已知置位掩码相同则记录常量。
-- **条件**　与 S-49 共用轴和索引条件，先试共享常量解析，解析成功的值由比较直接裁定。其余只分析宽度 ≤64 的索引。无符号类型的最大位模式严格小于界时直接证明。其余按 `possibleOnes`、`knownOnes` 分析，初始深度 16，共享预算 128 次合格的值访问，无法分析时回退到该宽度的未知事实。掩码上界严格小于轴界才获证。直接状态读的有符号下标在宽度 ≤64 时将界收紧为 `min(轴长, 2^(width-1))`，普通数组切片按位模式判断。
-- **位事实**　处理 `constant/assign/concat/sliceStatic/bitNot/bitAnd/bitOr/bitXor/bitXnor/mux`。扩宽 `assign` 若改变符号性则回退，拼接宽度须精确匹配，静态切片要求源宽至多 64 且偏移在 `[0,63]`。逐位非结果不能宽于输入，二元逐位结果不能宽于最宽操作数，两端均有符号时才符号扩展。mux 两臂须与结果等宽。
+- **条件**
+  - 与 S-49 共用轴和索引条件。直接状态读的有符号下标在宽度 `<= 64` 时将界收紧为 `min(轴长, 2^(width-1))`，普通数组切片的界为轴长。
+  - 共享常量解析先行。一旦返回数值就用严格小于界的比较直接裁定。没有数值时，仅继续分析宽度 `<= 64` 的索引。无符号类型的最大位模式严格小于界时，直接给出动态界内证明。
+  - 其余用 `possibleOnes`、`knownOnes` 分析，初始深度 16，每次递归减 1，共享预算 128 次合格的值访问。无法分析时以该宽度内任意位可为 1、无位已知为 1 作为回退。可置位掩码严格小于界才获证。
+- **位事实**　处理 `constant/assign/concat/sliceStatic/bitNot/bitAnd/bitOr/bitXor/bitXnor/mux`。常量取投影后的位模式。扩宽 `assign` 若改变符号性则回退，拼接宽度须精确匹配，静态切片要求源宽至多 64 位且偏移在 `[0,63]`。逐位非结果不能宽于输入，二元逐位结果不能宽于最宽操作数，两端均有符号时才符号扩展。mux 两臂须与结果等宽，可置位取并集、已知置位取交集。
 - **开关与默认**　见本节入口约定。
 - **例子**　`A:logic<32,[4]>`，`j:u8` 输入，`k:u8 = bitAnd(j,8'h03)`，`out:u8 = sliceArray(A,k)` 添加 `f54ReadConstantIndices=[-1]` 及 `f54ReadInBounds=[1]`。可置位掩码 `3` 严格小于轴长 `4`，发射可省去该轴界检查。
 - **代码位置**　`lib/transform/grhsim-stage1/eliminate.cpp` 的 `cheapenGraph`、`annotateReadAccesses`、`readAxes`、`readIndex`、`indexBits`、`scalarIndex`、`literal`、`indexMask`、`verifyReadAccess`，`lib/transform/grhsim-stage1/verify.cpp` 的 `verifyGraph`，`lib/transform/grhsim-stage3/shape.cpp` 的 `appendReadIndexes`、`readAddress`、`Lowering::pure`、`Lowering::projectedRead`。
@@ -499,7 +606,10 @@
 ### S-51 删除恒等标量写
 
 - **匹配与结果**　写数据是本状态的轮首值且前序写检查通过，或带掩码写的掩码可证明全零时，删除写口。
-- **条件**　操作符号未声明，限标量寄存器全写或掩码写，数据为无形状 Logic，目标声明的 `shape` 缺省或为空。按目标与 `writerOrder` 检查前序写，包括不同事件门。跳过已计划删除和使能可证明为零的前序写。写回轮首值要求没有其余前序写，或仅有一条且两个使能为单比特二态、由直接 `logicNot` 或 `bitNot` 互补。轮首值可穿过同域等宽的 Logic `assign`。全零证明使用直接定义的无形状 Logic 数字常量，解析上限为 4096 位（含），二态 X/Z 投影为零后判定。
+- **条件**
+  - 写口操作符号须未声明，种类为 `registerWritePort` 或 `registerWriteMaskPort`，数据为无形状 Logic，目标声明的 `shape` 缺省或为空。
+  - 轮首值是引用同一寄存器的 `registerReadPort`，可穿过连续的同域等宽 Logic `assign`。按目标和 `writerOrder` 检查所有前序写，涵盖不同事件门。跳过已计划删除和使能可证明全零的前序写。剩余前序写为零条，或恰有一条且两个使能均为无形状单比特二态 Logic，一侧由直接作用于另一侧的 `logicNot` 或 `bitNot` 定义。
+  - 可证明全零的写掩码单独足以删除写口。全零证明要求直接定义的无形状 Logic 数字常量，宽度 ≤ 4096 位。二态 X/Z 投影为零后判断，要求无未知位且所有位为零。
 - **开关与默认**　直接 pass 的 `-identity=1`。F54 Python 省略该参数，Make 无对应变量。
 - **例子**　设 `f` 为事件门，`en` 为写使能，`r=registerReadPort(regSymbol=q)` 为轮首读。首写 `registerWritePort(f,en,r; regSymbol=q,writerOrder=0)` 可删。另有 8 位数据 `d` 时，`registerWriteMaskPort(f,en,d,8'h00; regSymbol=q,writerOrder=1)` 也可删。
 - **代码位置**　`lib/transform/grhsim-stage1/eliminate.cpp` · `optimizeStateWrites`、`rewriteHolds`、`planHold`、`currentState`、`throughViews`、`bitsView`、`binaryBit`、`complementary`、`literal`、`zero`。
@@ -508,7 +618,10 @@
 ### S-52 利用已有写使能消去数据 mux
 
 - **匹配与结果**　写使能与数据 mux 的选择端为同一值时，写口直接取 mux 真臂，写使能保留。
-- **条件**　六种规范写口均可匹配，操作符号须未声明。选择端为无形状单比特二态 Logic，真臂与 mux 结果同型。改接后，mux 结果无用户，且操作和结果无声明符号、结果不接图端口或已记录的外部实例端口时，删除 mux 及结果。清理结果名对应的来源与活动率元数据。
+- **条件**
+  - 六种规范写口均可匹配，操作符号须未声明，且该写口未按 S-51 删除。写数据须由 `mux` 直接定义。
+  - 选择端为无形状单比特二态 Logic，真臂与 mux 结果的种类、位宽、符号性、域和形状均相同。
+  - 改接后，mux 结果无用户，且操作和结果无声明符号、结果不接图端口或已记录的外部实例端口时，删除 mux 及结果。被删结果有符号时，清理其值名对应的来源与活动率元数据。
 - **开关与默认**　直接 pass 的 `-self-hold=1`。F54 Python 省略该参数，Make 无对应变量。
 - **例子**　`registerWriteArrayMaskPort(f,en,i,mux(en,d,e),m; regSymbol=A,writerOrder=0)` → `registerWriteArrayMaskPort(f,en,i,d,m; regSymbol=A,writerOrder=0)`。`f` 是事件门，`en` 是二态使能，`i` 是一维索引，`d,e` 是同型元素数据，`m` 是逐位写掩码。
 - **代码位置**　`lib/transform/grhsim-stage1/eliminate.cpp` · `optimizeStateWrites`、`planHold`、`binaryBit`、`rewriteHolds`、`externalPortValues`、`removableMux`、`pruneValueMetadata`。写口分类与数据槽见 `lib/dialect/grhsim/ops.cpp` · `isWriter`、`writerDataOperandIndex`。
@@ -517,9 +630,12 @@
 ### S-53 把标量自保持 mux 改为显式条件写
 
 - **匹配与结果**　写数据 mux 的一臂为轮首状态时，将写数据改接更新臂。保持值在假臂用选择端，在真臂用 `logicNot`。旧使能可证明全一时直接接该条件，否则以 `bitAnd` 与旧使能相与。新运算继承 mux 的活动率。启用详细 FIRRTL 来源时合并写口与 mux 的来源。
-- **条件**　写口须满足 S-51 的标量、未声明符号及轮首值前序写检查，且未由 S-51 或 S-52 处理。写使能与选择端均为无形状单比特二态 Logic，更新臂与 mux 结果同型。保持值在假臂时，旧使能恒真或 mux 结果恰有一个用户且满足 S-52 的端口及符号删除条件。保持值在真臂时，两项均须成立。
+- **条件**
+  - 写口须满足 S-51 的标量、未声明符号及轮首值前序写检查，且未由 S-51 或 S-52 处理。保持臂按 S-51 的读口及 `assign` 链识别。
+  - 写数据须由 `mux` 直接定义。写使能与选择端均为无形状单比特二态 Logic，更新臂与 mux 结果的种类、位宽、符号性、域和形状均相同。
+  - 保持值在假臂时，旧使能可证明全一或 mux 结果恰有一个用户且满足 S-52 的端口及符号删除条件。保持值在真臂时，两项均须成立。全一证明用 S-51 的常量解析，要求无未知位且所有位为一。假臂分支先匹配。
 - **开关与默认**　直接 pass 的 `-self-hold=1`。F54 Python 省略该参数，Make 无对应变量。
-- **例子**　设 `f` 为事件门，`r` 为状态 `q` 的标量轮首读，`u` 为同型新值，`c,en` 为不同的二态一位值。首写 `registerWritePort(f,1,mux(c,u,r); q,0)` → `registerWritePort(f,c,u; q,0)`。原 mux 仅供本写口且可删时，真臂为 `r` 的版本改用 `logicNot(c)` 作使能，假臂为 `r` 且旧使能为 `en` 的版本改用 `bitAnd(en,c)`。
+- **例子**　设 `f` 为事件门，`r` 为状态 `q` 的标量轮首读，`u` 为同型新值，`c,en` 为两个不同的无形状二态一位图输入。首写 `registerWritePort(f,1'b1,mux(c,u,r); q,0)` → `registerWritePort(f,c,u; q,0)`，其中 `1'b1` 为二态常量。原 mux 仅供本写口且可删时，真臂为 `r` 的版本改用 `logicNot(c)` 作使能，假臂为 `r` 且旧使能为 `en` 的版本改用 `bitAnd(en,c)`。
 - **代码位置**　`lib/transform/grhsim-stage1/eliminate.cpp` · `optimizeStateWrites`、`rewriteHolds`、`planHold`、`binaryBit`、`currentState`、`literal`、`allOnes`、`addWriteExpression`、`externalPortValues`、`removableMux`。
 - **归属判定与状态**　化简，已实现（推断）。按 F55 §3.1 显式保留写条件。新增一位逻辑运算时要求原 mux 可删，图上改写成本由局部静态条件限定。
 
@@ -535,17 +651,25 @@
 ### P-130 合并具有不同使能的兼容写口
 
 - **动作**　S-54 的归并中，两个不同且均未证明恒零的使能可归并为并集。数据 ID 不同时，以后写使能作 mux 条件，后写数据为真臂、累计数据为假臂。保留该段已成功折入的最后写口及其掩码和写序，合并来源。新运算取当前后写之前一条写口的活动率。启用详细 FIRRTL 来源时记录这两条写的来源。
-- **依据与条件**　沿用 S-54 的段兼容性及轮数检查。先复用累计的恒真使能，直接互补时改查已有恒真值，先遍历尚存在的写口使能，再查图上的常量。仍无并集时，查已有 `bitOr` 或 `logicOr`，要求操作数为这两个使能、结果为无形状单比特二态。多个结果取最小 ID。找不到可复用并集时，数据相同可新建 OR，数据不同停止折入。每折入一条写口至多新建一个运算，这是旧 M1 的注释依据。仅在直接互补且实际选用查得的恒真值时计入互斥合并。
+- **依据与条件**
+  - 沿用 S-54 的段兼容性及轮数检查。使能 ID 须不同，累计使能和后写使能均未证明恒零，后写使能也未证明恒一。否则走 S-54 的特例或结束当前归并。
+  - 累计使能可证明恒一时复用该值。两使能直接互补时，改查已有的无形状单比特二态恒一值，先查排序后的写口使能（跳过 S-51 删除的位置），再按图序查 `constant` 的结果。首次查询的结果供本次归并复用。
+  - 尚无并集时，查已有 `bitOr` 或 `logicOr`，要求两个操作数为上述使能，次序任意，结果为无形状单比特二态 Logic。多个结果取最小值 ID。
+  - 无可复用并集时，数据 ID 相同可新建 `bitOr`，数据 ID 不同时结束当前归并并从拒绝的写口继续。每折入一条写口至多新建一个运算，这是旧 M1 的注释依据。仅在直接互补且实际选用查得的恒一值时计入互斥合并。
 - **约束**　遵循同状态后写优先级（F54 P3），保留轮首读语义及可观察轮次（F54 P4、P5）。匹配使用现有值 ID 和静态常量事实。
 - **开关与默认**　直接 pass 的 `-coalesce=1`。F54 Python 省略该参数，Make 无对应变量。F54 驱动另检查改写后旧 `C_op` 不增长。
-- **例子**　`registerWritePort(f,a,d; q,0)`、`registerWritePort(f,b,d; q,1)` → `registerWritePort(f,bitOr(a,b),d; q,1)`。`f` 是共同事件门，`a,b` 是不同的二态一位使能，均非已知常量且无可复用并集，`d` 是同一数据。若第二条改写入同型数据 `e` 且已有 `u=bitOr(a,b)`，轮数保护许可时得到 `registerWritePort(f,u,mux(b,e,d); q,1)`。
+- **例子**　`registerWritePort(f,a,d; q,0)`、`registerWritePort(f,b,d; q,1)` → `registerWritePort(f,bitOr(a,b),d; q,1)`。`f` 是共同事件门，`a,b` 是两个不同的无形状二态一位图输入，且无可复用并集，`d` 是同一数据。若第二条改写入不同 ID 的同型数据 `e` 且只有一个已有并集 `u=bitOr(a,b)`，图未触发归并的轮数保护时得到 `registerWritePort(f,u,mux(b,e,d); q,1)`。
 - **代码位置**　`lib/transform/grhsim-stage1/eliminate.cpp` · `optimizeStateWrites`、`coalesceWriters`、`compatibleMask`、`binaryBit`、`literal`、`zero`、`allOnes`、`existingEnableUnion`、`complementary`、`addWriteExpression`。保护入口同 S-54。
 - **归属判定与状态**　分图，待迁移至分图（推断）。新增 OR 或 mux 与删掉的写口处于不同执行条件，实际收益可随使能、事件活动率与分区而变。
 
 ### S-55 删除无人读取的状态
 
 - **匹配与结果**　寄存器或锁存器在图中没有读口且未受保护时，删除声明与全部写口。
-- **条件**　声明、写口或读口的操作符号已声明，或有读结果被 `fixedPoint` 直接使用时，保护该状态。显式 InitSpec 含 `random` 标记、`Random` 或 `Readmem` 时保留。启用轮数保护后还要求没有写口。触发保护的图特征包括非事件驱动调用、有副作用的系统函数，或图中有带结果的 DPI 调用且任一检测器的输入锥可追到 DPI 调用。非事件驱动且 `procKind=initial` 的系统任务在调用条件为已知非零时只保护归并（S-54、P-130）。
+- **条件**
+  - 写口改写完成后收集引用该状态的端口。存在任一读口时保留该状态。声明的操作符号或任一写口的操作符号已声明时也保留。S-56 和 S-57 还沿用 `protectedState` 对已声明读口操作及直接供给 `fixedPoint` 的读结果的保护。
+  - 显式 InitSpec 含带 `random` 标记的步骤、`Random` 或 `Readmem` 时保留。
+  - 触发删除规则的轮数保护时，只能删除没有剩余写口的状态。图中任一非事件驱动的 DPI 调用、任一非事件驱动且未证明无条件 `initial` 的系统任务，或任一效果非 `Pure` 的系统函数都会触发保护。图中存在带结果的 DPI 调用且任一 `edgeDetect` 的输入沿定义链可追到 DPI 调用时也触发。
+  - 非事件驱动、`procKind=initial` 且调用条件为已知非零的系统任务只保护归并（S-54、P-130）。调用条件使用 S-51 的常量解析，要求无未知位。
 - **开关与默认**　直接 pass 的 `-unread=1`。F54 Python 省略该参数，Make 无对应变量。
 - **例子**　`q` 为无读口、无声明符号保护的 8 位状态，初值 `8'h00`，仅有 `registerWritePort(f,en,d; q,0)`。`f` 是事件门，`en` 是使能，`d` 是 8 位数据。图未触发轮数保护时删除该写口及 `q`。
 - **代码位置**　`lib/transform/grhsim-stage1/state-declarations.cpp` · `collectStates`、`protectedState`、`optimizeStateDeclarations`、`eraseState`。初始化入口 `lib/dialect/grh/builders.cpp` · `explicitStateInitSpec`。保护入口 `lib/transform/grhsim-stage1/passes.cpp` · `optimizeState`、`roundProtection`、`isUnconditionalInitialTask`，恒真判断 `lib/transform/grhsim-stage1/eliminate.cpp` · `isAlwaysEnabled`。
@@ -554,7 +678,11 @@
 ### S-56 把保持初值的寄存器读改为常量
 
 - **匹配与结果**　每条写口均可证明保留初值时，将所有读口就地改成该初值的 `constant`，保留读结果身份并移除 `regSymbol`，删除声明及写口。
-- **条件**　未受 S-55 的符号或 `fixedPoint` 保护，且未按 S-55 删除。目标为无形状 Logic 寄存器，宽度至多 4096 位。已有读口均为无形状结果的 `registerReadPort`。有效 InitSpec 恰一项 `Constant`，标量未明示时默认为二态零或四态 X。允许无写口。每条写须为全写或掩码写，并满足已知零使能、数据与初值逐位精确相同、已知零掩码，或数据、初值和掩码均为已知值且覆盖位相同。写操作数的证明取直接定义的无形状 Logic 常量。字面量按类型解析，二态清除未知位。输出含 X/Z 时用二进制，其余用十六进制。
+- **条件**
+  - 未受 S-55 的符号或 `fixedPoint` 保护，且未按 S-55 删除。S-55 的轮数保护只约束删除无人读取的状态及写口归并。
+  - 目标为无形状 Logic 寄存器，宽度 ≤ 4096 位。各读口均为无形状结果的 `registerReadPort`，读口可以为空。有效 InitSpec 恰一项 `Constant`，标量未明示时默认为二态零或四态 X。
+  - 写口可为空。每条写须为 `registerWritePort` 或 `registerWriteMaskPort`。已知零使能或数据与初值精确相等（X 和 Z 分别比较）均足以通过。掩码写还可凭已知全零掩码通过，或在掩码、数据和初值均无未知位时证明掩码覆盖位相同。
+  - 写操作数证明取直接定义、有 `constValue` 的无形状 Logic 常量。字面量按类型解析，二态将 X/Z 投影为零。格式化初值含 X/Z 时用二进制，其余用十六进制。
 - **开关与默认**　直接 pass 的 `-invariant=1`。F54 Python 省略该参数，Make 无对应变量。
 - **例子**　`q` 初值 `8'hA5`，只有 `registerWriteMaskPort(f,en,8'h15,8'h0f; q,0)`。`f` 是事件门，`en` 是使能。掩码覆盖低四位，写前后均是 `4'h5`。原 `registerReadPort(; regSymbol=q)` → `constant(; constValue=8'hA5)`，删除声明与写口。
 - **代码位置**　`lib/transform/grhsim-stage1/state-declarations.cpp` · `collectStates`、`protectedState`、`literalBits`、`constantBits`、`preservesInitialValue`、`optimizeStateDeclarations`、`eraseState`。有效初值入口 `lib/dialect/grh/builders.cpp` · `stateInitSpec`。
@@ -563,7 +691,10 @@
 ### S-57 共享转移签名相同的标量寄存器
 
 - **匹配与结果**　逻辑类型、格式化初值及有序转移签名相同的寄存器共用图序中先保留的声明。重复状态的读口改指代表声明，删除重复声明及全部写口。
-- **条件**　同 S-56 的声明、初始化及读口条件，但至少一条写且未被选作初值不变状态。各状态按 `writerOrder` 排序后，逐条比较写口种类及完整操作数 ID 序列。写序数值只用于排序。哈希用于索引，命中后再作精确比较。
+- **条件**
+  - 沿用 S-56 的符号和 `fixedPoint` 保护、声明、初始化及读口条件。候选须未按 S-55 或 S-56 选中，且写口优化后至少有一条写。关闭 `-invariant` 时，能证明各写保留初值的状态也可参与共享。
+  - 各状态按 `writerOrder` 排序，写序数值只用于排序。写口数量须相同，并逐条比较写口种类及完整操作数 ID 序列（含事件门、使能、数据和适用时的索引、掩码等）。
+  - 哈希用于索引，命中后再精确比较完整逻辑类型、格式化初值及上述写口序列。只和图序更早且已保留的候选比较。
 - **开关与默认**　直接 pass 的 `-duplicate=1`。F54 Python 省略该参数，Make 无对应变量。
 - **例子**　无声明符号保护的两个 8 位寄存器 `q0,q1` 均初始化为 `8'h00`，各有一条写 `registerWritePort(f,e,d; q0,0)`、`registerWritePort(f,e,d; q1,4)`，分别读取为 `r0,r1`。`f,e,d` 分别是同一事件门、使能和非恒定数据。图序中的 `q0` 先保留，`r1` 的读口改指 `q0`，删除 `q1` 及其写口。
 - **代码位置**　`lib/transform/grhsim-stage1/state-declarations.cpp` · `collectStates`、`protectedState`、`literalBits`、`transitionHash`、`sameTransition`、`optimizeStateDeclarations`、`eraseState`。有效初值入口同 S-56。
@@ -583,9 +714,18 @@
 
 ### P-120 标注共用输入的等值解码族
 
-- **动作**　按 `(输入 ID, 输入位宽内的常量位模式, 比较操作 ID)` 排序。每种位模式保留最低 ID 的比较作为候选。同输入至少有 8 种位模式时，为入族比较标记从 0 开始的 `f54.decode-family`。原比较保留，图级记录 `f54.decode-family-count` 与 `f54.decode-comparison-count`，计数为 0 时移除元数据。原图有族数元数据时，擦除本轮未入族的 `eq` 的旧标签。
-- **依据与条件**　匹配两个操作数、一个结果的 `grh.eq`。恰一操作数直接由 `grh.constant` 定义，两操作数均为 1～64 位无形状二态 Logic，结果为同类一位值。常量先按自身类型调整位宽并将 X/Z 投影为零，随后仅在两操作数均带符号时符号扩展到两者的最大宽度。截为输入位宽再按同一规则扩展，须能恢复比较宽度中的常量位模式。跳过 `f54.fixedPointBody=true` 的图。`minDecodeRows=8` 计不同位模式，含等号。
-- **约束**　读回族时，两项计数须同为正整数或同时缺省。族数至多为比较数除以 8 向下取整，比较数至多为全图运算数。有计数的图须位于固定点体之外。每个族号须在计数范围内，实读比较数须等于元数据。族内比较均须符合匹配条件，每族一个输入且至少 8 个不同常量，输入不可跨族重复。分图把族锚定在最早成员，要求各成员均在 Compute 且处于同一副作用区间。组合供数者须标为 External 效果或按 `(副作用区间, 唤醒源指纹, Compute 单元序号)` 严格先于锚点。无 Compute 内生产者或生产者非组合时通过该项检查。见 P-34、P-110 和 F54 §5.1 约束六、七。
+- **动作**　按 `(输入 ID 的 index, 输入位宽内的常量位模式, 比较操作 ID 的 index)` 排序。同输入的每种位模式保留比较操作 `index` 最小的一条作为候选。达到门槛后，为入族比较标记从 0 开始的 `f54.decode-family`。原比较保留，图级记录 `f54.decode-family-count` 与 `f54.decode-comparison-count`，计数为 0 时移除元数据。原图有族数元数据时，擦除本轮未入族的 `eq` 的旧标签。
+- **依据与条件**
+
+  - 图须已导入，且 `f54.fixedPointBody` 不能为 `true`。只扫描 `grh.eq`，恰有两个操作数、一个结果，结果为一位无形状二态 Logic。
+  - 两操作数均须为 1～64 位无形状二态 Logic，恰一项直接由 `grh.constant` 定义。常量须有可解析的非空 `constValue`，以 `"` 或 `$` 开头的字面量被略过。
+  - 常量先按自身位宽和符号性调整，二态 X/Z 投影为零。随后扩展到两操作数的最大宽度，双方均有符号时用符号扩展，其余用零扩展。截为输入位宽再按同一规则扩展，须能恢复比较宽度中的常量位模式。
+  - 同输入至少有 `minDecodeRows=8` 种不同位模式，含等号。
+- **约束**
+
+  - 两项计数同时缺省时读回空结果。其余情况须同为正整数，族数至多为比较数除以 8 向下取整，比较数至多为全图运算数。有计数的图须位于固定点体之外。
+  - 只读带族号的 `grh.eq` 比较。族号须是 `[0, 族数)` 内的整数，实读比较数须等于元数据。族内比较均须符合匹配条件，每族有同一个输入、至少 8 行且常量两两不同，输入不可跨族重复。
+  - 分图把族锚定在最早成员，要求各成员均在 Compute 且处于同一副作用区间。无 Compute 内生产者、生产者非组合或有 External 效果时，操作数通过检查，其余生产者须按 `(副作用区间, 唤醒源指纹, Compute 单元序号)` 严格先于锚点。调度校验要求每个入选族由唯一的无门控组合节点持有，成员与阶段一记录一致且各出现一次。见 P-34、P-110 和 F54 §5.1 约束六、七。
 - **开关与默认**　直接 pass 无专用开关。F54 Python 驱动在优化循环后调用一次，Make 无专用变量，进入该驱动即沿用同一日程。
 - **例子**　设 `i:u3`，`c0…c7` 是零操作数 `constant` 分别产出 `3'h0` 至 `3'h7`。八个 `eq(i,c0)…eq(i,c7)` 分别产出 `b0…b7:u1`，八个比较均标为族 0，图级计数分别为 1 族、8 行。若再加入 ID 较大的 `eq(c3,i)`，它仍保留在图中，同一位模式只标注原 `eq(i,c3)`。
 - **代码位置**　`lib/transform/grhsim-stage1/eliminate.cpp` · `literal`、`indexMask`、`scalarIndex`、`decodeCandidate`、`decodeOrder`、`annotateDecodeFamilies`、`readDecodeFamilies`。入口 `lib/transform/grhsim-stage1/passes.cpp` · `StagePass::run`，门槛 `include/transform/grhsim-stage1/stage1.hpp` · `minDecodeRows`。消费处为 `lib/transform/grhsim-stage1/verify.cpp` · `verifyGraph`、`lib/transform/grhsim-stage2/partition.cpp` · `partitionGraph` 和 `lib/transform/grhsim-stage2/verify.cpp` · `verifySchedule`。
@@ -617,7 +757,7 @@
 
 | 类型 | 名称 | 默认 | 作用及影响的规则 | 代码位置 |
 | --- | --- | --- | --- | --- |
-| 环境变量 | `F54_PROVENANCE` | 进程未设时为关，LogPerf 包装默认传 `1` | 仅 `1` 启用详细 FIRRTL 来源，进程首次读取时缓存。影响 S-02、S-06～S-09、S-11、S-13 和继承、合并或清理来源的规则记录 | `lib/core/wolvrix.cpp` · `detail::firrtlProvenanceEnabled`，`scripts/f54/logperf.mk` · `LOGPERF_PROVENANCE` |
+| 环境变量 | `F54_PROVENANCE` | 进程未设时为关，LogPerf 包装默认传 `1` | 仅 `1` 启用详细 FIRRTL 来源，进程首次读取时缓存。影响 S-02、S-06～S-09、S-11、S-13、P-127、P-128 和其他继承、合并或清理来源的规则记录 | `lib/core/wolvrix.cpp` · `detail::firrtlProvenanceEnabled`，`scripts/f54/logperf.mk` · `LOGPERF_PROVENANCE` |
 | pass 参数 | `-top=NAME` | 空，自动选图 | 优先显式名称，其次图模式已选图，再次设计全部顶层，唯一图时回退该图。影响全表作用图 | `lib/transform/grhsim-stage1/passes.cpp` · `makeStage1Pass`、`StagePass::selectGraphs` |
 | pass 参数 | `-threads=N` | 1 | 正整数。影响使用 `parallelFor` 的规划、测量及验证并行度。decode 接受该参数并串行运行 | `lib/transform/grhsim-stage1/passes.cpp` · `makeStage1Pass`；`include/transform/grhsim-stage1/stage1.hpp` · `parallelFor` |
 | pass 参数 | `-require-model-decrease` | 关。F54 驱动每轮显式打开 | 死运算批次仅在旧 M1 严格下降时删除。S-21，间接影响 S-22 的清理 | `lib/transform/grhsim-stage1/passes.cpp` · `makeStage1Pass`；`lib/transform/grhsim-stage1/eliminate.cpp` · `eliminateDeadCode` |

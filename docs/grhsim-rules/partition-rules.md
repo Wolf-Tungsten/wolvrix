@@ -113,7 +113,7 @@
 - **依据与判据**　`WakeSources` 是四个 64 位通道。对来源身份 `(id,isState)`，令 `x=2*id+isState+0x9e3779b97f4a7c15`，依次计算 `x=(x^(x>>30))*0xbf58476d1ce4e5b9`、`x=(x^(x>>27))*0x94d049bb133111eb`、`h=x^(x>>31)`，运算按无符号 64 位回绕。第 `j=0…3` 个通道置位 `(h>>(8*j))&63`，指纹合并逐通道取按位或。
 - **条件及合法性检查**　仅非外部的组合单元收集操作数。其状态读还计声明 ID。普通操作数来自 Compute 内非外部组合生产者时继承生产者指纹，其他情况以操作数值 ID 计入。空源指纹为全零。相同指纹是近似量。同区间约束见 P-31、P-37、P-38、P-39、P-42，推断对应 F54 约束三、四、六、七。
 - **开关与默认**　四种模式均运行，无独立开关。模式三层入口见开关清单。
-- **例子**　输入 `a` 的值 ID 为 6。`t=bitXor(a,a)`、`u=bitAnd(t,a)` 都得到 `(6,false)` 的指纹 `[1<<3,1<<15,1<<30,1<<25]`。`v=registerReadPort()` 用 `regSymbol=q` 读声明 ID 6，得到 `(6,true)` 的指纹 `[1<<63,1<<10,1<<45,1<<56]`。若原单位依次为 `t,u,call,v`，其中 `call=systemTask(one,en,u)` 为无事件 `$display`，`one` 为恒真 `fire`，`en` 为一位条件，四个单位的区间依次为 `0,0,1,2`。
+- **例子**　输入 `a` 的值 ID 为 6。`t=bitXor(a,a)`、`u=bitAnd(t,a)` 都得到 `(6,false)` 的指纹 `[1<<3,1<<15,1<<30,1<<25]`。`v=registerReadPort(){regSymbol=q}` 读声明 ID 6，得到 `(6,true)` 的指纹 `[1<<63,1<<10,1<<45,1<<56]`。`call=systemTask(one,en,u)` 是无事件的 `$display`，`one=constant(){constValue="1'h1"}` 为恒真 `fire`，`en` 为一位输入条件。若原单位顺序为 `one,t,u,call,v`，对应的区间为 `0,0,0,1,2`。
 - **代码位置与状态**　`lib/transform/grhsim-stage2/partition.cpp` 的 `partitionGraph`、`hashSource`、`addSource`、`includeSources`，同目录 `cones.cpp` 的 `isCall`、`isRead`、`stateDeclaration`。通道数见 `include/transform/grhsim-stage2/stage2.hpp` 的 `WakeSources`。已实现。
 - **归属判定**　分图。效果区间和指纹决定候选顺序与可合并范围。
 
@@ -260,8 +260,8 @@
 ### P-70 保留生产者，向部分消费者复制
 
 - **改什么／动作**　按生产者成员顺序为每个接受的消费者克隆一份纯运算及同逻辑类型结果，保留属性和操作、值的源位置。后续克隆引用已经克隆的本节点结果时改接副本。替换消费者原成员内对原结果的全部操作数引用，将副本追加到消费者成员和单运算单位表，登记 Compute 归属、原件及目的节点。生产者继续服务其余消费者。
-- **条件与合法性检查／约束**　需要尚无 Compute 顺序、副本和复制统计的分区。生产者是无门、无解码族的组合超节点，`0 < m ≤ maxMembers` 且 `m < capacityLimit`。允许 `assign`、静态切片、拼接、按位非/与/或/异或/同或、逻辑非/与/或、等/不等/大小比较、加/减、多路选择。每个运算为 `Pure`，最多 4 个操作数、恰好 1 个结果，均为宽度 `≤64` 的无数组形状 `Logic`。Event／Output 等阶段可见值或无 owner 的使用使整个候选退出。接收单元非空、非调用、无解码族，成员为纯运算、读状态或无 `writeGroup` 属性的写口，且排除 `fixedPoint`。检查 `dstSize + m ≤ capacityLimit` 以及生产者没有来自该接收单元的直接操作数。对应 F54 约束二、四、六、七及复制条款，完整跨节点无环性由定序／验证复查。
-- **依据与判据**　令 `m` 为生产者成员数，`r` 为接受者数，`u_d` 为接受者 `d` 使用的不同生产者结果数，`w_d` 为新唤醒源估计，`B/F/W` 为发布、进入节点、唤醒的代价权重。对象的指纹按 P-30 构造。生产者计外部操作数，接受者计已有外部操作数和状态读，并排除生产者结果。生产者输入指纹空时取 0，否则接受者四个 64 位通道中任一占用 `>56` 位时取 256，其余取 P-38 的 `sourceWeight`。初评若并非所有消费者均合格，逐个剔除 `B·u_d ≤ m + W·(dstSize_d+m)·w_d` 的接受者。总收益 `B·Σu_d`，总代价 `m·r + W·Σ[(dstSize_d+m)·w_d]`。有接受者且收益严格大于代价才给分，分为 `收益/max(1,代价)`，等分按生产者编号升序。按评分顺序跳过已参与的生产者，剔除已参与的接受者，再按整个方案重算收益、代价和预算。累计新增工作 `r·Σactivity(member)` 须 `≤ epsilon·C_op(before)`，预算基数是复制前全图运算的活动率之和，单运算成本为 1。活动率依次取运算属性 `f54.activity`、图元数据 `f54.activity-default` 或默认 1。
+- **条件与合法性检查／约束**　需要尚无 Compute 顺序、副本和复制统计的分区。生产者是无门、无解码族的组合超节点，`0 < m ≤ maxMembers` 且 `m < capacityLimit`。允许 `assign`、静态切片、拼接、按位非/与/或/异或/同或、逻辑非/与/或、等/不等/大小比较、加/减、多路选择。每个运算为 `Pure`，最多 4 个操作数、恰好 1 个结果，均为宽度 `≤64` 的无数组形状 `Logic`。Event／Output 等阶段可见值或无 owner 的使用使整个候选退出。接收单元非空、非调用、无解码族，成员为纯运算、读状态或无 `f54.state.write-group` 属性的写口，且排除 `fixedPoint`。检查 `dstSize + m ≤ capacityLimit` 以及生产者没有来自该接收单元的直接操作数。对应 F54 约束二、四、六、七及复制条款，完整跨节点无环性由定序／验证复查。
+- **依据与判据**　令 `m` 为生产者成员数，`r` 为接受者数，`u_d` 为接受者 `d` 使用的不同生产者结果数，`w_d` 为新唤醒源估计，`B/F/W` 为发布、进入节点、唤醒的代价权重。用 P-30 的散列和按位或构造指纹。生产者按本节点外部操作数的值 ID 计源，接受者按本节点外部操作数的值 ID 和状态读的声明 ID 计源，并排除生产者结果。生产者输入指纹空时取 0，否则接受者四个 64 位通道中任一占用 `>56` 位时取 256，其余取 P-38 的 `sourceWeight`。初评若并非所有消费者均合格，逐个剔除 `B·u_d ≤ m + W·(dstSize_d+m)·w_d` 的接受者。总收益 `B·Σu_d`，总代价 `m·r + W·Σ[(dstSize_d+m)·w_d]`。有接受者且收益严格大于代价才给分，分为 `收益/max(1,代价)`，等分按生产者编号升序。按评分顺序跳过已参与的生产者，剔除已参与的接受者，再按整个方案重算收益、代价和预算。累计新增工作 `r·Σactivity(member)` 须 `≤ epsilon·C_op(before)`，预算基数是复制前全图运算的活动率之和，单运算成本为 1。活动率依次取运算属性 `f54.activity`、图元数据 `f54.activity-default` 或默认 1。
 - **开关与默认**　直接 pass 的 `-epsilon` 默认 0，须为有限数且在 `[0,1]` 内，0 时跳过变换。`-max-members=4`、`-boundary-cost=4` 均须正整数，`-fixed-cost=4`、`-wake-cost=1` 均可为 0。四个参数仅可在直接 duplicate 入口设置，外围同名分图代价只传给 partition。`-decisions-output` 默认空，指定路径时写接受决定和前后统计，`epsilon=0` 时 CSV 只有表头，前后统计相同。F54 Python 缺省省略 epsilon，独立阶段二 `--duplicate-decisions` 默认关。整机／ROB 的 Make 变量 `F54_DUPLICATE_EPSILON` 缺省未设，LogPerf 包装显式传 0。
 - **例子**　活动驱动输出开启，取 `equal` 模式、容量 64 和 8 位输入 `a,b,x`，其中 `x` 使两节点指纹不同。分区为 `P:[v=bitAnd(a,b)]`、`D:[t=bitXor(v,x), z=bitAnd(t,a), y=bitOr(z,b)]`。无事件的 `systemTask(one,cond,v){name="$display"}` 另读 `v`，`one` 为恒真 fire，`cond` 为一位调用条件，只有 `y` 接输出。`D` 已独立读 `a,b`，故 `u_D=1,w_D=0`，按默认代价权重得收益 4、代价 1。开启复制且剩余预算至少 1 时，D 克隆 `v'=bitAnd(a,b)` 并以 `v'` 代替 `t` 的首操作数，调用仍读原 `v`。
 - **代码位置**　`lib/transform/grhsim-stage2/duplicate.cpp` 的 `cheapValue`、`cheapOperation`、`ownerOf`、`canReceive`、`estimate`、`absorb`、`census`、`duplicateGraph`，同目录 `partition.cpp` 的 `addSource`、`sourceWeight`、`buildBoundaries`，`passes.cpp` 的 `makeStage2Pass`、`StagePass::run`，`include/transform/grhsim-stage2/stage2.hpp` 的 `DuplicateOptions`、`Schedule::capacityLimit`，`lib/transform/grhsim-stage1/activity-model.cpp` 的 `activity`、`graphActivity`、`evaluateModel`。
@@ -458,7 +458,7 @@
 
 - **改什么／动作**　从图操作数和效果重建先后要求，与现有顺序对照并登记诊断。
 - **条件与合法性检查／约束**　对有节点 owner 的消费者，逐操作数检查有定义的值，跳过延迟显示从下标 2 起的实参。若生产者有节点 owner，须严格先于消费者。生产者归 Output 锥时报错。对有就地写的状态，每个读者节点收集的首条读（按图操作遍历顺序）须先于该状态按执行位置最早的写。同节点内任何写之后出现状态读也报错。把 `orderedEffects` 过滤到有节点 owner 的外部效果后，相邻项须按其顺序严格执行。对应 F54 约束六及 §2.5。
-- **依据与判据**　按 `(Compute 位置, 成员位置)` 字典序严格递增。
+- **依据与判据**　按 `(Compute 位置, 成员位置)` 字典序严格递增。未列入 Compute 的节点位置取 `noNode`，重复访问时取最后位置。这两类异常由 P-104 另外诊断。
 - **开关与默认**　verify 固定检查。
 - **例子**　`A:[r=read(q),d=add(r,x)]`、`B:[write(f,en,d,q,order=0)]`。读操作用状态属性指向 q，写口依次取 fire、使能、数据，目标和写序是属性。顺序 `[B,A]` 同时违反 B 的数据依赖和 q 的读先于写。`[A,B]` 满足这两项。
 - **代码位置**　`lib/transform/grhsim-stage2/verify.cpp` 的 `Facts::Facts`、`Facts::precedes`、`checkDependencies`，同目录 `order.cpp` 的 `orderedEffects`、`operationOrder`、`computeOperands`，`cones.cpp` 的 `isRead`、`isWrite`、`stateDeclaration`、`isDelayedDisplay`。

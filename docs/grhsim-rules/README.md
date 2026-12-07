@@ -7,7 +7,7 @@
 | [发射表](emit-rules.md) | 阶段三的局部计划、形态、骨架、校验和 C++ 发射，以及这些 pass 中尚待迁出的决定 | 122 | 54 |
 | 跨表去重合计 | | 223 | 66 |
 
-规则编号按 F55 §4.1 分配，`S-nn` 为化简，`P-nn` 为分图，`E-nn` 为发射。已分配编号不复用，迁移期间保留在现有实现所在的表中。P-92 在分图表与发射表共用一个编号。F54 的 P1～P5 为正确性性质编号。
+表内条数按各表总表与正文对应的规则计。P-92 在分图表与发射表共用一个编号，是跨表去重时唯一合并的条目。规则编号按 F55 §4.1 分配，`S-nn` 为化简，`P-nn` 为分图，`E-nn` 为发射。已分配编号不复用，迁移期间保留在现有实现所在的表中。F54 的 P1～P5 为正确性性质编号。
 
 ## 四段流水线与现有 pass 去向
 
@@ -33,18 +33,18 @@
 | `grhsim-stage2-order` | 分图 | 一致 |
 | `grhsim-stage2-verify` | 分图 | 一致 |
 | `grhsim-stage2-model` | 撤下，分图指导模型接替职责 | 一致 |
-| `grhsim-stage3-local` | 等价改写迁化简，依赖调度的复用、缓存和读写形态迁分图，会话处理随相应 pass 归位 | §9.2 逐条判定 |
-| `grhsim-stage3-shape` | 等价证明迁化简，存储、守卫、分段 P-92 和叶搬运 P-52 等形态选择迁分图，含 E-10 的固定映射留发射 | §9.2 逐条判定 |
+| `grhsim-stage3-local` | S-61～S-70 的等价改写迁化简，P-61～P-65 的状态版本复用、读写形态和缓存规划迁分图 | §9.2 逐条判定 |
+| `grhsim-stage3-shape` | S-31～S-34 的静态等价改写迁化简，存储、守卫、分段 P-92 和叶搬运 P-52 等形态选择迁分图，含 E-10 的固定映射留发射 | §9.2 逐条判定 |
 | `grhsim-stage3-verify` | 固定校验留发射，局部规则的专属校验随对应规则迁移 | §9.2 列为发射，规则表细化专属校验的去向 |
 | `grhsim-stage3-model` | 撤下，分图指导模型接替职责 | 一致 |
-| `grhsim-stage3-skeleton` | 结构选择迁分图，消费 P-92 段界及固定骨架、来源映射、活动字续轮请求汇总 E-26 留发射 | §9.2 逐条判定 |
+| `grhsim-stage3-skeleton` | 批次、分派和内联等结构选择迁分图。按 P-92 段界写函数的 E-13、按既定活动字汇总续轮请求的 E-26，以及固定骨架和来源映射留发射 | §9.2 逐条判定 |
 | `grhsim-stage3-emit` | 含 E-10 运行时描述符实现的固定映射留发射，翻译单元分组 P-06、P-07 登记待迁分图 | §9.2 暂列发射，P-06、P-07 是否属于分图结构决定仍待定 |
 
 现有行为与注册见 [化简表](simplify-rules.md#pass-清单)、[分图表](partition-rules.md#pass-清单)、[发射表](emit-rules.md#pass-清单)与 [pass 注册](../../lib/transform/pass_factory.cpp)。目标边界见 [F55 §9.2](../../../pdocs/firrtl-ingest/F55-event-model-and-pass-tuning.md#92-目标形态)。
 
 ## 开关汇总
 
-同一控制的 pass、命令行和 Make 入口合在一行。默认值按实际入口标示。独立入口指 F54 的阶段驱动脚本，香山入口指 `scripts/wolvrix_xs_grhsim.py`。命令行和可覆盖的 Make 变量只有经过对应脚本或目标转发才生效。补录的 P-132、P-52、E-10 和 E-26 均无独立开关。P-132 覆盖四种分图模式，P-52 消费 P-45 选定的表示，E-26 消费既定分派和续轮形态。
+同一控制的 pass、命令行和 Make 入口合在一行。默认值按实际入口标示。独立入口指 F54 的阶段驱动脚本，香山入口指 `scripts/wolvrix_xs_grhsim.py`。命令行和可覆盖的 Make 变量只有经过对应脚本或目标转发才生效。P-132、P-52、E-10 和 E-26 均无独立开关。P-132 覆盖四种分图模式，P-52 消费 P-45 选定的表示，E-26 消费既定分派和续轮形态。
 
 | 名称与入口 | 默认值 | 作用及规则 |
 | --- | --- | --- |
@@ -60,9 +60,9 @@
 | `-groups` | 1 | 生成候选写组注记，P-131、P-77 |
 | `-in-memory`，`run_stage2(in_memory=…)` | pass 关，独立阶段二和完整驱动开，`medium.py` 的阶段二重放显式关 | 选择阶段二调度的会话或图元数据保存方式，覆盖阶段二 |
 | `-activity-driven-outputs`，`--activity-driven-outputs`，`--event-staged-activity-driven-outputs`，`F54_ACTIVITY_DRIVEN_OUTPUTS` | 直接 cones 为 0，F54 Python 驱动省略时用 1，Make 变量空 | 改变输出和延迟显示实参的根及绑定、变化追踪和发布。P-02～P-04、P-41、P-107、P-81～P-83、P-93、E-02、E-11～E-12、E-71～E-73、E-94 |
-| `-capacity`，`--capacity`，`--max-supernode-nodes`，`F54_CAPACITY`，`XS_GRHSIM_MAX_SUPERNODE_NODES` | pass／独立入口／F54 Make 64，香山直接入口默认 64。根 Make 的 staged 目标优先传 F54 值，显式置空则回退到 `XS_GRHSIM_MAX_SUPERNODE_NODES`（默认 35） | 合并、复制、写分组容量，P-31～P-33、P-37～P-44、P-70～P-71、P-77、P-79～P-80、P-94～P-95 |
-| `-partition-mode`，`--partition-mode`，`--event-staged-partition-mode`，`F54_PARTITION_MODE` | pass `legacy`，外围省略 | 选择 `legacy/equal/adjacent/graph` 合并路线，P-38～P-40、P-42～P-44、P-97。P-132 在四种模式均适用 |
-| `-partition-profile`，`--partition-profile`，`--event-staged-partition-profile`，`F54_PARTITION_PROFILE` | 空，仅 adjacent／graph 可用 | 节点执行频率画像，P-39、P-40、P-42 |
+| `-capacity`，`--capacity`，`--max-supernode-nodes`，`F54_CAPACITY`，`XS_GRHSIM_MAX_SUPERNODE_NODES` | pass／独立入口／F54 Make／香山直接入口均为 64。根 Make 的 staged 路径优先传 F54 值，显式置空则用 `XS_GRHSIM_MAX_SUPERNODE_NODES`（默认 35） | 合并、复制、写分组容量。pass 接受 1 至 `INT64_MAX`，香山显式传值接受 1 至 2147483647。P-31～P-33、P-37～P-44、P-70～P-71、P-77、P-79～P-80、P-94～P-95 |
+| `-partition-mode`，`--partition-mode`，`--event-staged-partition-mode`，`F54_PARTITION_MODE` | pass `legacy`，Python 入口省略时不传，Make 空 | 选择 `legacy/equal/adjacent/graph` 合并路线，P-38～P-40、P-42～P-44、P-97。P-132 在四种模式均适用 |
+| `-partition-profile`，`--partition-profile`，`--event-staged-partition-profile`，`F54_PARTITION_PROFILE` | pass 和 Make 空，Python 入口省略时不传 | 节点执行频率画像，仅 `adjacent`／`graph` 可用，P-39、P-40、P-42 |
 | `-unbounded-same-source`，`--unbounded-same-source`，`--event-staged-unbounded-same-source`，`F54_UNBOUNDED_SAME_SOURCE` | pass 和脚本关，Make 默认 0，值为 1 时转发 | 放宽同源合并容量，P-31、P-32 |
 | `-unbounded-writes`，`--unbounded-writes`，`--event-staged-unbounded-writes`，`F54_UNBOUNDED_WRITES` | pass 和脚本关，Make 默认 0，值为 1 时转发 | 放宽写组、写节点合并及私有计算下沉的容量限制，P-77、P-79～P-80、P-94～P-95 |
 | `-boundary-cost`，`--boundary-cost`，`--event-staged-boundary-cost`，`F54_BOUNDARY_COST` | partition 的 legacy 4、其余 8，duplicate 单独为 4，外围缺省不传 | 跨边界发布代价。外围入口只传 partition，duplicate 的值可直接设置。P-38～P-40、P-42、P-70～P-71 |
@@ -84,14 +84,14 @@
 | `-max-tu-functions`，`--max-tu-functions`，`--event-staged-max-tu-functions`，`F54_MAX_TU_FUNCTIONS`，`LOGPERF_TU_FUNCTIONS` | 32，LogPerf 包装 256，香山入口接受 1～2147483647 | skeleton 参数，控制翻译单元函数和表数量、活动表分片。P-06、P-07、P-14 |
 | `-max-eval-rounds`，`--max-eval-rounds`，`--max-round`，`F54_MAX_EVAL_ROUNDS` | pass／独立入口默认 256，香山脚本默认 100000，F54 香山、ROB、LogPerf 包装默认传 256 | 求值收敛上限，E-11 |
 | `-max-fixed-point-rounds` | 256 | 固定点内部迭代上限，E-15 |
-| `-dispatch`，`--dispatch`，`--event-staged-dispatch`，`F54_DISPATCH` | skeleton 默认 `switch`，外围省略，Make 空 | 切换 `switch`／`straight`，影响扫描、内联、活动字和 TU 估算，P-06、P-15～P-19、P-21、E-23、E-26 |
-| `-round-continuation`，`--round-continuation`，`--event-staged-round-continuation`，`F54_ROUND_CONTINUATION` | shape 默认 `legacy`，外围省略，Make 空 | 切换普通或精确续轮，P-12～P-13、P-20～P-21、P-84～P-85、E-01、E-11、E-17～E-19、E-22、E-25～E-26、E-73、E-77、E-92 |
+| `-dispatch`，`--dispatch`，`--event-staged-dispatch`，`F54_DISPATCH` | skeleton 默认 `switch`，外围省略，Make 空 | 切换 `switch`／`straight`，影响扫描、内联、活动字和 TU 估算，P-06、P-15～P-19、P-21、E-23。E-26 按选定入口汇总续轮请求 |
+| `-round-continuation`，`--round-continuation`，`--event-staged-round-continuation`，`F54_ROUND_CONTINUATION` | shape 默认 `legacy`，外围省略，Make 空 | 切换 `legacy`／`precise`，P-12～P-13、P-20～P-21、P-84～P-85、E-01、E-11、E-17～E-19、E-22、E-25～E-26、E-73、E-77、E-92 |
 | `-dynamic-counts`，`--dynamic-counts`，`--event-staged-dynamic-counts`，`F54_DYNAMIC_COUNTS` | 0 | shape、skeleton、emit 须一致。插桩并保留性能计数，关闭活动字寄存器或预算内联等形态，P-15～P-17、P-19、P-21、E-02、E-05～E-06、E-21～E-22、E-73～E-75、E-77、E-90 |
 | `-inline-limits`，`--inline-limits`，`--event-staged-inline-limits`，`F54_INLINE_LIMITS` | skeleton 默认 0，外围省略，Make 空 | 动态计数关闭时为 switch 启用带字节预算的内联选型，P-17 |
 | `-activity-word-registers`，`--activity-word-registers`，`--event-staged-activity-word-registers`，`F54_ACTIVITY_WORD_REGISTERS` | pass 0，Make 空 | 允许在适用位置用局部活动字，P-15～P-16、P-19～P-21、P-84、E-19 |
 | `-elide-perf-counters`，`--elide-perf-counters`，`--event-staged-elide-perf-counters`，`F54_ELIDE_PERF_COUNTERS` | pass 0，Make 空 | 省性能计数，动态计数强制保留，E-21、E-74～E-75 |
 | `-segment-large-supernodes`，`--segment-large-supernodes`，`--event-staged-segment-large-supernodes`，`F54_SEGMENT_LARGE_SUPERNODES` | shape 默认 0，外围省略，Make 空 | 大节点分段及跨段帧，P-17、P-81、P-87、P-89、P-92、E-13 |
-| `F54_PROVENANCE`，`LOGPERF_PROVENANCE` | 进程未设时关，值 `1` 开，LogPerf 包装默认传 1 | 来源保留、覆盖检查、虚拟行和旁表，S-02、S-06～S-09、S-11、S-13、S-61～S-62、P-22、P-70～P-71、E-01、E-07～E-08、E-23、E-72、E-80、E-95 |
+| `F54_PROVENANCE`，`LOGPERF_PROVENANCE` | 进程未设时关，值 `1` 开，LogPerf 包装默认传 1 | 来源保留、覆盖检查、虚拟行和旁表，S-02、S-06～S-09、S-11、S-13、S-61～S-62、P-22、P-70～P-71、P-127～P-128、E-01、E-07～E-08、E-23、E-72、E-80、E-95 |
 | `-cross-node-values`，`WOLVRIX_F54_CROSS_NODE_VALUES` | pass 关，完整驱动仅环境值 `1` 打开，LogPerf staged 包装显式开启 | 阶段二旧模型 JSON 附加跨节点已发布值统计 |
 | `-model-output` | 各 pass 路径空，F54 驱动显式指定阶段内报告路径 | 旧模型 JSON，E-95 及前两阶段的模型记录 |
 | `-checkpoint`，`--no-checkpoints`，`--store-grh-checkpoints`／`--no-store-grh-checkpoints`，`F54_STAGE3_CHECKPOINTS`，`XS_GRHSIM_STORE_GRH_CHECKPOINTS` | pass 路径空，完整驱动默认写，两项 Make 变量默认 1，F54 香山、ROB 和 LogPerf 专用生成包装显式关 | 校验通过后写阶段检查点，E-90 及阶段一、二 verify |
@@ -117,9 +117,10 @@
 | `WOLVRIX_F54_COUNTS_PATH` | 空 | 生成模型计数快照的路径前缀，E-05 |
 | `WOLVRIX_F54_COUNTS_EVAL_OFFSET` | 0 | 计数对齐起点，E-05、E-22 |
 | `WOLVRIX_F54_COUNTS_EVALS_PER_CYCLE` | 1，至少按 1 处理 | 每周期的求值次数，E-05、E-22 |
-| `F54_MODEL_PCH` | 生成 Makefile 为 0，香山 F54 构建包装为 1 | 编译生成的模型时复用内部头，E-09 |
-| `CXX`，`--cxx`，`F54_STAGE3_CXX` | `clang++` | 构建生成的模型，E-09、E-31 |
-| `CXXFLAGS`，`--cxxflags`，`F54_STAGE3_CXXFLAGS` | 生成 Makefile `-std=c++20 -O1 -Wno-psabi`，独立驱动／Make 包装用 `-O2` | 编译模型和 PCH 的编译选项，E-09 |
+| `F54_MODEL_PCH` | 生成 Makefile 未赋值，香山 F54 构建包装为 1 | 值恰为 1 时，函数 TU 和 API 对象复用内部头的 PCH，E-09 |
+| `F54_XS_PCH_OVERLAY` | 空 | 香山构建包装启用 PCH 后，非空路径用于附加 PCH 规则，空路径使 `build_f54_xs_emu` 检查生成的 Makefile 是否包含 `F54_MODEL_PCH`。E-09 |
+| `CXX`，`--cxx`，`F54_STAGE3_CXX` | 生成 Makefile 在变量未定义或为 Make 内建默认时设 `clang++`，独立驱动和阶段三 Make 包装默认传 `clang++` | 构建生成的模型，E-09、E-31 |
+| `CXXFLAGS`，`--cxxflags`，`F54_STAGE3_CXXFLAGS` | 生成 Makefile 缺省 `-std=c++20 -O1 -Wno-psabi`，独立驱动和阶段三 Make 包装默认传 `-std=c++20 -O2 -Wno-psabi` | 编译模型和 PCH 的编译选项，E-09 |
 | `CPPFLAGS` | 空 | 编译与 PCH 的预处理选项，E-09 |
 | `AR` | `ar` | 模型归档工具，E-09 |
 | `VPI_VECVAL` | 缺省由运行时头提供 | 复用宿主 DPI 类型，E-50 |
@@ -141,8 +142,8 @@ F54 的独立生成、专用香山、ROB 和 LogPerf 目标有各自的转发列
 | 来源 → 去向 | 类别 | 规则 | 迁移风险 |
 | --- | --- | --- | --- |
 | 化简 → 分图 | 解码族候选 | P-120 | 保留候选门槛、行序与合法性约束。候选标注与 P-34 的原子调度及 P-91 的查找布局相连 |
-| 化简 → 分图 | 反馈内位片 | P-121～P-126 | 现有改写同时展开位依赖，供 S-18 区分伪环与真环、S-20 收缩残余真环。需先确定如何在化简阶段保留这一判定所需的依赖信息 |
-| 化简 → 分图 | 构造、切片和数组读选择 | P-127～P-129 | 旧活动率门槛控制复制、拆字段和动态下标改写。提前改变图会改变执行频率和边界候选 |
+| 化简 → 分图 | 反馈内位片 | P-121～P-126 | 现有切点分析和片段物化共同展开位依赖，供 S-18 区分伪环与真环、S-20 收缩残余真环。迁移前需明确分析和物化各自的归属，以及化简如何保留所需的位依赖 |
+| 化简 → 分图 | 构造、切片和数组读选择 | P-127～P-129 | 旧活动率判据分别比较新增切片与消除的运算、逐字段展开与旧构造，以及叶读与根选择的成本。保留现有改写决策和边界候选 |
 | 化简 → 分图 | 写口合并和标注 | P-130～P-131 | 保持事件门、优先写序及独立使能。写组注记与 P-77 的依赖和终止边界相连 |
 | 发射 → 化简 | 静态事实和局部等价改写 | S-31～S-34、S-61～S-70 | 直接提前全图改写可能改变成员、公开值、槽名和来源。局部应用需保留可用性和可见性 |
 | 发射 → 分图 | 读取缓存、存储和表达式表示 | P-45～P-52、P-61～P-65、P-81～P-83、P-90～P-91、P-93 | 保留状态版本、缓存作用域、叶布局、位偏移、结果槽和发布边界 |

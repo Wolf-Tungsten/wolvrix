@@ -1,36 +1,36 @@
 # GRHSIM-event 化简规则表
 
-按规则在流水线中的首次执行位置编号。全图与局部调用共用的化简只登记一次，各入口的执行位置见 [Pass 清单](#pass-清单)。例子按操作数顺序列出参数，用分号区分属性。代码路径相对于 `wolvrix/`，驱动和 Makefile 路径相对于仓库根。
+按规则在流水线中的首次执行位置编号。全图与局部调用共用的化简只登记一次，执行位置见 [Pass 清单](#pass-清单)。旧编号见[规则编号对照](rule-id-map.md)。例子按操作数顺序列出参数。代码路径相对于 `wolvrix/`，驱动和 Makefile 路径相对于仓库根。
 
-| 编号 | 名称 | 一句话 | 原编号 |
-| --- | --- | --- | --- |
-| S-01 | 将 Logic 值和状态投影到二态 | 用二态域记录四态 Logic 值与声明。 | S-01 |
-| S-02 | 显式构造写口与调用的触发条件 | 共享事件检测器与门，显式区分触发和使能。 | S-02、S-03、S-04、S-05、S-06、S-07、S-13 |
-| S-03 | 按接口调整操作数的位视图 | 按消费槽平面化索引或调整 DPI 实参符号性。 | S-08、S-09 |
-| S-04 | 显式标记系统函数的副作用 | 按函数分类记录副作用和采样身份。 | S-10 |
-| S-05 | 为缺驱动的 Logic 值补默认常量 | 按逻辑域为无驱动的有用值补默认常量。 | S-11 |
-| S-06 | 显式记录状态类型与初始化 | 把声明和初值写成完整的类型化属性。 | S-12 |
-| S-07 | 展开锁存器透明读 | 从写使能、数据、掩码和快照构造透明路径。 | S-14、S-15、S-16 |
-| S-08 | 将反馈中的索引状态读分解为快照和选择 | 把环内的索引状态读拆成快照与纯选择。 | S-17 |
-| S-09 | 沿位依赖拆开组合伪环 | 由位依赖传播切点并拆解反馈片段。 | S-18、S-19、P-121、P-122、P-123、P-124、P-125、P-126 |
-| S-10 | 将剩余组合环收缩为固定点 | 把剩余纯组合循环收缩到私有固定点子图。 | S-20 |
-| S-11 | 删除不可达定义 | 按全图或局部的可见根删除死定义。 | S-21、S-70 |
-| S-12 | 折叠全常量运算 | 把可静态求值的纯运算原地折叠为常量。 | S-22 |
-| S-13 | 共享等价单结果运算 | 在各自作用域内复用等价表达式结果。 | S-23、S-62 |
-| S-14 | 将取值下推到字段或运算实参 | 在全图或局部直接取得需要的字段或位段。 | S-46、S-47、S-71、S-48、S-68、S-69 |
-| S-15 | 按字段比较复合值 | 把复合值比较化为同型字段的比较。 | S-72 |
-| S-16 | 消除等价复制和恒等运算 | 复用已有等价值、复制目标或等价的扁平存储。 | S-24、S-25、S-26、S-27、S-28、S-29、S-30、S-34、S-61 |
-| S-17 | 用逐轴下标证明化简数组读 | 用逐轴证明改写数组读的选择并记录索引事实。 | S-73、S-49、S-50 |
-| S-18 | 用写条件去掉冗余写入 | 删恒等写，复用使能或从数据 mux 提取写条件。 | S-51、S-52、S-53 |
-| S-19 | 归并有序同门标量写 | 按写序累计同门写，使末尾写保留后写优先。 | S-54、P-130 |
-| S-20 | 删除无需保存的状态 | 删除无人观察或只返回初值的状态。 | S-55、S-56 |
-| S-21 | 共享转移等价的寄存器 | 用同型、同初值和同转移签名共享寄存器。 | S-57 |
-| S-22 | 标注同门同使能的候选写组 | 为同门同使能的写建立分图候选标签。 | P-131 |
-| S-23 | 由静态位事实省去求值或掩码 | 用静态位事实避免局部求值或结果掩码。 | S-63、S-64、S-65 |
-| S-24 | 用条件化简选择臂 | 用可达条件和布尔关系缩减局部选择。 | S-66、S-67 |
-| S-25 | 按静态范围化简地址和位操作 | 按静态范围折叠地址、检查或越界位段。 | S-31、S-32、S-33 |
+| 编号 | 名称 | 一句话 |
+| --- | --- | --- |
+| S-01 | 将 Logic 值和状态投影到二态 | 用二态域记录四态 Logic 值与声明。 |
+| S-02 | 显式构造写口与调用的触发条件 | 共享事件检测器与门，显式区分触发和使能。 |
+| S-03 | 按接口调整操作数的位视图 | 按消费槽平面化索引或调整 DPI 实参符号性。 |
+| S-04 | 显式标记系统函数的副作用 | 按函数分类记录副作用和采样身份。 |
+| S-05 | 为缺驱动的 Logic 值补默认常量 | 按逻辑域为无驱动的有用值补默认常量。 |
+| S-06 | 显式记录状态类型与初始化 | 把声明和初值写成完整的类型化属性。 |
+| S-07 | 展开锁存器透明读 | 从写使能、数据、掩码和快照构造透明路径。 |
+| S-08 | 将反馈中的索引状态读分解为快照和选择 | 把环内的索引状态读拆成快照与纯选择。 |
+| S-09 | 沿位依赖拆开组合伪环 | 由位依赖传播切点并拆解反馈片段。 |
+| S-10 | 将剩余组合环收缩为固定点 | 把剩余纯组合循环收缩到私有固定点子图。 |
+| S-11 | 删除不可达定义 | 按全图或局部的可见根删除死定义。 |
+| S-12 | 折叠全常量运算 | 把可静态求值的纯运算原地折叠为常量。 |
+| S-13 | 共享等价单结果运算 | 在各自作用域内复用等价表达式结果。 |
+| S-14 | 将取值下推到字段或运算实参 | 在全图或局部直接取得需要的字段或位段。 |
+| S-15 | 按字段比较复合值 | 把复合值比较化为同型字段的比较。 |
+| S-16 | 消除等价复制和恒等运算 | 复用已有等价值、复制目标或等价的扁平存储。 |
+| S-17 | 用逐轴下标证明化简数组读 | 用逐轴证明改写数组读的选择并记录索引事实。 |
+| S-18 | 用写条件去掉冗余写入 | 删恒等写，复用使能或从数据 mux 提取写条件。 |
+| S-19 | 归并有序同门标量写 | 按写序累计同门写，使末尾写保留后写优先。 |
+| S-20 | 删除无需保存的状态 | 删除无人观察或只返回初值的状态。 |
+| S-21 | 共享转移等价的寄存器 | 用同型、同初值和同转移签名共享寄存器。 |
+| S-22 | 标注同门同使能的候选写组 | 为同门同使能的写建立分图候选标签。 |
+| S-23 | 由静态位事实省去求值或掩码 | 用静态位事实避免局部求值或结果掩码。 |
+| S-24 | 用条件化简选择臂 | 用可达条件和布尔关系缩减局部选择。 |
+| S-25 | 按静态范围化简地址和位操作 | 按静态范围折叠地址、检查或越界位段。 |
 
-## 导入前二态投影 · `grhsim-simplify-project-two-state`
+## 导入前二态投影 · `grhsim-simplify-two-state`
 
 ### S-01 将 Logic 值和状态投影到二态
 
@@ -40,7 +40,6 @@
 - **例子**　`constant(){constValue="2'bx1"} → x:四态无符号 Logic<2>` → 保留字面量和结果 ID，`x` 变为二态。
 - **代码位置**　`lib/transform/grhsim-simplify/passes.cpp` · `projectTwoState`、`imported`、`StagePass::run`。
 - **相关代码**　`lib/dialect/grh/builders.cpp` · `stateLogicalType`、`setStateLogicalType`。
-- **原编号**　S-01。
 
 ## 导入 · `grhsim-simplify-import`
 
@@ -68,13 +67,14 @@
   | 纯操作且全部输入均可求值 | 单输入 `assign` 直接转接，其他调用单 Logic 结果的求值器，覆盖算术、比较、位运算、逻辑、归约、移位、`mux`、`concat`、`arrayCreate`、`replicate` 及静态、动态、数组切片。复制次数及动态切片宽度须为正，静态切片须满足 `0 ≤ sliceStart ≤ sliceEnd`。数组切片的源须成形，须有 1 至秩个可转为 `uint64_t` 的坐标，结果宽度等于截取的子数组宽度 |
   | 遇环、非 Logic、非纯操作（包括导入前的 `grh.systemFunction`）、未支持操作或求值器无结果 | 写 `prevInit="1'h0"` 并置 `prevInitFallback=true`。成功结果按值的位宽和符号性调整，二态清除未知位 |
 
+  无定义的四态内部触发值能成功求得 X，历史保留 X。只有求值无结果才回退为 `1'h0` 并设置回退标记。
+
   导入同时保留来源。操作和辅助操作有来源才写排序去重的原 SemanticNode 全名 `f54.source`，有值来源时写图级 `f54.value-sources=[值名,源名,…]`，有来源且未绑定符号的值固化展示名。共享检测器、OR 门和常量一合并消费者来源，归约和操作数视图继承原操作来源，缺驱动常量继承结果来源。语义树有成员时清除成员。对原操作统一移除 `semanticPortNames` 和 `semanticPortNodes`。成功后置 `f54.stage1-imported=true`、`grhsim.model="event-staged"`。
 
 - **参数**　一般来源固定启用。环境变量 `F54_PROVENANCE`（首次读取时缓存，未设时关，仅设置为 `1` 时开启）控制详细 FIRRTL 来源，并给新增辅助操作加 `f54.firrtl.provenance-synthetic=true`。每条详细来源以文件、模块、实例、可解析为 `uint32_t` 的行号、Scala 位置五字段保存。实例注记回退要求换行分隔，位置回退只取 `ingest-firrtl` 且行号非零。按文件、行号、实例、模块、Scala 位置排序去重，最多保留 8 条并累计截断数。已有详细来源必须按五字段编码。Python 和阶段一 Make 继承环境，LogPerf 包装默认以 `LOGPERF_PROVENANCE=1` 设置 `F54_PROVENANCE`。
 - **例子**　`grh.systemTask(cond:u2,msg:u8,clk:u1){name=strobe,eventEdge=[posedge]}` → `grhsim.systemTask(fire,reduceOr(cond),msg){name=strobe,eventDriven=true,procKind=always,hasTiming=true}`。图输入 `clk` 对应的 `fire=edgeDetect(clk){edge=posedge,prevInit="1'h0",sampleScope="event-round",historyUpdate="unconditional"}`，同沿寄存器写口也以该 `fire` 为首操作数。
 - **代码位置**　`lib/transform/grhsim-simplify/import.cpp` · `Event::operator<`、`translatedKind`、`planConversion`、`InitialValue::get`、`InitialValue::evaluate`、`literalBits`、`serializeLiteral`、`makeHelper`、`sourceNames`、`canonicalize`、`storeSources`、`storeValueSources`、`publishHelper`、`importGraph`。
 - **相关代码**　`lib/transform/const_fold.cpp` · `detail::evaluateLogicOperation`、`foldOperation`；`lib/dialect/grh/ops.cpp` · `verifyRegisterWrite`、`LatchWritePortDefination::verify`；`lib/dialect/grhsim/ops.cpp` · `edgeVerifier`、`writerVerifier`、`taskVerifier`、`dpiVerifier`、`validConsumerFire`；`lib/core/wolvrix.cpp` · `detail::firrtlProvenanceEnabled`、`detail::firrtlProvenance`、`detail::mergeFirrtlProvenance`、`detail::addFirrtlProvenance`、`detail::markFirrtlSynthetic`、`Graph::replaceSemanticNodes`。
-- **原编号**　S-02、S-03、S-04、S-05、S-06、S-07、S-13。
 
 ### S-03 按接口调整操作数的位视图
 
@@ -90,7 +90,6 @@
 - **例子**　`@f` 接收一项 `s8`，返回 `u8`。`grh.dpicCall(ok:u1,a:u8){targetImportSymbol=f} → r:u8` → `grhsim.dpicCall(constant(1'h1),ok,assign(a):s8){targetImportSymbol=f,eventDriven=false,procKind=always_comb,hasTiming=false} → r:u8`。
 - **代码位置**　`lib/transform/grhsim-simplify/import.cpp` · `planConversion`、`planDpi`、`makeHelper`、`importGraph`。
 - **相关代码**　`lib/dialect/grh/ops.cpp` · `verifyRegisterWrite`；`lib/dialect/grhsim/ops.cpp` · `writerVerifier`、`parseDpiValueType`、`dpiSignature`、`verifyDpiSignature`、`dpiVerifier`。
-- **原编号**　S-08、S-09。
 
 ### S-04 显式标记系统函数的副作用
 
@@ -109,7 +108,6 @@
 - **例子**　`grh.systemFunction @rand(){name=random} → v:s32` → `grhsim.systemFunction @rand(){name=random,effect=sample,sampleId="grhsim.sample/rand",sampleScope=eval} → v:s32`。
 - **代码位置**　`lib/transform/grhsim-simplify/import.cpp` · `planConversion`、`importGraph`。
 - **相关代码**　`include/dialect/grh/system_function.hpp` · `systemFunctionEffect`、`isPureSystemFunction`、`isSampledSystemFunction`；`lib/dialect/grhsim/ops.cpp` · `functionEffect`、`functionVerifier`。
-- **原编号**　S-10。
 
 ### S-05 为缺驱动的 Logic 值补默认常量
 
@@ -126,7 +124,6 @@
 - **例子**　无生产者的八位四态 Logic 值 `z` 连接输出 → `constant(){constValue="8'hx"} → z`，保留输出绑定。
 - **代码位置**　`lib/transform/grhsim-simplify/import.cpp` · `importGraph`。
 - **相关代码**　`lib/core/wolvrix.cpp` · `detail::markFirrtlSynthetic`。
-- **原编号**　S-11。
 
 ### S-06 显式记录状态类型与初始化
 
@@ -144,11 +141,10 @@
 - **例子**　四个二态 8 位元素的 `registerDecl @a` 声明只有 `readmem(file="a.hex",format=hex,start=1,count=2)` → 补 `valueType="logic"`，初始化步骤为 `[fill(value="0"), readmem(file="a.hex",format=hex,start=1,count=2)]`。起点、数量字段分别为 `[-1,1]`、`[-1,2]`。
 - **代码位置**　`lib/transform/grhsim-simplify/import.cpp` · `importGraph`。
 - **相关代码**　`lib/dialect/grh/builders.cpp` · `stateLogicalType`、`setStateLogicalType`、`stateInitSpec`、`explicitStateInitSpec`、`setStateInitSpec`、`validateInitSpec`、`parseKind`、`kindName`；`lib/core/wolvrix.cpp` · `LogicalType::validate`、`LogicalType::normalized`、`LogicalType::leafWidth`。
-- **原编号**　S-12。
 
 ## 规范化 · `grhsim-simplify-normalize`
 
-导入后、活动率标注前固定执行，无单条规则开关。
+导入后、化简迭代前固定执行，无单条规则开关。
 
 ### S-07 展开锁存器透明读
 
@@ -168,7 +164,6 @@
 - **例子**　四态二位锁存器的 `read(q)` 和同目标的 `write(en,2'bz0,2'b1x)` → `mux(caseEq(en,1'b1),concat(mux(caseEq(1'b1,1'b1),1'bz,saved[1]),mux(caseEq(1'bx,1'b1),1'b0,saved[0])),saved)`。`en=1`、`saved=2'b01` 时读到 `2'bz1`。
 - **代码位置**　`lib/transform/grhsim-simplify/normalize.cpp` · `aTrueMetadata`、`planTransparentLatchReads`、`isFullLatchMask`、`TransparentLatchRead::expand`、`TransparentLatchRead::bitType`、`TransparentLatchRead::slice`、`TransparentLatchRead::emit`、`normalizeGraph`。
 - **相关代码**　`lib/dialect/grh/ops.cpp` · `LatchReadPortDefination::verify`；`lib/dialect/grhsim/ops.cpp` · `writerVerifier`、`writerTarget`。
-- **原编号**　S-14、S-15、S-16。
 
 ### S-08 将反馈中的索引状态读分解为快照和选择
 
@@ -184,7 +179,6 @@
 - **例子**　`s` 的形状为 `[4,2]`，每叶两位，四位平面 `r=registerReadArrayPort(i){regSymbol=s}` 和两位有符号 `i=r[1:0]` 成环 → `snapshot=registerReadPort(){regSymbol=s}`、`row=sliceArray(snapshot,concat(i[1],i))`、`r=assign(row)`，其中 `row` 的形状为 `[2]`。
 - **代码位置**　`lib/transform/grhsim-simplify/normalize.cpp` · `expandIndexedRead`、`normalizeGraph`、`cyclicComponents`。
 - **相关代码**　`lib/dialect/grh/ops.cpp` · `RegisterReadArrayPortDefination::verifyInGraph`、`RegisterReadPortDefination::verifyInGraph`、`SliceArrayDefination::verifyInGraph`。
-- **原编号**　S-17。
 
 ### S-09 沿位依赖拆开组合伪环
 
@@ -196,22 +190,21 @@
   | --- | --- |
   | `assign` 单输入等宽。`concat`、`arrayCreate` 的输入均为正宽 Logic，总宽等于结果宽度。`replicate` 单输入正宽且整除结果宽 | 片段直取源位区间。从高到低按 `concat` 输入顺序、`arrayCreate` 输入逆序布线，或重复映射源区间 |
   | 静态切片属性为非负 `sliceStart≤sliceEnd`，含两端长度等于结果宽。动态切片有两个操作数，偏移已知且在 `[0,输入宽−结果宽]`。静态数组读索引数不超过秩且每个坐标已知、非负、小于对应轴长。所选位段均须完整在输入范围 | 直接映射到静态源区间。数组从基值宽开始逐轴 `stride/=轴长`、`offset+=坐标×stride`，元素 0 在最低位 |
-  | `shl`、`lShr`、`aShr` 恒定移位，恰两输入且数据和结果等宽。位移取 `min(移位量,结果宽)` | 位移小于结果宽时布线，剩余位填零。有符号 `aShr` 且位移非零时，转接或复制最高位填充。可跨域转接 |
+  | `shl`、`lShr`、`aShr` 恒定移位，恰两输入且数据和结果等宽。用有界常量解析取得移位量，位移取 `min(移位量,结果宽)` | 位移小于结果宽时布线，剩余位填零。有符号 `aShr` 且位移非零时，转接或复制最高位填充。可跨域转接 |
   | `div`、`mod` 恰有两个二态输入，数据无符号且与结果等宽，除数宽不大于结果宽。除数是无饱和 `constantIndex` 证明的单置位 `uint64_t` 值（可来自非负有符号类型） | 除以 `2^k` 映射为逻辑右移。求余保留低 `k` 位并填零高位。除数为 1 时分别全转接、全零 |
-  | **待迁移 P-121**　`bitAnd`、`bitOr`、`bitXor`、`bitXnor` 取两输入，`bitNot` 取单输入，输入与结果为等宽 Logic | 每片做同一运算，对应位传播切点。独立分析须保留逐位映射边 |
-  | **待迁移 P-122**　`mux(sel,t,f)` 三操作数，选择器一位，两支等于结果宽 | 两支按相同区间拆分，逐片复用原选择器及其域。独立分析须保留两臂及公共选择器边 |
-  | **待迁移 P-123**　`sliceArray` 的索引为 1 至秩，基值宽是结果宽的正整数倍，逐前缀轴除轴长得结果宽，结果形状为后缀形状。例如至少一坐标未知或单轴越界，导致没有合法静态偏移 | 从每个可达行取同一位片，按高行至低行组成前缀形状数组，不可达行共享同片宽零值。保留原索引，必要时读取平面结果后转回结果形状。可达行从 0 起按 `旧行×轴长+下标` 更新，已知轴取有界常量，未知轴宽 `w<31` 时取 `[0,2^w−1]`，否则取 `[0,总行数−1]`，每步裁到 `[0,总行数)`，可保守包含单轴界外下标。独立分析须保留可达行和索引边 |
-  | **待迁移 P-124**　`combArrayUpdate(base,enable0,indices0…,data0,…){indexCounts}` 的基值为有效成形 Logic，结果类型完全相同。分组恰与非空 `indexCounts` 匹配，每组从 0 个索引（整数组）到秩个索引。使能为无符号一位标量 Logic，索引为无符号正宽标量 Logic，基值二态时两者均须二态，数据须匹配选中后缀的完整类型 | 无饱和常量识别使能 0/1，跳过恒假或任一已知坐标越界的组。动态轴枚举 `[0,min(轴长,2^w))`（`w<63`）或整轴。每片从后向前收集覆盖组，最近静态无条件组取代基值并截去更早更新。其余按原序做 `mux(guard,payload,prior)`，`guard` 把使能与各动态轴 `eq(index,coordinate)` 以 `bitAnd` 逐项相与，四态沿用这些操作的语义。无选择则直接转接，即使所有组跳过仍可触发拆分。独立分析须按写序保留基值、数据、使能和索引边 |
-  | **待迁移 P-125**　`add`、`sub`、`mul` 恰两正宽二态 Logic 输入。四态输入保留整值依赖，因为高位 X/Z 可影响低位 | 每输入映射低 `min(输入宽,结果宽)` 位。每结果片 `[lo,hi)` 用两输入的低 `min(hi,输入宽)` 位算 `hi` 位前缀。低段直接使用，其他切出 `[lo,hi−1]`。输入范围恰由若干既有片段覆盖时从高到低重拼。独立分析须保留前缀依赖和四态整值回退 |
-  | **待迁移 P-126**　`shl`、`lShr`、`sliceDynamic` 的两输入均为正宽 Logic，偏移未获证。移位的数据和结果等宽同域，切片结果宽不大于数据宽。已知越界的切片偏移、未知偏移的 `aShr` 均跳过 | 偏移宽 `w<31` 时最大偏移 `M=min(数据宽,2^w−1)`，否则 `M=数据宽`。对结果 `[lo,hi)`，左移窗口 `[max(0,lo−M),hi)`，右移及动态切片窗口 `[lo,min(数据宽,hi+M))`。原偏移不变，移位在窗口比片段宽时再做静态切片，动态切片直接用片段宽作 `sliceWidth`。仅当数据也可投影时双向传播切点，整值端点也参与，新增点限宽度内侧。独立分析须保留可达窗口、切点和偏移依赖 |
+  | **待迁移**　`bitAnd`、`bitOr`、`bitXor`、`bitXnor` 取两输入，`bitNot` 取单输入，输入与结果为等宽 Logic | 每片做同一运算，对应位传播切点。独立分析须保留逐位映射边 |
+  | **待迁移**　`mux(sel,t,f)` 三操作数，选择器一位，两支等于结果宽 | 两支按相同区间拆分，逐片复用原选择器及其域。独立分析须保留两臂及公共选择器边 |
+  | **待迁移**　`sliceArray` 的索引为 1 至秩，基值宽是结果宽的正整数倍，逐前缀轴除轴长得结果宽，结果形状为后缀形状。例如至少一坐标未知或单轴越界，导致没有合法静态偏移 | 从每个可达行取同一位片，按高行至低行组成前缀形状数组，不可达行共享同片宽零值。保留原索引，必要时读取平面结果后转回结果形状。可达行从 0 起按 `旧行×轴长+下标` 更新，已知轴取有界常量，未知轴宽 `w<31` 时取 `[0,2^w−1]`，否则取 `[0,总行数−1]`，每步裁到 `[0,总行数)`，可保守包含单轴界外下标。独立分析须保留可达行和索引边 |
+  | **待迁移**　`combArrayUpdate(base,enable0,indices0…,data0,…){indexCounts}` 的基值为有效成形 Logic，结果类型完全相同。分组恰与非空 `indexCounts` 匹配，每组从 0 个索引（整数组）到秩个索引。使能为无符号一位标量 Logic，索引为无符号正宽标量 Logic，基值二态时两者均须二态，数据须匹配选中后缀的完整类型 | 无饱和常量识别使能 0/1，跳过恒假或任一已知坐标越界的组。动态轴枚举 `[0,min(轴长,2^w))`（`w<63`）或整轴。每片从后向前收集覆盖组，最近静态无条件组取代基值并截去更早更新。其余按原序做 `mux(guard,payload,prior)`，`guard` 把使能与各动态轴 `eq(index,coordinate)` 以 `bitAnd` 逐项相与，四态沿用这些操作的语义。无选择则直接转接，即使所有组跳过仍可触发拆分。独立分析须按写序保留基值、数据、使能和索引边 |
+  | **待迁移**　`add`、`sub`、`mul` 恰两正宽二态 Logic 输入。四态输入保留整值依赖，因为高位 X/Z 可影响低位 | 每输入映射低 `min(输入宽,结果宽)` 位。每结果片 `[lo,hi)` 用两输入的低 `min(hi,输入宽)` 位算 `hi` 位前缀。低段直接使用，其他切出 `[lo,hi−1]`。输入范围恰由若干既有片段覆盖时从高到低重拼。独立分析须保留前缀依赖和四态整值回退 |
+  | **待迁移**　`shl`、`lShr`、`sliceDynamic` 的两输入均为正宽 Logic，偏移未获证。移位的数据和结果等宽同域，切片结果宽不大于数据宽。已知越界的切片偏移、未知偏移的 `aShr` 均跳过 | 偏移宽 `w<31` 时最大偏移 `M=min(数据宽,2^w−1)`，否则 `M=数据宽`。对结果 `[lo,hi)`，左移窗口 `[max(0,lo−M),hi)`，右移及动态切片窗口 `[lo,min(数据宽,hi+M))`。原偏移不变，移位在窗口比片段宽时再做静态切片，动态切片直接用片段宽作 `sliceWidth`。仅当数据也可投影时双向传播切点，整值端点也参与，新增点限宽度内侧。独立分析须保留可达窗口、切点和偏移依赖 |
 
-  六个待迁移变体当前与静态投影共用 SCC 的切点和物化，增加的运算能否降低执行量取决于活动率和分区，归分图。迁移前须以只读分析重现各变体的边，保留识别伪环和 S-10 收缩所需的最小物化。
+  六个待迁移变体当前与静态投影共用 SCC 的切点和物化。片段可能增加运算，运行时收益取决于片段所在分区的激活情况，归分图。迁移前须以只读分析重现各变体的边，保留识别伪环和 S-10 收缩所需的最小物化。
 
 - **参数**　随规范化启用。常量下标和偏移最多检查 16 层定义，穿透等宽单输入 Logic `assign`。按生产者的符号性和宽度调整字面值，按最终索引符号性解释。缺定义、缺字符串、解析失败、X/Z、有符号负值均未获证。有界版本将已知非负且有效位超过 64 位的常量饱和到 `UINT64_MAX`，无饱和版本要求可表达为 `uint64_t`。
 - **例子**　`a=arrayCreate(x,h)` 的形状为 `[2]`、`x,h` 各两位，`low=sliceArray(a,1'b0)`、`h=bitNot(low)` → `p0=assign(x)`、`p1=assign(h)`、`low=assign(p0)`、`h=bitNot(low)`、`a=concat(p1,p0)`。原 `a` 的形状不变，`h` 只依赖 `x`。
 - **代码位置**　`lib/transform/grhsim-simplify/normalize.cpp` · `arrayOffset`、`dynamicShiftPlan`、`possibleArrayRows`、`planArrayWrites`、`planProjection`、`planSplit`、`AddedCuts::add`、`Materializer::split`、`Materializer::view`、`Materializer::forward`、`Materializer::project`、`Materializer::update`、`Materializer::constant`、`Materializer::emit`、`ValueSources::copy`、`normalizeGraph`。
 - **相关代码**　`lib/transform/constant_index.hpp` · `constantIndex`、`boundedConstantIndex`、`constantIndexImpl`；`lib/dialect/grh/ops.cpp` · `verifyCombArrayUpdate`、`CombArrayUpdateView`、`checkEntry`。
-- **原编号**　S-18、S-19、P-121、P-122、P-123、P-124、P-125、P-126。
 
 ### S-10 将剩余组合环收缩为固定点
 
@@ -220,11 +213,10 @@
   准备收缩失败时删除本次创建的私有图并回滚改动。成功提交后清理私有值、发布来源，按需写锁存读的已展开标志。
 - **例子**　`x:u1` 为图输入，`u=bitXor(x,v)`、`v=bitNot(u)`、`y=assign(u)` 为外图输出 → 外图 `u=fixedPoint(x){bodyGraph=B}`、`y=assign(u)`，私有 `B` 内 `u'=bitXor(in0,v')`、`v'=bitNot(u')`，`out0` 绑定 `u'`。
 - **代码位置**　`lib/transform/grhsim-simplify/normalize.cpp` · `cyclicComponents`、`externalValue`、`collectBoundary`、`fillBody`、`prepareContraction`、`FeedbackEdits::save`、`FeedbackEdits::rollback`、`normalizeGraph`、`ValueSources::copy`、`ValueSources::erase`、`ValueSources::publish`；`lib/transform/grhsim-simplify/eliminate.cpp` · `externalPortValues`。
-- **原编号**　S-20。
 
-## 消除与共享 · `grhsim-simplify-eliminate`、`grhsim-simplify-share`
+## 折叠与共享 · `grhsim-simplify-fold`、`grhsim-simplify-share`
 
-已导入的图在每轮化简中依次执行消除、折叠、共享。
+已导入的图在每轮化简中先执行删死和常量折叠，再共享等价运算。
 
 ### S-11 删除不可达定义
 
@@ -234,18 +226,17 @@
 
   | 适用条件 | 结果 |
   | --- | --- |
-  | 全图 `eliminate` 由活运算、端口、已声明值和可解析外部实例端口逆向标记 | 删除未标记的运算和值，按被删值的展示名清理 `f54.value-sources`、`f54.value-activities` |
+  | 全图 `fold` 由活运算、端口、已声明值和可解析外部实例端口逆向标记 | 删除未标记的运算和值，按被删值的展示名清理 `f54.value-sources` |
   | `grhsim-partition-local` 在行投影后、缓存规划前逆序扫描。只考虑仍保留、有结果的纯运算和状态读。边界、锥可见值、输出及双向端口为发布根 | 按实际替身、局部表达式的条件、底数组和部件、改写后的选择等操作数标活。全部结果均未使用且未发布时将成员标为省略。固定点、无结果成员和副作用成员保留 |
 
 - **参数**　`-require-dead-operation` 直接 pass 默认关，此时也可单独回收无定义、无使用且不保留的值。F54 Python 的 `optimization_loop` 每轮显式打开，此时两次扫描均须发现死运算才删除，Make 沿用驱动且无对应变量。局部删死默认 `-dead=1`，写和调用节点由 `-effect-nodes=1` 控制。
 - **例子**　无声明、无使用的 `t = bitXor(a,b)` → 删除该运算及 `t`，保留输入端口 `a,b`。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `eliminateGraph`、`eliminateDeadCode`、`externalPortValues`、`pruneValueMetadata`；`lib/transform/grhsim-simplify/passes.cpp` · `makeSimplifyPass`、`StagePass::run`；`lib/transform/grhsim-simplify/local-rules.cpp` · `LocalRules::dropDead`、`published`、`removableLocally`；`lib/transform/grhsim-simplify/local-rules.hpp` · `localOperands`。
 - **相关代码**　`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`lowerWrites`。
-- **原编号**　S-21、S-70。
 
 ### S-12 折叠全常量运算
 
-- **做什么**　按拓扑层求值，原地改成 `constant`，保留结果 ID、逻辑类型、`f54.source`、`f54.activity` 和 FIRRTL 来源。按结果宽度和符号性写 `constValue`，二态先将 X/Z 投影为零，已知值用十六进制，含未知位用二进制。死代码消除随后回收多余的输入常量。
+- **做什么**　按拓扑层求值，原地改成 `constant`，保留结果 ID、逻辑类型、`f54.source` 和 FIRRTL 来源。按结果宽度和符号性写 `constValue`，二态先将 X/Z 投影为零，已知值用十六进制，含未知位用二进制。死代码消除随后回收多余的输入常量。
 - **何时适用**　初次删死代码后的无环外图。候选为符号未声明、至少一个操作数的单结果 Pure 运算，排除 `fixedPoint`、`sliceStatic/Dynamic` 和 `caseEq/Ne`、`wildcardEq/Ne`。所有输入及结果均为无形状 Logic，宽度至多 4096 位。每个输入须是可解析的直接常量或前序折叠结果。至少一个输入恰有一次使用，值不受 S-13 所列保护，且定义运算的符号未声明。受保护的结果可以原地折叠。
 - **变体**
 
@@ -260,7 +251,6 @@
 - **例子**　各仅使用一次的临时常量 `a:u8 = 8'h03`、`b:u8 = 8'h04` 及 `out:u8 = add(a,b)` → `out:u8 = constant(8'h07)`，随后回收 `a,b`。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `eliminateGraph`、`foldConstants`、`topologicalLevels`、`literal`、`protectedValues`。
 - **相关代码**　`lib/transform/const_fold.cpp` · `detail::evaluateLogicOperation`、`foldOperation`、`isFoldable`；`lib/transform/scalar-logic.hpp` · `scalarLogicLiteral`。
-- **原编号**　S-22。
 
 ### S-13 共享等价单结果运算
 
@@ -270,7 +260,7 @@
 
   | 适用条件 | 结果 |
   | --- | --- |
-  | 全图 `share` 在同一拓扑层，以种类、有序代表操作数、完整结果类型及语义属性判等 | 重连到已登记等价代表中结果 ID 索引最小者，移除重复定义、值及图级注记。`f54.source`、`f54.activity` 和 FIRRTL 来源不参与比较 |
+  | 全图 `share` 在同一拓扑层，以种类、有序代表操作数、完整结果类型及语义属性判等 | 重连到已登记等价代表中结果 ID 索引最小者，移除重复定义、值及图级值来源。`f54.source` 和 FIRRTL 来源不参与比较 |
 
   局部变体要求可移除的单结果运算，结果为 ≤64 位无形状二态。发布根在原位置用替身发布，其他结果登记规范别名并省略原成员。
 
@@ -282,7 +272,6 @@
 - **例子**　已先登记临时值 `x = add(a,b)`，同层另有 `y = add(a,b)` → `out = bitXor(x,y)` 改接为 `out = bitXor(x,x)`，删除 `y` 的定义和值。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `shareGraph`、`topologicalLevels`、`cseCandidate`、`expressionHash`、`equivalent`、`canonical`、`semanticAttribute`、`protectedValues`、`commitAliases`、`pruneValueMetadata`；`lib/transform/grhsim-simplify/local-rules.cpp` · `LocalRules::simplifyMember`、`simplifyExpression`、`availableIn`、`published`、`sameNativeType`、`commonExpression`、`booleanResult`、`constantBits`、`commonValue`、`expressionRegion`。
 - **相关代码**　`lib/core/op_definition.cpp` · `canCseOperation`；`lib/core/wolvrix.cpp` · `Graph::replaceAllUses`；`lib/transform/grhsim-partition/local.cpp` · `NodePlanner::planRegions`、`planMember`；`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`lowerWrites`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::value`、`pure`。
-- **原编号**　S-23、S-62。
 
 ## 表达式和读取 · `grhsim-simplify-cheapen`
 
@@ -302,9 +291,9 @@
   | `sliceArray` 自 `concat` 或 `arrayCreate` 静态取值，索引数不超过原基值秩，各轴为可解析的标量 Logic 常量，至多 4096 位，二态投影后须无未知位、可转 `uint64_t` 且严格小于轴长 | 从原基值位宽起，每轴步长除以轴长并累加 `index × stride`，末级步长须等于结果宽度，整段须落在单字段内。原地改写时清除两项旧下标证明 |
   | `sliceStatic` 直接读取仅供它使用的宽二态 `mux`，结果严格更窄。宽结果未保护且定义未声明，宽结果和窄结果无 shape，双臂为与宽结果等宽的二态标量 Logic | 改写成原条件的窄 `mux`。每臂可经视图定位同一范围的字段，已删代表值回退为原臂切片。字段偏移为零且类型与结果相同可直接使用，否则新建切片 |
 
-  单字段的定义不能是原取值，且取用宽度须小于底层构造宽度，或取用的字段须不同于原基值。取整字段且结果未保护、完整类型相同时转接，否则原地保留结果并改成 `assign`。随后从旧基值及各下标回收已死构造、等宽同域 Logic `assign` 和常量，逐项确认定义未声明、仍与候选匹配、值未保护且无使用，递归检查被删定义的操作数并清理值注记。
+  单字段的定义不能是原取值，且取用宽度须小于底层构造宽度，或取用的字段须不同于原基值。取整字段且结果未保护、完整类型相同时转接，否则原地保留结果并改成 `assign`。随后从旧基值及各下标回收已死构造、等宽同域 Logic `assign` 和常量，逐项确认定义未声明、仍与候选匹配、值仍存在且未保护、无使用，递归检查被删定义的操作数，按被删值的展示名清理 `f54.value-sources`。
 
-  窄选择提交时重新确认宽选择及独占关系，新增切片数至多为 `1 + 可删臂定义数`。可删臂未保护、定义未声明、仅供旧宽选择，且新双臂和条件均无需它，同一个旧值只计一次。删旧宽选择及可删臂，新切片继承原取值的活动率。分图后仍须满足 F54 P1/P2 的可见性和激活。
+  窄选择提交时重新确认宽选择及独占关系，新增切片数至多为 `1 + 可删臂定义数`。可删臂未保护、定义未声明、仅供旧宽选择，且新双臂和条件均无需它，同一个旧值只计一次。删旧宽选择及可删臂。分图后仍须满足 F54 P1/P2 的可见性和激活。
 
   局部变体要求中间值未发布，图中的唯一用户为同节点同域的提取。提取结果为无形状二态，尚无替身或自定义表达式。
 
@@ -317,18 +306,16 @@
 - **例子**　`a:u16 = concat(aHi:u8,aLo:u8)` 仅供 `m:u16 = mux(c:u1,a,b:u16)`，`m` 仅供 `out:u8 = sliceStatic(m,0,7)` → `loB:u8 = sliceStatic(b,0,7)`、`out = mux(c,aLo,loB)`，删除原宽选择和构造 `a`。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `cheapenGraph`、`rewriteAssemblies`、`assemblyLayouts`、`bitsView`、`throughViews`、`extractionOffset`、`fieldSlice`、`exclusivelyUsed`、`protectedValues`、`literal`、`canonical`、`setExtraction`、`setCopy`、`commitAliases`、`assemblyKind`、`pruneValueMetadata`；`lib/transform/grhsim-simplify/local-rules.cpp` · `LocalRules::simplifyExpression`、`planWideSlice`、`simplifyArrayCreateRead`、`published`、`availableIn`、`fact`、`constantBits`；`lib/transform/grhsim-simplify/local-rules.hpp` · `saveLocalExpression`。
 - **相关代码**　`lib/transform/grhsim-partition/local.cpp` · `NodePlanner::planAggregateRead`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`。
-- **原编号**　S-46、S-47、S-71、S-48、S-68、S-69。
 
 <a id="s-72-将拼接或数组比较拆成逐字段比较"></a>
 
 ### S-15 按字段比较复合值
 
 - **做什么**　将同种构造的整体比较改为同种逐字段比较，跳过代表值相同的字段对。等类 `eq/caseEq/wildcardEq` 用 `bitAnd` 串联各字段结果，不等类 `ne/caseNe/wildcardNe` 用 `bitOr`。剩 0 对时改成等类真 `1'h1` 或不等类假 `1'h0`，剩 1 对时直接比较。保留原结果，删除两侧构造。
-- **何时适用**　比较运算符号未声明，结果为一位二态。两侧值不同但完整类型相同，未保护、定义未声明且专供该比较。初筛可穿过 S-14 的等宽视图，提交时直接查当前输入的布局。两侧同为 `concat` 或同为 `arrayCreate`，等数量且至少两字段，布局与 S-14 相同。对应字段的代表值仍存活且完整类型相同、无 shape。剩 `k` 对时新增 `max(0, 2k-2)` 个运算，由两侧构造支付，须至多为 2。新增运算继承原比较活动率。分图后仍须满足 F54 P1/P2。
+- **何时适用**　比较运算符号未声明，结果为一位二态。两侧值不同但完整类型相同，未保护、定义未声明且专供该比较。初筛可穿过 S-14 的等宽视图，提交时直接查当前输入的布局。两侧同为 `concat` 或同为 `arrayCreate`，等数量且至少两字段，布局与 S-14 相同。对应字段的代表值仍存活且完整类型相同、无 shape。剩 `k` 对时新增 `max(0, 2k-2)` 个运算，由两侧构造支付，须至多为 2。分图后仍须满足 F54 P1/P2。
 - **参数**　`F54_PROVENANCE` 启用时，将两侧构造的详细来源并入原结果运算，新增运算继承该来源。
 - **例子**　专供 `out = eq(concat(ah:u8,al:u8),concat(bh:u8,bl:u8))` 的两处未声明构造 → `out = bitAnd(eq(al,bl),eq(ah,bh))`。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `cheapenGraph`、`rewriteAssemblies`、`assemblyLayouts`、`throughViews`、`exclusivelyUsed`、`protectedValues`、`canonical`。
-- **原编号**　S-72。
 
 ### S-16 消除等价复制和恒等运算
 
@@ -344,7 +331,7 @@
   | 单操作数、输入一位的 `reduceAnd/Or/Xor`，或两操作数的代表值相同的 `bitAnd/Or`、共同代表值为一位的 `logicAnd/Or` | 取共同输入。结果及原操作数须为二态标量 Logic |
   | 二态标量 Logic 二元运算中，`bitOr/bitXor/add` 另一端为零，`mul` 另一端转 `uint64_t` 等于 1，`bitAnd` 另一端全一且至少与变量等宽，或一位变量的 `logicOr` 另一端为零、`logicAnd` 另一端为已知非零 | 取变量，可交换操作数。右端为零的 `sub/shl/lShr/aShr` 只取左端 |
   | 二态标量 Logic 二元运算 `mul/bitAnd` 有零操作数，或 `bitOr` 有完整类型等于结果的全一操作数 | 取已有吸收常量 |
-  | 转接后剩下的未声明 `assign(t)` 写入已声明且非输入的同型目标。源未保护，生产者有单结果、允许 CSE、效果为 Pure 或 ReadState，种类排除 `assign` | 把生产结果接到目标，重连对 `t` 的所有使用。同源有多个合格目标时按图序选首个，删除复制与临时值，清理已有来源及活动率注记 |
+  | 转接后剩下的未声明 `assign(t)` 写入已声明且非输入的同型目标。源未保护，生产者有单结果、允许 CSE、效果为 Pure 或 ReadState，种类排除 `assign` | 把生产结果接到目标，重连对 `t` 的所有使用。同源有多个合格目标时按图序选首个，删除复制与临时值，清理已有值来源 |
   | `grhsim-partition-local` 中可移除的单结果 `assign(x)`，源与结果同宽同符号且同为 ≤64 位无形状二态。无守卫表，或规范源无本节点定义、在本节点的定义无守卫、定义与复制同守卫 | 直接取规范源。发布根在原位置取替身值，其余登记别名并省略复制成员 |
   | `grhsim-partition-shape` 处理普通 `assign`，两侧发射存储形状（含分图选定的形状）均非空且彼此不同，总位宽与叶位宽分别相同 | 直接转发同一个扁平叶数组。形状相同沿普通赋值，其他形状转换由分图选择搬运形态 |
 
@@ -353,7 +340,6 @@
 - **例子**　`t:u8 = add(a:u8,8'h00)`、`out:u8 = bitXor(t,b:u8)` → `out = bitXor(a,b)`，删除 `t`。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `cheapenGraph`、`cheaperOperand`、`removeNamedCopies`、`literal`、`zero`、`one`、`allOnes`、`topologicalLevels`、`protectedValues`、`canonical`、`compress`、`commitAliases`、`pruneValueMetadata`；`lib/transform/grhsim-simplify/local-rules.cpp` · `LocalRules::simplifyExpression`、`availableIn`、`published`、`sameNativeType`；`lib/transform/grhsim-simplify/shape-rules.hpp` · `sameFlatArrayLayout`。
 - **相关代码**　`lib/core/op_definition.cpp` · `canCseOperation`；`lib/core/wolvrix.cpp` · `Graph::sameValueType`、`Graph::replaceResult`、`Graph::replaceAllUses`、`detail::mergeFirrtlProvenance`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`。
-- **原编号**　S-24、S-25、S-26、S-27、S-28、S-29、S-30、S-34、S-61。
 
 <a id="s-73-将数组读取结果的多路选择移到下标"></a>
 
@@ -367,8 +353,8 @@
   | --- | --- |
   | 共享解析沿至多 15 层单输入等宽 Logic `assign` 查常量，共检查至多 16 个定义 | 按常量生产值的符号定宽，再按最终索引符号解释。遇 X/Z、有符号负值或解析失败返回无结果，超过 64 个有效位时返回 `uint64_t` 最大值。有数值即以严格小于界裁定，界外不继续分析 |
   | 共享解析无结果，宽度至多 64 位。无符号类型的最大位模式严格小于界 | 记录动态界内证明 |
-  | 共享解析无结果，宽度至多 64 位，其余情形走位事实 | 可置位掩码严格小于界才给出界内证明，与已知置位掩码相同时还给出唯一静态下标。二态常量先投影 X/Z，可恢复某些普通数组读的有符号位模式 |
-  | 逆拓扑找到同源读的 mux 树，所有不同 ID 的下标能逐轴证明唯一界内，恰一轴有不同数值 | 用原条件构建对应的下标 mux 树。用一次读替代根运算，保留根结果和活动率。新读沿用首叶的其他轴，并删去其余成员。下标 mux 继承对应原 mux 活动率和启用时的详细 FIRRTL 来源，原根合并其余被删成员的详细来源 |
+  | 共享解析无结果，宽度至多 64 位，其余情形走位事实 | 可置位掩码严格小于界才给出界内证明，与已知置位掩码相同时还给出唯一静态下标。二态常量先投影 X/Z。共享解析因有符号负值失败时，普通数组读可继续以无符号位模式证明界内，直接状态读的收紧边界排除符号位为 1 的模式 |
+  | 逆拓扑找到同源读的 mux 树，所有不同 ID 的下标能逐轴证明唯一界内，恰一轴有不同数值 | 用原条件构建对应的下标 mux 树。用一次读替代根运算，保留根结果。新读沿用首叶的其他轴，并删去其余成员。启用详细 FIRRTL 来源时，下标 mux 继承对应原 mux 的来源，原根合并其余被删成员的来源 |
 
   位事实从深度 16 开始，递归减一，共享 128 次合格值访问。无法分析时可置位取位宽内全一，已知置位取零。支持 `constant/assign/concat/sliceStatic/bitNot/bitAnd/bitOr/bitXor/bitXnor/mux`。扩宽 `assign` 的输入和结果符号须相同，拼接总宽须匹配且移位偏移在 0～63。静态切片的源至多 64 位、切片偏移在 0～63。逐位非结果不宽于输入，二元逐位结果不宽于最宽输入，两端均有符号才符号扩展。mux 双臂须与结果等宽，可置位取并集，已知置位取交集。
 
@@ -379,7 +365,6 @@
 - **例子**　`v0 = sliceArray(A:logic<16,[2]>,1'b0)` 和 `v1 = sliceArray(A,1'b1)` 仅供 `out:u8 = mux(s:u1,v1,v0)` → `i = mux(s,1'b1,1'b0)`、`out = sliceArray(A,i)`，下标恒在界内，记录 `[-1]`、`[1]`。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `cheapenGraph`、`topologicalLevels`、`collectArrayMux`、`rewriteArrayMuxes`、`exclusivelyUsed`、`protectedValues`、`annotateReadAccesses`、`readAxes`、`readIndex`、`indexBits`、`scalarIndex`、`literal`、`indexMask`。
 - **相关代码**　`lib/transform/constant_index.hpp` · `boundedConstantIndex`、`constantIndexImpl`；`lib/transform/grhsim-simplify/shape-rules.cpp` · `appendReadIndexes`；`lib/transform/grhsim-emit/shape.cpp` · `readAddress`、`Lowering::pure`、`Lowering::projectedRead`。
-- **原编号**　S-73、S-49、S-50。
 
 ## 状态和写口 · `grhsim-simplify-state`
 
@@ -397,12 +382,11 @@
   | 六种规范写口中，写数据直接来自 `mux`，选择端为同一个一位二态无形状使能，真臂与 mux 结果完整类型相同 | 保留原使能并直接写真臂 |
   | 标量写数据直接来自 `mux`，选择端和写使能均为一位二态无形状 Logic，更新臂与 mux 结果同型。保持臂为轮首值且通过前序写检查 | 假臂保持时先匹配，须旧使能获证全一或 mux 仅供本写且可删。真臂保持时两项都须成立。假臂保持直接取选择端，真臂保持取 `logicNot`。新条件与旧使能不同且后者并非恒一时用 `bitAnd` 相与，数据改为更新臂 |
 
-  变体按表中次序尝试。全零、全一证明用直接定义的至多 4096 位无形状 Logic 数字常量，按二态规则投影 X/Z，再要求无未知位并检查位模式。写改接后，mux 结果无使用、其定义和结果符号未声明、结果未接图端口或可解析的外部实例端口时回收该定义和值，清理有符号名的值注记。新运算继承原 mux 活动率。
+  变体按表中次序尝试。全零、全一证明用直接定义的至多 4096 位无形状 Logic 数字常量，按二态规则投影 X/Z，再要求无未知位并检查位模式。写改接后，mux 结果无使用、其定义和结果符号未声明、结果未接图端口或可解析的外部实例端口时回收该定义和值，清理有符号名的值来源。
 - **参数**　`-identity=1` 启用第一种变体，`-self-hold=1` 启用其余变体。`F54_PROVENANCE` 启用时，新运算和改写后的写口合并写口与 mux 的详细来源。
 - **例子**　对共同事件门 `f`、选择端 `c:u1`、同型更新值 `u`、目标 `q` 的轮首读 `r`，首写 `registerWritePort(f,1'b1,mux(c,u,r); q,0)` → `registerWritePort(f,c,u; q,0)`，操作数依次为事件门、写使能、数据。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `optimizeStateWrites`、`rewriteHolds`、`planHold`、`currentState`、`throughViews`、`bitsView`、`binaryBit`、`complementary`、`literal`、`zero`、`allOnes`、`addWriteExpression`、`externalPortValues`、`removableMux`、`pruneValueMetadata`。
 - **相关代码**　`lib/dialect/grhsim/ops.cpp` · `isWriter`、`writerDataOperandIndex`。
-- **原编号**　S-51、S-52、S-53。
 
 ### S-19 归并有序同门标量写
 
@@ -415,15 +399,15 @@
   | 后写使能恒零 | 跳过该次更新，保留累计使能和数据 |
   | 轮数保护生效，累计和后写数据 ID 不同，累计使能未证恒零且两使能非直接互补 | 结束当前归并。后写使能恒零的分支优先 |
   | 使能同值、后写恒一或累计恒零 | 使用后写使能及数据 |
-  | **待迁移 P-130**　其余不同使能，两个均未证恒零且后写未证恒一 | 取使能并集。数据 ID 同则沿用原值，否则用 `mux(后写使能,后写数据,累计数据)`。每折入一条写口至多新增一个运算 |
+  | **待迁移**　其余不同使能，两个均未证恒零且后写未证恒一 | 取使能并集。数据 ID 同则沿用原值，否则用 `mux(后写使能,后写数据,累计数据)`。每折入一条写口至多新增一个运算 |
 
-  并集先用已有的恒一累计使能。在两使能直接互补时，改查一位二态无形状恒一值，优先查排序后尚存写口的使能，再按图序查常量结果，缓存首次查询的有无和结果。仍无并集则可用已有的同操作数 `bitOr` 或 `logicOr`，顺序任意，结果须为一位二态无形状，多个取最小值 ID 索引。无并集且数据 ID 相同时新建 `bitOr`，数据 ID 不同时在该写口停止并从该口继续。直接互补且实际采用查到的恒一值才计入互斥合并。新增运算取后写之前一条写口的活动率，启用详细来源时记这两条写的来源。
+  并集先用已有的恒一累计使能。在两使能直接互补时，改查一位二态无形状恒一值，优先查排序后尚存写口的使能，再按图序查常量结果，缓存首次查询的有无和结果。仍无并集则可用已有的同操作数 `bitOr` 或 `logicOr`，顺序任意，结果须为一位二态无形状，多个取最小值 ID 索引。无并集且数据 ID 相同时新建 `bitOr`，数据 ID 不同时在该写口停止并从该口继续。直接互补且实际采用查到的恒一值才计入互斥合并。启用详细来源时，新增运算记录后写及它之前一条写口的来源。
 
   轮数保护见 S-20。非事件驱动的无条件 `initial` 系统任务也保护本规则。
 - **参数**　`-coalesce=1`。
 - **例子**　`registerWritePort(f,a,d; q,0)`、`registerWritePort(f,b,d; q,1)` → `registerWritePort(f,bitOr(a,b),d; q,1)`。两写同门 `f`、同数据 `d`，`a,b` 为不同二态一位使能且无已有并集。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` · `optimizeStateWrites`、`coalesceWriters`、`compatibleMask`、`binaryBit`、`literal`、`zero`、`allOnes`、`existingEnableUnion`、`complementary`、`addWriteExpression`、`isAlwaysEnabled`；`lib/transform/grhsim-simplify/passes.cpp` · `optimizeState`、`roundProtection`、`isUnconditionalInitialTask`。
-- **原编号**　S-54、P-130（不同使能归并，待迁移至分图）。额外 OR 或 mux 与减少的写在不同条件下运行，收益依赖活动率和分区。同一趟归并的覆盖分支消费累计使能和数据，后续声明化简消费改后的写数据和转移签名，下一轮还可能消除或共享新增 OR、mux。迁移须保留有序归并决策和各处消费结果。
+- **待迁移**　不同使能归并待迁移至分图。额外 OR 或 mux 与省掉的写在不同条件下运行，收益取决于各自所在分区的激活情况。同一趟归并的覆盖分支消费累计使能和数据，后续声明化简消费改后的写数据和转移签名，下一轮还可能消除或共享新增 OR、mux。迁移须保留有序归并决策和各处消费结果。
 
 ### S-20 删除无需保存的状态
 
@@ -443,7 +427,6 @@
 - **例子**　`q` 初值 `8'hA5`，仅有 `registerWriteMaskPort(f,en,8'h15,8'h0f; q,0)`，其中 `f` 为事件门、`en` 为写使能，低四位经掩码写后仍为 `4'h5`。`registerReadPort(; regSymbol=q)` → `constant(8'hA5)`，删除声明及写。
 - **代码位置**　`lib/transform/grhsim-simplify/state-declarations.cpp` · `collectStates`、`protectedState`、`literalBits`、`constantBits`、`preservesInitialValue`、`optimizeStateDeclarations`、`eraseState`；`lib/transform/grhsim-simplify/passes.cpp` · `optimizeState`、`roundProtection`、`isUnconditionalInitialTask`；`lib/transform/grhsim-simplify/eliminate.cpp` · `isAlwaysEnabled`。
 - **相关代码**　`lib/dialect/grh/builders.cpp` · `explicitStateInitSpec`、`stateInitSpec`。
-- **原编号**　S-55、S-56。
 
 ### S-21 共享转移等价的寄存器
 
@@ -452,7 +435,6 @@
 - **参数**　`-duplicate=1`。关闭 `-invariant` 后，能证明保持初值的状态也可参与共享。
 - **例子**　两个同型寄存器 `q0,q1` 初值均为 `8'h00`，分别仅有 `registerWritePort(f,en,d; q0,0)` 和 `registerWritePort(f,en,d; q1,4)`，同用事件门 `f`、使能 `en` 和非恒定数据 `d`。图序先保留 `q0`，`q1` 的读口改指 `q0`，删除 `q1` 及其写口。
 - **代码位置**　`lib/transform/grhsim-simplify/state-declarations.cpp` · `collectStates`、`protectedState`、`literalBits`、`transitionHash`、`sameTransition`、`optimizeStateDeclarations`、`eraseState`。
-- **原编号**　S-57。
 
 ### S-22 标注同门同使能的候选写组
 
@@ -462,7 +444,7 @@
 - **例子**　`registerWritePort(f,en,d0; q,0)` 与 `registerWriteArrayPort(f,en,i,d1; A,0)` 取得同一组号。同使能的 `latchWritePort(en,d2,m; L,0)` 使用空事件门键，单独出现时无组号。
 - **代码位置**　`lib/transform/grhsim-simplify/passes.cpp` · `annotateWriteGroups`、`optimizeState`、`StagePass::run`。
 - **相关代码**　`lib/dialect/grhsim/ops.cpp` · `isWriter`；`lib/transform/grhsim-partition/order.cpp` · `groupWrites`、`optimizeOrderedGraph`；`lib/transform/grhsim-partition/duplicate.cpp` · `canReceive`；`lib/transform/grhsim-partition/shape.cpp` · `writeGroupId`、`planGuardedWrites`。
-- **原编号**　P-131（待迁移至分图）。标签改动参与化简循环的收敛判断，组数和成员数进入逐轮统计。迁移要保留收敛判断和统计，并保持最终标签。
+- **待迁移**　候选标注待迁移至分图。标签改动参与化简循环的收敛判断，组数和成员数进入逐轮统计。迁移要保留收敛判断和统计，并保持最终标签。
 
 ## 超节点局部化简 · 由 `grhsim-partition-local` 调用
 
@@ -494,7 +476,6 @@
 - **例子**　`v=concat(4'h0,x:UInt<4>)`，`bitAnd(v,8'h0f)` → `v`。另一个 7 位结果 `add(a:UInt<6>,b:UInt<6>)` 由上界 7 证明只需 `std::uint8_t` 转换，省去 `& 0x7fULL`。
 - **代码位置**　`lib/transform/grhsim-simplify/local-rules.cpp` · `LocalRules::simplifyExpression`、`expressionWidth`、`knownExpressionWidth`、`width`、`knownResult`、`knownIdentity`、`bits`、`supportsKnownBits`、`constantBits`、`boundedWidth`、`booleanResult`；`lib/transform/grhsim-simplify/local-bits.hpp` · `KnownBits::constant`、`complete`、`truth`、`resize`、`slice`、`localConstantBits`、`localBitwise`。
 - **相关代码**　`lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`publish`、`makeOperation`、`addAssembly`、`literal`。
-- **原编号**　S-63、S-64、S-65。
 
 ### S-24 用条件化简选择臂
 
@@ -511,7 +492,6 @@
 - **例子**　同域的 `mux(c,mux(c,a,b),d)` → `mux(c,a,d)`，`c` 为 1 位，三种数据均为无符号 8 位。
 - **代码位置**　`lib/transform/grhsim-simplify/local-rules.cpp` · `LocalRules::simplifyExpression`、`planSelect`、`fact`、`sameRegion`、`availableIn`、`sameNativeType`、`width`。
 - **相关代码**　`lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`predicate`。
-- **原编号**　S-66、S-67。
 
 ## 形态规划中的化简 · 由 `grhsim-partition-shape` 调用
 
@@ -525,7 +505,7 @@
 
   | 适用条件 | 结果 |
   | --- | --- |
-  | `sliceArray`、带索引的状态读以及局部直读和行投影。行投影依序拼接原行读与消费者的索引属性。常量下标缺项取 `-1`，界内证明缺项按未证明。轴上界 `limit` 通常为轴长，有符号 `registerReadArrayPort` 的索引宽 `w` 为 1～63 位时取 `min(轴长, 2^(w-1))`，比较用私有无符号位型 | `0 ≤ c < limit` 的常量下标乘后续轴长之积并计入常数偏移，跳过本轴动态项和检查。其余保留动态项，仅 `readInBoundsAttr` 恰为 1 时省检查。步长为 1 省乘法，常数偏移为 0 省加法，空偏移为 `0`。有符号状态数组读的边界语义见发射表的扁平数组读取规则 |
+  | `sliceArray`、带索引的状态读以及局部直读和行投影。行投影依序拼接原行读与消费者的索引属性。常量下标缺项取 `-1`，界内证明缺项按未证明。轴上界 `limit` 通常为轴长，有符号 `registerReadArrayPort` 的索引宽 `w` 为 1～63 位时取 `min(轴长, 2^(w-1))`，比较用私有无符号位型 | `0 ≤ c < limit` 的常量下标乘后续轴长之积并计入常数偏移，跳过本轴动态项和检查。其余保留动态项，仅 `readInBoundsAttr` 恰为 1 时省检查。步长为 1 省乘法，常数偏移为 0 省加法，空偏移为 `0`。有符号状态数组读的边界语义见 [E-13](emit-rules.md#e-13-扁平数组读取构造和组合更新) |
   | 普通 `shl/lShr/aShr/sliceDynamic`。省检查的判据为 `shiftWidth < 32 && (1ULL << shiftWidth) <= width`。左移的 `width` 为源与结果的最大宽度，其余为源宽，均以位计。移位量按无符号位型 | 直接移位，仍转换并发布结果。条件不成立时保留 `shift < width` 检查，越界的有符号 `aShr` 由源符号决定全 1 或全 0，其余取 0 |
   | 普通 `sliceStatic` 无优先应用的局部替身或投影，`sliceStart ≥ 源宽` 或 `sliceStart ≤ -结果宽` | 无形状位串发布 `0`，有元素形状时发布目标私有类型的 `{}` |
 
@@ -533,29 +513,27 @@
 - **例子**　`lShr(x:UInt<32>,s:UInt<5>)` → 直接右移。若 `s:UInt<6>`，保留 `s < 32`，越界取 0。
 - **代码位置**　`lib/transform/grhsim-simplify/shape-rules.cpp` · `appendReadIndexes`；`lib/transform/grhsim-simplify/shape-rules.hpp` · `foldReadAddress`、`shiftAlwaysInRange`、`sliceHasNoOverlap`。
 - **相关代码**　`lib/transform/grhsim-emit/shape.cpp` · `readAddress`、`Lowering::pure`、`projectedRead`。
-- **原编号**　S-31、S-32、S-33。
 
 ## Pass 清单
 
-`lib/transform/pass_factory.cpp` 的 `makePass` 将 9 个 `grhsim-simplify-*` pass 交给 `lib/transform/grhsim-simplify/passes.cpp` 的 `makeSimplifyPass`，由 `StagePass::run` 选图执行。活动率 pass 由 `guide::makeGuideStaticActivityPass` 独立创建。除投影与导入，各化简 pass 均要求 `f54.stage1-imported=true`。下表按驱动次序列出相邻的指导、分图准备和局部调用。
+`lib/transform/pass_factory.cpp` 的 `makePass` 将 8 个 `grhsim-simplify-*` pass 交给 `lib/transform/grhsim-simplify/passes.cpp` 的 `makeSimplifyPass`，由 `StagePass::run` 选图执行。除投影与导入，各化简 pass 均要求 `f54.stage1-imported=true`。化简统计由 `grhsim-stats` 的 `-part=simplify` 选择。下表同时列出化简阶段运行的分图准备和分图阶段的局部化简入口。
 
 | Pass | 入口 | 日程与行为 | 规则 |
 | --- | --- | --- | --- |
-| `grhsim-simplify-project-two-state` | `lib/transform/grhsim-simplify/passes.cpp` · `projectTwoState` | 按入口选择在导入前投影逻辑域。 | S-01 |
+| `grhsim-simplify-two-state` | `lib/transform/grhsim-simplify/passes.cpp` · `projectTwoState` | 按入口选择在导入前投影逻辑域。 | S-01 |
 | `grhsim-simplify-import` | `lib/transform/grhsim-simplify/import.cpp` · `importGraph` | 建立声明、初值、写口、调用、事件门和来源注记。已导入时直接返回。 | S-02～S-06 |
 | `grhsim-simplify-normalize` | `lib/transform/grhsim-simplify/normalize.cpp` · `normalizeGraph` | 依次展开透明读、分离环内索引状态读、拆解位依赖、收缩残余组合环。 | S-07～S-10 |
-| `grhsim-guide-static-activity` | `lib/transform/grhsim-guide/static-activity.cpp` · `makeGuideStaticActivityPass`、`StaticActivityPass::run`、`guide::annotateActivity` | 规范化之后、化简迭代之前发布分图指导注记。运算 `f54.activity` 和图 `f54.activity-default` 均置 `1.0`，清除逐值覆盖 `f54.value-activities`。后续化简维护注记，`guide::setActivity` 接受有限的 `[0,1]` 率。 | — |
-| `grhsim-simplify-eliminate` | `lib/transform/grhsim-simplify/eliminate.cpp` · `eliminateGraph` | 删除不可达代码、折叠常量，有折叠时再清死代码。 | S-11、S-12 |
+| `grhsim-simplify-fold` | `lib/transform/grhsim-simplify/eliminate.cpp` · `eliminateGraph` | 删除不可达代码、折叠常量，有折叠时再清死代码。 | S-11、S-12 |
 | `grhsim-simplify-share` | `lib/transform/grhsim-simplify/eliminate.cpp` · `shareGraph` | 逐拓扑层共享等价单结果运算。 | S-13 的全图共享 |
 | `grhsim-simplify-cheapen` | `lib/transform/grhsim-simplify/eliminate.cpp` · `cheapenGraph` | 化简构造与提取、转接恒等式与公开副本、改写数组读取并标注下标事实。 | S-14～S-17 |
 | `grhsim-simplify-state` | `lib/transform/grhsim-simplify/passes.cpp` · `optimizeState`；`lib/transform/grhsim-simplify/eliminate.cpp` · `optimizeStateWrites`；`lib/transform/grhsim-simplify/state-declarations.cpp` · `optimizeStateDeclarations` | 依次化简写口和声明、标记写组，记录改写计数与前后的状态数及写口数。 | S-18～S-22 |
-| `grhsim-partition-decode` | `lib/transform/grhsim-partition/decode.cpp` · `annotateDecodeFamilies` | 化简迭代结束后标记解码族，见[分图表](partition-rules.md)的解码候选规则。 | — |
+| `grhsim-partition-decode` | `lib/transform/grhsim-partition/decode.cpp` · `annotateDecodeFamilies` | 化简迭代结束后标记解码族。 | [P-01](partition-rules.md#p-01-准备解码候选并建立初始组合节点) |
 | `grhsim-simplify-verify` | `lib/transform/grhsim-simplify/verify.cpp` · `verifyGraph`；`lib/transform/grhsim-simplify/passes.cpp` · `StagePass::run`、`writeCheckpoint` | 按表末清单校验，全部通过且指定路径时保存含来源位置的检查点。 | — |
-| `grhsim-simplify-stats` | `lib/transform/grhsim-simplify/passes.cpp` · `StagePass::run`、`writeStats` | 汇总运算、固定点、构造和读取改写及状态统计。F54 沿用 `stage1/model.json` 与原报告版本字段。 | — |
+| `grhsim-stats`（`-part=simplify`） | `lib/transform/grhsim-simplify/passes.cpp` · `makeSimplifyStatsPass`、`StagePass::run`、`writeStats` | 汇总运算、固定点、构造和读取改写及状态统计。F54 沿用 `stage1/model.json` 与原报告版本字段。 | — |
 | `grhsim-partition-local` | `lib/transform/grhsim-partition/local.cpp` · `buildLocalPlan` | 在已定序节点内执行局部化简，供读写和缓存规划使用。 | S-13、S-14、S-16、S-23、S-24 交错应用，收尾时 S-11 |
 | `grhsim-partition-shape` | `lib/transform/grhsim-simplify/shape-rules.cpp` · `appendReadIndexes`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::projectedRead` | 在形态扫描中调用化简规则并落实到计划。 | S-16 的布局转发、S-25 的范围化简 |
 
-`scripts/f54/simplify.py` 的 `run_simplify` 和 `optimization_loop` 按 `eliminate → share → cheapen → state` 循环，最多两轮。全轮无改动时结束。驱动采集规范化后和每轮 state 后的统计及各 pass 的改动结果。开启详细 FIRRTL 来源时，也在其余改动的 pass 之后采集来源统计。迭代后执行 `decode → verify → stats`。F55 §3.1 的目标是运行至无规则可用。
+`scripts/f54/simplify.py` 的 `run_simplify` 和 `optimization_loop` 按 `fold → share → cheapen → state` 循环，最多两轮。全轮无改动时结束。驱动采集规范化后和每轮 state 后的统计及各 pass 的改动结果。开启详细 FIRRTL 来源时，也在其余改动的 pass 之后采集来源统计。迭代后依次执行 `grhsim-partition-decode`、`grhsim-simplify-verify` 和 `grhsim-stats -part=simplify`。F55 §3.1 的目标是运行至无规则可用。
 
 ## 开关清单
 
@@ -563,13 +541,13 @@
 
 | 入口及参数 | 默认 | 行为 | 代码位置 |
 | --- | --- | --- | --- |
-| `-top=NAME`，`--top`，`F54_TOP` | pass 与 Make 空。阶段一 `run` 自动识别，`checkpoint-test` 必填。 | 优先显式名，其次图模式已选图、设计顶层。只有一个图时回退到该图。Make 非空时转发。 | `lib/transform/grhsim-simplify/passes.cpp` · `StagePass::selectGraphs`、`makeSimplifyPass`；`lib/transform/grhsim-guide/static-activity.cpp` · `StaticActivityPass::selectGraphs`、`makeGuideStaticActivityPass`；`scripts/f54/simplify.py` · `main`、`read_input`、`run_simplify`；`scripts/f54/simplify.mk` · `run_f54_stage1` |
+| `-top=NAME`，`--top`，`F54_TOP` | pass 与 Make 空。阶段一 `run` 自动识别，`checkpoint-test` 必填。 | 优先显式名，其次图模式已选图、设计顶层。只有一个图时回退到该图。Make 非空时转发。 | `lib/transform/grhsim-simplify/passes.cpp` · `StagePass::selectGraphs`、`makeSimplifyPass`；`scripts/f54/simplify.py` · `main`、`read_input`、`run_simplify`；`scripts/f54/simplify.mk` · `run_f54_stage1` |
 | `-threads=N`，`--threads`，`F54_THREADS`，`--flatten-threads`，`XS_FIRRTL_FLATTEN_THREADS`，`LOGPERF_THREADS` | 直接 pass 为 1，F54 驱动和 Make 为 4，LogPerf 包装为 16。香山 Make 变量空，`--flatten-threads` 省略或为 0 时，`event-staged` 用 4。 | 正整数传给 `-threads`，控制 `parallelFor` 的规划、测量与校验并行度。 | `lib/transform/grhsim-simplify/passes.cpp` · `makeSimplifyPass`；`include/transform/grhsim-simplify/simplify.hpp` · `parallelFor`；`scripts/f54/simplify.py` · `main`、`run_simplify`；`scripts/f54/emit.py` · `main`；`scripts/wolvrix_xs_grhsim.py` · `run_event_staged`；`scripts/f54/simplify.mk` · `F54_RUN_STAGE1`；`scripts/f54/emit.mk` · `F54_RUN_STAGE3`、`F54_ENTRY_FLAGS`；`scripts/f54/logperf.mk` · `_logperf_generate`；`Makefile` · `xs_firrtl_grhsim` |
 | `--input`，`F54_INPUT`，`--sources-manifest` | 独立 `run` 必须指定输入，两个可选变量和选项缺省为空。 | 选择 SV、FIRRTL、扁平 GRH JSON 或香山混合 FIRRTL/SV 清单。香山的 `--resume-from-flat-grh` 默认关，开启时从扁平 GRH JSON 进入阶段一，略过 XMR 解析及层级展开。 | `scripts/f54/simplify.py` · `main`、`read_input`、`run_simplify`；`scripts/f54/simplify.mk` · `run_f54_stage1`；`scripts/wolvrix_xs_grhsim.py` · `parse_args`、`run_event_staged` |
 | `--dut-dir`，`F54_HDLBITS_DUTS`，`--inputs` | 批量 `hdlbits` 和 `firrtl` 子命令各须提供对应参数。Make 的 HDLBits 目录为 `$(REPO_ROOT)/testcase/hdlbits/dut`。 | HDLBits 选 `dut_*.v`，顶层为 `top_module`。FIRRTL 逐输入选图。 | `scripts/f54/simplify.py` · `main`、`run_suite`；`scripts/f54/simplify.mk` · `run_f54_hdlbits` |
 | `--output`，`F54_WORK`，`F54_OUTPUT`，`--checkpoint-dir` | 独立 `run` 的输出必填。Make 为 `$(F54_WORK)/stage1`，`F54_WORK` 为 `$(REPO_ROOT)/ptmp/firrtl-ingest/F54/rounds/R01`。香山目录缺省为最终 GRH JSON 同级的 `event-staged/`。 | 指定报告、计时、日志和检查点根目录，`F54_WORK` 同时用于临时和批量产物路径。 | `scripts/f54/simplify.py` · `main`、`run_simplify`；`scripts/f54/simplify.mk` · `F54_RUN_STAGE1`、`run_f54_stage1`；`scripts/wolvrix_xs_grhsim.py` · `run_event_staged` |
 | `-checkpoint=PATH`，`--store-grh-checkpoints`／`--no-store-grh-checkpoints`，`--no-checkpoints`，`F54_STAGE3_CHECKPOINTS`、`XS_GRHSIM_STORE_GRH_CHECKPOINTS` | pass 路径空，常规驱动和香山默认写，Make 变量均为 1。F54 香山、ROB、LogPerf 专用包装显式关闭。 | 控制是否向 verify 传阶段一检查点路径。F54 生成驱动的 `--no-checkpoints` 缺省为关。 | `lib/transform/grhsim-simplify/passes.cpp` · `StagePass::run`、`writeCheckpoint`；`scripts/f54/emit.py` · `main`；`scripts/f54/emit.mk` · `run_f54_stage3`；`scripts/f54/rob-models.mk`；`scripts/f54/logperf.mk`；`Makefile` · `xs_firrtl_grhsim` |
-| `-model-output=PATH` | pass 路径空，F54 驱动显式传入阶段一报告路径。 | stats 将结构计数另写 JSON。 | `lib/transform/grhsim-simplify/passes.cpp` · `StagePass::run`、`writeStats`；`scripts/f54/simplify.py` · `run_simplify`、`optimization_loop` |
+| `-model-output=PATH` | pass 路径空，F54 驱动显式传入阶段一报告路径。 | `grhsim-stats -part=simplify` 将结构计数另写 JSON。 | `lib/transform/grhsim-simplify/passes.cpp` · `StagePass::run`、`writeStats`；`scripts/f54/simplify.py` · `run_simplify`、`optimization_loop` |
 | `--from-stage2`，`F54_STAGE3_FROM_STAGE2` | 关，Make 为 0，显式置 1 时转发。 | F54 生成入口从阶段二检查点加载，跳过化简。 | `scripts/f54/emit.py` · `main`、`generate_staged`；`scripts/f54/emit.mk` · `run_f54_stage3` |
 
 阶段一独立驱动的 `--simulation-model` 只接受 `event-staged`，香山脚本必填，香山根 Make 默认为 `event`。投影入口见 S-01。
@@ -580,7 +558,7 @@
 
 | 检查什么 | 失败时报告 | 代码位置 |
 | --- | --- | --- |
-| 顶层可选中，pass 参数合法且无重复，投影发生在导入前，后续 pass 已有导入标志 | `Unknown stage-one top …`、`Stage one requires a top graph or -top=NAME`、`Invalid … option: …`、`Two-state projection requires a graph before stage-one import` 或 `Stage-one import is required for …`。 | `lib/transform/grhsim-simplify/passes.cpp` · `StagePass::selectGraphs`、`makeSimplifyPass`、`projectTwoState`、`StagePass::run`。`lib/transform/grhsim-guide/static-activity.cpp` · `StaticActivityPass::run`、`makeGuideStaticActivityPass` |
+| 顶层可选中，pass 参数合法且无重复，投影发生在导入前，后续 pass 已有导入标志 | `Unknown stage-one top …`、`Stage one requires a top graph or -top=NAME`、`Invalid … option: …`、`Two-state projection requires a graph before stage-one import` 或 `Stage-one import is required for …`。 | `lib/transform/grhsim-simplify/passes.cpp` · `StagePass::selectGraphs`、`makeSimplifyPass`、`projectTwoState`、`StagePass::run` |
 | 导入输入是普通扁平 GRH。无 `grhsim.model`、未链接黑盒、实例、XMR 或已分图操作，结果定义无冲突 | `Stage one requires an ordinary flattened GRH graph`、`Unsupported blackbox module … requires a linked implementation`、`Import requires a fully flattened and resolved graph`、`Import requires an unpartitioned GRH operation` 或 `Result … has a conflicting defining operation`。 | `lib/transform/grhsim-simplify/import.cpp` · `importGraph`、`planConversion` |
 | 值类型、use-list、输入外部绑定、操作数与定义完整。已用的无驱动值可补默认值，inout 输入侧无内部生产者 | 非 Logic 缺驱动为 `undriven non-Logic value`。其余报告 `Inout port … input is already driven by …`、`Invalid input/output/inout port …`、`references an absent producer`、`has no producer or external source`、`operand is absent from the graph`、`result does not reference this operation` 或底层类型、use-list 错误。 | `lib/transform/grhsim-simplify/import.cpp` · `importGraph`。`lib/transform/grhsim-simplify/verify.cpp` · `verifyGraph` |
 | 语义节点引用有效。导入后的图声明为 `event-staged`，无待转换操作及语义所有权、绑定或边界 | `Invalid SemanticNode source`、`Expected an imported event-staged graph`、`unconverted operation in stage-one graph`、`… retains SemanticNode ownership` 或 `Stage one retains semantic bindings or boundaries`。 | `lib/transform/grhsim-simplify/import.cpp` · `sourceNames`、`planConversion`、`importGraph`。`lib/transform/grhsim-simplify/verify.cpp` · `verifyGraph` |
@@ -592,7 +570,7 @@
 | 对同一目标的写序非负且唯一，检测器的 `(信号,沿)` 唯一 | `writerOrder must be nonnegative`、`duplicate writerOrder for …`、`duplicate writerOrder with …` 或 `duplicate edge detector identity`。 | `lib/transform/grhsim-simplify/import.cpp` · `planConversion`、`importGraph`。`lib/transform/grhsim-simplify/verify.cpp` · `verifyGraph` |
 | 透明读的目标和唯一写口有效，索引状态读的前缀秩有效，有序数组更新可解析出完整合法的分组 | `… has multiple latch write ports`、`… has invalid indexed state read rank` 或具体读写目标、操作定义和布局错误。数组更新的诊断包含 `grh.combArrayUpdate requires indexCounts:int[]` 及 `operand groups exceed the operand list`。 | `lib/transform/grhsim-simplify/normalize.cpp` · `planTransparentLatchReads`、`expandIndexedRead`、`planProjection`。`lib/dialect/grh/ops.cpp` · `verifyCombArrayUpdate`、`CombArrayUpdateView`、`checkEntry` |
 | 详细 FIRRTL 来源行及回退实例注记的编码有效 | `Malformed FIRRTL provenance`、`Malformed FIRRTL provenance line` 或 `Malformed FIRRTL provenance instance`。 | `lib/core/wolvrix.cpp` · `detail::firrtlProvenance` |
-| 活动率有限且在 `[0,1]`，值注记引用有效，行格式成对且未重复，操作来源有序、去重且无空项 | `Invalid or missing default activity rate`、`invalid or missing operation activity rate`、`Invalid annotation rows in …`、`invalid or repeated annotation in …`、`invalid operation source annotation` 或 `Stage-one activity must be a finite value in [0, 1]`。 | `lib/transform/grhsim-simplify/verify.cpp` · `verifyGraph`、`verifyRows`。`lib/transform/grhsim-guide/static-activity.cpp` · `checkRate` |
+| `f54.value-sources` 以存在的值名与非空来源成对记录，无重复的值名和来源组合。`f54.source` 的操作来源有序、去重且无空项 | `Invalid annotation rows in …`、`invalid or repeated annotation in …` 或 `invalid operation source annotation`。 | `lib/transform/grhsim-simplify/verify.cpp` · `verifyGraph`、`verifyRows` |
 | 解码族普查、比较的输入和常量及行计数一致 | `Invalid stage-one decode family census`、`Invalid stage-one decoder comparison …`、`Stage-one decoder family inputs differ`、`Stage-one decoder comparison count disagrees with annotations` 或 `Stage-one decoder family requires distinct inputs and constants`。 | `lib/transform/grhsim-simplify/verify.cpp` · `verifyGraph`。`lib/transform/grhsim-partition/decode.cpp` · `readDecodeFamilies` |
 | 数组每轴下标证明的属性配对、秩、哨兵与静态事实一致 | `invalid array read proof attributes`、`array read proof rank differs from its index rank` 或 `array read proof does not follow from its index`。 | `lib/transform/grhsim-simplify/eliminate.cpp` · `verifyReadAccess` |
 | 残余反馈仅含纯操作且无嵌套固定点 | `… is effectful and lies in combinational feedback`。 | `lib/transform/grhsim-simplify/normalize.cpp` · `collectBoundary` |

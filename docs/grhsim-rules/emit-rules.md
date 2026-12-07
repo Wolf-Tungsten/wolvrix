@@ -1,34 +1,34 @@
 # GRHSIM-event 发射规则
 
-发射把分图定下的计划映射为 C++ 模型和辅助文件。编号按生成文件结构排列，调度约束见[调度模型](scheduling-model.md)，形态和分组的决定见[分图表](partition-rules.md)。本表 25 条，校验另列，待迁移 0 条。
+发射把分图定下的计划映射为 C++ 模型和辅助文件。编号按生成文件结构排列。调度约束见[调度模型](scheduling-model.md)，形态和分组见[分图表](partition-rules.md)，旧编号见[规则编号对照](rule-id-map.md)。本表 25 条，校验另列。
 
-| 编号 | 名称 | 一句话 | 原编号 |
-| --- | --- | --- | --- |
-| E-01 | 模型名称与公开接口 | 将净化后的名称、端口、公开方法和兼容入口写为宿主 C++ 接口。 | E-02、E-24、E-82 |
-| E-02 | 宿主类型与模型存储 | 按类型和已定存储布局声明值与状态，分配并构造 Impl。 | E-03、E-31、E-70 |
-| E-03 | 活动表声明与定义 | 在表头和各组源文件中按既定顺序声明、定义活动表。 | E-04 |
-| E-04 | 系统文件描述符分配与路由 | 按系统文件函数和任务的描述符语义打开、路由和关闭文件。 | E-10 |
-| E-05 | 求值入口与轮相序 | 在轮前采样输入，按 Event、Compute、NBA 迭代，收敛后发布输出并运行效果。 | E-11 |
-| E-06 | 阶段分批、作用域与超节点分段 | 按给定作用域、函数预算和段界发射批及片段，共享跨段帧。 | E-12、E-13 |
-| E-07 | 固定点体与迭代入口 | 发射固定点子图的输入、迭代及收敛后的结果发布。 | E-15、E-78 |
-| E-08 | Compute 活动字分派 | 按槽和活动字筛选可执行节点，合并各字的续轮请求。 | E-16、E-26 |
-| E-09 | 运行时计数与快照 | 在固定求值点、状态变更和位发布点计数，写出运行时快照及节点表。 | E-05、E-06、E-21、E-22 |
-| E-10 | 标量字面量与运算 | 按类型、符号和工作宽度映射标量字面量、算术、关系、逻辑及归约。 | E-32、E-33、E-34、E-35、E-36 |
-| E-11 | 位段提取和组装 | 把移位、切片、拼接和重复转为位段移动或投影。 | E-37、E-38、E-41、E-42 |
-| E-12 | 局部选择、替换和缓存 | 按 LocalPlan 发射值替换、选择变体和作用域缓存。 | E-39、E-80 |
-| E-13 | 扁平数组读取、构造和组合更新 | 把形状和下标映射为扁平叶访问、构造或副本更新。 | E-40、E-43 |
-| E-14 | 边沿脉冲与事件门 | 采样边沿脉冲，将节点的检测器列表发为事件门。 | E-44、E-81 |
-| E-15 | 系统函数的值和求值内采样 | 发射系统函数结果，并按求值轮复用有副作用的采样。 | E-45 |
-| E-16 | 系统任务的调用时机与输出 | 在使能及过程条件下调用系统任务，即时或在收敛后读取参数。 | E-46、E-47、E-48 |
-| E-17 | DPI 导入、传参与结果发布 | 按宿主 ABI 传递 DPI 标量与压缩向量并发布结果。 | E-49、E-50 |
-| E-18 | 守卫写入与状态判变 | 按使能、掩码、地址及布局写标量或数组，聚合实际变更。 | E-74、E-75、E-52 |
-| E-19 | 变化发布、活动通知与续轮 | 对变化的值、状态和门控调用发活动通知及续轮信号。 | E-17、E-18、E-19、E-73、E-77 |
-| E-20 | 剥离写的 NBA 阶段 | 按既定顺序运行各状态的剥离写并聚合 NBA 变化。 | E-14、E-76 |
-| E-21 | 初始化与状态导出 | 复位模型并应用有序初值，处理文件初始化及状态导出。 | E-20、E-51、E-79 |
-| E-22 | 端口采样与公开输出发布 | 归一化公开输入，并按既定绑定直接写、镜像或延迟发布输出。 | E-71、E-72 |
-| E-23 | 模型文件、清单与发射统计 | 写出模型文件及生成期统计，发布完整模型目录。 | E-01、E-25、E-95 |
-| E-24 | FIRRTL 来源、虚拟行与旁表 | 给生成语句写来源标记及作为调试索引的旁表。 | P-22、E-07、E-08、E-23 |
-| E-25 | 模型 Makefile 与预编译头 | 为模型对象和归档发 Makefile，并支持内部头的可选 PCH。 | E-09 |
+| 编号 | 名称 | 一句话 |
+| --- | --- | --- |
+| E-01 | 模型名称与公开接口 | 将净化后的名称、端口、公开方法和兼容入口写为宿主 C++ 接口。 |
+| E-02 | 宿主类型与模型存储 | 按类型和已定存储布局声明值与状态，分配并构造 Impl。 |
+| E-03 | 活动表声明与定义 | 在表头和各组源文件中按既定顺序声明、定义活动表。 |
+| E-04 | 系统文件描述符分配与路由 | 按系统文件函数和任务的描述符语义打开、路由和关闭文件。 |
+| E-05 | 求值入口与轮相序 | 在轮前采样输入，按 Event、Compute、NBA 迭代，收敛后发布输出并运行效果。 |
+| E-06 | 阶段分批、作用域与超节点分段 | 按给定作用域、函数预算和段界发射批及片段，共享跨段帧。 |
+| E-07 | 固定点体与迭代入口 | 发射固定点子图的输入、迭代及收敛后的结果发布。 |
+| E-08 | Compute 活动字分派 | 按槽和活动字筛选可执行节点，合并各字的续轮请求。 |
+| E-09 | 运行时计数与快照 | 在固定求值点、状态变更和位发布点计数，写出运行时快照及节点表。 |
+| E-10 | 标量字面量与运算 | 按类型、符号和工作宽度映射标量字面量、算术、关系、逻辑及归约。 |
+| E-11 | 位段提取和组装 | 把移位、切片、拼接和重复转为位段移动或投影。 |
+| E-12 | 局部选择、替换和缓存 | 按 LocalPlan 发射值替换、选择变体和作用域缓存。 |
+| E-13 | 扁平数组读取、构造和组合更新 | 把形状和下标映射为扁平叶访问、构造或副本更新。 |
+| E-14 | 边沿脉冲与事件门 | 采样边沿脉冲，将节点的检测器列表发为事件门。 |
+| E-15 | 系统函数的值和求值内采样 | 发射系统函数结果，并按求值轮复用有副作用的采样。 |
+| E-16 | 系统任务的调用时机与输出 | 在使能及过程条件下调用系统任务，即时或在收敛后读取参数。 |
+| E-17 | DPI 导入、传参与结果发布 | 按宿主 ABI 传递 DPI 标量与压缩向量并发布结果。 |
+| E-18 | 守卫写入与状态判变 | 按使能、掩码、地址及布局写标量或数组，聚合实际变更。 |
+| E-19 | 变化发布、活动通知与续轮 | 对变化的值、状态和门控调用发活动通知及续轮信号。 |
+| E-20 | 剥离写的 NBA 阶段 | 按既定顺序运行各状态的剥离写并聚合 NBA 变化。 |
+| E-21 | 初始化与状态导出 | 复位模型并应用有序初值，处理文件初始化及状态导出。 |
+| E-22 | 端口采样与公开输出发布 | 归一化公开输入，并按既定绑定直接写、镜像或延迟发布输出。 |
+| E-23 | 模型文件、清单与发射统计 | 写出模型文件及生成期统计，发布完整模型目录。 |
+| E-24 | FIRRTL 来源、虚拟行与旁表 | 给生成语句写来源标记及作为调试索引的旁表。 |
+| E-25 | 模型 Makefile 与预编译头 | 为模型对象和归档发 Makefile，并支持内部头的可选 PCH。 |
 
 ## Pass 清单
 
@@ -36,10 +36,10 @@
 | --- | --- | --- |
 | `grhsim-partition-local` | `lib/transform/grhsim-partition/local.cpp` 构造发射消费的局部计划 | E-12、E-13、E-18、校验清单 |
 | `grhsim-partition-shape` 调用固定映射 | `lib/transform/grhsim-emit/shape.cpp`、`shape-internal.hpp` 按已定类型、存储、守卫和操作形态构造语句 | E-01、E-02、E-04、E-07、E-09～E-22、E-23 的发布计数 |
-| `grhsim-emit-verify` | `lib/transform/grhsim-emit/verify.cpp`、`passes.cpp` 校验调度、局部计划、形态，按需写检查点 | 校验清单 |
-| `grhsim-emit-stats` | `lib/transform/grhsim-emit/passes.cpp` 统计 Compute 成员和发射改写 | E-23 |
+| `grhsim-partition-verify-plan` | `lib/transform/grhsim-partition/verify-plan.cpp`、`passes.cpp` 校验调度、局部计划和形态，按需写检查点 | 校验清单 |
+| `grhsim-stats`（`-part=emit`） | `lib/transform/grhsim-emit/passes.cpp` 统计 Compute 成员和发射改写 | E-23 |
 | `grhsim-partition-skeleton` 调用固定骨架 | `lib/transform/grhsim-emit/skeleton.cpp` 构造公开 API、求值阶段、活动表和固定点入口 | E-01、E-03、E-05～E-09、E-14、E-19～E-22、E-24 |
-| `grhsim-emit-emit` | `lib/emit/grhsim-emit/writer.cpp`、`runtime_text.hpp` 和 `lib/transform/grhsim-emit/passes.cpp` 按骨架写模型、Makefile、清单和辅助数据 | E-01～E-04、E-09、E-23～E-25 |
+| `grhsim-emit` | `lib/emit/grhsim-emit/writer.cpp`、`runtime_text.hpp` 和 `lib/transform/grhsim-emit/passes.cpp` 按骨架写模型、Makefile、清单和辅助数据 | E-01～E-04、E-09、E-23～E-25 |
 
 ## 模型头文件和声明
 
@@ -61,12 +61,11 @@
 - **例子** `LogPerfEndpoint` 的一位无符号复位输入 `reset` 和公开方法 `eval()` → `class GrhSIM_LogPerfEndpoint` 中声明 `bool reset{};`，API 源以 `impl_->eval();` 实现公开方法。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `nameModel`、`identifier`、`addPublicPort`、`inputCode`、`Lowering::write`；`lib/transform/grhsim-emit/skeleton.cpp` · `makeSkeleton`、`addPublicApi`；`lib/emit/grhsim-emit/writer.cpp` · `writeSignature`、`renderHeader`、`renderInternal`、`renderApi`、`renderFunctions`。
 - **相关代码** `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`
-- **原编号** E-02、E-24、E-82。
 
 ### E-02 宿主类型与模型存储
 
 - **做什么** 按逻辑类型、叶宽和既定槽形态声明 C++ 成员与局部值，并发射模型存储的分配和初始化骨架。
-- **何时适用** P-45 已定元素表示，P-81／P-82 已定输入、边界及其他值的存储去向。根图和实际发射的固定点体中的 Logic 值，以及调度中的 Logic 状态均须为二态，固定点体须存在。
+- **何时适用** P-16 已定元素表示，P-15 已定输入、边界及其他值的存储去向。根图和实际发射的固定点体中的 Logic 值，以及调度中的 Logic 状态均须为二态，固定点体须存在。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -84,11 +83,10 @@
 - **例子** 同为 `UInt<65>` 的内部持久值和公开端口 → 前者的池元素类型为 `unsigned _BitInt(65)`，后者声明为 `unsigned _BitInt(128)`。
 - **代码位置** `include/transform/grhsim-emit/shape.hpp` · `nativeWidthLimit`；`lib/transform/grhsim-emit/shape.cpp` · `largeWidth`、`uintType`、`portableScalarType`、`publicType`、`privateType`、`requireTwoState`、`declareStoragePool`、`declareLocal`、`addState`、`makeOperation`；`lib/emit/grhsim-emit/writer.cpp` · `renderHeader`、`renderApi`、`writeModel`；`lib/emit/grhsim-emit/runtime_text.hpp` · `largeBitsHeader`
 - **相关代码** `lib/transform/grhsim-partition/shape.cpp` · `storageType`、`Storage::add`、`Storage::declare`、`planStorageAndScopes`、`planShape`
-- **原编号** E-03、E-31、E-70。
 
 ### E-03 活动表声明与定义
 
-- **做什么** 将每个 `ModelTable(name, entries)` 按既定表项顺序和 P-07 的表组边界发射为外部链接的常量数组。
+- **做什么** 将每个 `ModelTable(name, entries)` 按既定表项顺序和 P-24 的表组边界发射为外部链接的常量数组。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -98,7 +96,6 @@
 
 - **例子** `ModelTable(offsets, [0, 2, 4])` → 表头声明 `extern const std::size_t offsets[3];`，对应表组源定义 `constinit const std::size_t offsets[3] = {0, 2, 4,};`（合并排版）。
 - **代码位置** `lib/emit/grhsim-emit/writer.cpp` · `renderTableHeader`、`renderTables`、`writeModel`
-- **原编号** E-04。
 
 ### E-04 系统文件描述符分配与路由
 
@@ -117,7 +114,6 @@
   | 保留的 `fflush` 运行时分支 | 高位描述符完整匹配，低位描述符按位相交选登记项（包括低位相交的高位编号），然后调用 `std::fflush`。阶段三生成器的支持名白名单未收录，`$fflush` 会报 `Unsupported stage-three system task $fflush` |
 - **例子** 无文件占用且 `path` 打开成功 → `$fopen(path)` 返回 4，把 `1 + 4` 作为 `$fwrite` 的描述符会同时写标准输出和该文件。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::systemFunction`、`Lowering::systemTask`；`lib/emit/grhsim-emit/runtime_text.hpp` · `asDescriptor`、`Runtime::open`、`Runtime::taskArguments`、`Runtime::write`、`Runtime::close`、`Runtime::closeFiles`、`Runtime::reset`、`Runtime::~Runtime`
-- **原编号** E-10。
 
 ## 求值入口和阶段函数
 
@@ -137,12 +133,11 @@
 - **参数** `-max-eval-rounds`、`--max-eval-rounds`、`F54_MAX_EVAL_ROUNDS` 默认 256。香山脚本 `--max-round` 默认 100000，F54 专用香山、ROB、LogPerf 包装默认传 256。续轮及活动驱动输出配置见 E-19、E-22。
 - **例子** 常规输出，Compute 返回假且 NBA 返回假 → `p_output(); p_output_effects(); runtime_.endEval(); return;`。
 - **代码位置** `lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`、`addOutput`；`lib/emit/grhsim-emit/runtime_text.hpp` · `Runtime::beginEval`、`Runtime::endEval`。
-- **原编号** E-11。
 
 ### E-06 阶段分批、作用域与超节点分段
 
 - **做什么** 将连续语句、作用域或预定节点段写为函数与有序调用。批函数保留入口的参数和限定符，跨段值经同一帧传递。
-- **何时适用** 按 P-11 的批次方案发射，叶预算为正数 `maxFunctionOps`，后续各层为 `max(2, maxFunctionOps)` 项，严格超限才切，项为整条语句或一个既定调用。
+- **何时适用** 按 P-23 的批次方案发射，叶预算为正数 `maxFunctionOps`，后续各层为 `max(2, maxFunctionOps)` 项，严格超限才切，项为整条语句或一个既定调用。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -154,11 +149,10 @@
   | `shape.nodeSegments[N].ends` 非空 | 按界限生成 `[[gnu::noinline]] void compute_node_N_segment_K`。非空前序和尾序包住按序分批的段调用。段签名含 `[[maybe_unused]] bool& changed`，相应有效模式启用时加 `activeWord` 或 `f54_count_changed` 的引用。有帧时在末参传帧引用。 |
   | `shape.nodeSegments[N].fields` 非空 | 声明 `F54Frame_N` 类型，分段正文构造一个帧供各段共用。 |
 
-- **参数** `-max-function-ops`、`--max-function-ops`、`--event-staged-max-function-ops`、`F54_MAX_FUNCTION_OPS` 默认 64，香山显式值范围 1～2147483647。shape 的 `-segment-large-supernodes` 默认 0，对应 `--segment-large-supernodes`、`--event-staged-segment-large-supernodes` 默认省略，`F54_SEGMENT_LARGE_SUPERNODES` 默认空。有效活动字和计数设置见 E-08、E-09。块规划、段界及字段见 P-23、P-92。
+- **参数** `-max-function-ops`、`--max-function-ops`、`--event-staged-max-function-ops`、`F54_MAX_FUNCTION_OPS` 默认 64，香山显式值范围 1～2147483647。shape 的 `-segment-large-supernodes` 默认 0，对应 `--segment-large-supernodes`、`--event-staged-segment-large-supernodes` 默认省略，`F54_SEGMENT_LARGE_SUPERNODES` 默认空。有效活动字和计数设置见 E-08、E-09。块规划、段界及字段见 P-15、P-23。
 - **例子** 节点 1071 有两段且共用帧字段，未启用活动字和动态计数 → `F54Frame_1071 frame;`，逐次调用 `compute_node_1071_segment_0(changed, frame)` 和 `compute_node_1071_segment_1(changed, frame)`，尾序可读取帧上的通知掩码。
 - **代码位置** `lib/transform/grhsim-emit/skeleton.cpp` · `splitBody`、`addInput`、`addEvent`、`addOutput`、`addPhase`、`addCone`、`computeFrame`、`takeComputeBody`、`addCompute`、`addLegacyComputeWord`、`addStraightComputeWord`、`addSwitchComputeWord`。
 - **相关代码** `lib/transform/grhsim-partition/skeleton.cpp` · `planBodyBatches`。
-- **原编号** E-12、E-13。
 
 ### E-07 固定点体与迭代入口
 
@@ -169,31 +163,29 @@
   | 适用条件 | 结果 |
   | --- | --- |
   | 发射子图成员 | 能用位段汇编的成员走 `addAssembly`，其余走固定点体的普通发射。每次发布结果都会比较旧值、累积 `changed` 并更新槽。 |
-  | 调用固定点入口 | `f54_runtime::fixedPoint` 每次将 `changed` 置假并调用一次迭代体，迭代体按 E-06 的预算分批。各固定点独立计轮，返回假即成功，达到上限仍变化时报 `F54 fixed-point unit did not converge: <unit>`。 |
+  | 调用固定点入口 | `f54_runtime::fixedPoint` 每次将 `changed` 置假并调用一次迭代体，迭代体按 E-06 的预算分批。各固定点独立计轮，返回假即成功，达到上限仍变化时抛出 `std::runtime_error`，诊断为 `F54 fixed-point unit did not converge: <unit>`。 |
 
 - **参数** `grhsim-partition-skeleton` 的 `-max-fixed-point-rounds` 为正数，默认 256。F54 Python 和 Make 沿用此默认。
 - **例子** 父图传入 `x:UInt<1>`，已定子图以 `v_1` 为输入、`v_3` 为输出 → 先赋 `f54_fixed_c_1_v_1 = x;`，再调 `f54_fixed_c_1()`，将收敛后的 `f54_fixed_c_1_v_3` 发布为父图结果。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `makeOperation`、`fixedName`、`requireTwoState`、`addScopedValues`、`addField`、`addAssembly`、`Lowering::publish`；`lib/transform/grhsim-emit/skeleton.cpp` · `addFixedPoints`、`addPhase`；`lib/emit/grhsim-emit/runtime_text.hpp` · `fixedPoint`。
-- **原编号** E-15、E-78。
 
 ### E-08 Compute 活动字分派
 
 - **做什么** 将已定 Compute 顺序按活动字发为逐字分派。`p_compute()` 从 `changed = false` 开始，按字号升序调用有待执行槽的字入口，合并各字的续轮请求并返回，空 Compute 直接返回假。
-- **何时适用** `schedule.compute` 从零分配槽，槽 `i` 对应 `active_[i / 64]` 的 `i % 64` 位。`active_` 按 `schedule.nodes.size()` 向上取整为 64 位字数组，空槽为零长。`setActive(i)` 置该位，动态计数时经 `countActive`。资格掩码和扫描形态依 P-15、P-16，选中槽先清位再执行，已越过的槽若被重激活则留待下轮。
+- **何时适用** `schedule.compute` 从零分配槽，槽 `i` 对应 `active_[i / 64]` 的 `i % 64` 位。`active_` 按 `schedule.nodes.size()` 向上取整为 64 位字数组，空槽为零长。`setActive(i)` 置该位，动态计数时经 `countActive`。资格掩码和扫描形态依 P-25，选中槽先清位再执行，已越过的槽若被重激活则留待下轮。
 - **变体**
 
   | 适用条件 | 结果 |
   | --- | --- |
   | 普通 `switch` | 当前活动字与 `eligible` 相交非空才调用。取最低置位，按位分派并收窄后续扫描范围，通过 `bool& changed` 返回续轮请求。 |
   | 局部活动字 `switch` | 初始 `pending = active_[w] & eligible`，满字且所有门为真时直接用 `active_[w]`，入口省去 `eligible`。每次从本地字重算更晚的待处理位，出字时写回。`p_compute()` 以 `changed \|= compute_word_N(...)` 合并。 |
-  | `straight` | 按 8 槽一组，再逐位测试当前活动字；带门槽叠加 `eligible`，分片及组守卫走 P-15、P-18。续轮经 `bool& changed` 合并。 |
+  | `straight` | 按 8 槽一组，再逐位测试当前活动字；带门槽叠加 `eligible`，分片及组守卫走 P-25。续轮经 `bool& changed` 合并。 |
   | 字调用超批预算 | 调用分批，批入口透传 `bool& changed`，见 E-06。 |
 
-- **参数** 活动字固定 64 位。`-dispatch`、`--dispatch`、`--event-staged-dispatch`、`F54_DISPATCH` 对应的 pass 默认 `switch`。`-activity-word-registers`、`--activity-word-registers`、`--event-staged-activity-word-registers`、`F54_ACTIVITY_WORD_REGISTERS` 直接 pass 默认 0。`-inline-limits`、`--inline-limits`、`--event-staged-inline-limits`、`F54_INLINE_LIMITS` 直接 pass 默认 0，动态计数关闭时可为 `switch` 开启字节预算内联。这三组选项的 F54 Python 缺省不转发，Make 空。内联和局部字跨调用方式见 P-17、P-19、P-21，续轮和动态计数参数见 E-19、E-09。
+- **参数** 活动字固定 64 位。`-dispatch`、`--dispatch`、`--event-staged-dispatch`、`F54_DISPATCH` 对应的 pass 默认 `switch`。`-activity-word-registers`、`--activity-word-registers`、`--event-staged-activity-word-registers`、`F54_ACTIVITY_WORD_REGISTERS` 直接 pass 默认 0。`-inline-limits`、`--inline-limits`、`--event-staged-inline-limits`、`F54_INLINE_LIMITS` 直接 pass 默认 0，动态计数关闭时可为 `switch` 开启字节预算内联。这三组选项的 F54 Python 缺省不转发，Make 空。内联和局部字跨调用方式见 P-25，续轮和动态计数参数见 E-19、E-09。
 - **例子** 唤醒槽 65 → 置 `active_[1]` 的 bit 1。若字 1 选局部活动字 `switch` 且是无门满字，在该字非空时执行 `changed |= compute_word_1(pending);`，其余字的请求仍可经此标记累计。
 - **代码位置** `lib/transform/grhsim-emit/skeleton.cpp` · `addActivity`、`addCompute`、`addLegacyComputeWord`、`addSwitchComputeWord`、`addStraightComputeWord`、`splitBody`、`addPublicApi`、`ActivityPlan::markActive`；`include/transform/grhsim-emit/shape.hpp` · `activityWordBits`。
 - **相关代码** `lib/transform/grhsim-partition/skeleton.cpp` · `buildActivityPlan`、`planComputeWord`。
-- **原编号** E-16、E-26。
 
 ### E-09 运行时计数与快照
 
@@ -214,7 +206,6 @@
 - **例子** 在路径前缀 `run/counts`、offset 为 98、stride 为 2 时成功收敛到 `evalCount=16098` → 周期 8000，同次写 `run/counts.8000.bin` 和 `run/counts.latest.bin`。
 - **代码位置** `lib/transform/grhsim-emit/skeleton.cpp` · `addActivity`、`takeComputeBody`、`addPublicApi`、`addLegacyComputeWord`、`addSwitchComputeWord`、`addStraightComputeWord`、`ActivityPlan::markActive`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::publish`、`Lowering::write`、`lowerDecoder`；`lib/transform/grhsim-emit/passes.cpp` · `writeDynamicCountMetadata`、`StagePass::run`；`lib/emit/grhsim-emit/writer.cpp` · `renderDynamicCounts`、`renderApi`。
 - **相关代码** `lib/transform/grhsim-partition/shape.cpp` · `planShape`。
-- **原编号** E-05、E-06、E-21、E-22。
 
 ## 超节点函数体里的操作映射
 
@@ -238,7 +229,6 @@
 - **参数** 原生位宽上限 131072，类型映射见 E-02。
 - **例子** `UInt<8> div(a,b)` → `static_cast<std::uint8_t>((b == 0 ? 0 : a / b) & 0xffULL)`（`a,b` 在运算前转为 `std::uint32_t`）。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::publish`、`hexWord`、`quoteCpp`、`stringView`、`literal`、`parseBits`、`uintType`、`mask`、`clean`、`signedValue`、`logicValue`、`asLarge`、`narrowLarge`、`condition`；`include/transform/grhsim-emit/shape.hpp` · `nativeWidthLimit`；`lib/emit/grhsim-emit/runtime_text.hpp` · `modulo`、`signedBits`、`fromNative`、`toNative`、`any`。
-- **原编号** E-32、E-33、E-34、E-35、E-36。
 
 ### E-11 位段提取和组装
 
@@ -255,12 +245,11 @@
   | 位串 `concat(msb,…,lsb)` | 平铺从零开始由低位实参向高位实参累加，实参转目标无符号宽并左移已累积的宽度后按位 OR。平铺的数组实参在目标总宽和源叶宽均 ≤131072 位且源叶数 ≤16 时发原生投影。字内汇聚用 64 位暂存字后并入结果，配对树以相邻两项的总宽合并并传递孤项 |
   | 元素形态的 `concat` | 先落实已选的重复叶填充，其余同叶宽且偏移对齐时，标量写槽、数组用 `std::copy`，剩余位段调用 `copyBits` |
   | `copyBits(dst,dstLeaf,dstStart,src,srcLeaf,srcStart,count)` | 两个宽度参数是叶宽，两起点和位数均以位计。源界外视为零，每批最多 64 位，跨叶拆开、尾段掩码后按位 OR 写进已准备且范围足够的目标 |
-  | `replicate(x,rep)` | 从零累加，按结果宽选类型，原生算术承载至少 32 位，超宽结果先将原生源转 `LargeBits`。循环 `0 ≤ i < rep`，把 `x` 左移 `i*源总宽` 后按位 OR。整数 `rep` 与源宽均为正，乘积须可由 `int32_t` 表示且等于结果宽 |
+  | `replicate(x,rep)` | 从零累加，按结果宽选类型，原生算术承载至少 32 位，结果超过 131072 位时先将原生源转 `LargeBits`。循环 `0 ≤ i < rep`，把 `x` 左移 `i*源总宽` 后按位 OR。整数 `rep` 与源宽均为正，乘积须可由 `int32_t` 表示且等于结果宽 |
 
 - **例子** `concat(hi:UInt<1>, lo:UInt<64>)` → 65 位累加器把转成 `unsigned _BitInt(65)` 的 `lo` 并到位 0，把同类型的 `hi` 并到位 64。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::assembly`、`Lowering::publish`、`projectNative`、`addAssembly`、`declareAssembly`、`makeOperation`、`logicValue`、`signedValue`、`asLarge`、`narrowLarge`；`lib/emit/grhsim-emit/runtime_text.hpp` · `copyBits`、`getWord`、`putWord`、`wordMask`、`toNative`、`fromNative`、`signedBits`。
 - **相关代码** `lib/transform/grhsim-simplify/shape-rules.hpp` · `shiftAlwaysInRange`、`sliceHasNoOverlap`、`sameFlatArrayLayout`；`lib/transform/grhsim-partition/shape.cpp` · `inlineProjection`、`planConcat`、`planConcatLeaf`、`useRepeatFill`、`emitProducer`；`lib/dialect/grh/ops.cpp` · `ReplicateDefination::verify`。
-- **原编号** E-37、E-38、E-41、E-42。
 
 ### E-12 局部选择、替换和缓存
 
@@ -272,14 +261,13 @@
   | 局部计划指定替换源 | 首先检查 `LocalMember::replacement`，命中时直接发布对应值 |
   | 局部计划指定替换表达式 | 依次识别行读投影、常量、状态单叶读和定宽位片。行读及单叶读见 E-13。位片仅接收单段 `concat`、`bitNot/And/Or/Xor/Xnor`、`mux`。非零 `part.low` 先右移，超宽值按需收窄，再转成对应 `part.width` 的算术承载 |
   | `mux(c,t,f)` | 先查规范条件。可分别替换两臂。缺省用 `c ? t : f`；`And/Or` 用 `c` 与真臂按位与／或，`AndNot/OrNot` 用反条件与真臂按位与／或，`Condition/NotCondition` 只用条件／反条件 |
-  | 普通 Compute 路径有局部计划 | 读值先解析规范别名，装载命中用缓存，否则按局部、当前阶段、Compute 顺序找存储。谓词优先读谓词缓存，其次对读值判非零 |
+  | 普通 Compute 路径有局部计划 | 读值先解析规范别名，装载命中用缓存，否则按局部、当前阶段、Compute 顺序找存储。三处均缺时报 `Stage-three operand has no storage: …`。谓词优先读谓词缓存，其次对读值判非零 |
   | 已规划装载或谓词缓存 | 按首位置先发装载、后发谓词，通常是 `const auto f54_load_…` 和 `const bool f54_condition_…`。独立写的守卫缓存留在守卫内，分段时外层或共享守卫的缓存按寿命放入帧或片段内槽。启用来源时，独立发射的无守卫缓存记录消费者 |
 
 - **参数** 直接 local pass 的 `-loads`、`-selects` 默认 1，F54 Python 与 Make 无独立转发。局部规划的其他开关见分图表。宽度、复用次数和守卫由分图规划。来源开关见 E-24。
 - **例子** 局部计划缓存 `mux(c,t,f)` 的条件 `c` 和真值 `t` → `const auto f54_load_t = t; const bool f54_condition_c = (c != 0);`，结果表达式为 `f54_condition_c ? f54_load_t : f`。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::arrayRead`、`Lowering::projectedRead`、`Lowering::publish`、`condition`、`cacheAssignment`、`renderSegmentStorage`；`lib/transform/grhsim-emit/shape-internal.hpp` · `Lowering::value`、`Lowering::predicate`、`Lowering::storage`。
 - **相关代码** `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`emitCache`、`lowerWrites`；`include/transform/grhsim-partition/local.hpp` · `LocalNode::canonical`。
-- **原编号** E-39、E-80。
 
 ### E-13 扁平数组读取、构造和组合更新
 
@@ -298,7 +286,6 @@
 - **例子** 从 `UInt<8>[352][8]` 读取 `registerReadArrayPort(i,j=1)`，其中 `i` 为未证界内的无符号索引 → `i < 352 ? state[static_cast<std::size_t>(i)*8 + 1] : 0`。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::pure`、`Lowering::arrayRead`、`Lowering::projectedRead`、`Lowering::assembly`、`Lowering::publish`、`address`、`readAddress`、`readOrZero`、`cellAt`、`projectNative`、`addAssembly`、`makeOperation`；`lib/emit/grhsim-emit/runtime_text.hpp` · `copyBits`。
 - **相关代码** `lib/dialect/grh/ops.cpp` · `ArrayCreateDefination::verify`、`CombArrayUpdateView::CombArrayUpdateView`、`CombArrayUpdateDefination::verifyLayout`；`lib/transform/grhsim-simplify/shape-rules.cpp` · `appendReadIndexes`；`lib/transform/grhsim-simplify/shape-rules.hpp` · `foldReadAddress`；`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`planRowRead`、`emitProducer`。
-- **原编号** E-40、E-43。
 
 ### E-14 边沿脉冲与事件门
 
@@ -314,7 +301,6 @@
 - **例子** `edgeDetect(signal, edge=posedge, prevInit=1'b0)` → 发布 `!history && (signal != 0)` 再更新历史；以它和另一个脉冲 `p2` 作门 → `(p1 != 0) || (p2 != 0)`。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::make`、`Lowering::publish`、`condition`、`edgeHistory`、`parseBits`、`makeOperation`、`gate`；`lib/transform/grhsim-emit/skeleton.cpp` · `addCompute`。
 - **相关代码** `lib/dialect/grhsim/ops.cpp` · `edgeVerifier`。
-- **原编号** E-44、E-81。
 
 ### E-15 系统函数的值和求值内采样
 
@@ -335,7 +321,6 @@
 - **例子** 同一 `$time()` 操作在第 7 次求值被访问两轮 → 首次在 `epoch != 7` 时将 epoch 和该操作结果设为 7，下一轮继续读该结果。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::systemFunction`、`Lowering::publish`、`sampleEpoch`、`makeOperation`、`activateSampleNode`；`lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`、`addInput`、`addActivity`、`ActivityPlan::markActive`；`lib/emit/grhsim-emit/runtime_text.hpp` · `nextRandom`、`Runtime::random`、`Runtime::evaluationCount`、`Runtime::beginEval`、`Runtime::reset`、`Runtime::open`。
 - **相关代码** `lib/dialect/grhsim/ops.cpp` · `functionVerifier`；`include/dialect/grh/system_function.hpp` · `systemFunctionEffect`；`lib/transform/grhsim-partition/shape.cpp` · `planShape`、`planStorageAndScopes`。
-- **原编号** E-45。
 
 ### E-16 系统任务的调用时机与输出
 
@@ -357,7 +342,6 @@
 - **例子** `$strobe("%04h",data)` 的使能有效时注册回调，`data:UInt<8>` 在收敛后为 `0x2a` → 输出 `002a\n`。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::systemTask`、`Lowering::taskArgumentTable`、`Lowering::argument`、`condition`、`displayArgument`、`initialSite`、`makeOperation`；`lib/transform/grhsim-emit/shape-internal.hpp` · `Lowering::rearm`；`lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`；`lib/emit/grhsim-emit/runtime_text.hpp` · `arg`、`collectArguments`、`Runtime::task`、`Runtime::taskArguments`、`Runtime::reset`、`Runtime::beginEval`、`Runtime::endEval`、`Runtime::monitor`、`Runtime::strobe`、`Runtime::showMonitor`、`Runtime::showMonitorArguments`、`format`、`fieldNumber`、`takeField`、`renderArgument`、`detail::renderBits`。
 - **相关代码** `lib/dialect/grhsim/ops.cpp` · `taskVerifier`、`validConsumerFire`；`lib/transform/grhsim-partition/shape.cpp` · `useTaskArgumentTable`。
-- **原编号** E-46、E-47、E-48。
 
 ### E-17 DPI 导入、传参与结果发布
 
@@ -377,7 +361,6 @@
 - **例子** `dpiCall(target=r05_packed_logic, fire, enable, x:UInt<96>)`，签名有 96 位 `logic` 输入和输出 → 用两个三字 `t_vpi_vecval` 数组，打包 `x` 后传两数组的 `.data()`，返回后解包输出并发布。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::dpi`、`identifier`、`portableScalarType`、`signedValue`、`condition`、`initialSite`、`Lowering::publish`、`makeOperation`、`finishBatch`；`lib/transform/grhsim-emit/shape-internal.hpp` · `Lowering::rearm`；`lib/emit/grhsim-emit/runtime_text.hpp` · `dpiPack`、`dpiUnpack`。
 - **相关代码** `lib/dialect/grhsim/ops.cpp` · `dpiVerifier`、`verifyDpiSignature`、`dpiSignature`。
-- **原编号** E-49、E-50。
 
 ### E-18 守卫写入与状态判变
 
@@ -388,16 +371,15 @@
   | 适用条件 | 结果 |
   | --- | --- |
   | 标量，无掩码或有掩码 | 候选分别为数据、`(old & ~mask) \| (data & mask)`。非 Logic 或不超过 64 位时归一化后用 `next != old`。Logic 超过 64 位时比较位段，数据、掩码的位偏移均为 0。 |
-  | 数组，P-64 已选直接单叶 | 直接用 `auto& cell` 定位，比较 `next != cell` 后写入。 |
+  | 数组，P-13 已选直接单叶 | 直接用 `auto& cell` 定位，比较 `next != cell` 后写入。 |
   | 数组，通用单叶或连续子数组、填充 | 扁平行首为已索引的行序乘剩余叶数。按数组下标取数据／掩码叶，或从标量位串按目的叶宽移位取段。剩余一叶偏移为 0，剩余多叶为 `i*目的叶宽`。Fill 的数据总宽等于目的叶宽时复用第 0 叶或低位段。叶宽不超过 64 位走归一化比较，超过 64 位走位段比较。无掩码且源叶宽等于目标宽的宽叶路径直接赋源叶。单叶立即通知，多叶累积 `write_changed` 后通知。 |
-  | 位段判变，P-90 | `stateDiffers<Width,DataWidth,MaskWidth>` 的宽度分别是目的、数据、掩码的叶宽，`MaskWidth=0` 省掩码。偏移以位计。每 64 位取字、异或、按可选掩码过滤，末字屏蔽目的宽度以外的位，有差异即返回。标量界外为零，数组可按叶号跨叶取字。小端原生宽值先读至多 8 字节，非字节对齐且仍有数据时补一个后继字节，并清填充位。窄值或其他端序移位取字，`LargeBits` 从可用 limbs 拼字。 |
-  | P-89 已定写批 | 用立即调用的按引用捕获 `noinline` lambda 承载批。表形态无变化列时按固定次数循环，有变化列时从 constexpr 行表取池下标；非表形态逐句发射。两者均保持原写口顺序及来源覆盖。 |
+  | 位段判变，P-17 | `stateDiffers<Width,DataWidth,MaskWidth>` 的宽度分别是目的、数据、掩码的叶宽，`MaskWidth=0` 省掩码。偏移以位计。每 64 位取字、异或、按可选掩码过滤，末字屏蔽目的宽度以外的位，有差异即返回。标量界外为零，数组可按叶号跨叶取字。小端原生宽值先读至多 8 字节，非字节对齐且仍有数据时补一个后继字节，并清填充位。窄值或其他端序移位取字，`LargeBits` 从可用 limbs 拼字。 |
+  | P-20 已定写批 | 用立即调用的按引用捕获 `noinline` lambda 承载批。表形态无变化列时按固定次数循环，有变化列时从 constexpr 行表取池下标；非表形态逐句发射。两者均保持原写口顺序及来源覆盖。 |
 
-- **参数** 写入检测无独立开关。变化的标量写同时增 `touchedScalarStateCount` 和 `touchedWriteCount`，数组写口有任一叶变化时只增一次 `touchedWriteCount`。有 Compute 写者的动态计数置 `f54_count_changed`。批的行阈值（普通 8、共享守卫 2）由 P-89 选择。P-64 的 `-aggregates` 直接 local pass 默认 1。计数默认及 `-elide-perf-counters`、`-dynamic-counts` 见 E-09。
+- **参数** 写入检测无独立开关。启用性能计数时，变化的标量写同时增 `touchedScalarStateCount` 和 `touchedWriteCount`，数组写口有任一叶变化时只增一次 `touchedWriteCount`。启用动态计数且有 Compute 写者时置 `f54_count_changed`。批的行阈值（普通 8、共享守卫 2）由 P-20 选择。P-13 的 `-aggregates` 直接 local pass 默认 1。计数默认及 `-elide-perf-counters`、`-dynamic-counts` 见 E-09。
 - **例子** `registerWriteArrayPort(fire,en,i,d)` 写 352 个 1 位叶的状态：在使能成立且 `i<352` 时取 `auto& cell=q[i]`，仅 `d!=cell` 时赋值并通告。若是宽度 352 的标量全写，使用 `f54_runtime::stateDiffers<352,352>(q,d,0)` 判变。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::write`、`Lowering::groupWrite`、`Lowering::guardedWrite`、`openGuard`、`assignment`、`address`、`arrayWriteLoop`、`arrayWriteBatch`；`lib/emit/grhsim-emit/runtime_text.hpp` · `any`、`stateDiffers`、`stateWord`、`wordMask`。
 - **相关代码** `lib/transform/grhsim-partition/shape.cpp` · `writeEnable`、`dataOperand`、`useBitRangeWrite`。
-- **原编号** E-74、E-75、E-52。
 
 ## 活动通知和续轮
 
@@ -411,17 +393,16 @@
   | --- | --- |
   | 无活动目标且无重采样、无边界、Output 或仅用 Event 私有槽 | 普通归一化赋值。借用数组用 `std::copy`；须发布公开输出时先判变（借用数组用 `std::equal`，被观察的 Real 按 64 位表示比较）。固定点用 E-07 的迭代反馈。 |
   | 普通边界值，Compute 或 Event 共用持久槽 | Compute 对无形状、未被公开输出观察且不超过 64 位的 Logic 用负的判变结果形成全零／全一 `change_mask` 并无条件保存。其余用变化分支保存，Event 共用槽也走实际变化分支。普通内联字用变化掩码筛活动目标。回退表在判变后调用，普通表内把传入的全一变化掩码与读者掩码相与，含后向位的表用完整目标行并检测新增后向位。无边界的输入省读者通知，仍可发布公开输出（E-22）。动态计数只标带节点且写该值 Compute 持久槽的变化。 |
-  | P-84／P-85 已定聚合 | 内联字用 `f54_active_mask_NODE_WORD` 累积；采用共享表通知的重复值／状态用变化标志尾序发布。有分段时聚合变量用共享帧字段。 |
-  | 专用解码族 | 结果新分配为连续的同一 `std::uint8_t` 池槽。按 P-91 已定形态把输入转为 `uint64_t`，用偏移、序号表或压缩位判定树查序号，0 表示未命中。密集形态在 `input-first ≤ span` 时取 `input-first+1`，表形态在同一范围内取 `slots[input-first]`，树形态逐位选分支并在叶确认常量相等。序号变化只清旧非零序号的行、设新非零序号的行（第 `序号-1` 行）；有活动字才发读者行及偏移，无边界的行为空。任一字有后向位即整表带 `backward`，任一行需重采样即写 `resample[]`，任一结果有输出发布记录即写输出分支。动态计数置 `f54_count_changed`。 |
+  | P-18 已定聚合 | 内联字用 `f54_active_mask_NODE_WORD` 累积；采用共享表通知的重复值／状态用变化标志尾序发布。有分段时聚合变量用共享帧字段。 |
+  | Compute 节点带 `decodeFamily` | 结果须新分配为同一 `std::uint8_t` 池的连续槽，违反即报错。按 P-22 已定形态把输入转为 `uint64_t`，用偏移、序号表或压缩位判定树查序号，0 表示未命中。密集形态在 `input-first ≤ span` 时取 `input-first+1`，表形态在同一范围内取 `slots[input-first]`，树形态逐位选分支并在叶确认常量相等。序号变化只清旧非零序号的行、设新非零序号的行（第 `序号-1` 行）。有活动字才发读者行及偏移，无边界的行为空。任一字有后向位即整表带 `backward`，任一行需重采样即写 `resample[]`，有输出记录的结果按 E-22 发即时镜像或置脏位。动态计数置 `f54_count_changed`。 |
   | 就地写或 NBA 改变状态 | 按 `readers OR (writers & ~self)` 唤醒，写者兼读者时保留自身。仅写者所在字应用 `keepMask`，其余用全一掩码，内联零掩码省略。NBA 无 Compute 槽，保留全部读写者。多叶先聚合判变（E-18）。 |
   | 带事件门的副作用调用已执行 | 再置自身活动位，空门列表省略。系统任务 `initial` 走一次性标记，省再武装；拒绝的任务见 E-16 及末尾校验清单。DPI 先拼调用、结果发布和再武装，再包入调用使能及可选 `initial` 一次性条件。精确且脉冲不可观察时，自身位作后向位，按计划用局部字或成员 helper。其余只用局部 `activeWord` 或 `setActive(slot)` 置位。 |
-  | 传统／精确续轮 | 传统状态变化置 `changed=true`。精确模式后向目标为已到达或更早的槽（目标槽 ≤ 发布槽），后向位从 0 变 1 才请求额外轮，执行 `changed \|= (mask & backward & ~previous) != 0`。NBA 改变、状态被 Event 读或事件脉冲可观察时强制续轮。值的 Event 重采样要求脉冲不可观察、边界有生产者且供 Event、定义在 Event 锥外。 |
+  | 传统／精确续轮 | 传统状态变化置 `changed=true`。精确模式后向目标的槽号 ≤ 发布槽号，每个后向位仅在从 0 变 1 时请求额外轮，执行 `changed \|= (mask & backward & ~previous) != 0`。状态变化时，NBA 写、Event 读该状态或存在可观察事件脉冲均强制续轮。边界值变化请求 Event 重采样须同时满足脉冲不可观察、值有 Compute 生产者且供 Event 读取、定义在 Event 锥外。 |
 
-- **参数** 值表和状态表在超过 8 个活动字时由规划选择（P-12、P-13、P-20、P-21）。`-round-continuation`／`--round-continuation`／`--event-staged-round-continuation`／`F54_ROUND_CONTINUATION` 选 `legacy`（直接 Shape pass 默认）或 `precise`，F54 Python 缺省不传、Make 空。局部活动字开关见 E-08，动态计数开启时关闭局部字（E-09）。活动输出发布见 E-22。
+- **参数** 值或状态的通知目标超过 8 个活动字时采用共享表（P-14），表的分片和索引见 P-24。`-round-continuation`／`--round-continuation`／`--event-staged-round-continuation`／`F54_ROUND_CONTINUATION` 选 `legacy`（直接 Shape pass 默认）或 `precise`，F54 Python 缺省不传、Make 空。局部活动字开关见 E-08，动态计数开启时关闭局部字（E-09）。活动输出发布见 E-22。
 - **例子** 槽 4 写 `q:UInt<8>`，读者为槽 3、4，写者为槽 4、8：改值时置 `0x118`，自身位因读者身份保留。解码序号从 2 到 7 时，清第 1 行、置第 6 行，仅这两行发布。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::publish`、`Lowering::write`、`Lowering::systemTask`、`Lowering::dpi`、`activation`、`decoderLookup`、`lowerDecoder`、`publishOutputs`；`lib/transform/grhsim-emit/shape-internal.hpp` · `Lowering::rearm`、`appendPublications`；`lib/transform/grhsim-emit/skeleton.cpp` · `ActivityPlan::markActive`、`ActivityPlan::markComputeActive`、`ActivityPlan::valueChanged`、`ActivityPlan::valueTableChanged`、`ActivityPlan::stateChanged`、`ActivityPlan::valueMasks`、`addActivity`。
 - **相关代码** `lib/transform/grhsim-partition/shape.cpp` · `planDecoder`、`useScalarPublication`；`lib/transform/grhsim-partition/skeleton.cpp` · `activityReads`、`buildActivityPlan`；`lib/transform/grhsim-partition/verify.cpp` · `checkNbaAndActivation`。
-- **原编号** E-17、E-18、E-19、E-73、E-77。
 
 ## NBA
 
@@ -433,14 +414,13 @@
 
   | 适用条件 | 结果 |
   | --- | --- |
-  | 某状态有剥离写 | 状态语句和状态叶调用各按 P-11 分批。`p_nba()` 从 `changed=false` 开始，按状态索引升序调用状态叶，实际改值在两种续轮模式下均请求下一轮并唤醒全部状态读者和写者。 |
+  | 某状态有剥离写 | 状态语句和状态叶调用各按 P-23 分批。`p_nba()` 从 `changed=false` 开始，按状态索引升序调用状态叶，实际改值在两种续轮模式下均请求下一轮并唤醒全部状态读者和写者。 |
   | 某状态或全模型没有剥离写 | 省空状态的叶；`p_nba()` 仍存在，空模型返回初值 `false`。 |
 
-- **参数** 无独立开关。三层函数预算见 P-11 和 E-06，续轮配置见 E-19，写批选择见 P-89。
+- **参数** 无独立开关。三层函数预算见 P-23 和 E-06，续轮配置见 E-19，写批选择见 P-20。
 - **例子** 交换的 8 位状态 `a,b` 中，`write(a,fire,en,oldB)` 移到 NBA 后，`p_nba()` 调 `nba_state_0(changed)`，由其在 `fire != 0 && en != 0` 且 `oldB!=a` 时写 `a` 并置标记。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `Lowering::write`；`lib/transform/grhsim-emit/skeleton.cpp` · `ActivityPlan::stateChanged`、`addNba`、`addPhase`、`addPublicApi`。
 - **相关代码** `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`、`lowerWrites`。
-- **原编号** E-14、E-76。
 
 ## 初值和端口
 
@@ -457,45 +437,43 @@
   | 省略初值，或数组首条是文件读取／只覆盖部分叶的非常量项 | 先按类型合成缺省常量或整数组填充，两态逻辑／Real 为 0，String 为空；GRH 的四态缺省为 `x`，本发射路线要求二态逻辑。文件初始化及状态导出按下列变体。 |
   | 文件初始化（Readmem） | 显式 `InitSpec` 的类型属性向量须齐全、等长，`-1` 表示缺省范围。要求有效数组、非空路径及 `hex/bin` 格式（16/2），首项为 readmem 时先补缺省填充。缺省 `first=0,count=rows-first`，范围合法且 `count>0` 才调用 `readmem(ptr,rows,path,radix,0,first,first+count-1)` 并逐叶清理整个状态数组的位宽 |
   | 文件 token 读取 | 按空白切词、跳过行/块注释，`@address` 设十六进制地址。起始地址 `max(origin,start)`，仅在 `address≥origin`、`address-origin<count`、`start≤address≤end` 时解析数据并写入。数据词忽略下划线，X/Z/? 当零。地址达到 `size_t` 最大值后停止推进，下一显式地址恢复访问 |
-  | 状态导出 | `stream` 为 `nullptr` 时返回，否则按已定顺序输出。标量 `dump`、数组 `dumpArray` 输出 `名称=值` 后换行。标量 Logic 用十六进制，Real、String 用各自格式；数组从扁平最高位按十六进制输出，省前导零，全零为 `0`。初始化和导出按 P-11 分批。 |
+  | 状态导出 | `stream` 为 `nullptr` 时返回，否则按已定顺序输出。标量 `dump`、数组 `dumpArray` 输出 `名称=值` 后换行。标量 Logic 用十六进制，Real、String 用各自格式；数组从扁平最高位按十六进制输出，省前导零，全零为 `0`。初始化和导出按 P-23 分批。 |
 
 - **参数** 范围默认 `start=0` 和 `count=叶数-start`，标量算一叶。随机标志只用于 Fill，种子只用于 Random 或随机 Fill。初始化和状态导出无独立开关，计数控制见 E-09。
 - **例子** `q:4×UInt<8>` 的首条记录为 `Fill(value=3,start=1,count=2)` 时，先将四叶填 0，再写 `q[1]`、`q[2]` 为 3。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `addState`、`literal`、`clean`、`quoteCpp`、`displayArgument`；`lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`、`addPhase`；`lib/emit/grhsim-emit/runtime_text.hpp` · `nextRandom`、`Runtime::random`、`Runtime::reset`、`Runtime::closeFiles`、`readmem`、`ReadmemTokens::next`、`detail::visitReadmem`、`detail::parseReadmem`、`detail::readmemDigit`、`readAddress`、`dump`、`renderArgument`、`dumpArray`。
 - **相关代码** `lib/dialect/grh/builders.cpp` · `stateInitSpec`、`explicitStateInitSpec`、`validateInitSpec`。
-- **原编号** E-20、E-51、E-79。
 
 ### E-22 端口采样与公开输出发布
 
 - **做什么** 在轮前将公开输入归一化到私有表示，并在既定发布点将内部结果转换到公开类型。依计划直接写、镜像或累积脏位。
-- **何时适用** 每次 `eval` 采样普通输入和双向端口的 `_in`，目的地为私有持久槽或 P-82 已绑定公开成员。普通输出以及双向 `_out`、`_oe` 使用已定绑定。
+- **何时适用** 每次 `eval` 采样普通输入和双向端口的 `_in`，目的地为私有持久槽或 P-15 已绑定公开成员。普通输出以及双向 `_out`、`_oe` 使用已定绑定。
 - **变体**
 
   | 适用条件 | 结果 |
   | --- | --- |
   | 标量输入变化 | 先归一化，再比较 `next != destination`，只在不同后写入，按边界活动行通知实际读者，并更新适用的公开输出。 |
-  | 数组输入 | 按后续轴维长乘积从扁平叶号还原端口下标，逐叶清位宽后赋值。有直写记录时只写变动叶，其他路径逐叶写并累积变化（P-93）。整个输入采完后只发一次有效通知。没有边界或读者时省相应通知，适用的镜像或脏位仍更新。 |
+  | 数组输入 | 按后续轴维长乘积从扁平叶号还原端口下标，逐叶清位宽后赋值。有直写记录时只写变动叶，其他路径逐叶写并累积变化（P-15）。整个输入采完后只发一次有效通知。没有边界或读者时省相应通知，适用的镜像或脏位仍更新。 |
   | 传统收敛后输出或活动驱动即时镜像 | 公开类型转换中不超过 64 位的有符号 Logic 标量及同类数组叶按实际宽解释符号。数组逐叶还原下标。由 Output 锥计算后写，或随内部值发布镜像。 |
-  | P-82 指定延迟输出且有至少一个待发布源 | 以每 64 个源一字声明 `uint64_t` 脏位。收敛后用 `std::exchange` 清字、`countr_zero` 找置位、写该源全部端口，再以 `dirty &= dirty - 1` 继续。启用来源时给非空镜像代码加值来源标注。 |
+  | P-15 指定延迟输出且有至少一个待发布源 | 以每 64 个源一字声明 `uint64_t` 脏位。收敛后用 `std::exchange` 清字、`countr_zero` 找置位、写该源全部端口，再以 `dirty &= dirty - 1` 继续。启用来源时给非空镜像代码加值来源标注。 |
 
 - **参数** 输入无独立开关。阶段二 `-activity-driven-outputs`／`--activity-driven-outputs`／`--event-staged-activity-driven-outputs`／`F54_ACTIVITY_DRIVEN_OUTPUTS`，直接 cones 默认 0，F54 驱动省略用 1，Make 空；发射消费调度记录。来源开关见 E-24。
 - **例子** 1 位输入 `reset` → `next=uint8_t(model_.reset & 1)`，仅变化时写槽。若该值的延迟输出编号为 0，发布时先置脏字 0 的 bit 0，收敛后将归一化结果镜像到全部绑定端口。
 - **代码位置** `lib/transform/grhsim-emit/shape.cpp` · `inputCode`、`clean`、`activation`、`portCell`、`outputCode`、`signedValue`、`publishOutputs`、`mirrorOutputs`、`lowerDeferredOutputs`；`lib/transform/grhsim-emit/skeleton.cpp` · `ActivityPlan::valueChanged`、`addInput`、`addOutput`、`addPublicApi`。
-- **原编号** E-71、E-72。
 
 ## 清单、旁表和 Makefile
 
 ### E-23 模型文件、清单与发射统计
 
 - **做什么** 按已定 C++ 翻译单元写出模型和清单，并将模型体量、结构和导出配置写入生成期元数据。驱动在完整候选成功后发布模型目录。
-- **何时适用** 消费已校验会话中的骨架和 P-06／P-07 所定分组。函数按签名及语句顺序写出，正文每个非空行增加四空格、保留空行。固定出公开、内部、运行时、表头，`usesLargeBits` 时另出大位宽头。函数与活动表各按既定组写源文件，另有运行时和 API 源、Makefile（E-25）和 `manifest.json`。
+- **何时适用** 消费已校验会话中的骨架和 P-24 所定分组。函数按签名及语句顺序写出，正文每个非空行增加四空格、保留空行。固定出公开、内部、运行时、表头，`usesLargeBits` 时另出大位宽头。函数与活动表各按既定组写源文件，另有运行时和 API 源、Makefile（E-25）和 `manifest.json`。
 - **变体**
 
   | 适用条件 | 结果 |
   | --- | --- |
-  | 模型清单 | `schema=f54-stage3-model-v1`，`sources` 依次列函数组、表组、运行时和 API；`archive=lib<stem>.a`，C++ 文件、行、字节统计只计模型头与源。来源开启时附 `provenance_file`、`provenance_map`、`provenance_sites`、`provenance_dispatch`（E-24）。 |
+  | 模型清单 | `schema=f54-stage3-model-v1`，`sources` 依次列函数组、表组、运行时和 API，`archive=lib<stem>.a`。C++ 文件、行和字节只计 writer 登记的头与源，包括启用时的大位宽头。驱动补写的 HDLBits 别名头、旁表和 Makefile 在该统计范围之外。来源开启时附 `provenance_file`、`provenance_map`、`provenance_sites`、`provenance_dispatch`（E-24）。 |
   | 精确续轮，随清单写静态发布计数 | 仅计有 Compute 生产者的值边界和 Compute 写口。逐活动字分别数前、后向位，状态掩码排除仅是写者的自身位。兼有前后向目标的发布点两类点数均增。状态被 Event 读取以及实际值重采样标记分别贡献重采样点。有门系统任务或 DPI 各加一后向点、目标和再武装点，仅排除 `initial` 系统任务，即使可观察脉冲使运行时再武装只置位。七字段为 `forward_sites`、`backward_sites`、`forward_targets`、`backward_targets`、`event_resample_sites`、`backward_state_sites`、`rearm_sites`，写入 `compute_publications`，与运行时动态计数独立。 |
-  | 已 Verify 的发射统计 | `grhsim-emit-stats` 日志记 Compute 成员总数；指定路径时 JSON 含 `operations`、`node_operations`、`local_rewrites`、`local_rewrites_by_kind`（组合／写／调用）、`rewrites`，版本为 `f54-m3-r37-v1`。缺 LocalPlan 时局部项为零，骨架已消费 Shape 时形态项为零。完整驱动在 Skeleton 前写 `model.json`，来源开时附各 pass 的 `firrtl_provenance`。 |
+  | 发射段统计 | `grhsim-stats -part=emit` 在计划校验通过后记录 Compute 成员总数。指定路径时 JSON 含 `operations`、`node_operations`、`local_rewrites`、`local_rewrites_by_kind`（组合／写／调用）、`rewrites`，版本为 `f54-m3-r37-v1`。缺 LocalPlan 时局部项为零，骨架已消费 Shape 时形态项为零。完整驱动在骨架 pass 前写 `model.json`，来源开时附各 pass 的 `firrtl_provenance`。 |
   | 单文件落盘、外层目录发布 | 单文件二进制写 `.tmp`、记录字节，启用计行时按 65536 字节块数换行，成功后改名，出错见校验清单。F54 驱动在目标同级暂存并替换已有模型，候选改名失败会尝试恢复旧目录。HDLBits 别名仅在请求且别名头缺失时补写。 |
 
 - **参数**
@@ -512,7 +490,6 @@
 - **例子** `fileStem=grhsim_top`、函数组 0 → `grhsim_top_tu0.cpp` 从内部头 include 开始，清单列 `libgrhsim_top.a`。若一处状态发布来自槽 10、读者为槽 3 和 20 且 Event 也读该状态，则该点给前后向点数、前后向目标数、重采样点数、后向状态点数各加 1。
 - **代码位置** `lib/emit/grhsim-emit/writer.cpp` · `writeModel`、`writeFile`、`indent`、`renderFunctions`、`renderManifest`；`lib/emit/grhsim-emit/runtime_text.hpp` · `runtimeHeader`、`runtimeSource`、`largeBitsHeader`；`lib/transform/grhsim-emit/skeleton.cpp` · `countPublications`、`makeSkeleton`；`lib/transform/grhsim-emit/passes.cpp` · `StagePass::run`、`writeStatsRecord`、`writeLocalStats`。
 - **相关代码** `lib/transform/grhsim-partition/skeleton.cpp` · `buildActivityPlan`；`lib/transform/grhsim-partition/local.cpp` · `NodePlanner::run`、`buildLocalPlan`；`scripts/f54/emit.py` · `run_emit`、`generate_staged`、`publish_model`、`write_hdlbits_alias`、`generate_from_existing_entry`；`scripts/wolvrix_xs_grhsim.py` · `run_event_staged`。
-- **原编号** E-01、E-25、E-95。
 
 ### E-24 FIRRTL 来源、虚拟行与旁表
 
@@ -526,14 +503,13 @@
   | 语句主来源 | `servedValue` 优先，返回合成值来源并跳过该语句内部的 `valueSites`。其余语句有主操作时合并附加操作及来源操作；仅有 `provenanceOperations` 时取首项为主、其余为辅并标为合成。无上述来源时使用回退来源。分派及段调用可用节点来源。 |
   | 包装和嵌套 | 批和锥体包装取首条有主来源或内部标记的语句，优先取其主来源，否则取其首个内部标记的来源。包装的操作来源标为合成。一般保留内部 `valueSites`，`straight` 嵌入正文时按嵌入位置平移行偏移。 |
   | writer 查来源集 | 依次查供值、原操作、代表节点，均缺则取空集。仅供值或原操作分支会合入附加操作来源，有附加操作时累计截断数，并按文件、行、实例、模块、Scala 位置排序、去重。找不到来源所属图报 `Missing C++ provenance source graph`。输出合成标志为传入标志与来源集标志的逻辑或，空来源指针记合成。 |
-  | writer 标虚拟行与用途 | 用 `entryOrigin` 标签名和花括号，用语句来源标正文每个非空行，内部 `sites` 从其行偏移起切换来源。空行只增加物理行号。正文同时含 `case `、`: compute_node_` 且以 `); break;` 结尾，直接标 `dispatch`。其余按活动特例及更新、调用、边界、输入与特定分派、持久装载、写口守卫／写入／数组、其他调用与数组、读取、边界、调度、普通运算及其他的顺序分类；纯空格或制表行归 `other`，非空且非合成的来源提供原操作标记。 |
-  | 编号与旁表 | 虚拟行从 1 起，每函数预留 3 个加上各语句的 `1 + 换行数`。分派旁表从所有函数预留范围之后的首号开始，该起号加 Compute 槽数须至多 `INT32_MAX`，ID 转换须至多 `UINT32_MAX`。同组按来源集、用途和合成位去重，Call/Dispatch 额外区分节点。每次标注写 `#line ID "f54_provenance.fir"`，`.sites.bin` 同时记录虚拟行、指令下一行的物理行、节点 ID 加 1（无节点用 0），共 3 个小端 32 位整数、12 字节。`.functions.tsv` 索引签名，`.lines.tsv` 记每个 ID 的首个物理行。分派旁表逐槽记录 `compute_word_<slot/64>`、节点 ID、虚拟行，用物理行 0 表示合成分派。 |
+  | writer 标虚拟行与用途 | `entryOrigin` 标注函数签名和两侧花括号，语句来源标注正文每个非空行，内部 `sites` 从其行偏移起切换来源。空行只增加物理行号。正文同时含 `case `、`: compute_node_` 且以 `); break;` 结尾，直接标 `dispatch`。其余按活动特例及更新、调用、边界、输入与特定分派、持久装载、写口守卫／写入／数组、其他调用与数组、读取、边界、调度、普通运算及其他的顺序分类。纯空格或制表行归 `other`，非空且非合成的来源提供原操作标记。 |
+  | 编号与旁表 | 虚拟行从 1 起，每函数预留 3 个加上各语句的 `1 + 换行数`。分派旁表从所有函数预留范围之后的首号开始，该起号加 Compute 槽数须至多 `INT32_MAX`，ID 转换须至多 `UINT32_MAX`。同组按来源集、用途和合成位去重，Call/Dispatch 额外区分节点。每次标注写 `#line ID "f54_provenance.fir"`，`.sites.bin` 同时记录虚拟行、指令下一行的物理行、节点 ID 加 1（无节点用 0），共 3 个小端 32 位整数、12 字节。`.functions.tsv` 记录函数名、签名的物理行和虚拟行，`.lines.tsv` 记每个 ID 的首个物理行。`provenance-dispatch.tsv` 逐槽记录 `compute_word_<slot/64>`、节点 ID、虚拟行，对应的 `.lines.tsv` 行以物理行 0 表示合成分派。 |
   | 来源字典 | 各 TU 按首次出现记录局部字典，再按 TU 顺序合并为从 1 起的全局编号。来源集记录截断数和有序来源 ID，字段转义反斜杠、制表、换行及回车。`provenance.tsv` 的格式标记为 `f54-compact-v1`；`provenance/` 内含 `sources.tsv`、`sets.tsv`、`units.tsv` 和分组位置记录。 |
 
 - **参数** pass 与 F54 Python 都读取 `F54_PROVENANCE`，未设置时关，精确值 `1` 开。F54 Make 通用目标继承环境，LogPerf 包装的 `LOGPERF_PROVENANCE` 默认 1。分派选项见 E-08。
 - **例子** 某输入批首个有来源的语句取 FIRRTL 行 `A.fir:10`，虚拟行分配到 274733 → 批调用前写 `#line 274733 "f54_provenance.fir"`，位置旁表将 274733 与下一行的 C++ 物理行相连。
 - **代码位置** `lib/transform/grhsim-emit/skeleton.cpp` · `collectNodeProvenance`、`makeSkeleton`、`makeOrigin`、`takeStatement`、`takeCode`、`firstOrigin`、`scaffold`、`nodeOrigin`、`splitBody`、`addPhase`、`addCone`、`addNba`、`takeComputeBody`、`addLegacyComputeWord`、`addSwitchComputeWord`、`addStraightComputeWord`；`lib/emit/grhsim-emit/writer.cpp` · `renderFunctions`、`ProvenanceWriter::lookup`、`ProvenanceWriter::mark`、`ProvenanceWriter::lineId`、`ProvenanceWriter::writeDispatch`、`ProvenanceWriter::intern`、`linePurpose`、`purposeName`、`provenanceId`、`nodeId`、`writeSite`、`writeProvenanceFile`、`Dictionary::intern`、`writeField`、`writeDictionaries`、`writeModel`。
-- **原编号** P-22、E-07、E-08、E-23。
 
 ### E-25 模型 Makefile 与预编译头
 
@@ -551,54 +527,58 @@
 - **例子** 内部头 `grhsim_LogPerfEndpoint_internal.hpp`、`F54_MODEL_PCH=1` → `PCH := $(INTERNAL_HEADER).pch`，只有 `grhsim_LogPerfEndpoint_tu*.o` 与 `grhsim_LogPerfEndpoint_api.o` 获 PCH 对象规则。
 - **代码位置** `lib/emit/grhsim-emit/writer.cpp` · `renderMakefile`、`writeModel`。
 - **相关代码** `scripts/f54/emit.py` · `compile_command`、`compile_model`、`run_case`、`main`；`scripts/f54/emit.mk`；`scripts/f54/xiangshan-build.mk`。
-- **原编号** E-09。
 
 ## 校验清单
 
 ### 开关清单
 
-Local 或 Shape 以 Design 实例、GraphId 和 revision 识别计划。优先取走当前会话中匹配且已验的阶段二缓存，以此重建阶段三计划；否则复用有效阶段三计划，无可用计划时从图元数据读调度。两者重跑均清 Shape、骨架和已验证标记。完整驱动在规范化之后、化简迭代之前运行 `grhsim-guide-static-activity`，发射阶段按 Pass 清单执行。香山入口可按配置复制检查点，并重放 Local、Shape、Verify 比较稳定 GRH JSON。下表列跨 pass 的输入和会话选项，其余开关见相应规则的参数。
+Local 或 Shape 以 Design 实例、GraphId 和 revision 识别计划。优先取走当前会话中匹配且已验的阶段二缓存，以此重建阶段三计划。否则复用有效阶段三计划，无可用计划时从图元数据读调度。两者重跑均清 Shape、骨架和已验证标记。完整驱动按 Pass 清单执行。香山入口可按配置复制检查点，从本次 `stage3.json` 在新会话重放 `grhsim-partition-local`、`grhsim-partition-shape`、`grhsim-partition-verify-plan`，逐字节比较稳定 GRH JSON。
+
+旧检查点读入时，JSON 装载器在方言校验前跳过运算属性 `f54.activity` 和图元数据 `f54.activity-default`、`f54.value-activities`。按精确键名匹配，适用于主图、辅助图和固定点子图。旧 `event` 的 `grhsim.activity` 仍按普通属性装载。实现见 `lib/core/load.cpp`。
+
+下表列跨 pass 的输入和会话选项，其余开关见相应规则的参数。
 
 | 参数 | 默认及作用 |
 | --- | --- |
 | `-top`、独立 `--top`、`F54_TOP`、香山位置参数 `top` | pass 空时按单图 kernel、唯一设计顶层、唯一工作图的顺序选图，否则报错。 |
 | `-threads`、独立 `--threads`、香山 `--flatten-threads`、`XS_FIRRTL_FLATTEN_THREADS`、`F54_THREADS` | pass 1，独立与 F54 包装 4，香山缺省或传 0 用 4，LogPerf 包装用 `LOGPERF_THREADS` 默认 16。作用包括局部计划、形态、校验、骨架和文件发射。 |
-| `-checkpoint`、`--no-checkpoints`、`--[no-]store-grh-checkpoints`、`F54_STAGE3_CHECKPOINTS`、`XS_GRHSIM_STORE_GRH_CHECKPOINTS` | verify 的路径缺省空。独立入口和香山入口默认写，两个 Make 变量均为 1。F54 专用香山、ROB 和 LogPerf 生成包装显式关闭。独立驱动默认在阶段输出目录写 `stage3.json`。 |
+| `-checkpoint`、`--no-checkpoints`、`--[no-]store-grh-checkpoints`、`F54_STAGE3_CHECKPOINTS`、`XS_GRHSIM_STORE_GRH_CHECKPOINTS` | `grhsim-partition-verify-plan` 的路径缺省空。独立入口和香山入口默认写，两个 Make 变量均为 1。F54 专用香山、ROB 和 LogPerf 生成包装显式关闭。独立驱动默认在阶段输出目录写 `stage3.json`。 |
 | `--from-stage2`／`F54_STAGE3_FROM_STAGE2`、香山 `--resume-from-flat-grh`／`XS_GRHSIM_RESUME_FROM_FLAT_GRH_JSON` | 默认关。独立入口从已检查的阶段二图进入，香山从扁平图开始。 |
 | `--[no-]roundtrip-verify`、`XS_GRHSIM_ROUNDTRIP_VERIFY` | event-staged 默认关。根 Make 变量为 1 时沿用脚本默认，其他值传 `--no-roundtrip-verify`。 |
 | 独立 `--model`、香山 `--simulation-model`；`--input`、`F54_INPUT`、香山源位置参数、`--sources-manifest`、`XS_FIRRTL_MANIFEST`、`F54_XS_SOURCES` | 独立入口默认 `event-staged`，香山显式选它才走本链，香山根 Make 的 `XS_FIRRTL_SIMULATION_MODEL` 默认 `event`。独立 run 由调用方传输入，`F54_INPUT` 默认空；香山接收源路径或清单，根 Make 默认 `$(XS_FIRRTL_BUILD)/sources.json`，F54 香山包装默认 `ptmp/firrtl-ingest/F49/inputs/event-sources.json`。 |
 | `F54_FLAT_PROBE`；`F54_MEDIUM_INPUT`、`F54_MEDIUM_CASE`、`F54_MEDIUM_ROUTE` | 规模探针默认读 `$(REPO_ROOT)/ptmp/firrtl-ingest/F50/complete/xiangshan_flat_grh.json`；SRAM 组件默认读 `testcase/xs-components/build/no0193_runtime_profile_real100_4m_20260613/$(F54_MEDIUM_CASE)/chisel-sv/$(F54_MEDIUM_CASE).sv`，case 为 `XsReal044SramSramtemplateLarge`，路线 `event-staged`。 |
 | `--cases`、`--capacities`、`F54_TRACE_CASES`、`F54_TRACE_CAPACITIES`；`F54_XS_GENERATION_TIMEOUT`、`F54_XS_GENERATION_TIMEOUT_FLAGS` | trace CLI 两项必填，Make 为 `event pending` 和 `1 35`；香山专用生成包装的超时及宽限默认 `15m`、`--kill-after=5s`。 |
+| `--duts` | 独立发射驱动的 `hdlbits` 子命令须指定至少一个 DUT。 |
 | `WOLVRIX_F54_CROSS_NODE_VALUES` | 缺省关，驱动仅值 `1` 时附加分图跨节点值统计，LogPerf 包装显式传 1。详见[分图表](partition-rules.md)。 |
 
 ### 检查、诊断及代码位置
 
-| 检查什么 | 失败诊断或行为 | 代码位置 | 旧编号 |
-| --- | --- | --- | --- |
-| 顶层图可解析，选中图的导入标记为布尔真、`grhsim.model=event-staged` | `Unknown stage-three top …`、`Stage three requires a single top graph or -top=NAME`、`Stage three requires an imported event-staged graph` | `lib/transform/grhsim-emit/passes.cpp` · `StagePass::selectGraph`、`StagePass::run` | E-90 |
-| 发射 pass 使用 `-key=value`，值非空且键不重复。正数参数完整解析且大于零，布尔 pass 参数仅接受 0 或 1，写出须有 `-output` | `Invalid <pass> option: …`、`grhsim-emit-emit requires -output=DIR` | `lib/transform/grhsim-emit/passes.cpp` · `positive`、`applyOption`、`makeEmitPass`；`lib/transform/grhsim-partition/passes.cpp` · `applyShapeOption`、`applySkeletonOption` | E-90 |
-| Local 到 Emit 需要会话，Verify 须有当前 Shape；Verify 清旧骨架及通过标记，再汇总阶段二调度、可选 LocalPlan 和 Shape 的检查结果。通过且路径非空时，如缺阶段二调度元数据先补写，再落检查点并同步 revision | `Stage three requires a pass session from local through emit`、`Run grhsim-partition-shape on the current checkpoint in this session first`、`Run grhsim-partition-shape again to verify a consumed shape`，或报告各检查项，失败即返回 | `lib/transform/grhsim-partition/passes.cpp` · `StagePass::preparePlan`；`lib/transform/grhsim-emit/passes.cpp` · `StagePass::run` | E-90 |
-| 统计、Skeleton、Emit 须有已验证计划。Skeleton 取走 Shape，要求正数上限，动态计数、有效活动字寄存器及性能计数须相符。Emit 须有骨架且动态计数一致 | `Run grhsim-emit-verify in this session first`、`Run grhsim-partition-shape again to rebuild the skeleton`、`F54 skeleton options must be positive`、`F54 shape and skeleton dynamic counting options must agree`、`F54 shape and skeleton activity word and performance counter options must agree`、`Run grhsim-partition-skeleton in this session first`、`F54 skeleton and emit dynamic counting options must agree` | `lib/transform/grhsim-partition/passes.cpp` · `StagePass::runSkeleton`；`lib/transform/grhsim-partition/skeleton.cpp` · `planSkeleton`；`lib/transform/grhsim-emit/passes.cpp` · `StagePass::run` | E-90 |
-| 来源开启时 Verify 报告须无缺失。香山开启往返校验时从检查点在新会话重放，规范 JSON 字节相同；关闭自动检查点时须给模型目录并关闭往返 | `FIRRTL provenance missing for … operations`、`Stage-three checkpoint round trip changed stable GRH JSON bytes`、`--no-store-grh-checkpoints requires --emit-cpp-dir`、`--no-store-grh-checkpoints requires --no-roundtrip-verify` | `scripts/f54/emit.py` · `run_emit`、`generate_from_existing_entry`；`scripts/wolvrix_xs_grhsim.py` · `parse_args`、`run_event_staged` | E-90 |
-| 有 LocalPlan 时按原图、冻结分区和快照选项重算成员、表达式、替换、装载、谓词缓存、守卫。比对节点、总量及三类节点统计 | `Stage-three local plan has the wrong node count`、`Invalid stage-three local rewrite in node …`、`Stage-three local rewrite count does not match its node plans` | `lib/transform/grhsim-emit/verify.cpp` · `verifyLocalPlan`；`lib/transform/grhsim-partition/local.cpp` · `replayLocalNodes`、`NodePlanner::run` | E-91 |
-| Compute 语句、事件门、分段、分派项数、活动表标记、可选局部计划的长度等于节点数，NBA 行数等于状态数；类名和文件名非空，边界值数目与顺序不变 | 尺寸错提前结束 Shape 校验，报 `Shape partition, gates or NBA table differ from the stage-two checkpoint`；另有 `Shape lacks model class or file name`、`Shape boundary count differs from the stage-two checkpoint`、`Shape changed boundary for …` | `lib/transform/grhsim-emit/verify.cpp` · `verifyShape` | E-91 |
-| Compute 门文本非空且仅空事件门列表对应 `true`；段端点首项大于 0、递增并以语句数结束，无端点时帧字段为空 | `Compute node … has an inconsistent event gate`、`Compute node … has inconsistent segment boundaries` | `lib/transform/grhsim-emit/verify.cpp` · `verifyShape` | E-91 |
-| Compute、Event、Output、每个 NBA 状态及固定点体的语句非空，来源操作按预期覆盖成员。相邻消费同一主操作不重复推进，无标记语句保留上次位置，有 `additionalOperations` 时逐个推进。只有非解码族且 LocalPlan 标记省略时剔除预期成员 | `… contains an empty statement`、`… expected shape for …, found operation #…`、`… missing shape for …`、`Compute node … has an inconsistent local member plan` | `lib/transform/grhsim-emit/verify.cpp` · `checkStatements`、`verifyShape` | E-91 |
-| 固定点名非空且唯一，诊断非空，`bodyGraph` 可解析。实例数按原操作匹配 Compute、Event、Output 的出现次数 | `Incomplete fixed-point shape for …`、`Unexpected fixed-point instance …`、`Missing fixed-point shape for …` | `lib/transform/grhsim-emit/verify.cpp` · `verifyShape` | E-91 |
-| 精确续轮才复算活动行。Compute 槽唯一且无缺，边界／状态行数与调度一致，值回退索引、状态字半开区间有效。按 64 位字重算值实际读者（排除无 Compute owner、生产节点自身、非锁存事件的槽 0、延迟显示槽 2 起的用途），要求 `readsProducer=false`。值的目标、后向掩码和 Event 重采样按 E-19，未有发布槽时后向为 0。状态逐字比较读写掩码、Event 读标记及各写者扣自身后的发布掩码 | `Activity has no unique Compute position for every node`、`Activity rows differ from the final Compute schedule`、`Incorrect forward/backward activity for …` | `lib/transform/grhsim-emit/verify.cpp` · `checkActivity`、`verifyShape`；`lib/transform/grhsim-emit/skeleton.cpp` · `ActivityPlan::valueMasks`、`ActivityPlan::stateMasks`；`lib/transform/grhsim-partition/skeleton.cpp` · `ActivityPlan::stateMask` | E-92 |
-| 结果新入池并连续。同调度核对解码族数，空列表跳过；每族节点与归属有效，输入和结果池名非空，行数一致，形态语句和分派项各 1，活动标记与有无活动字一致。第 `i` 行槽为 `resultBase+i`，行区间从 0 连续覆盖活动字，单行可空，末端不可倒退或越界。逐行比较边界的活动字及重采样，无边界时为空且关闭；同池结果范围允许相接 | `Decoder result already has a Compute storage slot`、`Decoder result has no persistent storage slot`、`Decoder result storage is not contiguous`、`Shape decoder family count differs from the schedule`、`Incomplete decoder shape for family …`、`Decoder result or activity mismatch in family …`、`Unexpected decoder activity entries in family …`、`Decoder result slots overlap in …` | `lib/transform/grhsim-partition/shape.cpp` · `planDecoder`、`planStorageAndScopes`；`lib/transform/grhsim-emit/verify.cpp` · `checkDecoders`、`verifyShape` | E-93 |
-| 传统输出校验 Output 锥语句且无活动绑定／延迟标志。活动驱动无 Output 锥语句和分块端点，只有延迟且有绑定时 `afterOutput` 非空。绑定数等于普通输出数加双向端口数的两倍，顺序为普通输出、每个双向端口的 `_out` 后 `_oe`，对应值及 `model_.` 后缀唯一成员有效。Compute 来自 Compute 定义且为有生产者的输出边界；Event 来自 Event 定义；输入直通来自无定义的普通输入或双向输入。直接绑定要求延迟关闭且每值至多一个 | `Legacy output shape has activity-driven port bindings`、`Activity-driven output shape contains an Output cone`、`Activity-driven output shape has inconsistent deferred publication`、`Activity-driven port binding count differs from the graph`、`Invalid activity-driven binding for output port …` | `lib/transform/grhsim-emit/verify.cpp` · `checkOutputPorts`、`verifyShape` | E-94 |
-| 显式 InitSpec 非空，类型属性向量齐全等长且范围编码最小为 -1（-1 表示缺省）。`0 ≤ start ≤ 叶数`、`0 ≤ count ≤ 叶数-start`，种类、值、随机标志和种子符合 E-21 | `State initialization must not be empty`、`Incomplete typed InitSpec attributes`、`Invalid InitSpec range encoding`、`Initializer start is outside the state`、`Initializer count is outside the state`、`fill initializer requires an array`、`Initializer is missing its value`、`random flag belongs to fill initializers`、`Seed belongs to random initializers` | `lib/dialect/grh/builders.cpp` · `explicitStateInitSpec`、`validateInitSpec`；`lib/transform/grhsim-emit/shape.cpp` · `addState` | 见 E-21 |
-| 模型目录与检查点目录不重合且不是其祖先；发布入口拒绝其收到的符号链接、已有非目录和禁覆盖的非空目录。香山脚本先解析显式路径，再交给发布入口。模型文件须完整写入、能取长度和改名，计行须读到 EOF | `Model output overlaps the checkpoint directory: …`、`Model output must be a directory: …`、`Model output directory is not empty: …`、`Cannot write F54 model artifact …`、`Cannot count lines in F54 model artifact …` 或文件系统改名错误 | `scripts/f54/emit.py` · `generate_staged`、`publish_model`；`scripts/wolvrix_xs_grhsim.py` · `run_event_staged`；`lib/emit/grhsim-emit/writer.cpp` · `writeFile` | 见 E-23 |
-| 运算发射：Real 字面量完整解析，普通成员恰有一个结果，局部位片种类、存储引用及局部选择有效 | `Unsupported real literal …`、`Expected one result for …`、`Invalid stage-three projected expression`、`Stage-three operand has no storage: …`、`Invalid stage-three local selection`、`Unsupported stage-three operation …` | `lib/transform/grhsim-emit/shape.cpp` · `literal`、`Lowering::pure`、`Lowering::make`；`lib/transform/grhsim-emit/shape-internal.hpp` · `Lowering::storage` | — |
-| 重复构造的 `rep`、宽度及乘积；数组构造的元素及结果类型；组合更新的布局、分组、类型与范围 | `grh.replicate result width does not match replication count and operand width`；`grh.arrayCreate requires identical Logic element types; result must have width N*W, shape [N]+S and matching signedness/domain`；组合更新报 `grh.combArrayUpdate index count is negative or overflows`、`grh.combArrayUpdate operand groups exceed the operand list`、`grh.combArrayUpdate has operands outside its declared groups` 或基数组、结果、各组 `update N: …` 类型错误 | `lib/dialect/grh/ops.cpp` · `ReplicateDefination::verify`、`ArrayCreateDefination::verify`、`CombArrayUpdateView::CombArrayUpdateView`、`CombArrayUpdateDefination::verifyLayout` | — |
-| 边沿检测的输入、输出、边沿类型、初值、采样域和更新策略 | `edgeDetect requires one scalar Logic bit and returns an unsigned TwoState bit`、`Unknown edge mode`、`TwoState event history cannot contain X/Z`、`Event history must be a one-bit literal`、`edgeDetect requires a sampling scope and unconditional per-round history update` | `lib/dialect/grhsim/ops.cpp` · `edgeVerifier` | — |
-| 系统函数及任务名、函数效果和采样身份、任务 fire 及使能、过程类型与字面格式 | `System function name is empty`、`System function effect does not match its name`、`Non-pure function requires sample identity and scope`、`Invalid task fire/callCond`、`Task name is empty`、`Task process kind is empty`、`Literal task format requires a FIRRTL printf write`。发射名不支持或任务为 final 时分别报 `Unsupported stage-three system function $…`／`Unsupported stage-three system task $…` | `lib/dialect/grhsim/ops.cpp` · `taskVerifier`、`functionVerifier`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::systemFunction`、`Lowering::systemTask` | — |
-| 系统任务格式的宽度及精度 | `F54 display field exceeds its limit` | `lib/emit/grhsim-emit/runtime_text.hpp` · `fieldNumber` | — |
-| DPI fire 及使能、过程类型、导入和调用签名 | `Invalid DPI fire/callCond`、`DPI process kind is empty`、`DPI import does not resolve`、`DPI metadata lengths differ`、`DPI call/import hasReturn differs`、`Unknown DPI argument direction`、返回类型或入出参数数量/类型不匹配诊断。发射拒绝 >64 位 Logic 返回值并报 `DPI packed vectors require output arguments` | `lib/dialect/grhsim/ops.cpp` · `dpiVerifier`、`dpiSignature`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::dpi` | — |
-| readmem 的数组形状、路径、格式、范围及运行时进制/文件内容 | `readmem requires an array, a file and hex/bin format`、`Initializer start is outside the state`、`Initializer count is outside the state`、`F54 readmem radix`；地址非法、X/Z/?、空或溢出，界内数据词非法或空，块注释未结束及 I/O 失败分别报 `F54 invalid readmem digit`、`F54 readmem address contains unknown bits`、`F54 readmem address is empty`、`F54 readmem address overflow`、`F54 readmem has an empty data token`、`F54 unterminated readmem comment`、`F54 cannot open readmem file: …`、`F54 cannot read memory file: …` | `lib/dialect/grh/builders.cpp` · `validateInitSpec`；`lib/emit/grhsim-emit/runtime_text.hpp` · `readmem`、`ReadmemTokens::next`、`readAddress`、`detail::readmemDigit`、`detail::parseReadmem`、`detail::visitReadmem` | — |
-| 端口净化名冲突、图或固定点体出现四态 Logic、固定点体引用失效、生成头的原生位宽能力不足 | `Event-staged port names collide after C++ sanitization: …`、`Four-state Logic is unsupported by event-staged at …`、`Missing fixed-point body …`、`#error "event-staged model requires _BitInt support up to …"` | `lib/transform/grhsim-emit/shape.cpp` · `addPublicPort`、`requireTwoState`、`makeOperation`；`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`；`lib/emit/grhsim-emit/writer.cpp` · `renderHeader` | — |
-| 宿主兼容入口和文件任务参数及 I/O | 请求启用兼容功能时抛 `std::logic_error`，文本为 `F54 runtime profiling is unsupported` 或 `F54 waveform capture is unsupported`。文件任务报 `F54 file task has no descriptor`、`F54 system task requires a numeric file descriptor`、`F54 invalid file descriptor`、`F54 cannot write task file`、`F54 cannot close task file`，保留的 fflush 路径可报 `F54 cannot flush task file` | `lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`；`lib/emit/grhsim-emit/runtime_text.hpp` · `asDescriptor`、`Runtime::taskArguments`、`Runtime::write`、`Runtime::close` | — |
-| 求值轮及各固定点独立的运行期迭代上限 | 额度用尽且仍变化时报 `F54 event schedule did not converge` 或 `F54 fixed-point unit did not converge: …` | `lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`、`addFixedPoints`；`lib/emit/grhsim-emit/runtime_text.hpp` · `fixedPoint` | — |
-| 运行时快照的打开、写入、关闭、改名及路径准备；节点表和生成期统计的写入 | 快照输出 `Cannot write F54 dynamic counts …` 或 `Cannot prepare F54 dynamic count output` 到标准错误；节点表和生成期统计分别报 `Cannot write stage-three dynamic count metadata …`、`Cannot write stage-three statistics …` | `lib/emit/grhsim-emit/writer.cpp` · `renderDynamicCounts`；`lib/transform/grhsim-emit/passes.cpp` · `writeDynamicCountMetadata`、`writeStatsRecord` | — |
-| 来源所属图有效，虚拟行与来源 ID 在 E-24 的范围内 | `Missing C++ provenance source graph`、`F54 virtual source exceeds the C++ line number limit`、`F54 provenance ID exceeds 32 bits` | `lib/emit/grhsim-emit/writer.cpp` · `ProvenanceWriter::owningGraph`、`writeModel`、`provenanceId` | — |
+| 检查什么 | 失败诊断或行为 | 代码位置 |
+| --- | --- | --- |
+| 顶层图可解析，选中图的导入标记为布尔真、`grhsim.model=event-staged` | `Unknown stage-three top …`、`Stage three requires a single top graph or -top=NAME`、`Stage three requires an imported event-staged graph` | `lib/transform/grhsim-emit/passes.cpp` · `StagePass::selectGraph`、`StagePass::run` |
+| 发射 pass 使用 `-key=value`，值非空且键不重复。正数参数完整解析且大于零，布尔 pass 参数仅接受 0 或 1，写出须有 `-output` | `Invalid <pass> option: …`、`grhsim-emit requires -output=DIR` | `lib/transform/grhsim-emit/passes.cpp` · `applyOption`、`makeEmitPass`；`lib/transform/grhsim-partition/passes.cpp` · `applyShapeOption`、`applySkeletonOption` |
+| Local 到 Emit 需要会话，计划校验须有当前 Shape。校验清旧骨架及通过标记，再汇总阶段二调度、可选 LocalPlan 和 Shape 的检查结果。通过且路径非空时，如缺阶段二调度元数据先补写，再落检查点并同步 revision | `Stage three requires a pass session from local through emit`、`Run grhsim-partition-shape on the current checkpoint in this session first`、`Run grhsim-partition-shape again to verify a consumed shape`，或报告各检查项，失败即返回 | `lib/transform/grhsim-partition/passes.cpp` · `StagePass::preparePlan`、`StagePass::requirePlan`、`StagePass::runVerifyPlan` |
+| 发射段统计、Skeleton、Emit 须有已验证计划。Skeleton 取走 Shape，要求正数上限，动态计数、有效活动字寄存器及性能计数须相符。Emit 须有骨架且动态计数一致 | `Run grhsim-partition-verify-plan in this session first`、`Run grhsim-partition-shape again to rebuild the skeleton`、`F54 skeleton options must be positive`、`F54 shape and skeleton dynamic counting options must agree`、`F54 shape and skeleton activity word and performance counter options must agree`、`Run grhsim-partition-skeleton in this session first`、`F54 skeleton and emit dynamic counting options must agree` | `lib/transform/grhsim-partition/passes.cpp` · `StagePass::runSkeleton`；`lib/transform/grhsim-partition/skeleton.cpp` · `planSkeleton`；`lib/transform/grhsim-emit/passes.cpp` · `StagePass::run` |
+| 来源开启时计划校验报告须无缺失。香山开启往返校验时从检查点在新会话重放，规范 JSON 字节相同。关闭自动检查点时须给模型目录并关闭往返 | `FIRRTL provenance missing for … operations`、`Stage-three checkpoint round trip changed stable GRH JSON bytes`、`--no-store-grh-checkpoints requires --emit-cpp-dir`、`--no-store-grh-checkpoints requires --no-roundtrip-verify` | `scripts/f54/emit.py` · `run_emit`、`generate_from_existing_entry`；`scripts/wolvrix_xs_grhsim.py` · `parse_args`、`run_event_staged` |
+| 有 LocalPlan 时按原图、冻结分区和快照选项重算成员改写、表达式、替换和值别名、装载、谓词缓存及守卫。比对节点、总量及组合／写／调用三类节点统计 | `Stage-three local plan has the wrong node count`、`Invalid stage-three local rewrite in node …`、`Stage-three local rewrite count does not match its node plans` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyLocalPlan`；`lib/transform/grhsim-partition/local.cpp` · `replayLocalNodes`、`NodePlanner::run` |
+| Compute 语句、事件门、分段、分派项数、活动表标记、可选局部计划的长度等于节点数，NBA 行数等于状态数；类名和文件名非空，边界值数目与顺序不变 | 尺寸错提前结束 Shape 校验，报 `Shape partition, gates or NBA table differ from the stage-two checkpoint`；另有 `Shape lacks model class or file name`、`Shape boundary count differs from the stage-two checkpoint`、`Shape changed boundary for …` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape` |
+| Compute 门文本非空且仅空事件门列表对应 `true`；段端点首项大于 0、递增并以语句数结束，无端点时帧字段为空 | `Compute node … has an inconsistent event gate`、`Compute node … has inconsistent segment boundaries` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape` |
+| Compute、Event、Output、每个 NBA 状态及固定点体的每条语句正文非空，来源操作按预期覆盖成员。主操作与最近消费的操作相同时跳过重复推进，无标记语句保留上次位置，有 `additionalOperations` 时逐个推进。只有非解码族且 LocalPlan 标记省略时剔除预期成员 | `… contains an empty statement`、`… expected shape for …, found operation #…`、`… missing shape for …`、`Compute node … has an inconsistent local member plan` | `lib/transform/grhsim-partition/verify-plan.cpp` · `checkStatements`、`verifyShape` |
+| 固定点名非空且唯一，诊断非空，`bodyGraph` 可解析。实例数按原操作匹配 Compute、Event、Output 的出现次数 | `Incomplete fixed-point shape for …`、`Unexpected fixed-point instance …`、`Missing fixed-point shape for …` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape` |
+| 精确续轮才复算活动行。Compute 槽唯一且无缺，边界／状态行数与调度一致，值回退索引、状态字半开区间有效。按 64 位字重算值实际读者（排除无 Compute owner、生产节点自身、非锁存事件的槽 0、延迟显示槽 2 起的用途），要求 `readsProducer=false`。值的目标、后向掩码和 Event 重采样按 E-19，未有发布槽时后向为 0。状态逐字比较读写掩码、Event 读标记及各写者扣自身后的发布掩码 | `Activity has no unique Compute position for every node`、`Activity rows differ from the final Compute schedule`、`Incorrect forward/backward activity for …` | `lib/transform/grhsim-partition/verify-plan.cpp` · `checkActivity`、`verifyShape`；`lib/transform/grhsim-emit/skeleton.cpp` · `ActivityPlan::valueMasks`、`ActivityPlan::stateMasks`；`lib/transform/grhsim-partition/skeleton.cpp` · `ActivityPlan::stateMask` |
+| 结果新入池并连续。同调度核对解码族数，空列表跳过；每族节点与归属有效，输入和结果池名非空，行数一致，形态语句和分派项各 1，活动标记与有无活动字一致。第 `i` 行槽为 `resultBase+i`，行区间从 0 连续覆盖活动字，单行可空，末端不可倒退或越界。逐行比较边界的活动字及重采样，无边界时为空且关闭；同池结果范围允许相接 | `Decoder result already has a Compute storage slot`、`Decoder result has no persistent storage slot`、`Decoder result storage is not contiguous`、`Shape decoder family count differs from the schedule`、`Incomplete decoder shape for family …`、`Decoder result or activity mismatch in family …`、`Unexpected decoder activity entries in family …`、`Decoder result slots overlap in …` | `lib/transform/grhsim-partition/shape.cpp` · `planDecoder`、`planStorageAndScopes`；`lib/transform/grhsim-partition/verify-plan.cpp` · `checkDecoders`、`verifyShape` |
+| 传统输出校验 Output 锥语句且无活动绑定／延迟标志。活动驱动无 Output 锥语句和分块端点，只有延迟且有绑定时 `afterOutput` 非空。绑定数等于普通输出数加双向端口数的两倍，顺序为普通输出、每个双向端口的 `_out` 后 `_oe`，对应值及 `model_.` 后缀唯一成员有效。Compute 来自 Compute 定义且为有生产者的输出边界；Event 来自 Event 定义；输入直通来自无定义的普通输入或双向输入。直接绑定要求延迟关闭且每值至多一个 | `Legacy output shape has activity-driven port bindings`、`Activity-driven output shape contains an Output cone`、`Activity-driven output shape has inconsistent deferred publication`、`Activity-driven port binding count differs from the graph`、`Invalid activity-driven binding for output port …` | `lib/transform/grhsim-partition/verify-plan.cpp` · `checkOutputPorts`、`verifyShape` |
+| 显式 InitSpec 非空，类型属性向量齐全等长且范围编码最小为 -1（-1 表示缺省）。`0 ≤ start ≤ 叶数`、`0 ≤ count ≤ 叶数-start`，种类、值、随机标志和种子符合 E-21 | `State initialization must not be empty`、`Incomplete typed InitSpec attributes`、`Invalid InitSpec range encoding`、`Initializer start is outside the state`、`Initializer count is outside the state`、`fill initializer requires an array`、`Initializer is missing its value`、`random flag belongs to fill initializers`、`Seed belongs to random initializers` | `lib/dialect/grh/builders.cpp` · `explicitStateInitSpec`、`validateInitSpec`；`lib/transform/grhsim-emit/shape.cpp` · `addState` |
+| 模型目录与检查点目录不重合且不是其祖先；发布入口拒绝其收到的符号链接、已有非目录和禁覆盖的非空目录。香山脚本先解析显式路径，再交给发布入口。模型文件须完整写入、能取长度和改名，计行须读到 EOF | `Model output overlaps the checkpoint directory: …`、`Model output must be a directory: …`、`Model output directory is not empty: …`、`Cannot write F54 model artifact …`、`Cannot count lines in F54 model artifact …` 或文件系统改名错误 | `scripts/f54/emit.py` · `generate_staged`、`publish_model`；`scripts/wolvrix_xs_grhsim.py` · `run_event_staged`；`lib/emit/grhsim-emit/writer.cpp` · `writeFile` |
+| 运算发射：Real 字面量完整解析，普通成员恰有一个结果，局部位片种类、存储引用及局部选择有效 | `Unsupported real literal …`、`Expected one result for …`、`Invalid stage-three projected expression`、`Stage-three operand has no storage: …`、`Invalid stage-three local selection`、`Unsupported stage-three operation …` | `lib/transform/grhsim-emit/shape.cpp` · `literal`、`Lowering::pure`、`Lowering::make`；`lib/transform/grhsim-emit/shape-internal.hpp` · `Lowering::storage` |
+| 重复构造的 `rep`、宽度及乘积；数组构造的元素及结果类型；组合更新的布局、分组、类型与范围 | `grh.replicate result width does not match replication count and operand width`；`grh.arrayCreate requires identical Logic element types; result must have width N*W, shape [N]+S and matching signedness/domain`；组合更新报 `grh.combArrayUpdate index count is negative or overflows`、`grh.combArrayUpdate operand groups exceed the operand list`、`grh.combArrayUpdate has operands outside its declared groups` 或基数组、结果、各组 `update N: …` 类型错误 | `lib/dialect/grh/ops.cpp` · `ReplicateDefination::verify`、`ArrayCreateDefination::verify`、`CombArrayUpdateView::CombArrayUpdateView`、`CombArrayUpdateDefination::verifyLayout` |
+| 边沿检测的输入、输出、边沿类型、初值、采样域和更新策略 | `edgeDetect requires one scalar Logic bit and returns an unsigned TwoState bit`、`Unknown edge mode`、`TwoState event history cannot contain X/Z`、`Event history must be a one-bit literal`、`edgeDetect requires a sampling scope and unconditional per-round history update` | `lib/dialect/grhsim/ops.cpp` · `edgeVerifier` |
+| 系统函数及任务名、函数效果和采样身份、任务 fire 及使能、过程类型与字面格式 | `System function name is empty`、`System function effect does not match its name`、`Non-pure function requires sample identity and scope`、`Invalid task fire/callCond`、`Task name is empty`、`Task process kind is empty`、`Literal task format requires a FIRRTL printf write`。发射名不支持或任务为 final 时分别报 `Unsupported stage-three system function $…`／`Unsupported stage-three system task $…` | `lib/dialect/grhsim/ops.cpp` · `taskVerifier`、`functionVerifier`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::systemFunction`、`Lowering::systemTask` |
+| 系统任务格式的宽度及精度 | `F54 display field exceeds its limit` | `lib/emit/grhsim-emit/runtime_text.hpp` · `fieldNumber` |
+| DPI fire 及使能、过程类型、导入和调用签名 | `Invalid DPI fire/callCond`、`DPI process kind is empty`、`DPI import does not resolve`、`DPI metadata lengths differ`、`DPI call/import hasReturn differs`、`Unknown DPI argument direction`、返回类型或入出参数数量/类型不匹配诊断。发射拒绝 >64 位 Logic 返回值并报 `DPI packed vectors require output arguments` | `lib/dialect/grhsim/ops.cpp` · `dpiVerifier`、`dpiSignature`；`lib/transform/grhsim-emit/shape.cpp` · `Lowering::dpi` |
+| readmem 的数组形状、路径、格式、范围及运行时进制/文件内容 | `readmem requires an array, a file and hex/bin format`、`Initializer start is outside the state`、`Initializer count is outside the state`、`F54 readmem radix`；地址非法、X/Z/?、空或溢出，界内数据词非法或空，块注释未结束及 I/O 失败分别报 `F54 invalid readmem digit`、`F54 readmem address contains unknown bits`、`F54 readmem address is empty`、`F54 readmem address overflow`、`F54 readmem has an empty data token`、`F54 unterminated readmem comment`、`F54 cannot open readmem file: …`、`F54 cannot read memory file: …` | `lib/dialect/grh/builders.cpp` · `validateInitSpec`；`lib/emit/grhsim-emit/runtime_text.hpp` · `readmem`、`ReadmemTokens::next`、`readAddress`、`detail::readmemDigit`、`detail::parseReadmem`、`detail::visitReadmem` |
+| 端口净化名冲突、图或固定点体出现四态 Logic、固定点体引用失效、生成头的原生位宽能力不足 | `Event-staged port names collide after C++ sanitization: …`、`Four-state Logic is unsupported by event-staged at …`、`Missing fixed-point body …`、`#error "event-staged model requires _BitInt support up to …"` | `lib/transform/grhsim-emit/shape.cpp` · `addPublicPort`、`requireTwoState`、`makeOperation`；`lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`；`lib/emit/grhsim-emit/writer.cpp` · `renderHeader` |
+| 宿主兼容入口和文件任务参数及 I/O | 请求启用兼容功能时抛 `std::logic_error`，文本为 `F54 runtime profiling is unsupported` 或 `F54 waveform capture is unsupported`。文件任务报 `F54 file task has no descriptor`、`F54 system task requires a numeric file descriptor`、`F54 invalid file descriptor`、`F54 cannot write task file`、`F54 cannot close task file`，保留的 fflush 路径可报 `F54 cannot flush task file` | `lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`；`lib/emit/grhsim-emit/runtime_text.hpp` · `asDescriptor`、`Runtime::taskArguments`、`Runtime::write`、`Runtime::close` |
+| 求值轮及各固定点独立的运行期迭代上限 | 额度用尽且仍变化时报 `F54 event schedule did not converge` 或 `F54 fixed-point unit did not converge: …` | `lib/transform/grhsim-emit/skeleton.cpp` · `addPublicApi`、`addFixedPoints`；`lib/emit/grhsim-emit/runtime_text.hpp` · `fixedPoint` |
+| 运行时快照的打开、写入、关闭、改名及路径准备；节点表和生成期统计的写入 | 快照输出 `Cannot write F54 dynamic counts …` 或 `Cannot prepare F54 dynamic count output` 到标准错误；节点表和生成期统计分别报 `Cannot write stage-three dynamic count metadata …`、`Cannot write stage-three statistics …` | `lib/emit/grhsim-emit/writer.cpp` · `renderDynamicCounts`；`lib/transform/grhsim-emit/passes.cpp` · `writeDynamicCountMetadata`、`writeStatsRecord` |
+| 来源所属图有效，虚拟行与来源 ID 在 E-24 的范围内 | `Missing C++ provenance source graph`、`F54 virtual source exceeds the C++ line number limit`、`F54 provenance ID exceeds 32 bits` | `lib/emit/grhsim-emit/writer.cpp` · `ProvenanceWriter::owningGraph`、`writeModel`、`provenanceId` |

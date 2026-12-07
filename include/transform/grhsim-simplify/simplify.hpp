@@ -25,23 +25,6 @@ inline constexpr std::string_view readInBoundsAttr = "f54ReadInBounds";
 inline constexpr std::array<std::string_view, 3> readRewriteNames{
     "constant-index", "range-proof", "array-mux",
 };
-inline constexpr std::size_t minDecodeRows = 8;
-inline constexpr std::string_view decodeFamilyAttr = "f54.decode-family";
-inline constexpr std::string_view decodeFamilyCountMetadata = "f54.decode-family-count";
-inline constexpr std::string_view decodeComparisonCountMetadata = "f54.decode-comparison-count";
-
-struct DecodeRow {
-    uint64_t constant;
-    core::OperationId operation;
-    core::ValueId result;
-    bool operator==(const DecodeRow&) const = default;
-};
-
-struct DecodeFamily {
-    core::ValueId input;
-    std::vector<DecodeRow> rows; // Increasing raw index value.
-    bool operator==(const DecodeFamily&) const = default;
-};
 
 // Workers read shared graph data and write only their assigned output rows.
 // Callers commit edits to the graph after all workers join.
@@ -86,8 +69,7 @@ bool eliminateGraph(core::Graph& graph, std::size_t threads, bool requireDeadOpe
 bool shareGraph(core::Graph& graph, std::size_t threads);
 bool cheapenGraph(core::Graph& graph, std::size_t threads);
 std::string verifyReadAccess(const core::Graph& graph, core::OperationId operation);
-bool annotateDecodeFamilies(core::Graph& graph);
-std::vector<DecodeFamily> readDecodeFamilies(const core::Graph& graph);
+
 struct StateOptions {
     bool coalesce = true;
     bool selfHold = true;

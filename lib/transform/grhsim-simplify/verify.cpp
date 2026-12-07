@@ -1,6 +1,7 @@
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include "transform/grhsim-guide/static-activity.hpp"
+#include "transform/grhsim-partition/decode.hpp"
 
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
@@ -125,7 +126,7 @@ std::vector<std::string> verifyGraph(const Graph& graph, std::size_t threads)
     const auto declarationProblems = graph.validateDeclaredSymbols();
     issues.insert(issues.end(), declarationProblems.begin(), declarationProblems.end());
     try {
-        readDecodeFamilies(graph);
+        partition::readDecodeFamilies(graph);
     } catch (const std::exception& error) {
         issues.push_back(error.what());
     }

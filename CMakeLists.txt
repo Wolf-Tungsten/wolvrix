@@ -169,6 +169,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-guide/static-activity.cpp
     lib/transform/grhsim-partition/checkpoint.cpp
     lib/transform/grhsim-partition/cones.cpp
+    lib/transform/grhsim-partition/decode.cpp
     lib/transform/grhsim-partition/duplicate.cpp
     lib/transform/grhsim-partition/order.cpp
     lib/transform/grhsim-partition/local.cpp

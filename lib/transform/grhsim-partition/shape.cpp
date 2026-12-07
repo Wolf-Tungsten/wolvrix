@@ -264,7 +264,7 @@ std::optional<StorageCell> storageCell(std::string_view name) {
     return StorageCell{std::string(name.substr(0, bracket)), index};
 }
 
-void planDecoderLookup(const simplify::DecodeFamily& family, DecodeShape& result) {
+void planDecoderLookup(const DecodeFamily& family, DecodeShape& result) {
     const auto& rows = family.rows;
     result.first = rows.front().constant;
     result.span = rows.back().constant - result.first;
@@ -288,7 +288,7 @@ void planDecoderLookup(const simplify::DecodeFamily& family, DecodeShape& result
         if (end - begin == 1) return leafBase + begin;
         const auto bit = std::bit_floor(rows[begin].constant ^ rows[end - 1].constant);
         const auto middle = std::partition_point(rows.begin() + begin, rows.begin() + end,
-            [bit](const simplify::DecodeRow& row) { return (row.constant & bit) == 0; }) - rows.begin();
+            [bit](const DecodeRow& row) { return (row.constant & bit) == 0; }) - rows.begin();
         const auto branch = branches.size();
         branches.push_back({bit, 0, 0});
         const auto zero = self(self, begin, middle);
@@ -299,7 +299,7 @@ void planDecoderLookup(const simplify::DecodeFamily& family, DecodeShape& result
     build(build, 0, rows.size());
 }
 
-DecodeShape planDecoder(const simplify::DecodeFamily& family, partition::NodeId node,
+DecodeShape planDecoder(const DecodeFamily& family, partition::NodeId node,
                         const ValueNames& names, const Boundaries& boundaries,
                         const ActivityPlan& activity) {
     DecodeShape result;

@@ -608,8 +608,8 @@ std::vector<std::string> verifySchedule(const Graph& graph, const Schedule& sche
     append(independent[7]);
     append(independent[8]);
     try {
-        const auto tagged = simplify::readDecodeFamilies(graph);
-        std::unordered_map<OperationId, const simplify::DecodeFamily*, OperationIdHash> originals;
+        const auto tagged = readDecodeFamilies(graph);
+        std::unordered_map<OperationId, const DecodeFamily*, OperationIdHash> originals;
         for (const auto& family : tagged)
             originals.emplace(family.rows.front().operation, &family);
         std::vector<uint8_t> seen(schedule.decodeFamilies.size());

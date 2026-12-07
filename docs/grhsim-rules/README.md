@@ -2,10 +2,10 @@
 
 | 规则表 | 登记范围 | 表内条数 | 表内待迁移 |
 | --- | --- | ---: | ---: |
-| [化简表](simplify-rules.md) | 导入、规范化、等价化简、状态改写、结构候选及超节点局部化简 | 68 | 9 |
-| [分图表](partition-rules.md) | 执行域、合并、边界、复制、定序、校验、局部读写、缓存、形态、骨架及翻译单元规划 | 87 | 0 |
+| [化简表](simplify-rules.md) | 导入、规范化、等价化简、状态改写、结构候选及超节点局部化简 | 67 | 8 |
+| [分图表](partition-rules.md) | 解码候选、执行域、合并、边界、复制、定序、校验、局部读写、缓存、形态、骨架及翻译单元规划 | 88 | 0 |
 | [发射表](emit-rules.md) | 固定映射、骨架、校验和 C++ 发射 | 68 | 0 |
-| 跨表去重合计 | | 223 | 9 |
+| 跨表去重合计 | | 223 | 8 |
 
 运行时的调度模型（求值循环、超节点、活动位、就地写与 NBA、正确性性质与条款）单独成文：[调度模型](scheduling-model.md)。分图表的校验规则和发射表的调度骨架以它为准。
 
@@ -25,7 +25,7 @@
 | `grhsim-simplify-share` | 化简 | 一致 |
 | `grhsim-simplify-cheapen` | 化简，S-71～S-73 使用静态成本 | 一致 |
 | `grhsim-simplify-state` | 化简，P-130～P-131 待迁分图 | §9.2 列为化简，规则表补列写口合并与分组取舍 |
-| `grhsim-simplify-decode` | 分图，P-120 | §9.2 暂列化简。行数门槛和排他选族决定提交给分图的结构候选 |
+| `grhsim-partition-decode` | 分图准备，P-120 | §9.2 暂列化简。R22 迁入分图，仍在化简迭代之后、校验和检查点写出之前执行 |
 | `grhsim-simplify-verify` | 化简 | 一致 |
 | `grhsim-simplify-stats` | 化简，统计运算、固定点、状态和改写 | 旧成本统计已撤下 |
 | `grhsim-guide-model` | 分图指导模型，发布空采样结果 | 一致 |
@@ -47,10 +47,11 @@
 
 ## 分图日程 v0
 
-本表按现有执行次序登记分图准备、结构动作、合法化与定序，以及后续的校验、统计和局部规划。`scripts/f54/partition.py` 的 `STEPS` 依次调用阶段二的分图 pass，`lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::run` 分派具体入口。`partitionGraph`、`duplicateGraph`、`orderGraph` 和 `optimizeOrderedGraph` 各通过 `partitionAgenda`、`duplicateAgenda`、`orderAgenda` 和 `orderedGraphAgenda` 调用 `runAgenda`。`classifyCones` 和 `coarsenGraph` 是固定的前置准备步。`scripts/f54/emit.py` 依次通过 `grhsim-partition-local` 和 `grhsim-partition-shape` 运行 `localAgenda`、`shapeAgenda`，发射校验及统计后通过 `grhsim-partition-skeleton` 运行 `skeletonAgenda`。完整驱动在上游运行 `grhsim-guide-static-activity` 发布原活动率注记，进入分图前运行 `grhsim-guide-model` 发布空采样结果。
+本表按现有执行次序登记分图准备、结构动作、合法化与定序，以及后续的校验、统计和局部规划。`scripts/f54/partition.py` 的 `STEPS` 依次调用阶段二的分图 pass，`lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::run` 分派具体入口。`partitionGraph`、`duplicateGraph`、`orderGraph` 和 `optimizeOrderedGraph` 各通过 `partitionAgenda`、`duplicateAgenda`、`orderAgenda` 和 `orderedGraphAgenda` 调用 `runAgenda`。`classifyCones` 和 `coarsenGraph` 是固定的前置准备步。`scripts/f54/emit.py` 依次通过 `grhsim-partition-local` 和 `grhsim-partition-shape` 运行 `localAgenda`、`shapeAgenda`，发射校验及统计后通过 `grhsim-partition-skeleton` 运行 `skeletonAgenda`。完整驱动在上游运行 `grhsim-guide-static-activity` 发布原活动率注记，化简循环后先运行分图准备步 P-120，再执行化简校验、检查点写出及统计，随后运行 `grhsim-guide-model` 发布空采样结果。
 
 | 步 | 所在 pass | 动作及规则 | 挑选方式 | 停止条件 | 变体／可选项 |
 | --- | --- | --- | --- | --- | --- |
+| `annotateDecodeFamilies` 解码候选 | `grhsim-partition-decode` | 准备 P-120 | 按输入 ID、常量位模式及比较 ID 排序，每种位模式保留首行，至少八行成族 | 扫完候选并更新计数及旧标签 | 固定运行，先于化简校验、`grhsim-guide-model` 和定锥 |
 | `classifyCones` 定锥 | `grhsim-partition-cones` | 准备 P-01～P-04 | 枚举根，分别逆 SSA 走三个锥，逆拓扑补 Compute，按拓扑记归属与相位，按值枚举记可见性 | 根与回溯项耗尽后补扫一次，外层图成环报错 | `activityDrivenOutputs` 改变输出及延迟任务实参的根，直接 pass 默认关，F54 Python 缺省开 |
 | `coarsenGraph` 粗化 | `grhsim-partition-coarsen` | 准备 P-05 | 从外部效果根发起 SSA 深度优先遍历，随后访问其余操作，仅保留 Compute 单运算单位 | 扫完外层操作，遇访问中的生产者报错 | 固定启用 |
 | `InitialCombinational` | `grhsim-partition-partition` | 准备及单置 P-30、P-33、P-132，`decodeFamilyMerge` P-34，`sameSourceMerge` P-31、P-32 | 按效果区间、指纹、原单位位置排序。解码族归入专用节点，其余尝试同源合并。不能并入时当即新建节点 | 扫完组合单元，空单位表预先返回 | `unboundedSameSource` 默认关，开启时允许同源合并突破容量 |
@@ -174,14 +175,14 @@ F54 的独立生成、专用香山、ROB 和 LogPerf 目标有各自的转发列
 
 | 来源段 | 去向段 | 不重复条数 |
 | --- | --- | ---: |
-| 化简 | 分图 | 9 |
-| 合计 | | 9 |
+| 化简 | 分图 | 8 |
+| 合计 | | 8 |
 
 | 来源 → 去向 | 类别 | 规则 | 迁移风险 |
 | --- | --- | --- | --- |
-| 化简 → 分图 | 解码族候选 | P-120 | 保留候选门槛、行序与合法性约束。候选标注与 P-34 的原子调度及 P-91 的查找布局相连 |
 | 化简 → 分图 | 反馈内位片 | P-121～P-126 | 现有切点分析和片段物化共同展开位依赖，供 S-18 区分伪环与真环、S-20 收缩残余真环。迁移前需明确分析和物化各自的归属，以及化简如何保留所需的位依赖 |
-| 化简 → 分图 | 写口合并和标注 | P-130～P-131 | 保持事件门、优先写序及独立使能。写组注记与 P-77 的依赖和终止边界相连 |
+| 化简 → 分图 | 写口合并 | P-130 | S-54 消费同一归并段的累计使能和数据，S-55～S-57 接着处理改写后的声明与写口 |
+| 化简 → 分图 | 写组候选 | P-131 | 注记改动参与化简循环的收敛判断，组数及成员数进入每轮统计 |
 
 P-22 沿用原编号，归固定发射。它依据已定成员汇总来源，与 E-07、E-08、E-23 一起记录调试信息。
 

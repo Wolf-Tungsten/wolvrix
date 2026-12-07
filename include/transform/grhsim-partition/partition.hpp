@@ -2,6 +2,7 @@
 #define WOLVRIX_TRANSFORM_GRHSIM_PARTITION_HPP
 
 #include "transform/grhsim-guide/model.hpp"
+#include "transform/grhsim-partition/decode.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <array>
@@ -111,7 +112,7 @@ struct Schedule {
     std::vector<State> states; // Declaration order.
     std::vector<Boundary> boundaries;
     std::vector<Copy> copies;
-    std::vector<simplify::DecodeFamily> decodeFamilies;
+    std::vector<DecodeFamily> decodeFamilies;
     std::size_t capacity = defaultCapacity;
     PartitionMode partitionMode = PartitionMode::Legacy;
     bool unboundedSameSource = false;

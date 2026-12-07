@@ -597,7 +597,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     const auto initialCombinational = [&](const Step& step) {
         std::vector<uint32_t> decoder;
         if (step.enables(decodeFamilyAction)) {
-            auto candidates = simplify::readDecodeFamilies(graph);
+            auto candidates = readDecodeFamilies(graph);
             if (!candidates.empty())
                 decoder.resize(units.size(), noUnit);
             for (auto& family : candidates) {

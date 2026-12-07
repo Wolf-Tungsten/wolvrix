@@ -232,14 +232,14 @@ const bool registered = [] {
     return true;
 }();
 
-enum class Step { Projection, Import, Normalize, Eliminate, Share, Cheapen, State, Decode, Verify, Stats };
+enum class Step { Projection, Import, Normalize, Eliminate, Share, Cheapen, State, Verify, Stats };
 
 constexpr std::pair<std::string_view, Step> steps[] = {
     {"grhsim-simplify-project-two-state", Step::Projection},
     {"grhsim-simplify-import", Step::Import}, {"grhsim-simplify-normalize", Step::Normalize},
     {"grhsim-simplify-eliminate", Step::Eliminate},
     {"grhsim-simplify-share", Step::Share}, {"grhsim-simplify-cheapen", Step::Cheapen},
-    {"grhsim-simplify-state", Step::State}, {"grhsim-simplify-decode", Step::Decode},
+    {"grhsim-simplify-state", Step::State},
     {"grhsim-simplify-verify", Step::Verify},
     {"grhsim-simplify-stats", Step::Stats},
 };
@@ -393,15 +393,6 @@ public:
                     case Step::State:
                         result.changed |= optimizeState(*graph, options_.threads, options_.state);
                         break;
-                    case Step::Decode: {
-                        result.changed |= annotateDecodeFamilies(*graph);
-                        const auto count = std::get<int64_t>(graph->metadata(decodeFamilyCountMetadata).value_or(int64_t{0}));
-                        const auto comparisons = std::get<int64_t>(
-                            graph->metadata(decodeComparisonCountMetadata).value_or(int64_t{0}));
-                        info(*graph, "stage-one decoder families=" + std::to_string(count) +
-                                     " comparisons=" + std::to_string(comparisons));
-                        break;
-                    }
                     case Step::Verify:
                         for (const auto& issue : verifyGraph(*graph, options_.threads)) {
                             error(*graph, issue);

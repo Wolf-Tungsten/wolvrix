@@ -88,11 +88,12 @@
 | P-108 | 校验副本及目标归属 | `grhsim-partition-verify` | 分图 | 已实现 | 校验（`verify`） |
 | P-109 | 校验传值边界及唤醒方向 | `grhsim-partition-verify` | 分图 | 已实现 | 校验（`verify`） |
 | P-110 | 校验解码族及对应节点 | `grhsim-partition-verify` | 分图 | 已实现 | 校验（`verify`） |
+| P-120 | 标注共用输入的等值解码族 | `grhsim-partition-decode` | 分图 | 已实现 | `annotateDecodeFamilies`（准备步） |
 | P-132 | 单置带外部效果的组合运算 | `grhsim-partition-partition` | 分图 | 已实现 | `InitialCombinational` 的单置 |
 
 **复核记录**　2026-12-07 复核 P-01～P-05、P-30～P-44、P-70～P-80、P-92、P-94～P-97、P-100～P-110，共 47 条，修订 45 条，补登 P-132。
 
-**F55 R14**　2026-12-07 登记现有 48 条规则的动作或步骤对应关系，并完成日程 v0。F55 R17 在 v0 补登记局部化简与读写规划，复核并迁入 P-61～P-65。F55 R18 补登记形态规划，复核 P-23、P-45～P-52、P-81～P-93。F55 R19 复核并迁入 P-11～P-21，补登记骨架结构规划。
+**F55 R14**　2026-12-07 登记现有 48 条规则的动作或步骤对应关系，并完成日程 v0。F55 R17 在 v0 补登记局部化简与读写规划，复核并迁入 P-61～P-65。F55 R18 补登记形态规划，复核 P-23、P-45～P-52、P-81～P-93。F55 R19 复核并迁入 P-11～P-21，补登记骨架结构规划。F55 R22 复核并迁入 P-120。
 
 ## 动作与日程
 
@@ -100,9 +101,9 @@
 
 `tryAction` 应用通过检查且判据为正的候选。`runCandidates` 在单个动作内支持按顺序应用全部合格候选（`All`），或每次取最大正判据（`Best`，判据并列保留先遇到的候选）。`AfterScan` 表示一次有序扫描，`NoApplicableCandidate` 表示持续扫描直至无法再应用动作。v0 沿用现有扫描路线。复制在初评排序后采用 `All`、`AfterScan`，每次应用前更新候选并重算判据和预算。
 
-[分图日程 v0 全表](README.md#分图日程-v0)登记从定锥到定序的全部步骤、各 pass 下的动作、候选挑选方式、停止条件与变体，也登记校验、统计、局部化简与读写规划、形态规划、骨架结构及翻译单元规划。前置准备和纯拓扑排序、压实、边界重建以日程步登记。上表每条规则对应一个或多个动作或日程步，P-100～P-110 属于独立校验规则。
+[分图日程 v0 全表](README.md#分图日程-v0)登记从解码族候选标注到定序的全部步骤、各 pass 下的动作、候选挑选方式、停止条件与变体，也登记校验、统计、局部化简与读写规划、形态规划、骨架结构及翻译单元规划。前置准备和纯拓扑排序、压实、边界重建以日程步登记。上表每条规则对应一个或多个动作或日程步，P-100～P-110 属于独立校验规则。
 
-外层驱动 `scripts/f54/partition.py` 的 `STEPS` 与 `run_partition` 按原 pass 顺序运行，`passes.cpp::StagePass::run` 分派给各 pass 的入口。分图 pass 内由 `partition.cpp::partitionAgenda`、`duplicate.cpp::duplicateAgenda`、`order.cpp::orderAgenda`、`order.cpp::orderedGraphAgenda`、`local.cpp::localAgenda`、`shape.cpp::shapeAgenda` 和 `skeleton.cpp::skeletonAgenda` 登记步骤，交由 `runAgenda` 逐步执行。`classifyCones` 与 `coarsenGraph` 保留准备算法。各 pass 之间通过会话或检查点传递调度。`scripts/f54/emit.py` 使用已验证的调度或从阶段二检查点恢复，在同一会话中依次进行局部规划、形态规划、发射校验、发射统计、骨架结构及翻译单元规划。
+`scripts/f54/simplify.py` 在化简循环后调用 `grhsim-partition-decode`，原位置早于化简校验、检查点写出及 `grhsim-guide-model`。外层驱动 `scripts/f54/partition.py` 的 `STEPS` 与 `run_partition` 按原 pass 顺序运行，`passes.cpp::StagePass::run` 分派给各 pass 的入口。分图 pass 内由 `partition.cpp::partitionAgenda`、`duplicate.cpp::duplicateAgenda`、`order.cpp::orderAgenda`、`order.cpp::orderedGraphAgenda`、`local.cpp::localAgenda`、`shape.cpp::shapeAgenda` 和 `skeleton.cpp::skeletonAgenda` 登记步骤，交由 `runAgenda` 逐步执行。`classifyCones` 与 `coarsenGraph` 保留准备算法。各 pass 之间通过会话或检查点传递调度。`scripts/f54/emit.py` 使用已验证的调度或从阶段二检查点恢复，在同一会话中依次进行局部规划、形态规划、发射校验、发射统计、骨架结构及翻译单元规划。
 
 ## 规则条目
 
@@ -369,7 +370,7 @@
 - **依据与判据**　`readDecodeFamilies` 要求每族至少 8 行，同一族输入相同，不同族使用不同输入，行常数两两不同。每行是二操作数 `eq`，恰有一个常量操作数，输入与常量均为 1～64 位二态标量，结果为一位二态标量。常量按比较的符号及位宽扩展后必须能还原到输入宽度。族表按常数排，节点成员按 P-97 恢复原单位次序。
 - **条件及合法性检查**　有任一统计元数据时，两项都须为正整数。比较数至少为 `8×族数` 且至多为图中操作数，必须等于实际登记行数。行注解族号从 0 起且小于族数，固定点主体不得登记族。所有行须有 Compute 单位位置且同效果区间。普通组合操作数生产者的 P-30 键须严格小于锚点键，无 Compute 位置、非组合或外部生产者通过该检查。缺 Compute 行或原子性检查失败时跳过整族。推断对应 F54 约束六、七。
 - **开关与默认**　四种模式读取注解，无独立开关。容量不参与接收解码族。
-- **例子**　`x` 为三位二态无符号输入，八个输出 `r0…r7` 分别取 `eq(x,3'd0)` 到 `eq(x,3'd7)`。开启活动驱动输出，并假定阶段一已按 P-120 标注，八个常量生产者均在锚点之前且各行同区间。八个比较单位进入一个带族号的节点。
+- **例子**　`x` 为三位二态无符号输入，八个输出 `r0…r7` 分别取 `eq(x,3'd0)` 到 `eq(x,3'd7)`。开启活动驱动输出，并假定准备步 P-120 已标注，八个常量生产者均在锚点之前且各行同区间。八个比较单位进入一个带族号的节点。
 - **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph` 中 `InitialCombinational` 的候选准备及 `decodeFamilyMerge`，`lib/transform/grhsim-simplify/eliminate.cpp` 的 `readDecodeFamilies`、`decodeCandidate`、`scalarIndex`，门槛见 `include/transform/grhsim-simplify/simplify.hpp` 的 `minDecodeRows`。已实现。
 - **归属判定**　分图。把比较族作为一个调度结构的决定在此作出。上游候选 P-120 同属结构决定。
 
@@ -1087,12 +1088,31 @@
 ### P-110 校验解码族及对应节点
 
 - **改什么／动作**　核对解码族调度与阶段一标注，登记诊断。
-- **条件与合法性检查／约束**　节点的解码族索引须在调度列表范围内，每个索引恰有一个无门组合节点。按首行比较操作定位阶段一原族，输入、按常量升序的比较行（常量、操作、结果）须完全匹配。节点成员数须等于行数，各行比较须在该节点且在节点与 NBA 合计只出现一次。上游标注依 P-120 读取，每族至少 8 行，读取异常纳入诊断。P-34 决定哪些标注进入调度。对应 F54 约束三、七。
+- **条件与合法性检查／约束**　节点的解码族索引须在调度列表范围内，每个索引恰有一个无门组合节点。按首行比较操作定位 P-120 标注的原族，输入、按常量升序的比较行（常量、操作、结果）须完全匹配。节点成员数须等于行数，各行比较须在该节点且在节点与 NBA 合计只出现一次。上游标注依 P-120 读取，每族至少 8 行，读取异常纳入诊断。P-34 决定哪些标注进入调度。对应 F54 约束三、七。
 - **依据与判据**　索引、节点类别、门、族记录和行成员数逐项匹配，使用次数须为 1。
 - **开关与默认**　verify 固定检查，调度中的解码族列表可为空。
 - **例子**　已标注解码族以无符号 8 位 `x` 为输入，行 `z_k=eq(x,c_k)` 的第二个操作数 `c_k` 分别为同宽常量 0…7。若该族记录的节点仅含 `z_0…z_6`，报丢失族成员。节点含全部八个比较且无门时通过本项。
 - **代码位置**　`lib/transform/grhsim-partition/verify.cpp` 的 `Facts::Facts`、`verifySchedule`，`lib/transform/grhsim-simplify/eliminate.cpp` 的 `readDecodeFamilies`、`decodeCandidate`，`include/transform/grhsim-simplify/simplify.hpp` 的 `DecodeRow`、`DecodeFamily`、`minDecodeRows`。
 - **归属与状态**　分图，已实现。校验分图所选解码族及其原子节点。
+
+### P-120 标注共用输入的等值解码族
+
+- **动作**　按 `(输入 ID 的 index, 输入位宽内的常量位模式, 比较操作 ID 的 index)` 排序。同输入的每种位模式保留比较操作 `index` 最小的一条作为候选。达到门槛后，为入族比较标记从 0 开始的 `f54.decode-family`。原比较保留，图级记录 `f54.decode-family-count` 与 `f54.decode-comparison-count`，计数为 0 时移除元数据。原图有族数元数据时，擦除本轮未入族的 `eq` 的旧标签。
+- **依据与条件**
+
+  - 图须已导入，且 `f54.fixedPointBody` 不能为 `true`。只扫描 `grh.eq`，恰有两个操作数、一个结果，结果为一位无形状二态 Logic。
+  - 两操作数均须为 1～64 位无形状二态 Logic，恰一项直接由 `grh.constant` 定义。常量须有可解析的非空 `constValue`，以 `"` 或 `$` 开头的字面量被略过。
+  - 常量先按自身位宽和符号性调整，二态 X/Z 投影为零。随后扩展到两操作数的最大宽度，双方均有符号时用符号扩展，其余用零扩展。截为输入位宽再按同一规则扩展，须能恢复比较宽度中的常量位模式。
+  - 同输入至少有 `minDecodeRows=8` 种不同位模式，含等号。
+- **约束**
+
+  - 两项计数同时缺省时读回空结果。其余情况须同为正整数，族数至多为比较数除以 8 向下取整，比较数至多为全图运算数。有计数的图须位于固定点体之外。
+  - 只读带族号的 `grh.eq` 比较。族号须是 `[0, 族数)` 内的整数，实读比较数须等于元数据。族内比较均须符合匹配条件，每族有同一个输入、至少 8 行且常量两两不同，输入不可跨族重复。
+  - 分图把族锚定在最早成员，要求各成员均在 Compute 且处于同一副作用区间。无 Compute 内生产者、生产者非组合或有 External 效果时，操作数通过检查，其余生产者须按 `(副作用区间, 唤醒源指纹, Compute 单元序号)` 严格先于锚点。调度校验要求每个入选族由唯一的无门控组合节点持有，成员与阶段一记录一致且各出现一次。见 P-34、P-110 和 F54 §5.1 约束六、七。
+- **开关与默认**　直接 pass 支持 `-top=NAME` 和正整数 `-threads=N`，扫描串行执行。选图优先用显式名称，其次用图模式的已选图，再其次用设计的全部顶层，最后在仅有一图时回退到该图。F54 Python 驱动在化简循环后调用一次，早于化简校验、检查点写出、`grhsim-guide-model` 和定锥。Make 无专用变量。
+- **例子**　设 `i:u3`，`c0…c7` 是零操作数 `constant` 分别产出 `3'h0` 至 `3'h7`。八个 `eq(i,c0)…eq(i,c7)` 分别产出 `b0…b7:u1`，八个比较均标为族 0，图级计数分别为 1 族、8 行。若再加入 ID 较大的 `eq(c3,i)`，它仍保留在图中，同一位模式只标注原 `eq(i,c3)`。
+- **代码位置**　`lib/transform/grhsim-partition/decode.cpp` 的 `decodeCandidate`、`decodeOrder`、`annotateDecodeFamilies`、`readDecodeFamilies`，共享标量字面值处理见 `lib/transform/scalar-logic.hpp` 的 `scalarLogicLiteral`。入口为分图 `passes.cpp` 的 `StagePass::annotateDecoders`，门槛定义于 `include/transform/grhsim-partition/decode.hpp`。化简 `verifyGraph` 和分图 `partitionGraph`、`verifySchedule` 读取注记。
+- **归属与状态**　分图，已实现。八行门槛和每个常量的唯一候选决定哪些比较可进入专用节点。标注只使用静态信息，保留运算和 SSA 边。
 
 ### P-132 单置带外部效果的组合运算
 
@@ -1112,7 +1132,7 @@
 
 ## 调度在 pass 之间的保存
 
-- `StagePass::run` 只接受已有阶段一导入标记且 `grhsim.model=event-staged` 的图。显式 `-top` 优先，其次用单图图核、唯一顶层图、唯一图。找不到顶层或有歧义时报错。内存模式下，`cones` 清理旧元数据和会话条目，建立 `SessionSchedule`。后续 pass 按会话键找到同设计实例、同图 ID、同设计修订的调度。`stats` 保留验证标记，其他后续 pass 在开始时清除标记，`verify` 成功后重新设置。文件／元数据模式直接读图上此前发布的调度。
+- 从定锥开始，`StagePass::run` 只接受已有阶段一导入标记且 `grhsim.model=event-staged` 的图。显式 `-top` 优先，其次用单图图核、唯一顶层图、唯一图。找不到顶层或有歧义时报错。内存模式下，`cones` 清理旧元数据和会话条目，建立 `SessionSchedule`。后续 pass 按会话键找到同设计实例、同图 ID、同设计修订的调度。`stats` 保留验证标记，其他后续 pass 在开始时清除标记，`verify` 成功后重新设置。文件／元数据模式直接读图上此前发布的调度。
 - `publishSchedule` 把容量、锥归属、单运算单位、节点成员和门、Compute 顺序、状态读写及 NBA、边界和副本编码为版本 1 的 `f54.stage2.schedule`。操作和值使用从 1 起的图内序列化编号，节点从 0 起编号，`-1` 表示无节点。额外记录复制预算比例、可选的复制统计与解码族，两个布尔选项活动驱动输出、无上限写仅为真时存储。分图模式、同源无上限及三项分图代价只用于初始分图，留在会话调度中。
 - `readSchedule` 核对版本、列表长度、图内操作和值引用、枚举取值、边界位掩码 `0..7` 及尾部数据。节点引用的通用读取只拒绝小于 `-1` 的值，节点有效范围由相应消费者检查。解码族另检查 owner 范围和唯一性、组合节点无事件门、成员数与行数相等、至少 8 行且常量严格递增。复制统计存在时要求 10 项非负计数，旧检查点的 `f54.stage2.duplicate-costs` 允许直接跳过。verify 通过并收到 `-checkpoint` 时保存阶段边界 JSON，内存路径先发布调度元数据再写文件。
 - 代码位置在 `lib/transform/grhsim-partition/checkpoint.cpp` 的 `publishSchedule`、`readSchedule`、`Reader`、`LocalIds`，`lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::run`、`StagePass::selectGraph`，以及 `include/transform/grhsim-partition/partition.hpp` 的 `Schedule`、`SessionSchedule::matches`、`scheduleSessionKey`。
@@ -1121,6 +1141,7 @@
 
 | Pass | 实现文件（相对 `wolvrix/`） | 当前职责 | 规则 | F55 §9.2 去向 |
 | --- | --- | --- | --- | --- |
+| `grhsim-partition-decode` | `lib/transform/grhsim-partition/decode.cpp`、`passes.cpp` | 标注等值解码候选，供化简校验及分图读取 | P-120 | 分图准备 |
 | `grhsim-partition-cones` | `lib/transform/grhsim-partition/cones.cpp` | 选择 Event、Output、Compute 执行域，保留跨相位可见性 | P-01～P-04 | 分图 |
 | `grhsim-partition-coarsen` | `lib/transform/grhsim-partition/partition.cpp`、`order.cpp`（同目录） | 为每个 Compute 操作建立单运算单位，继承带效果依赖的顺序 | P-05 | 分图 |
 | `grhsim-partition-partition` | `lib/transform/grhsim-partition/partition.cpp`、`cones.cpp`（同目录） | 选择组合超节点并为写口和调用建节点 | P-01、P-30～P-40、P-42～P-44、P-94、P-97、P-132 | 分图 |
@@ -1132,7 +1153,7 @@
 | `grhsim-partition-shape` | `lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::runShape`、`shape.cpp` 的 `planShape`、`shapeAgenda`、`planStorageAndScopes`、`skeleton.cpp` 的 `buildActivityPlan`，`include/transform/grhsim-partition/shape.hpp` | 选择活动行、持久和局部存储、守卫、分段和各操作的实现形态，交错调用局部化简与固定映射，产出 `Shape` | P-12～P-13、P-20～P-21、P-23、P-45～P-52、P-81～P-93，调用 S-31～S-34 | 分图 |
 | `grhsim-partition-skeleton` | `lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::runSkeleton`、同目录 `skeleton.cpp` 的 `planSkeleton`、`skeletonAgenda`、`planTranslationUnits`，`include/transform/grhsim-partition/skeleton.hpp` | 规划函数批次、表分片、分派与内联，按原序调用固定骨架映射，将翻译单元分组写入 `Skeleton` | P-06、P-07、P-11、P-13～P-19、P-21，调用固定骨架和来源映射 | 分图 |
 
-十个分图 pass 见 `lib/transform/pass_factory.cpp` 的 `availableTransformPasses`。它们经同文件的 `makePass` 和 `lib/transform/grhsim-partition/passes.cpp` 的 `makePartitionPass`、`StagePass::run` 分派。局部计划步按 F55 §8.4 在分图中调用化简规则库。`grhsim-partition-shape` 选择 P-92 段界及帧字段。E-13 按既定段界发出函数和调用。
+十一个分图 pass 见 `lib/transform/pass_factory.cpp` 的 `availableTransformPasses`。它们经同文件的 `makePass` 和 `lib/transform/grhsim-partition/passes.cpp` 的 `makePartitionPass`、`StagePass::run` 分派。局部计划步按 F55 §8.4 在分图中调用化简规则库。`grhsim-partition-shape` 选择 P-92 段界及帧字段。E-13 按既定段界发出函数和调用。
 
 ## 开关清单
 

@@ -2,6 +2,7 @@
 
 #include "../grhsim-event-session.hpp"
 #include "core/attributes.hpp"
+#include "transform/grhsim-partition/decode.hpp"
 #include "transform/grhsim-partition/shape.hpp"
 #include "transform/grhsim-partition/skeleton.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
@@ -18,9 +19,10 @@ namespace wolvrix::lib::transform::partition {
 namespace {
 using namespace core;
 
-enum class Step { Cones, Coarsen, Partition, Duplicate, Order, Verify, Stats, Local, Shape, Skeleton };
+enum class Step { Decode, Cones, Coarsen, Partition, Duplicate, Order, Verify, Stats, Local, Shape, Skeleton };
 
 constexpr std::pair<std::string_view, Step> steps[] = {
+    {"grhsim-partition-decode", Step::Decode},
     {"grhsim-partition-cones", Step::Cones}, {"grhsim-partition-coarsen", Step::Coarsen},
     {"grhsim-partition-partition", Step::Partition}, {"grhsim-partition-duplicate", Step::Duplicate},
     {"grhsim-partition-order", Step::Order}, {"grhsim-partition-verify", Step::Verify},
@@ -146,6 +148,10 @@ public:
     {
         PassResult result;
         try {
+            if (options_.step == Step::Decode) {
+                annotateDecoders(result);
+                return result;
+            }
             auto& graph = selectGraph();
             if (graph.metadata(simplify::importMetadata) != AttributeValue(true) ||
                 graph.metadata("grhsim.model") != AttributeValue(std::string("event-staged")))
@@ -295,6 +301,7 @@ public:
                     }
                     return result;
                 }
+                case Step::Decode:
                 case Step::Cones:
                 case Step::Local:
                 case Step::Shape:
@@ -318,6 +325,39 @@ public:
     }
 
 private:
+    void annotateDecoders(PassResult& result)
+    {
+        for (auto* graph : selectDecodeGraphs()) {
+            if (graph->metadata(simplify::importMetadata) != AttributeValue(true))
+                throw std::runtime_error("Stage-one import is required for " + graph->symbol());
+            result.changed |= annotateDecodeFamilies(*graph);
+            const auto count = std::get<int64_t>(graph->metadata(decodeFamilyCountMetadata).value_or(int64_t{0}));
+            const auto comparisons = std::get<int64_t>(
+                graph->metadata(decodeComparisonCountMetadata).value_or(int64_t{0}));
+            info(*graph, "stage-one decoder families=" + std::to_string(count) +
+                         " comparisons=" + std::to_string(comparisons));
+        }
+    }
+
+    std::vector<Graph*> selectDecodeGraphs()
+    {
+        if (!options_.top.empty()) {
+            if (auto* graph = design().findGraph(options_.top))
+                return {graph};
+            throw std::runtime_error("Unknown stage-one top " + options_.top);
+        }
+        if (graphKernel())
+            return graphs();
+        std::vector<Graph*> tops;
+        for (const auto& name : design().topGraphs())
+            tops.push_back(design().findGraph(name));
+        if (tops.empty() && design().graphs().size() == 1)
+            tops = graphs();
+        if (tops.empty())
+            throw std::runtime_error("Stage one requires a top graph or -top=NAME");
+        return tops;
+    }
+
     event_staged::SessionPlan& preparePlan(const Graph& graph)
     {
         if (!session())
@@ -499,7 +539,8 @@ std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
     for (const auto argument : arguments) {
         const auto separator = argument.find('=');
         const auto key = argument.substr(0, separator);
-        if (argument == "-in-memory" && options.step != Step::Local && options.step != Step::Shape &&
+        if (argument == "-in-memory" && options.step != Step::Decode &&
+            options.step != Step::Local && options.step != Step::Shape &&
             options.step != Step::Skeleton &&
             seen.insert(key).second) {
             options.inMemory = true;
@@ -522,7 +563,8 @@ std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
                 options.top = value;
                 continue;
             }
-            const auto maxThreads = options.step == Step::Local || options.step == Step::Shape ||
+            const auto maxThreads = options.step == Step::Decode || options.step == Step::Local ||
+                                    options.step == Step::Shape ||
                                     options.step == Step::Skeleton
                 ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(INT64_MAX);
             if (key == "-threads" && parsePositive(value, options.threads, maxThreads))

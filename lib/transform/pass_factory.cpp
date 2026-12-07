@@ -83,7 +83,7 @@ namespace wolvrix::lib::transform
             "grhsim-simplify-share",
             "grhsim-simplify-cheapen",
             "grhsim-simplify-state",
-            "grhsim-simplify-decode",
+            "grhsim-partition-decode",
             "grhsim-simplify-verify",
             "grhsim-simplify-stats",
             "grhsim-guide-model",

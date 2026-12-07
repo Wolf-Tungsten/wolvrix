@@ -341,12 +341,12 @@ Schedule readSchedule(const Graph& graph)
             if (node >= result.nodes.size() || result.nodes[node].decodeFamily ||
                 result.nodes[node].kind != NodeKind::Combinational || !result.nodes[node].gate.empty())
                 throw std::invalid_argument("Invalid stage-two decoder node");
-            simplify::DecodeFamily family{.input = decode.value(), .rows = decode.list<simplify::DecodeRow>([&] {
-                return simplify::DecodeRow{std::bit_cast<uint64_t>(decode.next()), decode.operation(), decode.value()};
+            DecodeFamily family{.input = decode.value(), .rows = decode.list<DecodeRow>([&] {
+                return DecodeRow{std::bit_cast<uint64_t>(decode.next()), decode.operation(), decode.value()};
             })};
-            if (family.rows.size() < simplify::minDecodeRows ||
+            if (family.rows.size() < minDecodeRows ||
                 family.rows.size() != result.nodes[node].members.size() ||
-                std::ranges::adjacent_find(family.rows, std::greater_equal{}, &simplify::DecodeRow::constant) != family.rows.end())
+                std::ranges::adjacent_find(family.rows, std::greater_equal{}, &DecodeRow::constant) != family.rows.end())
                 throw std::invalid_argument("Invalid stage-two decoder rows");
             result.nodes[node].decodeFamily = i;
             result.decodeFamilies.push_back(std::move(family));

@@ -1075,7 +1075,7 @@ std::string arrayWriteLoop(std::span<const ArrayWriteRow> rows,
 
 // The value-name map is populated by Storage::add. Recover the pool and cell
 // of one of these references so a sequence can share its typed access code.
-std::string decoderLookup(const simplify::DecodeFamily& family, const DecodeShape& layout) {
+std::string decoderLookup(const partition::DecodeFamily& family, const DecodeShape& layout) {
     const auto& rows = family.rows;
     const auto first = layout.first;
     const auto span = layout.span;
@@ -1110,7 +1110,7 @@ std::string decoderLookup(const simplify::DecodeFamily& family, const DecodeShap
         "const auto selected = constants[row] == input ? row + 1 : 0;\n";
 }
 
-Statement lowerDecoder(const simplify::DecodeFamily& family, const partition::Node& node,
+Statement lowerDecoder(const partition::DecodeFamily& family, const partition::Node& node,
                        const DecodeShape& layout, const ActivityPlan& activity,
                        const Graph& graph, const OutputPublications& publications) {
     const auto backward = std::ranges::any_of(layout.words, [](const auto& word) { return word.backward != 0; });

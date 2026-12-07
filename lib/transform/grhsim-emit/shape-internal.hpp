@@ -223,7 +223,7 @@ private:
 
 void lowerDeferredOutputs(Shape& shape, const Graph& graph, const Lowering& output,
                           const OutputPublications& publications, std::size_t count);
-Statement lowerDecoder(const simplify::DecodeFamily& family, const partition::Node& node,
+Statement lowerDecoder(const partition::DecodeFamily& family, const partition::Node& node,
                        const DecodeShape& layout, const ActivityPlan& activity, const Graph& graph,
                        const OutputPublications& publications);
 

@@ -53,6 +53,23 @@
 
 **复核记录**　2026-12-07 复核 P-01～P-05、P-30～P-44、P-70～P-80、P-92、P-94～P-97、P-100～P-110，共 47 条，修订 45 条，补登 P-132。
 
+## 合并动作与日程
+
+动作接口在 `include/transform/grhsim-partition/agenda.hpp`。调用方按步枚举候选，`Action` 提供名称、合法性检查、判据和局部修改。判据可读当前分区、其中的分图参数和只读 `guide::Model`。本版沿用唤醒指纹及可选的负载画像。操作数、所有者、权重以及候选图沿用已有结构。
+
+`lib/transform/grhsim-partition/partition.cpp` 的 `partitionAgenda` 登记六步，由 `runAgenda` 调用各步。`tryAction` 应用通过检查且判据为正的候选。`runCandidates` 在单个动作内支持顺序应用或每次取最大正判据，判据并列时保留先遇到的候选。本版按顺序应用并各扫一遍。
+
+| 步 | 启用动作及规则 | 挑选方式 | 停止条件 |
+| --- | --- | --- | --- |
+| `InitialCombinational` | `decodeFamilyMerge`（P-34）、`sameSourceMerge`（P-31、P-32） | 全部应用。按 P-30 的顺序扫描，已登记的解码族成员按族归入，其余单元尝试同源合并，失败则新建节点。初始可移动性见 P-33、P-132 | 扫完组合单元 |
+| `InitialEffects` | P-01、P-35、P-36 | 按原单位顺序处理写口和调用，登记事件门 | 扫完单位 |
+| `PrivateProducers` | `privateProducerMerge`（P-37） | 全部应用。逆组合单位序，按当前所有者寻找唯一读者 | 扫完候选 |
+| `RebuildCombinational` | P-97 | 按原单位次序重填成员，按模式重算指纹，以节点号打破拓扑队列并列 | 排完存活组合节点，遇环报错 |
+| `AdjacentCost` | `adjacentCostMerge`（P-38～P-40、P-44） | 全部应用。legacy、adjacent、graph 按组合拓扑序尝试，合并成功后保留前项 | 扫完候选 |
+| `GraphCost` | `graphCostMerge`（P-39、P-40、P-42、P-44） | 全部应用。graph 按排序去重后的原候选对逐个尝试，以当前代表及秩确定两侧 | 扫完候选 |
+
+`equal` 跳过两项代价动作（P-43）。日程结束后压实组合节点并附加效果节点。
+
 ## 规则条目
 
 正确性条款编号沿用 F54 §5.1，归属按 F55 §4.2 判定。条款对应关系为依据代码作出的推断。以下开关默认值以 pass 入口为准，脚本覆盖值列在开关清单中。
@@ -65,7 +82,7 @@
 - **开关与默认**。固定启用。
 - **例子**。`f1=edgeDetect(clk)`、`f2=edgeDetect(rst)`、`or1=bitOr(f2,f1)`、`fire=bitOr(or1,f2)`、`w=registerWritePort(fire,en,d)`，`clk/rst` 为一位输入，两个检测器都是 `posedge`，历史初值为 `1'b0`，在轮首采样并无条件更新历史。`en` 为一位使能，`d` 为 `q` 的新值，`w` 的状态目标为 `q`，`writerOrder=0`。分类后 `f1,f2,or1,fire` 进入 Event，`w` 属于 Compute，写超节点事件门为 `[f1,f2]`（假定 `f1` 的操作 ID 在先）。
 - **归属与状态**。已实现。分图决定轮首执行域和写超节点的门身份，运算数及调用次数保持，判据取图结构，依据静态结构。
-- **代码位置**。抽取见 `lib/transform/grhsim-partition/cones.cpp` 的 `hasFire`、`eventGate`、`classifyCones`、`walk`。规范门用于同目录 `partition.cpp::partitionGraph`、`order.cpp::orderGraph` 和 `verify.cpp::Facts::Facts`。
+- **代码位置**。抽取见 `lib/transform/grhsim-partition/cones.cpp` 的 `hasFire`、`eventGate`、`classifyCones`、`walk`。规范门用于同目录 `partition.cpp::partitionGraph` 的 `InitialEffects` 步、`order.cpp::orderGraph` 和 `verify.cpp::Facts::Facts`。
 
 ### P-02 输出与延迟任务实参的执行域
 
@@ -114,7 +131,7 @@
 - **条件及合法性检查**　仅非外部的组合单元收集操作数。其状态读还计声明 ID。普通操作数来自 Compute 内非外部组合生产者时继承生产者指纹，其他情况以操作数值 ID 计入。空源指纹为全零。相同指纹是近似量。同区间约束见 P-31、P-37、P-38、P-39、P-42，推断对应 F54 约束三、四、六、七。
 - **开关与默认**　四种模式均运行，无独立开关。模式三层入口见开关清单。
 - **例子**　输入 `a` 的值 ID 为 6。`t=bitXor(a,a)`、`u=bitAnd(t,a)` 都得到 `(6,false)` 的指纹 `[1<<3,1<<15,1<<30,1<<25]`。`v=registerReadPort(){regSymbol=q}` 读声明 ID 6，得到 `(6,true)` 的指纹 `[1<<63,1<<10,1<<45,1<<56]`。`call=systemTask(one,en,u)` 是无事件的 `$display`，`one=constant(){constValue="1'h1"}` 为恒真 `fire`，`en` 为一位输入条件。若原单位顺序为 `one,t,u,call,v`，对应的区间为 `0,0,0,1,2`。
-- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph`、`hashSource`、`addSource`、`includeSources`，同目录 `cones.cpp` 的 `isCall`、`isRead`、`stateDeclaration`。通道数见 `include/transform/grhsim-partition/partition.hpp` 的 `WakeSources`。已实现。
+- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph` 中 `InitialCombinational` 的准备代码、`hashSource`、`addSource`、`includeSources`，同目录 `cones.cpp` 的 `isCall`、`isRead`、`stateDeclaration`。通道数见 `include/transform/grhsim-partition/partition.hpp` 的 `WakeSources`。已实现。
 - **归属判定**　分图。效果区间和指纹决定候选顺序与可合并范围。
 
 ### P-31 同源组合超节点合并
@@ -124,7 +141,7 @@
 - **条件及合法性检查**　目标建节点时须有可移动资格，且与当前单元同效果区间。当前单元须为非外部、未被解码族接收的组合单元。P-32 允许越过容量判据。推断对应 F54 约束三、四、六、七。
 - **开关与默认**　四种模式均运行。直接 partition 和 F54 Python 的 `capacity` 默认为 64，Make 的 `F54_CAPACITY` 默认为 64。无上限开关及香山入口容量回退见 P-32 和开关清单。
 - **例子**　活动驱动输出开启，两个等宽输入 `a,b` 的两个结果 `u=bitAnd(a,b)`、`v=bitXor(a,b)` 各接输出端口。同区间中，若 `u,v` 是按序相邻的 Compute 组合单元，指纹相同且各通道至多两位，容量 64，则合成 `[u,v]`，两个输出仍各自可见。
-- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph`、`sameSources`、`fitsCapacity`，容量解释见 `include/transform/grhsim-partition/partition.hpp` 的 `Schedule::capacityLimit`，解析见 `passes.cpp` 的 `makePartitionPass`。已实现。
+- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph` 中的 `sameSourceMerge`、`sameSources`、`fitsCapacity`，容量解释见 `include/transform/grhsim-partition/partition.hpp` 的 `Schedule::capacityLimit`，解析见 `passes.cpp` 的 `makePartitionPass`。已实现。
 - **归属判定**　分图。以唤醒来源和容量选择共同执行的节点成员。
 
 ### P-32 同源合并不限容量
@@ -134,7 +151,7 @@
 - **条件及合法性检查**　指纹仍须完全相等且各通道占位至多 20。原作用范围沿用 P-31，后续私有移动和代价合并各自检查容量。推断对应 F54 约束三、四、六、七。
 - **开关与默认**　直接 partition 的 `-unbounded-same-source` 与 F54 Python 的 `--unbounded-same-source` 默认关，Make 的 `F54_UNBOUNDED_SAME_SOURCE` 默认 `0`，取 `1` 时转发。
 - **例子**　容量 2，活动驱动输出开启，同区间的相邻 Compute 单元依次为 `u=bitAnd(a,b)`、`v=bitXor(a,b)`、`w=bitOr(a,b)`。`a,b` 为等宽输入，三个结果均接输出。关闭时得到 `[u,v] [w]`，开启时得到 `[u,v,w]`。
-- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph`、`fitsCapacity`，同目录 `passes.cpp` 的 `makePartitionPass`、`StagePass::run`。已实现。
+- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph` 中 `sameSourceMerge` 的 `unboundedSameSource` 变体、`fitsCapacity`，同目录 `passes.cpp` 的 `makePartitionPass`、`StagePass::run`。已实现。
 - **归属判定**　分图。它决定共同唤醒的成员能否跨过容量门槛。
 
 ### P-33 固定点主体加权与超限隔离
@@ -144,7 +161,7 @@
 - **条件及合法性检查**　必须有 `bodyGraph` 属性且能在同一设计找到该主体。首成员超限会隔离该节点。P-32 开启时，既有可移动目标可以追加同源超限固定点。P-37 的反向私有移动跳过固定点本身。推断对应 F54 约束七。
 - **开关与默认**　直接 partition、F54 Python、F54 Make 的容量默认 64。同源合并不限容量的三层默认见 P-32。
 - **例子**　`f=fixedPoint(a)` 的 `a` 是主体入参对应的外层输入，属性 `bodyGraph=B` 指向有 70 个操作的主体。在容量 64、同源不限容量关闭时，`[f]` 的权重为 70，与 `u=bitNot(a)` 保持两个节点。
-- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph`、`fitsCapacity`，有效上限见 `include/transform/grhsim-partition/partition.hpp` 的 `Schedule::capacityLimit`。已实现。
+- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph` 中 `InitialCombinational` 的准备代码、`registerNode` 和 `fitsCapacity`，有效上限见 `include/transform/grhsim-partition/partition.hpp` 的 `Schedule::capacityLimit`。已实现。
 - **归属判定**　分图。用主体操作数约束共同执行的结构。
 
 ### P-34 等值比较族成为原子超节点
@@ -154,7 +171,7 @@
 - **条件及合法性检查**　有任一统计元数据时，两项都须为正整数。比较数至少为 `8×族数` 且至多为图中操作数，必须等于实际登记行数。行注解族号从 0 起且小于族数，固定点主体不得登记族。所有行须有 Compute 单位位置且同效果区间。普通组合操作数生产者的 P-30 键须严格小于锚点键，无 Compute 位置、非组合或外部生产者通过该检查。缺 Compute 行或原子性检查失败时跳过整族。推断对应 F54 约束六、七。
 - **开关与默认**　四种模式读取注解，无独立开关。容量不参与接收解码族。
 - **例子**　`x` 为三位二态无符号输入，八个输出 `r0…r7` 分别取 `eq(x,3'd0)` 到 `eq(x,3'd7)`。开启活动驱动输出，并假定阶段一已按 P-120 标注，八个常量生产者均在锚点之前且各行同区间。八个比较单位进入一个带族号的节点。
-- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph`，`lib/transform/grhsim-simplify/eliminate.cpp` 的 `readDecodeFamilies`、`decodeCandidate`、`scalarIndex`，门槛见 `include/transform/grhsim-simplify/simplify.hpp` 的 `minDecodeRows`。已实现。
+- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph` 中 `InitialCombinational` 的候选准备及 `decodeFamilyMerge`，`lib/transform/grhsim-simplify/eliminate.cpp` 的 `readDecodeFamilies`、`decodeCandidate`、`scalarIndex`，门槛见 `include/transform/grhsim-simplify/simplify.hpp` 的 `minDecodeRows`。已实现。
 - **归属判定**　分图。把比较族作为一个调度结构的决定在此作出。上游候选 P-120 同属结构决定。
 
 ### P-35 同状态同事件门写口成组
@@ -164,7 +181,7 @@
 - **条件及合法性检查**　覆盖 `isWrite` 识别的五种边沿寄存器写口和锁存器写口。状态目标分别用 `regSymbol` 或 `latchSymbol` 查找，属性缺失或目标无法解析时报错。锁存器用空门，边沿写口取第 0 操作数解门。P-72～P-78 处理后续写序、定序和必要的 NBA 剥离。推断对应 F54 约束一、二、三、五、七。
 - **开关与默认**　四种模式均运行。初始成组不受容量、画像或 `-unbounded-writes` 控制。后续相关容量见 P-94。
 - **例子**　`w0=registerWriteMaskPort(f,e0,d0,m0)`、`w1=registerWriteMaskPort(f,e1,d1,m1)` 写同一寄存器 `q`，写序为 0、1。`f` 是 `edgeDetect(clk)`，`e0/e1` 为一位使能，`d0/d1` 和 `m0/m1` 与 `q` 同宽。得到一个 Write 节点 `[w0,w1]`。写同一 `q` 的 `w2=registerWriteMaskPort(g,e2,d2,m2)` 若 `g` 来自另一检测器，则另建节点。
-- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph`、`GateLess::operator()`，同目录 `cones.cpp` 的 `isWrite`、`hasFire`、`eventGate`、`stateDeclaration`，写目标由 `lib/dialect/grhsim/ops.cpp` 的 `writerTarget` 解析。已实现。
+- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph` 中的 `InitialEffects` 步、`GateLess::operator()`，同目录 `cones.cpp` 的 `isWrite`、`hasFire`、`eventGate`、`stateDeclaration`，写目标由 `lib/dialect/grhsim/ops.cpp` 的 `writerTarget` 解析。已实现。
 - **归属判定**　分图。按状态目标和门确定初始写节点结构。
 
 ### P-36 调用独立成超节点
@@ -174,7 +191,7 @@
 - **条件及合法性检查**　每个调用使用自己的节点。门链条件见 P-01。推断对应 F54 约束二、三、四、七。
 - **开关与默认**　四种模式固定启用，无独立开关。
 - **例子**　`systemTask(f,ena,va)` 是 `$display`，`r=dpicCall(f,enb,vb)` 的导入签名有一个输入和一个结果，两调均 `eventDriven=true`。`f` 是 `edgeDetect(clk)`，`ena/enb` 是一位调用条件，`va/vb` 是实参。得到两个同门 Call 节点。若另一个 Compute 节点读取 `r`，P-41 记录由后一调用节点发布。
-- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph`，同目录 `cones.cpp` 的 `isCall`、`hasFire`、`eventGate`。已实现。
+- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph` 中的 `InitialEffects` 步，同目录 `cones.cpp` 的 `isCall`、`hasFire`、`eventGate`。已实现。
 - **归属判定**　分图。决定调用的隔离结构及其事件门。
 
 ### P-37 私有生产者并入唯一组合读者
@@ -184,7 +201,7 @@
 - **条件及合法性检查**　源和目标都可移动，同效果区间。生产者不能是固定点，任一结果都不得在 `cones.visible`。目标必须为组合节点，组合无环由 P-97 校验。推断对应 F54 约束二、四、六、七。
 - **开关与默认**　四种模式均运行。直接 partition、F54 Python、F54 Make 的容量默认 64。同源容量豁免只作用于 P-32。
 - **例子**　`a,b,c` 为八位输入且值 ID 依次为 `1,2,3`。活动驱动输出开启，输出只接 `v`。`A=[t=bitXor(a,b)]`、`B=[v=bitAnd(t,c)]` 同区间，指纹不同，只有 `B` 读 `t`，容量 64。移动后 `B=[t,v]`，空 `A` 被移除。
-- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph`、`fitsCapacity`，`cones.cpp` 的 `classifyCones` 产生可见值。已实现。
+- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph` 中 `PrivateProducers` 的 `uniqueConsumer` 候选枚举、`privateProducerMerge` 和 `fitsCapacity`，`cones.cpp` 的 `classifyCones` 产生可见值。已实现。
 - **归属判定**　分图。搬移原件，无运算增长或复制。唯一读者、容量和收益依赖当前分区。
 
 ### P-38 legacy 按代价合并相邻节点
@@ -194,7 +211,7 @@
 - **条件及合法性检查**　两节点可移动、相邻、同效果区间且总权重 `≤K`。任一侧某通道占位 `>56` 即拒绝。无值边时，较小节点的成员数须 `≤16`，且 `overlap≥0.5`。`F=0` 时重叠取 0，故默认须有值边，并沿用初分区指纹。`F>0` 时私有搬移后重建指纹（P-97），重叠公式见 P-44。推断对应 F54 约束六、七。
 - **开关与默认**　直接 partition 的缺省模式 `legacy`，缺省 `K=64,B=4,W=1,F=0`。F54 Python 省略模式、边界代价默认不传、固定代价 `0` 不转发，无 `wake-cost` 参数。Make 的 `F54_CAPACITY=64`、`F54_PARTITION_MODE` 与 `F54_BOUNDARY_COST` 为空，香山／ROB 的 `F54_FIXED_COST=0` 时不转发。
 - **例子**　活动驱动输出开启，`L=[t=bitXor(a,b)]`、`R=[v=bitAnd(t,c)]` 同区间相邻。八位输入 `a,b,c` 的值 ID 为 `1,2,3`，各通道无碰撞，`U(R,L)=1,U(L,R)=0`。`t,v` 直连输出，P-37 保留 `t` 的节点。容量 64，边界收益为 `4`，陪跑成本为 `1`，合为 `[t,v]`。`t` 仍向输出发布。
-- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph`、`profitableLegacyMerge`、`sourceOverlap`、`sourceWeight`、`fitsCapacity`，同目录 `passes.cpp` 的 `makePartitionPass`。已实现。
+- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph` 中的 `adjacentCostMerge` 和 `validCostPair`、`profitableLegacyMerge`、`sourceOverlap`、`sourceWeight`、`fitsCapacity`，同目录 `passes.cpp` 的 `makePartitionPass`。已实现。
 - **归属判定**　分图。按预计陪跑和少传值的收益选择共同执行的成员。
 
 ### P-39 adjacent 按静态频次合并相邻节点
@@ -204,7 +221,7 @@
 - **条件及合法性检查**　两节点都是可移动组合节点且同效果区间，总权重 `≤K`。两侧都有画像命中则用 P-40 的频率，否则任一侧某通道占位 `>56` 即拒绝。一个值在右节点被多次读取只计一条。推断对应 F54 约束六、七。
 - **开关与默认**　直接 partition 显式选 `adjacent` 或 `graph`，两模式缺省 `K=64,B=8,W=1,F=40`。F54 Python 和 Make 的模式、画像、代价默认与转发见开关清单。
 - **例子**　用 P-38 的 `L,R`、输入 ID 与输出设置，指纹估得 `l=0,r=1,b=2`。两侧同区间、可移动且容量足够，`F*b=80>1`，直接得到 `[t,v]`。
-- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `staticFrequency`、`sourceWeight`、`saturatedSources`、`localValueEdges`、`Owners::find`、`profitableCostMerge`、`fitsCapacity`、`partitionGraph`，同目录 `passes.cpp` 的 `makePartitionPass`。已实现。
+- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `staticFrequency`、`sourceWeight`、`saturatedSources`、`localValueEdges`、`Owners::find`、`profitableCostMerge`、`fitsCapacity` 以及 `partitionGraph` 中的 `adjacentCostMerge`、`graphCostMerge` 和共享的 `profitable`，同目录 `passes.cpp` 的 `makePartitionPass`。已实现。
 - **归属判定**　分图。边界与预计共同活动决定是否收缩相邻节点。
 
 ### P-40 用负载画像决定合并
@@ -214,7 +231,7 @@
 - **条件及合法性检查**　解析要求 `N>0`，`1≤opOrdinal≤操作总数` 且不重复，`0≤executions≤N`，同一旧 `nodeId` 对应相同计算执行率。零执行次数也算画像命中。画像频率可用于指纹超过 56 占位的两侧。容量、效果区间、可移动性和拓扑限制沿用 P-39、P-42。推断对应 F54 约束六、七。
 - **开关与默认**　直接 partition 的 `-partition-profile=PATH` 缺省空，只允许 `adjacent` 或 `graph`。F54 Python 的 `--partition-profile` 缺省 `None`，Make 的 `F54_PARTITION_PROFILE` 缺省空，两者省略时让 pass 用静态频次。
 - **例子**　活动驱动输出开启，输出接 `u,v`。同区间相邻的 `A=[u=bitAnd(a,b)]` 和 `B=[v=bitXor(c,d)]` 分别为图中第 5、6 个运算。输入 `a,b,c,d` 等宽，两个节点指纹不同。画像头为 `evals 100`，条目为 `5 10 20`、`6 10 20`。两侧命中同一旧节点，`both=0.2`、`leftOnly=rightOnly=0`。容量允许且用缺省 `F=40` 时通过 `8>0`，合成 `[u,v]`。
-- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `PartitionProfile::PartitionProfile`、`owner`、`frequency`、`mergeProfiles`、`profitableCostMerge`、`partitionGraph`，同目录 `passes.cpp` 的 `StagePass::run`、`makePartitionPass`。已实现。
+- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `PartitionProfile::PartitionProfile`、`owner`、`frequency`、`mergeProfiles`、`profitableCostMerge` 及 `partitionGraph` 中 `AdjacentCost` 的画像准备、两项代价动作共享的 `profitable`，同目录 `passes.cpp` 的 `StagePass::run`、`makePartitionPass`。已实现。
 - **归属判定**　分图。旧节点的边际画像作为合并取舍的输入。
 
 ### P-41 物化跨超节点及跨阶段边界
@@ -234,17 +251,17 @@
 - **条件及合法性检查**　两侧可移动、同区间、权重和 `≤K`。若左侧所有外部后继晚于右秩，收缩到右秩。否则若右侧所有外部前驱早于左秩，收缩到左秩。其余情形在两秩范围内从左向后继、从右向前驱搜索。两侧相交表示经过第三节点的替代路径，拒绝。两次搜索合计至多检查 256 条邻接记录，包含最终跳过的邻接项。检查第 257 条前拒绝该对。成功时将受影响前驱组、合并节点、受影响后继组按序重占原秩槽位。推断对应 F54 约束六、七。
 - **开关与默认**　直接 partition 显式设 `-partition-mode=graph`。F54 Python 的 `--partition-mode` 缺省 `None`，Make 的 `F54_PARTITION_MODE` 缺省空，生效默认是 `legacy`。其他参数见 P-39、P-40。
 - **例子**　`x=dpicCall(f,en,p)` 的 `f` 为有效门，`en` 为一位调用条件，`p` 为导入签名的输入。其后同区间有 `A=[u=bitAnd(x,a)]`、`M=[m=bitNot(z)]`、`B=[v=bitXor(x,b)]`，数据同宽。活动驱动输出开启，`u,m,v` 均接输出。令 `x,a,z,b` 的值 ID 分别为 `3,8,2,1`。首通道指纹使顺序为 A、M、B，M 与两侧的共同频次为 0，故相邻扫描均未合。A 与 B 因共同读取 `x` 成为候选，共同频次 1、各独有频次 1，在默认容量下 `40>2`。无替代路径，得 `[m] [u,v]`。
-- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph`、`CandidateGraph::CandidateGraph`、`rank`、`prepare`、`contract`、`Owners::find`、`join`、`sortUnique`。代价函数见 P-39、P-40。已实现。
+- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph` 中的 `GraphCost` 步与 `graphCostMerge`，以及 `CandidateGraph::CandidateGraph`、`rank`、`prepare`、`contract`、`Owners::find`、`join`、`sortUnique`。代价函数见 P-39、P-40。已实现。
 - **归属判定**　分图。根据数据邻接、活动成本和无环条件收缩图。
 
 ### P-43 equal 只做初始合并及私有并入
 
 - **改什么与动作**　执行初始分组 P-30～P-36、P-132，私有并入 P-37 和拓扑重建 P-97，随后压紧非空组合节点并附加原序写与调用节点。
-- **依据与判据**　`PartitionMode::Equal` 使 `legacy` 和 `hasCost` 均为假，跳过相邻和图邻居的代价收缩。
+- **依据与判据**　`PartitionMode::Equal` 跳过 `AdjacentCost` 和 `GraphCost` 两步的合并。
 - **条件及合法性检查**　共同规则的同源、容量、成员和拓扑条件仍生效。画像参数在 `equal` 模式被入口拒绝。推断对应 F54 约束一至四、六、七，后续定序对应约束五。
 - **开关与默认**　直接 partition、F54 Python 或 Make 显式选 `equal` 才生效，三层缺省解析见 P-42。直接 pass 仍解析 `B=8,F=40,W=1`，此模式的节点收缩不使用它们。
 - **例子**　用 P-38 的 `L,R`、输入 ID 与输出设置。两指纹不同，且 `t` 为阶段可见值。`equal` 在初始同源和私有并入之后保留 `[t] [v]`。
-- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph`，同目录 `passes.cpp` 的 `makePartitionPass`。已实现。
+- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionAgenda` 和 `partitionGraph` 中 `AdjacentCost`、`GraphCost` 的模式检查，同目录 `passes.cpp` 的 `makePartitionPass`。已实现。
 - **归属判定**　分图。模式选择共同执行结构的收缩日程。
 
 ### P-44 计入一次超节点进入的固定代价
@@ -254,7 +271,7 @@
 - **条件及合法性检查**　两节点的可移动性、区间、容量与拓扑约束沿用 P-38、P-39、P-42。推断对应 F54 约束六、七。
 - **开关与默认**　直接 partition 可设非负整数 `-fixed-cost`，单位为一次进入折算的成员运算代价。legacy 缺省 `0`，其他模式解析缺省 `40`，equal 跳过代价合并。F54 Python 默认 `0` 且不转发 0。Make 仅香山专用和 ROB 包装读取 `F54_FIXED_COST`，变量默认 `0`，0 不转发。
 - **例子**　活动驱动输出开启，`u,v` 均接输出。`A=[u=bitAnd(a,b)]`、`B=[v=mux(a,b,c)]` 相邻且同区间，`a,b,c` 为一位输入且值 ID 分别为 `1,2,3`，`mux` 的操作数依次是选择、真臂、假臂。`overlap=2/3`、`extra=1`、`saved=0`。legacy 的 `F=0` 时保留两节点，设 `F=4` 则 `4*2/3>1`，合成 `[u,v]`。
-- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `sourceOverlap`、`profitableLegacyMerge`、`profitableCostMerge`、`partitionGraph`，同目录 `passes.cpp` 的 `makePartitionPass`，默认常数见 `include/transform/grhsim-partition/partition.hpp` 的 `defaultFixedCost`、`costPartitionFixedCost`。已实现。
+- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp` 的 `sourceOverlap`、`profitableLegacyMerge`、`profitableCostMerge` 和 `partitionGraph` 中两项代价动作共享的 `profitable`，同目录 `passes.cpp` 的 `makePartitionPass`，默认常数见 `include/transform/grhsim-partition/partition.hpp` 的 `defaultFixedCost`、`costPartitionFixedCost`。已实现。
 - **归属判定**　分图。固定代价改变结构收缩收益。
 
 ### P-70 保留生产者，向部分消费者复制
@@ -421,7 +438,7 @@
 - **条件与合法性检查／约束**　只要求排入全部非空组合节点。可排节点数与存活节点数不符时报组合分图有环，对应 F54 约束六、七。
 - **开关与默认**　重排固定运行。默认 `legacy` 且 `fixedCost=0` 时沿用初始节点指纹。pass、F54 Python、Make 的模式及固定代价入口见开关清单。
 - **例子**　当前 owner 映射经 P-37 从 `A:[v=bitNot(a)] B:[u=bitAnd(v,b)] C:[t=bitXor(u,c)]` 变为 `A:v`、`C:u,t`，所有数据为等宽整数，`v` 和 `t` 还绑定输出端口。重填后得 `A:[v] C:[u,t]`，B 为空，边 A→C 对应 `v`。走指纹重建时，C 的指纹为 `u`、`t` 两个成员原指纹的逐位并集。
-- **代码位置**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph`、`includeSources`，同目录 `passes.cpp` 的 `makePartitionPass`、`StagePass::run`。
+- **代码位置**　`lib/transform/grhsim-partition/partition.cpp` 的 `partitionGraph` 中的 `RebuildCombinational` 步、`includeSources`，同目录 `passes.cpp` 的 `makePartitionPass`、`StagePass::run`。
 - **归属与状态**　分图，已实现。恢复变更后分区的依赖顺序和候选使用的指纹。运算数保持，使用静态来源；节点顺序及指纹取决于当前分区。
 
 ### P-100 校验同状态同门的写口共组
@@ -541,7 +558,7 @@
 - **条件及合法性检查**　运算须有 Compute 单位。系统函数的 `sample`、`external` 效果都满足该条件。效果先后由 P-75、P-103 处理。对应 F54 约束四、六（推断）。
 - **开关与默认**　四种分图模式均生效，无独立开关。P-32 的不限容量仅作用于同源容量检查。
 - **例子**　`r=grhsim.systemFunction(){name=random,effect=sample,sampleId="grhsim.sample/r",sampleScope=eval}` 无操作数，结果是 32 位有符号值。`z=bitXor(r,b)` 用同型输入 `b`，在活动驱动输出开启时接输出端口。得到独占的无门组合节点 `[r]` 和读取其边界结果的组合节点 `[z]`。
-- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp::partitionGraph`（单元类别、`registerNode`、合并判据），同目录 `cones.cpp` 的 `isCall`、`isWrite`、`classifyCones`，`lib/dialect/grhsim/ops.cpp` 的 `functionEffect`、`SystemFunctionDefinition::effectFor`。已实现。
+- **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp::partitionGraph`（`InitialCombinational` 的准备与单置、`registerNode`、`sameSourceMerge` 的外部效果检查），同目录 `cones.cpp` 的 `isCall`、`isWrite`、`classifyCones`，`lib/dialect/grhsim/ops.cpp` 的 `functionEffect`、`SystemFunctionDefinition::effectFor`。已实现。
 - **归属判定**　分图。按运算效果选择超节点成员边界。
 
 ## 分图结构统计
@@ -608,6 +625,8 @@
 入口出处为 `scripts/f54/partition.py` 的 `main`、`partition_arguments`、`run_partition`，`scripts/f54/emit.py` 的 `main`、`add_partition_options`、`generate_staged`，`scripts/f54/reference.py` 的 `main`，`scripts/wolvrix_xs_grhsim.py` 的 `parse_args`、`run_event_staged`，以及 `scripts/f54/{simplify,partition,emit,xiangshan,rob-models,logperf}.mk` 和根 `Makefile`。`F54_PROVENANCE` 的开关读取见 `lib/core/wolvrix.cpp` 的 `detail::firrtlProvenanceEnabled`。分图读取画像的入口为 `-partition-profile`。运行时采集画像的参数属于采样流程。
 
 ## 现有的日程
+
+步骤 3～5 由上文的合并日程驱动。
 
 | 步 | 启用规则 | 挑选方式 | 停止条件 |
 | --- | --- | --- | --- |

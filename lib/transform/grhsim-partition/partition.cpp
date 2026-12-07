@@ -2,6 +2,7 @@
 
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
+#include "transform/grhsim-partition/agenda.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <bit>
@@ -440,10 +441,38 @@ private:
     std::vector<uint32_t> slots_;
 };
 
+enum class PartitionStep {
+    InitialCombinational,
+    InitialEffects,
+    PrivateProducers,
+    RebuildCombinational,
+    AdjacentCost,
+    GraphCost,
+};
+
+constexpr std::string_view decodeFamilyAction = "decodeFamilyMerge";
+constexpr std::string_view sameSourceAction = "sameSourceMerge";
+constexpr std::string_view privateProducerAction = "privateProducerMerge";
+constexpr std::string_view adjacentCostAction = "adjacentCostMerge";
+constexpr std::string_view graphCostAction = "graphCostMerge";
+constexpr std::string_view initialActions[] = {decodeFamilyAction, sameSourceAction};
+constexpr std::string_view privateActions[] = {privateProducerAction};
+constexpr std::string_view adjacentActions[] = {adjacentCostAction};
+constexpr std::string_view graphActions[] = {graphCostAction};
+
+constexpr AgendaStep<PartitionStep> partitionAgenda[] = {
+    {PartitionStep::InitialCombinational, initialActions, CandidateSelection::All, AgendaStop::AfterScan},
+    {PartitionStep::InitialEffects, {}, CandidateSelection::All, AgendaStop::AfterScan},
+    {PartitionStep::PrivateProducers, privateActions, CandidateSelection::All, AgendaStop::AfterScan},
+    {PartitionStep::RebuildCombinational, {}, CandidateSelection::All, AgendaStop::AfterScan},
+    {PartitionStep::AdjacentCost, adjacentActions, CandidateSelection::All, AgendaStop::AfterScan},
+    {PartitionStep::GraphCost, graphActions, CandidateSelection::All, AgendaStop::AfterScan},
+};
+
 } // namespace
 
 void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads, std::istream* profileInput,
-                    const guide::Model&)
+                    const guide::Model& model)
 {
     const auto capacity = schedule.capacityLimit();
     const bool legacy = schedule.partitionMode == PartitionMode::Legacy;
@@ -542,41 +571,6 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         return std::tuple{rows[i].component, sources[i], i};
     };
     std::ranges::sort(ordered, [&](uint32_t left, uint32_t right) { return key(left) < key(right); });
-    auto candidates = simplify::readDecodeFamilies(graph);
-    std::vector<uint32_t> decoder(candidates.empty() ? 0 : units.size(), noUnit);
-    for (auto& family : candidates) {
-        uint32_t first = noUnit;
-        for (const auto& entry : family.rows) {
-            const auto i = positions[entry.operation.index];
-            if (i == noUnit) {
-                first = noUnit;
-                break;
-            }
-            if (first == noUnit || key(i) < key(first))
-                first = i;
-        }
-        if (first == noUnit)
-            continue;
-        // Anchor the family at its earliest member. All operand producers
-        // must already be available there and effects must keep their order.
-        const bool atomic = std::ranges::all_of(family.rows, [&](const auto& entry) {
-            const auto i = positions[entry.operation.index];
-            if (rows[i].component != rows[first].component)
-                return false;
-            return std::ranges::all_of(std::span(inputs).subspan(offsets[i], offsets[i + 1] - offsets[i]),
-                [&](const Operand& operand) {
-                    const auto producer = operand.producer;
-                    return producer == noUnit || rows[producer].kind != NodeKind::Combinational ||
-                           rows[producer].external || key(producer) < key(first);
-                });
-        });
-        if (!atomic)
-            continue;
-        for (const auto& entry : family.rows)
-            decoder[positions[entry.operation.index]] = static_cast<uint32_t>(schedule.decodeFamilies.size());
-        metrics.units -= family.rows.size() - 1;
-        schedule.decodeFamilies.push_back(std::move(family));
-    }
     std::map<uint32_t, std::map<Gate, NodeId, GateLess>> writers;
     std::vector<std::size_t> weights;
     std::vector<WakeSources> nodeSources;
@@ -593,173 +587,243 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     const auto fits = [&](std::size_t left, std::size_t right) {
         return fitsCapacity(capacity, left, right);
     };
-    std::vector<NodeId> decodeNodes(schedule.decodeFamilies.size(), noNode);
-    for (const auto i : ordered) {
-        const auto& row = rows[i];
-        if (!decoder.empty() && decoder[i] != noUnit) {
-            const auto family = decoder[i];
-            auto& node = decodeNodes[family];
-            if (node == noNode) {
-                node = schedule.nodes.size();
-                registerNode(row.kind, {}, i);
-                schedule.nodes[node].decodeFamily = family;
-                weights[node] = 1;
-                movable[node] = false;
+    const ActionContext context{schedule, model};
+    using Step = AgendaStep<PartitionStep>;
+    const auto initialCombinational = [&](const Step& step) {
+        std::vector<uint32_t> decoder;
+        if (step.enables(decodeFamilyAction)) {
+            auto candidates = simplify::readDecodeFamilies(graph);
+            if (!candidates.empty())
+                decoder.resize(units.size(), noUnit);
+            for (auto& family : candidates) {
+                uint32_t first = noUnit;
+                for (const auto& entry : family.rows) {
+                    const auto i = positions[entry.operation.index];
+                    if (i == noUnit) {
+                        first = noUnit;
+                        break;
+                    }
+                    if (first == noUnit || key(i) < key(first))
+                        first = i;
+                }
+                if (first == noUnit)
+                    continue;
+                // Anchor the family at its earliest member. All operand producers
+                // must already be available there and effects must keep their order.
+                const bool atomic = std::ranges::all_of(family.rows, [&](const auto& entry) {
+                    const auto i = positions[entry.operation.index];
+                    if (rows[i].component != rows[first].component)
+                        return false;
+                    return std::ranges::all_of(std::span(inputs).subspan(offsets[i], offsets[i + 1] - offsets[i]),
+                        [&](const Operand& operand) {
+                            const auto producer = operand.producer;
+                            return producer == noUnit || rows[producer].kind != NodeKind::Combinational ||
+                                   rows[producer].external || key(producer) < key(first);
+                        });
+                });
+                if (!atomic)
+                    continue;
+                for (const auto& entry : family.rows)
+                    decoder[positions[entry.operation.index]] = static_cast<uint32_t>(schedule.decodeFamilies.size());
+                metrics.units -= family.rows.size() - 1;
+                schedule.decodeFamilies.push_back(std::move(family));
             }
-            schedule.nodes[node].members.push_back(units[i]);
-            continue;
         }
-        auto destination = schedule.nodes.size();
-        if (destination && movable.back() && !row.external && nodeComponents.back() == row.component &&
-            (schedule.unboundedSameSource || fits(weights.back(), row.weight)) &&
-            sameSources(nodeSources.back(), sources[i])) {
-            --destination;
-            ++metrics.sourceMerges;
-        } else {
-            registerNode(row.kind, {}, i);
+        std::vector<NodeId> decodeNodes(schedule.decodeFamilies.size(), noNode);
+        const Action decodeFamilyMerge{
+            decodeFamilyAction,
+            alwaysLegal, // Families were validated above.
+            alwaysWorthwhile,
+            [&](uint32_t i) {
+                const auto family = decoder[i];
+                auto& node = decodeNodes[family];
+                if (node == noNode) {
+                    node = schedule.nodes.size();
+                    registerNode(rows[i].kind, {}, i);
+                    schedule.nodes[node].decodeFamily = family;
+                    weights[node] = 1;
+                    movable[node] = false;
+                }
+                schedule.nodes[node].members.push_back(units[i]);
+            },
+        };
+        const Action sameSourceMerge{
+            sameSourceAction,
+            [&](const ActionContext& current, uint32_t i) {
+                const auto& row = rows[i];
+                return !current.partition.nodes.empty() && movable.back() && !row.external &&
+                       nodeComponents.back() == row.component &&
+                       (current.partition.unboundedSameSource || fits(weights.back(), row.weight)) &&
+                       sameSources(nodeSources.back(), sources[i]);
+            },
+            alwaysWorthwhile,
+            [&](uint32_t i) {
+                schedule.nodes.back().members.push_back(units[i]);
+                weights.back() += rows[i].weight;
+                ++metrics.sourceMerges;
+            },
+        };
+        // Start a new node for a unit that neither action can place. The
+        // interleaved scan determines both the next candidate and node IDs.
+        const bool foldSameSource = step.enables(sameSourceMerge.name);
+        for (const auto i : ordered) {
+            if (!decoder.empty() && decoder[i] != noUnit) {
+                tryAction(context, decodeFamilyMerge, i);
+            } else if (!foldSameSource || !tryAction(context, sameSourceMerge, i)) {
+                registerNode(rows[i].kind, {}, i);
+                schedule.nodes.back().members.push_back(units[i]);
+                weights.back() += rows[i].weight;
+            }
         }
-        schedule.nodes[destination].members.push_back(units[i]);
-        weights[destination] += row.weight;
-    }
+    };
     // Assign effect nodes by the original topological order. Node IDs still
     // break ties between independent effects in the existing order pass.
-    for (uint32_t i = 0; i < units.size(); ++i) {
-        const auto& row = rows[i];
-        if (row.kind == NodeKind::Combinational)
-            continue;
-        auto destination = schedule.nodes.size();
-        auto gate = eventGate(graph, units[i]);
-        if (row.kind == NodeKind::Write) {
-            const auto state = stateDeclaration(graph, units[i]);
-            destination = writers[state.index].try_emplace(gate, destination).first->second;
+    const auto initialEffects = [&] {
+        for (uint32_t i = 0; i < units.size(); ++i) {
+            const auto& row = rows[i];
+            if (row.kind == NodeKind::Combinational)
+                continue;
+            auto destination = schedule.nodes.size();
+            auto gate = eventGate(graph, units[i]);
+            if (row.kind == NodeKind::Write) {
+                const auto state = stateDeclaration(graph, units[i]);
+                destination = writers[state.index].try_emplace(gate, destination).first->second;
+            }
+            if (destination == schedule.nodes.size())
+                registerNode(row.kind, std::move(gate), i);
+            schedule.nodes[destination].members.push_back(units[i]);
         }
-        if (destination == schedule.nodes.size())
-            registerNode(row.kind, std::move(gate), i);
-        schedule.nodes[destination].members.push_back(units[i]);
-    }
+    };
 
     // Reverse order moves a private producer to its common consumer without
     // inserting an alternate path between the two nodes. Outside-Compute and
     // phase-visible users still require the value to be published.
-    std::vector<uint32_t> owners(units.size(), noUnit);
-    for (uint32_t node = 0; node < schedule.nodes.size(); ++node)
-        for (const auto member : schedule.nodes[node].members)
-            owners[positions[member.index]] = node;
-    const std::unordered_set<ValueId, ValueIdHash> visible(schedule.cones.visible.begin(),
-                                                          schedule.cones.visible.end());
-    for (auto it = ordered.rbegin(); it != ordered.rend(); ++it) {
-        const auto i = *it;
-        const auto operation = units[i];
-        const auto source = owners[i];
-        if (!movable[source] || graph.opKind(operation) == simplify::fixedPoint)
-            continue;
-        uint32_t destination = noUnit;
-        bool local = true;
-        for (const auto value : graph.opResults(operation)) {
-            if (visible.contains(value)) {
-                local = false;
-                break;
-            }
-            for (const auto& use : graph.valueUsers(value)) {
-                const auto index = positions[use.operation.index];
-                if (index == noUnit || (destination != noUnit && destination != owners[index])) {
-                    local = false;
-                    break;
+    struct PrivateProducer {
+        uint32_t unit;
+        uint32_t source;
+        uint32_t destination;
+    };
+    std::vector<uint32_t> owners;
+    const auto privateProducers = [&](const Step& step) {
+        owners.resize(units.size(), noUnit);
+        for (uint32_t node = 0; node < schedule.nodes.size(); ++node)
+            for (const auto member : schedule.nodes[node].members)
+                owners[positions[member.index]] = node;
+        const std::unordered_set<ValueId, ValueIdHash> visible(schedule.cones.visible.begin(),
+                                                              schedule.cones.visible.end());
+        const auto uniqueConsumer = [&](OperationId operation) {
+            uint32_t destination = noUnit;
+            for (const auto value : graph.opResults(operation)) {
+                if (visible.contains(value))
+                    return noUnit;
+                for (const auto& use : graph.valueUsers(value)) {
+                    const auto index = positions[use.operation.index];
+                    if (index == noUnit || (destination != noUnit && destination != owners[index]))
+                        return noUnit;
+                    destination = owners[index];
                 }
-                destination = owners[index];
             }
-            if (!local)
-                break;
-        }
-        if (!local || destination == noUnit || source == destination ||
-            !movable[destination] || schedule.nodes[destination].kind != NodeKind::Combinational ||
-            nodeComponents[destination] != nodeComponents[source] ||
-            !fits(weights[destination], rows[i].weight))
-            continue;
-        owners[i] = destination;
-        weights[source] -= rows[i].weight;
-        weights[destination] += rows[i].weight;
-        ++metrics.privateMerges;
-    }
-    for (auto& node : schedule.nodes)
-        node.members.clear();
-    const bool rebuildSources = !legacy || schedule.fixedCost;
-    if (rebuildSources)
-        std::ranges::fill(nodeSources, WakeSources{});
-    for (uint32_t i = 0; i < units.size(); ++i) {
-        const auto owner = owners[i];
-        schedule.nodes[owner].members.push_back(units[i]);
-        if (rebuildSources && rows[i].kind == NodeKind::Combinational)
-            includeSources(nodeSources[owner], sources[i]);
-    }
-
-    // Moving a producer can require reordering its new node against its old
-    // neighbors. A stable Kahn order restores that ordering before contracting.
-    const auto combCount = std::ranges::find_if(schedule.nodes, [](const Node& node) {
-        return node.kind != NodeKind::Combinational;
-    }) - schedule.nodes.begin();
-    std::vector<uint32_t> indegree(combCount);
-    std::vector<std::vector<uint32_t>> successors(combCount);
-    for (const auto i : ordered) {
-        const auto node = owners[i];
-        for (auto j = offsets[i]; j < offsets[i + 1]; ++j) {
-            const auto producer = inputs[j].producer;
-            if (producer == noUnit || rows[producer].kind != NodeKind::Combinational)
-                continue;
-            const auto before = owners[producer];
-            if (before != node) {
-                successors[before].push_back(node);
-                ++indegree[node];
+            return destination;
+        };
+        const Action privateProducerMerge{
+            privateProducerAction,
+            [&](const ActionContext& current, const PrivateProducer& candidate) {
+                const auto [i, source, destination] = candidate;
+                return destination != noUnit && source != destination && movable[destination] &&
+                       current.partition.nodes[destination].kind == NodeKind::Combinational &&
+                       nodeComponents[destination] == nodeComponents[source] &&
+                       fits(weights[destination], rows[i].weight);
+            },
+            alwaysWorthwhile,
+            [&](const PrivateProducer& candidate) {
+                const auto [i, source, destination] = candidate;
+                owners[i] = destination;
+                weights[source] -= rows[i].weight;
+                weights[destination] += rows[i].weight;
+                ++metrics.privateMerges;
+            },
+        };
+        runCandidates<PrivateProducer>(step, context, privateProducerMerge, [&](auto consider) {
+            for (auto it = ordered.rbegin(); it != ordered.rend(); ++it) {
+                const auto i = *it;
+                const auto operation = units[i];
+                const auto source = owners[i];
+                if (movable[source] && graph.opKind(operation) != simplify::fixedPoint)
+                    consider({i, source, uniqueConsumer(operation)});
             }
-        }
-    }
-    std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<>> ready;
-    std::size_t expected = 0;
-    for (uint32_t node = 0; node < combCount; ++node) {
-        if (schedule.nodes[node].members.empty())
-            continue;
-        ++expected;
-        if (!indegree[node])
-            ready.push(node);
-    }
+        });
+    };
+    std::size_t combCount = 0;
+    std::vector<std::vector<uint32_t>> successors;
     std::vector<uint32_t> topological;
-    topological.reserve(expected);
-    while (!ready.empty()) {
-        const auto node = ready.top();
-        ready.pop();
-        topological.push_back(node);
-        for (const auto next : successors[node])
-            if (!--indegree[next])
-                ready.push(next);
-    }
-    if (topological.size() != expected)
-        throw std::logic_error("Cyclic stage-two combination partition");
+    const auto rebuildCombinational = [&] {
+        for (auto& node : schedule.nodes)
+            node.members.clear();
+        const bool rebuildSources = !legacy || schedule.fixedCost;
+        if (rebuildSources)
+            std::ranges::fill(nodeSources, WakeSources{});
+        for (uint32_t i = 0; i < units.size(); ++i) {
+            const auto owner = owners[i];
+            schedule.nodes[owner].members.push_back(units[i]);
+            if (rebuildSources && rows[i].kind == NodeKind::Combinational)
+                includeSources(nodeSources[owner], sources[i]);
+        }
 
-    const auto hasCost = schedule.partitionMode == PartitionMode::Adjacent ||
-                         schedule.partitionMode == PartitionMode::Graph;
+        // Moving a producer can require reordering its new node against its old
+        // neighbors. A stable Kahn order restores that ordering before contracting.
+        combCount = std::ranges::find_if(schedule.nodes, [](const Node& node) {
+            return node.kind != NodeKind::Combinational;
+        }) - schedule.nodes.begin();
+        std::vector<uint32_t> indegree(combCount);
+        successors.resize(combCount);
+        for (const auto i : ordered) {
+            const auto node = owners[i];
+            for (auto j = offsets[i]; j < offsets[i + 1]; ++j) {
+                const auto producer = inputs[j].producer;
+                if (producer == noUnit || rows[producer].kind != NodeKind::Combinational)
+                    continue;
+                const auto before = owners[producer];
+                if (before != node) {
+                    successors[before].push_back(node);
+                    ++indegree[node];
+                }
+            }
+        }
+        std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<>> ready;
+        std::size_t expected = 0;
+        for (uint32_t node = 0; node < combCount; ++node) {
+            if (schedule.nodes[node].members.empty())
+                continue;
+            ++expected;
+            if (!indegree[node])
+                ready.push(node);
+        }
+        topological.reserve(expected);
+        while (!ready.empty()) {
+            const auto node = ready.top();
+            ready.pop();
+            topological.push_back(node);
+            for (const auto next : successors[node])
+                if (!--indegree[next])
+                    ready.push(next);
+        }
+        if (topological.size() != expected)
+            throw std::logic_error("Cyclic stage-two combination partition");
+    };
+
     std::optional<PartitionProfile> profile;
     std::vector<ProfileNodes> profileNodes;
-    if (profileInput) {
-        profile.emplace(graph, *profileInput);
-        profileNodes.resize(combCount);
-        for (const auto node : topological) {
-            auto& hits = profileNodes[node];
-            for (const auto member : schedule.nodes[node].members) {
-                const auto owner = profile->owner(member);
-                if (owner != noUnit)
-                    hits.push_back(owner);
-            }
-            sortUnique(hits);
-        }
-    }
-    Owners unions(schedule.nodes.size());
+    std::optional<Owners> unions;
     std::vector<uint32_t> matched;
-    const auto profitable = [&](uint32_t left, uint32_t right) {
-        if (!movable[left] || !movable[right] || nodeComponents[left] != nodeComponents[right] ||
-            !fits(weights[left], weights[right]))
-            return false;
+    using MergePair = std::pair<uint32_t, uint32_t>;
+    const auto validCostPair = [&](uint32_t left, uint32_t right) {
+        return movable[left] && movable[right] && nodeComponents[left] == nodeComponents[right] &&
+               fits(weights[left], weights[right]);
+    };
+    const auto profitable = [&](const ActionContext& current, const MergePair& candidate) {
+        const auto [left, right] = candidate;
         if (legacy)
-            return profitableLegacyMerge(graph, schedule, schedule.nodes[left], schedule.nodes[right],
+            return profitableLegacyMerge(graph, current.partition, schedule.nodes[left], schedule.nodes[right],
                                          nodeSources[left], nodeSources[right], weights[left], weights[right]);
         const bool measured = profile && !profileNodes[left].empty() && !profileNodes[right].empty();
         if (!measured && (saturatedSources(nodeSources[left]) || saturatedSources(nodeSources[right])))
@@ -771,7 +835,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             return true;
         // A matching producer value represents one removed publication edge
         // even when it remains published to another owner.
-        const auto saved = localValueEdges(schedule.nodes[right], left, positions, owners, unions, offsets,
+        const auto saved = localValueEdges(schedule.nodes[right], left, positions, owners, *unions, offsets,
                                            inputs, matched);
         return profitableCostMerge(schedule, frequency, weights[left], weights[right], saved);
     };
@@ -786,19 +850,48 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             mergeProfiles(profileNodes[left], profileNodes[right]);
         ++metrics.beneficialMerges;
     };
-    if (legacy || hasCost) {
-        uint32_t previous = noUnit;
-        for (const auto node : topological) {
-            if (previous != noUnit && profitable(previous, node)) {
-                unions.join(previous, node);
-                mergeMembers(previous, node);
-            } else {
-                previous = node;
+    const auto adjacentCost = [&](const Step& step) {
+        if (profileInput) {
+            profile.emplace(graph, *profileInput);
+            profileNodes.resize(combCount);
+            for (const auto node : topological) {
+                auto& hits = profileNodes[node];
+                for (const auto member : schedule.nodes[node].members) {
+                    const auto owner = profile->owner(member);
+                    if (owner != noUnit)
+                        hits.push_back(owner);
+                }
+                sortUnique(hits);
             }
         }
-    }
+        unions.emplace(schedule.nodes.size());
+        if (!legacy && schedule.partitionMode != PartitionMode::Adjacent &&
+            schedule.partitionMode != PartitionMode::Graph)
+            return;
+        const Action adjacentCostMerge{
+            adjacentCostAction,
+            alwaysLegal, // Consecutive owners in the current topological order.
+            profitable,
+            [&](const MergePair& candidate) {
+                const auto [left, right] = candidate;
+                unions->join(left, right);
+                mergeMembers(left, right);
+            },
+        };
+        runCandidates<MergePair>(step, context, adjacentCostMerge, [&](auto consider) {
+            uint32_t previous = noUnit;
+            for (const auto node : topological) {
+                if (schedule.nodes[node].members.empty())
+                    continue;
+                if (previous == noUnit || !validCostPair(previous, node) || !consider({previous, node}))
+                    previous = node;
+            }
+        });
+    };
 
-    if (schedule.partitionMode == PartitionMode::Graph) {
+    const auto graphCost = [&](const Step& step) {
+        if (schedule.partitionMode != PartitionMode::Graph)
+            return;
         // Rebase the original order after adjacent contraction. Each direct
         // dependency is a candidate, and consumers of the same SSA value can
         // also be candidates even when they are not consecutive in the order.
@@ -829,27 +922,39 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         sortUnique(pairs);
         std::vector<std::vector<uint32_t>> contracted(combCount);
         for (const auto node : topological) {
-            const auto from = unions.find(node);
+            const auto from = unions->find(node);
             for (const auto next : successors[node]) {
-                const auto to = unions.find(next);
+                const auto to = unions->find(next);
                 if (from != to)
                     contracted[from].push_back(to);
             }
         }
         std::erase_if(topological, [&](uint32_t node) { return schedule.nodes[node].members.empty(); });
-        CandidateGraph dependencies(std::move(contracted), topological, unions);
-        for (const auto [first, second] : pairs) {
-            auto left = unions.find(first);
-            auto right = unions.find(second);
-            if (left == right)
-                continue;
-            if (dependencies.rank(left) > dependencies.rank(right))
-                std::swap(left, right);
-            if (profitable(left, right) && dependencies.prepare(left, right)) {
+        CandidateGraph dependencies(std::move(contracted), topological, *unions);
+        const Action graphCostMerge{
+            graphCostAction,
+            [&](const ActionContext&, const MergePair& candidate) {
+                return dependencies.prepare(candidate.first, candidate.second);
+            },
+            profitable,
+            [&](const MergePair& candidate) {
+                const auto [left, right] = candidate;
                 dependencies.contract(left, right);
                 mergeMembers(left, right);
+            },
+        };
+        runCandidates<MergePair>(step, context, graphCostMerge, [&](auto consider) {
+            for (const auto [first, second] : pairs) {
+                auto left = unions->find(first);
+                auto right = unions->find(second);
+                if (left == right)
+                    continue;
+                if (dependencies.rank(left) > dependencies.rank(right))
+                    std::swap(left, right);
+                if (validCostPair(left, right))
+                    consider({left, right});
             }
-        }
+        });
         std::erase_if(topological, [&](uint32_t node) { return schedule.nodes[node].members.empty(); });
         std::ranges::sort(topological, {}, [&](uint32_t node) { return dependencies.rank(node); });
         // Rank updates can interleave members from the two owners. Recover
@@ -858,7 +963,17 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             std::ranges::sort(schedule.nodes[node].members, {}, [&](OperationId operation) {
                 return positions[operation.index];
             });
-    }
+    };
+    runAgenda(std::span<const Step>{partitionAgenda}, [&](const Step& step) {
+        switch (step.work) {
+        case PartitionStep::InitialCombinational: initialCombinational(step); break;
+        case PartitionStep::InitialEffects: initialEffects(); break;
+        case PartitionStep::PrivateProducers: privateProducers(step); break;
+        case PartitionStep::RebuildCombinational: rebuildCombinational(); break;
+        case PartitionStep::AdjacentCost: adjacentCost(step); break;
+        case PartitionStep::GraphCost: graphCost(step); break;
+        }
+    });
     std::vector<Node> compacted;
     compacted.reserve(schedule.nodes.size());
     for (const auto node : topological)

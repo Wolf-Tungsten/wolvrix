@@ -170,8 +170,7 @@ bool removeNamedCopies(Graph& graph, const std::vector<uint8_t>& protectedValue,
     std::vector<ValueId> sources(operations.size());
     parallelFor(operations.size(), threads, [&](std::size_t i) {
         const auto copy = operations[i];
-        if (graph.opKind(copy) != op::assign || graph.isDeclaredSymbol(graph.operationSymbol(copy)) ||
-            guide::activity(graph, copy) <= 0) return;
+        if (graph.opKind(copy) != op::assign || graph.isDeclaredSymbol(graph.operationSymbol(copy))) return;
         const auto result = graph.opResults(copy).front();
         const auto source = graph.opOperands(copy).front();
         if (!graph.isDeclaredSymbol(graph.valueSymbol(result)) || graph.valueIsInput(result) ||
@@ -462,10 +461,10 @@ bool foldConstants(Graph& graph, std::size_t threads)
                 if (!constants[operand.index]) return;
                 const auto producer = graph.valueDef(operand);
                 removesOperand |= !protectedValue[operand.index] && graph.valueUsers(operand).size() == 1 &&
-                    producer && !graph.isDeclaredSymbol(graph.operationSymbol(producer)) && guide::activity(graph, producer) > 0;
+                    producer && !graph.isDeclaredSymbol(graph.operationSymbol(producer));
             }
             // Folding replaces one operation with a constant. Require at least
-            // one positive-activity producer that the replacement makes dead.
+            // one producer that the replacement makes dead.
             if (!removesOperand) return;
             // Keep evaluation consistent with operand-sized GRH arithmetic
             // and the staged emitter's native expressions.
@@ -1463,7 +1462,7 @@ bool shareGraph(Graph& graph, std::size_t threads)
             for (const auto& candidate : bucket) {
                 const auto operation = candidate.operation;
                 const auto result = graph.opResults(operation).front();
-                if (!protectedValue[result.index] && guide::activity(graph, operation) > 0) {
+                if (!protectedValue[result.index]) {
                     const auto [first, last] = representatives.equal_range(candidate.hash);
                     for (auto it = first; it != last; ++it) {
                         if (equivalent(graph, operation, it->second, aliases)) {
@@ -1496,7 +1495,7 @@ bool cheapenGraph(Graph& graph, std::size_t threads)
             if (kind == fixedPoint || operationEffect(graph, operation) != OpEffect::Pure ||
                 graph.opResults(operation).size() != 1 || graph.isDeclaredSymbol(graph.operationSymbol(operation))) return;
             const auto result = graph.opResults(operation).front();
-            if (protectedValue[result.index] || guide::activity(graph, operation) <= 0) return;
+            if (protectedValue[result.index]) return;
             const auto alias = cheaperOperand(graph, operation, aliases);
             if (alias && graph.sameValueType(alias, result)) aliases[result.index] = alias;
         });

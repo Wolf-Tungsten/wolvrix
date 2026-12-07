@@ -121,7 +121,7 @@
 | E-92 | 校验精确续轮的活动掩码 | `grhsim-emit-verify` | 发射 | 已实现 |
 | E-93 | 校验解码结果槽和活动表 | `grhsim-emit-verify` | 发射 | 已实现 |
 | E-94 | 校验输出来源与直写绑定 | `grhsim-emit-verify` | 发射 | 已实现 |
-| E-95 | 现行阶段三静态语句成本记录 | `grhsim-emit-model` | 发射 | 已实现，按计划撤下 |
+| E-95 | 发射成员与改写统计 | `grhsim-emit-stats` | 发射 | 已实现 |
 | P-23 | 按操作数切分 Event 和 Output 锥作用域 | `grhsim-emit-shape` | 分图 | 待迁移 → 分图 |
 | E-82 | 模型和端口名称与公开复位输入 | `grhsim-emit-shape` | 发射 | 已实现 |
 
@@ -1605,23 +1605,19 @@
 - **代码位置**　`lib/transform/grhsim-emit/verify.cpp` 的 `checkOutputPorts`、`verifyShape`。
 - **状态**　已实现。
 
-## `grhsim-emit-model` · 阶段三旧模型
+## `grhsim-emit-stats` · 发射统计
 
-### E-95 · 现行阶段三静态语句成本记录
+### E-95 · 发射成员与改写统计
 
-- **图结构与产物**　`f54-m3-r37-v1` 用 LocalPlan 的前后静态成本分别除以原 Compute 成员数，成员数为 0 时返回 0。日志报告 `I_op=before -> after`。可选 JSON 保留两个比率、成本和逐节点成员数及成本，局部改写总量和组合／写／调用三类统计，以及 Shape 改写统计。分派、独立 Event／Output／NBA 和固定点内部迭代均不计。
+- **图结构与产物**　日志记录调度中的 Compute 成员总数。可选 JSON 记录总数 `operations`、逐节点成员数 `node_operations`、局部改写总量 `local_rewrites`、按组合／写／调用分类的 `local_rewrites_by_kind` 和形态改写统计 `rewrites`。
 - **条件**
-  - 当前会话计划已通过 Verify 才估算。无 LocalPlan 时关闭九项局部选项重建。原 Compute 成员总数为 0 时比率返回 0。
-  - 设置 `model-output` 才写 JSON。若当前 Shape 已被 Skeleton 消费，Shape 统计取空值。F54 完整驱动在 Skeleton 前写 `model.json`，来源追踪启用时另附各 pass 的来源覆盖字段。
-- **估算常数**
-  - 每成员成本从 1 起。首结果为宽小于 64 位的原生标量，且是基线或 `expressionWidth < 0` 时加 1。按每个已发布结果加 3。
-  - 有局部投影表达式时，mux 加 2，每个低位偏移非零的片段加 1。无该表达式且无替代值时按原运算计费。普通 mux、带反相的布尔选择、除余、动态移位和动态切片加 2。其他布尔选择加 1，直接取条件加 0。静态切片起点非零加 1，拼接和数组构造每个操作数加 2。
-  - 基线按原操作数计持久装载，改写后按实际使用的操作数计，每个加 1。改写后跳过已省略成员，再从合计扣除省掉的装载和条件检查，最低为 0。
-- **是否固定与归属**　按既定分区记录固定静态估算，属于发射登记范围内的旧诊断。F55 §9.2 将撤下该 pass。
-- **开关与默认**　pass `-model-output` 缺省为空（只记日志），`-threads=1`。F54 驱动固定写 `<output>/model.json`，线程默认 4，Make 以 `F54_STAGE3_OUTPUT` 设独立入口产物目录，`F54_THREADS=4`。
-- **例子**　LogPerf r60 的 `event-staged/model.json` 记录 382186 个原 Compute 成员，成本前 1579642、后 1380772，实际 `"i_op_before": 4.133175992841182`、`"i_op_after": 3.612827262118445`。
-- **代码位置**　`include/transform/grhsim-emit/emit.hpp` 的 `modelVersion`，`lib/transform/grhsim-emit/passes.cpp` 的 `StagePass::run`、`evaluateModel`、`Model::perOperation`、`writeModelRecord`、`writeLocalStats`，`lib/transform/grhsim-emit/local.cpp` 的 `NodePlanner::operationCost`、`NodePlanner::estimate`、`buildLocalPlan`。仓库根 `scripts/f54/emit.py` 的 `run_emit`。
-- **状态**　已实现，按 F55 计划撤下。
+  - 当前会话计划已通过 Verify 才统计。无 LocalPlan 时，各项局部改写计数为 0。若当前 Shape 已被 Skeleton 消费，各项形态改写计数为 0。
+  - 设置 `-model-output` 才写 JSON。F54 完整驱动在 Skeleton 前写 `model.json`，启用来源追踪时附加各 pass 的来源覆盖统计 `firrtl_provenance`。
+- **是否固定与归属**　按既定调度和发射计划统计，归发射。
+- **开关与默认**　pass `-model-output` 缺省为空，此时只记日志。F54 驱动固定写 `<output>/model.json`。Make 以 `F54_STAGE3_OUTPUT` 设独立入口产物目录。
+- **例子**　两个 Compute 节点各有 2、1 个成员时，`operations` 为 `3`，`node_operations` 为 `[2, 1]`。
+- **代码位置**　`lib/transform/grhsim-emit/passes.cpp` 的 `StagePass::run`、`writeStatsRecord`、`writeLocalStats`，`lib/transform/grhsim-emit/local.cpp` 的 `NodePlanner::run`、`buildLocalPlan`。仓库根 `scripts/f54/emit.py` 的 `run_emit`。
+- **状态**　已实现。
 
 ## Pass 清单
 
@@ -1632,7 +1628,7 @@
 | `grhsim-emit-skeleton` | `lib/transform/grhsim-emit/skeleton.cpp`、`lib/transform/grhsim-emit/passes.cpp` | 建立求值阶段、超节点入口、活动表、固定点入口和公开 API | P-92、P-11、P-12、P-13、P-14、P-15、P-16、P-17、P-18、P-19、P-20、P-21、P-22、E-11、E-12、E-13、E-14、E-15、E-16、E-17、E-18、E-19、E-20、E-21、E-22、E-23、E-24、E-25、E-26、E-90 | 形态取舍迁至分图，固定骨架归发射。 |
 | `grhsim-emit-emit` | `lib/emit/grhsim-emit/writer.cpp`、`lib/emit/grhsim-emit/runtime_text.hpp`、`lib/transform/grhsim-emit/passes.cpp` | 按模型骨架发出 C++ 源、头、Makefile、清单及辅助数据 | E-25、P-06、P-07、E-01、E-02、E-03、E-04、E-05、E-06、E-07、E-08、E-09、E-10、E-90 | 固定映射归发射。函数和表的翻译单元分组由代码现状补登记为分图决定。 |
 | `grhsim-emit-verify` | `lib/transform/grhsim-emit/verify.cpp`、`lib/transform/grhsim-emit/local.cpp`、`lib/transform/grhsim-emit/passes.cpp` | 校验调度、局部计划和形态，按需写检查点 | E-90、E-91、E-92、E-93、E-94 | 发射。迁移局部规则时随相应规则迁移其专属校验。 |
-| `grhsim-emit-model` | `lib/transform/grhsim-emit/passes.cpp`、`lib/transform/grhsim-emit/local.cpp` | 用旧静态成本统计 Compute 成员的 I_op | E-95 | 按计划撤下。分图指导模型另按 F55 第 7 节建立。 |
+| `grhsim-emit-stats` | `lib/transform/grhsim-emit/passes.cpp`、`lib/transform/grhsim-emit/local.cpp` | 记录 Compute 成员和发射改写计数 | E-95 | 发射。 |
 
 ## 开关清单
 
@@ -1641,7 +1637,7 @@
 | pass 参数、环境变量或编译配置 | 命令行与 Make 别名 | 默认值 | 作用及所涉规则 |
 | --- | --- | --- | --- |
 | `-top` | 独立入口 `--top`、`F54_TOP`，香山入口位置参数 `top` | pass 参数缺省为空，自动从单一 graph kernel、单一顶层或单一图定位 | 选取各 pass 处理的图，E-90 及全部规则的输入 |
-| `-threads` | 独立入口 `--threads`，香山 `--flatten-threads`、`XS_FIRRTL_FLATTEN_THREADS`，`F54_THREADS` | pass 1，独立入口及 F54 包装默认 4，香山省略或传 0 时用 4，LogPerf 包装以 `LOGPERF_THREADS` 传 16 | 局部计划、形态、校验、骨架与文件发射的并行度，E-01、E-90～92、E-95 及各 pass 的批处理 |
+| `-threads` | 独立入口 `--threads`，香山 `--flatten-threads`、`XS_FIRRTL_FLATTEN_THREADS`，`F54_THREADS` | pass 1，独立入口及 F54 包装默认 4，香山省略或传 0 时用 4，LogPerf 包装以 `LOGPERF_THREADS` 传 16 | 局部计划、形态、校验、骨架与文件发射的并行度，E-01、E-90～92 及各 pass 的批处理 |
 | `-widths` | 局部 pass 直接指定 | 1 | 省略已证冗余的结果掩码，S-63 |
 | `-cse` | 局部 pass 直接指定 | 1 | 同型复制和纯表达式共享，S-61～62 |
 | `-dead` | 局部 pass 直接指定 | 1 | 删无可见使用的局部计算，S-70 |
@@ -1652,7 +1648,7 @@
 | `-aggregates` | 局部 pass 直接指定 | 1 | 常索引选臂、聚合读取、单叶直写，S-69、P-62～64、P-90、E-40、E-75 |
 | `-effect-nodes` | 局部 pass 直接指定 | 1 | 允许局部规则应用于写和调用超节点，影响 S-61～70、P-61～65 |
 | `-checkpoint` | 控制检查点的入口选项见下方 | pass 空即不写，外层默认自动写 | 指定 verify 检查点，或控制外层 checkpoint 读取、写入和往返校验，E-90 |
-| `-model-output` | 包装固定传 `<output>/model.json` | pass 空即只记日志 | 旧模型记录路径，E-95 |
+| `-model-output` | 包装固定传 `<output>/model.json` | pass 空即只记日志 | 发射结构统计 JSON 路径，E-95 |
 | emit `-output` | 模型目录由下列外层选项决定后传入 | pass 必填 | 发射目录，E-01、E-06～09 |
 | 独立流程输出目录 | 独立入口 `--output`、Make `F54_STAGE3_OUTPUT` | 独立入口必填，`run_f54_stage3` 默认 `$(F54_R03_WORK)/design` | 阶段检查点、模型统计、计时及生成模型的上级目录，模型放在其中的 `model/`。E-01、E-06～09、E-90、E-95 |
 | 香山模型输出目录 | `--emit-cpp-dir` | 缺省为 `<阶段产物目录>/model` | 设定生成模型目录，E-01、E-06～09 |
@@ -1696,7 +1692,7 @@
 | 阶段三生成后编译 | `--generate-only`、`F54_STAGE3_COMPILE` | 选项默认关，Make 变量为 1。Make 取 0 时加 `--generate-only` | 决定是否在发射后进入模型编译，E-09 |
 | 阶段三构建准备及并行度 | `F54_STAGE3_SKIP_BUILD`、`--compile-jobs`／`F54_STAGE3_COMPILE_JOBS`、`--case-jobs`／`F54_STAGE3_CASE_JOBS` | 分别为 0、1、独立 CLI 的 1 或 HDLBits Make 目标的 8 | 跳过生成器构建、控制产物编译并行和 HDLBits 批量生成并行 |
 
-开关的定义见 `lib/transform/grhsim-emit/passes.cpp` 的 `applyOption`、`makeEmitPass`，以及 `include/transform/grhsim-emit/{local,shape,skeleton}.hpp` 的默认定义。入口转发核对自仓库根的 `scripts/f54/emit.py`、`scripts/f54/emit.mk`、`scripts/f54/xiangshan.mk`、`scripts/wolvrix_xs_grhsim.py`。阶段二容量、画像、合并和复制参数见分图规则表。`WOLVRIX_F54_CROSS_NODE_VALUES` 默认关，开启只在阶段二旧模型的 JSON 增加跨节点值记录，LogPerf 包装传 1。
+开关的定义见 `lib/transform/grhsim-emit/passes.cpp` 的 `applyOption`、`makeEmitPass`，以及 `include/transform/grhsim-emit/{local,shape,skeleton}.hpp` 的默认定义。入口转发核对自仓库根的 `scripts/f54/emit.py`、`scripts/f54/emit.mk`、`scripts/f54/xiangshan.mk`、`scripts/wolvrix_xs_grhsim.py`。阶段二容量、画像、合并和复制参数见分图规则表。`WOLVRIX_F54_CROSS_NODE_VALUES` 默认关，开启时在分图统计 JSON 增加跨节点值记录，LogPerf 包装传 1。
 
 ## 待迁移清单
 

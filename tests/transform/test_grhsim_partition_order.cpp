@@ -4,7 +4,6 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
-#include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/grhsim-partition/partition.hpp"
 
 #include <algorithm>
@@ -16,7 +15,6 @@ namespace {
 using namespace wolvrix::lib::core;
 namespace grh = wolvrix::lib::dialect::grh;
 namespace sim = wolvrix::lib::dialect::grhsim;
-namespace simplify = wolvrix::lib::transform::simplify;
 namespace partition = wolvrix::lib::transform::partition;
 
 void require(bool condition, std::string_view message)
@@ -381,7 +379,6 @@ void testHeldPublication()
     const auto w1 = f.write("w1", "q", 0, {a.value, enable, call.value});
     const auto w2 = f.write("w2", "q", 1, {b.value, enable, call.value});
     const auto w3 = f.write("w3", "q", 2, {a.value, enable, call.value});
-    const auto m1 = simplify::evaluateModel(f.graph, 1);
     const std::vector<partition::Node> nodes{
         {partition::NodeKind::Call, {a.operation}, {call.operation}}, writerNode(a, {w1, w3}), writerNode(b, {w2})
     };
@@ -421,7 +418,6 @@ void testHeldPublication()
             schedule.nodes[enableNode].kind == partition::NodeKind::Combinational &&
             f.graph.opOperands(w2)[1] == publishedEnable && f.graph.opOperands(w3)[1] == publishedEnable,
             "Direct input is published once for all NBA writers");
-    require(simplify::evaluateModel(f.graph, 1) == m1, "Publication is charged in M2 without changing M1");
 
     partition::publishSchedule(f.graph, schedule);
     const auto first = StoreJson().storeToString(f.design);

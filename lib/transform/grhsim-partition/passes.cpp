@@ -15,13 +15,13 @@ namespace wolvrix::lib::transform::partition {
 namespace {
 using namespace core;
 
-enum class Step { Cones, Coarsen, Partition, Duplicate, Order, Verify, Model };
+enum class Step { Cones, Coarsen, Partition, Duplicate, Order, Verify, Stats };
 
 constexpr std::pair<std::string_view, Step> steps[] = {
     {"grhsim-partition-cones", Step::Cones}, {"grhsim-partition-coarsen", Step::Coarsen},
     {"grhsim-partition-partition", Step::Partition}, {"grhsim-partition-duplicate", Step::Duplicate},
     {"grhsim-partition-order", Step::Order}, {"grhsim-partition-verify", Step::Verify},
-    {"grhsim-partition-model", Step::Model},
+    {"grhsim-partition-stats", Step::Stats},
 };
 
 struct Options {
@@ -40,12 +40,12 @@ struct Options {
     bool activityDrivenOutputs = false;
     std::string top;
     std::filesystem::path checkpoint;
-    std::filesystem::path modelOutput;
+    std::filesystem::path statsOutput;
     std::filesystem::path decisionsOutput;
     std::filesystem::path partitionProfile;
 };
 
-void writeModel(const std::filesystem::path& path, const Schedule& schedule, const Model& model,
+void writeStats(const std::filesystem::path& path, const Schedule& schedule, const Stats& stats,
                 bool crossNodeValues)
 {
     if (!path.parent_path().empty())
@@ -53,20 +53,19 @@ void writeModel(const std::filesystem::path& path, const Schedule& schedule, con
     std::ofstream output(path);
     output.imbue(std::locale::classic());
     output << std::setprecision(17)
-           << "{\n  \"version\": \"" << modelVersion
-           << "\",\n  \"formula\": \"edge per (value, consumer node); sum(value activity)\","
+           << "{\n  \"version\": \"" << statsVersion << "\","
            << "\n  \"capacity\": " << schedule.capacity << ",\n  \"epsilon\": " << schedule.epsilon
-           << ",\n  \"e\": " << model.edges << ",\n  \"e_w\": " << model.weightedEdges
+           << ",\n  \"e\": " << stats.edges
            << ",\n  \"node_count\": " << schedule.nodes.size()
-           << ",\n  \"combinational_nodes\": " << model.combinational
-           << ",\n  \"write_nodes\": " << model.writes << ",\n  \"call_nodes\": " << model.calls
-           << ",\n  \"nba_states\": " << model.nbaStates
-           << ",\n  \"write_groups\": " << model.writeGroups
-           << ",\n  \"grouped_writes\": " << model.groupedWrites
-           << ",\n  \"write_group_nodes\": " << model.writeGroupNodes
-           << ",\n  \"mixed_group_writes\": " << model.mixedGroupWrites
-           << ",\n  \"singleton_group_writes\": " << model.singletonGroupWrites
-           << ",\n  \"nba_group_writes\": " << model.nbaGroupWrites;
+           << ",\n  \"combinational_nodes\": " << stats.combinational
+           << ",\n  \"write_nodes\": " << stats.writes << ",\n  \"call_nodes\": " << stats.calls
+           << ",\n  \"nba_states\": " << stats.nbaStates
+           << ",\n  \"write_groups\": " << stats.writeGroups
+           << ",\n  \"grouped_writes\": " << stats.groupedWrites
+           << ",\n  \"write_group_nodes\": " << stats.writeGroupNodes
+           << ",\n  \"mixed_group_writes\": " << stats.mixedGroupWrites
+           << ",\n  \"singleton_group_writes\": " << stats.singletonGroupWrites
+           << ",\n  \"nba_group_writes\": " << stats.nbaGroupWrites;
     if (!schedule.decodeFamilies.empty()) {
         std::size_t comparisons = 0;
         for (const auto& family : schedule.decodeFamilies)
@@ -89,21 +88,16 @@ void writeModel(const std::filesystem::path& path, const Schedule& schedule, con
         const auto writeCensus = [&](std::string_view name, const DuplicateCensus& census) {
             output << "\n    \"" << name << "\": {\"node_count\": " << census.nodes
                    << ", \"e\": " << census.edges << ", \"published_values\": " << census.publishedValues
-                   << ", \"c_op\": " << census.cOp << '}';
+                   << '}';
         };
-        const auto budget = schedule.epsilon * metrics->before.cOp;
-        const auto delta = metrics->after.cOp - metrics->before.cOp;
         output << ",\n  \"duplication\": {";
         writeCensus("before", metrics->before);
         output << ',';
         writeCensus("after", metrics->after);
-        output << ",\n    \"c_op_delta\": " << delta
-               << ",\n    \"added_operations\": " << metrics->addedOperations
+        output << ",\n    \"added_operations\": " << metrics->addedOperations
                << ",\n    \"removed_nodes\": " << metrics->removedNodes
                << ",\n    \"absorbed_consumers\": " << metrics->absorbedConsumers
                << ",\n    \"scratch_bytes\": " << metrics->scratchBytes
-               << ",\n    \"budget\": " << budget
-               << ",\n    \"budget_used_fraction\": " << (budget ? delta / budget : 0)
                << "\n  }";
     }
     const auto writeSizes = [&](std::string_view name, const auto& sizes) {
@@ -117,12 +111,12 @@ void writeModel(const std::filesystem::path& path, const Schedule& schedule, con
         }
         output << (first ? "" : "\n  ") << '}';
     };
-    writeSizes("size_distribution", model.sizes);
-    writeSizes("write_size_distribution", model.writeSizes);
+    writeSizes("size_distribution", stats.sizes);
+    writeSizes("write_size_distribution", stats.writeSizes);
     output << "\n}\n";
     output.close();
     if (!output)
-        throw std::runtime_error("Cannot write stage-two model to " + path.string());
+        throw std::runtime_error("Cannot write stage-two statistics to " + path.string());
 }
 
 class StagePass final : public Pass {
@@ -165,7 +159,7 @@ public:
                 throw std::invalid_argument("Run stage-two cones on the current graph in this session first");
             auto serialized = cached ? Schedule{} : readSchedule(graph);
             auto& schedule = cached ? cached->schedule : serialized;
-            if (cached && options_.step != Step::Model)
+            if (cached && options_.step != Step::Stats)
                 cached->verified = false;
             switch (options_.step) {
                 case Step::Coarsen:
@@ -264,13 +258,12 @@ public:
                         cached->verified = true;
                     }
                     return result;
-                case Step::Model: {
-                    const auto model = evaluateModel(graph, schedule, options_.threads);
-                    info(graph, std::string(modelVersion) + " E=" + std::to_string(model.edges) +
-                                " E_w=" + std::to_string(model.weightedEdges));
-                    if (!options_.modelOutput.empty()) {
-                        writeModel(options_.modelOutput, schedule, model, options_.crossNodeValues);
-                        result.artifacts.push_back(options_.modelOutput.string());
+                case Step::Stats: {
+                    const auto stats = collectStats(graph, schedule);
+                    info(graph, std::string(statsVersion) + " edges=" + std::to_string(stats.edges));
+                    if (!options_.statsOutput.empty()) {
+                        writeStats(options_.statsOutput, schedule, stats, options_.crossNodeValues);
+                        result.artifacts.push_back(options_.statsOutput.string());
                     }
                     return result;
                 }
@@ -345,7 +338,7 @@ std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
             options.inMemory = true;
             continue;
         }
-        if (argument == "-cross-node-values" && options.step == Step::Model && seen.insert(key).second) {
+        if (argument == "-cross-node-values" && options.step == Step::Stats && seen.insert(key).second) {
             options.crossNodeValues = true;
             continue;
         }
@@ -418,8 +411,8 @@ std::unique_ptr<core::Pass> makePartitionPass(std::string_view name,
                 options.checkpoint = value;
                 continue;
             }
-            if (key == "-model-output" && options.step == Step::Model) {
-                options.modelOutput = value;
+            if (key == "-model-output" && options.step == Step::Stats) {
+                options.statsOutput = value;
                 continue;
             }
         }

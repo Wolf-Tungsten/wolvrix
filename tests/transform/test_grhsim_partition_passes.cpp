@@ -123,17 +123,16 @@ void testCones()
     require(!partition::readSchedule(g).cones.activityDrivenOutputs, "legacy cones must clear the mode");
 }
 
-void testPartitionModelAndRegistration()
+void testPartitionStatsAndRegistration()
 {
     Fixture f;
     auto& g = f.graph;
     const auto in = f.input("in");
     const auto first = f.add(grh::op::bitNot, "first", {in});
     const auto second = f.add(grh::op::bitOr, "second", {f.value(first), f.value(first)});
-    simplify::setActivity(g, f.value(first), 0.25);
     for (const auto name : {"grhsim-partition-cones", "grhsim-partition-coarsen", "grhsim-partition-partition",
                             "grhsim-partition-duplicate", "grhsim-partition-order", "grhsim-partition-verify",
-                            "grhsim-partition-model"})
+                            "grhsim-partition-stats"})
         f.pass(name);
     const auto schedule = partition::readSchedule(g);
     require(schedule.capacity == 1 && schedule.nodes.size() == 2, "capacity should create two nodes");
@@ -141,10 +140,9 @@ void testPartitionModelAndRegistration()
             schedule.nodes[1].members == std::vector<OperationId>{second}, "wrong members");
     require(schedule.compute == std::vector<partition::NodeId>{0, 1}, "wrong Compute order");
     require(schedule.copies.empty() && schedule.epsilon == 0.0, "unexpected copies");
-    const auto model = partition::evaluateModel(g, schedule, 4);
-    require(model.edges == 1 && model.weightedEdges == 0.25 && model.combinational == 2,
-            "wrong model count or activity weighting");
-    require(model.sizes.size() == 1 && model.sizes.at(1) == 2 && model.nbaStates == 0,
+    const auto stats = partition::collectStats(g, schedule);
+    require(stats.edges == 1 && stats.combinational == 2, "wrong edge or node count");
+    require(stats.sizes.size() == 1 && stats.sizes.at(1) == 2 && stats.nbaStates == 0,
             "wrong members histogram or NBA count");
 }
 
@@ -327,7 +325,7 @@ void testIndependentWriteCapacity()
         fixture.pass("grhsim-partition-order");
         fixture.pass("grhsim-partition-verify");
         const auto schedule = partition::readSchedule(graph);
-        return partition::evaluateModel(graph, schedule, 1).writes;
+        return partition::collectStats(graph, schedule).writes;
     };
     require(writeNodes("-unbounded-same-source") == 2, "same-source option removed the write capacity");
     require(writeNodes("-unbounded-writes") == 1, "unbounded writes did not survive checkpointing");
@@ -415,9 +413,9 @@ void testWriteGroupDependency()
                             "grhsim-partition-duplicate", "grhsim-partition-order", "grhsim-partition-verify"})
         f.pass(name, "-threads=4", "-capacity=8");
     const auto schedule = partition::readSchedule(graph);
-    const auto model = partition::evaluateModel(graph, schedule, 4);
-    require(model.writes == 3 && model.writeGroups == 1 && model.groupedWrites == 2 &&
-            model.singletonGroupWrites == 2 && model.nbaStates == 0,
+    const auto stats = partition::collectStats(graph, schedule);
+    require(stats.writes == 3 && stats.writeGroups == 1 && stats.groupedWrites == 2 &&
+            stats.singletonGroupWrites == 2 && stats.nbaStates == 0,
             "Grouping did not preserve opposite writer orders without deferring state");
 }
 } // namespace
@@ -426,7 +424,7 @@ int main()
 {
     try {
         testCones();
-        testPartitionModelAndRegistration();
+        testPartitionStatsAndRegistration();
         testFixedPointCapacity();
         testWakeSources();
         testFixedWakeCost();

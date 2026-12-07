@@ -100,11 +100,10 @@ Gain estimate(const DuplicateOptions& options, const Candidate& candidate,
     return {candidate.cost * net, benefit, cost};
 }
 
-DuplicateCensus census(const Graph& graph, const Schedule& schedule, std::size_t threads)
+DuplicateCensus census(const Schedule& schedule)
 {
     DuplicateCensus result;
     result.nodes = schedule.nodes.size();
-    result.cOp = simplify::evaluateModel(graph, threads);
     for (const auto& row : schedule.boundaries) {
         if (row.producer == noNode)
             continue;
@@ -207,7 +206,7 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
         boundaries.cones.event = schedule.cones.event;
         boundaries.cones.output = schedule.cones.output;
         buildBoundaries(graph, boundaries, threads);
-        schedule.duplicateMetrics.emplace().before = census(graph, boundaries, threads);
+        schedule.duplicateMetrics.emplace().before = census(boundaries);
         schedule.nodes.swap(boundaries.nodes);
         if (!options.epsilon) {
             schedule.duplicateMetrics->after = schedule.duplicateMetrics->before;
@@ -215,6 +214,8 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
         }
     }
 
+    const long double budget = static_cast<long double>(options.epsilon) *
+                               simplify::sumOperationActivity(graph, threads);
     auto& metrics = *schedule.duplicateMetrics;
     const auto capacity = schedule.capacityLimit();
     const auto operations = graph.operations();
@@ -334,7 +335,6 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
     // Each node participates in at most one accepted change. This keeps the
     // scored operands and capacity valid and avoids copying a copy.
     std::vector<uint8_t> touched(nodeCount);
-    const long double budget = static_cast<long double>(options.epsilon) * metrics.before.cOp;
     long double used = 0;
     for (auto& candidate : candidates) {
         if (touched[candidate.producer])
@@ -358,7 +358,7 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
     }
     metrics.addedOperations = schedule.copies.size();
     buildBoundaries(graph, schedule, threads);
-    metrics.after = census(graph, schedule, threads);
+    metrics.after = census(schedule);
     metrics.after.nodes -= metrics.removedNodes;
     schedule.boundaries.clear();
 }

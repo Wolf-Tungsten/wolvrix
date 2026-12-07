@@ -10,7 +10,7 @@
 #include <charconv>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
+#include <locale>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -19,7 +19,7 @@ namespace wolvrix::lib::transform::simplify {
 namespace {
 using namespace core;
 
-constexpr std::string_view modelMetadata = "f54.m1.c-op";
+constexpr std::string_view statsVersion = "f54-m1-r01-v1";
 namespace grh = dialect::grh;
 namespace sim = dialect::grhsim;
 
@@ -38,25 +38,24 @@ constexpr std::pair<std::string_view, int64_t StateStats::*> stateCounters[] = {
     {"grouped-writes", &StateStats::groupedWrites},
 };
 
-struct StateModel {
-    double cost = 0;
+struct StateCounts {
     int64_t states = 0;
     int64_t writes = 0;
 };
 
 struct StateReport {
-    StateModel before;
-    StateModel after;
+    StateCounts before;
+    StateCounts after;
     StateStats stats;
     bool present = false;
 };
 
-StateModel measureState(const Graph& graph, std::size_t threads)
+StateCounts countState(const Graph& graph, std::size_t threads)
 {
-    StateModel model{.cost = evaluateModel(graph, threads)};
+    StateCounts counts;
     const auto operations = graph.operations();
     constexpr std::size_t shardSize = 4096;
-    std::vector<StateModel> shards((operations.size() + shardSize - 1) / shardSize);
+    std::vector<StateCounts> shards((operations.size() + shardSize - 1) / shardSize);
     parallelFor(shards.size(), threads, [&](std::size_t i) {
         const auto begin = i * shardSize;
         for (const auto operation : operations.subspan(begin, std::min(shardSize, operations.size() - begin))) {
@@ -66,10 +65,10 @@ StateModel measureState(const Graph& graph, std::size_t threads)
         }
     });
     for (const auto& shard : shards) {
-        model.states += shard.states;
-        model.writes += shard.writes;
+        counts.states += shard.states;
+        counts.writes += shard.writes;
     }
-    return model;
+    return counts;
 }
 
 struct WriteGroupKey {
@@ -125,23 +124,21 @@ bool annotateWriteGroups(Graph& graph, std::size_t threads, bool enabled, StateS
     return changed;
 }
 
-std::string stateModelKey(std::string_view point, std::string_view field)
+std::string stateCountKey(std::string_view point, std::string_view field)
 {
     return "f54.state." + std::string(point) + "." + std::string(field);
 }
 
-void publishStateModel(Graph& graph, std::string_view point, const StateModel& model)
+void publishStateCounts(Graph& graph, std::string_view point, const StateCounts& counts)
 {
-    graph.setMetadata(stateModelKey(point, "c-op"), model.cost);
-    graph.setMetadata(stateModelKey(point, "states"), model.states);
-    graph.setMetadata(stateModelKey(point, "writes"), model.writes);
+    graph.setMetadata(stateCountKey(point, "states"), counts.states);
+    graph.setMetadata(stateCountKey(point, "writes"), counts.writes);
 }
 
-void accumulateStateModel(const Graph& graph, std::string_view point, StateModel& model)
+void accumulateStateCounts(const Graph& graph, std::string_view point, StateCounts& counts)
 {
-    model.cost += std::get<double>(*graph.metadata(stateModelKey(point, "c-op")));
-    model.states += std::get<int64_t>(*graph.metadata(stateModelKey(point, "states")));
-    model.writes += std::get<int64_t>(*graph.metadata(stateModelKey(point, "writes")));
+    counts.states += std::get<int64_t>(*graph.metadata(stateCountKey(point, "states")));
+    counts.writes += std::get<int64_t>(*graph.metadata(stateCountKey(point, "writes")));
 }
 
 struct RoundProtection {
@@ -191,15 +188,15 @@ RoundProtection roundProtection(const Graph& graph)
 
 bool optimizeState(Graph& graph, std::size_t threads, const StateOptions& options)
 {
-    const auto before = measureState(graph, threads);
+    const auto before = countState(graph, threads);
     const auto protect = (options.coalesce || options.unread) ? roundProtection(graph) : RoundProtection{};
     StateStats stats;
     bool changed = optimizeStateWrites(graph, threads, options, protect.coalescing, stats);
     changed |= optimizeStateDeclarations(graph, threads, options, protect.unread, stats);
-    const auto after = changed ? measureState(graph, threads) : before;
+    const auto after = changed ? countState(graph, threads) : before;
     changed |= annotateWriteGroups(graph, threads, options.groups, stats);
-    publishStateModel(graph, "before", before);
-    publishStateModel(graph, "after", after);
+    publishStateCounts(graph, "before", before);
+    publishStateCounts(graph, "after", after);
     for (const auto& [name, member] : stateCounters) {
         const auto key = "f54.state." + std::string(name);
         auto count = stats.*member;
@@ -235,7 +232,7 @@ const bool registered = [] {
     return true;
 }();
 
-enum class Step { Projection, Import, Normalize, Activity, Eliminate, Share, Cheapen, State, Decode, Verify, Model };
+enum class Step { Projection, Import, Normalize, Activity, Eliminate, Share, Cheapen, State, Decode, Verify, Stats };
 
 constexpr std::pair<std::string_view, Step> steps[] = {
     {"grhsim-simplify-project-two-state", Step::Projection},
@@ -244,17 +241,17 @@ constexpr std::pair<std::string_view, Step> steps[] = {
     {"grhsim-simplify-share", Step::Share}, {"grhsim-simplify-cheapen", Step::Cheapen},
     {"grhsim-simplify-state", Step::State}, {"grhsim-simplify-decode", Step::Decode},
     {"grhsim-simplify-verify", Step::Verify},
-    {"grhsim-simplify-model", Step::Model},
+    {"grhsim-simplify-stats", Step::Stats},
 };
 
 struct Options {
     Step step;
     std::size_t threads = 1;
-    bool requireModelDecrease = false;
+    bool requireDeadOperation = false;
     StateOptions state;
     std::string top;
     std::filesystem::path checkpoint;
-    std::filesystem::path modelOutput;
+    std::filesystem::path statsOutput;
 };
 
 bool imported(const Graph& graph)
@@ -302,21 +299,7 @@ bool projectTwoState(Graph& graph, std::size_t threads)
     return changed;
 }
 
-bool publishModel(Graph& graph, double cost)
-{
-    if (graph.metadata(modelMetadata) == AttributeValue(cost) &&
-        graph.metadata("f54.m1.version") == AttributeValue(std::string(modelVersion)) &&
-        graph.metadata("f54.m1.unit-cost") == AttributeValue(unitCost) &&
-        graph.metadata("f54.m1.default-activity") == AttributeValue(defaultActivity))
-        return false;
-    graph.setMetadata(modelMetadata, cost);
-    graph.setMetadata("f54.m1.version", std::string(modelVersion));
-    graph.setMetadata("f54.m1.unit-cost", unitCost);
-    graph.setMetadata("f54.m1.default-activity", defaultActivity);
-    return true;
-}
-
-void writeModel(const std::filesystem::path& path, double cost, std::size_t operationCount,
+void writeStats(const std::filesystem::path& path, std::size_t operationCount,
                 std::size_t fixedPointCount,
                 const std::array<std::array<int64_t, 2>, assemblyRewriteNames.size()>& assemblyRewrites,
                 const std::array<int64_t, readRewriteNames.size()>& readRewrites,
@@ -326,12 +309,9 @@ void writeModel(const std::filesystem::path& path, double cost, std::size_t oper
         std::filesystem::create_directories(path.parent_path());
     std::ofstream output(path);
     output.imbue(std::locale::classic());
-    output << std::setprecision(17)
-           << "{\n  \"version\": \"" << modelVersion
-           << "\",\n  \"formula\": \"sum(activity * unit_cost)\",\n  \"default_activity\": " << defaultActivity
-           << ",\n  \"unit_cost\": " << unitCost << ",\n  \"operation_count\": " << operationCount
-           << ",\n  \"fixed_point_count\": " << fixedPointCount
-           << ",\n  \"c_op\": " << cost;
+    output << "{\n  \"version\": \"" << statsVersion
+           << "\",\n  \"operation_count\": " << operationCount
+           << ",\n  \"fixed_point_count\": " << fixedPointCount;
     if (std::ranges::any_of(assemblyRewrites, [](const auto& count) { return count[0] != 0; })) {
         output << ",\n  \"assembly_rewrites\": {";
         for (std::size_t i = 0; i < assemblyRewrites.size(); ++i) {
@@ -349,10 +329,9 @@ void writeModel(const std::filesystem::path& path, double cost, std::size_t oper
     }
     if (state.present) {
         output << ",\n  \"state\": {";
-        const auto writePoint = [&](std::string_view point, const StateModel& measurement) {
-            output << "\n    \"" << point << "\": {\"c_op\": " << measurement.cost
-                   << ", \"state_count\": " << measurement.states
-                   << ", \"write_count\": " << measurement.writes << "},";
+        const auto writePoint = [&](std::string_view point, const StateCounts& counts) {
+            output << "\n    \"" << point << "\": {\"state_count\": " << counts.states
+                   << ", \"write_count\": " << counts.writes << "},";
         };
         writePoint("before", state.before);
         writePoint("after", state.after);
@@ -367,7 +346,7 @@ void writeModel(const std::filesystem::path& path, double cost, std::size_t oper
     output << "\n}\n";
     output.close();
     if (!output)
-        throw std::runtime_error("Cannot write stage-one model to " + path.string());
+        throw std::runtime_error("Cannot write stage-one statistics to " + path.string());
 }
 
 class StagePass final : public Pass {
@@ -382,7 +361,6 @@ public:
         PassResult result;
         try {
             auto selected = selectGraphs();
-            double totalCost = 0.0;
             std::size_t operations = 0;
             std::size_t fixedPoints = 0;
             std::array<std::array<int64_t, 2>, assemblyRewriteNames.size()> assemblyRewrites{};
@@ -407,7 +385,7 @@ public:
                         result.changed |= annotateActivity(*graph, options_.threads);
                         break;
                     case Step::Eliminate:
-                        result.changed |= eliminateGraph(*graph, options_.threads, options_.requireModelDecrease);
+                        result.changed |= eliminateGraph(*graph, options_.threads, options_.requireDeadOperation);
                         break;
                     case Step::Share:
                         result.changed |= shareGraph(*graph, options_.threads);
@@ -433,12 +411,9 @@ public:
                             result.failed = true;
                         }
                         break;
-                    case Step::Model: {
-                        const auto cost = evaluateModel(*graph, options_.threads);
-                        result.changed |= publishModel(*graph, cost);
-                        totalCost += cost;
+                    case Step::Stats: {
                         operations += graph->operations().size();
-                        if (!options_.modelOutput.empty()) {
+                        if (!options_.statsOutput.empty()) {
                             fixedPoints += std::ranges::count_if(graph->operations(), [&](OperationId op) {
                                 return graph->opKind(op) == fixedPoint;
                             });
@@ -452,16 +427,16 @@ public:
                             for (std::size_t i = 0; i < readRewrites.size(); ++i)
                                 readRewrites[i] += std::get<int64_t>(graph->metadata(
                                     "f54.read." + std::string(readRewriteNames[i])).value_or(int64_t{0}));
-                            if (graph->metadata(stateModelKey("before", "c-op"))) {
+                            if (graph->metadata(stateCountKey("before", "states"))) {
                                 state.present = true;
-                                accumulateStateModel(*graph, "before", state.before);
-                                accumulateStateModel(*graph, "after", state.after);
+                                accumulateStateCounts(*graph, "before", state.before);
+                                accumulateStateCounts(*graph, "after", state.after);
                                 for (const auto& [key, member] : stateCounters)
                                     state.stats.*member += std::get<int64_t>(*graph->metadata(
                                         "f54.state." + std::string(key)));
                             }
                         }
-                        info(*graph, std::string(modelVersion) + " C_op=" + std::to_string(cost));
+                        info(*graph, "stage-one operations=" + std::to_string(graph->operations().size()));
                         break;
                     }
                     case Step::Projection:
@@ -471,16 +446,14 @@ public:
             }
             if (!result.failed && !options_.checkpoint.empty()) {
                 std::vector<std::string> tops;
-                for (auto* graph : selected) {
-                    result.changed |= publishModel(*graph, evaluateModel(*graph, options_.threads));
+                for (auto* graph : selected)
                     tops.push_back(graph->symbol());
-                }
                 writeCheckpoint(design(), std::move(tops), options_.checkpoint);
                 result.artifacts.push_back(options_.checkpoint.string());
             }
-            if (!options_.modelOutput.empty()) {
-                writeModel(options_.modelOutput, totalCost, operations, fixedPoints, assemblyRewrites, readRewrites, state);
-                result.artifacts.push_back(options_.modelOutput.string());
+            if (!options_.statsOutput.empty()) {
+                writeStats(options_.statsOutput, operations, fixedPoints, assemblyRewrites, readRewrites, state);
+                result.artifacts.push_back(options_.statsOutput.string());
             }
         } catch (const std::exception& exception) {
             error(exception.what());
@@ -546,8 +519,8 @@ std::unique_ptr<core::Pass> makeSimplifyPass(std::string_view name,
         const auto separator = argument.find('=');
         const auto key = argument.substr(0, separator);
         const auto value = separator == std::string_view::npos ? std::string_view{} : argument.substr(separator + 1);
-        if (argument == "-require-model-decrease" && options.step == Step::Eliminate && seen.insert(key).second) {
-            options.requireModelDecrease = true;
+        if (argument == "-require-dead-operation" && options.step == Step::Eliminate && seen.insert(key).second) {
+            options.requireDeadOperation = true;
             continue;
         }
         if (!value.empty() && seen.insert(key).second) {
@@ -574,8 +547,8 @@ std::unique_ptr<core::Pass> makeSimplifyPass(std::string_view name,
                 options.checkpoint = value;
                 continue;
             }
-            if (key == "-model-output" && options.step == Step::Model) {
-                options.modelOutput = value;
+            if (key == "-model-output" && options.step == Step::Stats) {
+                options.statsOutput = value;
                 continue;
             }
         }

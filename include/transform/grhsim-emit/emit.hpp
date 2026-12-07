@@ -5,8 +5,6 @@
 
 namespace wolvrix::lib::transform::emit {
 
-inline constexpr std::string_view modelVersion = "f54-m3-r37-v1";
-
 std::vector<std::string> verifyShape(const core::Graph& graph,
                                      const partition::Schedule& schedule,
                                      const Shape& shape, std::size_t threads,

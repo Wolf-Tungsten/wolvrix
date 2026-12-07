@@ -196,7 +196,6 @@ void testStageTwoDuplicateConsumers()
         " before_nodes=" + std::to_string(schedule.duplicateMetrics->before.nodes) +
         " before_edges=" + std::to_string(schedule.duplicateMetrics->before.edges) +
         " published=" + std::to_string(schedule.duplicateMetrics->before.publishedValues) +
-        " c_op=" + std::to_string(schedule.duplicateMetrics->before.cOp) +
         " absorbed=" + std::to_string(schedule.duplicateMetrics->absorbedConsumers) +
         " removed=" + std::to_string(schedule.duplicateMetrics->removedNodes) : " no metrics";
     std::string duplicateDetail;
@@ -284,6 +283,23 @@ void testStageTwoDuplicateCapacity()
                                  candidateGraph.opResults(copy.copy).front()) !=
                    candidateGraph.opOperands(firstConsumer).end();
     }), "eligible consumer did not receive the producer copy");
+
+    constexpr std::string_view legacyCosts = "f54.stage2.duplicate-costs";
+    staged::publishSchedule(candidateGraph, schedule);
+    require(!candidateGraph.metadata(legacyCosts), "duplication costs were written to a new checkpoint");
+    const auto checkpoint = staged::readSchedule(candidateGraph);
+    require(checkpoint.duplicateMetrics &&
+            checkpoint.duplicateMetrics->before.nodes == schedule.duplicateMetrics->before.nodes &&
+            checkpoint.duplicateMetrics->after.edges == schedule.duplicateMetrics->after.edges &&
+            checkpoint.duplicateMetrics->addedOperations == schedule.duplicateMetrics->addedOperations,
+            "checkpoint lost structural duplication statistics");
+    candidateGraph.setMetadata(legacyCosts, std::vector<double>{9.0, 10.0});
+    const auto legacy = staged::readSchedule(candidateGraph);
+    require(legacy.duplicateMetrics &&
+            legacy.duplicateMetrics->before.nodes == checkpoint.duplicateMetrics->before.nodes &&
+            legacy.duplicateMetrics->after.edges == checkpoint.duplicateMetrics->after.edges &&
+            legacy.duplicateMetrics->addedOperations == checkpoint.duplicateMetrics->addedOperations,
+            "legacy checkpoint lost structural duplication statistics");
 
     Oracle oracle(referenceGraph, probes(referenceGraph), nullptr, true, &referenceDesign);
     ScheduleInterpreter interpreter(candidateDesign, candidateGraph, schedule, probes(candidateGraph));

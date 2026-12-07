@@ -13,7 +13,7 @@ using Rows = std::vector<int64_t>;
 constexpr int64_t version = 1;
 constexpr std::string_view epsilonKey = "f54.stage2.epsilon";
 constexpr std::string_view duplicateCountsKey = "f54.stage2.duplicate-counts";
-constexpr std::string_view duplicateCostsKey = "f54.stage2.duplicate-costs";
+constexpr std::string_view legacyDuplicateCostsKey = "f54.stage2.duplicate-costs";
 constexpr std::string_view decodeKey = "f54.stage2.decode-families";
 constexpr std::string_view activityDrivenOutputsKey = "f54.stage2.activity-driven-outputs";
 constexpr std::string_view unboundedWritesKey = "f54.stage2.unbounded-writes";
@@ -225,11 +225,10 @@ void publishSchedule(Graph& graph, const Schedule& schedule)
             static_cast<int64_t>(metrics->addedOperations), static_cast<int64_t>(metrics->removedNodes),
             static_cast<int64_t>(metrics->absorbedConsumers), static_cast<int64_t>(metrics->scratchBytes),
         });
-        graph.setMetadata(duplicateCostsKey, std::vector<double>{a.cOp, b.cOp});
     } else {
         graph.eraseMetadata(duplicateCountsKey);
-        graph.eraseMetadata(duplicateCostsKey);
     }
+    graph.eraseMetadata(legacyDuplicateCostsKey);
     if (schedule.cones.activityDrivenOutputs)
         graph.setMetadata(activityDrivenOutputsKey, true);
     else
@@ -271,15 +270,13 @@ Schedule readSchedule(const Graph& graph)
         throw std::invalid_argument("Missing stage-two duplication budget");
     result.epsilon = *budget;
     if (const auto counts = graph.metadata(duplicateCountsKey)) {
-        const auto costs = graph.metadata(duplicateCostsKey);
         const auto* countRows = std::get_if<Rows>(&*counts);
-        const auto* costRows = costs ? std::get_if<std::vector<double>>(&*costs) : nullptr;
-        if (!countRows || countRows->size() != 10 || !costRows || costRows->size() != 2)
+        if (!countRows || countRows->size() != 10)
             throw std::invalid_argument("Invalid stage-two duplication census");
         Reader metrics(graph, *countRows);
         auto& entry = result.duplicateMetrics.emplace();
-        entry.before = {metrics.size(), metrics.size(), metrics.size(), (*costRows)[0]};
-        entry.after = {metrics.size(), metrics.size(), metrics.size(), (*costRows)[1]};
+        entry.before = {metrics.size(), metrics.size(), metrics.size()};
+        entry.after = {metrics.size(), metrics.size(), metrics.size()};
         entry.addedOperations = metrics.size();
         entry.removedNodes = metrics.size();
         entry.absorbedConsumers = metrics.size();

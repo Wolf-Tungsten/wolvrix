@@ -98,8 +98,6 @@ struct LocalNode {
     std::vector<LocalCache> loads;
     std::vector<LocalCache> conditions;
     std::shared_ptr<const GuardedWrites> guards;
-    std::size_t estimatedBefore = 0;
-    std::size_t estimatedAfter = 0;
 
     core::ValueId canonical(core::ValueId value) const {
         const auto found = aliases.find(value);
@@ -113,8 +111,7 @@ struct LocalNode {
     bool operator==(const LocalNode& rhs) const {
         return members == rhs.members && expressions == rhs.expressions && aliases == rhs.aliases &&
                loads == rhs.loads && conditions == rhs.conditions &&
-               ((!guards && !rhs.guards) || (guards && rhs.guards && *guards == *rhs.guards)) &&
-               estimatedBefore == rhs.estimatedBefore && estimatedAfter == rhs.estimatedAfter;
+               ((!guards && !rhs.guards) || (guards && rhs.guards && *guards == *rhs.guards));
     }
 };
 
@@ -137,8 +134,6 @@ struct LocalStats {
     std::size_t rowReadsElided = 0;
     std::size_t projectedReads = 0;
     std::size_t aggregateWrites = 0;
-    std::size_t estimatedBefore = 0;
-    std::size_t estimatedAfter = 0;
 
     LocalStats& operator+=(const LocalStats& rhs);
     bool operator==(const LocalStats&) const = default;

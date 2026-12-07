@@ -261,10 +261,10 @@
 
 - **改什么／动作**　按生产者成员顺序为每个接受的消费者克隆一份纯运算及同逻辑类型结果，保留属性和操作、值的源位置。后续克隆引用已经克隆的本节点结果时改接副本。替换消费者原成员内对原结果的全部操作数引用，将副本追加到消费者成员和单运算单位表，登记 Compute 归属、原件及目的节点。生产者继续服务其余消费者。
 - **条件与合法性检查／约束**　需要尚无 Compute 顺序、副本和复制统计的分区。生产者是无门、无解码族的组合超节点，`0 < m ≤ maxMembers` 且 `m < capacityLimit`。允许 `assign`、静态切片、拼接、按位非/与/或/异或/同或、逻辑非/与/或、等/不等/大小比较、加/减、多路选择。每个运算为 `Pure`，最多 4 个操作数、恰好 1 个结果，均为宽度 `≤64` 的无数组形状 `Logic`。Event／Output 等阶段可见值或无 owner 的使用使整个候选退出。接收单元非空、非调用、无解码族，成员为纯运算、读状态或无 `f54.state.write-group` 属性的写口，且排除 `fixedPoint`。检查 `dstSize + m ≤ capacityLimit` 以及生产者没有来自该接收单元的直接操作数。对应 F54 约束二、四、六、七及复制条款，完整跨节点无环性由定序／验证复查。
-- **依据与判据**　令 `m` 为生产者成员数，`r` 为接受者数，`u_d` 为接受者 `d` 使用的不同生产者结果数，`w_d` 为新唤醒源估计，`B/F/W` 为发布、进入节点、唤醒的代价权重。用 P-30 的散列和按位或构造指纹。生产者按本节点外部操作数的值 ID 计源，接受者按本节点外部操作数的值 ID 和状态读的声明 ID 计源，并排除生产者结果。生产者输入指纹空时取 0，否则接受者四个 64 位通道中任一占用 `>56` 位时取 256，其余取 P-38 的 `sourceWeight`。初评若并非所有消费者均合格，逐个剔除 `B·u_d ≤ m + W·(dstSize_d+m)·w_d` 的接受者。总收益 `B·Σu_d`，总代价 `m·r + W·Σ[(dstSize_d+m)·w_d]`。有接受者且收益严格大于代价才给分，分为 `收益/max(1,代价)`，等分按生产者编号升序。按评分顺序跳过已参与的生产者，剔除已参与的接受者，再按整个方案重算收益、代价和预算。累计新增工作 `r·Σactivity(member)` 须 `≤ epsilon·C_op(before)`，预算基数是复制前全图运算的活动率之和，单运算成本为 1。活动率依次取运算属性 `f54.activity`、图元数据 `f54.activity-default` 或默认 1。
+- **依据与判据**　令 `m` 为生产者成员数，`r` 为接受者数，`u_d` 为接受者 `d` 使用的不同生产者结果数，`w_d` 为新唤醒源估计，`B/F/W` 为发布、进入节点、唤醒的代价权重。用 P-30 的散列和按位或构造指纹。生产者按本节点外部操作数的值 ID 计源，接受者按本节点外部操作数的值 ID 和状态读的声明 ID 计源，并排除生产者结果。生产者输入指纹空时取 0，否则接受者四个 64 位通道中任一占用 `>56` 位时取 256，其余取 P-38 的 `sourceWeight`。初评若并非所有消费者均合格，逐个剔除 `B·u_d ≤ m + W·(dstSize_d+m)·w_d` 的接受者。总收益 `B·Σu_d`，总代价 `m·r + W·Σ[(dstSize_d+m)·w_d]`。有接受者且收益严格大于代价才给分，分为 `收益/max(1,代价)`，等分按生产者编号升序。按评分顺序跳过已参与的生产者，剔除已参与的接受者，再按整个方案重算收益、代价和预算。累计新增工作 `r·Σactivity(member)` 须在预算内。预算为 `epsilon` 乘以复制前全图运算的活动率之和，单运算成本为 1。活动率依次取运算属性 `f54.activity`、图元数据 `f54.activity-default` 或默认 1。
 - **开关与默认**　直接 pass 的 `-epsilon` 默认 0，须为有限数且在 `[0,1]` 内，0 时跳过变换。`-max-members=4`、`-boundary-cost=4` 均须正整数，`-fixed-cost=4`、`-wake-cost=1` 均可为 0。四个参数仅可在直接 duplicate 入口设置，外围同名分图代价只传给 partition。`-decisions-output` 默认空，指定路径时写接受决定和前后统计，`epsilon=0` 时 CSV 只有表头，前后统计相同。F54 Python 缺省省略 epsilon，独立阶段二 `--duplicate-decisions` 默认关。整机／ROB 的 Make 变量 `F54_DUPLICATE_EPSILON` 缺省未设，LogPerf 包装显式传 0。
 - **例子**　活动驱动输出开启，取 `equal` 模式、容量 64 和 8 位输入 `a,b,x`，其中 `x` 使两节点指纹不同。分区为 `P:[v=bitAnd(a,b)]`、`D:[t=bitXor(v,x), z=bitAnd(t,a), y=bitOr(z,b)]`。无事件的 `systemTask(one,cond,v){name="$display"}` 另读 `v`，`one` 为恒真 fire，`cond` 为一位调用条件，只有 `y` 接输出。`D` 已独立读 `a,b`，故 `u_D=1,w_D=0`，按默认代价权重得收益 4、代价 1。开启复制且剩余预算至少 1 时，D 克隆 `v'=bitAnd(a,b)` 并以 `v'` 代替 `t` 的首操作数，调用仍读原 `v`。
-- **代码位置**　`lib/transform/grhsim-partition/duplicate.cpp` 的 `cheapValue`、`cheapOperation`、`ownerOf`、`canReceive`、`estimate`、`absorb`、`census`、`duplicateGraph`，同目录 `partition.cpp` 的 `addSource`、`sourceWeight`、`buildBoundaries`，`passes.cpp` 的 `makePartitionPass`、`StagePass::run`，`include/transform/grhsim-partition/partition.hpp` 的 `DuplicateOptions`、`Schedule::capacityLimit`，`lib/transform/grhsim-simplify/activity-model.cpp` 的 `activity`、`graphActivity`、`evaluateModel`。
+- **代码位置**　`lib/transform/grhsim-partition/duplicate.cpp` 的 `cheapValue`、`cheapOperation`、`ownerOf`、`canReceive`、`estimate`、`absorb`、`census`、`duplicateGraph`，同目录 `partition.cpp` 的 `addSource`、`sourceWeight`、`buildBoundaries`，`passes.cpp` 的 `makePartitionPass`、`StagePass::run`，`include/transform/grhsim-partition/partition.hpp` 的 `DuplicateOptions`、`Schedule::capacityLimit`，`lib/transform/grhsim-simplify/activity-model.cpp` 的 `activity`、`graphActivity`、`sumOperationActivity`。
 - **归属与状态**　分图，已实现。增加同一计算的独立副本，在保留发布和复制之间取舍。取舍依赖消费者分区、估计唤醒和活动率预算。
 
 ### P-71 撤去生产者超节点，移入原件和副本
@@ -544,17 +544,17 @@
 - **代码位置与状态**　`lib/transform/grhsim-partition/partition.cpp::partitionGraph`（单元类别、`registerNode`、合并判据），同目录 `cones.cpp` 的 `isCall`、`isWrite`、`classifyCones`，`lib/dialect/grhsim/ops.cpp` 的 `functionEffect`、`SystemFunctionDefinition::effectFor`。已实现。
 - **归属判定**　分图。按运算效果选择超节点成员边界。
 
-## 旧模型统计
+## 分图结构统计
 
-`grhsim-partition-model` 当前读取定序后的调度。它不写图、不改分区，也不向分图区传参。对每个有超节点生产者的边界值 `v`，令 `C(v)` 为不同 Compute 消费节点数，计算 `E=ΣC(v)` 和 `E_w=Σactivity(v)·C(v)`。输入等无超节点生产者的边界，以及只外送给 Event／Output／NBA 的阶段标志，均不计入该边数。活动率先取按值显示名存储的覆写，再取图的活动率，缺省为 `1.0`。例如组合节点 A 做 `v=bitXor(a,b)`，节点 B 做 `y=bitAnd(v,c)`，节点 C 做 `z=bitOr(v,d)`，另一直连输出读取 `v`，令 `activity(v)=0.25`。则 `v` 对 `E` 贡献 2，对 `E_w` 贡献 0.5。
+`grhsim-partition-stats` 读取定序后的调度。边数 `e` 按有超节点生产者的边界值逐个累计不同 Compute 消费节点数。组合节点 A 计算 `v=bitXor(a,b)`，节点 B 和 C 分别计算 `y=bitAnd(v,c)` 和 `z=bitOr(v,d)` 时，`v` 贡献 2 条边。直连 `v` 的输出只记录为边界用途。
 
-`writeModel` 输出版本 `f54-m2-r02-v1`，记录节点类别、按成员数分桶的直方图、NBA 状态、已有节点生产者的边界值数，以及有登记时的解码族与比较数。`write_groups` 对同标注且含多个写口的节点按组号去重，`grouped_writes` 统计这些节点的写口数。`singleton_group_writes` 统计仅有一个写口且带标注的节点。`mixed_group_writes` 统计标记混杂或部分有标记的节点中带标注的写口。`nba_group_writes` 统计带标注的 NBA 写口。若已采集复制统计，另写复制前后计数、`C_op` 差额、预算 `epsilon·C_op(before)`、使用比例（差额除以预算，零预算记 0）和估算暂存字节。此 pass 按 F55 §9.2 预定撤下。实现见 `lib/transform/grhsim-partition/partition.cpp::evaluateModel`、同目录 `passes.cpp` 的 `StagePass::run`、`writeModel`，值活动率见 `lib/transform/grhsim-simplify/activity-model.cpp` 的 `activity`、`graphActivity`。
+`writeStats` 以版本 `f54-m2-r02-v1` 写入 `model.json`，记录容量、复制预算比例 `epsilon`、节点类别、按成员数分桶的直方图、NBA 状态、已有节点生产者的边界值数，以及有登记时的解码族与比较数。`write_groups` 对同标注且含多个写口的节点按组号去重，`grouped_writes` 统计这些节点的写口数。`singleton_group_writes` 统计仅有一个带标注写口的节点。`mixed_group_writes` 统计标记混杂或部分有标记的节点中带标注的写口。`nba_group_writes` 统计带标注的 NBA 写口。启用复制统计时，记录复制前后的节点、边和发布值数，以及新增运算、移除节点、吸收的消费者和估算暂存字节。实现见 `lib/transform/grhsim-partition/partition.cpp` 的 `collectStats`、同目录 `passes.cpp` 的 `StagePass::run` 和 `writeStats`。
 
 ## 调度在 pass 之间的保存
 
-- `StagePass::run` 只接受已有阶段一导入标记且 `grhsim.model=event-staged` 的图。显式 `-top` 优先，其次用单图图核、唯一顶层图、唯一图。找不到顶层或有歧义时报错。内存模式下，`cones` 清理旧元数据和会话条目，建立 `SessionSchedule`。后续 pass 按会话键找到同设计实例、同图 ID、同设计修订的调度。模型读取不撤销验证标记，其余 pass 在开始时清除标记，`verify` 成功后重新设置。文件／元数据模式直接读图上此前发布的调度。
+- `StagePass::run` 只接受已有阶段一导入标记且 `grhsim.model=event-staged` 的图。显式 `-top` 优先，其次用单图图核、唯一顶层图、唯一图。找不到顶层或有歧义时报错。内存模式下，`cones` 清理旧元数据和会话条目，建立 `SessionSchedule`。后续 pass 按会话键找到同设计实例、同图 ID、同设计修订的调度。`stats` 保留验证标记，其他后续 pass 在开始时清除标记，`verify` 成功后重新设置。文件／元数据模式直接读图上此前发布的调度。
 - `publishSchedule` 把容量、锥归属、单运算单位、节点成员和门、Compute 顺序、状态读写及 NBA、边界和副本编码为版本 1 的 `f54.stage2.schedule`。操作和值使用从 1 起的图内序列化编号，节点从 0 起编号，`-1` 表示无节点。额外记录复制预算比例、可选的复制统计与解码族，两个布尔选项活动驱动输出、无上限写仅为真时存储。分图模式、同源无上限及三项分图代价只用于初始分图，留在会话调度中。
-- `readSchedule` 核对版本、列表长度、图内操作和值引用、枚举取值、边界位掩码 `0..7` 及尾部数据。节点引用的通用读取只拒绝小于 `-1` 的值，节点有效范围由相应消费者检查。解码族另检查 owner 范围和唯一性、组合节点无事件门、成员数与行数相等、至少 8 行且常量严格递增。复制统计存在时要求 10 项非负计数和 2 项成本。verify 通过并收到 `-checkpoint` 时保存阶段边界 JSON，内存路径先发布调度元数据再写文件。
+- `readSchedule` 核对版本、列表长度、图内操作和值引用、枚举取值、边界位掩码 `0..7` 及尾部数据。节点引用的通用读取只拒绝小于 `-1` 的值，节点有效范围由相应消费者检查。解码族另检查 owner 范围和唯一性、组合节点无事件门、成员数与行数相等、至少 8 行且常量严格递增。复制统计存在时要求 10 项非负计数，旧检查点的 `f54.stage2.duplicate-costs` 允许直接跳过。verify 通过并收到 `-checkpoint` 时保存阶段边界 JSON，内存路径先发布调度元数据再写文件。
 - 代码位置在 `lib/transform/grhsim-partition/checkpoint.cpp` 的 `publishSchedule`、`readSchedule`、`Reader`、`LocalIds`，`lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::run`、`StagePass::selectGraph`，以及 `include/transform/grhsim-partition/partition.hpp` 的 `Schedule`、`SessionSchedule::matches`、`scheduleSessionKey`。
 
 ## Pass 清单
@@ -567,7 +567,7 @@
 | `grhsim-partition-duplicate` | `lib/transform/grhsim-partition/duplicate.cpp`、`partition.cpp`（同目录） | 有预算时复制或吸收小的组合节点，复用边界构造做统计 | P-41、P-70～P-71 | 分图 |
 | `grhsim-partition-order` | `lib/transform/grhsim-partition/order.cpp`、`partition.cpp`（同目录） | 处理 NBA、确定顺序、整理写组和私有计算、构造边界 | P-41、P-72～P-80、P-94～P-96 | 分图 |
 | `grhsim-partition-verify` | `lib/transform/grhsim-partition/verify.cpp`、`passes.cpp`、`checkpoint.cpp`（同目录） | 独立核对调度并可写 GRH 检查点 | P-100～P-110 | 分图 |
-| `grhsim-partition-model` | `lib/transform/grhsim-partition/partition.cpp`、`passes.cpp`（同目录） | 输出旧版边与超节点统计 | 见「旧模型统计」 | 预定撤下，职责由分图指导模型取代 |
+| `grhsim-partition-stats` | `lib/transform/grhsim-partition/partition.cpp`、`passes.cpp`（同目录） | 输出边、超节点和复制的结构统计 | 见「分图结构统计」 | 分图 |
 
 七个阶段二 pass 见 `lib/transform/pass_factory.cpp` 的 `availableTransformPasses`。它们经同文件的 `makePass` 和 `lib/transform/grhsim-partition/passes.cpp` 的 `makePartitionPass`、`StagePass::run` 分派。上表与 F55 §9.2 一致。P-92 由 `grhsim-emit-shape` 选择段界，由 `grhsim-emit-skeleton` 消费段界。按 §4.2 的结构决定条款，分段规划归分图。按既定段界发射 C++ 对应 E-13。
 
@@ -578,7 +578,7 @@
 | Pass／参数 | 命令行与 Make／环境入口 | 默认、作用与规则 |
 | --- | --- | --- |
 | 通用 `-top=NAME` | `partition.py`、`emit.py run --top`，整机脚本的 `top` 位置参数，`F54_TOP` | pass 依「调度在 pass 之间的保存」选图，F54 Python 省略时从会话推导，独立 Make 缺省空，整机入口显式传顶层。 |
-| 通用 `-threads=N` | `partition.py`、`emit.py`、`reference.py --threads`，整机 `--flatten-threads`，`F54_THREADS`、`XS_FIRRTL_FLATTEN_THREADS` | pass 默认 1，F54 脚本及 `F54_THREADS` 默认 4，整机参数缺省或取 0 时此流程用 4。只控制并行准备及检查，`parallelFor` 限为 `min(N, 任务数)`。覆盖全流程，`coarsenGraph` 忽略此参数。 |
+| 通用 `-threads=N` | `partition.py`、`emit.py`、`reference.py --threads`，整机 `--flatten-threads`，`F54_THREADS`、`XS_FIRRTL_FLATTEN_THREADS` | pass 默认 1，F54 脚本及 `F54_THREADS` 默认 4，整机参数缺省或取 0 时此流程用 4。只控制并行准备及检查，`parallelFor` 限为 `min(N, 任务数)`。粗化和结构统计串行执行。 |
 | 通用 `-in-memory` | `run_partition(in_memory=…)` | pass 默认关，脚本默认开，`scripts/f54/medium.py` 中阶段二单独重放调用明确传假。作用于所有阶段二规则的调度存取。 |
 | cones `-activity-driven-outputs=0/1` | `partition.py run`、`emit.py --activity-driven-outputs`，整机 `--event-staged-activity-driven-outputs`，`F54_ACTIVITY_DRIVEN_OUTPUTS` | pass 默认 0，F54 Python 缺省传 1，Make 变量默认空。F54 阶段三和专用整机包装转发非空值。切换输出与延迟实参的根，见 P-02～P-04、P-41、P-107。 |
 | partition `-capacity=N` | `partition.py`、`emit.py`、`reference.py --capacity`，整机 `--max-supernode-nodes`，`F54_CAPACITY` | 直接 pass 取 `1…INT64_MAX`，pass／F54 Python／`F54_CAPACITY` 默认 64。整机脚本省略时取 64，显式值须为 `1…2147483647`。根 Make 的 `xs_firrtl_grhsim` staged 路径优先传 `F54_CAPACITY`，该变量为空时借用 `XS_GRHSIM_MAX_SUPERNODE_NODES`（默认 35）。调度检查点的容量为 0 时，`Schedule::capacityLimit` 取 `size_t` 上限。限制组合合并、复制和后续写节点合并，见 P-31～P-33、P-37～P-44、P-70～P-71、P-77、P-79～P-80、P-94～P-95。 |
@@ -589,12 +589,12 @@
 | partition、duplicate 各自 `-boundary-cost=N` | 分图侧 `partition.py`、`emit.py`、`reference.py --boundary-cost`，整机 `--event-staged-boundary-cost`，`F54_BOUNDARY_COST` | 取 `1…INT64_MAX`。partition 在 legacy 缺省 4，其余模式解析缺省 8。duplicate 独立缺省 4。Python 缺省 `None`，Make 默认空，外围传参作用于 partition。用于 P-38～P-40、P-42、P-70～P-71。 |
 | partition、duplicate 各自 `-fixed-cost=N` | 分图侧 `partition.py`、`emit.py`、`reference.py --fixed-cost`，整机 `--event-staged-fixed-cost`，`F54_FIXED_COST`（香山专用／ROB） | 取 `0…INT64_MAX`。partition 在 legacy 缺省 0，其余模式解析缺省 40。duplicate 独立缺省 4。F54 Python 和香山专用／ROB Make 变量默认 0。Python 只向 partition 转发非零值。用于 P-38～P-40、P-42、P-44、P-70～P-71。 |
 | partition、duplicate 各自 `-wake-cost=N` | 直接 pass 参数，F54 Python 和 Make 无相应入口 | 两者默认 1。上限同为 `INT64_MAX`，partition 最小 1，duplicate 最小 0。量化陪跑或新唤醒，见 P-38～P-40、P-42、P-70～P-71。 |
-| duplicate `-epsilon=X` | `partition.py run`、`emit.py`、`reference.py --duplicate-epsilon`，整机 `--event-staged-duplicate-epsilon`，`F54_DUPLICATE_EPSILON`（整机／ROB） | 有限数 `[0,1]`，pass 默认 0，Make 变量缺省未赋值，外围缺省不传。LogPerfEndpoint 入口显式传 0。给出复制预算占旧 `C_op` 的比例，见 P-70、P-71。 |
+| duplicate `-epsilon=X` | `partition.py run`、`emit.py`、`reference.py --duplicate-epsilon`，整机 `--event-staged-duplicate-epsilon`，`F54_DUPLICATE_EPSILON`（整机／ROB） | 有限数 `[0,1]`，pass 默认 0，Make 变量缺省未赋值，外围缺省不传。LogPerfEndpoint 入口显式传 0。给出复制预算占复制前运算活动率总和的比例，见 P-70、P-71。 |
 | duplicate `-max-members=N` | 直接 pass 参数 | 正整数，默认 4，限制候选生产者操作数目，见 P-70、P-71。 |
 | duplicate `-decisions-output=PATH` | `partition.py run --duplicate-decisions` | 默认空。脚本开关默认关，开启写 `duplicate-decisions.csv`；复制关闭时仍可取相同前后统计，见 P-70、P-71。 |
 | verify `-checkpoint=PATH` | `run_partition(checkpoint=…)`、`emit.py run --no-checkpoints`、`F54_STAGE3_CHECKPOINTS`、整机 `--[no-]store-grh-checkpoints` | pass 路径默认空，F54 Python 默认写 `stage2.json`，独立阶段三 Make 的 `F54_STAGE3_CHECKPOINTS` 缺省 1。整机脚本缺省写，F54 香山、ROB、LogPerf 专用包装显式关。通过校验才保存。 |
-| model `-model-output=PATH` | `run_partition` 传入临时工作目录下的 `model.json` 路径，结束后移入输出目录 | pass 默认空，仅诊断输出。指定后写旧模型统计 JSON。 |
-| model `-cross-node-values` | `run_partition(cross_node_values=…)`，`WOLVRIX_F54_CROSS_NODE_VALUES` | 默认关，完整 F54 流程在环境值恰为 `1` 时开启。模型 JSON 另写至少有一个跨节点读者的已发布值数。 |
+| stats `-model-output=PATH` | `run_partition` 传入临时工作目录下的 `model.json` 路径，结束后移入输出目录 | pass 默认空，仅诊断输出。指定后写结构统计 JSON。 |
+| stats `-cross-node-values` | `run_partition(cross_node_values=…)`，`WOLVRIX_F54_CROSS_NODE_VALUES` | 默认关，完整 F54 流程在环境值恰为 `1` 时开启。结构统计 JSON 另写至少有一个跨节点读者的已发布值数。 |
 | 入口 `event-staged` | 整机 `--simulation-model=event-staged`，`XS_FIRRTL_SIMULATION_MODEL` | 整机脚本按显式配置选路，`xs_firrtl_grhsim` 的 Make 默认 `event`。阶段二要求图上已有 `event-staged` 及阶段一导入标记。决定是否执行整张表的阶段二规则。 |
 | 入口 `from-stage2` | `emit.py run --from-stage2`，`F54_STAGE3_FROM_STAGE2` | 默认关。开启后从已有阶段二检查点开始阶段三，跳过本表阶段二 pass。 |
 | 入口来源 | `partition.py run --input`、`emit.py run --input`，`F54_INPUT`，整机 `--resume-from-flat-grh` | 两个脚本的 `run` 都要求输入。阶段二单独执行时读阶段一检查点。整机默认从前端导入，打开恢复选项时从已有扁平 GRH 进入阶段一；随后都执行阶段二全流程。 |
@@ -620,14 +620,12 @@
 | 7. order 合法化 | P-72～P-78、P-41、P-94、P-96 | 先批量剥离写门交错的状态并建依赖，再反复选取依赖环中的状态剥离并增量更新。就绪写优先出队，随后归并标注写组、压缩空节点、排列节点成员并构造边界 | 无环时结束剥离。剩余纯数据或效果环时报错。写组扫描一次 |
 | 8. order 整理分区 | P-79～P-80、P-94～P-96、P-41 | 逆序下沉私有计算，延迟兼容的无标注写，收缩连续写节点，再按最终顺序压实编号并刷新读写者、副本目标和边界 | 各趟顺序扫描结束。每组累计跨过至多 8 个组合节点 |
 | 9. verify | P-100～P-110 | 依图和调度核对归属、门、顺序、NBA、激活、锥、副本、边界和解码族。校验通过时可保存检查点 | 检查完毕，有诊断或异常则 pass 失败，F54 脚本在失败处停 |
-| 10. model | 见「旧模型统计」 | 汇总边界、超节点、状态及可用的复制和解码统计 | 汇总完成，有路径参数时写 JSON |
+| 10. stats | 见「分图结构统计」 | 汇总边界、超节点、状态及可用的复制和解码统计 | 汇总完成，有路径参数时写 JSON |
 | 11. 阶段三分段 | P-92 | local 之后，shape 在开关启用、成员数严格超过门槛且走普通节点路径时选段界。skeleton 用保留的段界生成函数及调用 | 扫完节点成员和适用的守卫生产者。分段开关默认为 0 |
 
 调用次序见 `scripts/f54/partition.py` 的 `STEPS`、`run_partition` 和 `scripts/f54/emit.py` 的 `STEPS`、`run_emit`。代价合并可使用静态唤醒代理量或旧节点边际执行频率，F55 §8.4 的全局日程属于后续计划。
 
 ## 未归类与待确认
-
-旧 `model` 是 F55 §9.2 预定撤下的统计 pass，见「旧模型统计」。调度存取和诊断附在相应职责下。
 
 `lib/transform/grhsim-partition/order.cpp` 的 `optimizeOrderedGraph` 会统计受读先于写约束的写节点与状态唤醒边。`lib/transform/grhsim-partition/passes.cpp` 的 `StagePass::run` 固定打印 `moved_write_nodes=0`，`PartitionImprovement::mergedCombinational` 也未在该函数内递增。这两个输出字段当前没有对应的变换动作。
 

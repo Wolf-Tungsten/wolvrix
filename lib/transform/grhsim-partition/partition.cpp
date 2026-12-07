@@ -934,30 +934,20 @@ void buildBoundaries(const Graph& graph, Schedule& schedule, std::size_t threads
     }
 }
 
-Model evaluateModel(const Graph& graph, const Schedule& schedule, std::size_t threads)
+Stats collectStats(const Graph& graph, const Schedule& schedule)
 {
-    std::vector<double> contributions(schedule.boundaries.size());
-    simplify::parallelFor(schedule.boundaries.size(), threads, [&](std::size_t i) {
-        const auto& boundary = schedule.boundaries[i];
-        if (boundary.producer != noNode && !boundary.consumers.empty()) {
-            contributions[i] = simplify::activity(graph, boundary.value) *
-                               static_cast<double>(boundary.consumers.size());
-        }
-    });
-    Model model;
-    for (std::size_t i = 0; i < contributions.size(); ++i) {
-        const auto& boundary = schedule.boundaries[i];
+    Stats stats;
+    for (const auto& boundary : schedule.boundaries) {
         if (boundary.producer != noNode)
-            model.edges += boundary.consumers.size();
-        model.weightedEdges += contributions[i];
+            stats.edges += boundary.consumers.size();
     }
     std::unordered_set<int64_t> writeGroups;
     for (const auto& node : schedule.nodes) {
         switch (node.kind) {
-            case NodeKind::Combinational: ++model.combinational; break;
+            case NodeKind::Combinational: ++stats.combinational; break;
             case NodeKind::Write: {
-                ++model.writes;
-                ++model.writeSizes[node.members.size()];
+                ++stats.writes;
+                ++stats.writeSizes[node.members.size()];
                 std::optional<int64_t> group;
                 std::size_t writers = 0;
                 std::size_t annotated = 0;
@@ -978,29 +968,29 @@ Model evaluateModel(const Graph& graph, const Schedule& schedule, std::size_t th
                 if (!annotated)
                     break;
                 if (!homogeneous || writers != annotated) {
-                    model.mixedGroupWrites += annotated;
+                    stats.mixedGroupWrites += annotated;
                 } else if (writers == 1) {
-                    ++model.singletonGroupWrites;
+                    ++stats.singletonGroupWrites;
                 } else {
                     writeGroups.insert(*group);
-                    model.groupedWrites += writers;
-                    ++model.writeGroupNodes;
+                    stats.groupedWrites += writers;
+                    ++stats.writeGroupNodes;
                 }
                 break;
             }
-            case NodeKind::Call: ++model.calls; break;
+            case NodeKind::Call: ++stats.calls; break;
         }
-        ++model.sizes[node.members.size()];
+        ++stats.sizes[node.members.size()];
     }
-    model.writeGroups = writeGroups.size();
+    stats.writeGroups = writeGroups.size();
     for (const auto& state : schedule.states) {
         if (!state.nba.empty()) {
-            ++model.nbaStates;
+            ++stats.nbaStates;
             for (const auto op : state.nba)
-                model.nbaGroupWrites += readAttribute<int64_t>(graph, op, simplify::writeGroupAttr).has_value();
+                stats.nbaGroupWrites += readAttribute<int64_t>(graph, op, simplify::writeGroupAttr).has_value();
         }
     }
-    return model;
+    return stats;
 }
 
 } // namespace wolvrix::lib::transform::partition

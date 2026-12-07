@@ -11,7 +11,7 @@
 
 ## 四段流水线与现有 pass 去向
 
-流水线顺序为 **化简 → 分图指导模型 → 分图 → 发射**。分图指导模型产生分图所需参数，分图决定结构，发射按已定结构生成 C++。下表覆盖当前注册的 25 个 pass。F55 计划撤下四个旧活动率或成本统计 pass，并按 §7 扩展分图指导模型。
+流水线顺序为 **化简 → 分图指导模型 → 分图 → 发射**。分图指导模型产生分图所需参数，分图决定结构，发射按已定结构生成 C++。下表覆盖当前注册的 25 个 pass。化简、分图和发射分别输出本段结构统计。F55 计划撤下旧活动率 pass，并按 §7 扩展分图指导模型。
 
 | 现有 pass | 去向 | 与 F55 §9.2 核对 |
 | --- | --- | --- |
@@ -25,7 +25,7 @@
 | `grhsim-simplify-state` | 化简，P-130～P-131 待迁分图 | §9.2 列为化简，规则表补列写口合并与分组取舍 |
 | `grhsim-simplify-decode` | 分图，P-120 | §9.2 暂列化简。行数门槛和排他选族决定提交给分图的结构候选 |
 | `grhsim-simplify-verify` | 化简 | 一致 |
-| `grhsim-simplify-model` | 撤下，分图指导模型接替职责 | 一致 |
+| `grhsim-simplify-stats` | 化简，统计运算、固定点、状态和改写 | 旧成本统计已撤下 |
 | `grhsim-guide-model` | 分图指导模型，发布空采样结果 | 一致 |
 | `grhsim-partition-cones` | 分图 | 一致 |
 | `grhsim-partition-coarsen` | 分图 | 一致 |
@@ -33,11 +33,11 @@
 | `grhsim-partition-duplicate` | 分图 | 一致 |
 | `grhsim-partition-order` | 分图 | 一致 |
 | `grhsim-partition-verify` | 分图 | 一致 |
-| `grhsim-partition-model` | 撤下，分图指导模型接替职责 | 一致 |
+| `grhsim-partition-stats` | 分图，统计超节点、成员、边界和复制 | 旧成本统计已撤下 |
 | `grhsim-emit-local` | S-61～S-70 的等价改写迁化简，P-61～P-65 的状态版本复用、读写形态和缓存规划迁分图 | §9.2 逐条判定 |
 | `grhsim-emit-shape` | S-31～S-34 的静态等价改写迁化简，存储、守卫、分段 P-92 和叶搬运 P-52 等形态选择迁分图，含 E-10 的固定映射留发射 | §9.2 逐条判定 |
 | `grhsim-emit-verify` | 固定校验留发射，局部规则的专属校验随对应规则迁移 | §9.2 列为发射，规则表细化专属校验的去向 |
-| `grhsim-emit-model` | 撤下，分图指导模型接替职责 | 一致 |
+| `grhsim-emit-stats` | 发射，统计 Compute 成员和改写 | 旧成本统计已撤下 |
 | `grhsim-emit-skeleton` | 批次、分派和内联等结构选择迁分图。按 P-92 段界写函数的 E-13、按既定活动字汇总续轮请求的 E-26，以及固定骨架和来源映射留发射 | §9.2 逐条判定 |
 | `grhsim-emit-emit` | 含 E-10 运行时描述符实现的固定映射留发射，翻译单元分组 P-06、P-07 登记待迁分图 | §9.2 暂列发射，P-06、P-07 是否属于分图结构决定仍待定 |
 
@@ -50,8 +50,8 @@
 | 名称与入口 | 默认值 | 作用及规则 |
 | --- | --- | --- |
 | `-top`，`--top`，香山 `top` 位置参数，`F54_TOP` | 各 pass 自动定位，独立入口通常自动推导，阶段一 `checkpoint-test` 必填，香山显式传入 | 选择工作图，影响全流程。各阶段的自动选图细节见各表 |
-| `-threads`，`--threads`，`--flatten-threads`，`F54_THREADS`，`XS_FIRRTL_FLATTEN_THREADS`，`LOGPERF_THREADS` | pass 1，独立入口／F54 Make 4，香山省略或 0 用 4，LogPerf 包装默认 16 | 图准备、并行规划、校验及发射工作数。E-01、E-90～E-92、E-95 等并行路径 |
-| `-require-model-decrease` | pass 关，F54 驱动显式开 | 死代码删除的旧 M1 门槛，S-21、S-22 |
+| `-threads`，`--threads`，`--flatten-threads`，`F54_THREADS`，`XS_FIRRTL_FLATTEN_THREADS`，`LOGPERF_THREADS` | pass 1，独立入口／F54 Make 4，香山省略或 0 用 4，LogPerf 包装默认 16 | 图准备、并行规划、校验及发射工作数。E-01、E-90～E-92 等并行路径 |
+| `-require-dead-operation` | pass 关，F54 驱动显式开 | 死代码删除仅在批次包含死运算时执行，S-21、S-22 |
 | `-coalesce` | 1 | 同状态同门的标量写归并，S-54、P-130 |
 | `-self-hold` | 1 | 从自保持数据选择中提取使能，S-52、S-53 |
 | `-identity` | 1 | 删除恒等写，S-51 |
@@ -69,7 +69,7 @@
 | `-boundary-cost`，`--boundary-cost`，`--event-staged-boundary-cost`，`F54_BOUNDARY_COST` | partition 的 legacy 4、其余 8，duplicate 单独为 4，外围缺省不传 | 跨边界发布代价。外围入口只传 partition，duplicate 的值可直接设置。P-38～P-40、P-42、P-70～P-71 |
 | `-fixed-cost`，`--fixed-cost`，`--event-staged-fixed-cost`，`F54_FIXED_COST` | partition 的 legacy 0、其余解析默认 40，duplicate 单独为 4。脚本及 F54 香山／ROB Make 默认 0，值为 0 时省略 | 节点进入代价。外围入口传 partition，equal 跳过代价合并。P-38～P-40、P-42、P-44、P-70～P-71 |
 | `-wake-cost` | partition、duplicate 均为 1 | 估算陪跑、新唤醒。partition 要求正数，duplicate 可为 0。P-38～P-40、P-42、P-70～P-71 |
-| `-epsilon`，`--duplicate-epsilon`，`--event-staged-duplicate-epsilon`，`F54_DUPLICATE_EPSILON` | pass 0，外围通常省略，LogPerf 显式 0 | 复制预算占旧 `C_op` 的比例，P-70、P-71 |
+| `-epsilon`，`--duplicate-epsilon`，`--event-staged-duplicate-epsilon`，`F54_DUPLICATE_EPSILON` | pass 0，外围通常省略，LogPerf 显式 0 | 复制预算占图内按活动率加权的运算总量的比例，P-70、P-71 |
 | `-max-members` | 4 | 候选复制生产者的成员上限，P-70、P-71 |
 | `-decisions-output`，`--duplicate-decisions` | pass 路径空，驱动开关关 | 输出复制决定及统计，P-70、P-71 |
 | `-widths` | 1 | 结果掩码省略，S-63 |
@@ -93,10 +93,10 @@
 | `-elide-perf-counters`，`--elide-perf-counters`，`--event-staged-elide-perf-counters`，`F54_ELIDE_PERF_COUNTERS` | pass 0，Make 空 | 省性能计数，动态计数强制保留，E-21、E-74～E-75 |
 | `-segment-large-supernodes`，`--segment-large-supernodes`，`--event-staged-segment-large-supernodes`，`F54_SEGMENT_LARGE_SUPERNODES` | shape 默认 0，外围省略，Make 空 | 大节点分段及跨段帧，P-17、P-81、P-87、P-89、P-92、E-13 |
 | `F54_PROVENANCE`，`LOGPERF_PROVENANCE` | 进程未设时关，值 `1` 开，LogPerf 包装默认传 1 | 来源保留、覆盖检查、虚拟行和旁表，S-02、S-06～S-09、S-11、S-13、S-61～S-62、P-22、P-70～P-71、P-127～P-128、E-01、E-07～E-08、E-23、E-72、E-80、E-95 |
-| `-cross-node-values`，`WOLVRIX_F54_CROSS_NODE_VALUES` | pass 关，完整驱动仅环境值 `1` 打开，LogPerf staged 包装显式开启 | 阶段二旧模型 JSON 附加跨节点已发布值统计 |
-| `-model-output` | 各 pass 路径空，F54 驱动显式指定阶段内报告路径 | 旧模型 JSON，E-95 及前两阶段的模型记录 |
+| `-cross-node-values`，`WOLVRIX_F54_CROSS_NODE_VALUES` | pass 关，完整驱动仅环境值 `1` 打开，LogPerf staged 包装显式开启 | 分图统计 JSON 附加跨节点已发布值统计 |
+| `-model-output` | 各统计 pass 路径空，F54 驱动显式指定阶段内报告路径 | 结构统计 JSON，F54 驱动沿用各段的 `model.json` 路径 |
 | `-checkpoint`，`--no-checkpoints`，`--store-grh-checkpoints`／`--no-store-grh-checkpoints`，`F54_STAGE3_CHECKPOINTS`，`XS_GRHSIM_STORE_GRH_CHECKPOINTS` | pass 路径空，完整驱动默认写，两项 Make 变量默认 1，F54 香山、ROB 和 LogPerf 专用生成包装显式关 | 校验通过后写阶段检查点，E-90 及阶段一、二 verify |
-| `--checkpoint-dir`，`F54_XS_GENERATION` | 香山缺省为最终 GRH 同级 `event-staged/`，F54 香山包装传 `$(F54_XS_WORK)/generation` | 驱动的阶段检查点、模型报告、计时目录。E-90 |
+| `--checkpoint-dir`，`F54_XS_GENERATION` | 香山缺省为最终 GRH 同级 `event-staged/`，F54 香山包装传 `$(F54_XS_WORK)/generation` | 驱动的阶段检查点、结构统计和计时目录。E-90 |
 | `--[no-]roundtrip-verify`，`XS_GRHSIM_ROUNDTRIP_VERIFY` | event-staged 关。根 Make 变量 1 时由脚本取其默认 | 回放阶段三检查点并比较规范 JSON，E-90 |
 | `--from-stage2`，`F54_STAGE3_FROM_STAGE2` | 关 | 独立入口直接加载阶段二检查点，E-90 及阶段一、二执行入口 |
 | `--resume-from-flat-grh`，`XS_GRHSIM_RESUME_FROM_FLAT_GRH_JSON` | 关 | 香山从已有扁平 GRH 进入阶段一，影响全流程输入 |

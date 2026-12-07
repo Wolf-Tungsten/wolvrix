@@ -99,18 +99,10 @@ void setActivity(Graph& graph, ValueId value, double rate)
     graph.setMetadata(valueActivitiesMetadata, std::move(rows));
 }
 
-double evaluateModel(const Graph& graph, std::size_t threads, std::span<const OperationId> excluded)
+double sumOperationActivity(const Graph& graph, std::size_t threads)
 {
-    auto operations = graph.operations();
-    std::vector<OperationId> retained;
-    if (!excluded.empty()) {
-        retained.reserve(operations.size() - excluded.size());
-        const auto byIndex = [](OperationId lhs, OperationId rhs) { return lhs.index < rhs.index; };
-        // Keep the same order and shard boundaries as a model evaluation after erasure.
-        std::ranges::set_difference(operations, excluded, std::back_inserter(retained), byIndex);
-        operations = retained;
-    }
-    // Fixed-size shards and an ordered final reduction give a stable floating-point result.
+    const auto operations = graph.operations();
+    // Keep the duplication budget's floating-point reduction independent of thread count.
     constexpr std::size_t shardSize = 1024;
     const std::size_t shardCount = (operations.size() + shardSize - 1) / shardSize;
     std::vector<double> sums(shardCount);

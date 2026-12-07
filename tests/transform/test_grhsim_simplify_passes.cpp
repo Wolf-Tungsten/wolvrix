@@ -56,7 +56,7 @@ bool run(Design& design, std::string_view name, std::initializer_list<std::strin
     return result.changed;
 }
 
-void checkModelAndElimination()
+void checkActivityAndElimination()
 {
     Design design;
     auto& graph = design.createGraph("dut");
@@ -91,22 +91,17 @@ void checkModelAndElimination()
     simplify::setActivity(graph, outputOp, 0.5);
     simplify::setActivity(graph, unrelated, 0.75);
     require(simplify::activity(graph, output) == 0.25, "Value override is missing");
-    const double baseCost = graph.operations().size() - 0.5;
-    require(simplify::evaluateModel(graph, 1) == baseCost && simplify::evaluateModel(graph, 4) == baseCost,
-            "Model did not use operation activities");
+    require(simplify::activity(graph, outputOp) == 0.5, "Operation override is missing");
     run(design, "grhsim-simplify-eliminate");
     require(!graph.findValue("orphan") && !graph.findOperation("drive_orphan"), "Dead code remains");
     require(graph.findOperation("dpi_decl") == declaration && graph.findOperation("print") == task &&
             graph.findValue("unused") == dead && graph.findValue("visible") == visible &&
             graph.findValue("external_port") == external &&
             graph.inputPortValue("in") && graph.outputPortValue("out"), "A liveness root was removed");
-    require(simplify::evaluateModel(graph, 4) == baseCost - 1.0, "Wrong model after elimination");
     for (const auto name : {"grhsim-simplify-share", "grhsim-simplify-cheapen", "grhsim-simplify-state",
-                            "grhsim-simplify-verify", "grhsim-simplify-model"})
+                            "grhsim-simplify-verify"})
         run(design, name);
-    require(graph.metadata("f54.m1.version") == AttributeValue(std::string(simplify::modelVersion)),
-            "Model version was not published");
-    require(graph.metadata("f54.m1.c-op") == AttributeValue(simplify::evaluateModel(graph, 4)), "Model score was not published");
+    require(!run(design, "grhsim-simplify-stats"), "Statistics changed the graph");
 }
 
 void checkBadGraph()
@@ -132,7 +127,7 @@ void checkBadGraph()
     }), "Invalid operation rate was accepted");
 }
 
-void checkModelGate()
+void checkDeadOperationBatch()
 {
     Design design;
     auto& graph = design.createGraph("dut");
@@ -142,26 +137,23 @@ void checkModelGate()
     graph.bindOutputPort("out", output);
     const auto orphan = value(graph, "orphan");
     const auto driver = constant(graph, "drive_orphan", orphan);
-    const auto unwritten = value(graph, "unwritten");
+    value(graph, "unwritten");
 
     run(design, "grhsim-simplify-import");
     run(design, "grhsim-simplify-activity");
     simplify::setActivity(graph, driver, 0.0);
-    const auto revision = design.revision();
-    require(!run(design, "grhsim-simplify-eliminate", {"-require-model-decrease"}) &&
-            revision == design.revision(), "Equal-cost elimination changed the graph");
-    require(graph.findOperation("drive_orphan") == driver && graph.findValue("unwritten") == unwritten,
-            "A rejected elimination removed an entity");
+    require(run(design, "grhsim-simplify-eliminate", {"-require-dead-operation"}),
+            "A dead operation batch was skipped");
+    require(!graph.findOperation("drive_orphan") && !graph.findValue("orphan") && !graph.findValue("unwritten"),
+            "A dead operation batch did not remove all dead entities");
 
-    simplify::setActivity(graph, driver, 0.25);
-    const auto cost = simplify::evaluateModel(graph, 1);
-    require(run(design, "grhsim-simplify-eliminate", {"-require-model-decrease"}),
-            "Lower-cost elimination was rejected");
-    require(!graph.findOperation("drive_orphan") && !graph.findValue("orphan") &&
-            !graph.findValue("unwritten") && simplify::evaluateModel(graph, 4) == cost - 0.25,
-            "Accepted elimination differs from its modeled change");
-    require(!run(design, "grhsim-simplify-eliminate", {"-require-model-decrease"}),
-            "Elimination did not reach a fixed point");
+    const auto spare = value(graph, "spare");
+    const auto revision = design.revision();
+    require(!run(design, "grhsim-simplify-eliminate", {"-require-dead-operation"}) &&
+            revision == design.revision() && graph.findValue("spare") == spare,
+            "A value-only batch was applied with the dead-operation requirement");
+    require(run(design, "grhsim-simplify-eliminate") && !graph.findValue("spare"),
+            "Default elimination did not apply a value-only batch");
 }
 
 void checkProjection()
@@ -296,7 +288,7 @@ void checkOptimizations()
     }
     auto& before = *baseline.findGraph("dut");
     auto& after = *candidate.findGraph("dut");
-    const double initialCost = simplify::evaluateModel(after, 4);
+    const auto initialOperations = after.operations().size();
     require(run(candidate, "grhsim-simplify-eliminate"), "Constant folding did not remove its producers");
     require(after.opKind(after.findOperation("fold_sum")) == grh::op::constant && !after.findOperation("two_op") &&
             !after.findOperation("three_op"), "Constant folding retained the original expression");
@@ -318,7 +310,7 @@ void checkOptimizations()
     require(!after.findOperation("write_hold_mux") && !after.findOperation("guarded_write_mux") &&
             after.opOperands(after.findOperation("write_q"))[1] == after.inputPortValue("select"),
             "Writer normalization retained the hold or guarded mux");
-    require(simplify::evaluateModel(after, 4) < initialCost, "Stage-one optimizations failed to reduce C_op");
+    require(after.operations().size() < initialOperations, "Stage-one optimizations did not reduce the operation count");
     run(candidate, "grhsim-simplify-verify");
     auto baselineSchedule = makeSchedule(before);
     auto candidateSchedule = makeSchedule(after);
@@ -595,10 +587,8 @@ void checkStateOptimizations()
                 count(graph, "grouped-writes") >= 2,
             "Write grouping did not distinguish the event gate and enable");
     require(count(graph, "before.states") > count(graph, "after.states") &&
-                count(graph, "before.writes") > count(graph, "after.writes") &&
-                graph.metadata("f54.state.before.c-op") == AttributeValue(simplify::evaluateModel(*baseline.findGraph("dut"), 4)) &&
-                graph.metadata("f54.state.after.c-op") == AttributeValue(simplify::evaluateModel(graph, 4)),
-            "State pass model did not record the graph before and after rewriting");
+                count(graph, "before.writes") > count(graph, "after.writes"),
+            "State pass did not record the graph counts before and after rewriting");
 
     Design serial;
     makeStateGraph(serial);
@@ -812,9 +802,9 @@ void checkFixedPointInterface()
 int main()
 {
     try {
-        checkModelAndElimination();
+        checkActivityAndElimination();
         checkBadGraph();
-        checkModelGate();
+        checkDeadOperationBatch();
         checkProjection();
         checkOptimizations();
         checkStateOptimizations();

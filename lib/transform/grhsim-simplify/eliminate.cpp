@@ -462,9 +462,8 @@ bool foldConstants(Graph& graph, std::size_t threads)
                 removesOperand |= !protectedValue[operand.index] && graph.valueUsers(operand).size() == 1 &&
                     producer && !graph.isDeclaredSymbol(graph.operationSymbol(producer)) && activity(graph, producer) > 0;
             }
-            // With the current unit cost model, a folded constant must also
-            // make at least one producer dead. Equal-cost folds can be revisited
-            // after sharing or when the unit cost model distinguishes constants.
+            // Folding replaces one operation with a constant. Require at least
+            // one positive-activity producer that the replacement makes dead.
             if (!removesOperand) return;
             // Keep evaluation consistent with operand-sized GRH arithmetic
             // and the staged emitter's native expressions.
@@ -1358,7 +1357,7 @@ std::unordered_set<ValueId, ValueIdHash> externalPortValues(const Graph& graph)
     return values;
 }
 
-bool eliminateDeadCode(Graph& graph, std::size_t threads, bool requireModelDecrease)
+bool eliminateDeadCode(Graph& graph, std::size_t threads, bool requireDeadOperation)
 {
     const auto operations = graph.operations();
     const auto values = graph.values();
@@ -1406,8 +1405,7 @@ bool eliminateDeadCode(Graph& graph, std::size_t threads, bool requireModelDecre
     for (const auto operation : operations) {
         if (!liveOps[operation.index]) deadOps.push_back(operation);
     }
-    if (requireModelDecrease &&
-        (deadOps.empty() || evaluateModel(graph, threads, deadOps) >= evaluateModel(graph, threads)))
+    if (requireDeadOperation && deadOps.empty())
         return false;
 
     std::vector<ValueId> deadValues;
@@ -1429,11 +1427,11 @@ bool eliminateDeadCode(Graph& graph, std::size_t threads, bool requireModelDecre
     return !deadOps.empty() || !deadValues.empty();
 }
 
-bool eliminateGraph(Graph& graph, std::size_t threads, bool requireModelDecrease)
+bool eliminateGraph(Graph& graph, std::size_t threads, bool requireDeadOperation)
 {
-    bool changed = eliminateDeadCode(graph, threads, requireModelDecrease);
+    bool changed = eliminateDeadCode(graph, threads, requireDeadOperation);
     if (foldConstants(graph, threads)) {
-        changed |= eliminateDeadCode(graph, threads, requireModelDecrease);
+        changed |= eliminateDeadCode(graph, threads, requireDeadOperation);
     }
     return changed;
 }
@@ -1897,7 +1895,7 @@ bool coalesceWriters(Graph& graph, std::size_t threads, std::span<const Writer> 
                 ValueId combined = allOnes(accumulated) ? enable : ValueId{};
                 if (exclusive) combined = trueEnable();
                 if (!combined) combined = existingEnableUnion(graph, enable, writer.enable);
-                // Each removed writer pays for one new operation under M1.
+                // Each removed writer can introduce at most one operation.
                 if (distinct && !combined) break;
                 const auto rate = activity(graph, writers[end - 1].operation);
                 if (distinct)

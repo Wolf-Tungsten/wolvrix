@@ -23,7 +23,7 @@ inline constexpr std::size_t costPartitionBoundaryCost = 8;
 inline constexpr std::size_t costPartitionFixedCost = 40;
 inline constexpr double defaultDuplicateEpsilon = 0.0;
 inline constexpr std::string_view checkpointMetadata = "f54.stage2.schedule";
-inline constexpr std::string_view modelVersion = "f54-m2-r02-v1";
+inline constexpr std::string_view statsVersion = "f54-m2-r02-v1";
 
 enum class Cone { Declaration, Event, Output, Compute };
 enum class NodeKind { Combinational, Write, Call };
@@ -92,7 +92,6 @@ struct DuplicateCensus {
     std::size_t nodes = 0;
     std::size_t edges = 0;
     std::size_t publishedValues = 0;
-    double cOp = 0;
 };
 
 struct DuplicateMetrics {
@@ -147,9 +146,8 @@ inline std::string scheduleSessionKey(const core::Graph& graph) {
     return "f54.stage2.schedule/" + graph.symbol();
 }
 
-struct Model {
+struct Stats {
     std::size_t edges = 0;
-    double weightedEdges = 0.0;
     std::size_t combinational = 0;
     std::size_t writes = 0;
     std::size_t calls = 0;
@@ -213,7 +211,7 @@ PartitionImprovement optimizeOrderedGraph(const core::Graph& graph, Schedule& sc
 void buildBoundaries(const core::Graph& graph, Schedule& schedule, std::size_t threads);
 std::vector<std::string> verifySchedule(const core::Graph& graph, const Schedule& schedule,
                                         std::size_t threads);
-Model evaluateModel(const core::Graph& graph, const Schedule& schedule, std::size_t threads);
+Stats collectStats(const core::Graph& graph, const Schedule& schedule);
 
 Schedule readSchedule(const core::Graph& graph);
 void publishSchedule(core::Graph& graph, const Schedule& schedule);

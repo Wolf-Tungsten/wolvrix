@@ -6,7 +6,7 @@
 
 #include <charconv>
 #include <fstream>
-#include <iomanip>
+#include <locale>
 #include <map>
 #include <numeric>
 #include <stdexcept>
@@ -16,12 +16,12 @@ namespace {
 
 using namespace core;
 
-enum class Step { Local, Shape, Verify, Model, Skeleton, Emit };
+enum class Step { Local, Shape, Verify, Stats, Skeleton, Emit };
 constexpr std::pair<std::string_view, Step> steps[] = {
     {"grhsim-emit-local", Step::Local},
     {"grhsim-emit-shape", Step::Shape},
     {"grhsim-emit-verify", Step::Verify},
-    {"grhsim-emit-model", Step::Model},
+    {"grhsim-emit-stats", Step::Stats},
     {"grhsim-emit-skeleton", Step::Skeleton},
     {"grhsim-emit-emit", Step::Emit},
 };
@@ -31,7 +31,7 @@ struct Options {
     std::size_t threads = 1;
     std::string top;
     std::filesystem::path checkpoint;
-    std::filesystem::path modelOutput;
+    std::filesystem::path statsOutput;
     std::filesystem::path output;
     SkeletonOptions skeleton;
     LocalOptions local;
@@ -54,27 +54,6 @@ void makeParentDirectory(const std::filesystem::path& path)
 {
     if (!path.parent_path().empty())
         std::filesystem::create_directories(path.parent_path());
-}
-
-struct Model {
-    std::vector<std::size_t> nodeOperations;
-    std::size_t before = 0;
-    std::size_t after = 0;
-    std::size_t operations = 0;
-    double perOperation(std::size_t estimate) const {
-        return operations ? static_cast<double>(estimate) / static_cast<double>(operations) : 0.0;
-    }
-};
-
-Model evaluateModel(const partition::Schedule& schedule, const LocalPlan& local)
-{
-    Model model;
-    model.nodeOperations.reserve(schedule.nodes.size());
-    for (const auto& node : schedule.nodes) model.nodeOperations.push_back(node.members.size());
-    model.operations = std::accumulate(model.nodeOperations.begin(), model.nodeOperations.end(), std::size_t{});
-    model.before = local.stats.estimatedBefore;
-    model.after = local.stats.estimatedAfter;
-    return model;
 }
 
 void writeLocalStats(std::ostream& output, const LocalStats& stats)
@@ -100,31 +79,22 @@ void writeLocalStats(std::ostream& output, const LocalStats& stats)
            << "\n  }";
 }
 
-void writeModelRecord(const std::filesystem::path& path, const Model& model,
-                      const Shape::Rewrites& rewrites, const LocalPlan& local)
+void writeStatsRecord(const std::filesystem::path& path, const partition::Schedule& schedule,
+                      std::size_t operations, const Shape::Rewrites& rewrites, const LocalPlan* local)
 {
     makeParentDirectory(path);
     std::ofstream output(path);
     output.imbue(std::locale::classic());
-    output << std::setprecision(17)
-           << "{\n  \"version\": \"" << modelVersion
-           << "\",\n  \"formula\": \"static costs of Compute member statement forms divided by original scheduled members\","
-           << "\n  \"calibration\": \"none\","
-           << "\n  \"excluded\": \"dispatch, Event, Output, NBA and fixed-point iterations\","
-           << "\n  \"i_op\": " << model.perOperation(model.after)
-           << ",\n  \"i_op_before\": " << model.perOperation(model.before)
-           << ",\n  \"i_op_after\": " << model.perOperation(model.after)
-           << ",\n  \"operations\": " << model.operations
-           << ",\n  \"estimated_instructions\": " << model.after
-           << ",\n  \"estimated_instructions_before\": " << model.before
-           << ",\n  \"estimated_instructions_after\": " << model.after
+    output << "{\n  \"version\": \"f54-m3-r37-v1\""
+           << ",\n  \"operations\": " << operations
            << ",\n  \"local_rewrites\": ";
-    writeLocalStats(output, local.stats);
+    const LocalStats noRewrites;
+    writeLocalStats(output, local ? local->stats : noRewrites);
     output << ",\n  \"local_rewrites_by_kind\": {";
     constexpr std::array kinds{"combinational", "write", "call"};
     for (std::size_t i = 0; i < kinds.size(); ++i) {
         output << (i ? ",\n    \"" : "\n    \"") << kinds[i] << "\": ";
-        writeLocalStats(output, local.byKind[i]);
+        writeLocalStats(output, local ? local->byKind[i] : noRewrites);
     }
     output << "\n  },\n  \"rewrites\": {"
            << "\n    \"element_concats\": " << rewrites.elementConcats
@@ -145,18 +115,12 @@ void writeModelRecord(const std::filesystem::path& path, const Model& model,
            << ",\n    \"native_array_slices\": " << rewrites.reads.nativeArraySlices
            << "\n  }"
            << ",\n  \"node_operations\": [";
-    for (std::size_t i = 0; i < model.nodeOperations.size(); ++i)
-        output << (i ? ", " : "") << model.nodeOperations[i];
-    output << "],\n  \"node_estimated_instructions_before\": [";
-    for (std::size_t i = 0; i < local.nodes.size(); ++i)
-        output << (i ? ", " : "") << local.nodes[i].estimatedBefore;
-    output << "],\n  \"node_estimated_instructions_after\": [";
-    for (std::size_t i = 0; i < local.nodes.size(); ++i)
-        output << (i ? ", " : "") << local.nodes[i].estimatedAfter;
+    for (std::size_t i = 0; i < schedule.nodes.size(); ++i)
+        output << (i ? ", " : "") << schedule.nodes[i].members.size();
     output << "]\n}\n";
     output.close();
     if (!output)
-        throw std::runtime_error("Cannot write stage-three model " + path.string());
+        throw std::runtime_error("Cannot write stage-three statistics " + path.string());
 }
 
 void writeDynamicCountMetadata(const std::filesystem::path& path, const Graph& graph,
@@ -324,18 +288,17 @@ public:
             }
             if (!plan->verified)
                 throw std::invalid_argument("Run grhsim-emit-verify in this session first");
-            if (options_.step == Step::Model) {
-                const auto withoutLocal = plan->local ? LocalPlan{} : buildLocalPlan(
-                    graph, plan->schedule, LocalOptions{false, false, false, false, false,
-                                                       false, false, false, false}, options_.threads);
-                const auto& local = plan->local ? *plan->local : withoutLocal;
-                const auto model = evaluateModel(plan->schedule, local);
-                info(graph, std::string(modelVersion) + " I_op=" + std::to_string(model.perOperation(model.before)) +
-                    " -> " + std::to_string(model.perOperation(model.after)));
-                if (!options_.modelOutput.empty()) {
-                    writeModelRecord(options_.modelOutput, model,
-                                     plan->shape ? plan->shape->rewrites : Shape::Rewrites{}, local);
-                    result.artifacts.push_back(options_.modelOutput.string());
+            if (options_.step == Step::Stats) {
+                const auto operations = std::accumulate(plan->schedule.nodes.begin(), plan->schedule.nodes.end(),
+                    std::size_t{}, [](std::size_t total, const partition::Node& node) {
+                        return total + node.members.size();
+                    });
+                info(graph, "Compute operations=" + std::to_string(operations));
+                if (!options_.statsOutput.empty()) {
+                    writeStatsRecord(options_.statsOutput, plan->schedule, operations,
+                                     plan->shape ? plan->shape->rewrites : Shape::Rewrites{},
+                                     plan->local ? &*plan->local : nullptr);
+                    result.artifacts.push_back(options_.statsOutput.string());
                 }
             } else if (options_.step == Step::Skeleton) {
                 if (!plan->shape)
@@ -420,8 +383,8 @@ bool applyOption(Options& options, std::string_view key, std::string_view value)
         options.checkpoint = value;
         return true;
     }
-    if (key == "-model-output" && options.step == Step::Model) {
-        options.modelOutput = value;
+    if (key == "-model-output" && options.step == Step::Stats) {
+        options.statsOutput = value;
         return true;
     }
     if (key == "-output" && options.step == Step::Emit) {

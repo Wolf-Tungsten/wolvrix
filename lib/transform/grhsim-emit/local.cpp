@@ -178,10 +178,8 @@ private:
     void operands(OperationId operation, const LocalMember& rewrite, Use&& use) const;
     void dropDead();
     void planCaches();
-    void estimate();
     bool published(ValueId value) const;
     bool persistentOperand(ValueId value) const;
-    std::size_t operationCost(OperationId operation, const LocalMember& rewrite, bool baseline) const;
     void planRegions();
     void planAggregateRead(std::size_t index);
     void planRowReads();
@@ -198,7 +196,6 @@ private:
     const LocalOptions& options_;
     LocalNode plan_;
     LocalStats stats_;
-    std::size_t operandLoadsSaved_ = 0;
     std::unordered_map<ValueId, Fact, ValueIdHash> facts_;
     std::unordered_multimap<std::size_t, AvailableExpression> expressions_;
     std::vector<std::size_t> guards_;
@@ -1117,11 +1114,8 @@ void NodePlanner::planCaches()
                 if (cache != conditionUses.end()) {
                     const auto found = cache->second.indexes.find(condition);
                     if (found != cache->second.indexes.end() &&
-                        cache->second.ordered[found->second].second.first < i) {
-                        if (persistentOperand(operand))
-                            ++operandLoadsSaved_;
+                        cache->second.ordered[found->second].second.first < i)
                         return;
-                    }
                 }
             }
             if (persistentOperand(operand))
@@ -1133,90 +1127,11 @@ void NodePlanner::planCaches()
             if (use.count > 1) {
                 plan_.loads.push_back({value, use.first, guard, use.consumers});
                 stats_.loadElisions += use.count - 1;
-                operandLoadsSaved_ += use.count - 1;
             }
         }
     }
     std::ranges::stable_sort(plan_.loads, {}, &LocalCache::member);
     std::ranges::sort(plan_.conditions, {}, &LocalCache::member);
-}
-
-std::size_t NodePlanner::operationCost(OperationId operation, const LocalMember& rewrite, bool baseline) const
-{
-    const auto kind = graph_.opKind(operation);
-    const auto results = graph_.opResults(operation);
-    const auto result = results.empty() ? ValueId{} : results.front();
-    std::size_t cost = 1;
-    if (result.valid() && (baseline || rewrite.expressionWidth < 0) &&
-        nativeScalar(graph_, result) && graph_.valueWidth(result) < 64)
-        ++cost;
-    if (const auto* expression = baseline ? nullptr : plan_.expression(rewrite)) {
-        if (expression->kind == op::mux)
-            cost += 2;
-        for (const auto& part : expression->parts)
-            cost += part.low != 0;
-    } else if (baseline || !rewrite.replacement.valid()) {
-        switch (kind) {
-        case op::mux:
-            if (baseline || rewrite.select == LocalSelect::None)
-                cost += 2;
-            else if (rewrite.select == LocalSelect::AndNot || rewrite.select == LocalSelect::OrNot)
-                cost += 2;
-            else if (rewrite.select != LocalSelect::Condition)
-                ++cost;
-            break;
-        case op::div: case op::mod:
-            cost += 2;
-            break;
-        case op::shl: case op::lShr: case op::aShr: case op::sliceDynamic:
-            cost += 2;
-            break;
-        case op::sliceStatic:
-            cost += readAttribute<int64_t>(graph_, operation, "sliceStart").value() != 0;
-            break;
-        case op::concat: case op::arrayCreate:
-            cost += 2 * graph_.opOperands(operation).size();
-            break;
-        default:
-            break;
-        }
-    }
-    // Compare, publish, and notify at each compute boundary.
-    for (const auto value : results)
-        if (published(value))
-            cost += 3;
-    const auto addLoad = [&](ValueId operand) {
-        if (persistentOperand(operand))
-            ++cost;
-    };
-    if (baseline) {
-        for (const auto operand : graph_.opOperands(operation))
-            addLoad(operand);
-    } else {
-        operands(operation, rewrite, addLoad);
-    }
-    return cost;
-}
-
-void NodePlanner::estimate()
-{
-    std::size_t before = 0;
-    std::size_t after = 0;
-    for (std::size_t i = 0; i < node_.members.size(); ++i) {
-        const auto operation = node_.members[i];
-        const auto& rewrite = plan_.members[i];
-        before += operationCost(operation, {}, true);
-        if (!rewrite.omit) {
-            after += operationCost(operation, rewrite, false);
-            const auto results = graph_.opResults(operation);
-            if (rewrite.expressionWidth >= 0 && results.size() == 1 && graph_.valueWidth(results.front()) < 64)
-                ++stats_.maskElisions;
-        }
-    }
-    const auto saved = operandLoadsSaved_ + stats_.conditionElisions;
-    after -= std::min(after, saved);
-    plan_.estimatedBefore = stats_.estimatedBefore = before;
-    plan_.estimatedAfter = stats_.estimatedAfter = after;
 }
 
 std::pair<LocalNode, LocalStats> NodePlanner::run()
@@ -1249,7 +1164,14 @@ std::pair<LocalNode, LocalStats> NodePlanner::run()
         if (options_.loads || options_.selects)
             planCaches();
     }
-    estimate();
+    for (std::size_t i = 0; i < node_.members.size(); ++i) {
+        const auto& rewrite = plan_.members[i];
+        if (rewrite.omit || rewrite.expressionWidth < 0)
+            continue;
+        const auto results = graph_.opResults(node_.members[i]);
+        if (results.size() == 1 && graph_.valueWidth(results.front()) < 64)
+            ++stats_.maskElisions;
+    }
     return {std::move(plan_), stats_};
 }
 
@@ -1284,8 +1206,6 @@ LocalStats& LocalStats::operator+=(const LocalStats& rhs)
     rowReadsElided += rhs.rowReadsElided;
     projectedReads += rhs.projectedReads;
     aggregateWrites += rhs.aggregateWrites;
-    estimatedBefore += rhs.estimatedBefore;
-    estimatedAfter += rhs.estimatedAfter;
     return *this;
 }
 

@@ -11,6 +11,7 @@
 #include "transform/event_exemption.hpp"
 #include "transform/hier_flatten.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
+#include "transform/grhsim-guide/model.hpp"
 #include "transform/grhsim-partition/partition.hpp"
 #include "transform/grhsim-emit/emit.hpp"
 #include "transform/grhsim/grh-to-grhsim.hpp"
@@ -84,6 +85,7 @@ namespace wolvrix::lib::transform
             "grhsim-simplify-decode",
             "grhsim-simplify-verify",
             "grhsim-simplify-model",
+            "grhsim-guide-model",
             "grhsim-partition-cones",
             "grhsim-partition-coarsen",
             "grhsim-partition-partition",
@@ -128,6 +130,8 @@ namespace wolvrix::lib::transform
         std::string normalized = normalizePassName(name);
         if (normalized.starts_with("grhsim-simplify-"))
             return simplify::makeSimplifyPass(normalized, args, error);
+        if (normalized == "grhsim-guide-model")
+            return guide::makeGuideModelPass(args, error);
         if (normalized.starts_with("grhsim-partition-"))
             return partition::makePartitionPass(normalized, args, error);
         if (normalized.starts_with("grhsim-emit-"))

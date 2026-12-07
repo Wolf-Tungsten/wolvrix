@@ -143,9 +143,12 @@ public:
             if (options_.inMemory && !session())
                 throw std::invalid_argument("Stage two requires a session for -in-memory");
             const auto key = scheduleSessionKey(graph);
+            const guide::Model emptyModel;
+            const auto* sessionModel = getSessionValue<guide::Model>(guide::modelSessionKey(graph));
+            const auto& guideModel = sessionModel ? *sessionModel : emptyModel;
             if (options_.step == Step::Cones) {
                 Schedule schedule;
-                schedule.cones = classifyCones(graph, options_.threads, options_.activityDrivenOutputs);
+                schedule.cones = classifyCones(graph, options_.threads, options_.activityDrivenOutputs, guideModel);
                 eraseSessionValue(key);
                 if (options_.inMemory) {
                     graph.eraseMetadata(checkpointMetadata);
@@ -166,7 +169,7 @@ public:
                 cached->verified = false;
             switch (options_.step) {
                 case Step::Coarsen:
-                    coarsenGraph(graph, schedule, options_.threads);
+                    coarsenGraph(graph, schedule, options_.threads, guideModel);
                     break;
                 case Step::Partition: {
                     schedule.partitionMode = options_.partitionMode;
@@ -183,7 +186,8 @@ public:
                             throw std::runtime_error("Cannot read stage-two partition profile " +
                                                      options_.partitionProfile.string());
                     }
-                    partitionGraph(graph, schedule, options_.threads, profile.is_open() ? &profile : nullptr);
+                    partitionGraph(graph, schedule, options_.threads,
+                                   profile.is_open() ? &profile : nullptr, guideModel);
                     const auto& metrics = schedule.partitionMetrics;
                     info(graph, "stage-two wake partition: equal=" + std::to_string(metrics.sourceMerges) +
                                 " private=" + std::to_string(metrics.privateMerges) +
@@ -207,7 +211,7 @@ public:
                                                      options_.decisionsOutput.string());
                     }
                     duplicateGraph(graph, schedule, options_.duplication, options_.threads,
-                                   decisions.is_open() ? &decisions : nullptr);
+                                   decisions.is_open() ? &decisions : nullptr, guideModel);
                     if (decisions.is_open()) {
                         decisions.close();
                         if (!decisions)
@@ -221,12 +225,12 @@ public:
                     break;
                 }
                 case Step::Order: {
-                    const auto grouping = orderGraph(graph, schedule, options_.threads);
+                    const auto grouping = orderGraph(graph, schedule, options_.threads, guideModel);
                     info(graph, "stage-two write grouping: merged_nodes=" + std::to_string(grouping.mergedNodes) +
                                 " capacity_splits=" + std::to_string(grouping.capacitySplits) +
                                 " dependency_splits=" + std::to_string(grouping.dependencySplits) +
                                 " terminal_splits=" + std::to_string(grouping.terminalSplits));
-                    const auto improvement = optimizeOrderedGraph(graph, schedule, options_.threads);
+                    const auto improvement = optimizeOrderedGraph(graph, schedule, options_.threads, guideModel);
                     info(graph, "stage-two private cones: moved=" + std::to_string(improvement.privateMembers) +
                                 " nodes=" + std::to_string(improvement.initialNodes) + "->" +
                                 std::to_string(improvement.privateNodes) + " E=" +

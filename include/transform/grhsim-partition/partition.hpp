@@ -1,6 +1,7 @@
 #ifndef WOLVRIX_TRANSFORM_GRHSIM_PARTITION_HPP
 #define WOLVRIX_TRANSFORM_GRHSIM_PARTITION_HPP
 
+#include "transform/grhsim-guide/model.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <array>
@@ -196,15 +197,19 @@ core::OperationId stateDeclaration(const core::Graph& graph, core::OperationId o
 std::vector<core::OperationId> topologicalOperations(const core::Graph& graph);
 std::vector<core::OperationId> effectTopologicalOperations(const core::Graph& graph);
 std::vector<core::OperationId> orderedEffects(const core::Graph& graph);
-Cones classifyCones(const core::Graph& graph, std::size_t threads, bool activityDrivenOutputs = false);
-void coarsenGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads);
+Cones classifyCones(const core::Graph& graph, std::size_t threads, bool activityDrivenOutputs = false,
+                    const guide::Model& model = {});
+void coarsenGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads,
+                  const guide::Model& model = {});
 void partitionGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads,
-                    std::istream* profile = nullptr);
+                    std::istream* profile = nullptr, const guide::Model& model = {});
 void duplicateGraph(core::Graph& graph, Schedule& schedule, const DuplicateOptions& options,
-                    std::size_t threads, std::ostream* decisions = nullptr);
-WriteGrouping orderGraph(core::Graph& graph, Schedule& schedule, std::size_t threads);
+                    std::size_t threads, std::ostream* decisions = nullptr,
+                    const guide::Model& model = {});
+WriteGrouping orderGraph(core::Graph& graph, Schedule& schedule, std::size_t threads,
+                         const guide::Model& model = {});
 PartitionImprovement optimizeOrderedGraph(const core::Graph& graph, Schedule& schedule,
-                                          std::size_t threads);
+                                          std::size_t threads, const guide::Model& model = {});
 void buildBoundaries(const core::Graph& graph, Schedule& schedule, std::size_t threads);
 std::vector<std::string> verifySchedule(const core::Graph& graph, const Schedule& schedule,
                                         std::size_t threads);

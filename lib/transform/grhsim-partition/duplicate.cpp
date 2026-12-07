@@ -187,7 +187,7 @@ void absorb(Graph& graph, Schedule& schedule, const Candidate& candidate, bool r
 } // namespace
 
 void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& options,
-                    std::size_t threads, std::ostream* decisions)
+                    std::size_t threads, std::ostream* decisions, const guide::Model&)
 {
     if (!std::isfinite(options.epsilon) || options.epsilon < 0 || options.epsilon > 1 ||
         !options.maxMembers)

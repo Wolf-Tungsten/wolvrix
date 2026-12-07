@@ -1,0 +1,44 @@
+#ifndef WOLVRIX_TRANSFORM_GRHSIM_GUIDE_MODEL_HPP
+#define WOLVRIX_TRANSFORM_GRHSIM_GUIDE_MODEL_HPP
+
+#include "core/transform.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace wolvrix::lib::transform::guide {
+
+struct BitView {
+    // Cycle i is bit i % 64 of word i / 64. Unused high bits are ignored.
+    // The span must cover all samples.
+    std::span<const std::uint64_t> words;
+    std::size_t samples = 0;
+};
+
+// Zero samples represent one virtual cycle in which every record is active.
+// Both operands of a binary query must refer to the same sampling window.
+std::size_t count(BitView bits) noexcept;
+std::size_t countOr(BitView lhs, BitView rhs) noexcept;
+std::size_t countAndNot(BitView lhs, BitView rhs) noexcept;
+std::size_t countAnd(BitView lhs, BitView rhs) noexcept;
+double frequency(std::size_t activeCycles, std::size_t samples) noexcept;
+
+class Model {
+public:
+    std::size_t sampleCount() const noexcept;
+    BitView chg(core::ValueId value) const noexcept;
+    BitView need(core::OperationId operation) const noexcept;
+    BitView tru(core::ValueId condition) const noexcept;
+    std::size_t size(core::OperationKind kind, std::size_t width) const noexcept;
+};
+
+std::string modelSessionKey(const core::Graph& graph);
+std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view> arguments,
+                                               std::string& error);
+
+} // namespace wolvrix::lib::transform::guide
+
+#endif

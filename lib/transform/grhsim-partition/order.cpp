@@ -701,7 +701,7 @@ std::vector<OperationId> effectTopologicalOperations(const Graph& graph)
     return operationOrder(graph).all;
 }
 
-WriteGrouping orderGraph(Graph& graph, Schedule& schedule, std::size_t threads)
+WriteGrouping orderGraph(Graph& graph, Schedule& schedule, std::size_t threads, const guide::Model&)
 {
     std::vector<StateInfo> states;
     std::unordered_map<OperationId, StateId, OperationIdHash> stateIds;
@@ -836,7 +836,7 @@ WriteGrouping orderGraph(Graph& graph, Schedule& schedule, std::size_t threads)
 }
 
 PartitionImprovement optimizeOrderedGraph(const Graph& graph, Schedule& schedule,
-                                          std::size_t threads)
+                                          std::size_t threads, const guide::Model&)
 {
     const auto capacity = schedule.unboundedWrites ? std::numeric_limits<std::size_t>::max()
                                                    : schedule.capacityLimit();

@@ -163,6 +163,8 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-simplify/passes.cpp
     lib/transform/grhsim-simplify/state-declarations.cpp
     lib/transform/grhsim-simplify/verify.cpp
+    lib/transform/grhsim-guide/model.cpp
+    lib/transform/grhsim-guide/passes.cpp
     lib/transform/grhsim-partition/checkpoint.cpp
     lib/transform/grhsim-partition/cones.cpp
     lib/transform/grhsim-partition/duplicate.cpp
@@ -499,6 +501,10 @@ register_test_exe(grhsim-simplify-normalize-test)
 add_executable(grhsim-simplify-pass-tests tests/transform/test_grhsim_simplify_passes.cpp)
 target_link_libraries(grhsim-simplify-pass-tests PRIVATE wolvrix-lib)
 register_test_exe(grhsim-simplify-pass-tests)
+
+add_executable(grhsim-guide-model-test tests/transform/test_grhsim_guide_model.cpp)
+target_link_libraries(grhsim-guide-model-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-guide-model-test)
 
 add_executable(grhsim-partition-pass-tests tests/transform/test_grhsim_partition_passes.cpp)
 target_link_libraries(grhsim-partition-pass-tests PRIVATE wolvrix-lib)

@@ -34,7 +34,7 @@ bool readsInCompute(const Graph& graph, ValueId value, OperationId operation)
 }
 } // namespace
 
-void coarsenGraph(const Graph& graph, Schedule& schedule, std::size_t)
+void coarsenGraph(const Graph& graph, Schedule& schedule, std::size_t, const guide::Model&)
 {
     auto units = effectTopologicalOperations(graph);
     std::erase_if(units, [&](const auto op) {
@@ -442,7 +442,8 @@ private:
 
 } // namespace
 
-void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads, std::istream* profileInput)
+void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads, std::istream* profileInput,
+                    const guide::Model&)
 {
     const auto capacity = schedule.capacityLimit();
     const bool legacy = schedule.partitionMode == PartitionMode::Legacy;

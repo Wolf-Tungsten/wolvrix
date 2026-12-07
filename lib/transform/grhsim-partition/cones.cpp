@@ -183,7 +183,8 @@ std::vector<OperationId> topologicalOperations(const Graph& graph)
     return result;
 }
 
-Cones classifyCones(const Graph& graph, std::size_t threads, bool activityDrivenOutputs)
+Cones classifyCones(const Graph& graph, std::size_t threads, bool activityDrivenOutputs,
+                    const guide::Model&)
 {
     constexpr auto event = std::size_t{0};
     constexpr auto output = std::size_t{1};

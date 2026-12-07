@@ -4,6 +4,7 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim-guide/static-activity.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include "grhsim_oracle.hpp"
@@ -18,6 +19,7 @@ namespace {
 using namespace wolvrix::lib::core;
 namespace grh = wolvrix::lib::dialect::grh;
 namespace sim = wolvrix::lib::dialect::grhsim;
+namespace guide = wolvrix::lib::transform::guide;
 namespace simplify = wolvrix::lib::transform::simplify;
 
 void require(bool condition, std::string_view message)
@@ -208,7 +210,7 @@ void testImport()
             readAttribute<std::vector<std::string>>(graph, scalarWrite, simplify::sourceAttr) ==
                 std::vector<std::string>{"source"},
             "Semantic ownership must become an operation source annotation");
-    require(simplify::annotateActivity(graph, 4), "Could not annotate stage-one activity");
+    require(guide::annotateActivity(graph, 4), "Could not annotate static activity");
     require(simplify::verifyGraph(graph, 4).empty(), "Imported graph did not pass stage-one verification");
     const auto sources = std::get<std::vector<std::string>>(graph.metadata(simplify::valueSourcesMetadata).value());
     const auto restored = checkpoint(design);
@@ -338,10 +340,10 @@ void testInoutDriverRejection()
     requireRejectedImport(invalid, diagnostic);
 
     require(simplify::importGraph(graph, 4), "Import rejected an externally driven inout input");
-    require(simplify::annotateActivity(graph, 4), "Could not annotate inout activity");
+    require(guide::annotateActivity(graph, 4), "Could not annotate inout activity");
     require(simplify::verifyGraph(graph, 4).empty(), "Verify rejected an externally driven inout input");
     operation(graph, grh::op::assign, "input_driver", {data}, {in});
-    simplify::annotateActivity(graph, 4);
+    guide::annotateActivity(graph, 4);
     const auto issues = simplify::verifyGraph(graph, 4);
     require(std::ranges::find(issues, diagnostic) != issues.end(),
             "Stage-one verification accepted an internally driven inout input");

@@ -232,12 +232,12 @@ const bool registered = [] {
     return true;
 }();
 
-enum class Step { Projection, Import, Normalize, Activity, Eliminate, Share, Cheapen, State, Decode, Verify, Stats };
+enum class Step { Projection, Import, Normalize, Eliminate, Share, Cheapen, State, Decode, Verify, Stats };
 
 constexpr std::pair<std::string_view, Step> steps[] = {
     {"grhsim-simplify-project-two-state", Step::Projection},
     {"grhsim-simplify-import", Step::Import}, {"grhsim-simplify-normalize", Step::Normalize},
-    {"grhsim-simplify-activity", Step::Activity}, {"grhsim-simplify-eliminate", Step::Eliminate},
+    {"grhsim-simplify-eliminate", Step::Eliminate},
     {"grhsim-simplify-share", Step::Share}, {"grhsim-simplify-cheapen", Step::Cheapen},
     {"grhsim-simplify-state", Step::State}, {"grhsim-simplify-decode", Step::Decode},
     {"grhsim-simplify-verify", Step::Verify},
@@ -380,9 +380,6 @@ public:
                 switch (options_.step) {
                     case Step::Normalize:
                         result.changed |= normalizeGraph(*graph, options_.threads);
-                        break;
-                    case Step::Activity:
-                        result.changed |= annotateActivity(*graph, options_.threads);
                         break;
                     case Step::Eliminate:
                         result.changed |= eliminateGraph(*graph, options_.threads, options_.requireDeadOperation);

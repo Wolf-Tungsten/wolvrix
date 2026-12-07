@@ -29,15 +29,15 @@
 | P-126 | 动态移位与位切片使用可达窗口 | `grhsim-simplify-normalize` | 分图 | 待迁移至分图 |
 | S-20 | 纯组合强连通分量收缩为固定点 | `grhsim-simplify-normalize` | 化简 | 已实现 |
 | S-21 | 删除不可达运算和值 | `grhsim-simplify-eliminate` | 化简 | 已实现 |
-| S-22 | 折叠全常量的纯运算 | `grhsim-simplify-eliminate` | 化简 | 已实现 |
-| S-23 | 共享完全等价的单结果运算 | `grhsim-simplify-share` | 化简 | 已实现 |
-| S-24 | 转接无变化的赋值、单输入拼接及单份复制 | `grhsim-simplify-cheapen` | 化简 | 已实现 |
-| S-25 | 删除确定的多路选择 | `grhsim-simplify-cheapen` | 化简 | 已实现 |
-| S-26 | 消除等宽静态切片或对齐到拼接整字段的切片 | `grhsim-simplify-cheapen` | 化简 | 已实现 |
-| S-27 | 消除单个位归约和幂等二元运算 | `grhsim-simplify-cheapen` | 化简 | 已实现 |
-| S-28 | 消去二元运算的单位元 | `grhsim-simplify-cheapen` | 化简 | 已实现 |
-| S-29 | 以已有吸收常量替代二元运算 | `grhsim-simplify-cheapen` | 化简 | 已实现 |
-| S-30 | 把生产者结果接到已声明的复制目标 | `grhsim-simplify-cheapen` | 化简 | 已实现 |
+| S-22 | 折叠全常量的纯运算 | `grhsim-simplify-eliminate` | 化简 | 活动率门槛待迁移至分图 |
+| S-23 | 共享完全等价的单结果运算 | `grhsim-simplify-share` | 化简 | 活动率门槛待迁移至分图 |
+| S-24 | 转接无变化的赋值、单输入拼接及单份复制 | `grhsim-simplify-cheapen` | 化简 | 活动率门槛待迁移至分图 |
+| S-25 | 删除确定的多路选择 | `grhsim-simplify-cheapen` | 化简 | 活动率门槛待迁移至分图 |
+| S-26 | 消除等宽静态切片或对齐到拼接整字段的切片 | `grhsim-simplify-cheapen` | 化简 | 活动率门槛待迁移至分图 |
+| S-27 | 消除单个位归约和幂等二元运算 | `grhsim-simplify-cheapen` | 化简 | 活动率门槛待迁移至分图 |
+| S-28 | 消去二元运算的单位元 | `grhsim-simplify-cheapen` | 化简 | 活动率门槛待迁移至分图 |
+| S-29 | 以已有吸收常量替代二元运算 | `grhsim-simplify-cheapen` | 化简 | 活动率门槛待迁移至分图 |
+| S-30 | 把生产者结果接到已声明的复制目标 | `grhsim-simplify-cheapen` | 化简 | 活动率门槛待迁移至分图 |
 | S-46 | 从拼接的单一字段提取位段 | `grhsim-simplify-cheapen` | 化简 | 已实现 |
 | S-47 | 直用数组构造的静态字段 | `grhsim-simplify-cheapen` | 化简 | 已实现 |
 | P-127 | 将窄切片下推到多路选择的分支 | `grhsim-simplify-cheapen` | 分图 | 待迁移至分图 |
@@ -424,7 +424,7 @@
 - **开关与默认**　执行 `eliminate` 即启用。F54 Python 固定在优化循环调用，Make 沿用其默认。`-require-dead-operation` 作用于 S-21 的两次死代码删除。
 - **例子**　活动率均为 `1.0` 的两个未保护临时常量 `x:u8 = constant(8'h3)`、`y:u8 = constant(8'h4)` 各只被 `out:u8 = add(x,y)` 使用一次。先得到 `out:u8 = constant(8'h7)`，再删除 `x`、`y` 的定义和值。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` 的 `eliminateGraph`、`foldConstants`、`topologicalLevels`、`literal`、`protectedValues`，`lib/transform/const_fold.cpp` 的 `detail::evaluateLogicOperation`、`foldOperation`、`isFoldable`。
-- **归属与状态**　化简，已实现。常量代替纯计算，没有新增或复制运算，计算含义与分区和负载画像无关。折叠要求至少可删除一个有正活动率的操作数定义。
+- **归属与状态**　常量折叠归化简。是否执行折叠取决于能否删除至少一个活动率为正的操作数定义，这一门槛待迁移至分图。
 
 ## 共享 · grhsim-simplify-share
 
@@ -438,11 +438,11 @@
 - **开关与默认**　执行 `share` 即启用。F54 Python 固定在优化循环调用，Make 沿用其默认。
 - **例子**　两条 `x:u8 = add(a:u8,b:u8)`、`y:u8 = add(a,b)` 中，`x`、`y` 都是临时值，`x` 的定义先进入当前层的代表表，`y` 的定义活动率为 `1.0`。`out:u8 = bitXor(x,y)` 变为 `out = bitXor(x,x)`，删除 `y` 和第二条 `add`。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` 的 `shareGraph`、`topologicalLevels`、`cseCandidate`、`expressionHash`、`equivalent`、`canonical`、`semanticAttribute`、`protectedValues`、`commitAliases`、`pruneValueMetadata`，`lib/core/op_definition.cpp` 的 `canCseOperation`，`lib/core/wolvrix.cpp` 的 `Graph::replaceAllUses`。
-- **归属与状态**　化简，已实现。删除重复项且不复制运算，使用静态等价判据，没有分区或扇出取舍，活动率只用于拒绝零成本删除。现有实现以拓扑层为代表表边界。
+- **归属与状态**　静态等价共享归化简，允许删除重复项的正活动率门槛待迁移至分图。现有实现以拓扑层为代表表边界。
 
 ## 化简表达式与读取 · grhsim-simplify-cheapen
 
-本节规则直接运行 `cheapen` 时均启用，须先完成阶段一导入，别名和读选择遍历要求外图无环。F54 Python 驱动每轮执行此 pass，Make 入口随驱动，无逐规则开关。操作活动率依次取 `f54.activity`、图的默认活动率、内建默认 `1.0`。F54 驱动先运行 `activity`，将操作及图的默认活动率置为 `1.0`。入口见 `lib/transform/grhsim-simplify/passes.cpp` 的 `StagePass::run`、`lib/transform/grhsim-simplify/activity-model.cpp` 的 `activity`、`graphActivity`、`annotateActivity`，以及 `scripts/f54/simplify.py` 的 `run_simplify`、`optimization_loop` 和 `scripts/f54/simplify.mk` 的 `F54_RUN_STAGE1`。
+本节规则直接运行 `cheapen` 时均启用，须先完成阶段一导入，别名和读选择遍历要求外图无环。F54 Python 驱动每轮执行此 pass，Make 入口随驱动，无逐规则开关。操作活动率依次取 `f54.activity`、图的默认活动率、内建默认 `1.0`。F54 驱动先运行 `grhsim-guide-static-activity`，将操作及图的默认活动率置为 `1.0`。入口见 `lib/transform/grhsim-simplify/passes.cpp` 的 `StagePass::run`、`lib/transform/grhsim-guide/static-activity.cpp` 的 `guide::activity`、`graphActivity`、`guide::annotateActivity`，以及 `scripts/f54/simplify.py` 的 `run_simplify`、`optimization_loop` 和 `scripts/f54/simplify.mk` 的 `F54_RUN_STAGE1`。
 
 ### S-24 转接无变化的赋值、单输入拼接及单份复制
 
@@ -451,7 +451,7 @@
 - **开关与默认**　见本节入口约定。
 - **例子**　`x:u8` 输入，`a:u8 = assign(x)`、`b:u8 = concat(a)`、`t:u8 = replicate(b,rep=1)` 均为临时定义，输出 `out:u8 = bitXor(t,k:u8)`。改写为 `out = bitXor(x,k)`，删除三个中间定义。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` 的 `cheapenGraph`、`topologicalLevels`、`protectedValues`、`cheaperOperand`、`canonical`、`compress`、`commitAliases`，`lib/core/wolvrix.cpp` 的 `Graph::sameValueType`、`Graph::replaceAllUses`。
-- **归属与状态**　化简，已实现。用等价值删运算，仅删除活动率为正的运算。
+- **归属与状态**　用等价值删除运算归化简，正活动率门槛待迁移至分图。
 
 ### S-25 删除确定的多路选择
 
@@ -460,7 +460,7 @@
 - **开关与默认**　见本节入口约定。
 - **例子**　`a:u8`、`b:u8` 为输入，`c0:u1 = constant(1'b0)`。临时 `tmp:u8 = mux(c0,a,b)` 的消费者 `out:u8 = bitXor(tmp,a)` 改成 `out = bitXor(b,a)` 并删除 `tmp`。若 `tmp = mux(c:u1,a,a)`，则改为 `out = bitXor(a,a)`。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` 的 `cheaperOperand`、`literal` 及 S-24 的转接路径。
-- **归属与状态**　化简，已实现。静态唯一的结果替代 mux，仅删除活动率为正的运算。
+- **归属与状态**　用静态唯一的结果替代 mux 归化简，S-24 的正活动率门槛待迁移至分图。
 
 ### S-26 消除等宽静态切片或对齐到拼接整字段的切片
 
@@ -472,7 +472,7 @@
 - **开关与默认**　见本节入口约定。
 - **例子**　临时 `y:u8 = sliceStatic(x:u8,start=0,end=7)` 转接为 `x`。另设 `hi`、`lo`、`y` 均为八位无符号四态 Logic，`p` 为十六位无符号四态 Logic。`p = concat(hi,lo)` 后，临时 `y = sliceStatic(p,start=8,end=15)` 转接为 `hi`，其消费者 `out = bitXor(y,lo)` 改用 `bitXor(hi,lo)`。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` 的 `cheaperOperand` 及 S-24 的转接路径。
-- **归属与状态**　化简，已实现。静态对齐的切片可直接转接，仅删除活动率为正的运算。
+- **归属与状态**　转接静态对齐的切片归化简，S-24 的正活动率门槛待迁移至分图。
 
 ### S-27 消除单个位归约和幂等二元运算
 
@@ -481,7 +481,7 @@
 - **开关与默认**　见本节入口约定。
 - **例子**　临时 `t:u8 = bitAnd(a:u8,a)` 且 `out:u8 = bitXor(t,b:u8)`，改写后 `out = bitXor(a,b)`。临时 `v:u1 = reduceXor(c:u1)` 转接到 `c`。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` 的 `cheaperOperand` 及 S-24 的转接路径。
-- **归属与状态**　化简，已实现。静态恒等式删运算，仅删除活动率为正的运算。
+- **归属与状态**　用静态恒等式删除运算归化简，S-24 的正活动率门槛待迁移至分图。
 
 ### S-28 消去二元运算的单位元
 
@@ -493,7 +493,7 @@
 - **开关与默认**　见本节入口约定。
 - **例子**　`t:u8 = shl(x:u8,8'h00)`、`u:u8 = bitAnd(t,8'hff)`、`v:u8 = mul(8'h01,u)` 均为临时定义，三个字面量各由 `constant` 定义。消费者 `out = bitXor(v,y:u8)` 改为 `out = bitXor(x,y)`。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` 的 `cheaperOperand`、`literal`、`zero`、`one`、`allOnes` 及 S-24 的转接路径。
-- **归属与状态**　化简，已实现。静态恒等式删运算，仅删除活动率为正的运算。
+- **归属与状态**　用静态恒等式删除运算归化简，S-24 的正活动率门槛待迁移至分图。
 
 ### S-29 以已有吸收常量替代二元运算
 
@@ -502,7 +502,7 @@
 - **开关与默认**　见本节入口约定。
 - **例子**　`z:u8 = constant(8'h00)`，临时 `t:u8 = mul(a:u8,z)`，`out = bitXor(t,b:u8)`。改写为 `out = bitXor(z,b)`，删除 `t` 及 `mul`。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` 的 `cheaperOperand`、`literal`、`zero`、`allOnes` 及 S-24 的转接路径。
-- **归属与状态**　化简，已实现。用已有常量删运算，仅删除活动率为正的运算。
+- **归属与状态**　用已有常量删除运算归化简，S-24 的正活动率门槛待迁移至分图。
 
 ### S-30 把生产者结果接到已声明的复制目标
 
@@ -511,7 +511,7 @@
 - **开关与默认**　见本节入口约定。详细来源由 `F54_PROVENANCE` 控制，见开关清单。
 - **例子**　临时 `t:u8 = bitXor(a:u8,b:u8)`、已声明输出值 `y:u8 = assign(t)`、`out:u8 = add(t,k:u8)`。改写为 `y = bitXor(a,b)`、`out = add(y,k)`，保留 `y` 的 ID。
 - **代码位置**　`lib/transform/grhsim-simplify/eliminate.cpp` 的 `cheapenGraph`、`removeNamedCopies`、`protectedValues`、`pruneValueMetadata`，`lib/core/op_definition.cpp` 的 `canCseOperation`，`lib/core/wolvrix.cpp` 的 `Graph::replaceResult`、`Graph::replaceAllUses`、`detail::mergeFirrtlProvenance`。
-- **归属与状态**　化简，已实现。保留已声明结果的身份并删复制运算，仅删除活动率为正的运算。
+- **归属与状态**　保留已声明结果的身份并删除复制运算归化简。复制运算的正活动率门槛待迁移至分图。
 
 ### S-46 从拼接的单一字段提取位段
 
@@ -733,23 +733,23 @@
 
 ## Pass 清单
 
-代码路径相对于 `wolvrix/`。`lib/transform/pass_factory.cpp` 的 `makePass` 将注册的 11 个阶段一 pass 分派给 `lib/transform/grhsim-simplify/passes.cpp` 的 `makeSimplifyPass`，由 `StagePass::run` 选图和执行。除二态投影与导入本身，其余 pass 均要求 `f54.stage1-imported=true`。
+代码路径相对于 `wolvrix/`。`lib/transform/pass_factory.cpp` 的 `makePass` 将注册的 10 个化简 pass 分派给 `lib/transform/grhsim-simplify/passes.cpp` 的 `makeSimplifyPass`，由 `StagePass::run` 选图和执行。除二态投影与导入本身，下表各 pass 均要求 `f54.stage1-imported=true`。
 
 | 现有 pass | 代码位置及入口 | 动作 | 规则 | 建议去向及 F55 §9.2 核对 |
 | --- | --- | --- | --- | --- |
 | `grhsim-simplify-project-two-state` | `lib/transform/grhsim-simplify/passes.cpp` · `projectTwoState` | 导入前投影逻辑值与状态类型 | S-01 | 化简，一致 |
 | `grhsim-simplify-import` | `lib/transform/grhsim-simplify/import.cpp` · `importGraph` | 检查扁平 GRH，建立声明、初值、写口、调用、事件门和来源注记 | S-02～S-13 | 化简，一致 |
 | `grhsim-simplify-normalize` | `lib/transform/grhsim-simplify/normalize.cpp` · `normalizeGraph` | 展开透明锁存读，分离环内索引状态读，按位关系拆环，收缩残余纯组合环 | S-14～S-19、P-121～P-126、S-20 | 主体化简。P-121～P-126 待迁移分图，细化 §9.2 |
-| `grhsim-simplify-activity` | `lib/transform/grhsim-simplify/activity-model.cpp` · `annotateActivity`、`activity`、`setActivity` | 全部运算和图默认率置 `1.0`，清除逐值覆盖。接口允许设置有限的 `[0,1]` 率 | — | 预定撤下，职责由分图指导模型取代，一致 |
-| `grhsim-simplify-eliminate` | `lib/transform/grhsim-simplify/eliminate.cpp` · `eliminateGraph` | 删死代码、折常量，有折叠时再清死代码 | S-21～S-22 | 化简，一致 |
-| `grhsim-simplify-share` | `lib/transform/grhsim-simplify/eliminate.cpp` · `shareGraph` | 逐拓扑层共享等价单结果运算 | S-23 | 化简，一致 |
-| `grhsim-simplify-cheapen` | `lib/transform/grhsim-simplify/eliminate.cpp` · `cheapenGraph` | 化简构造和提取，转接恒等式和公开副本，改写数组读取并标注下标事实 | S-24～S-30、S-46～S-47、P-127～P-128、S-48、P-129、S-49～S-50 | 主体化简。P-127、P-128、P-129 待迁移分图，细化 §9.2 |
+| `grhsim-guide-static-activity` | `lib/transform/grhsim-guide/static-activity.cpp` · `makeGuideStaticActivityPass`、`StaticActivityPass::run`、`guide::annotateActivity` | 全部运算和图默认率置 `1.0`，清除逐值覆盖。`guide::setActivity` 接受有限的 `[0,1]` 率 | — | 分图指导模型，在规范化与消除之间运行 |
+| `grhsim-simplify-eliminate` | `lib/transform/grhsim-simplify/eliminate.cpp` · `eliminateGraph` | 删死代码、折常量，有折叠时再清死代码 | S-21～S-22 | 化简，S-22 的活动率门槛待迁移至分图 |
+| `grhsim-simplify-share` | `lib/transform/grhsim-simplify/eliminate.cpp` · `shareGraph` | 逐拓扑层共享等价单结果运算 | S-23 | 化简，S-23 的活动率门槛待迁移至分图 |
+| `grhsim-simplify-cheapen` | `lib/transform/grhsim-simplify/eliminate.cpp` · `cheapenGraph` | 化简构造和提取，转接恒等式和公开副本，改写数组读取并标注下标事实 | S-24～S-30、S-46～S-47、P-127～P-128、S-48、P-129、S-49～S-50 | 主体化简。S-24～S-30 的活动率门槛及 P-127～P-129 待迁移至分图 |
 | `grhsim-simplify-state` | `lib/transform/grhsim-simplify/passes.cpp` · `optimizeState`；`lib/transform/grhsim-simplify/eliminate.cpp` · `optimizeStateWrites`；`lib/transform/grhsim-simplify/state-declarations.cpp` · `optimizeStateDeclarations` | 化简写口和声明，标记写组，记录改写计数和前后的状态及写口数 | S-51～S-54、P-130、S-55～S-57、P-131 | 主体化简。P-130、P-131 待迁移分图，细化 §9.2 |
 | `grhsim-simplify-decode` | `lib/transform/grhsim-simplify/eliminate.cpp` · `annotateDecodeFamilies`、`readDecodeFamilies` | 标注分图可整体调度的比较族，并诊断族及比较数 | P-120 | 分图，§9.2 暂列化简 |
 | `grhsim-simplify-verify` | `lib/transform/grhsim-simplify/verify.cpp` · `verifyGraph`、`verifyFire`、`verifyRows`；`lib/transform/grhsim-simplify/passes.cpp` · `StagePass::run`、`writeCheckpoint` | 验证已导入的图、端口和 use-list、操作定义、状态初始化及稳定符号、来源和活动率注记、解码族、索引证明、事件门、唯一写序与检测器身份、固定点子图及外图无环性。任选输出含来源位置的检查点 | — | 化简，一致 |
 | `grhsim-simplify-stats` | `lib/transform/grhsim-simplify/passes.cpp` · `StagePass::run`、`writeStats` | 任选 JSON 输出运算数、固定点数、构造及读取改写和状态统计。F54 驱动沿用 `stage1/model.json` 及报告版本字段 | — | 化简统计 |
 
-现有驱动 `scripts/f54/simplify.py` 的 `run_simplify`、`optimization_loop` 按需投影，依次导入、规范化、标注活动率，再按 `eliminate → share → cheapen → state` 最多运行两轮。全轮无改动时提前结束。驱动记录规范化后的计数、每轮改动结果和 `state` 的结构统计，最后运行解码标注、验证和统计。F55 §3.1 的目标是运行至无规则可用。
+现有驱动 `scripts/f54/simplify.py` 的 `run_simplify`、`optimization_loop` 按需投影，依次导入、规范化、运行 `grhsim-guide-static-activity`，再按 `eliminate → share → cheapen → state` 最多运行两轮。全轮无改动时提前结束。驱动记录规范化后的计数、每轮改动结果和 `state` 的结构统计，最后运行解码标注、验证和统计。F55 §3.1 的目标是运行至无规则可用。
 
 ## 开关清单
 
@@ -758,8 +758,8 @@
 | 类型 | 名称 | 默认 | 作用及影响的规则 | 代码位置 |
 | --- | --- | --- | --- | --- |
 | 环境变量 | `F54_PROVENANCE` | 进程未设时为关，LogPerf 包装默认传 `1` | 仅 `1` 启用详细 FIRRTL 来源，进程首次读取时缓存。影响 S-02、S-06～S-09、S-11、S-13、P-127、P-128 和其他继承、合并或清理来源的规则记录 | `lib/core/wolvrix.cpp` · `detail::firrtlProvenanceEnabled`，`scripts/f54/logperf.mk` · `LOGPERF_PROVENANCE` |
-| pass 参数 | `-top=NAME` | 空，自动选图 | 优先显式名称，其次图模式已选图，再次设计全部顶层，唯一图时回退该图。影响全表作用图 | `lib/transform/grhsim-simplify/passes.cpp` · `makeSimplifyPass`、`StagePass::selectGraphs` |
-| pass 参数 | `-threads=N` | 1 | 正整数。影响使用 `parallelFor` 的规划、测量及验证并行度。decode 接受该参数并串行运行 | `lib/transform/grhsim-simplify/passes.cpp` · `makeSimplifyPass`；`include/transform/grhsim-simplify/simplify.hpp` · `parallelFor` |
+| pass 参数 | `-top=NAME` | 空，自动选图 | 优先显式名称，其次图模式已选图，再次设计全部顶层，唯一图时回退该图。影响全表作用图 | `lib/transform/grhsim-simplify/passes.cpp` · `makeSimplifyPass`、`StagePass::selectGraphs`，`lib/transform/grhsim-guide/static-activity.cpp` · `makeGuideStaticActivityPass`、`StaticActivityPass::selectGraphs` |
+| pass 参数 | `-threads=N` | 1 | 正整数。影响使用 `parallelFor` 的规划、测量及验证并行度。decode 接受该参数并串行运行 | `lib/transform/grhsim-simplify/passes.cpp` · `makeSimplifyPass`，`lib/transform/grhsim-guide/static-activity.cpp` · `makeGuideStaticActivityPass`，`include/transform/grhsim-simplify/simplify.hpp` · `parallelFor` |
 | pass 参数 | `-require-dead-operation` | 关。F54 驱动每轮显式打开 | 批次有死运算时才执行删除。S-21，间接影响 S-22 的清理 | `lib/transform/grhsim-simplify/passes.cpp` · `makeSimplifyPass`；`lib/transform/grhsim-simplify/eliminate.cpp` · `eliminateDeadCode` |
 | pass 参数 | `-coalesce=0/1` | 1 | 同一状态、同一事件门下的标量写口归并。S-54、P-130 | `lib/transform/grhsim-simplify/eliminate.cpp` · `coalesceWriters` |
 | pass 参数 | `-self-hold=0/1` | 1 | 提取显式使能及写数据。S-52、S-53 | `lib/transform/grhsim-simplify/eliminate.cpp` · `planHold`、`rewriteHolds` |
@@ -819,7 +819,7 @@ F55 §3.1 要求在等成本的等价形式间保留显式条件及完整语义�
 
 ## 未归类、疑点与边界
 
-- `lib/transform/grhsim-simplify/verify.cpp` 的 `verifyGraph`、`verifyFire`、`verifyRows` 只检查规范形式和数据完整性，行为见 pass 清单。`passes.cpp` 的检查点及统计报告路径和 `activity-model.cpp` 的活动率注记也见该清单。这些行为未计作改写。
+- `lib/transform/grhsim-simplify/verify.cpp` 的 `verifyGraph`、`verifyFire`、`verifyRows` 只检查规范形式和数据完整性，行为见 pass 清单。`passes.cpp` 的检查点及统计报告路径和 `lib/transform/grhsim-guide/static-activity.cpp` 的活动率注记也见该清单。这些行为未计作改写。
 - `lib/transform/grhsim-simplify/import.cpp` 的 `planConversion`、`importGraph` 拒绝未扁平实例、黑盒、XMR、未链接状态或 DPI、冲突结果、重复写序以及已有驱动的 inout 输入侧。`InitialValue::get` 未求出静态值时，`importGraph` 写入 `1'h0` 和回退标志。现有实现未说明该回退能否换成保留更多语义的历史表示。
 - `lib/transform/grhsim-simplify/normalize.cpp` 的 `planSplit`、`Materializer::split` 紧接在最终收缩 SCC 前。待迁移的位片运算目前参与区分伪环与真环，代码未给出迁出后在化简阶段保留位依赖的接口。`FeedbackEdits::save`、`FeedbackEdits::rollback` 和 `ValueSources::publish` 分别服务错误恢复和来源注记。
 - `lib/transform/grhsim-simplify/eliminate.cpp` 的 `readIndex` 按位解释 `sliceArray` 索引。共享常量识别拒绝有符号负值，后续位事实可恢复部分 ≤64 位情形。实现未单列更宽且有符号的负常量。`rewriteAssemblies` 的字段比较筛选能穿过等宽 `assign`，提交时直接查当前操作数的布局。

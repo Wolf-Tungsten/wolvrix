@@ -1,16 +1,22 @@
-#include "transform/grhsim-simplify/simplify.hpp"
+#include "transform/grhsim-guide/static-activity.hpp"
 
 #include "core/attributes.hpp"
+#include "transform/grhsim-simplify/simplify.hpp"
 
+#include <charconv>
 #include <cmath>
 #include <iomanip>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
+#include <utility>
 
-namespace wolvrix::lib::transform::simplify {
+namespace wolvrix::lib::transform::guide {
 namespace {
 using namespace core;
+
+constexpr std::string_view passName = "grhsim-guide-static-activity";
 
 void checkRate(double rate)
 {
@@ -31,13 +37,61 @@ std::string rateString(double rate)
     stream << std::setprecision(std::numeric_limits<double>::max_digits10) << rate;
     return stream.str();
 }
+
+class StaticActivityPass final : public Pass {
+public:
+    StaticActivityPass(std::string top, std::size_t threads)
+        : Pass(std::string(passName), std::string(passName)), top_(std::move(top)), threads_(threads)
+    {
+    }
+
+    PassResult run() override
+    {
+        PassResult result;
+        try {
+            for (auto* graph : selectGraphs()) {
+                if (graph->metadata(simplify::importMetadata) != AttributeValue(true))
+                    throw std::runtime_error("Stage-one import is required for " + graph->symbol());
+                result.changed |= annotateActivity(*graph, threads_);
+            }
+        } catch (const std::exception& exception) {
+            error(exception.what());
+            result.failed = true;
+        }
+        return result;
+    }
+
+private:
+    std::vector<Graph*> selectGraphs()
+    {
+        if (!top_.empty()) {
+            auto* graph = design().findGraph(top_);
+            if (!graph)
+                throw std::runtime_error("Unknown stage-one top " + top_);
+            return {graph};
+        }
+        if (graphKernel())
+            return graphs();
+        std::vector<Graph*> tops;
+        for (const auto& name : design().topGraphs())
+            tops.push_back(design().findGraph(name));
+        if (tops.empty() && design().graphs().size() == 1)
+            tops = graphs();
+        if (tops.empty())
+            throw std::runtime_error("Stage one requires a top graph or -top=NAME");
+        return tops;
+    }
+
+    std::string top_;
+    std::size_t threads_;
+};
 } // namespace
 
 bool annotateActivity(Graph& graph, std::size_t threads)
 {
     const auto operations = graph.operations();
     std::vector<uint8_t> differs(operations.size());
-    parallelFor(operations.size(), threads, [&](std::size_t i) {
+    simplify::parallelFor(operations.size(), threads, [&](std::size_t i) {
         const auto rate = readAttribute<double>(graph, operations[i], activityAttr);
         differs[i] = rate != defaultActivity;
     });
@@ -106,7 +160,7 @@ double sumOperationActivity(const Graph& graph, std::size_t threads)
     constexpr std::size_t shardSize = 1024;
     const std::size_t shardCount = (operations.size() + shardSize - 1) / shardSize;
     std::vector<double> sums(shardCount);
-    parallelFor(shardCount, threads, [&](std::size_t shard) {
+    simplify::parallelFor(shardCount, threads, [&](std::size_t shard) {
         const auto begin = shard * shardSize;
         const auto end = std::min(begin + shardSize, operations.size());
         for (std::size_t i = begin; i < end; ++i) {
@@ -120,4 +174,33 @@ double sumOperationActivity(const Graph& graph, std::size_t threads)
         total += sum;
     return total;
 }
-} // namespace wolvrix::lib::transform::simplify
+
+std::unique_ptr<core::Pass> makeGuideStaticActivityPass(std::span<const std::string_view> arguments,
+                                                      std::string& error)
+{
+    std::string top;
+    std::size_t threads = 1;
+    std::unordered_set<std::string_view> seen;
+    for (const auto argument : arguments) {
+        const auto separator = argument.find('=');
+        const auto key = argument.substr(0, separator);
+        const auto value = separator == std::string_view::npos ? std::string_view{} : argument.substr(separator + 1);
+        if (!value.empty() && seen.insert(key).second) {
+            if (key == "-top") {
+                top = value;
+                continue;
+            }
+            if (key == "-threads") {
+                const auto end = value.data() + value.size();
+                const auto parsed = std::from_chars(value.data(), end, threads);
+                if (parsed.ec == std::errc{} && parsed.ptr == end && threads > 0)
+                    continue;
+            }
+        }
+        error = "Invalid " + std::string(passName) + " option: " + std::string(argument);
+        return nullptr;
+    }
+    return std::make_unique<StaticActivityPass>(std::move(top), threads);
+}
+
+} // namespace wolvrix::lib::transform::guide

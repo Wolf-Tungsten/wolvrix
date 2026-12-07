@@ -2,6 +2,7 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim-guide/static-activity.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/grhsim-partition/partition.hpp"
 #include "transform/pass_factory.hpp"
@@ -14,6 +15,7 @@ using namespace wolvrix::lib::core;
 namespace grh = wolvrix::lib::dialect::grh;
 namespace sim = wolvrix::lib::dialect::grhsim;
 namespace transform = wolvrix::lib::transform;
+namespace guide = transform::guide;
 namespace simplify = transform::simplify;
 namespace partition = transform::partition;
 
@@ -33,7 +35,7 @@ struct Fixture {
         design.markAsTop("top");
         graph.setMetadata(simplify::importMetadata, true);
         graph.setMetadata("grhsim.model", std::string("event-staged"));
-        graph.setMetadata(simplify::activityMetadata, 1.0);
+        graph.setMetadata(guide::activityMetadata, 1.0);
     }
 
     ValueId input(std::string_view name)

@@ -156,7 +156,6 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/activity_schedule.cpp
     lib/transform/grhsim/validation.cpp
     lib/transform/grhsim/grh-to-grhsim.cpp
-    lib/transform/grhsim-simplify/activity-model.cpp
     lib/transform/grhsim-simplify/eliminate.cpp
     lib/transform/grhsim-simplify/import.cpp
     lib/transform/grhsim-simplify/normalize.cpp
@@ -165,6 +164,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-simplify/verify.cpp
     lib/transform/grhsim-guide/model.cpp
     lib/transform/grhsim-guide/passes.cpp
+    lib/transform/grhsim-guide/static-activity.cpp
     lib/transform/grhsim-partition/checkpoint.cpp
     lib/transform/grhsim-partition/cones.cpp
     lib/transform/grhsim-partition/duplicate.cpp

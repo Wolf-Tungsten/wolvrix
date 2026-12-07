@@ -5,6 +5,7 @@
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/grhsim-emit/local.hpp"
 #include "transform/grhsim-emit/emit.hpp"
+#include "transform/grhsim-guide/static-activity.hpp"
 
 #include "grhsim_partition_interpreter.hpp"
 
@@ -24,6 +25,7 @@ namespace grh = wolvrix::lib::dialect::grh;
 namespace sim = wolvrix::lib::dialect::grhsim;
 namespace partition = wolvrix::lib::transform::partition;
 namespace emit = wolvrix::lib::transform::emit;
+namespace guide = wolvrix::lib::transform::guide;
 
 using Inputs = std::map<std::string, uint64_t>;
 
@@ -390,7 +392,7 @@ void writeActivityWordFixture(const std::filesystem::path& path) {
 
     simplify::importGraph(graph, 1);
     simplify::normalizeGraph(graph, 1);
-    simplify::annotateActivity(graph, 1);
+    guide::annotateActivity(graph, 1);
     partition::Schedule schedule;
     schedule.capacity = 1;
     schedule.cones = partition::classifyCones(graph, 1);
@@ -433,7 +435,7 @@ void writeWordDispatchFixture(const std::filesystem::path& path) {
 
     simplify::importGraph(graph, 1);
     simplify::normalizeGraph(graph, 1);
-    simplify::annotateActivity(graph, 1);
+    guide::annotateActivity(graph, 1);
     partition::Schedule schedule;
     schedule.capacity = 1;
     schedule.cones = partition::classifyCones(graph, 1);
@@ -484,7 +486,7 @@ void writePublishMasksFixture(const std::filesystem::path& path) {
 
     simplify::importGraph(graph, 1);
     simplify::normalizeGraph(graph, 1);
-    simplify::annotateActivity(graph, 1);
+    guide::annotateActivity(graph, 1);
     partition::Schedule schedule;
     schedule.capacity = 64;
     schedule.cones = partition::classifyCones(graph, 1);
@@ -584,7 +586,7 @@ void writeScheduleFixture(Design& design, Graph& graph, const std::filesystem::p
     namespace simplify = wolvrix::lib::transform::simplify;
     simplify::importGraph(graph, 1);
     simplify::normalizeGraph(graph, 1);
-    simplify::annotateActivity(graph, 1);
+    guide::annotateActivity(graph, 1);
     partition::Schedule schedule;
     schedule.cones = partition::classifyCones(graph, 1);
     partition::coarsenGraph(graph, schedule, 1);
@@ -626,7 +628,7 @@ void writeRoundTraceFixture(const std::filesystem::path& path, bool eventClock) 
     namespace simplify = wolvrix::lib::transform::simplify;
     simplify::importGraph(graph, 1);
     simplify::normalizeGraph(graph, 1);
-    simplify::annotateActivity(graph, 1);
+    guide::annotateActivity(graph, 1);
     partition::Schedule schedule;
     schedule.capacity = 1;
     schedule.cones = partition::classifyCones(graph, 1);
@@ -1046,7 +1048,7 @@ void writeLocalRewritesFixture(const std::filesystem::path& path) {
 
     simplify::importGraph(graph, 1);
     simplify::normalizeGraph(graph, 1);
-    simplify::annotateActivity(graph, 1);
+    guide::annotateActivity(graph, 1);
     partition::Schedule schedule;
     schedule.cones = partition::classifyCones(graph, 1);
     partition::coarsenGraph(graph, schedule, 1);
@@ -1202,7 +1204,7 @@ void writeLocalCoverageFixture(const std::filesystem::path& path) {
     graph.setAttr(firstSample, simplify::writeGroupAttr, int64_t{1});
     graph.setAttr(secondSample, simplify::writeGroupAttr, int64_t{2});
     graph.setAttr(guardedWrite, simplify::writeGroupAttr, int64_t{2});
-    simplify::annotateActivity(graph, 1);
+    guide::annotateActivity(graph, 1);
     partition::Schedule schedule;
     schedule.cones = partition::classifyCones(graph, 1);
     partition::coarsenGraph(graph, schedule, 1);
@@ -1307,7 +1309,7 @@ void writeFixtures(const std::filesystem::path& dir) {
         const auto second = write(graph, "exchange_b", "reg_b", 0, {enable, a, clk});
         simplify::importGraph(graph, 1);
         simplify::normalizeGraph(graph, 1);
-        simplify::annotateActivity(graph, 1);
+        guide::annotateActivity(graph, 1);
         auto schedule = partition::Schedule{};
         schedule.cones = partition::classifyCones(graph, 1);
         partition::coarsenGraph(graph, schedule, 1);

@@ -15,11 +15,6 @@ inline constexpr auto fixedPoint = static_cast<core::OperationKind>(0x10020);
 inline constexpr std::string_view sourceAttr = "f54.source";
 inline constexpr std::string_view valueSourcesMetadata = "f54.value-sources";
 inline constexpr std::string_view importMetadata = "f54.stage1-imported";
-inline constexpr std::string_view activityAttr = "f54.activity";
-inline constexpr std::string_view activityMetadata = "f54.activity-default";
-inline constexpr std::string_view valueActivitiesMetadata = "f54.value-activities";
-inline constexpr double defaultActivity = 1.0;
-inline constexpr double unitCost = 1.0;
 inline constexpr std::array<std::string_view, 5> assemblyRewriteNames{
     "concat-slice", "array-element", "mux-slice", "field-compare", "dead-assembly",
 };
@@ -86,11 +81,6 @@ bool importGraph(core::Graph& graph, std::size_t threads);
 bool normalizeGraph(core::Graph& graph, std::size_t threads);
 std::string verifyFixedPoint(const core::Graph& graph, core::OperationId operation);
 
-bool annotateActivity(core::Graph& graph, std::size_t threads);
-double activity(const core::Graph& graph, core::OperationId operation);
-double activity(const core::Graph& graph, core::ValueId value);
-void setActivity(core::Graph& graph, core::OperationId operation, double rate);
-void setActivity(core::Graph& graph, core::ValueId value, double rate);
 bool eliminateDeadCode(core::Graph& graph, std::size_t threads, bool requireDeadOperation = false);
 bool eliminateGraph(core::Graph& graph, std::size_t threads, bool requireDeadOperation);
 bool shareGraph(core::Graph& graph, std::size_t threads);
@@ -125,7 +115,6 @@ bool optimizeStateWrites(core::Graph& graph, std::size_t threads,
 bool optimizeStateDeclarations(core::Graph& graph, std::size_t threads,
                                const StateOptions& options, bool preserveRounds, StateStats& stats);
 std::unordered_set<core::ValueId, core::ValueIdHash> externalPortValues(const core::Graph& graph);
-double sumOperationActivity(const core::Graph& graph, std::size_t threads);
 std::vector<std::string> verifyGraph(const core::Graph& graph, std::size_t threads);
 void writeCheckpoint(const core::Design& design, std::vector<std::string> tops,
                      const std::filesystem::path& path);

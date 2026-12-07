@@ -1,5 +1,7 @@
 #include "transform/grhsim-simplify/simplify.hpp"
 
+#include "transform/grhsim-guide/static-activity.hpp"
+
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/builders.hpp"
@@ -117,7 +119,7 @@ std::vector<std::string> verifyGraph(const Graph& graph, std::size_t threads)
         issues.push_back("Stage one retains semantic bindings or boundaries");
     if (const auto problem = graph.validateUseLists(); !problem.empty())
         issues.push_back(problem);
-    const auto rate = graph.metadata(activityMetadata);
+    const auto rate = graph.metadata(guide::activityMetadata);
     if (!rate || !std::holds_alternative<double>(*rate) || !validRate(std::get<double>(*rate)))
         issues.push_back("Invalid or missing default activity rate");
     const auto declarationProblems = graph.validateDeclaredSymbols();
@@ -183,7 +185,7 @@ std::vector<std::string> verifyGraph(const Graph& graph, std::size_t threads)
     });
     const std::unordered_set<std::string> names(valueNames.begin(), valueNames.end());
     verifyRows(graph, valueSourcesMetadata, false, names, issues);
-    verifyRows(graph, valueActivitiesMetadata, true, names, issues);
+    verifyRows(graph, guide::valueActivitiesMetadata, true, names, issues);
 
     std::vector<std::string> operationIssues(operations.size());
     std::vector<std::vector<std::size_t>> predecessors(operations.size());
@@ -218,7 +220,7 @@ std::vector<std::string> verifyGraph(const Graph& graph, std::size_t threads)
                 auto type = grh::stateLogicalType(graph, operation);
                 grh::validateInitSpec(type, grh::explicitStateInitSpec(graph, operation));
             }
-            const auto activityRate = readAttribute<double>(graph, operation, activityAttr);
+            const auto activityRate = readAttribute<double>(graph, operation, guide::activityAttr);
             if (!activityRate || !validRate(*activityRate))
                 throw std::runtime_error("invalid or missing operation activity rate");
             if (const auto attribute = graph.opAttrRange(operation).find(sourceAttr)) {

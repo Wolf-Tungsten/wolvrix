@@ -264,7 +264,7 @@
 - **依据与判据**　令 `m` 为生产者成员数，`r` 为接受者数，`u_d` 为接受者 `d` 使用的不同生产者结果数，`w_d` 为新唤醒源估计，`B/F/W` 为发布、进入节点、唤醒的代价权重。用 P-30 的散列和按位或构造指纹。生产者按本节点外部操作数的值 ID 计源，接受者按本节点外部操作数的值 ID 和状态读的声明 ID 计源，并排除生产者结果。生产者输入指纹空时取 0，否则接受者四个 64 位通道中任一占用 `>56` 位时取 256，其余取 P-38 的 `sourceWeight`。初评若并非所有消费者均合格，逐个剔除 `B·u_d ≤ m + W·(dstSize_d+m)·w_d` 的接受者。总收益 `B·Σu_d`，总代价 `m·r + W·Σ[(dstSize_d+m)·w_d]`。有接受者且收益严格大于代价才给分，分为 `收益/max(1,代价)`，等分按生产者编号升序。按评分顺序跳过已参与的生产者，剔除已参与的接受者，再按整个方案重算收益、代价和预算。累计新增工作 `r·Σactivity(member)` 须在预算内。预算为 `epsilon` 乘以复制前全图运算的活动率之和，单运算成本为 1。活动率依次取运算属性 `f54.activity`、图元数据 `f54.activity-default` 或默认 1。
 - **开关与默认**　直接 pass 的 `-epsilon` 默认 0，须为有限数且在 `[0,1]` 内，0 时跳过变换。`-max-members=4`、`-boundary-cost=4` 均须正整数，`-fixed-cost=4`、`-wake-cost=1` 均可为 0。四个参数仅可在直接 duplicate 入口设置，外围同名分图代价只传给 partition。`-decisions-output` 默认空，指定路径时写接受决定和前后统计，`epsilon=0` 时 CSV 只有表头，前后统计相同。F54 Python 缺省省略 epsilon，独立阶段二 `--duplicate-decisions` 默认关。整机／ROB 的 Make 变量 `F54_DUPLICATE_EPSILON` 缺省未设，LogPerf 包装显式传 0。
 - **例子**　活动驱动输出开启，取 `equal` 模式、容量 64 和 8 位输入 `a,b,x`，其中 `x` 使两节点指纹不同。分区为 `P:[v=bitAnd(a,b)]`、`D:[t=bitXor(v,x), z=bitAnd(t,a), y=bitOr(z,b)]`。无事件的 `systemTask(one,cond,v){name="$display"}` 另读 `v`，`one` 为恒真 fire，`cond` 为一位调用条件，只有 `y` 接输出。`D` 已独立读 `a,b`，故 `u_D=1,w_D=0`，按默认代价权重得收益 4、代价 1。开启复制且剩余预算至少 1 时，D 克隆 `v'=bitAnd(a,b)` 并以 `v'` 代替 `t` 的首操作数，调用仍读原 `v`。
-- **代码位置**　`lib/transform/grhsim-partition/duplicate.cpp` 的 `cheapValue`、`cheapOperation`、`ownerOf`、`canReceive`、`estimate`、`absorb`、`census`、`duplicateGraph`，同目录 `partition.cpp` 的 `addSource`、`sourceWeight`、`buildBoundaries`，`passes.cpp` 的 `makePartitionPass`、`StagePass::run`，`include/transform/grhsim-partition/partition.hpp` 的 `DuplicateOptions`、`Schedule::capacityLimit`，`lib/transform/grhsim-simplify/activity-model.cpp` 的 `activity`、`graphActivity`、`sumOperationActivity`。
+- **代码位置**　`lib/transform/grhsim-partition/duplicate.cpp` 的 `cheapValue`、`cheapOperation`、`ownerOf`、`canReceive`、`estimate`、`absorb`、`census`、`duplicateGraph`，同目录 `partition.cpp` 的 `addSource`、`sourceWeight`、`buildBoundaries`，`passes.cpp` 的 `makePartitionPass`、`StagePass::run`，`include/transform/grhsim-partition/partition.hpp` 的 `DuplicateOptions`、`Schedule::capacityLimit`，`lib/transform/grhsim-guide/static-activity.cpp` 的 `guide::activity`、`graphActivity`、`guide::sumOperationActivity`。
 - **归属与状态**　分图，已实现。增加同一计算的独立副本，在保留发布和复制之间取舍。取舍依赖消费者分区、估计唤醒和活动率预算。
 
 ### P-71 撤去生产者超节点，移入原件和副本
@@ -304,7 +304,7 @@
 - **依据与判据**　按是否有 Compute 组合生产者、可搬移的纯/读状态生产者判定，无法跟随的直接操作数用 `assign`。无性能阈值。
 - **开关与默认**　由 P-72 或 P-73 触发。
 - **例子**　一次剥离收到节点 `W:[r=read(q), d=bitAnd(r,x), writeArrayMask(f,e,i,d,m,A,order=0)]`。`q` 为标量状态，`x` 为和 `r` 同宽的输入。写口的操作数依次是边沿火信号 `f`、一位使能 `e`、索引 `i`、数据 `d` 和同宽掩码 `m`。`A` 为状态属性，`e,i,m` 从端口直供。改为组合节点 `[r=read(q),d=bitAnd(r,x)]`，另建 `e'=assign(e)`、`i'=assign(i)`、`m'=assign(m)` 的三个组合节点，NBA 记录 `writeArrayMask(f,e',i',d,m',A,order=0)`。
-- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `firstDataOperand`、`peelWriters`、`orderGraph`、`DependencyGraph::update`，同目录 `partition.cpp` 的 `buildBoundaries`。
+- **代码位置**　`lib/transform/grhsim-partition/order.cpp` 的 `firstDataOperand`、`peelWriters`、`orderGraph`、`DependencyGraph::update`，同目录 `partition.cpp` 的 `buildBoundaries`，`lib/transform/grhsim-guide/static-activity.cpp` 的 `guide::activity`、`guide::setActivity`。
 - **归属与状态**　分图，已实现。由定序后的分区选择直接供值、移出节点或新增发布运算。新增的 `assign` 用来保证阶段可用性，不以画像收益为条件。
 
 ### P-75 建立数据、状态反依赖和外部效果边
@@ -623,7 +623,7 @@
 | 10. stats | 见「分图结构统计」 | 汇总边界、超节点、状态及可用的复制和解码统计 | 汇总完成，有路径参数时写 JSON |
 | 11. 阶段三分段 | P-92 | local 之后，shape 在开关启用、成员数严格超过门槛且走普通节点路径时选段界。skeleton 用保留的段界生成函数及调用 | 扫完节点成员和适用的守卫生产者。分段开关默认为 0 |
 
-调用次序见 `scripts/f54/partition.py` 的 `STEPS`、`run_partition` 和 `scripts/f54/emit.py` 的 `STEPS`、`run_emit`。代价合并可使用静态唤醒代理量或旧节点边际执行频率，F55 §8.4 的全局日程属于后续计划。
+调用次序见 `scripts/f54/partition.py` 的 `STEPS`、`run_partition` 和 `scripts/f54/emit.py` 的 `STEPS`、`run_emit`。完整驱动在上游运行 `grhsim-guide-static-activity` 写入 P-70、P-71 所用的活动率注记。进入分图前运行 `grhsim-guide-model`，发布空采样结果。代价合并可使用静态唤醒代理量或旧节点边际执行频率，F55 §8.4 的全局日程属于后续计划。
 
 ## 未归类与待确认
 

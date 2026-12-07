@@ -12,6 +12,7 @@
 #include "transform/hier_flatten.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/grhsim-guide/model.hpp"
+#include "transform/grhsim-guide/static-activity.hpp"
 #include "transform/grhsim-partition/partition.hpp"
 #include "transform/grhsim-emit/emit.hpp"
 #include "transform/grhsim/grh-to-grhsim.hpp"
@@ -77,7 +78,7 @@ namespace wolvrix::lib::transform
             "grhsim-simplify-project-two-state",
             "grhsim-simplify-import",
             "grhsim-simplify-normalize",
-            "grhsim-simplify-activity",
+            "grhsim-guide-static-activity",
             "grhsim-simplify-eliminate",
             "grhsim-simplify-share",
             "grhsim-simplify-cheapen",
@@ -132,6 +133,8 @@ namespace wolvrix::lib::transform
             return simplify::makeSimplifyPass(normalized, args, error);
         if (normalized == "grhsim-guide-model")
             return guide::makeGuideModelPass(args, error);
+        if (normalized == "grhsim-guide-static-activity")
+            return guide::makeGuideStaticActivityPass(args, error);
         if (normalized.starts_with("grhsim-partition-"))
             return partition::makePartitionPass(normalized, args, error);
         if (normalized.starts_with("grhsim-emit-"))

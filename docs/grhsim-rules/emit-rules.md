@@ -1544,7 +1544,7 @@
   - Local 和 Shape 均须在会话中运行。计划绑定 Design 实例、GraphId 和设计 revision。新取得匹配且已验证的阶段二缓存时重建计划，即使当前已有阶段三计划。只有无可用缓存且无有效计划时才从图元数据读调度。Local 或 Shape 重跑时先使旧形态、骨架和验证标记失效。
   - Verify 须有当前 Shape，开始时清已验证标记及旧骨架。有 LocalPlan 才重验局部计划。任一校验失败直接返回。检查点路径非空时，若缺阶段二检查点元数据先写调度，随后写检查点，成功后同步 revision。
   - Model、Skeleton 和 emit 须有已验证计划。Skeleton 取走 Shape 后按正数上限及一致的动态计数、有效活动字寄存器和有效性能计数选项建骨架。emit 须已有该骨架且动态计数一致。
-  - F54 驱动可从阶段二检查点重放。Verify 后的来源覆盖检查仅在来源追踪启用时运行。香山检查点复制和往返核对由各自入口选项控制。
+  - F54 完整驱动在上游的规范化之后、化简迭代之前运行 `grhsim-guide-static-activity`。`--from-stage2` 从已有阶段二检查点重放发射。Verify 后的来源覆盖检查仅在来源追踪启用时运行。香山检查点复制和往返核对由各自入口选项控制。
 - **是否固定与归属**　按固定的输入、失效和验收协议消费现有结构，归发射。
 - **开关与默认**　pass 的 `-top` 缺省时依序尝试单图 kernel、唯一设计顶层、唯一工作图，否则报错。`-threads=1`，`-checkpoint` 缺省为空。F54 驱动默认 4 线程并写 `stage3.json`，`--from-stage2`、`--no-checkpoints` 缺省关。Make 默认 `F54_THREADS=4`、`F54_STAGE3_FROM_STAGE2=0`、`F54_STAGE3_CHECKPOINTS=1`。香山入口默认写检查点，staged 往返校验默认关，专用香山与 ROB 生成目标显式关闭检查点。
 - **例子**　`-top=Rob`、当前 revision 的 Shape 已构建，Verify 全部通过且提供 `-checkpoint=stage3.json`，导出的 `stage3.json` 含阶段二调度。当前会话没有适用计划时 Verify 报 `Run grhsim-emit-shape on the current checkpoint in this session first`。香山启用往返时另在新会话重放 Local、Shape、Verify，逐字节比较新旧检查点。F54 驱动在来源追踪开且 Verify 报告有来源缺失时停止发射。

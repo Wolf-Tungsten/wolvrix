@@ -3,6 +3,7 @@
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/ops.hpp"
+#include "transform/grhsim-guide/static-activity.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <algorithm>
@@ -215,7 +216,7 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
     }
 
     const long double budget = static_cast<long double>(options.epsilon) *
-                               simplify::sumOperationActivity(graph, threads);
+                               guide::sumOperationActivity(graph, threads);
     auto& metrics = *schedule.duplicateMetrics;
     const auto capacity = schedule.capacityLimit();
     const auto operations = graph.operations();
@@ -251,7 +252,7 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
         WakeSources incoming{};
         std::vector<std::pair<NodeId, uint32_t>> users;
         for (const auto member : source.members) {
-            candidate.cost += simplify::activity(graph, member) * simplify::unitCost;
+            candidate.cost += guide::activity(graph, member) * guide::unitCost;
             for (const auto value : graph.opOperands(member))
                 if (ownerOf(graph, owners, value) != producer)
                     addSource(incoming, value.index, false);

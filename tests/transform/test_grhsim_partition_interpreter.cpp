@@ -1,4 +1,5 @@
 #include "core/load.hpp"
+#include "transform/grhsim-guide/static-activity.hpp"
 
 #include "grhsim_partition_interpreter.hpp"
 
@@ -14,6 +15,7 @@ using grhsim_test::Observation;
 using grhsim_test::Oracle;
 using grhsim_test::ScheduleInterpreter;
 namespace grh = wolvrix::lib::dialect::grh;
+namespace guide = wolvrix::lib::transform::guide;
 namespace staged = wolvrix::lib::transform::partition;
 namespace simplify = wolvrix::lib::transform::simplify;
 using Inputs = std::map<std::string, uint64_t>;
@@ -75,7 +77,7 @@ OperationId write(Graph& graph, std::string_view name, std::string_view target, 
 void stageOne(Graph& graph) {
     simplify::importGraph(graph, 1);
     simplify::normalizeGraph(graph, 1);
-    simplify::annotateActivity(graph, 1);
+    guide::annotateActivity(graph, 1);
     simplify::eliminateDeadCode(graph, 1);
     const auto diagnostics = simplify::verifyGraph(graph, 1);
     require(diagnostics.empty(), diagnostics.empty() ? "" : diagnostics.front());

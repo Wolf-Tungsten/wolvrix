@@ -104,7 +104,7 @@
 
   | 控制 | 入口与默认 |
   | --- | --- |
-  | 容量 | `-capacity=N` 取 `1…INT64_MAX`，`partition.py`、`emit.py`、`reference.py --capacity`、`GRHSIM_EVENT_PARTITION_CAPACITY` 缺省均为 192，直接调用 pass 的默认容量为 64。整机 staged 入口的 `--max-supernode-nodes` 省略时用 192，显式值为 `1…2147483647`。根 Make 的 `xs_firrtl_grhsim` staged 路径优先用 `GRHSIM_EVENT_PARTITION_CAPACITY`，空时用 `XS_GRHSIM_MAX_SUPERNODE_NODES`（默认 35）。检查点容量 0 在 `Schedule::capacityLimit()` 解释为 `size_t` 上限。 |
+  | 容量 | `-capacity=N` 取 `1…INT64_MAX`，`partition.py`、`emit.py`、`reference.py --capacity`、`GRHSIM_EVENT_PARTITION_CAPACITY` 缺省均为 3,072，直接调用 pass 的默认容量为 64。整机 staged 入口的 `--max-supernode-nodes` 省略时用 3,072，显式值为 `1…2147483647`。根 Make 的 `xs_firrtl_grhsim` staged 路径优先用 `GRHSIM_EVENT_PARTITION_CAPACITY`，空时用 `XS_GRHSIM_MAX_SUPERNODE_NODES`（默认 35）。检查点容量 0 在 `Schedule::capacityLimit()` 解释为 `size_t` 上限。 |
   | 同源容量豁免 | `-unbounded-same-source`、`--unbounded-same-source`、整机 `--event-staged-unbounded-same-source` 默认关。`GRHSIM_PARTITION_UNBOUNDED_SAME_SOURCE` 默认 `0`，取 `1` 转发。只放宽初始同源合并。 |
   | 精确唤醒源 | `-exact-wake-sources`、`--exact-wake-sources`、整机 `--event-staged-exact-wake-sources` 默认关。`GRHSIM_PARTITION_EXACT_WAKE_SOURCES` 默认 `0`，取 `1` 开启。 |
   | 同源数据相邻 | `-same-source-adjacent` 默认关，GRHSIM 驱动读取 `GRHSIM_PARTITION_SAME_SOURCE_ADJACENT`（默认 `0`，取 `1` 开启）。只在精确唤醒源模式下为初始同源合并增加直接数据依赖条件。 |

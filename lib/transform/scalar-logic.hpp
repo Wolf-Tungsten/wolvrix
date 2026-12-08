@@ -11,11 +11,10 @@
 
 namespace wolvrix::lib::transform::detail {
 
-inline std::optional<slang::SVInt> scalarLogicLiteral(const core::Graph& graph, core::ValueId value,
-                                                      int32_t maxWidth)
+inline std::optional<slang::SVInt> logicLiteral(const core::Graph& graph, core::ValueId value,
+                                                int32_t maxWidth)
 {
-    if (graph.valueType(value) != core::ValueType::Logic || !graph.valueShape(value).empty() ||
-        graph.valueWidth(value) > maxWidth) return {};
+    if (graph.valueType(value) != core::ValueType::Logic || graph.valueWidth(value) > maxWidth) return {};
     const auto producer = graph.valueDef(value);
     if (!producer || graph.opKind(producer) != dialect::grh::op::constant) return {};
     const auto attribute = graph.opAttrRange(producer).find("constValue");
@@ -35,6 +34,13 @@ inline std::optional<slang::SVInt> scalarLogicLiteral(const core::Graph& graph, 
     bits = bits.resize(graph.valueWidth(value));
     if (graph.valueDomain(value) == core::LogicDomain::TwoState) bits.flattenUnknowns();
     return bits;
+}
+
+inline std::optional<slang::SVInt> scalarLogicLiteral(const core::Graph& graph, core::ValueId value,
+                                                      int32_t maxWidth)
+{
+    if (!graph.valueShape(value).empty()) return {};
+    return logicLiteral(graph, value, maxWidth);
 }
 
 inline uint64_t indexMask(int64_t width)

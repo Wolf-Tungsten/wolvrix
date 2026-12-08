@@ -131,6 +131,7 @@ target_link_libraries(wolvrix-grh-core PUBLIC slang::slang)
 add_library(wolvrix::grh-core ALIAS wolvrix-grh-core)
 
 set(WOLVRIX_LIB_SOURCES
+    lib/core/sample_replay.cpp
     lib/dialect/grh/builders.cpp
     lib/dialect/grh/ops.cpp
     lib/dialect/grhsim/ops.cpp
@@ -1128,6 +1129,9 @@ add_executable(inspect-firrtl app/inspect_firrtl.cpp)
 target_link_libraries(inspect-firrtl PRIVATE wolvrix-lib)
 add_executable(inspect-firrtl-nodes app/inspect_firrtl_nodes.cpp)
 target_link_libraries(inspect-firrtl-nodes PRIVATE wolvrix-lib)
+
+add_executable(grhsim-sample-replay app/grhsim_sample_replay.cpp)
+target_link_libraries(grhsim-sample-replay PRIVATE wolvrix-lib)
 
 # The frozen multi-gigabyte input is optional, outside the default CTest suite.
 add_executable(firrtl-target tests/ingest/test_firrtl_target.cpp)

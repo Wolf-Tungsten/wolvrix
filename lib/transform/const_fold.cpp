@@ -1,6 +1,8 @@
 #include "transform/const_fold.hpp"
+#include "transform/replay_eval.hpp"
 #include "core/detail/rewrite_provenance.hpp"
 #include "dialect/grh/builders.hpp"
+#include "dialect/grh/comb_array_update.hpp"
 #include "dialect/grh/ops.hpp"
 #include "input_validation.hpp"
 #include "dirty_worklist.hpp"
@@ -11,6 +13,7 @@
 
 #include "topo_guard.hpp"
 #include "logic_eval.hpp"
+#include "scalar-logic.hpp"
 
 #include "slang/numeric/SVInt.h"
 
@@ -154,52 +157,12 @@ namespace wolvrix::lib::transform
             return std::nullopt;
         }
 
-        std::optional<bool> getBoolAttr(const wolvrix::lib::core::Graph &graph, const wolvrix::lib::core::Operation &op, std::string_view key)
+        template<class T>
+        std::optional<core::AttrValueView::Borrowed<T>> getAttr(const core::Graph &graph, core::OperationId op,
+                                                              std::string_view key)
         {
-            (void)graph;
-            auto attr = op.attr(key);
-            if (!attr)
-            {
-                return std::nullopt;
-            }
-            if (const auto *value = std::get_if<bool>(&*attr))
-            {
-                return *value;
-            }
-            return std::nullopt;
-        }
-
-        std::optional<int64_t> getIntAttr(const wolvrix::lib::core::Graph &graph, const wolvrix::lib::core::Operation &op, std::string_view key)
-        {
-            (void)graph;
-            auto attr = op.attr(key);
-            if (!attr)
-            {
-                return std::nullopt;
-            }
-            if (const auto *value = std::get_if<int64_t>(&*attr))
-            {
-                return *value;
-            }
-            return std::nullopt;
-        }
-
-        // Lean overload: reads the attribute span directly (no Operation
-        // materialization) for hot screening loops.
-        std::optional<int64_t> getIntAttr(const wolvrix::lib::core::Graph &graph, wolvrix::lib::core::OperationId op, std::string_view key)
-        {
-            for (const auto &kv : graph.opAttrRange(op))
-            {
-                if (kv.key() == key)
-                {
-                    if (const auto value = kv.value().get<int64_t>())
-                    {
-                        return *value;
-                    }
-                    return std::nullopt;
-                }
-            }
-            return std::nullopt;
+            const auto attr = graph.opAttrRange(op).find(key);
+            return attr ? attr->value().get<T>() : std::nullopt;
         }
 
         bool isValuePortBound(const wolvrix::lib::core::Graph &graph, wolvrix::lib::core::ValueId value)
@@ -308,19 +271,21 @@ namespace wolvrix::lib::transform
             }
         }
 
-        slang::SVInt normalizeToValue(const wolvrix::lib::core::Value &value, const slang::SVInt &raw)
+        slang::SVInt normalizeToValue(slang::SVInt adjusted, int32_t width, bool isSigned)
         {
-            slang::SVInt adjusted = raw;
-            adjusted.setSigned(value.isSigned());
-            adjusted = adjusted.resize(static_cast<slang::bitwidth_t>(value.width()));
-            adjusted.setSigned(value.isSigned());
+            adjusted.setSigned(isSigned);
+            if (adjusted.getBitWidth() != static_cast<slang::bitwidth_t>(width))
+                adjusted = adjusted.resize(static_cast<slang::bitwidth_t>(width));
             return adjusted;
         }
 
-        std::optional<slang::SVInt> foldBinary(const wolvrix::lib::core::Operation &op, wolvrix::lib::core::OperationKind kind, const std::vector<slang::SVInt> &operands)
+        slang::SVInt normalizeToValue(const core::Value &value, const slang::SVInt &raw)
         {
-            const slang::SVInt &lhs = operands[0];
-            const slang::SVInt &rhs = operands[1];
+            return normalizeToValue(raw, value.width(), value.isSigned());
+        }
+
+        std::optional<slang::SVInt> foldBinary(core::OperationKind kind, const slang::SVInt &lhs, const slang::SVInt &rhs)
+        {
             switch (kind)
             {
             case ::wolvrix::lib::dialect::grh::op::add:
@@ -372,12 +337,11 @@ namespace wolvrix::lib::transform
             case ::wolvrix::lib::dialect::grh::op::aShr:
                 return lhs.ashr(rhs);
             default:
-                (void)op;
                 return std::nullopt;
             }
         }
 
-        std::optional<slang::SVInt> foldUnary(const wolvrix::lib::core::Operation &op, wolvrix::lib::core::OperationKind kind, const slang::SVInt &operand)
+        std::optional<slang::SVInt> foldUnary(core::OperationKind kind, const slang::SVInt &operand)
         {
             switch (kind)
             {
@@ -398,55 +362,37 @@ namespace wolvrix::lib::transform
             case ::wolvrix::lib::dialect::grh::op::reduceXnor:
                 return slang::SVInt(!operand.reductionXor());
             default:
-                (void)op;
                 return std::nullopt;
             }
         }
 
-        std::optional<std::vector<slang::SVInt>> foldOperation(const wolvrix::lib::core::Graph &graph, const wolvrix::lib::core::Operation &op, const ConstantStore &store, const FoldOptions options, const std::function<void(std::string)> &onError, const std::function<void(std::string)> &onWarning,
-                                                             std::optional<wolvrix::lib::core::OperationKind> kindOverride = {})
+        std::optional<slang::SVInt> foldLogicOperands(const core::Graph &graph, core::OperationId op,
+                                                      core::OperationKind kind, std::span<const slang::SVInt> operands,
+                                                      const std::function<void(std::string)> &onError,
+                                                      bool stagedTwoState = false)
         {
-            if (op.results().empty())
-            {
-                return std::nullopt;
-            }
-
-            std::vector<slang::SVInt> operands;
-            operands.reserve(op.operands().size());
-            bool hasUnknown = false;
-            for (std::size_t i = 0; i < op.operands().size(); ++i)
-            {
-                const auto valId = op.operands()[i];
-                if (!valId.valid())
-                {
-                    onError("Operand missing during constant propagation");
-                    return std::nullopt;
-                }
-                auto it = store.find(valId);
-                if (it == store.end())
-                {
-                    return std::nullopt;
-                }
-                hasUnknown = hasUnknown || it->second.hasUnknown;
-                operands.push_back(it->second.value);
-            }
-
-            if (options.xFold == ConstantFoldOptions::XFoldMode::Strict && hasUnknown)
-            {
-                return std::nullopt;
-            }
-
+            const auto sliceBits = [&](const slang::SVInt &source, uint64_t low, slang::bitwidth_t width) {
+                if (!stagedTwoState)
+                    return source.lshr(static_cast<slang::bitwidth_t>(low)).trunc(width);
+                // The staged simulator zero-pads out-of-range bits. Copy only
+                // the requested in-bounds bits from a potentially wide source.
+                if (low >= source.getBitWidth()) return slang::SVInt(width, 0, false);
+                const auto available = std::min<uint64_t>(width, source.getBitWidth() - low);
+                auto result = source.slice(static_cast<int32_t>(low + available - 1), static_cast<int32_t>(low));
+                result.setSigned(false);
+                if (available != width) result = result.zext(width);
+                return result;
+            };
             std::optional<slang::SVInt> folded;
-            const auto kind = kindOverride.value_or(op.kind());
             switch (kind)
             {
             case ::wolvrix::lib::dialect::grh::op::systemFunction: {
-                auto name = getStringAttr(graph, op, "name");
+                const auto name = getAttr<std::string>(graph, op, "name");
                 if (!name || name->empty())
                 {
                     return std::nullopt;
                 }
-                if (auto sideEffect = getBoolAttr(graph, op, "hasSideEffects"); sideEffect && *sideEffect)
+                if (auto sideEffect = getAttr<bool>(graph, op, "hasSideEffects"); sideEffect && *sideEffect)
                 {
                     return std::nullopt;
                 }
@@ -490,7 +436,7 @@ namespace wolvrix::lib::transform
             case ::wolvrix::lib::dialect::grh::op::shl:
             case ::wolvrix::lib::dialect::grh::op::lShr:
             case ::wolvrix::lib::dialect::grh::op::aShr:
-                folded = foldBinary(op, kind, operands);
+                folded = foldBinary(kind, operands[0], operands[1]);
                 break;
             case ::wolvrix::lib::dialect::grh::op::bitNot:
             case ::wolvrix::lib::dialect::grh::op::logicNot:
@@ -500,7 +446,7 @@ namespace wolvrix::lib::transform
             case ::wolvrix::lib::dialect::grh::op::reduceNor:
             case ::wolvrix::lib::dialect::grh::op::reduceNand:
             case ::wolvrix::lib::dialect::grh::op::reduceXnor:
-                folded = foldUnary(op, kind, operands[0]);
+                folded = foldUnary(kind, operands[0]);
                 break;
             case ::wolvrix::lib::dialect::grh::op::assign:
                 // grh.assign is a bit-identical retype: folding keeps the bits
@@ -518,7 +464,7 @@ namespace wolvrix::lib::transform
             }
             case ::wolvrix::lib::dialect::grh::op::replicate:
             {
-                auto repOpt = getIntAttr(graph, op, "rep");
+                auto repOpt = getAttr<int64_t>(graph, op, "rep");
                 if (!repOpt)
                 {
                     onError("grh.replicate missing required 'rep' attribute");
@@ -538,8 +484,8 @@ namespace wolvrix::lib::transform
                 break;
             case ::wolvrix::lib::dialect::grh::op::sliceStatic:
             {
-                auto startOpt = getIntAttr(graph, op, "sliceStart");
-                auto endOpt = getIntAttr(graph, op, "sliceEnd");
+                auto startOpt = getAttr<int64_t>(graph, op, "sliceStart");
+                auto endOpt = getAttr<int64_t>(graph, op, "sliceEnd");
                 if (!startOpt || !endOpt)
                 {
                     onError("grh.sliceStatic missing sliceStart/sliceEnd attributes");
@@ -547,18 +493,27 @@ namespace wolvrix::lib::transform
                 }
                 int64_t start = *startOpt;
                 int64_t end = *endOpt;
-                if (start < 0 || end < start)
+                if (end < start || (start < 0 && !stagedTwoState))
                 {
                     onError("grh.sliceStatic has invalid slice range");
                     return std::nullopt;
                 }
                 uint64_t width = static_cast<uint64_t>(end - start + 1);
-                folded = operands[0].lshr(static_cast<slang::bitwidth_t>(start)).trunc(static_cast<slang::bitwidth_t>(width));
+                if (start < 0) {
+                    const auto padding = uint64_t{0} - static_cast<uint64_t>(start);
+                    folded = slang::SVInt(static_cast<slang::bitwidth_t>(width), 0, false);
+                    if (padding < width) {
+                        auto bits = sliceBits(operands[0], 0, static_cast<slang::bitwidth_t>(width - padding));
+                        folded = bits.zext(static_cast<slang::bitwidth_t>(width)).shl(static_cast<slang::bitwidth_t>(padding));
+                    }
+                } else {
+                    folded = sliceBits(operands[0], static_cast<uint64_t>(start), static_cast<slang::bitwidth_t>(width));
+                }
                 break;
             }
             case ::wolvrix::lib::dialect::grh::op::sliceDynamic:
             {
-                auto widthOpt = getIntAttr(graph, op, "sliceWidth");
+                auto widthOpt = getAttr<int64_t>(graph, op, "sliceWidth");
                 if (!widthOpt)
                 {
                     onError("Slice operation missing sliceWidth attribute");
@@ -572,15 +527,26 @@ namespace wolvrix::lib::transform
                 uint64_t width = static_cast<uint64_t>(*widthOpt);
                 const slang::SVInt &input = operands[0];
                 const slang::SVInt &offset = operands[1];
-                slang::SVInt shifted = input.lshr(offset);
-                folded = shifted.trunc(static_cast<slang::bitwidth_t>(width));
+                if (stagedTwoState) {
+                    std::optional<uint64_t> index;
+                    if (!offset.isSigned()) {
+                        index = offset.as<uint64_t>();
+                    } else {
+                        auto unsignedOffset = offset;
+                        unsignedOffset.setSigned(false);
+                        index = unsignedOffset.as<uint64_t>();
+                    }
+                    folded = sliceBits(input, index.value_or(UINT64_MAX), static_cast<slang::bitwidth_t>(width));
+                } else {
+                    folded = input.lshr(offset).trunc(static_cast<slang::bitwidth_t>(width));
+                }
                 break;
             }
             case ::wolvrix::lib::dialect::grh::op::sliceArray:
             {
                 // stage-02: no sliceWidth attr; geometry comes from the base
                 // value's shape. All operands are constants here.
-                const auto baseId = op.operands().front();
+                const auto baseId = graph.opOperands(op).front();
                 const std::span<const int64_t> shape = graph.valueShape(baseId);
                 if (shape.empty())
                 {
@@ -613,9 +579,20 @@ namespace wolvrix::lib::transform
                     return std::nullopt;
                 }
                 int64_t linearIndex = 0;
+                bool outOfBounds = false;
                 for (std::size_t i = 0; i < indexCount; ++i)
                 {
-                    auto idx = operands[i + 1].as<uint64_t>();
+                    const auto &index = operands[i + 1];
+                    auto idx = index.as<uint64_t>();
+                    if (stagedTwoState && index.isSigned()) {
+                        auto unsignedIndex = index;
+                        unsignedIndex.setSigned(false);
+                        idx = unsignedIndex.as<uint64_t>();
+                    }
+                    if (stagedTwoState && (!idx || *idx >= static_cast<uint64_t>(shape[i]))) {
+                        outOfBounds = true;
+                        break;
+                    }
                     if (!idx)
                     {
                         return std::nullopt;
@@ -627,7 +604,7 @@ namespace wolvrix::lib::transform
                 {
                     subVolume *= shape[i];
                 }
-                const int64_t resultWidth = graph.valueWidth(op.results().front());
+                const int64_t resultWidth = graph.valueWidth(graph.opResults(op).front());
                 if (subVolume != resultWidth)
                 {
                     std::string shapeText;
@@ -649,14 +626,45 @@ namespace wolvrix::lib::transform
                               })());
                     return std::nullopt;
                 }
-                folded = operands[0]
-                             .lshr(static_cast<slang::bitwidth_t>(linearIndex * subVolume))
-                             .trunc(static_cast<slang::bitwidth_t>(resultWidth));
+                folded = sliceBits(operands[0], outOfBounds ? UINT64_MAX : static_cast<uint64_t>(linearIndex * subVolume),
+                                   static_cast<slang::bitwidth_t>(resultWidth));
                 break;
             }
             default:
                 return std::nullopt;
             }
+
+            return folded;
+        }
+
+        std::optional<std::vector<slang::SVInt>> foldOperation(const core::Graph &graph, const core::Operation &op,
+                                                             const ConstantStore &store, const FoldOptions options,
+                                                             const std::function<void(std::string)> &onError,
+                                                             const std::function<void(std::string)> &onWarning)
+        {
+            if (op.results().empty())
+                return std::nullopt;
+
+            std::vector<slang::SVInt> operands;
+            operands.reserve(op.operands().size());
+            bool hasUnknown = false;
+            for (const auto operand : op.operands())
+            {
+                if (!operand.valid())
+                {
+                    onError("Operand missing during constant propagation");
+                    return std::nullopt;
+                }
+                const auto found = store.find(operand);
+                if (found == store.end())
+                    return std::nullopt;
+                hasUnknown = hasUnknown || found->second.hasUnknown;
+                operands.push_back(found->second.value);
+            }
+            if (options.xFold == ConstantFoldOptions::XFoldMode::Strict && hasUnknown)
+                return std::nullopt;
+
+            const auto folded = foldLogicOperands(graph, op.id(), op.kind(), operands, onError);
 
             if (!folded)
             {
@@ -975,18 +983,106 @@ namespace wolvrix::lib::transform
         if (!isFoldable(kind) || graph.opOperands(operation).size() != operands.size() ||
             graph.opResults(operation).size() != 1 ||
             graph.valueType(graph.opResults(operation)[0]) != core::ValueType::Logic) return {};
-        ConstantStore store;
-        const auto args = graph.opOperands(operation);
-        for (std::size_t i = 0; i < args.size(); ++i)
-        {
-            if (graph.valueType(args[i]) != core::ValueType::Logic) return {};
-            store.emplace(args[i], ConstantValue{operands[i], operands[i].hasUnknown()});
-        }
+        for (const auto arg : graph.opOperands(operation))
+            if (graph.valueType(arg) != core::ValueType::Logic) return {};
         const auto ignore = [](std::string) {};
-        const auto result = foldOperation(graph, graph.getOperation(operation), store,
-            {ConstantFoldOptions::XFoldMode::Propagate, ConstantFoldOptions::Semantics::FourState},
-            ignore, ignore, kind);
-        return result ? std::optional(result->front()) : std::nullopt;
+        auto result = foldLogicOperands(graph, operation, kind, operands, ignore);
+        if (!result) return std::nullopt;
+        const auto id = graph.opResults(operation).front();
+        return normalizeToValue(std::move(*result), graph.valueWidth(id), graph.valueSigned(id));
+    }
+
+    std::optional<slang::SVInt> detail::evaluateReplayLogicOperation(
+        const core::Graph& graph, core::OperationId operation, std::span<const slang::SVInt> operands,
+        core::OperationKind kind)
+    {
+        namespace grh = dialect::grh::op;
+        if ((!isFoldable(kind) && kind != grh::combArrayUpdate && kind != grh::constant) ||
+            graph.opOperands(operation).size() != operands.size() || graph.opResults(operation).size() != 1)
+            return std::nullopt;
+        const auto destination = graph.opResults(operation).front();
+        const auto arguments = graph.opOperands(operation);
+        if (graph.valueType(destination) != core::ValueType::Logic ||
+            std::ranges::any_of(arguments, [&](core::ValueId id) { return graph.valueType(id) != core::ValueType::Logic; }))
+            return std::nullopt;
+        if (kind == grh::constant)
+            return logicLiteral(graph, destination, slang::SVInt::MAX_BITS);
+        if (kind == grh::combArrayUpdate)
+            return dialect::grh::evaluateCombArrayUpdate(graph, operation, operands);
+
+        const auto width = graph.valueWidth(destination);
+        const bool isSigned = graph.valueSigned(destination);
+        const auto ignore = [](std::string) {};
+        if (graph.valueDomain(destination) == core::LogicDomain::FourState)
+            return evaluateLogicOperation(graph, operation, operands, kind);
+
+        const auto convertOperand = [&](std::size_t index, slang::bitwidth_t operandWidth, bool signedOperand) {
+            slang::SVInt bits = operands[index];
+            bits.setSigned(signedOperand);
+            if (bits.getBitWidth() != operandWidth)
+                bits = bits.resize(operandWidth);
+            return bits;
+        };
+        std::optional<slang::SVInt> result;
+        switch (kind) {
+            case grh::add: case grh::sub: case grh::mul: case grh::div: case grh::mod:
+            case grh::bitAnd: case grh::bitOr: case grh::bitXor: case grh::bitXnor:
+            case grh::eq: case grh::ne: case grh::caseEq: case grh::caseNe:
+            case grh::wildcardEq: case grh::wildcardNe: case grh::lt: case grh::le:
+            case grh::gt: case grh::ge: {
+                const bool sign = operands[0].isSigned() && operands[1].isSigned();
+                const auto operandWidth = std::max(operands[0].getBitWidth(), operands[1].getBitWidth());
+                auto evaluationWidth = operandWidth;
+                if (kind == grh::add || kind == grh::sub || kind == grh::mul || kind == grh::div || kind == grh::mod ||
+                    kind == grh::bitAnd || kind == grh::bitOr || kind == grh::bitXor || kind == grh::bitXnor)
+                    evaluationWidth = std::max(evaluationWidth, static_cast<slang::bitwidth_t>(width));
+                if (sign && (kind == grh::div || kind == grh::mod)) {
+                    if (evaluationWidth >= slang::SVInt::MAX_BITS) return std::nullopt;
+                    ++evaluationWidth;
+                }
+                if (operands[0].getBitWidth() == evaluationWidth && operands[1].getBitWidth() == evaluationWidth) {
+                    result = foldLogicOperands(graph, operation, kind, operands, ignore);
+                } else {
+                    const slang::SVInt converted[] = {convertOperand(0, evaluationWidth, sign),
+                                                       convertOperand(1, evaluationWidth, sign)};
+                    result = foldLogicOperands(graph, operation, kind, converted, ignore);
+                }
+                break;
+            }
+            case grh::shl: case grh::lShr: case grh::aShr: {
+                const auto sourceWidth = operands[0].getBitWidth();
+                const auto evaluationWidth = kind == grh::shl
+                    ? std::max(sourceWidth, static_cast<slang::bitwidth_t>(width)) : sourceWidth;
+                const bool arithmetic = kind == grh::aShr && operands[0].isSigned();
+                auto amount = operands[1];
+                amount.setSigned(false);
+                const auto index = amount.as<uint64_t>();
+                if (!index || *index >= evaluationWidth) {
+                    const bool negative = arithmetic && static_cast<bool>(operands[0][sourceWidth - 1]);
+                    result = slang::SVInt(static_cast<slang::bitwidth_t>(width), 0, false);
+                    if (negative) result = ~*result;
+                } else {
+                    const slang::SVInt converted[] = {convertOperand(0, evaluationWidth, arithmetic), std::move(amount)};
+                    result = foldLogicOperands(graph, operation, kind, converted, ignore);
+                }
+                break;
+            }
+            case grh::mux: {
+                const auto condition = static_cast<slang::logic_t>(operands.front());
+                result = convertOperand(static_cast<bool>(condition) ? 1 : 2, static_cast<slang::bitwidth_t>(width), false);
+                break;
+            }
+            case grh::bitNot: {
+                result = foldUnary(kind, convertOperand(0, static_cast<slang::bitwidth_t>(width), false));
+                break;
+            }
+            default:
+                result = foldLogicOperands(graph, operation, kind, operands, ignore, true);
+                break;
+        }
+        if (!result) return std::nullopt;
+        result->flattenUnknowns();
+        return normalizeToValue(std::move(*result), width, isSigned);
     }
 
     ConstantFoldPass::ConstantFoldPass()
@@ -1256,8 +1352,8 @@ namespace wolvrix::lib::transform
             {
                 continue;
             }
-            auto sliceStart = getIntAttr(ctx.graph, opId, "sliceStart");
-            auto sliceEnd = getIntAttr(ctx.graph, opId, "sliceEnd");
+            auto sliceStart = getAttr<int64_t>(ctx.graph, opId, "sliceStart");
+            auto sliceEnd = getAttr<int64_t>(ctx.graph, opId, "sliceEnd");
             if (!sliceStart || !sliceEnd)
             {
                 continue;

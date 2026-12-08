@@ -198,7 +198,7 @@ public:
                 throw std::invalid_argument("Stage two requires a session for -in-memory");
             const auto key = scheduleSessionKey(graph);
             const guide::Model emptyModel;
-            const auto* sessionModel = getSessionValue<guide::Model>(guide::modelSessionKey(graph));
+            auto* sessionModel = getSessionValue<guide::Model>(guide::modelSessionKey(graph));
             const auto& guideModel = sessionModel ? *sessionModel : emptyModel;
             if (options_.step == Step::Cones) {
                 Schedule schedule;
@@ -247,10 +247,10 @@ public:
                             throw std::runtime_error("Cannot read stage-two partition profile " +
                                                      options_.partitionProfile.string());
                     }
-                    if (options_.splitSharedBudget && (profile.is_open() || guideModel.sampleCount()))
-                        throw std::invalid_argument("Stage-two shared value splitting requires an unsampled partition without a profile");
+                    if (options_.splitSharedBudget && profile.is_open())
+                        throw std::invalid_argument("Stage-two shared value splitting requires a partition without a partition-frequency profile");
                     if (options_.splitSharedBudget || options_.splitSharedCensus) {
-                        const auto split = splitSharedValues(graph, schedule, options_.splitSharedBudget);
+                        const auto split = splitSharedValues(graph, schedule, options_.splitSharedBudget, sessionModel);
                         const auto& cones = split.coneSizes;
                         const auto& safe = split.effectSafeConeSizes;
                         info(graph, "partition split shared census: exact_two=" +

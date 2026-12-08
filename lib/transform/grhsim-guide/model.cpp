@@ -1,7 +1,12 @@
 #include "transform/grhsim-guide/model.hpp"
 
+#include "../scalar-logic.hpp"
 #include "core/detail/serialization_ids.hpp"
+#include "dialect/grh/comb_array_update.hpp"
+#include "dialect/grh/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-guide/size.hpp"
+#include "transform/grhsim-partition/partition.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +17,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -49,6 +55,18 @@ std::uint64_t readLittle(std::istream& source, const std::filesystem::path& path
 }
 
 struct SignatureRows {
+    static SignatureRows singleWords(std::vector<std::uint64_t> records)
+    {
+        SignatureRows rows;
+        rows.samples = 64;
+        rows.wordsPerRow = 1;
+        rows.offsets.resize(records.size());
+        for (std::size_t i = 0; i < records.size(); ++i)
+            rows.offsets[i] = i;
+        rows.words = std::move(records);
+        return rows;
+    }
+
     static SignatureRows load(const std::filesystem::path& path, std::size_t expectedKeys, bool allowAbsent)
     {
         std::ifstream source(path, std::ios::binary);
@@ -188,6 +206,180 @@ struct SerializedIndex {
     std::vector<Entry> slots;
 };
 
+namespace grh = dialect::grh;
+namespace sim = dialect::grhsim;
+
+using Word = std::uint64_t;
+constexpr auto active = std::numeric_limits<Word>::max();
+constexpr Word resetAsserted = 0x000000000000000full;
+constexpr Word resetChanges = 0x0000000000000011ull;
+constexpr Word rising = 0x5555555555555555ull;
+constexpr Word controlTruth = 0x3333333333333333ull;
+constexpr Word controlChanges = 0x0101010101010101ull;
+constexpr Word dataTruth = 0x0f0f0f0f0f0f0f0full;
+constexpr Word dataChanges = 0x1111111111111111ull;
+constexpr Word stateTruth = 0x0505050505050505ull;
+constexpr Word equalityTruth = 0x0101010101010101ull;
+constexpr Word orderingTruth = 0x0303030303030303ull;
+constexpr Word allBitsTruth = 0x0404040404040404ull;
+constexpr Word parityTruth = 0x5a5a5a5a5a5a5a5aull;
+
+enum class PortClass { Reset, ResetLow, Clock, Control, Data };
+
+PortClass classifyPort(const core::Graph& graph, core::ValueId value, std::string name)
+{
+    if (graph.valueWidth(value) != 1 || graph.valueType(value) != core::ValueType::Logic)
+        return PortClass::Data;
+    for (auto& ch : name) {
+        if (ch >= 'A' && ch <= 'Z')
+            ch += 'a' - 'A';
+    }
+    const auto matches = [&](std::string_view suffix) {
+        return name == suffix || (name.size() > suffix.size() && name.ends_with(suffix) &&
+                                  name[name.size() - suffix.size() - 1] == '_');
+    };
+    if (matches("reset_n") || matches("resetn") || matches("rst_n") || matches("rstn") ||
+        matches("aresetn") || matches("resetb") || matches("rstb"))
+        return PortClass::ResetLow;
+    if (matches("reset") || matches("rst") || matches("areset"))
+        return PortClass::Reset;
+    if (matches("clock") || matches("clk"))
+        return PortClass::Clock;
+    return PortClass::Control;
+}
+
+std::pair<Word, Word> portRecords(PortClass kind)
+{
+    switch (kind) {
+    case PortClass::Reset: return {resetAsserted, resetChanges};
+    case PortClass::ResetLow: return {~resetAsserted, resetChanges};
+    case PortClass::Clock: return {rising, active};
+    case PortClass::Control: return {controlTruth, controlChanges};
+    case PortClass::Data: return {dataTruth, dataChanges};
+    }
+    return {active, active};
+}
+
+using ResetPorts = std::unordered_map<core::ValueId, PortClass, core::ValueIdHash>;
+
+Word edgeTruth(const core::Graph& graph, core::OperationId op, core::ValueId signal, const ResetPorts& resets)
+{
+    const auto edge = graph.opAttrRange(op).find("edge");
+    const auto sense = edge ? edge->value().asString() : std::string_view{};
+    while (const auto producer = graph.valueDef(signal)) {
+        if (graph.opKind(producer) != grh::op::assign)
+            break;
+        signal = graph.opOperands(producer).front();
+    }
+    if (const auto reset = resets.find(signal); reset != resets.end()) {
+        const Word assertPhase = 1;
+        const Word deassertPhase = Word{1} << 4;
+        const auto rise = reset->second == PortClass::Reset ? assertPhase : deassertPhase;
+        const auto fall = reset->second == PortClass::Reset ? deassertPhase : assertPhase;
+        return sense == "posedge" ? rise : sense == "negedge" ? fall : rise | fall;
+    }
+    return sense == "posedge" ? rising : sense == "negedge" ? ~rising : active;
+}
+
+Word operationTruth(const core::Graph& graph, core::OperationId op, std::span<const Word> truth,
+                    const SerializedIndex& values, const ResetPorts& resets)
+{
+    const auto operands = graph.opOperands(op);
+    const auto get = [&](std::size_t i) { return truth[values.find(graph.id(), operands[i])]; };
+    const auto bit = [&](std::size_t i) { return graph.valueWidth(operands[i]) == 1; };
+    using namespace grh::op;
+    switch (graph.opKind(op)) {
+    case constant: {
+        const auto result = graph.opResults(op).front();
+        const auto literal = detail::logicLiteral(graph, result, std::numeric_limits<std::int32_t>::max());
+        return literal ? (static_cast<bool>(literal->reductionOr()) ? active : Word{0}) : dataTruth;
+    }
+    case assign:
+    case reduceOr: return get(0);
+    case logicNot:
+    case reduceNor: return ~get(0);
+    case logicAnd: return get(0) & get(1);
+    case logicOr: return get(0) | get(1);
+    case bitNot: return bit(0) ? ~get(0) : dataTruth;
+    case bitAnd: return bit(0) && bit(1) ? get(0) & get(1) : dataTruth;
+    case bitOr: return bit(0) && bit(1) ? get(0) | get(1) : dataTruth;
+    case bitXor: return bit(0) && bit(1) ? get(0) ^ get(1) : parityTruth;
+    case bitXnor: return bit(0) && bit(1) ? ~(get(0) ^ get(1)) : ~parityTruth;
+    case mux: return (get(0) & get(1)) | (~get(0) & get(2));
+    case eq:
+    case caseEq:
+    case wildcardEq: return equalityTruth;
+    case ne:
+    case caseNe:
+    case wildcardNe: return ~equalityTruth;
+    case lt:
+    case gt: return orderingTruth;
+    case le:
+    case ge: return ~orderingTruth;
+    case reduceAnd: return bit(0) ? get(0) : allBitsTruth;
+    case reduceNand: return bit(0) ? ~get(0) : ~allBitsTruth;
+    case reduceXor: return bit(0) ? get(0) : parityTruth;
+    case reduceXnor: return bit(0) ? ~get(0) : ~parityTruth;
+    case registerReadPort:
+    case registerReadArrayPort:
+    case latchReadPort: return stateTruth;
+    case sim::op::edgeDetect: return edgeTruth(graph, op, operands.front(), resets);
+    default: return dataTruth;
+    }
+}
+
+// Keep truth slots for the same operand roles as the profile source. Event
+// OR gates also expose their intermediate gate records.
+std::vector<Word> conditionRecords(const core::Graph& graph, std::span<const Word> truth,
+                                   const SerializedIndex& values)
+{
+    std::vector<Word> records(truth.size(), active);
+    const auto mark = [&](core::ValueId value) {
+        const auto id = values.find(graph.id(), value);
+        records[id] = truth[id];
+    };
+    std::vector<core::ValueId> gates;
+    for (const auto operation : graph.operations()) {
+        const auto kind = graph.opKind(operation);
+        const auto args = graph.opOperands(operation);
+        if (kind == grh::op::mux && !args.empty()) {
+            mark(args[0]);
+        } else if (kind == grh::op::combArrayUpdate) {
+            for (const auto update : grh::CombArrayUpdateView(graph, operation))
+                mark(update.enable);
+        } else if (kind == sim::op::edgeDetect) {
+            for (const auto pulse : graph.opResults(operation))
+                mark(pulse);
+        } else if (kind == sim::op::latchWritePort && args.size() == 3) {
+            mark(args[0]);
+            mark(args.back());
+        } else if ((sim::isWriter(kind) || kind == sim::op::systemTask || kind == sim::op::dpicCall) &&
+                   args.size() >= 2) {
+            gates.push_back(args[0]);
+            mark(args[1]);
+            if (kind == sim::op::registerWriteMaskPort || kind == sim::op::registerWriteArrayMaskPort)
+                mark(args.back());
+        }
+    }
+    std::vector<bool> visited(truth.size());
+    while (!gates.empty()) {
+        const auto gate = gates.back();
+        gates.pop_back();
+        const auto id = values.find(graph.id(), gate);
+        if (!id || visited[id])
+            continue;
+        visited[id] = true;
+        mark(gate);
+        const auto producer = graph.valueDef(gate);
+        if (producer && graph.opKind(producer) == grh::op::bitOr) {
+            const auto args = graph.opOperands(producer);
+            if (args.size() == 2)
+                gates.insert(gates.end(), args.begin(), args.end());
+        }
+    }
+    return records;
+}
+
 } // namespace
 
 struct Model::Data {
@@ -272,6 +464,111 @@ Model Model::load(const core::Graph& graph, const std::filesystem::path& sampleP
     Model model;
     model.data_ = std::move(data);
     return model;
+}
+
+Model buildPredefinedModel(const core::Graph& graph)
+{
+    auto data = std::make_shared<Model::Data>();
+    data->graph = graph.id();
+    const auto valueCount = graph.values().size();
+    const auto operationCount = graph.operations().size();
+    data->values.slots.reserve(valueCount + 1);
+    data->operations.slots.reserve(operationCount + 1);
+    data->operationSizes.resize(operationCount + 1, 1);
+    core::detail::forEachSerializedValue(graph, [&](std::uint32_t ordinal, core::ValueId value) {
+        data->values.add(ordinal, value);
+    });
+    core::detail::forEachSerializedOperation(graph, [&](std::uint32_t ordinal, core::OperationId operation) {
+        data->operations.add(ordinal, operation);
+        const auto kind = graph.opKind(operation);
+        const auto width = emissionSizeWidth(graph, operation);
+        if (const auto size = estimateEmissionSize(kind, width)) {
+            data->operationSizes[ordinal] = *size;
+            data->sizes.try_emplace({kind, width}, *size);
+        }
+    });
+
+    const auto valueId = [&](core::ValueId value) { return data->values.find(data->graph, value); };
+    const auto opId = [&](core::OperationId op) { return data->operations.find(data->graph, op); };
+    std::vector<Word> truth(valueCount + 1, active);
+    std::vector<Word> changed(valueCount + 1, active);
+    ResetPorts resets;
+    const auto seedPort = [&](core::ValueId value, const std::string& name) {
+        const auto kind = classifyPort(graph, value, name);
+        const auto [condition, change] = portRecords(kind);
+        truth[valueId(value)] = condition;
+        changed[valueId(value)] = change;
+        if (kind == PortClass::Reset || kind == PortClass::ResetLow)
+            resets.try_emplace(value, kind);
+    };
+    for (const auto& port : graph.inputPorts())
+        seedPort(port.value, port.name);
+    for (const auto& port : graph.inoutPorts())
+        seedPort(port.in, port.name);
+
+    // Truth classes depend on the graph's expressions, not on propagated
+    // changes. This permits a state to appear in its own write enable.
+    const auto ordered = partition::topologicalOperations(graph);
+    std::vector<Word> states(operationCount + 1);
+    for (const auto operation : ordered) {
+        const auto results = graph.opResults(operation);
+        if (!results.empty()) {
+            const auto bits = operationTruth(graph, operation, truth, data->values, resets);
+            for (const auto result : results)
+                truth[valueId(result)] = bits;
+        }
+        const auto kind = graph.opKind(operation);
+        if (!sim::isWriter(kind))
+            continue;
+        const auto args = graph.opOperands(operation);
+        const bool latch = kind == sim::op::latchWritePort;
+        const bool masked = latch || kind == sim::op::registerWriteMaskPort ||
+                            kind == sim::op::registerWriteArrayMaskPort;
+        const auto enable = truth[valueId(args[latch ? 0 : 1])];
+        const auto fire = latch ? active : truth[valueId(args[0])];
+        const auto mask = masked ? truth[valueId(args.back())] : active;
+        states[opId(sim::writerTarget(graph, operation))] |= enable & fire & mask;
+    }
+    data->conditions = SignatureRows::singleWords(conditionRecords(graph, truth, data->values));
+
+    std::vector<Word> needed(operationCount + 1);
+    needed[0] = active;
+    for (const auto operation : ordered) {
+        Word need = 0;
+        for (const auto operand : graph.opOperands(operation))
+            need |= changed[valueId(operand)];
+        needed[opId(operation)] = need;
+        Word change = need;
+        if (partition::isRead(graph.opKind(operation))) {
+            const auto target = partition::stateDeclaration(graph, operation);
+            change |= target ? states[opId(target)] : active;
+        }
+        for (const auto result : graph.opResults(operation))
+            changed[valueId(result)] = change;
+    }
+    data->changed = SignatureRows::singleWords(std::move(changed));
+    data->needed = SignatureRows::singleWords(std::move(needed));
+    Model model;
+    model.data_ = std::move(data);
+    return model;
+}
+
+void inheritClonedRecords(Model& model, core::OperationId original, core::OperationId clone,
+                          core::ValueId originalResult, core::ValueId cloneResult)
+{
+    if (!model.data_)
+        return;
+    if (!model.data_.unique())
+        model.data_ = std::make_shared<Model::Data>(*model.data_);
+    auto& data = *model.data_;
+    const auto originalOp = data.operations.find(data.graph, original);
+    const auto originalValue = data.values.find(data.graph, originalResult);
+    data.operations.add(data.needed.offsets.size(), clone);
+    data.values.add(data.changed.offsets.size(), cloneResult);
+    data.operationSizes.push_back(data.operationSizes[originalOp]);
+    data.needed.offsets.push_back(data.needed.offsets[originalOp]);
+    data.changed.offsets.push_back(data.changed.offsets[originalValue]);
+    data.conditions.offsets.push_back(data.conditions.offsets[originalValue]);
 }
 
 std::size_t Model::sampleCount() const noexcept

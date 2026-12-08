@@ -255,7 +255,7 @@ void coarsenGraph(const core::Graph& graph, Schedule& schedule, std::size_t thre
 void partitionGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads,
                     std::istream* profile = nullptr, const guide::Model& model = {});
 SplitSharedMetrics splitSharedValues(core::Graph& graph, Schedule& schedule,
-                                     std::optional<double> budget);
+                                     std::optional<double> budget, guide::Model* model = nullptr);
 void duplicateGraph(core::Graph& graph, Schedule& schedule, const DuplicateOptions& options,
                     std::size_t threads, std::ostream* decisions = nullptr,
                     const guide::Model& model = {});

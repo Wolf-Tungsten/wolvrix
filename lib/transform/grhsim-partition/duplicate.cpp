@@ -221,7 +221,8 @@ void absorb(Graph& graph, Schedule& schedule, const Candidate& candidate, bool r
 
 } // namespace
 
-SplitSharedMetrics splitSharedValues(Graph& graph, Schedule& schedule, std::optional<double> budget)
+SplitSharedMetrics splitSharedValues(Graph& graph, Schedule& schedule, std::optional<double> budget,
+                                     guide::Model* model)
 {
     constexpr std::size_t maxMembers = 4;
     const auto operations = graph.operations();
@@ -374,6 +375,8 @@ SplitSharedMetrics splitSharedValues(Graph& graph, Schedule& schedule, std::opti
                     return found == current.end() ? value : found->second;
                 };
                 const auto [copy, replica] = cloneProducer(graph, member, substitute);
+                if (model)
+                    guide::inheritClonedRecords(*model, member, copy, result, replica);
                 replacements[replaced++] = {result, replica};
                 replicas[member.index] = copy;
                 schedule.cones.operations.emplace(copy, Cone::Compute);

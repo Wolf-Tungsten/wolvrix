@@ -3,15 +3,19 @@
 #include <utility>
 
 namespace wolvrix::lib::transform::guide {
+Model buildPredefinedModel(const core::Graph& graph);
+
 namespace {
 
 constexpr std::string_view passName = "grhsim-guide";
 
+enum class Source { Profile, Predefined };
+
 class GuideModelPass final : public core::Pass {
 public:
-    GuideModelPass(std::string top, std::string samplePrefix)
+    GuideModelPass(std::string top, Source source, std::string samplePrefix)
         : Pass(std::string(passName), std::string(passName)), top_(std::move(top)),
-          samplePrefix_(std::move(samplePrefix))
+          source_(source), samplePrefix_(std::move(samplePrefix))
     {
     }
 
@@ -34,7 +38,8 @@ public:
             return {.failed = true};
         }
         try {
-            auto model = samplePrefix_.empty() ? Model{} : Model::load(*graph, samplePrefix_);
+            auto model = source_ == Source::Predefined ? buildPredefinedModel(*graph) :
+                         samplePrefix_.empty() ? Model{} : Model::load(*graph, samplePrefix_);
             setSessionValue(modelSessionKey(*graph), std::move(model), std::string(passName));
         } catch (const std::exception& exception) {
             error(exception.what());
@@ -45,6 +50,7 @@ public:
 
 private:
     std::string top_;
+    Source source_;
     std::string samplePrefix_;
 };
 
@@ -55,19 +61,33 @@ std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view>
 {
     constexpr std::string_view topPrefix = "-top=";
     constexpr std::string_view samplePrefix = "-sample-signatures=";
+    constexpr std::string_view sourcePrefix = "-source=";
     std::string top;
     std::string samples;
+    std::string_view source;
     for (const auto argument : arguments) {
         if (argument.starts_with(topPrefix) && argument.size() > topPrefix.size() && top.empty()) {
             top = argument.substr(topPrefix.size());
         } else if (argument.starts_with(samplePrefix) && argument.size() > samplePrefix.size() && samples.empty()) {
             samples = argument.substr(samplePrefix.size());
+        } else if (argument.starts_with(sourcePrefix) && argument.size() > sourcePrefix.size() && source.empty()) {
+            source = argument.substr(sourcePrefix.size());
         } else {
-            error = std::string(passName) + " accepts optional -top=NAME and -sample-signatures=PREFIX";
+            error = std::string(passName) +
+                    " accepts optional -top=NAME, -source=profile|predefined and -sample-signatures=PREFIX";
             return nullptr;
         }
     }
-    return std::make_unique<GuideModelPass>(std::move(top), std::move(samples));
+    if (!source.empty() && source != "profile" && source != "predefined") {
+        error = std::string(passName) + " requires -source=profile|predefined";
+        return nullptr;
+    }
+    if (source == "predefined" && !samples.empty()) {
+        error = std::string(passName) + " accepts -sample-signatures only with the profile source";
+        return nullptr;
+    }
+    return std::make_unique<GuideModelPass>(std::move(top), source == "predefined" ? Source::Predefined : Source::Profile,
+                                            std::move(samples));
 }
 
 } // namespace wolvrix::lib::transform::guide

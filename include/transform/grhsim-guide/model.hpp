@@ -48,9 +48,15 @@ public:
 
 private:
     struct Data;
-    std::shared_ptr<const Data> data_;
+    friend Model buildPredefinedModel(const core::Graph& graph);
+    friend void inheritClonedRecords(Model& model, core::OperationId original, core::OperationId clone,
+                                     core::ValueId originalResult, core::ValueId cloneResult);
+    std::shared_ptr<Data> data_;
 };
 
+// The records of a pure single-result clone are identical to those of its original.
+void inheritClonedRecords(Model& model, core::OperationId original, core::OperationId clone,
+                          core::ValueId originalResult, core::ValueId cloneResult);
 std::string modelSessionKey(const core::Graph& graph);
 std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view> arguments,
                                                std::string& error);

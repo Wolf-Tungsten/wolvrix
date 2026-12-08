@@ -1,4 +1,6 @@
+#include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-guide/model.hpp"
 #include "transform/grhsim-guide/size.hpp"
 #include "transform/grhsim-partition/partition.hpp"
@@ -22,6 +24,7 @@ namespace {
 
 namespace core = wolvrix::lib::core;
 namespace grh = wolvrix::lib::dialect::grh;
+namespace sim = wolvrix::lib::dialect::grhsim;
 namespace transform = wolvrix::lib::transform;
 namespace guide = transform::guide;
 namespace partition = transform::partition;
@@ -106,6 +109,95 @@ void testGuidePass()
     runGuidePass(design, session, {});
     const auto& model = core::requireSessionValue<guide::Model>(&session, guide::modelSessionKey(graph));
     require(model.sampleCount() == 0, "Guide model pass did not publish an empty model");
+}
+
+void testPredefinedGuidePass()
+{
+    core::Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const core::LogicalType bit{core::ValueType::Logic, 1, false, core::LogicDomain::TwoState, {}};
+    const core::LogicalType byte{core::ValueType::Logic, 8, false, core::LogicDomain::TwoState, {}};
+    const auto input = [&](std::string_view name, const core::LogicalType& type) {
+        const auto value = graph.createTemporaryValue(type);
+        graph.bindInputPort(name, value);
+        return value;
+    };
+    const auto op = [&](core::OperationKind kind, std::initializer_list<core::ValueId> operands,
+                        const core::LogicalType& type) {
+        const auto operation = graph.createTemporaryOperation(kind);
+        for (const auto operand : operands)
+            graph.addOperand(operation, operand);
+        graph.addResult(operation, graph.createTemporaryValue(type));
+        return operation;
+    };
+    const auto result = [&](core::OperationId operation) { return graph.opResults(operation).front(); };
+    const auto reset = input("reset", bit);
+    const auto clock = input("clock", bit);
+    const auto data = input("data", byte);
+    const auto control = input("enable", bit);
+    const auto oneOp = op(grh::op::constant, {}, bit);
+    graph.setAttr(oneOp, "constValue", std::string("'1"));
+    const auto zeroOp = op(grh::op::constant, {}, bit);
+    graph.setAttr(zeroOp, "constValue", std::string("'0"));
+    const auto edge = op(sim::op::edgeDetect, {clock}, bit);
+    graph.setAttr(edge, "edge", std::string("posedge"));
+    const auto decl = graph.createOperation(grh::op::registerDecl, graph.internSymbol("state"));
+    grh::setStateLogicalType(graph, decl, byte);
+    const auto read = op(grh::op::registerReadPort, {}, byte);
+    graph.setAttr(read, "regSymbol", std::string("state"));
+    const auto writer = [&](core::ValueId fire, core::ValueId enable) {
+        const auto operation = graph.createTemporaryOperation(sim::op::registerWritePort);
+        for (const auto operand : {fire, enable, data})
+            graph.addOperand(operation, operand);
+        graph.setAttr(operation, "regSymbol", std::string("state"));
+    };
+    writer(result(edge), reset);
+    writer(result(oneOp), control);
+    const auto controlAlias = op(grh::op::assign, {control}, bit);
+    const auto mux = op(grh::op::mux, {result(controlAlias), result(read), data}, byte);
+    const auto add = op(grh::op::add, {result(read), data}, byte);
+    const auto differentOrder = op(grh::op::bitXor, {data, result(read)}, byte);
+    const auto never = op(grh::op::mux, {result(zeroOp), result(mux), result(add)}, byte);
+
+    core::SessionStore session;
+    const std::string_view options[]{"-source=predefined"};
+    runGuidePass(design, session, options);
+    const auto& model = core::requireSessionValue<guide::Model>(&session, guide::modelSessionKey(graph));
+    const auto word = [](guide::BitView record) {
+        require(record.samples == 64 && record.words.size() == 1, "Expected a one-word synthetic record");
+        return record.words.front();
+    };
+    require(word(model.tru(reset)) == 0xf && guide::count(model.tru(result(edge))) == 32,
+            "Expected reset and clock edge records");
+    require(word(model.tru(result(oneOp))) == std::numeric_limits<std::uint64_t>::max() &&
+                word(model.tru(graph.opOperands(never).front())) == 0,
+            "Expected constant true and false conditions");
+    require(word(model.tru(control)) == word(model.tru(result(controlAlias))),
+            "A condition and its assignment alias must share a record");
+    const auto stateChange = (word(model.tru(reset)) & word(model.tru(result(edge)))) |
+                             word(model.tru(control));
+    require(word(model.chg(result(read))) == stateChange && word(model.need(read)) == 0,
+            "State changes use the union of write conditions and a scalar read has no operands");
+    require(guide::count(model.chg(reset)) == 2 && guide::count(model.chg(clock)) == 64 &&
+                guide::count(model.chg(control)) == 8 && guide::count(model.chg(data)) == 16 &&
+                word(model.chg(result(oneOp))) == 0,
+            "Expected the port change classes and a never-changing constant");
+    const auto need = stateChange | word(model.chg(data));
+    require(word(model.need(add)) == need && word(model.need(differentOrder)) == need &&
+                word(model.chg(result(add))) == need,
+            "The union of the same state and input must give the same need and result changes");
+
+    auto extended = model;
+    const auto saved = extended.chg(result(controlAlias));
+    const auto clone = op(grh::op::assign, {control}, bit);
+    guide::inheritClonedRecords(extended, controlAlias, clone, result(controlAlias), result(clone));
+    require(word(extended.need(clone)) == word(model.need(controlAlias)) &&
+                word(extended.chg(result(clone))) == word(saved) &&
+                word(extended.tru(result(clone))) == word(model.tru(result(controlAlias))) &&
+                extended.size(clone) == model.size(controlAlias),
+            "Cloning must preserve the original need, change, truth, and size");
+    require(guide::count(model.need(clone)) == 64, "Updating one model copy must preserve the other copy");
 }
 
 class SampleFixture {
@@ -386,6 +478,7 @@ int main()
         testSampleQueries();
         testStaticSizes();
         testGuidePass();
+        testPredefinedGuidePass();
         testSampledGuidePass();
         testSameActivityPartition();
         testSplitActivityPartition(false);

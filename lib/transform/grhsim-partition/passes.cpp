@@ -58,6 +58,7 @@ struct Options {
     bool inlineCapacity = false;
     bool unboundedWrites = false;
     bool sameActivity = false;
+    bool activityReservePrivate = false;
     bool splitActivity = false;
     bool splitSharedCensus = false;
     std::optional<double> splitSharedBudget;
@@ -235,6 +236,7 @@ public:
                     schedule.inlineCapacity = options_.inlineCapacity;
                     schedule.unboundedWrites = options_.unboundedWrites;
                     schedule.sameActivity = options_.sameActivity;
+                    schedule.activityReservePrivate = options_.activityReservePrivate;
                     schedule.splitActivity = options_.splitActivity;
                     schedule.splitActivityMinMembers = options_.splitActivityMinMembers;
                     schedule.boundaryCost = options_.boundaryCost;
@@ -292,6 +294,9 @@ public:
                                     " effect_interval=" + std::to_string(activity->effectInterval) +
                                     " capacity=" + std::to_string(activity->capacity) +
                                     " alternate_path=" + std::to_string(activity->alternatePath));
+                        if (schedule.activityReservePrivate)
+                            info(graph, "partition same activity blocked by private reserve: owner_pairs=" +
+                                        std::to_string(activity->reservedCapacity));
                     }
                     const auto logSplitActivity = [&](std::string label, const SplitActivityMetrics& split) {
                         info(graph, label + ": nodes=" + std::to_string(split.nodes) +
@@ -837,6 +842,7 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             throw std::invalid_argument(std::string("Invalid ") + name + ": " + value);
         };
         try {
+            options.activityReservePrivate = enabled("GRHSIM_PARTITION_ACTIVITY_RESERVE_PRIVATE");
             options.splitSharedCensus = enabled("GRHSIM_PARTITION_SPLIT_SHARED_CENSUS");
             if (enabled("GRHSIM_PARTITION_SPLIT_SHARED")) {
                 auto budget = defaultSplitSharedBudget;

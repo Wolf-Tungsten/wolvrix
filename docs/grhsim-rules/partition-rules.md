@@ -175,7 +175,7 @@
   | 候选合法 | 搬移原件、更新 owner 与两侧权重。整趟后按原单位序重填成员。只从非 External 组合消费者收集操作数边，External 组合运算也可作为生产者。剔除节点内边，来自其他组合节点的多条操作数边各计入度。按最小就绪原节点号拓扑排序，只排非空组合节点。 |
   | `legacy` 且固定代价为 0 | 沿用初始节点的唤醒源。其余模式和代价组合先清空唤醒源，再逐成员将指纹按位或进新 owner，精确模式则取并集。 |
 
-- **参数** `-capacity=N` 默认 64。`-unbounded-same-source` 的容量豁免只用于初始同源合并。`-inline-capacity` 默认关，Make 和 GRHSIM Python 驱动用 `GRHSIM_PARTITION_INLINE_CAPACITY=1` 启用。开启时，检验搬移后目标节点的容量，对已同节点的合格生产者免计 1，并随搬移更新两侧容量。
+- **参数** `-capacity=N` 默认 64。`-unbounded-same-source` 的容量豁免只用于初始同源合并。`-inline-capacity` 默认关，Make 和 GRHSIM Python 驱动用 `GRHSIM_PARTITION_INLINE_CAPACITY=1` 启用。开启时，检验搬移后目标节点的容量，对已同节点的合格生产者免计 1，并随搬移更新两侧容量。`GRHSIM_PARTITION_ACTIVITY_RESERVE_PRIVATE=1` 可在 P-26 合并时按本步的私有性、可移动性和效果区间条件预留目标容量。
 - **免计条件** 生产者是单结果纯组合运算，结果为无形状二态 Logic，所有使用都来自同一纯组合 Compute 运算。端口、外部实例端口、声明符号和阶段可见值保留计量。覆盖 S-16 的同宽同符号 ≤64 位复制，以及 S-14 的 >64 位标量拼接或按位非被唯一静态切片吸收的子集。切片限 ≤64 位无形状二态、位段完全在源内，拼接要求单一操作数覆盖全段，按位非要求输入覆盖全段。含固定点的效果区间和其他依赖局部事实的改写保留计量。
 - **例子** `A:[t=xor(a,b)]`、`B:[v=and(t,c)]`，同区间且仅 `v` 接输出 → `B:[t,v]`，空 A 随分区压实移除。
 - **代码位置** `lib/transform/grhsim-partition/partition.cpp` · `partitionGraph`、`PrivateProducers`、`uniqueConsumer`、`privateProducerMerge`、`fitsCapacity`、`RebuildCombinational`、`includeSources`；`lib/transform/grhsim-partition/cones.cpp` · `classifyCones`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`、`PartitionPass::run`。
@@ -592,9 +592,10 @@
 
 - **改什么** 两个普通 Compute 组合单元之间有直接的 SSA 生产者到使用者边，且两边全部成员的 `need` 逐位相同，则收缩为一个组合单元。原 SSA 定义、使用及运算身份保留。全零是有效签名。
 - **是否合法** 保护外部效果和原子解码族，保留效果区间及已有容量限制。若两个单元之间还有经过第三个单元的依赖路径，收缩会造成环，候选不适用。完整调度仍由 `grhsim-partition-verify` 独立复核归属、依赖顺序、状态读写、效果和边界。
+- **私有生产者预留** 可为初始分图中满足 P-04 源节点、唯一读者节点和效果区间条件的外来运算保留容量。目标成员签名须一致，且源节点签名混杂或与目标签名不同，这些生产者无法在 P-26 内化。按运算原权重计预留，合并时将双方的预留计入容量并合计转给新节点。P-04 仍按实际节点和容量执行。
 - **值不值** 逐位相同的签名表示两边在相同相位活动，预计陪跑为零。合法候选无条件应用。
-- **参数** 直接调用 `grhsim-partition-merge` 时默认关，staged 脚本与 Make 默认开。脚本用 `--same-activity` 或 `--no-same-activity`，整机 staged 入口用 `--event-staged-same-activity` 或 `--no-event-staged-same-activity`，Make／环境用 `GRHSIM_PARTITION_SAME_ACTIVITY`（默认 1，设为 0 关闭）。签名提供样本，零样本模型下跳过。
-- **统计** 记录本步前后的节点数、Compute 直接相连且 `need` 相同的运算对数、初始同节点对数及本步归并对数。终轮按节点对去重，依次归入保护节点、内部签名混杂、跨效果区间、超容量或存在替代路径。
+- **参数** 直接调用 `grhsim-partition-merge` 时默认关，staged 脚本与 Make 默认开。脚本用 `--same-activity` 或 `--no-same-activity`，整机 staged 入口用 `--event-staged-same-activity` 或 `--no-event-staged-same-activity`，Make／环境用 `GRHSIM_PARTITION_SAME_ACTIVITY`（默认 1，设为 0 关闭）。签名提供样本，零样本模型下跳过。`GRHSIM_PARTITION_ACTIVITY_RESERVE_PRIVATE` 缺省为 0，设为 1 开启私有生产者预留。
+- **统计** 记录本步前后的节点数、Compute 直接相连且 `need` 相同的运算对数、初始同节点对数及本步归并对数。终轮按节点对去重，依次归入保护节点、内部签名混杂、跨效果区间、超容量、扣除预留后超容量或存在替代路径。开启预留时单独输出对应的拒绝数。
 - **例子** A 产出 `v`，B 读取 `v`，两者的 `need` 都是 `00101100`，合法时同处一个单元。若 A 至 B 还经过 C，则须保留能使 C 正确定序的边界。
 - **代码位置** `lib/transform/grhsim-partition/partition.cpp` · `partitionAgenda`、`sameActivityMerge`、`CandidateGraph::prepare`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`。
 
@@ -660,6 +661,7 @@
 | `-source=profile/predefined`、`GRHSIM_GUIDE_SOURCE` | 缺省 `profile`。驱动将环境值传给 `grhsim-guide`。预定义来源从化简图生成记录。 |
 | `-sample-signatures=PREFIX`、`GRHSIM_GUIDE_SAMPLE_PREFIX` | 默认空。驱动将绝对文件前缀传给 `grhsim-guide`。采样前缀应与当前化简图对应。 |
 | `-same-activity`、`GRHSIM_PARTITION_SAME_ACTIVITY` | 直接调用 pass 时默认关，staged 脚本与 Make 默认开，可设为 `0` 关闭。P-26 需要非空签名窗口。 |
+| `GRHSIM_PARTITION_ACTIVITY_RESERVE_PRIVATE` | 默认关，环境或 Make 取 `1` 时从 P-26 合并的容量中为后续 P-04 私有生产者预留。 |
 | `-topo-mincut`、`GRHSIM_PARTITION_TOPO_MINCUT` | 默认关，环境或 Make 取 `1` 时开启 P-05 的拓扑最小割装箱。 |
 | `-inline-capacity`、`GRHSIM_PARTITION_INLINE_CAPACITY` | 默认关，环境或 Make 取 `1` 时在 P-04 和 P-05 的容量中免计合格的已内化生产者。 |
 | `-split-activity`、`GRHSIM_PARTITION_SPLIT_ACTIVITY` | 默认关，环境或 Make 取 `1` 时开启 P-27。另需非空签名窗口。 |

@@ -1457,6 +1457,24 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             }
         }
     };
+    const auto movablePrivateProducer = [&](OperationId operation, uint32_t source) {
+        return movable[source] && graph.opKind(operation) != simplify::fixedPoint;
+    };
+    const auto uniqueConsumer = [&](OperationId operation, std::span<const uint32_t> owners,
+                                    const simplify::LocalValueSet& visible) {
+        uint32_t destination = noUnit;
+        for (const auto value : graph.opResults(operation)) {
+            if (visible.contains(value))
+                return noUnit;
+            for (const auto& use : graph.valueUsers(value)) {
+                const auto index = positions[use.operation.index];
+                if (index == noUnit || (destination != noUnit && destination != owners[index]))
+                    return noUnit;
+                destination = owners[index];
+            }
+        }
+        return destination;
+    };
     const auto sameActivity = [&](const Step& step) {
         if (!schedule.sameActivity || !model.sampleCount())
             return;
@@ -1489,6 +1507,27 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             }
         }
 
+        std::vector<std::size_t> reserved;
+        if (schedule.activityReservePrivate) {
+            reserved.resize(combCount);
+            const simplify::LocalValueSet visible(schedule.cones.visible.begin(), schedule.cones.visible.end());
+            for (const auto i : ordered) {
+                const auto source = initialOwners[i];
+                if (!movablePrivateProducer(units[i], source))
+                    continue;
+                const auto destination = uniqueConsumer(units[i], initialOwners, visible);
+                if (destination >= combCount || source == destination || !movable[destination] ||
+                    !uniformNeed[destination] || nodeComponents[source] != nodeComponents[destination])
+                    continue;
+                // Count only producers that P-26 cannot itself internalize.
+                const auto first = positions[schedule.nodes[destination].members.front().index];
+                if (!uniformNeed[source] || !equalNeed(i, first)) {
+                    auto& room = reserved[destination];
+                    room += std::min<std::size_t>(rows[i].weight, capacity - room);
+                }
+            }
+        }
+
         std::vector<std::vector<uint32_t>> dependenciesByOwner(combCount);
         std::vector<MergePair> adjacent;
         for (uint32_t right = 0; right < units.size(); ++right) {
@@ -1517,7 +1556,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         std::iota(topological.begin(), topological.end(), 0u);
         Owners merged(schedule.nodes.size());
         CandidateGraph dependencies(std::move(dependenciesByOwner), topological, merged);
-        enum class Refusal { None, ProtectedOwner, MixedNeed, EffectInterval, Capacity, AlternatePath };
+        enum class Refusal { None, ProtectedOwner, MixedNeed, EffectInterval, Capacity, ReservedCapacity, AlternatePath };
         const auto refusal = [&](const MergePair& candidate) {
             const auto [left, right] = candidate;
             if (protectedOwner[left] || protectedOwner[right])
@@ -1528,6 +1567,9 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
                 return Refusal::EffectInterval;
             if (!fits(weights[left], weights[right]))
                 return Refusal::Capacity;
+            if (!reserved.empty() &&
+                !fitsCapacity(capacity - weights[left] - weights[right], reserved[left], reserved[right]))
+                return Refusal::ReservedCapacity;
             if (!dependencies.prepare(left, right, std::numeric_limits<std::size_t>::max()))
                 return Refusal::AlternatePath;
             return Refusal::None;
@@ -1549,6 +1591,8 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
                 const auto [left, right] = candidate;
                 dependencies.contract(left, right);
                 mergeCombinationalNodes(left, right);
+                if (!reserved.empty())
+                    reserved[left] += reserved[right];
                 --activity.after;
             },
         };
@@ -1568,6 +1612,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             case Refusal::MixedNeed: ++activity.mixedNeed; break;
             case Refusal::EffectInterval: ++activity.effectInterval; break;
             case Refusal::Capacity: ++activity.capacity; break;
+            case Refusal::ReservedCapacity: ++activity.reservedCapacity; break;
             case Refusal::AlternatePath: ++activity.alternatePath; break;
             case Refusal::None: break;
             }
@@ -1641,20 +1686,6 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             return capacityWeights[destination] + rows[i].weight -
                    (reader != noUnit && owners[reader] == destination) - inlineInputs(i, destination);
         };
-        const auto uniqueConsumer = [&](OperationId operation) {
-            uint32_t destination = noUnit;
-            for (const auto value : graph.opResults(operation)) {
-                if (visible.contains(value))
-                    return noUnit;
-                for (const auto& use : graph.valueUsers(value)) {
-                    const auto index = positions[use.operation.index];
-                    if (index == noUnit || (destination != noUnit && destination != owners[index]))
-                        return noUnit;
-                    destination = owners[index];
-                }
-            }
-            return destination;
-        };
         using PrivateDecision = StructureCrossValuePacking::PrivateProducerDecision;
         const auto checkPrivateMove = [&](const ActionContext& current, const PrivateProducer& candidate) {
             const auto [i, source, destination] = candidate;
@@ -1700,8 +1731,8 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
                 const auto i = *it;
                 const auto operation = units[i];
                 const auto source = owners[i];
-                if (movable[source] && graph.opKind(operation) != simplify::fixedPoint) {
-                    consider({i, source, uniqueConsumer(operation)});
+                if (movablePrivateProducer(operation, source)) {
+                    consider({i, source, uniqueConsumer(operation, owners, visible)});
                 } else if (structurePacking) {
                     structurePacking->operations[operation.index].privateDecision = PrivateDecision::SourceProtected;
                 }

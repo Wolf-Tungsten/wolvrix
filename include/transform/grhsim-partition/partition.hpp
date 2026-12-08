@@ -85,6 +85,7 @@ struct SameActivityMetrics {
     std::size_t mixedNeed = 0;
     std::size_t effectInterval = 0;
     std::size_t capacity = 0;
+    std::size_t reservedCapacity = 0;
     std::size_t alternatePath = 0;
 };
 
@@ -165,6 +166,7 @@ struct Schedule {
     bool topoMinCut = false;
     bool inlineCapacity = false;
     bool sameActivity = false;
+    bool activityReservePrivate = false;
     bool splitActivity = false;
     std::size_t splitActivityMinMembers = defaultSplitActivityMinMembers;
     double epsilon = 0.0;

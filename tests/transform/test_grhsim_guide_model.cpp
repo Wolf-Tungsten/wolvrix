@@ -399,6 +399,59 @@ void testSameActivityPartition()
             "Same-activity merging must respect exact signatures, direct edges and alternate paths");
 }
 
+void testSameActivityPrivateReservation()
+{
+    core::Design design;
+    auto& graph = design.createGraph("top");
+    const core::LogicalType bit{core::ValueType::Logic, 1, false, core::LogicDomain::TwoState, {}};
+    const auto input = [&](std::string_view name) {
+        const auto value = graph.createValue(graph.internSymbol(name), bit);
+        graph.bindInputPort(name, value);
+        return value;
+    };
+    const auto x = input("x");
+    const auto y = input("y");
+    const auto z = input("z");
+    const auto result = [&](core::OperationKind kind, std::initializer_list<core::ValueId> operands) {
+        const auto operation = graph.createTemporaryOperation(kind);
+        for (const auto operand : operands)
+            graph.addOperand(operation, operand);
+        const auto value = graph.createTemporaryValue(bit);
+        graph.addResult(operation, value);
+        return value;
+    };
+    const auto producer = result(grh::op::bitNot, {x});
+    const auto reader = result(grh::op::bitXor, {producer, y});
+    const auto peer = result(grh::op::bitXor, {reader, z});
+    graph.bindOutputPort("reader", reader);
+    graph.bindOutputPort("peer", peer);
+
+    const SampleFixture fixture;
+    fixture.writeRows(".signatures.bin", {1, 2, 2, 1, 3, 3});
+    fixture.writeRows(".need.signatures.bin", {1, 3, 3});
+    fixture.writeRows(".tru.signatures.bin", {-1, -1, -1, -1, -1, -1});
+    fixture.writeSizes();
+    const auto model = guide::Model::load(graph, fixture.prefix());
+    const auto run = [&](bool reserve) {
+        partition::Schedule schedule;
+        schedule.capacity = 2;
+        schedule.partitionMode = partition::PartitionMode::Equal;
+        schedule.sameActivity = true;
+        schedule.activityReservePrivate = reserve;
+        schedule.cones = partition::classifyCones(graph, 1, true);
+        partition::coarsenGraph(graph, schedule, 1);
+        partition::partitionGraph(graph, schedule, 1, nullptr, model);
+        return schedule.partitionMetrics;
+    };
+    const auto unreserved = run(false);
+    require(unreserved.sameActivity->broughtTogether == 1 && unreserved.privateMerges == 0,
+            "An unreserved same-activity merge must fill the reader node");
+    const auto reserved = run(true);
+    require(reserved.sameActivity->capacity == 0 && reserved.sameActivity->reservedCapacity == 1 &&
+                reserved.privateMerges == 1,
+            "Reservation must leave capacity for the private producer");
+}
+
 void testSplitActivityPartition(bool cyclicGroups)
 {
     core::Design design;
@@ -481,6 +534,7 @@ int main()
         testPredefinedGuidePass();
         testSampledGuidePass();
         testSameActivityPartition();
+        testSameActivityPrivateReservation();
         testSplitActivityPartition(false);
         testSplitActivityPartition(true);
         return 0;

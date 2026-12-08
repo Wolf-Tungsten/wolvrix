@@ -91,7 +91,7 @@
 | `-activity-word-registers`、`-elide-perf-counters` | 均关 | 局部活动字与性能计数，P-18、P-25、E-08、E-09、E-19 | `grhsim-partition-shape`、`grhsim-partition-skeleton` |
 | `-dynamic-counts` | 关 | 动态计数开启时保留性能计数，关闭局部活动字与预算内联。三处设置须一致，P-25、E-09 | `grhsim-partition-shape`、`grhsim-partition-skeleton`、`grhsim-emit` |
 | `-sample-state`、`GRHSIM_EVENT_SAMPLE` | 关 | 发射窗口采样模型及对象旁表，E-09 | `grhsim-partition-shape`、`grhsim-emit` |
-| `-activity-word-direct-dispatch`、`GRHSIM_ACTIVITY_WORD_DIRECT_DISPATCH` | 关 | 按固定顺序测试活动位并直接执行活动节点，E-08 | `grhsim-partition-skeleton` |
+| `-activity-word-direct-dispatch`、`GRHSIM_ACTIVITY_WORD_DIRECT_DISPATCH` | 0 | `switch` 的活动字分派形态：0 位图 `switch`，1 逐槽条件分派，2 置位槽二分分派，E-08 | `grhsim-partition-skeleton` |
 | `-part` | 必填 | 选择 `simplify`、`partition` 或 `emit` 的结构统计 | `grhsim-stats` |
 | `-model-output` | 路径空 | 写出结构统计 JSON | `grhsim-stats` |
 | `-cross-node-values` | 默认关 | 附加跨节点值统计，完整驱动可用 `WOLVRIX_GRHSIM_CROSS_NODE_VALUES=1` 开启 | `grhsim-stats -part=partition` |

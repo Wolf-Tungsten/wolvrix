@@ -608,13 +608,23 @@ bool applySkeletonOption(SkeletonOptions& options, std::string_view key, std::st
             return false;
         return true;
     }
+    if (key == "-activity-word-direct-dispatch") {
+        if (value == "0")
+            options.activityWordDispatch = emit::ActivityWordDispatch::Switch;
+        else if (value == "1")
+            options.activityWordDispatch = emit::ActivityWordDispatch::Direct;
+        else if (value == "2")
+            options.activityWordDispatch = emit::ActivityWordDispatch::SetBits;
+        else
+            return false;
+        return true;
+    }
     if (value != "0" && value != "1") return false;
     bool* setting = nullptr;
     if (key == "-dynamic-counts") setting = &options.dynamicCounts;
     if (key == "-activity-word-registers") setting = &options.activityWordRegisters;
     if (key == "-elide-perf-counters") setting = &options.elidePerfCounters;
     if (key == "-inline-limits") setting = &options.inlineLimits;
-    if (key == "-activity-word-direct-dispatch") setting = &options.activityWordDirectDispatch;
     if (!setting) return false;
     *setting = value == "1";
     return true;

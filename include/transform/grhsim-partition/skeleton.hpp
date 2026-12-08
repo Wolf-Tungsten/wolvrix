@@ -14,7 +14,7 @@ struct SkeletonOptions {
     emit::ComputeDispatch dispatch = emit::ComputeDispatch::Switch;
     bool inlineLimits = emit::defaultInlineLimits;
     bool activityWordRegisters = emit::defaultActivityWordRegisters;
-    bool activityWordDirectDispatch = false;
+    emit::ActivityWordDispatch activityWordDispatch = emit::ActivityWordDispatch::Switch;
     bool elidePerfCounters = emit::defaultElidePerfCounters;
 };
 

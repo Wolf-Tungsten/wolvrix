@@ -7,6 +7,7 @@
 namespace wolvrix::lib::transform::emit {
 
 enum class ComputeDispatch { Switch, Straight };
+enum class ActivityWordDispatch { Switch, Direct, SetBits };
 
 enum class CppPurpose : std::uint8_t {
     Operation, PersistentLoad, Boundary, Activity, StateGuard, StateWrite,

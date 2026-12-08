@@ -421,11 +421,30 @@ Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partit
     return body;
 }
 
+void appendSetBitDispatch(Code& body, std::span<Code> slots, std::size_t first = 0)
+{
+    if (slots.size() == 1) {
+        auto& selected = slots.front();
+        body.insert(body.end(), std::make_move_iterator(selected.begin()),
+                    std::make_move_iterator(selected.end()));
+        return;
+    }
+    const auto half = slots.size() / 2;
+    body.emplace_back("    if (bit < " + std::to_string(first + half) + ") {");
+    appendSetBitDispatch(body, slots.first(half), first);
+    body.emplace_back("    } else {");
+    appendSetBitDispatch(body, slots.subspan(half), first + half);
+    body.emplace_back("    }");
+}
+
 void addLegacyComputeWord(std::vector<ModelFunction>& code, std::span<const partition::NodeId> nodes,
                           Shape& shape, const std::string& active, const std::string& name,
                           bool inlineLimits, std::size_t maxOps, const partition::Schedule& schedule,
-                          bool provenance, bool directDispatch)
+                          bool provenance, ActivityWordDispatch dispatch)
 {
+    const bool directDispatch = dispatch == ActivityWordDispatch::Direct;
+    const bool setBits = dispatch == ActivityWordDispatch::SetBits;
+    std::vector<Code> slots(setBits ? nodes.size() : 0);
     Code body;
     if (!directDispatch) {
         body = {
@@ -438,7 +457,7 @@ void addLegacyComputeWord(std::vector<ModelFunction>& code, std::span<const part
             "    remaining &= ~(selected | (selected - 1));"
         };
         if (shape.activity.perfCounters) body.push_back("    ++perf_.computeBatchExecCount;");
-        body.push_back("    switch (bit) {");
+        if (!setBits) body.push_back("    switch (bit) {");
     }
     plan::InlineBudget inlineBudget(inlineLimits);
     for (std::size_t bit = 0; bit < nodes.size(); ++bit) {
@@ -449,6 +468,7 @@ void addLegacyComputeWord(std::vector<ModelFunction>& code, std::span<const part
                                      provenance, origin);
         const auto label = "    case " + std::to_string(bit) + ": ";
         const bool inlineBody = small && inlineBudget.fits(local);
+        auto& statements = setBits ? slots[bit] : body;
         if (directDispatch) {
             // Forward activations are visible to the next test of the live word.
             const auto selected = wordMask(std::uint64_t{1} << bit);
@@ -456,23 +476,28 @@ void addLegacyComputeWord(std::vector<ModelFunction>& code, std::span<const part
             body.emplace_back("    " + active + " &= ~" + selected + ";", origin);
             if (shape.activity.perfCounters)
                 body.emplace_back("    ++perf_.computeBatchExecCount;", origin);
-        } else if (inlineBody) {
+        } else if (!setBits && inlineBody) {
             body.emplace_back(label + "{", origin);
         }
         if (inlineBody) {
-            body.insert(body.end(), std::make_move_iterator(local.begin()), std::make_move_iterator(local.end()));
-            if (!directDispatch) body.emplace_back("        break;", origin);
+            statements.insert(statements.end(), std::make_move_iterator(local.begin()),
+                              std::make_move_iterator(local.end()));
+            if (!directDispatch && !setBits) body.emplace_back("        break;", origin);
         } else {
             const auto leaf = "compute_node_" + std::to_string(node);
             addFunction(code, "[[gnu::noinline]] void", leaf, "bool& changed", std::move(local),
                         false, {}, {}, origin);
-            body.emplace_back(directDispatch ? "    " + leaf + "(changed);" : label + leaf + "(changed); break;",
-                              origin);
+            statements.emplace_back(directDispatch || setBits ? "    " + leaf + "(changed);"
+                                                              : label + leaf + "(changed); break;", origin);
         }
-        if (directDispatch || inlineBody) body.emplace_back(directDispatch ? "}" : "    }", origin);
+        if (directDispatch || (!setBits && inlineBody))
+            body.emplace_back(directDispatch ? "}" : "    }", origin);
     }
     if (!directDispatch) {
-        body.push_back("    }");
+        if (setBits)
+            appendSetBitDispatch(body, slots);
+        else
+            body.push_back("    }");
         body.push_back("}");
     }
     addFunction(code, "void", name, "std::uint64_t remaining, bool& changed", std::move(body));
@@ -481,8 +506,11 @@ void addLegacyComputeWord(std::vector<ModelFunction>& code, std::span<const part
 void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const partition::NodeId> nodes,
                           Shape& shape, const std::string& active, const std::string& name,
                           bool gated, bool inlineLimits, std::size_t maxOps,
-                          const partition::Schedule& schedule, bool provenance, bool directDispatch)
+                          const partition::Schedule& schedule, bool provenance, ActivityWordDispatch dispatchMode)
 {
+    const bool directDispatch = dispatchMode == ActivityWordDispatch::Direct;
+    const bool setBits = dispatchMode == ActivityWordDispatch::SetBits;
+    std::vector<Code> slots(setBits ? nodes.size() : 0);
     const auto activeAlias = "[[maybe_unused]] auto& activeWord = " + active + ";";
     Code body{
         "bool changed = false;",
@@ -490,7 +518,10 @@ void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const part
     };
     if (!directDispatch) {
         body.push_back("do {");
-        body.push_back("    switch (__builtin_ctzll(pending)) {");
+        if (!setBits)
+            body.push_back("    switch (__builtin_ctzll(pending)) {");
+        else if (nodes.size() > 1)
+            body.push_back("    const auto bit = __builtin_ctzll(pending);");
     }
     plan::InlineBudget inlineBudget(inlineLimits);
     for (std::size_t bit = 0; bit < nodes.size(); ++bit) {
@@ -498,14 +529,17 @@ void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const part
         const auto small = plan::isSmallComputeNode(shape, node, inlineLimits);
         auto origin = nodeOrigin(schedule, node, provenance);
         auto local = takeComputeBody(code, shape, node, false, maxOps, provenance, origin);
-        const auto dispatch = [&](std::string line) { body.emplace_back(std::move(line), origin); };
+        auto& statements = setBits ? slots[bit] : body;
+        const auto dispatch = [&](std::string line) { statements.emplace_back(std::move(line), origin); };
         const auto localShape = plan::planLocalComputeBody(shape, node, small, local, inlineBudget);
         const auto selected = std::uint64_t{1} << bit;
         // Each test reads the current word so forward activations can run in this scan.
         // A slot is visited once, leaving reactivations of earlier slots pending.
-        dispatch(directDispatch
-            ? "if (activeWord & " + wordMask(selected) + (gated ? " & eligible" : "") + ") {"
-            : "    case " + std::to_string(bit) + ": {");
+        if (!setBits) {
+            dispatch(directDispatch
+                ? "if (activeWord & " + wordMask(selected) + (gated ? " & eligible" : "") + ") {"
+                : "    case " + std::to_string(bit) + ": {");
+        }
         dispatch("        activeWord &= ~" + wordMask(selected) + ";");
         if (shape.activity.perfCounters) dispatch("        ++perf_.computeBatchExecCount;");
         if (localShape.sharedActivity) dispatch("        " + active + " = activeWord;");
@@ -515,7 +549,8 @@ void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const part
                 dispatch("        {");
                 dispatch("        " + activeAlias);
             }
-            body.insert(body.end(), std::make_move_iterator(local.begin()), std::make_move_iterator(local.end()));
+            statements.insert(statements.end(), std::make_move_iterator(local.begin()),
+                              std::make_move_iterator(local.end()));
             if (localShape.sharedActivity) dispatch("        }");
         } else {
             const auto leaf = "compute_node_" + std::to_string(node);
@@ -541,13 +576,17 @@ void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const part
             const auto later = ~(selected | (selected - 1));
             dispatch("        pending = " + (later == 0 ? std::string("0") :
                 "activeWord & " + wordMask(later) + (gated ? " & eligible" : "")) + ";");
-            dispatch("        break;");
+            if (!setBits) dispatch("        break;");
         }
-        dispatch(directDispatch ? "}" : "    }");
+        if (!setBits) dispatch(directDispatch ? "}" : "    }");
     }
     if (!directDispatch) {
-        body.push_back("    default: __builtin_unreachable();");
-        body.push_back("    }");
+        if (setBits) {
+            appendSetBitDispatch(body, slots);
+        } else {
+            body.push_back("    default: __builtin_unreachable();");
+            body.push_back("    }");
+        }
         body.push_back("} while (pending != 0);");
     }
     body.push_back(active + " = activeWord;");
@@ -701,7 +740,7 @@ void addCompute(Skeleton& model, const partition::Schedule& schedule, Shape& sha
         if (layout.scan == Scan::LocalSwitch) {
             addSwitchComputeWord(code[word], nodes, shape, active, name, layout.gated, layout.inlineLimits,
                                  options.maxFunctionOps, schedule, model.provenanceGraph,
-                                 options.activityWordDirectDispatch);
+                                 options.activityWordDispatch);
             dispatch[word] = layout.gated
                 ? "if (const auto eligible = " + eligible + "; const auto pending = " + active + " & eligible)\n"
                   "    changed |= " + name + "(pending, eligible);"
@@ -713,7 +752,7 @@ void addCompute(Skeleton& model, const partition::Schedule& schedule, Shape& sha
             else
                 addLegacyComputeWord(code[word], nodes, shape, active, name,
                                      layout.inlineLimits, options.maxFunctionOps,
-                                     schedule, model.provenanceGraph, options.activityWordDirectDispatch);
+                                     schedule, model.provenanceGraph, options.activityWordDispatch);
             dispatch[word] = "if (const auto eligible = " + eligible + "; " + active + " & eligible)\n"
                              "    " + name + "(eligible, changed);";
         }

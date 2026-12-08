@@ -5,6 +5,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -12,7 +14,7 @@
 namespace wolvrix::lib::transform::guide {
 
 struct BitView {
-    // Cycle i is bit i % 64 of word i / 64. Unused high bits are ignored.
+    // Sample i is bit i % 64 of word i / 64. Unused high bits are ignored.
     // The span must cover all samples.
     std::span<const std::uint64_t> words;
     std::size_t samples = 0;
@@ -28,11 +30,25 @@ double frequency(std::size_t activeCycles, std::size_t samples) noexcept;
 
 class Model {
 public:
+    // The files must originate from this exact simplified graph. Record keys
+    // are dense serialization ordinals and are mapped back to live IDs.
+    static Model load(const core::Graph& graph, const std::filesystem::path& samplePrefix);
+
     std::size_t sampleCount() const noexcept;
     BitView chg(core::ValueId value) const noexcept;
     BitView need(core::OperationId operation) const noexcept;
     BitView tru(core::ValueId condition) const noexcept;
+    std::size_t size(core::OperationId operation) const noexcept;
     std::size_t size(core::OperationKind kind, std::size_t width) const noexcept;
+
+    double executionFrequency(core::OperationId operation) const noexcept;
+    double mergedWakeFrequency(core::OperationId lhs, core::OperationId rhs) const noexcept;
+    std::size_t companionCycles(core::OperationId wake, core::OperationId companion) const noexcept;
+    double guardedExecutionFrequency(core::OperationId operation, core::ValueId condition) const noexcept;
+
+private:
+    struct Data;
+    std::shared_ptr<const Data> data_;
 };
 
 std::string modelSessionKey(const core::Graph& graph);

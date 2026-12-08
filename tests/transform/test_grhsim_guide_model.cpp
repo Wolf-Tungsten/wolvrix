@@ -1,9 +1,16 @@
 #include "dialect/grh/ops.hpp"
 #include "transform/grhsim-guide/model.hpp"
+#include "transform/grhsim-guide/size.hpp"
 #include "transform/pass_factory.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -44,7 +51,7 @@ void testEmptyModel()
     require(guide::countAnd(needed, trueWhen) == 1, "Expected always-active intersection");
     require(guide::countAndNot(changed, needed) == 0 && guide::frequency(0, model.sampleCount()) == 0.0,
             "Always-active records have no exclusive cycles");
-    require(model.size(grh::op::add, 8) == 1, "Expected the static size placeholder");
+    require(model.size(operation) == 1 && model.size(grh::op::add, 8) == 1, "Expected the default size");
 }
 
 void testSampleQueries()
@@ -62,18 +69,22 @@ void testSampleQueries()
     require(guide::frequency(guide::countOr(a, b), a.samples) == 0.5, "Expected activity in half the sample");
 }
 
-void testGuidePass()
+void testStaticSizes()
 {
-    core::Design design;
-    auto& graph = design.createGraph("top");
-    design.markAsTop("top");
+    require(guide::estimateEmissionSize(grh::op::constant, 64) == 1, "Scalar literal is one result store");
+    require(guide::estimateEmissionSize(grh::op::constant, 65) == 4, "Wide literal needs two shifted limbs");
+    require(guide::estimateEmissionSize(grh::op::div, 8) == 4, "Division includes a zero guard");
+    require(!guide::estimateEmissionSize(grh::op::registerDecl, 8), "State declarations have no estimate");
+}
+
+void runGuidePass(core::Design& design, core::SessionStore& session, std::span<const std::string_view> arguments)
+{
     const auto revision = design.revision();
-    core::SessionStore session;
     core::PassManagerOptions options;
     options.session = &session;
     core::PassManager manager(options);
     std::string error;
-    auto pass = transform::makePass("grhsim-guide", {}, error);
+    auto pass = transform::makePass("grhsim-guide", arguments, error);
     require(pass != nullptr, error);
     manager.addPass(std::move(pass));
     core::PassDiagnostics diagnostics;
@@ -81,8 +92,143 @@ void testGuidePass()
     require(result.success, diagnostics.messages().empty() ? "Guide model pass failed"
                                                            : diagnostics.messages().front().message);
     require(design.revision() == revision, "Guide model pass changed the graph");
+}
+
+void testGuidePass()
+{
+    core::Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    core::SessionStore session;
+    runGuidePass(design, session, {});
     const auto& model = core::requireSessionValue<guide::Model>(&session, guide::modelSessionKey(graph));
     require(model.sampleCount() == 0, "Guide model pass did not publish an empty model");
+}
+
+class SampleFixture {
+public:
+    SampleFixture()
+    {
+        const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+        directory_ = std::filesystem::temp_directory_path() / ("grhsim-guide-test-" + std::to_string(nonce));
+        require(std::filesystem::create_directory(directory_), "Cannot create test directory");
+    }
+
+    ~SampleFixture()
+    {
+        std::error_code ignored;
+        std::filesystem::remove_all(directory_, ignored);
+    }
+
+    SampleFixture(const SampleFixture&) = delete;
+    SampleFixture& operator=(const SampleFixture&) = delete;
+
+    std::filesystem::path prefix() const { return directory_ / "sample"; }
+
+    // Test rows each have eight phases. Negative means absent, zero means measured low.
+    void writeRows(std::string_view suffix, std::initializer_list<int> rows) const
+    {
+        auto path = prefix();
+        path += suffix;
+        std::ofstream output(path, std::ios::binary);
+        const auto writeLittle = [&](std::uint64_t value) {
+            for (int byte = 0; byte < 8; ++byte)
+                output.put(static_cast<char>((value >> (8 * byte)) & 0xff));
+        };
+        output << "GrhSig01";
+        writeLittle(rows.size());
+        writeLittle(8);
+        writeLittle(std::ranges::count_if(rows, [](int row) { return row > 0; }));
+        constexpr auto zeroRow = std::numeric_limits<std::uint64_t>::max();
+        auto rowOffset = 32 + rows.size() * 8;
+        for (const auto row : rows)
+            writeLittle(row < 0 ? zeroRow - 1 : row == 0 ? zeroRow : rowOffset++);
+        for (const auto row : rows) {
+            if (row > 0)
+                output.put(static_cast<char>(row));
+        }
+        output.close();
+        require(output.good(), "Cannot write test signatures");
+    }
+
+    void writeSizes() const
+    {
+        std::ofstream output(prefix().string() + ".size.tsv");
+        output << "kind\twidth\tsize\ngrh.bitNot\t1\t2\n";
+        output.close();
+        require(output.good(), "Cannot write test sizes");
+    }
+
+private:
+    std::filesystem::path directory_;
+};
+
+void testSampledGuidePass()
+{
+    core::Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const core::LogicalType bit{core::ValueType::Logic, 1, false, core::LogicDomain::TwoState, {}};
+    const auto erasedValue = graph.createTemporaryValue(bit);
+    const auto erasedOp = graph.createTemporaryOperation(grh::op::bitNot);
+    require(graph.eraseValue(erasedValue) && graph.eraseOp(erasedOp), "Cannot create ID gaps for the test");
+    const auto guard = graph.createTemporaryValue(bit);
+    const auto clearGuard = graph.createTemporaryValue(bit);
+    const auto addNot = [&] {
+        const auto operation = graph.createTemporaryOperation(grh::op::bitNot);
+        graph.addOperand(operation, guard);
+        graph.addResult(operation, graph.createTemporaryValue(bit));
+        return operation;
+    };
+    const auto a = addNot();
+    const auto b = addNot();
+    const auto absentGuard = graph.opResults(a).front();
+    require(a.index != 1 && guard.index != 1, "Expected physical IDs to differ from serial IDs");
+
+    const SampleFixture input;
+    input.writeRows(".signatures.bin", {0b01100100, 0, 0, 0});
+    input.writeRows(".need.signatures.bin", {0b01100100, 0b00100101});
+    input.writeRows(".tru.signatures.bin", {0b00100101, 0, -1, -1});
+    input.writeSizes();
+    const auto option = "-sample-signatures=" + input.prefix().string();
+    const std::string_view args[]{"-top=top", option};
+    core::SessionStore session;
+    runGuidePass(design, session, args);
+    const auto& model = core::requireSessionValue<guide::Model>(&session, guide::modelSessionKey(graph));
+    require(model.sampleCount() == 8, "Expected eight sampled phases");
+    require(guide::count(model.chg(guard)) == 3 && guide::count(model.chg(clearGuard)) == 0,
+            "Expected measured changes keyed by live graph IDs");
+    require(guide::count(model.tru(clearGuard)) == 0 && guide::count(model.tru(absentGuard)) == 8,
+            "Expected measured false to differ from absent");
+    require(model.size(a) == 2 && model.size(grh::op::bitNot, 1) == 2, "Expected the loaded static size");
+
+    require(model.executionFrequency(a) == 3.0 / 8 && model.executionFrequency(b) == 3.0 / 8,
+            "Execution frequency must count need bits");
+    require(model.mergedWakeFrequency(a, b) == 4.0 / 8,
+            "Merged wake frequency must count four phases");
+    require(model.companionCycles(a, b) == 1 && model.companionCycles(b, a) == 1,
+            "Expected one companion phase in each direction");
+    require(model.guardedExecutionFrequency(a, guard) == 2.0 / 8 &&
+                model.guardedExecutionFrequency(a, clearGuard) == 0 &&
+                model.guardedExecutionFrequency(a, absentGuard) == 3.0 / 8,
+            "Guarded frequency must count the measured intersection");
+    auto staleOp = a;
+    ++staleOp.generation;
+    const auto& other = design.createGraph("other");
+    auto foreignValue = guard;
+    foreignValue.graph = other.id();
+    require(model.executionFrequency(staleOp) == 1 && model.size(staleOp) == 1,
+            "A stale operation ID must use the unknown fallback");
+    require(guide::count(model.chg(foreignValue)) == 8, "Other graphs' IDs must not resolve here");
+
+    input.writeRows(".need.signatures.bin", {0b01100100});
+    bool rejected = false;
+    try {
+        guide::Model::load(graph, input.prefix());
+    } catch (const std::runtime_error& error) {
+        rejected = std::string_view(error.what()).find("key count") != std::string_view::npos;
+    }
+    require(rejected, "Expected a key-count mismatch to reject the model");
 }
 
 } // namespace
@@ -92,7 +238,9 @@ int main()
     try {
         testEmptyModel();
         testSampleQueries();
+        testStaticSizes();
         testGuidePass();
+        testSampledGuidePass();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

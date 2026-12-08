@@ -16,9 +16,12 @@ namespace wolvrix::lib::core::sample_replay {
 
 class SampleSignatureWriter {
 public:
-    SampleSignatureWriter(std::string prefix, std::size_t valueCount)
+    SampleSignatureWriter(std::string prefix, std::size_t valueCount,
+                          std::string keyPrefix = "v", std::string countColumn = "changed_phases",
+                          std::span<const uint8_t> included = {})
         : prefix_(std::move(prefix)), valueCount_(valueCount),
           bytesPerPhase_((valueCount_ + 7) / 8),
+          keyPrefix_(std::move(keyPrefix)), countColumn_(std::move(countColumn)), included_(included),
           scratchPath_(prefix_ + ".signature-phases.tmp"),
           scratch_(scratchPath_, std::ios::binary | std::ios::trunc) {
         if (!scratch_) {
@@ -113,7 +116,9 @@ public:
                     const auto bit = std::countr_zero(static_cast<unsigned>(bits));
                     const auto value = byteIndex * 8 + bit;
                     bits &= static_cast<uint8_t>(bits - 1);
-                    nonzero[value] = 1;
+                    if (included_.empty() || included_[value]) {
+                        nonzero[value] = 1;
+                    }
                 }
             }
         }
@@ -128,14 +133,20 @@ public:
             throw std::runtime_error("signature offset table is too large");
         }
         const auto rowsStart = headerBytes + valueCount_ * sizeof(uint64_t);
-        std::vector<uint64_t> offsets(valueCount_, std::numeric_limits<uint64_t>::max());
+        constexpr auto zeroOffset = std::numeric_limits<uint64_t>::max();
+        constexpr auto absentOffset = zeroOffset - 1;
+        std::vector<uint64_t> offsets(valueCount_, zeroOffset);
         uint64_t nextOffset = rowsStart;
         for (std::size_t value = 0; value < valueCount_; ++value) {
+            if (!included_.empty() && !included_[value]) {
+                offsets[value] = absentOffset;
+                continue;
+            }
             if (!nonzero[value]) {
                 continue;
             }
             offsets[value] = nextOffset;
-            if (bytesPerSignature > std::numeric_limits<uint64_t>::max() - nextOffset) {
+            if (nextOffset >= absentOffset || bytesPerSignature > absentOffset - nextOffset) {
                 throw std::runtime_error("signature output offset overflow");
             }
             nextOffset += bytesPerSignature;
@@ -150,13 +161,13 @@ public:
             writeLittle(binary, offset);
         }
         auto index = open(prefix_ + ".signatures.tsv", std::ios::out | std::ios::trunc);
-        index << "value_key\tvalue_id\tbyte_offset\tbyte_count\tchanged_phases\n";
+        const auto* keyType = keyPrefix_ == "o" ? "operation" : "value";
+        index << keyType << "_key\t" << keyType << "_id\tbyte_offset\tbyte_count\t" << countColumn_ << '\n';
         auto zeros = open(prefix_ + ".signatures.zero.tsv", std::ios::out | std::ios::trunc);
-        zeros << "value_key\tvalue_id\n";
+        zeros << keyType << "_key\t" << keyType << "_id\n";
         for (std::size_t value = 0; value < valueCount_; ++value) {
-            const auto key = "v:" + std::to_string(value + 1);
-            if (!nonzero[value]) {
-                zeros << key << '\t' << value + 1 << '\n';
+            if (offsets[value] == zeroOffset) {
+                zeros << keyPrefix_ << ':' << value + 1 << '\t' << value + 1 << '\n';
             }
         }
 
@@ -212,8 +223,7 @@ public:
                 for (std::size_t byte = 0; byte < bytesPerSignatureSize; ++byte) {
                     changes += static_cast<uint64_t>(std::popcount(static_cast<unsigned>(row[byte])));
                 }
-                const auto key = "v:" + std::to_string(value + 1);
-                index << key << '\t' << value + 1 << '\t' << offsets[value] << '\t'
+                index << keyPrefix_ << ':' << value + 1 << '\t' << value + 1 << '\t' << offsets[value] << '\t'
                       << bytesPerSignature << '\t' << changes << '\n';
             }
         }
@@ -261,6 +271,9 @@ private:
     std::string prefix_;
     std::size_t valueCount_;
     std::size_t bytesPerPhase_;
+    std::string keyPrefix_;
+    std::string countColumn_;
+    std::span<const uint8_t> included_;
     std::filesystem::path scratchPath_;
     std::ofstream scratch_;
     std::vector<Window> windows_;

@@ -167,6 +167,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-simplify/verify.cpp
     lib/transform/grhsim-guide/model.cpp
     lib/transform/grhsim-guide/passes.cpp
+    lib/transform/grhsim-guide/size.cpp
     lib/transform/grhsim-partition/checkpoint.cpp
     lib/transform/grhsim-partition/cones.cpp
     lib/transform/grhsim-partition/decode.cpp
@@ -1132,6 +1133,9 @@ target_link_libraries(inspect-firrtl-nodes PRIVATE wolvrix-lib)
 
 add_executable(grhsim-sample-replay app/grhsim_sample_replay.cpp)
 target_link_libraries(grhsim-sample-replay PRIVATE wolvrix-lib)
+
+add_executable(grhsim-guide-size app/grhsim_guide_size.cpp)
+target_link_libraries(grhsim-guide-size PRIVATE wolvrix-lib)
 
 # The frozen multi-gigabyte input is optional, outside the default CTest suite.
 add_executable(firrtl-target tests/ingest/test_firrtl_target.cpp)

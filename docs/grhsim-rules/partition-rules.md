@@ -54,6 +54,23 @@
 
 `partitionAgenda`、`duplicateAgenda`、`orderAgenda`、`orderedGraphAgenda`、`localAgenda`、`shapeAgenda` 和 `skeletonAgenda` 交给 `runAgenda`。v0 的有序单趟动作用 `CandidateSelection::All` 和 `AgendaStop::AfterScan`，组合与效果各自在同一步交错使用其适用动作。成环剥离用 `CandidateSelection::Best` 和 `AgendaStop::NoApplicableCandidate`，每次用状态优先键选择。分图与发射共同使用[调度模型](scheduling-model.md)的相位和正确性条款。
 
+## 分图指导模型
+
+`grhsim-guide` 将只读模型交给分图会话。接口以图内值 ID 查询 `chg(v)`、`tru(c)`，以运算 ID 查询 `need(o)`，另提供静态发射分量 `size(o)`。分图动作沿用本表判据。
+
+| 查询 | 定义 |
+| --- | --- |
+| `chg(v)` | 同窗内当前相位和上一相位的值均可比较且不同。 |
+| `need(o)` | 当前相位任一显式 SSA 操作数的 `chg` 位为 1。无操作数的运算每位为 0。 |
+| `tru(c)` | 取同一次重放的首轮值做非零判断。按值去重登记 `mux` 选择、`combArrayUpdate` 各组使能、写使能和掩码、任务与 DPI 调用条件、`fire` 门链及边沿脉冲。缺值或非零判断未知的相位在重放日志单列计数，签名位取 0。 |
+| `size(o)` | 按运算类型和位宽查规范发射体中运算符和赋值的数量。见 E-10～E-14、E-18。未覆盖的运算沿用单位分量。 |
+
+签名按窗口、周期、相位连续排列，窗首无前相位。执行频率为 `popcount(need(A))/N`，合并唤醒频率为 `popcount(need(A) OR need(B))/N`，只因 A 唤醒而 B 陪跑的相位数为 `popcount(need(A) AND NOT need(B))`，守卫内频率为 `popcount(need(A) AND tru(c))/N`。例如在 8 相位中，`01100100`、`00100101` 共同活动 2 相位，两方各独有 1 相位，合并共唤醒 4 相位。
+
+- **旁表** 同一前缀下的 `.signatures.bin`、`.need.signatures.bin`、`.tru.signatures.bin` 使用相同相位数。值和运算使用化简检查点中的序列化顺序。按 `kind`、`width` 查询的 `.size.tsv` 由 `make write_grhsim_sample_size` 独立生成。
+- **缺省** 无前缀时发布零样本模型，查询把每条记录视作在一个虚拟相位中活动，分量为 1。有前缀时，零签名表示采样窗口内始终为 0，缺席的键按全窗活动处理。
+- **代码位置** `lib/transform/grhsim-guide/passes.cpp` · `makeGuideModelPass`、`GuideModelPass::run`；`lib/transform/grhsim-guide/model.cpp` · `Model::load`、`Model::executionFrequency`、`Model::mergedWakeFrequency`、`Model::companionCycles`、`Model::guardedExecutionFrequency`；`lib/transform/grhsim-guide/size.cpp` · `emissionSizeWidth`、`estimateEmissionSize`。
+
 ## 规则条目
 
 ### P-01 准备解码候选并建立初始组合节点
@@ -571,6 +588,7 @@
 | `--oracle` | `partition.py suite` 必填，指定执行调度检查点验证的参考程序。 |
 | `checkpoint-dir` | 整机 `--checkpoint-dir` 缺省为最终 GRH 的父目录下 `event-staged/`，设置检查点、统计及计时的上级目录。 |
 | `GRHSIM_TRACK_PROVENANCE` | 环境值为 `1` 时启用 FIRRTL 来源，未设则关。LogPerf 包装的 `LOGPERF_PROVENANCE` 默认传 1。完整流程收集分图各 pass 的来源覆盖，按注册名标记 pass，指导模型用 `grhsim-guide`，统计用 `grhsim-stats/partition`。复制克隆保留来源，实现见 `lib/core/wolvrix.cpp` 的 `detail::firrtlProvenanceEnabled`。 |
+| `-sample-signatures=PREFIX`、`GRHSIM_GUIDE_SAMPLE_PREFIX` | 默认空。驱动将绝对文件前缀传给 `grhsim-guide`。采样前缀应与当前化简图对应。 |
 
 ## 校验清单
 

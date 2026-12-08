@@ -9,8 +9,9 @@ constexpr std::string_view passName = "grhsim-guide";
 
 class GuideModelPass final : public core::Pass {
 public:
-    explicit GuideModelPass(std::string top)
-        : Pass(std::string(passName), std::string(passName)), top_(std::move(top))
+    GuideModelPass(std::string top, std::string samplePrefix)
+        : Pass(std::string(passName), std::string(passName)), top_(std::move(top)),
+          samplePrefix_(std::move(samplePrefix))
     {
     }
 
@@ -32,12 +33,19 @@ public:
             error("GRHSIM guide model requires a single top graph or -top=NAME");
             return {.failed = true};
         }
-        setSessionValue(modelSessionKey(*graph), Model{}, std::string(passName));
+        try {
+            auto model = samplePrefix_.empty() ? Model{} : Model::load(*graph, samplePrefix_);
+            setSessionValue(modelSessionKey(*graph), std::move(model), std::string(passName));
+        } catch (const std::exception& exception) {
+            error(exception.what());
+            return {.failed = true};
+        }
         return {};
     }
 
 private:
     std::string top_;
+    std::string samplePrefix_;
 };
 
 } // namespace
@@ -45,16 +53,21 @@ private:
 std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view> arguments,
                                                std::string& error)
 {
-    if (arguments.empty())
-        return std::make_unique<GuideModelPass>(std::string{});
-
     constexpr std::string_view topPrefix = "-top=";
-    const auto argument = arguments.front();
-    if (arguments.size() == 1 && argument.starts_with(topPrefix) && argument.size() > topPrefix.size())
-        return std::make_unique<GuideModelPass>(std::string(argument.substr(topPrefix.size())));
-
-    error = std::string(passName) + " accepts only an optional -top=NAME";
-    return nullptr;
+    constexpr std::string_view samplePrefix = "-sample-signatures=";
+    std::string top;
+    std::string samples;
+    for (const auto argument : arguments) {
+        if (argument.starts_with(topPrefix) && argument.size() > topPrefix.size() && top.empty()) {
+            top = argument.substr(topPrefix.size());
+        } else if (argument.starts_with(samplePrefix) && argument.size() > samplePrefix.size() && samples.empty()) {
+            samples = argument.substr(samplePrefix.size());
+        } else {
+            error = std::string(passName) + " accepts optional -top=NAME and -sample-signatures=PREFIX";
+            return nullptr;
+        }
+    }
+    return std::make_unique<GuideModelPass>(std::move(top), std::move(samples));
 }
 
 } // namespace wolvrix::lib::transform::guide

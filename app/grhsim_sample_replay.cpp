@@ -1,5 +1,6 @@
 #include "core/load.hpp"
 #include "core/sample_replay.hpp"
+#include "grhsim_sample_activity.hpp"
 #include "grhsim_sample_signature_writer.hpp"
 
 #include <algorithm>
@@ -412,8 +413,8 @@ const core::Graph& selectGraph(const core::Design& design, std::string_view name
     throw std::runtime_error("specify the name of the simplified top graph");
 }
 
-bool replayWindows(const replay::ReplayPlan& plan, const std::vector<replay::Object>& objects,
-                   TraceReader& trace, const std::string& prefix) {
+bool replayWindows(const core::Graph& graph, const replay::ReplayPlan& plan,
+                   const std::vector<replay::Object>& objects, TraceReader& trace, const std::string& prefix) {
     auto counts = openOutput(prefix, ".counts.tsv");
     auto summary = openOutput(prefix, ".summary.tsv");
     auto mismatches = openOutput(prefix, ".mismatches.tsv");
@@ -426,6 +427,13 @@ bool replayWindows(const replay::ReplayPlan& plan, const std::vector<replay::Obj
     mismatches << "window_start\tcycle\tphase\tobject_key\tclass\treason\trecorded_writes\treplayed_writes\n";
     const auto threadCount = replayThreadCount();
     replay::SampleSignatureWriter signatures(prefix, plan.valueCount());
+    const auto activityStart = Clock::now();
+    replay::SampleActivityPlan activity(graph);
+    const auto activityPlanTime = std::chrono::duration_cast<Nanoseconds>(Clock::now() - activityStart);
+    replay::SampleSignatureWriter need(prefix + ".need", activity.operationCount(), "o", "needed_phases");
+    replay::SampleSignatureWriter truth(prefix + ".tru", plan.valueCount(), "v", "true_phases",
+                                        activity.conditionMask());
+    Nanoseconds needComputeTime{}, needOutputTime{}, truthComputeTime{}, truthOutputTime{};
     bool passed = true;
     bool terminal = false;
     uint64_t nextWindow = 0;
@@ -454,6 +462,8 @@ bool replayWindows(const replay::ReplayPlan& plan, const std::vector<replay::Obj
         std::map<std::string, uint64_t> missingOperations;
         PhaseReader phase(objects, trace);
         signatures.beginWindow(start, cycles, stride);
+        need.beginWindow(start, cycles, stride);
+        truth.beginWindow(start, cycles, stride);
 
         std::deque<PendingPhase> pending;
         WindowCounts window(plan.valueCount());
@@ -480,8 +490,20 @@ bool replayWindows(const replay::ReplayPlan& plan, const std::vector<replay::Obj
                 window.observeState(objects, item.stateInitial, item.expected);
             }
             ++phases;
+            auto begin = Clock::now();
+            const auto trueConditions = activity.truth(result.values);
+            auto computed = Clock::now();
+            truth.observe(trueConditions);
+            truthComputeTime += std::chrono::duration_cast<Nanoseconds>(computed - begin);
+            truthOutputTime += std::chrono::duration_cast<Nanoseconds>(Clock::now() - computed);
             window.observe(std::move(result.values), std::move(result.textValues));
             signatures.observe(window.changes());
+            begin = Clock::now();
+            const auto neededOperations = activity.need(window.changes());
+            computed = Clock::now();
+            need.observe(neededOperations);
+            needComputeTime += std::chrono::duration_cast<Nanoseconds>(computed - begin);
+            needOutputTime += std::chrono::duration_cast<Nanoseconds>(Clock::now() - computed);
             replayTime += std::chrono::duration_cast<Nanoseconds>(duration);
         };
 
@@ -529,6 +551,8 @@ bool replayWindows(const replay::ReplayPlan& plan, const std::vector<replay::Obj
             trace.fail("incomplete window before next record");
         }
         signatures.endWindow();
+        need.endWindow();
+        truth.endWindow();
         passed &= phases == matched && phases == requestedPhases;
         uint64_t covered = 0;
         ValueCounts totals;
@@ -555,9 +579,21 @@ bool replayWindows(const replay::ReplayPlan& plan, const std::vector<replay::Obj
                   << " replay_ns=" << replayTime.count() << " window_ns=" << windowTime.count() << '\n';
     }
     signatures.finish();
+    auto outputStart = Clock::now();
+    need.finish();
+    needOutputTime += std::chrono::duration_cast<Nanoseconds>(Clock::now() - outputStart);
+    outputStart = Clock::now();
+    truth.finish();
+    truthOutputTime += std::chrono::duration_cast<Nanoseconds>(Clock::now() - outputStart);
     counts.close();
     summary.close();
     mismatches.close();
+    std::cout << "activity need_operations=" << activity.operationCount()
+              << " tru_conditions=" << activity.conditionCount()
+              << " unavailable_condition_phases=" << activity.unavailableConditions()
+              << " activity_plan_ns=" << activityPlanTime.count()
+              << " need_compute_ns=" << needComputeTime.count() << " need_output_ns=" << needOutputTime.count()
+              << " tru_compute_ns=" << truthComputeTime.count() << " tru_output_ns=" << truthOutputTime.count() << '\n';
     return passed;
 }
 
@@ -574,7 +610,7 @@ int main(int argc, char** argv) {
         const auto objects = readObjects(argv[2]);
         TraceReader trace(argv[3]);
         const replay::ReplayPlan plan(graph, objects);
-        return replayWindows(plan, objects, trace, argv[4]) ? 0 : 1;
+        return replayWindows(graph, plan, objects, trace, argv[4]) ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << "grhsim-sample-replay: " << error.what() << '\n';
         return 2;

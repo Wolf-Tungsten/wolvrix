@@ -86,7 +86,7 @@
 | `-topo-mincut` | 关，`GRHSIM_PARTITION_TOPO_MINCUT=1` 开启 | 容量内按拓扑序做最小割装箱，P-05 | `grhsim-partition-merge` |
 | `-inline-capacity` | 关，`GRHSIM_PARTITION_INLINE_CAPACITY=1` 开启 | 容量中免计合格的已内化生产者，P-04、P-05 | `grhsim-partition-merge` |
 | `-boundary-cost`、`-fixed-cost`、`-wake-cost` | 依分图模式和 pass 取值 | 发布、进入和陪跑代价，P-05、P-06 | `grhsim-partition-merge`、`grhsim-partition-duplicate` |
-| `-epsilon`、`-max-members`、`-decisions-output`／`--duplicate-decisions` | 0、4、空，驱动默认关闭决定表 | 复制预算占图内运算总数的比例、生产者成员上限和决定表，P-06 | `grhsim-partition-duplicate` |
+| `-epsilon`、`-max-members`、`-decisions-output`／`--duplicate-decisions` | 0、4、空，驱动可读 `GRHSIM_PARTITION_DUPLICATE_EPSILON`、`GRHSIM_PARTITION_DUPLICATE_MAX_MEMBERS`、`GRHSIM_PARTITION_DUPLICATE_DECISIONS` | 复制预算占图内运算总数的比例、生产者成员上限和决定表，P-06 | `grhsim-partition-duplicate` |
 | `-widths`、`-cse`、`-dead`、`-selects`、`-loads`、`-known-bits`、`-wide-slices`、`-aggregates`、`-effect-nodes` | 均开 | 节点内改写和读写计划，P-13、S-11、S-13、S-14、S-16、S-23、S-24 | `grhsim-partition-local` |
 | `-max-function-ops` | 64 | 批次、分段和活动表分片的函数预算，P-20、P-23、P-24、E-06 | `grhsim-partition-shape`、`grhsim-partition-skeleton` |
 | `-max-tu-functions` | 32 | 活动表分片和翻译单元预算，P-24 | `grhsim-partition-skeleton` |

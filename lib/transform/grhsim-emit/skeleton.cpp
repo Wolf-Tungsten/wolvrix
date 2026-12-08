@@ -424,19 +424,22 @@ Code takeComputeBody(std::vector<ModelFunction>& functions, Shape& shape, partit
 void addLegacyComputeWord(std::vector<ModelFunction>& code, std::span<const partition::NodeId> nodes,
                           Shape& shape, const std::string& active, const std::string& name,
                           bool inlineLimits, std::size_t maxOps, const partition::Schedule& schedule,
-                          bool provenance)
+                          bool provenance, bool directDispatch)
 {
-    Code body{
-        "while (const auto pending = " + active + " & remaining) {",
-        "    const auto bit = __builtin_ctzll(pending);",
-        "    const auto selected = std::uint64_t{1} << bit;",
-        "    " + active + " &= ~selected;",
-        // Activations at or before this slot survive for the next round.
-        // Re-read active_ to observe forward activations in this word.
-        "    remaining &= ~(selected | (selected - 1));"
-    };
-    if (shape.activity.perfCounters) body.push_back("    ++perf_.computeBatchExecCount;");
-    body.push_back("    switch (bit) {");
+    Code body;
+    if (!directDispatch) {
+        body = {
+            "while (const auto pending = " + active + " & remaining) {",
+            "    const auto bit = __builtin_ctzll(pending);",
+            "    const auto selected = std::uint64_t{1} << bit;",
+            "    " + active + " &= ~selected;",
+            // Activations at or before this slot survive for the next round.
+            // Re-read active_ to observe forward activations in this word.
+            "    remaining &= ~(selected | (selected - 1));"
+        };
+        if (shape.activity.perfCounters) body.push_back("    ++perf_.computeBatchExecCount;");
+        body.push_back("    switch (bit) {");
+    }
     plan::InlineBudget inlineBudget(inlineLimits);
     for (std::size_t bit = 0; bit < nodes.size(); ++bit) {
         const auto node = nodes[bit];
@@ -445,35 +448,50 @@ void addLegacyComputeWord(std::vector<ModelFunction>& code, std::span<const part
         auto local = takeComputeBody(code, shape, node, shape.activity.dynamicCounts, maxOps,
                                      provenance, origin);
         const auto label = "    case " + std::to_string(bit) + ": ";
-        if (small && inlineBudget.fits(local)) {
+        const bool inlineBody = small && inlineBudget.fits(local);
+        if (directDispatch) {
+            // Forward activations are visible to the next test of the live word.
+            const auto selected = wordMask(std::uint64_t{1} << bit);
+            body.emplace_back("if (" + active + " & remaining & " + selected + ") {", origin);
+            body.emplace_back("    " + active + " &= ~" + selected + ";", origin);
+            if (shape.activity.perfCounters)
+                body.emplace_back("    ++perf_.computeBatchExecCount;", origin);
+        } else if (inlineBody) {
             body.emplace_back(label + "{", origin);
+        }
+        if (inlineBody) {
             body.insert(body.end(), std::make_move_iterator(local.begin()), std::make_move_iterator(local.end()));
-            body.emplace_back("        break;", origin);
-            body.emplace_back("    }", origin);
+            if (!directDispatch) body.emplace_back("        break;", origin);
         } else {
             const auto leaf = "compute_node_" + std::to_string(node);
             addFunction(code, "[[gnu::noinline]] void", leaf, "bool& changed", std::move(local),
                         false, {}, {}, origin);
-            body.emplace_back(label + leaf + "(changed); break;", origin);
+            body.emplace_back(directDispatch ? "    " + leaf + "(changed);" : label + leaf + "(changed); break;",
+                              origin);
         }
+        if (directDispatch || inlineBody) body.emplace_back(directDispatch ? "}" : "    }", origin);
     }
-    body.push_back("    }");
-    body.push_back("}");
+    if (!directDispatch) {
+        body.push_back("    }");
+        body.push_back("}");
+    }
     addFunction(code, "void", name, "std::uint64_t remaining, bool& changed", std::move(body));
 }
 
 void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const partition::NodeId> nodes,
                           Shape& shape, const std::string& active, const std::string& name,
                           bool gated, bool inlineLimits, std::size_t maxOps,
-                          const partition::Schedule& schedule, bool provenance)
+                          const partition::Schedule& schedule, bool provenance, bool directDispatch)
 {
     const auto activeAlias = "[[maybe_unused]] auto& activeWord = " + active + ";";
     Code body{
         "bool changed = false;",
-        "auto activeWord = " + (gated ? active : "pending") + ";",
-        "do {",
-        "    switch (__builtin_ctzll(pending)) {"
+        "auto activeWord = " + (gated ? active : "pending") + ";"
     };
+    if (!directDispatch) {
+        body.push_back("do {");
+        body.push_back("    switch (__builtin_ctzll(pending)) {");
+    }
     plan::InlineBudget inlineBudget(inlineLimits);
     for (std::size_t bit = 0; bit < nodes.size(); ++bit) {
         const auto node = nodes[bit];
@@ -483,8 +501,11 @@ void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const part
         const auto dispatch = [&](std::string line) { body.emplace_back(std::move(line), origin); };
         const auto localShape = plan::planLocalComputeBody(shape, node, small, local, inlineBudget);
         const auto selected = std::uint64_t{1} << bit;
-        const auto later = ~(selected | (selected - 1));
-        dispatch("    case " + std::to_string(bit) + ": {");
+        // Each test reads the current word so forward activations can run in this scan.
+        // A slot is visited once, leaving reactivations of earlier slots pending.
+        dispatch(directDispatch
+            ? "if (activeWord & " + wordMask(selected) + (gated ? " & eligible" : "") + ") {"
+            : "    case " + std::to_string(bit) + ": {");
         dispatch("        activeWord &= ~" + wordMask(selected) + ";");
         if (shape.activity.perfCounters) dispatch("        ++perf_.computeBatchExecCount;");
         if (localShape.sharedActivity) dispatch("        " + active + " = activeWord;");
@@ -515,19 +536,28 @@ void addSwitchComputeWord(std::vector<ModelFunction>& code, std::span<const part
             }
         }
         if (localShape.sharedActivity) dispatch("        activeWord = " + active + ";");
-        // Activations through this slot remain pending for the next round.
-        dispatch("        pending = " + (later == 0 ? std::string("0") :
-            "activeWord & " + wordMask(later) + (gated ? " & eligible" : "")) + ";");
-        dispatch("        break;");
-        dispatch("    }");
+        if (!directDispatch) {
+            // Activations through this slot remain pending for the next round.
+            const auto later = ~(selected | (selected - 1));
+            dispatch("        pending = " + (later == 0 ? std::string("0") :
+                "activeWord & " + wordMask(later) + (gated ? " & eligible" : "")) + ";");
+            dispatch("        break;");
+        }
+        dispatch(directDispatch ? "}" : "    }");
     }
-    body.push_back("    default: __builtin_unreachable();");
-    body.push_back("    }");
-    body.push_back("} while (pending != 0);");
+    if (!directDispatch) {
+        body.push_back("    default: __builtin_unreachable();");
+        body.push_back("    }");
+        body.push_back("} while (pending != 0);");
+    }
     body.push_back(active + " = activeWord;");
     body.push_back("return changed;");
-    addFunction(code, "bool", name, gated ? "std::uint64_t pending, std::uint64_t eligible" :
-                "std::uint64_t pending", std::move(body));
+    std::string parameters = "std::uint64_t pending";
+    if (gated) {
+        if (directDispatch) parameters.insert(0, "[[maybe_unused]] ");
+        parameters += ", std::uint64_t eligible";
+    }
+    addFunction(code, "bool", name, std::move(parameters), std::move(body));
 }
 
 void addStraightComputeWord(std::vector<ModelFunction>& code, std::span<const partition::NodeId> nodes,
@@ -670,7 +700,8 @@ void addCompute(Skeleton& model, const partition::Schedule& schedule, Shape& sha
         }
         if (layout.scan == Scan::LocalSwitch) {
             addSwitchComputeWord(code[word], nodes, shape, active, name, layout.gated, layout.inlineLimits,
-                                 options.maxFunctionOps, schedule, model.provenanceGraph);
+                                 options.maxFunctionOps, schedule, model.provenanceGraph,
+                                 options.activityWordDirectDispatch);
             dispatch[word] = layout.gated
                 ? "if (const auto eligible = " + eligible + "; const auto pending = " + active + " & eligible)\n"
                   "    changed |= " + name + "(pending, eligible);"
@@ -682,7 +713,7 @@ void addCompute(Skeleton& model, const partition::Schedule& schedule, Shape& sha
             else
                 addLegacyComputeWord(code[word], nodes, shape, active, name,
                                      layout.inlineLimits, options.maxFunctionOps,
-                                     schedule, model.provenanceGraph);
+                                     schedule, model.provenanceGraph, options.activityWordDirectDispatch);
             dispatch[word] = "if (const auto eligible = " + eligible + "; " + active + " & eligible)\n"
                              "    " + name + "(eligible, changed);";
         }

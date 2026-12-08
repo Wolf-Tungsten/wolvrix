@@ -614,6 +614,7 @@ bool applySkeletonOption(SkeletonOptions& options, std::string_view key, std::st
     if (key == "-activity-word-registers") setting = &options.activityWordRegisters;
     if (key == "-elide-perf-counters") setting = &options.elidePerfCounters;
     if (key == "-inline-limits") setting = &options.inlineLimits;
+    if (key == "-activity-word-direct-dispatch") setting = &options.activityWordDirectDispatch;
     if (!setting) return false;
     *setting = value == "1";
     return true;

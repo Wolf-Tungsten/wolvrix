@@ -179,10 +179,11 @@
   | --- | --- |
   | 普通 `switch` | 当前活动字与 `eligible` 相交非空才调用。取最低置位，按位分派并收窄后续扫描范围，通过 `bool& changed` 返回续轮请求。 |
   | 局部活动字 `switch` | 初始 `pending = active_[w] & eligible`，满字且所有门为真时直接用 `active_[w]`，入口省去 `eligible`。每次从本地字重算更晚的待处理位，出字时写回。`p_compute()` 以 `changed \|= compute_word_N(...)` 合并。 |
+  | `switch` 启用直接分派 | 保留字入口、字存储及节点内联形态，按槽号升序逐位测试当前活动字，有门时叠加入口计算的 `eligible`。直接条件分支进入节点正文或叶函数，槽执行数及顺序与位图分派相同。 |
   | `straight` | 按 8 槽一组，再逐位测试当前活动字；带门槽叠加 `eligible`，分片及组守卫走 P-25。续轮经 `bool& changed` 合并。 |
   | 字调用超批预算 | 调用分批，批入口透传 `bool& changed`，见 E-06。 |
 
-- **参数** 活动字固定 64 位。`-dispatch`、`--dispatch`、`--event-staged-dispatch`、`GRHSIM_PARTITION_DISPATCH` 对应的 pass 默认 `switch`。`-activity-word-registers`、`--activity-word-registers`、`--event-staged-activity-word-registers`、`GRHSIM_PARTITION_ACTIVITY_WORD_REGISTERS` 直接 pass 默认 0。`-inline-limits`、`--inline-limits`、`--event-staged-inline-limits`、`GRHSIM_PARTITION_INLINE_LIMITS` 直接 pass 默认 0，动态计数关闭时可为 `switch` 开启字节预算内联。这三组选项的 GRHSIM Python 驱动缺省不转发，Make 空。内联和局部字跨调用方式见 P-25，续轮和动态计数参数见 E-19、E-09。
+- **参数** 活动字固定 64 位。`-dispatch`、`--dispatch`、`--event-staged-dispatch`、`GRHSIM_PARTITION_DISPATCH` 对应的 pass 默认 `switch`。`-activity-word-registers`、`--activity-word-registers`、`--event-staged-activity-word-registers`、`GRHSIM_PARTITION_ACTIVITY_WORD_REGISTERS` 直接 pass 默认 0。`-inline-limits`、`--inline-limits`、`--event-staged-inline-limits`、`GRHSIM_PARTITION_INLINE_LIMITS` 直接 pass 默认 0，动态计数关闭时可为 `switch` 开启字节预算内联。这三组选项的 GRHSIM Python 驱动缺省不转发，Make 空。`-activity-word-direct-dispatch` 及其 Make 变量 `GRHSIM_ACTIVITY_WORD_DIRECT_DISPATCH` 默认 0，显式设 1 为 `switch` 启用直接分派。内联和局部字跨调用方式见 P-25，续轮和动态计数参数见 E-19、E-09。
 - **例子** 唤醒槽 65 → 置 `active_[1]` 的 bit 1。若字 1 选局部活动字 `switch` 且是无门满字，在该字非空时执行 `changed |= compute_word_1(pending);`，其余字的请求仍可经此标记累计。
 - **代码位置** `lib/transform/grhsim-emit/skeleton.cpp` · `addActivity`、`addCompute`、`addLegacyComputeWord`、`addSwitchComputeWord`、`addStraightComputeWord`、`splitBody`、`addPublicApi`、`ActivityPlan::markActive`；`include/transform/grhsim-emit/shape.hpp` · `activityWordBits`。
 - **相关代码** `lib/transform/grhsim-partition/skeleton.cpp` · `buildActivityPlan`、`planComputeWord`。

@@ -1,6 +1,5 @@
 #include "transform/pass_factory.hpp"
 
-#include "grhsim-stats.hpp"
 #include "transform/activity_schedule.hpp"
 #include "transform/alias_analysis.hpp"
 #include "transform/blackbox_guard.hpp"
@@ -10,16 +9,8 @@
 #include "transform/dead_code_elim.hpp"
 #include "transform/demo_stats.hpp"
 #include "transform/hier_flatten.hpp"
-#include "transform/grhsim-simplify/simplify.hpp"
-#include "transform/grhsim-guide/model.hpp"
-#include "transform/grhsim-partition/partition.hpp"
-#include "transform/grhsim-emit/emit.hpp"
-#include "transform/grhsim/grh-to-grhsim.hpp"
 #include "transform/expr_opt.hpp"
 #include "transform/used_bits.hpp"
-#include "transform/grhsim/split-event-output.hpp"
-#include "transform/grhsim/split-compute-nba.hpp"
-#include "transform/grhsim/activity-partition.hpp"
 #include "transform/instance_inline.hpp"
 #include "transform/latch_transparent_read.hpp"
 #include "transform/memory_init_check.hpp"
@@ -73,33 +64,6 @@ namespace wolvrix::lib::transform
             "alias-analysis",
             "pattern-detect",
             "common-expr",
-            "grh-to-grhsim",
-            "grhsim-simplify-two-state",
-            "grhsim-simplify-import",
-            "grhsim-simplify-normalize",
-            "grhsim-simplify-fold",
-            "grhsim-simplify-share",
-            "grhsim-simplify-cheapen",
-            "grhsim-simplify-state",
-            "grhsim-partition-decode",
-            "grhsim-simplify-verify",
-            "grhsim-stats",
-            "grhsim-guide",
-            "grhsim-partition-cones",
-            "grhsim-partition-coarsen",
-            "grhsim-partition-merge",
-            "grhsim-partition-duplicate",
-            "grhsim-partition-order",
-            "grhsim-partition-verify",
-            "grhsim-partition-local",
-            "grhsim-partition-shape",
-            "grhsim-partition-verify-plan",
-            "grhsim-partition-skeleton",
-            "grhsim-emit",
-            "split-event-output",
-            "activity-partition",
-            "event-free-activity-partition",
-            "split-compute-nba",
             "latch-transparent-read",
             "memory-read-retime",
             "slice-index-const",
@@ -124,124 +88,6 @@ namespace wolvrix::lib::transform
                                    std::string &error)
     {
         std::string normalized = normalizePassName(name);
-        if (normalized == event_staged::statsPassName)
-        {
-            constexpr std::string_view selector = "-part=";
-            std::string_view part;
-            std::vector<std::string_view> options;
-            options.reserve(args.size());
-            for (const auto argument : args)
-            {
-                if (!argument.starts_with(selector))
-                {
-                    options.push_back(argument);
-                    continue;
-                }
-                if (!part.empty() || argument.size() == selector.size())
-                {
-                    error = "Invalid grhsim-stats option: " + std::string(argument);
-                    return nullptr;
-                }
-                part = argument.substr(selector.size());
-            }
-            if (part == "simplify")
-                return event_staged::makeSimplifyStatsPass(options, error);
-            if (part == "partition")
-                return event_staged::makePartitionStatsPass(options, error);
-            if (part == "emit")
-                return event_staged::makeEmitStatsPass(options, error);
-            error = "grhsim-stats requires -part=simplify|partition|emit";
-            return nullptr;
-        }
-        if (normalized.starts_with("grhsim-simplify-"))
-            return simplify::makeSimplifyPass(normalized, args, error);
-        if (normalized == "grhsim-guide")
-            return guide::makeGuideModelPass(args, error);
-        if (normalized.starts_with("grhsim-partition-"))
-            return partition::makePartitionPass(normalized, args, error);
-        if (normalized == "grhsim-emit")
-            return emit::makeEmitPass(normalized, args, error);
-        const bool eventFreeActivity = normalized == "event-free-activity-partition";
-        const bool activity = normalized == "activity-partition" || eventFreeActivity;
-        if (normalized == "split-event-output" || activity ||
-            normalized == "split-compute-nba")
-        {
-            grhsim::ActivityPartitionOptions computeOptions;
-            bool foldScalarWrites = true;
-            std::unordered_set<std::string_view> seen;
-            for (const auto argument : args)
-            {
-                const auto separator = argument.find('=');
-                if (separator == std::string_view::npos) { error = "Expected -key=value"; return nullptr; }
-                const auto key = argument.substr(0, separator);
-                const auto value = argument.substr(separator + 1);
-                if (!seen.emplace(key).second) { error = "Duplicate partition option"; return nullptr; }
-                if (key == "-top" && !value.empty()) {
-                    computeOptions.top = value;
-                    continue;
-                }
-                if (normalized == "split-compute-nba" && key == "-fold-scalar-writes" &&
-                    (value == "0" || value == "1")) {
-                    foldScalarWrites = value == "1";
-                    continue;
-                }
-                if (activity) {
-                    if (!eventFreeActivity && (value == "1" || value == "0")) {
-                        if (key == "-absorb-state-reads") {
-                            computeOptions.absorbStateReads = value == "1";
-                            continue;
-                        }
-                    }
-                    if (eventFreeActivity && (value == "1" || value == "0")) {
-                        if (key == "-isolate-rising-calls") {
-                            computeOptions.isolateRisingCalls = value == "1";
-                            continue;
-                        }
-                        if (key == "-group-next-state") {
-                            computeOptions.groupNextState = value == "1";
-                            continue;
-                        }
-                        if (key == "-change-driven-system-tasks") {
-                            computeOptions.changeDrivenSystemTasks = value == "1";
-                            continue;
-                        }
-                    }
-                    if (key == "-merge-trace" && !value.empty()) {
-                        computeOptions.trace = value;
-                        continue;
-                    }
-                    uint32_t number = 0;
-                    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
-                    if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size()) {
-                        if (key == "-max-supernode-nodes" && number > 0) {
-                            computeOptions.maxSupernodeNodes = number;
-                            continue;
-                        }
-                        if (key == "-merge-when-size") {
-                            computeOptions.mergeWhenSize = number;
-                            continue;
-                        }
-                    }
-                }
-                error = "Invalid " + normalized + " option: " + std::string(key);
-                return nullptr;
-            }
-            if (normalized == "split-event-output")
-                return std::make_unique<grhsim::SplitEventOutputPass>(grhsim::SplitEventOutputOptions{computeOptions.top});
-            if (normalized == "split-compute-nba")
-                return std::make_unique<grhsim::SplitComputeNbaPass>(computeOptions.top, foldScalarWrites);
-            if (eventFreeActivity) {
-                if (computeOptions.isolateRisingCalls) {
-                    if (computeOptions.changeDrivenSystemTasks && seen.contains("-change-driven-system-tasks")) {
-                        error = "Cannot isolate rising calls with change-driven system tasks";
-                        return nullptr;
-                    }
-                    computeOptions.changeDrivenSystemTasks = false;
-                }
-                return std::make_unique<grhsim::EventFreeActivityPartitionPass>(std::move(computeOptions));
-            }
-            return std::make_unique<grhsim::ActivityPartitionPass>(std::move(computeOptions));
-        }
         if (normalized == "expr-opt" || normalized == "used-bits" || normalized == "split-nodes" || normalized == "constant-analysis" ||
             normalized == "alias-analysis" || normalized == "pattern-detect" || normalized == "common-expr")
         {
@@ -271,22 +117,6 @@ namespace wolvrix::lib::transform
             if (normalized == "pattern-detect") return std::make_unique<PatternDetectPass>(PatternDetectOptions{top, twoState});
             if (normalized == "common-expr") return std::make_unique<CommonExprPass>(CommonExprOptions{top});
             throw std::logic_error("unreachable GRH transform factory branch");
-        }
-        if (normalized == "grh-to-grhsim")
-        {
-            grhsim::GrhToGrhsimOptions options;
-            for (const auto argument : args)
-            {
-                if (argument.starts_with("-top=")) options.top = argument.substr(5);
-                else if (argument == "-logic-domain=2state") options.logicDomain = wolvrix::lib::core::LogicDomain::TwoState;
-                else if (argument == "-logic-domain=4state") options.logicDomain = wolvrix::lib::core::LogicDomain::FourState;
-                else
-                {
-                    error = "grh-to-grhsim accepts -top=<graph> and -logic-domain=2state|4state";
-                    return nullptr;
-                }
-            }
-            return std::make_unique<grhsim::GrhToGrhsimPass>(std::move(options));
         }
         if (normalized == "xmr-resolve")
         {
@@ -1360,11 +1190,6 @@ namespace wolvrix::lib::transform
                 }
             }
             return std::make_unique<StatsPass>(options);
-        }
-        if (normalized == "hrbcut")
-        {
-            error = "hrbcut pass has been removed";
-            return nullptr;
         }
         if (normalized == "repcut")
         {

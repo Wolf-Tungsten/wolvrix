@@ -2,14 +2,13 @@
 
 #include "core/detail/firrtl_provenance.hpp"
 #include "core/store.hpp"
-#include "emit/grhsim/readable-store.hpp"
 #include "native/diagnostics/to_python.hpp"
 #include "native/session/storage.hpp"
-#include "transform/grhsim-simplify/simplify.hpp"
 
 #include <algorithm>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -63,7 +62,8 @@ namespace wolvrix::app::pybind
         }
         if (!wolvrix::lib::core::detail::firrtlProvenanceEnabled())
             return Py_BuildValue("{s:s,s:N}", "symbol", graph->symbol().c_str(), "metadata", metadata);
-        using wolvrix::lib::transform::simplify::fixedPointBodyMetadata;
+        // Keep provenance counts for fixed-point bodies in existing GRH checkpoints.
+        constexpr std::string_view fixedPointBodyMetadata = "grhsim.simplify.fixed-point-body";
         auto coverage = wolvrix::lib::core::detail::firrtlCoverage(*graph);
         for (const auto& [name, body] : design->graphs()) {
             if (body.get() == graph || body->metadata(fixedPointBodyMetadata) !=
@@ -248,39 +248,6 @@ namespace wolvrix::app::pybind
         const auto result = store.store(*design, options);
         return makeActionResult(result.success && !diagnostics.hasError(),
                                 diagnostics.messages(),
-                                sessionDesignSourceManager(*session, designKey));
-    }
-
-    PyObject *py_session_store_text(PyObject *, PyObject *args, PyObject *kwargs)
-    {
-        PyObject *sessionObj = nullptr;
-        const char *designKey = nullptr;
-        const char *output = nullptr;
-        PyObject *topListObj = Py_None;
-        static const char *kwlist[] = {"session", "design", "output", "top", nullptr};
-        if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Oss|O", const_cast<char **>(kwlist),
-                                        &sessionObj, &designKey, &output, &topListObj)) return nullptr;
-        SessionHandle *session = getSessionHandle(sessionObj);
-        if (!session) return nullptr;
-        auto *design = sessionDesign(*session, designKey);
-        if (!design) { PyErr_Format(PyExc_KeyError, "design key not found: %s", designKey); return nullptr; }
-        std::vector<std::string> tops;
-        std::string error;
-        if (!parseStringList(topListObj, tops, error)) {
-            PyErr_SetString(PyExc_ValueError, error.c_str()); return nullptr;
-        }
-        const std::filesystem::path path(output);
-        if (path.filename().empty()) {
-            PyErr_SetString(PyExc_ValueError, "store_text(...) expects an output file path"); return nullptr;
-        }
-        wolvrix::lib::core::StoreDiagnostics diagnostics;
-        wolvrix::lib::emit::GrhsimReadableStore store(&diagnostics, &session->nativeValues);
-        wolvrix::lib::core::StoreOptions options;
-        options.outputFilename = path.filename().string();
-        if (!path.parent_path().empty()) options.outputDir = path.parent_path().string();
-        options.topOverrides = std::move(tops);
-        const auto result = store.store(*design, options);
-        return makeActionResult(result.success && !diagnostics.hasError(), diagnostics.messages(),
                                 sessionDesignSourceManager(*session, designKey));
     }
 

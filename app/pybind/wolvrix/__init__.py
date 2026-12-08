@@ -331,29 +331,6 @@ class Session:
             output=output,
         )
 
-    def store_text(
-        self,
-        *,
-        design: str,
-        output: str,
-        top: list[str] | None = None,
-    ) -> list[dict]:
-        """Export readable GRH entities, provenance, partitions and the current GrhSIM schedule."""
-        self._ensure_open()
-        success, diagnostics = _native.session_store_text(
-            self._capsule,
-            design=design,
-            output=output,
-            top=top or [],
-        )
-        return self._complete_action(
-            "store_text",
-            diagnostics,
-            success=bool(success),
-            design=design,
-            output=output,
-        )
-
     def emit_sv(
         self,
         *,
@@ -439,98 +416,6 @@ class Session:
         """Write native after inventory and the independently replayable evolution TSV."""
         self._ensure_open()
         return _native.session_semantic_exchange_finish(self._capsule, design=design, top=top, stage=stage)
-
-    def emit_grhsim_cpu_st_cpp(
-        self,
-        *,
-        design: str,
-        output: str,
-        top: list[str] | None = None,
-        max_function_lines: int = 1024,
-        max_tu_bytes: int = 1024 * 1024,
-        max_round: int = 100000,
-        waveform: bool = False,
-        trace_underscore_values: bool = False,
-        execution_counters: bool = False,
-        max_output_file_bytes: int = 4 * 1024 * 1024 * 1024,
-        inline_supernodes: bool = True,
-        branchless_publications: bool = True,
-        private_mux_regions: bool = True,
-        compact_boundaries: bool = True,
-        private_mux_threshold: int = 5,
-        inspection_artifacts: bool = True,
-        sparse_compute_bytes: str = "",
-        guard_compute_batches: bool = False,
-        guard_write_arguments: bool = False,
-        inline_compute_segment_bytes: int = 0,
-        nested_private_mux_regions: bool = False,
-        guard_inline_compute_words: bool = False,
-        dense_next_arrays: bool = False,
-        sparse_next_commit: bool = False,
-        compact_supernode_expressions: bool = False,
-        compact_next_arrays: bool = False,
-        compact_compute_dispatch: bool = False,
-        group_scalar_next: bool = False,
-        small_next_array_bytes: int = 0,
-        bitmap_next_array_rows: bool = False,
-        compute_inline_max_lines: int | None = None,
-    ) -> list[dict]:
-        """Emit readable C++ for the partitioned design with this session's NbaSchedule."""
-        self._ensure_open()
-        if not isinstance(max_output_file_bytes, int) or not 0 < max_output_file_bytes < 2**64:
-            raise ValueError("max_output_file_bytes must be a positive uint64")
-        if not isinstance(private_mux_threshold, int) or not 0 <= private_mux_threshold < 2**31:
-            raise ValueError("private_mux_threshold must be a nonnegative int32")
-        if not isinstance(inline_compute_segment_bytes, int) or not 0 <= inline_compute_segment_bytes < 2**64:
-            raise ValueError("inline_compute_segment_bytes must be a uint64")
-        if not isinstance(small_next_array_bytes, int) or not 0 <= small_next_array_bytes < 2**64:
-            raise ValueError("small_next_array_bytes must be a uint64")
-        inline_limit = {}
-        if compute_inline_max_lines is not None:
-            if not isinstance(compute_inline_max_lines, int) or not 0 <= compute_inline_max_lines < 2**31:
-                raise ValueError("compute_inline_max_lines must be a nonnegative int32")
-            inline_limit["compute_inline_max_lines"] = compute_inline_max_lines
-        success, diagnostics = _native.session_emit_grhsim_cpu_st_cpp(
-            self._capsule, design=design, output=output, top=top or [],
-            max_function_lines=max_function_lines, max_tu_bytes=max_tu_bytes,
-            max_round=max_round, waveform=bool(waveform),
-            trace_underscore_values=bool(trace_underscore_values),
-            execution_counters=bool(execution_counters),
-            max_output_file_bytes=max_output_file_bytes,
-            inline_supernodes=inline_supernodes,
-            branchless_publications=branchless_publications, private_mux_regions=private_mux_regions,
-            compact_boundaries=compact_boundaries, private_mux_threshold=private_mux_threshold,
-            inspection_artifacts=inspection_artifacts,
-            sparse_compute_bytes=sparse_compute_bytes,
-            guard_compute_batches=guard_compute_batches,
-            guard_write_arguments=guard_write_arguments,
-            inline_compute_segment_bytes=inline_compute_segment_bytes,
-            nested_private_mux_regions=nested_private_mux_regions,
-            guard_inline_compute_words=guard_inline_compute_words,
-            dense_next_arrays=dense_next_arrays,
-            sparse_next_commit=sparse_next_commit,
-            compact_supernode_expressions=compact_supernode_expressions,
-            compact_next_arrays=compact_next_arrays,
-            compact_compute_dispatch=compact_compute_dispatch,
-            group_scalar_next=group_scalar_next,
-            small_next_array_bytes=small_next_array_bytes,
-            bitmap_next_array_rows=bitmap_next_array_rows,
-            **inline_limit,
-        )
-        return self._complete_action(
-            "emit_grhsim_cpu_st_cpp", diagnostics, success=bool(success),
-            design=design, output=output,
-        )
-
-    def emit_grhsim_single_clock_cpu_st_cpp(
-        self, *, design: str, output: str, top: list[str] | None = None, **options,
-    ) -> list[dict]:
-        """Emit C++ from the single-clock activity partition and its NEXT layout."""
-        self._ensure_open()
-        success, diagnostics = _native.session_emit_grhsim_single_clock_cpu_st_cpp(
-            self._capsule, design=design, output=output, top=top or [], **options)
-        return self._complete_action("emit_grhsim_single_clock_cpu_st_cpp", diagnostics,
-                                     success=bool(success), design=design, output=output)
 
     def emit_verilator_repcut_package(
         self,
@@ -647,8 +532,8 @@ def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tupl
             if value is not None:
                 compiled.append(f"-{key.replace('_', '-')}={value}")
         _ensure_no_extra_named(canonical_name, local)
-    elif canonical_name in _GRHSIM_PASS_OPTIONS:
-        allowed = _GRHSIM_PASS_OPTIONS[canonical_name]
+    elif canonical_name in _GRH_PASS_OPTIONS:
+        allowed = _GRH_PASS_OPTIONS[canonical_name]
         local = dict(named)
         for key in allowed:
             value = local.pop(key, None)
@@ -696,14 +581,7 @@ def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tupl
     return canonical_name, compiled
 
 
-_GRHSIM_PASS_OPTIONS = {
-    "event-free-activity-partition": ("top", "max_supernode_nodes", "merge_when_size", "merge_trace",
-                                      "isolate_rising_calls", "group_next_state", "change_driven_system_tasks"),
-    "grh-to-grhsim": ("top", "logic_domain"),
-    "split-event-output": ("top",),
-    "split-compute-nba": ("top",),
-    "activity-partition": ("top", "max_supernode_nodes", "merge_when_size", "merge_trace",
-                           "absorb_state_reads"),
+_GRH_PASS_OPTIONS = {
     "expr-opt": ("top", "semantics"),
     "used-bits": ("top", "semantics"),
     "split-nodes": ("top", "semantics"),

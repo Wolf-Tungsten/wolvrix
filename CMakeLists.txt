@@ -1,26 +1,6 @@
 cmake_minimum_required(VERSION 3.26)
 project(wolvrix VERSION 0.1.0 LANGUAGES C CXX)
 
-find_package(Git QUIET)
-set(WOLVRIX_GIT_SHA "unknown")
-set(WOLVRIX_GIT_DATE "unknown")
-if (GIT_FOUND AND EXISTS "${CMAKE_SOURCE_DIR}/.git")
-    execute_process(
-        COMMAND "${GIT_EXECUTABLE}" rev-parse --short=12 HEAD
-        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-        OUTPUT_VARIABLE WOLVRIX_GIT_SHA
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET
-    )
-    execute_process(
-        COMMAND "${GIT_EXECUTABLE}" show -s --format=%cs HEAD
-        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-        OUTPUT_VARIABLE WOLVRIX_GIT_DATE
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET
-    )
-endif()
-
 # Toolchain / language
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -106,7 +86,7 @@ if (WOLVRIX_ENABLE_LIBFST AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/libfs
 elseif (NOT WOLVRIX_ENABLE_LIBFST)
     message(STATUS "libfst disabled by WOLVRIX_ENABLE_LIBFST=OFF")
 else()
-    message(WARNING "Vendored libfst not available; grhsim waveform emission will be unavailable")
+    message(WARNING "Vendored libfst not available; disabling libfst integration")
 endif()
 
 # Libraries
@@ -131,14 +111,8 @@ target_link_libraries(wolvrix-grh-core PUBLIC slang::slang)
 add_library(wolvrix::grh-core ALIAS wolvrix-grh-core)
 
 set(WOLVRIX_LIB_SOURCES
-    lib/core/sample_replay.cpp
     lib/dialect/grh/builders.cpp
     lib/dialect/grh/ops.cpp
-    lib/dialect/grhsim/ops.cpp
-    lib/emit/grhsim_runtime.cpp
-    lib/emit/grhsim/cpu-st-cpp.cpp
-    lib/emit/grhsim/function-writer.cpp
-    lib/emit/grhsim/readable-store.cpp
     lib/emit/system_verilog.cpp
     lib/emit/verilator_repcut_package.cpp
     lib/ingest/sv.cpp
@@ -155,42 +129,9 @@ set(WOLVRIX_LIB_SOURCES
     lib/ingest/firrtl/lower.cpp
     lib/transform/pass_factory.cpp
     lib/transform/activity_schedule.cpp
-    lib/transform/grhsim/validation.cpp
-    lib/transform/grhsim/grh-to-grhsim.cpp
-    lib/transform/grhsim-simplify/eliminate.cpp
-    lib/transform/grhsim-simplify/import.cpp
-    lib/transform/grhsim-simplify/local-rules.cpp
-    lib/transform/grhsim-simplify/normalize.cpp
-    lib/transform/grhsim-simplify/passes.cpp
-    lib/transform/grhsim-simplify/shape-rules.cpp
-    lib/transform/grhsim-simplify/state-declarations.cpp
-    lib/transform/grhsim-simplify/verify.cpp
-    lib/transform/grhsim-guide/model.cpp
-    lib/transform/grhsim-guide/passes.cpp
-    lib/transform/grhsim-guide/size.cpp
-    lib/transform/grhsim-partition/checkpoint.cpp
-    lib/transform/grhsim-partition/cones.cpp
-    lib/transform/grhsim-partition/decode.cpp
-    lib/transform/grhsim-partition/duplicate.cpp
-    lib/transform/grhsim-partition/order.cpp
-    lib/transform/grhsim-partition/local.cpp
-    lib/transform/grhsim-partition/partition.cpp
-    lib/transform/grhsim-partition/passes.cpp
-    lib/transform/grhsim-partition/shape.cpp
-    lib/transform/grhsim-partition/skeleton.cpp
-    lib/transform/grhsim-partition/verify.cpp
-    lib/transform/grhsim-partition/verify-plan.cpp
-    lib/transform/grhsim-emit/passes.cpp
-    lib/transform/grhsim-emit/shape.cpp
-    lib/transform/grhsim-emit/skeleton.cpp
-    lib/emit/grhsim-emit/writer.cpp
     lib/transform/expr_opt.cpp
     lib/transform/used_bits.cpp
     lib/transform/split_nodes.cpp
-    lib/transform/grhsim/split-event-output.cpp
-    lib/transform/grhsim/event-partition.cpp
-    lib/transform/grhsim/split-compute-nba.cpp
-    lib/transform/grhsim/activity-partition.cpp
     lib/transform/demo_stats.cpp
     lib/transform/const_fold.cpp
     lib/transform/redundant_elim.cpp
@@ -280,8 +221,6 @@ target_compile_definitions(wolvrix-lib
     PRIVATE
         WOLVRIX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
-set_source_files_properties(lib/transform/grhsim/activity-partition.cpp
-    PROPERTIES COMPILE_DEFINITIONS "WOLVRIX_GIT_SHA=\"${WOLVRIX_GIT_SHA}\"")
 set_target_properties(wolvrix-lib PROPERTIES
     BUILD_RPATH "$ORIGIN"
     INSTALL_RPATH "$ORIGIN"
@@ -487,81 +426,9 @@ add_executable(op-definition-tests tests/grh/test_op_definition.cpp)
 target_link_libraries(op-definition-tests PRIVATE wolvrix::grh-core)
 register_test_exe(op-definition-tests)
 
-add_executable(grhsim-dialect-tests tests/transform/test_grhsim_dialect.cpp)
-target_link_libraries(grhsim-dialect-tests PRIVATE wolvrix-lib)
-register_test_exe(grhsim-dialect-tests)
-
-add_executable(grh-to-grhsim-tests tests/transform/test_grh_to_grhsim.cpp)
-target_link_libraries(grh-to-grhsim-tests PRIVATE wolvrix-lib)
-register_test_exe(grh-to-grhsim-tests)
-
-add_executable(grhsim-simplify-import-test tests/transform/test_grhsim_simplify_import.cpp)
-target_link_libraries(grhsim-simplify-import-test PRIVATE wolvrix-lib)
-register_test_exe(grhsim-simplify-import-test)
-
-add_executable(grhsim-simplify-normalize-test tests/transform/test_grhsim_simplify_normalize.cpp)
-target_link_libraries(grhsim-simplify-normalize-test PRIVATE wolvrix-lib)
-register_test_exe(grhsim-simplify-normalize-test)
-
-add_executable(grhsim-simplify-pass-tests tests/transform/test_grhsim_simplify_passes.cpp)
-target_link_libraries(grhsim-simplify-pass-tests PRIVATE wolvrix-lib)
-register_test_exe(grhsim-simplify-pass-tests)
-
-add_executable(grhsim-guide-model-test tests/transform/test_grhsim_guide_model.cpp)
-target_link_libraries(grhsim-guide-model-test PRIVATE wolvrix-lib)
-register_test_exe(grhsim-guide-model-test)
-
-add_executable(grhsim-partition-pass-tests tests/transform/test_grhsim_partition_passes.cpp)
-target_link_libraries(grhsim-partition-pass-tests PRIVATE wolvrix-lib)
-register_test_exe(grhsim-partition-pass-tests)
-
-add_executable(grhsim-partition-order-test tests/transform/test_grhsim_partition_order.cpp)
-target_link_libraries(grhsim-partition-order-test PRIVATE wolvrix-lib)
-register_test_exe(grhsim-partition-order-test)
-
-add_executable(grhsim-partition-verify-test tests/transform/test_grhsim_partition_verify.cpp)
-target_link_libraries(grhsim-partition-verify-test PRIVATE wolvrix-lib)
-register_test_exe(grhsim-partition-verify-test)
-
-add_executable(grhsim-partition-interpreter-test tests/transform/test_grhsim_partition_interpreter.cpp)
-target_link_libraries(grhsim-partition-interpreter-test PRIVATE wolvrix-lib)
-register_test_exe(grhsim-partition-interpreter-test)
-
-add_executable(grhsim-emit-reference tests/transform/test_grhsim_emit_reference.cpp)
-target_link_libraries(grhsim-emit-reference PRIVATE wolvrix-lib)
-
-add_executable(grhsim-transform-tests tests/transform/test_grhsim_transforms.cpp)
-target_link_libraries(grhsim-transform-tests PRIVATE wolvrix-lib)
-target_compile_definitions(grhsim-transform-tests PRIVATE
-    WOLVRIX_GRHSIM_TRANSFORM_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-transforms")
-register_test_exe(grhsim-transform-tests)
-
-add_executable(grhsim-virtual-partition-tests tests/transform/test_grhsim_virtual_partitions.cpp)
-target_link_libraries(grhsim-virtual-partition-tests PRIVATE wolvrix-lib)
-target_compile_definitions(grhsim-virtual-partition-tests PRIVATE
-    WOLVRIX_GRHSIM_PARTITION_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partitions/virtual")
-register_test_exe(grhsim-virtual-partition-tests)
-
-add_executable(grhsim-firrtl-nodes tests/transform/test_grhsim_firrtl_nodes.cpp)
-target_link_libraries(grhsim-firrtl-nodes PRIVATE wolvrix-lib)
-target_compile_definitions(grhsim-firrtl-nodes PRIVATE
-    WOLVRIX_GRHSIM_PARTITION_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partitions/firrtl")
-register_test_exe(grhsim-firrtl-nodes)
-
-
-add_executable(grhsim-nba-schedule-tests tests/transform/test_grhsim_nba_schedule.cpp)
-target_link_libraries(grhsim-nba-schedule-tests PRIVATE wolvrix-lib)
-target_compile_definitions(grhsim-nba-schedule-tests PRIVATE
-    WOLVRIX_GRHSIM_PARTITION_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-partitions/nba")
-register_test_exe(grhsim-nba-schedule-tests)
-
-add_executable(grhsim-cpu-st-cpp-tests tests/emit/test_grhsim_cpu_st_cpp.cpp)
-target_link_libraries(grhsim-cpu-st-cpp-tests PRIVATE wolvrix-lib)
-target_include_directories(grhsim-cpu-st-cpp-tests PRIVATE tests/transform lib/emit/grhsim)
-target_compile_definitions(grhsim-cpu-st-cpp-tests PRIVATE
-    WOLVRIX_GRHSIM_PARTITION_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-cpu-st-cpp"
-    WOLVRIX_CPU_ST_TEST_FST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/external/libfst/src")
-register_test_exe(grhsim-cpu-st-cpp-tests)
+add_executable(transform-grh-passes tests/transform/test_grh_passes.cpp)
+target_link_libraries(transform-grh-passes PRIVATE wolvrix-lib)
+register_test_exe(transform-grh-passes)
 
 # GRH array construction
 add_executable(array-create-tests tests/grh/test_array_create.cpp)
@@ -716,11 +583,6 @@ target_compile_definitions(store-json-ir
 )
 
 register_test_exe(store-json-ir)
-
-add_executable(grhsim-readable-store tests/emit/test_grhsim_readable_store.cpp)
-target_link_libraries(grhsim-readable-store PRIVATE wolvrix-lib)
-target_compile_definitions(grhsim-readable-store PRIVATE WOLF_SV_EMIT_ARTIFACT_DIR="${EMIT_ARTIFACT_DIR}")
-register_test_exe(grhsim-readable-store)
 
 add_executable(store-load-origin-attrs
     tests/store/test_store_load_origin_attrs.cpp
@@ -1128,12 +990,6 @@ add_executable(inspect-firrtl app/inspect_firrtl.cpp)
 target_link_libraries(inspect-firrtl PRIVATE wolvrix-lib)
 add_executable(inspect-firrtl-nodes app/inspect_firrtl_nodes.cpp)
 target_link_libraries(inspect-firrtl-nodes PRIVATE wolvrix-lib)
-
-add_executable(grhsim-sample-replay app/grhsim_sample_replay.cpp)
-target_link_libraries(grhsim-sample-replay PRIVATE wolvrix-lib)
-
-add_executable(grhsim-guide-size app/grhsim_guide_size.cpp)
-target_link_libraries(grhsim-guide-size PRIVATE wolvrix-lib)
 
 # The frozen multi-gigabyte input is optional, outside the default CTest suite.
 add_executable(firrtl-target tests/ingest/test_firrtl_target.cpp)

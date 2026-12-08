@@ -17,7 +17,7 @@ namespace core = wolvrix::lib::core;
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 4 && argc != 5) throw std::invalid_argument("usage: inspect-firrtl-nodes INPUT MODULE REPORT [MAX_SUPERNODE_NODES]");
+        if (argc != 4) throw std::invalid_argument("usage: inspect-firrtl-nodes INPUT MODULE REPORT");
         const auto started = std::chrono::steady_clock::now();
         core::SessionStore session;
         auto indexed = fi::indexFile(argv[1], "frozen-xs");
@@ -53,8 +53,20 @@ int main(int argc, char** argv) {
         const auto snapshot = [&](std::string_view stage) {
             in::node::recordRetention(graph);
             report << "stage=" << stage << " operations=" << graph.operations().size() << '\n';
-            const auto retention = graph.metadata("firrtl.nodeRetention");
-            for (const auto& value : std::get<std::vector<std::string>>(*retention)) report << value << '\n';
+            if (const auto retention = graph.metadata("firrtl.nodeRetention")) {
+                for (const auto& value : std::get<std::vector<std::string>>(*retention)) report << value << '\n';
+            } else if (const auto* tree = graph.semanticTree()) {
+                std::size_t members = 0;
+                std::size_t anchors = 0;
+                for (const auto node : tree->nodeIds()) {
+                    members += tree->operations(node).size();
+                    anchors += tree->anchors(node).size();
+                }
+                report << "semantic-nodes=" << tree->size() << '\n'
+                       << "semantic-operation-memberships=" << members << '\n'
+                       << "semantic-anchors=" << anchors << '\n'
+                       << "semantic-bindings=" << graph.semanticBindings().size() << '\n';
+            }
             report.flush();
         };
         snapshot("ingested");
@@ -72,38 +84,21 @@ int main(int argc, char** argv) {
             }
             report << "pass-us=" << name << ':' << std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - passStarted).count() << '\n';
-            for (const auto& entry : diagnostics.messages())
-                if (entry.message.find("compute_nodes=") != std::string::npos) report << entry.message << '\n';
             snapshot(name);
         };
         execute("hier-flatten");
-        execute("simplify", {"-semantics=2state"});
-        execute("grh-to-grhsim");
-        if (argc == 5) {
-            execute("split-event-output");
-            const auto split = wolvrix::lib::core::StoreJson{}.storeToString(design);
-            if (!split) throw std::invalid_argument("split checkpoint store failed");
-            report << "split-checkpoint-bytes=" << split->size() << '\n';
-            std::ofstream splitFile(std::string(argv[3]) + ".split.json");
-            splitFile << *split;
-            if (!splitFile) throw std::invalid_argument("split checkpoint write failed");
-            const std::string capacity = "-max-supernode-nodes=" + std::string(argv[4]);
-            const std::string trace = "-merge-trace=" + std::string(argv[3]) + ".merge.tsv";
-            execute("activity-partition", {capacity, trace});
-            execute("split-compute-nba");
-            // Save the actual schedule/IR checkpoint for review and CPU reemit.
-            const auto final = wolvrix::lib::core::StoreJson{}.storeToString(design);
-            if (!final) throw std::invalid_argument("partition checkpoint store failed");
-            std::ofstream checkpoint(std::string(argv[3]) + ".json");
-            checkpoint << *final;
-            if (!checkpoint) throw std::invalid_argument("partition checkpoint write failed");
+        if (graph.semanticTree()) {
+            execute("constant-analysis", {"-semantics=2state"});
+            execute("dead-code-elim");
+        } else {
+            execute("simplify", {"-semantics=2state"});
         }
         const auto json = wolvrix::lib::core::StoreJson{}.storeToString(design);
         if (!json) throw std::invalid_argument("node checkpoint store failed");
         auto restored = core::Design::fromJsonString(*json);
         in::node::recordRetention(*restored.findGraph(argv[2]));
         report << "checkpoint-bytes=" << json->size() << '\n';
-        // Measure serialization overhead against the same executable graph.
+        // Measure legacy Node attribute serialization against the same executable graph.
         // This stripped copy is for the census only, never a resumable checkpoint.
         for (const auto& [name, current] : restored.graphs()) {
             for (const auto op : current->operations()) in::node::write(*current, op, {});

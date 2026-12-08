@@ -1,29 +1,36 @@
-#include "grhsim_oracle.hpp"
+#include "../../lib/transform/rewrite.hpp"
 #include "core/detail/rewrite_provenance.hpp"
+#include "core/store.hpp"
+#include "core/transform.hpp"
+#include "core/wolvrix.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
-#include "../../lib/transform/grhsim/rewrite.hpp"
-
-#include "core/store.hpp"
-#include "transform/pass_factory.hpp"
-#include "transform/grhsim/grh-to-grhsim.hpp"
-#include "transform/grhsim/expr-opt.hpp"
-#include "transform/grhsim/used-bits.hpp"
+#include "slang/numeric/SVInt.h"
 #include "transform/alias_analysis.hpp"
-#include "transform/constant_analysis.hpp"
 #include "transform/common_expr.hpp"
+#include "transform/constant_analysis.hpp"
+#include "transform/dead_code_elim.hpp"
+#include "transform/expr_opt.hpp"
+#include "transform/pass_factory.hpp"
 #include "transform/pattern_detect.hpp"
 #include "transform/split_nodes.hpp"
-#include "transform/dead_code_elim.hpp"
+#include "transform/used_bits.hpp"
 #include "transform/verify.hpp"
 
 #include <algorithm>
-#include <filesystem>
+#include <array>
+#include <cstdint>
+#include <initializer_list>
 #include <iostream>
-#include <random>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace transform = wolvrix::lib::transform;
-namespace sim = transform::grhsim;
 using ::wolvrix::lib::core::OperationKind;
 
 namespace {
@@ -95,16 +102,12 @@ bool run(::wolvrix::lib::core::Design& design, std::unique_ptr<::wolvrix::lib::c
     if (!result.success) for (const auto& message : diagnostics.messages()) std::cerr << message.message << '\n';
     return result.success;
 }
-std::size_t count(const ::wolvrix::lib::core::Graph& graph, OperationKind kind) {
-    return std::count_if(graph.operations().begin(), graph.operations().end(), [&](auto op) { return graph.opKind(op) == kind; });
-}
 ::wolvrix::lib::core::Design roundTrip(const ::wolvrix::lib::core::Design& design) {
     wolvrix::lib::core::StoreJson store;
     const auto json = store.storeToString(design); require(json.has_value(), "checkpoint store failed");
     auto loaded = ::wolvrix::lib::core::Design::fromJsonString(*json);
     require(run(loaded, std::make_unique<transform::GrhVerifyPass>()), "checkpoint verify failed"); return loaded;
 }
-void convert(::wolvrix::lib::core::Design& design) { require(run(design, std::make_unique<sim::GrhToGrhsimPass>()), "conversion failed"); }
 
 void testOperandReplacement() {
     Builder b;
@@ -128,14 +131,14 @@ void testOperandReplacement() {
             require(indices == wanted, "replacement use-list differs");
         }
     };
-    sim::detail::replaceOperands(b.graph, op, b.graph.opOperands(op));
+    transform::detail::replaceOperands(b.graph, op, b.graph.opOperands(op));
     check({a, c, a, d});
-    sim::detail::replaceOperands(b.graph, op, b.graph.opOperands(op).subspan(1, 2));
+    transform::detail::replaceOperands(b.graph, op, b.graph.opOperands(op).subspan(1, 2));
     check({c, a});
     const std::array grown{d, a, a, c, d};
-    sim::detail::replaceOperands(b.graph, op, grown);
+    transform::detail::replaceOperands(b.graph, op, grown);
     check({d, a, a, c, d});
-    sim::detail::replaceOperands(b.graph, op, {});
+    transform::detail::replaceOperands(b.graph, op, {});
     check({});
 
     // Repeated arguments and non-creation-order erasure exercise the moved
@@ -162,36 +165,6 @@ void testOperandReplacement() {
     b.graph.freeze();
     b.graph.replaceAllUses(c, d);
     require(b.graph.eraseOp(b.graph.valueDef(appended)), "reloaded use backlinks differ");
-}
-
-void compare(const ::wolvrix::lib::core::Design& reference, const ::wolvrix::lib::core::Design& candidate, const std::vector<std::string>& probes,
-             uint32_t samples, std::string_view stem) {
-    grhsim_test::Oracle old(*reference.findGraph("top"), probes), current(*candidate.findGraph("top"), probes);
-    std::mt19937_64 random(417);
-    const auto path = std::filesystem::path(WOLVRIX_GRHSIM_TRANSFORM_ARTIFACT_DIR) / (std::string(stem) + ".observations.txt");
-    std::filesystem::create_directories(path.parent_path()); std::ofstream log(path);
-    for (unsigned epoch = 0; epoch < 3; ++epoch) {
-        old.init(); current.init();
-        for (uint32_t step = 0; step < samples; ++step) {
-            std::map<std::string, uint64_t> inputs;
-            for (const auto& port : reference.findGraph("top")->inputPorts()) inputs.emplace(port.name, random());
-            if (inputs.contains("clk")) inputs["clk"] = step % 2;
-            if (inputs.contains("reset")) inputs["reset"] = step % 11 != 0;
-            const auto expected = old.eval(inputs), actual = current.eval(inputs);
-            if (expected != actual) {
-                log << "mismatch epoch=" << epoch << " step=" << step << '\n';
-                for (const auto& [key, value] : expected.outputs) log << "old output " << key << '=' << value << '\n';
-                for (const auto& [key, value] : actual.outputs) log << "new output " << key << '=' << value << '\n';
-                for (const auto& effect : expected.effects) log << "old effect " << effect << '\n';
-                for (const auto& effect : actual.effects) log << "new effect " << effect << '\n';
-                throw std::runtime_error(std::string(stem) + " execution differs at " + std::to_string(step));
-            }
-            log << epoch << ':' << step << " rounds=" << actual.rounds.size() << '\n';
-            for (const auto& [key, value] : actual.states) log << "state " << key << '=' << value << '\n';
-            for (const auto& [key, value] : actual.outputs) log << "output " << key << '=' << value << '\n';
-            for (const auto& effect : actual.effects) log << "effect " << effect << '\n';
-        }
-    }
 }
 
 void testGenerateGroupMembershipIndex() {
@@ -232,7 +205,7 @@ void testF22Passes() {
         const auto muxOp = b.graph.valueDef(mux);
         const auto view = b.compute(::wolvrix::lib::dialect::grh::op::assign, b.type(8), {mux});
         b.output("out", view);
-        require(run(b.design, std::make_unique<sim::ExprOptPass>()), "F22 ExprOpt failed");
+        require(run(b.design, std::make_unique<transform::ExprOptPass>()), "F22 ExprOpt failed");
         require(std::find(b.graph.operations().begin(), b.graph.operations().end(), muxOp) != b.graph.operations().end() &&
                     b.graph.opKind(muxOp) == ::wolvrix::lib::dialect::grh::op::assign,
                 "F22 ExprOpt did not rewrite the same-arm mux without hidden DCE");
@@ -251,7 +224,7 @@ void testF22Passes() {
         const auto muxOp = b.graph.valueDef(mux);
         const auto view = b.compute(::wolvrix::lib::dialect::grh::op::assign, b.type(8), {mux});
         b.output("out", view);
-        require(run(b.design, std::make_unique<sim::ExprOptPass>()), "F22 structural ExprOpt failed");
+        require(run(b.design, std::make_unique<transform::ExprOptPass>()), "F22 structural ExprOpt failed");
         require(std::find(b.graph.operations().begin(), b.graph.operations().end(), muxOp) !=
                     b.graph.operations().end() && b.graph.opKind(muxOp) == ::wolvrix::lib::dialect::grh::op::assign,
                 "F22 ExprOpt did not rewrite a structurally redundant mux without hidden DCE");
@@ -278,7 +251,7 @@ void testF22Passes() {
         b.write(::wolvrix::lib::dialect::grh::op::registerWritePort, state, {enable, data, clk});
         const auto deadPure = b.compute(::wolvrix::lib::dialect::grh::op::bitNot, b.type(8), {data});
         const auto deadPureOp = b.graph.valueDef(deadPure);
-        const bool usedBitsOk = run(b.design, std::make_unique<sim::UsedBitsPass>(), nullptr, false);
+        const bool usedBitsOk = run(b.design, std::make_unique<transform::UsedBitsPass>(), nullptr, false);
         require(usedBitsOk, "F22 UsedBits failed");
         require(::wolvrix::lib::dialect::grh::stateLogicalType(b.graph, state).width == 3,
                 "F22 UsedBits kept a declared state at its original width");
@@ -297,7 +270,7 @@ void testF22Passes() {
         auto twoState = b.type(8); twoState.domain = ::wolvrix::lib::core::LogicDomain::TwoState;
         const auto state = b.state("random_wide", twoState, {::wolvrix::lib::dialect::grh::InitKind::Random});
         b.output("low", b.slice(b.read(state), 0, 3));
-        require(run(b.design, std::make_unique<sim::UsedBitsPass>(), nullptr, false), "F22 random UsedBits failed");
+        require(run(b.design, std::make_unique<transform::UsedBitsPass>(), nullptr, false), "F22 random UsedBits failed");
         require(::wolvrix::lib::dialect::grh::stateLogicalType(b.graph, state).width == 3,
                 "F22 UsedBits rejected a random scalar initializer");
     }
@@ -313,34 +286,20 @@ void testF24UsedBitsIndexedReadKeepsFullIndex() {
         {::wolvrix::lib::dialect::grh::InitKind::Constant, "128'h0f0e0d0c0b0a09080706050403020100"}, false);
     b.output("selected", b.read(state, {indexView}));
     b.output("index_low", b.slice(computedIndex, 0, 1));
-    auto reference = roundTrip(b.design);
+    roundTrip(b.design);
 
     // The low-bit output alone would narrow computedIndex to one bit. The
     // indexed read must demand all four address bits through the assign view.
-    require(run(b.design, std::make_unique<sim::UsedBitsPass>(), nullptr, false),
+    require(run(b.design, std::make_unique<transform::UsedBitsPass>(), nullptr, false),
             "F24 UsedBits indexed-read fixture failed");
     require(b.graph.valueWidth(computedIndex) == 4 && b.graph.valueWidth(indexView) == 4,
             "F24 UsedBits narrowed an observable indexed-read address");
     require(run(b.design, std::make_unique<transform::GrhVerifyPass>()),
             "F24 UsedBits left a live invalid assign before the DCE boundary");
-    {
-        grhsim_test::Oracle original(*reference.findGraph("top")), rewritten(b.graph);
-        for (uint64_t index = 0; index < 16; ++index) {
-            const std::map<std::string, uint64_t> inputs{{"index", index}};
-            require(original.eval(inputs) == rewritten.eval(inputs),
-                    "F24 UsedBits changed an indexed state read before DCE");
-        }
-    }
     require(run(b.design, std::make_unique<transform::DeadCodeElimPass>(), nullptr, false),
             "F24 explicit DCE failed after indexed-read demand propagation");
     require(run(b.design, std::make_unique<transform::GrhVerifyPass>()),
             "F24 indexed-read fixture became invalid after explicit DCE");
-    grhsim_test::Oracle original(*reference.findGraph("top")), rewritten(b.graph);
-    for (uint64_t index = 0; index < 16; ++index) {
-        const std::map<std::string, uint64_t> inputs{{"index", index}};
-        require(original.eval(inputs) == rewritten.eval(inputs),
-                "F24 UsedBits/DCE changed the selected row for a four-bit address");
-    }
 }
 
 void testF24UsedBitsPreservesFourStateArithmetic() {
@@ -355,41 +314,21 @@ void testF24UsedBitsPreservesFourStateArithmetic() {
         const auto result = b.compute(kind, b.type(multiply ? 16 : 9), {lhs, rhs});
         b.output("low", b.slice(result, 0, 4));
         auto reference = roundTrip(b.design);
-        const auto allX = slang::SVInt::createFillX(4, false).toString(slang::LiteralBase::Hex, true, 4);
-        const auto checkUnknowns = [&] {
-            grhsim_test::Oracle original(*reference.findGraph("top"), {}, nullptr, true);
-            grhsim_test::Oracle rewritten(b.graph, {}, nullptr, true);
-            const auto expected = original.eval({});
-            require(expected.outputs.at("low") == allX,
-                    "F24 high-X arithmetic fixture did not produce an unknown low result");
-            require(expected == rewritten.eval({}),
-                    "F24 UsedBits discarded high unknown arithmetic dependencies");
-        };
-
-        require(run(b.design, std::make_unique<sim::UsedBitsPass>(), nullptr, false),
+        require(run(b.design, std::make_unique<transform::UsedBitsPass>(), nullptr, false),
                 "F24 FourState arithmetic UsedBits failed");
         require(b.graph.valueWidth(packed) == 8 && b.graph.valueWidth(lhs) == (multiply ? 8 : 9) &&
                     b.graph.valueWidth(result) == (multiply ? 16 : 9),
                 "F24 UsedBits narrowed FourState arithmetic or its operand cone");
         require(run(b.design, std::make_unique<transform::GrhVerifyPass>()),
                 "F24 FourState arithmetic became invalid before explicit DCE");
-        checkUnknowns();
         require(run(b.design, std::make_unique<transform::DeadCodeElimPass>(), nullptr, false),
                 "F24 explicit DCE failed after FourState arithmetic UsedBits");
         require(run(b.design, std::make_unique<transform::GrhVerifyPass>()),
                 "F24 FourState arithmetic became invalid after explicit DCE");
-        checkUnknowns();
 
-        // Folding before TwoState projection must retain the original X
-        // result, which the conversion policy then projects to zero.
         require(run(reference, std::make_unique<transform::ConstantAnalysisPass>()) &&
                     run(b.design, std::make_unique<transform::ConstantAnalysisPass>()),
                 "F24 high-X arithmetic constant analysis failed");
-        convert(reference); convert(b.design);
-        grhsim_test::Oracle original(*reference.findGraph("top")), rewritten(b.graph);
-        const auto projected = original.eval({});
-        require(projected.outputs.at("low") == "4'h0" && projected == rewritten.eval({}),
-                "F24 UsedBits changed arithmetic after folding and TwoState projection");
     }
 
     // TwoState arithmetic retains the modular low-prefix optimization.
@@ -402,23 +341,17 @@ void testF24UsedBitsPreservesFourStateArithmetic() {
             auto type = b.graph.valueLogicalType(value); type.domain = ::wolvrix::lib::core::LogicDomain::TwoState;
             b.graph.setValueLogicalType(value, type);
         }
-        auto reference = roundTrip(b.design);
-        require(run(b.design, std::make_unique<sim::UsedBitsPass>(), nullptr, false),
+        roundTrip(b.design);
+        require(run(b.design, std::make_unique<transform::UsedBitsPass>(), nullptr, false),
                 "F24 TwoState arithmetic UsedBits failed");
         require(b.graph.valueWidth(result) == 4,
                 "F24 UsedBits stopped narrowing TwoState arithmetic");
         require(run(b.design, std::make_unique<transform::GrhVerifyPass>()),
                 "F24 TwoState arithmetic became invalid after UsedBits");
-        grhsim_test::Oracle original(*reference.findGraph("top")), rewritten(b.graph);
-        for (uint64_t lhsBits = 0; lhsBits < 256; ++lhsBits) {
-            const std::map<std::string, uint64_t> inputs{{"lhs", lhsBits}, {"rhs", 255 - lhsBits}};
-            require(original.eval(inputs) == rewritten.eval(inputs),
-                    "F24 UsedBits changed TwoState arithmetic low bits");
-        }
     }
 }
 
-void testGrhToGrhsimSemanticTree() {
+void testSemanticTreePassValidation() {
     {
         Builder b;
         const auto zero = b.constant(8, "8'h00"), input = b.input("input", 8);
@@ -442,8 +375,8 @@ void testGrhToGrhsimSemanticTree() {
                 b.graph.operations().size() == opCount && b.graph.semanticNodeState(node) == state &&
                 b.graph.semanticBindings().size() == 1 && b.graph.semanticBindings().front() == binding,
                 "constant-analysis changed result identity, source binding or performed hidden DCE");
-        grhsim_test::Oracle oracle(b.graph);
-        require(slang::SVInt::fromString(oracle.eval({{"input", 123}}).outputs.at("out")).as<uint64_t>() == 0,
+        const auto literal = ::wolvrix::lib::core::readAttribute<std::string>(b.graph, operation, "constValue");
+        require(literal && slang::SVInt::fromString(*literal).as<uint64_t>() == 0,
                 "constant-analysis failed independent and-zero result");
     }
     {
@@ -467,21 +400,6 @@ void testGrhToGrhsimSemanticTree() {
                 diagnostics.messages().front().message.find("SemanticTree Node membership") != std::string::npos,
                 "pass accepted unsupported SemanticTree Nodes: " + name);
     }
-
-    // A plain SV-style graph has no SemanticTree. Conversion must keep that
-    // representation valid and must not invent source identities.
-    Builder plain;
-    const auto plainClk = plain.input("clk"), plainEnable = plain.input("enable"), plainData = plain.input("data", 8);
-    const auto plainState = plain.state("plain_state", plain.type(8), {::wolvrix::lib::dialect::grh::InitKind::Constant, "8'h00"});
-    const auto plainRead = plain.read(plainState);
-    plain.output("out", plainRead);
-    plain.write(::wolvrix::lib::dialect::grh::op::registerWritePort, plainState, {plainEnable, plainData, plainClk});
-    convert(plain.design);
-    require(!plain.graph.semanticTree(), "grh-to-grhsim created a SemanticTree for a plain graph");
-    for (const auto op : plain.graph.operations())
-        require(plain.graph.opSemanticIds(op).empty(), "plain conversion invented operation SemanticIds");
-    for (const auto value : plain.graph.values())
-        require(plain.graph.valueSemanticIds(value).empty(), "plain conversion invented value SemanticIds");
 }
 
 void testF23SplitNodes() {
@@ -515,7 +433,6 @@ void testF23SplitNodes() {
                 b.graph.operations().end(),
             "F23 explicit DCE did not reclaim the unused wide producer");
 
-    convert(b.design);
     roundTrip(b.design);
 }
 
@@ -530,7 +447,7 @@ void testF24SplitNodesShapedInputView() {
             for (const auto [lo, width] : std::array{std::pair{0, 9}, std::pair{9, 5}, std::pair{14, 10}})
                 b.slice(flat, lo, width);
         b.output("selected", selected);
-        auto reference = roundTrip(b.design);
+        roundTrip(b.design);
 
         require(run(b.design, std::make_unique<transform::SplitNodesPass>()),
                 "SplitNodes failed to slice an array through a scalar assignment");
@@ -544,13 +461,6 @@ void testF24SplitNodesShapedInputView() {
         require(b.graph.opKind(view) == ::wolvrix::lib::dialect::grh::op::sliceStatic &&
                     b.graph.opOperands(view)[0] == input,
                 "SplitNodes did not preserve the shaped source of the scalar slice");
-
-        grhsim_test::Oracle original(*reference.findGraph("top")), rewritten(b.graph);
-        for (uint64_t bits = 0; bits < 256; ++bits) {
-            const std::map<std::string, uint64_t> inputs{{"array", bits * 0x010101u}};
-            require(original.eval(inputs) == rewritten.eval(inputs),
-                    "SplitNodes changed the bits extracted from a shaped input");
-        }
     }
 }
 
@@ -573,7 +483,7 @@ void testF24SplitNodesRecursiveOperandsAndAttributes() {
         for (const auto [lo, width] : std::array{std::pair{0, 3}, std::pair{3, 6}, std::pair{9, 5}, std::pair{14, 2}})
             b.slice(joined, lo, width);
     b.output("low", low); b.output("high", high);
-    auto reference = roundTrip(b.design);
+    roundTrip(b.design);
     require(run(b.design, std::make_unique<transform::SplitNodesPass>()),
             "SplitNodes failed while recursive slicing grew shared graph pools");
     for (const auto value : {low, high}) {
@@ -586,13 +496,6 @@ void testF24SplitNodesRecursiveOperandsAndAttributes() {
                     ::wolvrix::lib::core::readAttribute<std::vector<std::string>>(b.graph, clone, "originModules") ==
                         std::vector<std::string>{"top$source"},
                 "SplitNodes did not preserve source attributes across graph pool growth");
-    }
-    grhsim_test::Oracle original(*reference.findGraph("top")), rewritten(b.graph);
-    for (uint64_t bits = 0; bits < 512; ++bits) {
-        const std::map<std::string, uint64_t> inputs{
-            {"a", bits * 0x0101u}, {"c", (bits * 0x132du) & 0xffffu}, {"select", bits & 1}};
-        require(original.eval(inputs) == rewritten.eval(inputs),
-                "SplitNodes changed a recursively sliced mux expression");
     }
 }
 
@@ -1008,7 +911,7 @@ int main() {
         testF22Passes();
         testF24UsedBitsIndexedReadKeepsFullIndex();
         testF24UsedBitsPreservesFourStateArithmetic();
-        testGrhToGrhsimSemanticTree();
+        testSemanticTreePassValidation();
         testF23ConstantAnalysis();
         testConstantAnalysisTopology();
         testF23CommonExpr();
@@ -1020,6 +923,6 @@ int main() {
         testF23PatternDetect();
         testF23AliasAnalysis();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-    std::cout << "GRH-based GrhSIM conversion/optimization observations agree\n";
+    std::cout << "GRH transform tests passed\n";
     return 0;
 }

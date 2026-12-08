@@ -1,13 +1,17 @@
 #include "core/load.hpp"
 #include "core/sample_replay.hpp"
+#include "grhsim_sample_signature_writer.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -16,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -39,6 +44,20 @@ enum EventFlag : uint8_t {
 
 bool isState(const replay::Object& object) {
     return object.category == "register" || object.category == "memory";
+}
+
+std::size_t replayThreadCount() {
+    const char* configured = std::getenv("GRHSIM_SAMPLE_REPLAY_THREADS");
+    if (!configured || !*configured) {
+        return std::max(1u, std::thread::hardware_concurrency());
+    }
+    std::size_t count = 0;
+    const auto end = configured + std::char_traits<char>::length(configured);
+    const auto parsed = std::from_chars(configured, end, count);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !count || count > 256) {
+        throw std::runtime_error("GRHSIM_SAMPLE_REPLAY_THREADS must be between 1 and 256");
+    }
+    return count;
 }
 
 uint32_t parseNumber(std::string_view text) {
@@ -293,7 +312,7 @@ public:
         : values(valueCount), previous_(valueCount), changes_((valueCount + 7) / 8) {}
 
     void observe(std::vector<OptionalValue> current,
-                 std::vector<std::pair<uint32_t, std::string_view>> text, std::ostream& bitmap) {
+                 std::vector<std::pair<uint32_t, std::string_view>> text) {
         std::fill(changes_.begin(), changes_.end(), 0);
         for (std::size_t i = 0; i < current.size(); ++i) {
             if (!current[i]) {
@@ -311,11 +330,11 @@ public:
             observe(slot, previousText != previousText_.end() && previousText->first == slot,
                     [&] { return previousText->second != value; });
         }
-        bitmap.write(reinterpret_cast<const char*>(changes_.data()),
-                     static_cast<std::streamsize>(changes_.size()));
         previous_ = std::move(current);
         previousText_ = std::move(text);
     }
+
+    std::span<const uint8_t> changes() const { return changes_; }
 
     void observeState(const std::vector<replay::Object>& objects, const replay::Snapshot& initial,
                       const replay::Snapshot& final) {
@@ -350,13 +369,6 @@ private:
     std::vector<uint8_t> changes_;
 };
 
-template<typename T>
-void writeLittle(std::ostream& stream, T value) {
-    for (std::size_t byte = 0; byte < sizeof(T); ++byte) {
-        stream.put(static_cast<char>((value >> (byte * 8)) & 0xff));
-    }
-}
-
 std::ofstream openOutput(const std::string& prefix, const char* suffix) {
     auto stream = std::ofstream(prefix + suffix, std::ios::binary);
     if (!stream) {
@@ -365,6 +377,16 @@ std::ofstream openOutput(const std::string& prefix, const char* suffix) {
     stream.exceptions(std::ios::badbit | std::ios::failbit);
     return stream;
 }
+
+struct PendingPhase {
+    uint64_t cycle = 0;
+    uint32_t ordinal = 0;
+    bool terminal = false;
+    replay::Snapshot stateInitial;
+    replay::Snapshot expected;
+    std::vector<uint32_t> recordedWrites;
+    std::future<std::pair<replay::PhaseResult, Clock::duration>> result;
+};
 
 void writeMap(std::ostream& destination, const std::map<std::string, uint64_t>& counts) {
     bool first = true;
@@ -393,7 +415,6 @@ const core::Graph& selectGraph(const core::Design& design, std::string_view name
 bool replayWindows(const replay::ReplayPlan& plan, const std::vector<replay::Object>& objects,
                    TraceReader& trace, const std::string& prefix) {
     auto counts = openOutput(prefix, ".counts.tsv");
-    auto bitmap = openOutput(prefix, ".changes.bin");
     auto summary = openOutput(prefix, ".summary.tsv");
     auto mismatches = openOutput(prefix, ".mismatches.tsv");
 
@@ -401,11 +422,10 @@ bool replayWindows(const replay::ReplayPlan& plan, const std::vector<replay::Obj
     summary << "window_start\trequested_cycles\tphases_per_cycle\tphases\tmatched_phases"
                "\tterminal_phases\tmismatch_objects\tvalues\tcovered_values\tevaluated_value_phases"
                "\tcompared_value_phases\tchanged_value_phases\tcompared_state_phases\tchanged_state_phases"
-               "\treplay_ns\twindow_ns\tmismatch_reasons\tmissing_operations\n";
+               "\tmismatch_reasons\tmissing_operations\n";
     mismatches << "window_start\tcycle\tphase\tobject_key\tclass\treason\trecorded_writes\treplayed_writes\n";
-    bitmap << "GrhChg01";
-    writeLittle(bitmap, static_cast<uint64_t>(plan.valueCount()));
-
+    const auto threadCount = replayThreadCount();
+    replay::SampleSignatureWriter signatures(prefix, plan.valueCount());
     bool passed = true;
     bool terminal = false;
     uint64_t nextWindow = 0;
@@ -426,54 +446,79 @@ bool replayWindows(const replay::ReplayPlan& plan, const std::vector<replay::Obj
         const auto requestedPhases = cycles * stride;
 
         uint64_t phases = 0;
+        uint64_t scheduledPhases = 0;
         uint64_t matched = 0;
         uint64_t mismatchObjects = 0;
         Nanoseconds replayTime{};
         std::map<std::string, uint64_t> mismatchReasons;
         std::map<std::string, uint64_t> missingOperations;
         PhaseReader phase(objects, trace);
+        signatures.beginWindow(start, cycles, stride);
+
+        std::deque<PendingPhase> pending;
         WindowCounts window(plan.valueCount());
 
-        bitmap.put('W');
-        writeLittle(bitmap, start);
-        writeLittle(bitmap, cycles);
-        writeLittle(bitmap, stride);
-
-        while ((tag = trace.tag()) == 'E') {
-            const auto cycle = trace.little<uint64_t>();
-            const auto ordinal = trace.little<uint32_t>();
-            if (terminal || phases >= requestedPhases ||
-                cycle != start + phases / stride || ordinal != phases % stride) {
-                trace.fail("unexpected phase position");
-            }
-            terminal = !phase.read(phases == 0);
-            const auto replayStart = Clock::now();
-            auto result = plan.replay({phase.initial, phase.inputs, phase.external});
-            replayTime += std::chrono::duration_cast<Nanoseconds>(Clock::now() - replayStart);
+        auto consume = [&] {
+            auto item = std::move(pending.front());
+            pending.pop_front();
+            auto [result, duration] = item.result.get();
             for (const auto& [operation, count] : result.missingOperations) {
                 missingOperations[operation] += count;
             }
-
-            if (!terminal) {
-                const auto differences = plan.verify(result, phase.final, phase.writes);
+            if (!item.terminal) {
+                const auto differences = plan.verify(result, item.expected, item.recordedWrites);
                 matched += differences.empty();
                 mismatchObjects += differences.size();
                 for (const auto& [id, issue] : differences) {
                     const auto& object = objects.at(id);
                     const auto reason = replay::issueName(issue);
                     ++mismatchReasons[std::string(reason)];
-                    mismatches << start << '\t' << cycle << '\t' << ordinal << '\t' << object.key
-                               << '\t' << object.category << '\t' << reason << '\t' << phase.writes[id]
-                               << '\t' << result.writes[id] << '\n';
+                    mismatches << start << '\t' << item.cycle << '\t' << item.ordinal << '\t'
+                               << object.key << '\t' << object.category << '\t' << reason << '\t'
+                               << item.recordedWrites[id] << '\t' << result.writes[id] << '\n';
                 }
-                window.observeState(objects, phase.initial, phase.final);
+                window.observeState(objects, item.stateInitial, item.expected);
             }
             ++phases;
-            bitmap.put(terminal ? 'T' : 'E');
-            window.observe(std::move(result.values), std::move(result.textValues), bitmap);
+            window.observe(std::move(result.values), std::move(result.textValues));
+            signatures.observe(window.changes());
+            replayTime += std::chrono::duration_cast<Nanoseconds>(duration);
+        };
+
+        while ((tag = trace.tag()) == 'E') {
+            const auto cycle = trace.little<uint64_t>();
+            const auto ordinal = trace.little<uint32_t>();
+            if (terminal || scheduledPhases >= requestedPhases ||
+                cycle != start + scheduledPhases / stride || ordinal != scheduledPhases % stride) {
+                trace.fail("unexpected phase position");
+            }
+            terminal = !phase.read(scheduledPhases == 0);
+            auto initial = phase.initial;
+            auto stateInitial = initial;
+            auto expected = phase.final;
+            auto recordedWrites = phase.writes;
+            auto inputs = phase.inputs;
+            auto external = phase.external;
+            const auto launch = threadCount == 1 ? std::launch::deferred : std::launch::async;
+            auto result = std::async(launch,
+                [&plan, initial = std::move(initial), inputs = std::move(inputs),
+                 external = std::move(external)]() mutable {
+                    const auto replayStart = Clock::now();
+                    auto value = plan.replay({initial, inputs, external});
+                    return std::pair{std::move(value), Clock::now() - replayStart};
+                });
+            pending.push_back({cycle, ordinal, terminal, std::move(stateInitial), std::move(expected),
+                               std::move(recordedWrites), std::move(result)});
+            ++scheduledPhases;
             phase.advance();
+            if (pending.size() >= threadCount) {
+                consume();
+            }
         }
 
+        while (!pending.empty()) {
+            consume();
+        }
         if (!phases) {
             trace.fail("empty sample window");
         }
@@ -483,6 +528,7 @@ bool replayWindows(const replay::ReplayPlan& plan, const std::vector<replay::Obj
         if (tag != std::char_traits<char>::eof() && phases != requestedPhases) {
             trace.fail("incomplete window before next record");
         }
+        signatures.endWindow();
         passed &= phases == matched && phases == requestedPhases;
         uint64_t covered = 0;
         ValueCounts totals;
@@ -498,18 +544,18 @@ bool replayWindows(const replay::ReplayPlan& plan, const std::vector<replay::Obj
         summary << start << '\t' << cycles << '\t' << stride << '\t' << phases << '\t' << matched << '\t'
                 << terminal << '\t' << mismatchObjects << '\t' << plan.valueCount() << '\t' << covered << '\t'
                 << totals.evaluated << '\t' << totals.compared << '\t' << totals.changed << '\t'
-                << window.stateCompared << '\t' << window.stateChanged << '\t' << replayTime.count() << '\t'
-                << windowTime.count() << '\t';
+                << window.stateCompared << '\t' << window.stateChanged << '\t';
         writeMap(summary, mismatchReasons);
         summary << '\t';
         writeMap(summary, missingOperations);
         summary << '\n';
         std::cout << "window " << start << " phases=" << phases << " matched=" << matched
                   << " values=" << covered << '/' << plan.valueCount()
-                  << " mismatched_object_phases=" << mismatchObjects << '\n';
+                  << " mismatched_object_phases=" << mismatchObjects
+                  << " replay_ns=" << replayTime.count() << " window_ns=" << windowTime.count() << '\n';
     }
+    signatures.finish();
     counts.close();
-    bitmap.close();
     summary.close();
     mismatches.close();
     return passed;

@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <numeric>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -58,6 +59,8 @@ struct Options {
     bool unboundedWrites = false;
     bool sameActivity = false;
     bool splitActivity = false;
+    bool splitSharedCensus = false;
+    std::optional<double> splitSharedBudget;
     std::size_t splitActivityMinMembers = defaultSplitActivityMinMembers;
     std::size_t boundaryCost = 0;
     std::size_t wakeCost = defaultWakeCost;
@@ -243,6 +246,30 @@ public:
                         if (!profile)
                             throw std::runtime_error("Cannot read stage-two partition profile " +
                                                      options_.partitionProfile.string());
+                    }
+                    if (options_.splitSharedBudget && (profile.is_open() || guideModel.sampleCount()))
+                        throw std::invalid_argument("Stage-two shared value splitting requires an unsampled partition without a profile");
+                    if (options_.splitSharedBudget || options_.splitSharedCensus) {
+                        const auto split = splitSharedValues(graph, schedule, options_.splitSharedBudget);
+                        const auto& cones = split.coneSizes;
+                        const auto& safe = split.effectSafeConeSizes;
+                        info(graph, "partition split shared census: exact_two=" +
+                                    std::to_string(std::accumulate(cones.begin(), cones.end(), std::size_t{})) +
+                                    " cone_1=" + std::to_string(cones[0]) +
+                                    " cone_2_4=" + std::to_string(cones[1]) +
+                                    " cone_5_16=" + std::to_string(cones[2]) +
+                                    " cone_gt_16=" + std::to_string(cones[3]) +
+                                    " effect_safe_1=" + std::to_string(safe[0]) +
+                                    " effect_safe_2_4=" + std::to_string(safe[1]) +
+                                    " effect_safe_5_16=" + std::to_string(safe[2]) +
+                                    " effect_safe_gt_16=" + std::to_string(safe[3]));
+                        if (options_.splitSharedBudget)
+                            info(graph, "partition split shared: budget_ops=" + std::to_string(split.budgetOperations) +
+                                        " split_values=" + std::to_string(split.splitValues) +
+                                        " added_operations=" + std::to_string(split.addedOperations) +
+                                        " graph_operations_before=" + std::to_string(split.graphOperations) +
+                                        " graph_operations_after=" +
+                                        std::to_string(split.graphOperations + split.addedOperations));
                     }
                     partitionGraph(graph, schedule, options_.threads,
                                    profile.is_open() ? &profile : nullptr, guideModel);
@@ -801,6 +828,30 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         return nullptr;
     }
     if (options.step == Step::Partition) {
+        const auto enabled = [](const char* name) {
+            const auto* value = std::getenv(name);
+            if (!value || !*value || std::string_view(value) == "0")
+                return false;
+            if (std::string_view(value) == "1")
+                return true;
+            throw std::invalid_argument(std::string("Invalid ") + name + ": " + value);
+        };
+        try {
+            options.splitSharedCensus = enabled("GRHSIM_PARTITION_SPLIT_SHARED_CENSUS");
+            if (enabled("GRHSIM_PARTITION_SPLIT_SHARED")) {
+                auto budget = defaultSplitSharedBudget;
+                if (const auto* value = std::getenv("GRHSIM_PARTITION_SPLIT_SHARED_BUDGET"); value && *value) {
+                    const auto end = value + std::char_traits<char>::length(value);
+                    const auto parsed = std::from_chars(value, end, budget);
+                    if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(budget) || budget < 0 || budget > 1)
+                        throw std::invalid_argument("Invalid GRHSIM_PARTITION_SPLIT_SHARED_BUDGET: " + std::string(value));
+                }
+                options.splitSharedBudget = budget;
+            }
+        } catch (const std::invalid_argument& exception) {
+            error = exception.what();
+            return nullptr;
+        }
         const bool legacy = options.partitionMode == PartitionMode::Legacy;
         if (!options.partitionProfile.empty() &&
             options.partitionMode != PartitionMode::Adjacent && options.partitionMode != PartitionMode::Graph) {

@@ -5,6 +5,7 @@
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-partition/agenda.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
@@ -59,6 +60,27 @@ bool cheapOperation(const Graph& graph, OperationId operation)
            graph.opResults(operation).size() == 1 &&
            std::ranges::all_of(operands, [&](ValueId value) { return cheapValue(graph, value); }) &&
            cheapValue(graph, graph.opResults(operation).front());
+}
+
+template <typename Substitute>
+std::pair<OperationId, ValueId> cloneProducer(Graph& graph, OperationId original, Substitute substitute)
+{
+    const auto copy = graph.createTemporaryOperation(graph.opKind(original));
+    const auto result = graph.opResults(original).front();
+    const auto replica = graph.createTemporaryValue(graph.valueLogicalType(result));
+    // Grow the copy without retaining views into the graph's shared arenas.
+    const auto operandCount = graph.opOperands(original).size();
+    for (std::size_t i = 0; i < operandCount; ++i)
+        graph.addOperand(copy, substitute(graph.opOperands(original)[i]));
+    graph.addResult(copy, replica);
+    const auto attributeCount = graph.opAttrRange(original).size();
+    for (std::size_t i = 0; i < attributeCount; ++i) {
+        const auto attr = graph.opAttrRange(original)[i];
+        graph.setAttrView(copy, attr.key(), attr.value());
+    }
+    graph.copyOpSrcLoc(copy, graph, original);
+    graph.copyValueSrcLoc(replica, graph, result);
+    return {copy, replica};
 }
 
 NodeId ownerOf(const Graph& graph, const std::vector<NodeId>& owners, ValueId value)
@@ -170,16 +192,8 @@ void absorb(Graph& graph, Schedule& schedule, const Candidate& candidate, bool r
             return match == replacements.end() ? value : match->second;
         };
         for (const auto original : source.members) {
-            const auto copy = graph.createTemporaryOperation(graph.opKind(original));
             const auto result = graph.opResults(original).front();
-            const auto replica = graph.createTemporaryValue(graph.valueLogicalType(result));
-            for (const auto operand : graph.opOperands(original))
-                graph.addOperand(copy, substitute(operand));
-            graph.addResult(copy, replica);
-            for (const auto attr : graph.opAttrRange(original))
-                graph.setAttrView(copy, attr.key(), attr.value());
-            graph.copyOpSrcLoc(copy, graph, original);
-            graph.copyValueSrcLoc(replica, graph, result);
+            const auto [copy, replica] = cloneProducer(graph, original, substitute);
             replacements.emplace_back(result, replica);
             schedule.copies.push_back({original, copy, destination.node});
             schedule.cones.operations.emplace(copy, Cone::Compute);
@@ -206,6 +220,186 @@ void absorb(Graph& graph, Schedule& schedule, const Candidate& candidate, bool r
 }
 
 } // namespace
+
+SplitSharedMetrics splitSharedValues(Graph& graph, Schedule& schedule, std::optional<double> budget)
+{
+    constexpr std::size_t maxMembers = 4;
+    const auto operations = graph.operations();
+    SplitSharedMetrics metrics{.graphOperations = operations.size()};
+    if (budget) {
+        if (!std::isfinite(*budget) || *budget < 0 || *budget > 1)
+            throw std::invalid_argument("Stage-two shared value splitting requires a budget in [0, 1]");
+        if (!schedule.nodes.empty())
+            throw std::invalid_argument("Stage-two shared value splitting requires ungrouped Compute units");
+        metrics.budgetOperations = static_cast<std::size_t>(metrics.graphOperations * *budget);
+    }
+    if (schedule.units.empty())
+        return metrics;
+
+    struct Unit {
+        std::size_t position = 0;
+        std::size_t interval = 0;
+        bool reader = false;
+        bool producer = false;
+        bool splitReader = false;
+        bool copied = false;
+    };
+    const auto maxOp = std::ranges::max(operations, {}, &OperationId::index).index;
+    std::vector<Unit> units(static_cast<std::size_t>(maxOp) + 1);
+    std::size_t interval = 0;
+    for (std::size_t i = 0; i < schedule.units.size(); ++i) {
+        const auto operation = schedule.units[i];
+        const auto kind = graph.opKind(operation);
+        const auto effect = operationEffect(graph, operation);
+        auto& unit = units[operation.index];
+        // P-04 separates combinational components at calls and external effects.
+        if (isCall(kind) || effect == OpEffect::External) {
+            ++interval;
+            continue;
+        }
+        unit.position = i;
+        unit.interval = interval;
+        if (isWrite(kind) || kind == dialect::grhsim::op::systemFunction || kind == simplify::fixedPoint ||
+            graph.opAttrRange(operation).find(decodeFamilyAttr))
+            continue;
+        unit.reader = effect == OpEffect::Pure || effect == OpEffect::ReadState;
+        unit.producer = effect == OpEffect::Pure && canCloneOperation(graph, operation) &&
+                        graph.opResults(operation).size() == 1 &&
+                        !graph.isDeclaredSymbol(graph.operationSymbol(operation));
+    }
+    const auto excludePhase = [&](std::span<const OperationId> members) {
+        for (const auto operation : members) {
+            units[operation.index].reader = false;
+            units[operation.index].producer = false;
+        }
+    };
+    excludePhase(schedule.cones.event);
+    excludePhase(schedule.cones.output);
+    auto protectedValues = simplify::externalPortValues(graph);
+    protectedValues.insert(schedule.cones.visible.begin(), schedule.cones.visible.end());
+    const auto protectedValue = [&](ValueId value) {
+        return graph.valueIsInput(value) || graph.valueIsOutput(value) || graph.valueIsInout(value) ||
+               graph.isDeclaredSymbol(graph.valueSymbol(value)) || protectedValues.contains(value);
+    };
+
+    struct PlannedSplit {
+        OperationId reader;
+        std::array<OperationId, maxMembers> members;
+        std::size_t size;
+    };
+    std::vector<PlannedSplit> splits;
+    std::vector<OperationId> cone;
+    std::vector<uint32_t> visited(units.size());
+    const auto position = [&](OperationId operation) { return units[operation.index].position; };
+    for (const auto root : schedule.units) {
+        const auto& source = units[root.index];
+        if (!source.producer)
+            continue;
+        const auto result = graph.opResults(root).front();
+        const auto uses = graph.valueUsers(result);
+        if (uses.size() < 2 || protectedValue(result))
+            continue;
+        std::array<OperationId, 2> readers{};
+        std::size_t readerCount = 0;
+        for (const auto& use : uses) {
+            if (std::ranges::find(readers, use.operation) != readers.end())
+                continue;
+            if (readerCount == readers.size() || !units[use.operation.index].reader) {
+                readerCount = 0;
+                break;
+            }
+            readers[readerCount++] = use.operation;
+        }
+        if (readerCount != readers.size())
+            continue;
+
+        cone.clear();
+        cone.push_back(root);
+        bool sameInterval = std::ranges::all_of(readers, [&](OperationId reader) {
+            return units[reader.index].interval == source.interval;
+        });
+        bool conflict = std::ranges::any_of(readers, [&](OperationId reader) {
+            return units[reader.index].copied;
+        });
+        for (std::size_t i = 0; i < cone.size(); ++i) {
+            const auto consumer = cone[i];
+            const auto& unit = units[consumer.index];
+            sameInterval &= unit.interval == source.interval;
+            conflict |= unit.splitReader;
+            for (const auto operand : graph.opOperands(consumer)) {
+                const auto producer = graph.valueDef(operand);
+                if (!units[producer.index].producer || visited[producer.index] == root.index ||
+                    protectedValue(operand))
+                    continue;
+                if (std::ranges::all_of(graph.valueUsers(operand), [&](const ValueUser& use) {
+                    return use.operation == consumer;
+                })) {
+                    visited[producer.index] = root.index;
+                    cone.push_back(producer);
+                }
+            }
+        }
+        const auto members = cone.size();
+        const std::size_t bucket = members == 1 ? 0 : members <= maxMembers ? 1 : members <= 16 ? 2 : 3;
+        ++metrics.coneSizes[bucket];
+        metrics.effectSafeConeSizes[bucket] += sameInterval;
+        if (!sameInterval || members > maxMembers || conflict ||
+            members > metrics.budgetOperations - metrics.addedOperations)
+            continue;
+
+        // Cloning another split's reader would turn its private copy back into a shared value.
+        for (const auto reader : readers)
+            units[reader.index].splitReader = true;
+        for (const auto member : cone)
+            units[member.index].copied = true;
+        std::ranges::sort(cone, {}, position);
+        auto& split = splits.emplace_back();
+        split.reader = std::ranges::max(readers, {}, position);
+        std::ranges::copy(cone, split.members.begin());
+        split.size = members;
+        metrics.addedOperations += members;
+    }
+    metrics.splitValues = splits.size();
+    if (!splits.empty()) {
+        std::vector<OperationId> replicas(units.size());
+        for (const auto& split : splits) {
+            const auto members = std::span(split.members).first(split.size);
+            std::array<std::pair<ValueId, ValueId>, maxMembers> replacements;
+            std::size_t replaced = 0;
+            for (const auto member : members) {
+                const auto result = graph.opResults(member).front();
+                const auto substitute = [&](ValueId value) {
+                    const auto current = std::span(replacements).first(replaced);
+                    const auto found = std::ranges::find(current, value, &std::pair<ValueId, ValueId>::first);
+                    return found == current.end() ? value : found->second;
+                };
+                const auto [copy, replica] = cloneProducer(graph, member, substitute);
+                replacements[replaced++] = {result, replica};
+                replicas[member.index] = copy;
+                schedule.cones.operations.emplace(copy, Cone::Compute);
+            }
+            const auto [original, replica] = replacements[replaced - 1];
+            const auto operandCount = graph.opOperands(split.reader).size();
+            for (std::size_t i = 0; i < operandCount; ++i)
+                if (graph.opOperands(split.reader)[i] == original)
+                    graph.replaceOperand(split.reader, i, replica);
+        }
+
+        // Inputs precede each original member. Inserting its clone immediately
+        // afterwards keeps both cones topological and in their original interval.
+        std::vector<OperationId> expanded;
+        expanded.reserve(schedule.units.size() + metrics.addedOperations);
+        for (const auto operation : schedule.units) {
+            expanded.push_back(operation);
+            if (const auto copy = replicas[operation.index])
+                expanded.push_back(copy);
+        }
+        schedule.units = std::move(expanded);
+    }
+    if (budget)
+        StructurePhases{graph}.record("SplitSharedValues", schedule.units);
+    return metrics;
+}
 
 void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& options,
                     std::size_t threads, std::ostream* decisions, const guide::Model& model)

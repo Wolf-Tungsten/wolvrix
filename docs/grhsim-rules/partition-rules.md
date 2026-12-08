@@ -39,7 +39,7 @@
 | `grhsim-partition-decode` | `lib/transform/grhsim-partition/decode.cpp`、`passes.cpp` | 标注解码候选，供化简校验及初始组合分图读取 | P-01 |
 | `grhsim-partition-cones` | `lib/transform/grhsim-partition/cones.cpp` | 划定执行锥及可见值 | P-02 |
 | `grhsim-partition-coarsen` | `lib/transform/grhsim-partition/partition.cpp`、`order.cpp` | 建立 Compute 单运算单位 | P-02 |
-| `grhsim-partition-merge` | `lib/transform/grhsim-partition/partition.cpp` | 建初始节点，合并并拆分组合节点 | P-01、P-03～P-05、P-26、P-27 |
+| `grhsim-partition-merge` | `lib/transform/grhsim-partition/partition.cpp`、`duplicate.cpp` | 分组前拆开共享值，建初始节点，合并并拆分组合节点 | P-01、P-03～P-06、P-26、P-27 |
 | `grhsim-partition-duplicate` | `lib/transform/grhsim-partition/duplicate.cpp` | 复制或吸收小生产者并统计边界 | P-06 |
 | `grhsim-partition-order` | `lib/transform/grhsim-partition/order.cpp`、`partition.cpp` | 剥离 NBA，定序、优化写组并物化边界 | P-07～P-12 |
 | `grhsim-partition-verify` | `lib/transform/grhsim-partition/verify.cpp`、`passes.cpp`、`checkpoint.cpp` | 独立核对调度，通过后可保存检查点 | [校验清单](#校验清单) |
@@ -222,9 +222,12 @@
 
   克隆按生产者成员原序创建同逻辑类型结果，复制操作属性及操作／值的源位置。后续副本及接收节点原成员对原结果的引用改到已对应的副本。追加副本成员和 Compute 单运算单位，记录原件、目标和归属。
 
+- **分组前复制** `splitSharedValues` 在粗化之后、`InitialCombinational` 之前运行。生产值须恰有两个不同的 Compute 组合读者，且无状态写、调用、端口、具名边界或其他阶段用途。生产者是可复制的单结果纯组合运算，生产者与读者均排除解码族成员。沿操作数向上纳入仅由当前锥内的一个运算读取的合格上游。锥与两读者须在同一效果区间，整个锥最多 4 个运算。按原单位序选候选，原件供较早的读者，副本供较晚的读者。若复制会使已拆开的值再次共享，则跳过相关候选。后续由 P-04 判断是否合并，预算按新增运算计。
+
 - **参数** `-epsilon` 为 `[0,1]` 内有限数，默认 0，预算为 `epsilon × 复制前图内运算总数`。`epsilon=0` 跳过变换。驱动使用显式 `--duplicate-epsilon` 或 `--event-staged-duplicate-epsilon`，缺省读 `GRHSIM_PARTITION_DUPLICATE_EPSILON`。LogPerf 显式传 0。驱动可通过 `GRHSIM_PARTITION_DUPLICATE_MAX_MEMBERS` 覆盖成员上限。直接 duplicate 的 `-max-members=4`、`-boundary-cost=4` 为正整数，`-fixed-cost=4`、`-wake-cost=1` 可为 0。这些整数参数上限为 `INT64_MAX`，由 `grhsim-partition-duplicate` 独立解析，外部同名分图代价只传给 `grhsim-partition-merge`。`-decisions-output` 默认空。驱动用 `GRHSIM_PARTITION_DUPLICATE_DECISIONS=1` 或 `partition.py run --duplicate-decisions` 开启决定表，写出 `duplicate-decisions.csv`。`GRHSIM_TRACK_PROVENANCE` 的来源处理见开关清单。
-- **例子** `P:[v=and(a,b)]` 的两个合格消费者 `D1,D2` 各读一次 `v`，也各自读取 `a,b`。默认代价得收益 16、代价 1，新增工作不超预算时 → 低编号 D1 接收原 `v`，D2 得副本，清空 P。
-- **代码位置** `lib/transform/grhsim-partition/duplicate.cpp` · `cheapValue`、`cheapOperation`、`ownerOf`、`canReceive`、`estimate`、`duplicateScore`、`absorb`、`census`、`duplicateAgenda`、`DuplicateProducers`、`duplicateGraph`、`duplicateProducer`；`lib/transform/grhsim-partition/partition.cpp` · `addSource`、`sourceWeight`、`buildBoundaries`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`、`PartitionPass::run`；`include/transform/grhsim-partition/partition.hpp` · `DuplicateOptions`、`Schedule::capacityLimit`。
+- **分组前参数** `GRHSIM_PARTITION_SPLIT_SHARED=1` 启用，默认关。启用时使用无采样、无分图画像的输入。`GRHSIM_PARTITION_SPLIT_SHARED_BUDGET` 取 `[0,1]` 内有限数，默认 `0.01`。预算基数为复制前图内运算总数。`GRHSIM_PARTITION_SPLIT_SHARED_CENSUS=1` 请求输出候选锥大小统计，可与拆分开关独立使用。
+- **例子** `P:[v=and(a,b)]` 的两个合格消费者 `D1,D2` 各读一次 `v`，也各自读取 `a,b`。分组前有至少一个运算的预算时，保留 D1 对 `v` 的读取，并将 D2 的读取改到 `v2=and(a,b)`。如果进入分组后的复制步骤，默认代价得收益 16、代价 1，新增工作不超预算时 → 低编号 D1 接收原 `v`，D2 得副本，清空 P。
+- **代码位置** `lib/transform/grhsim-partition/duplicate.cpp` · `splitSharedValues`、`cloneProducer`、`cheapValue`、`cheapOperation`、`ownerOf`、`canReceive`、`estimate`、`duplicateScore`、`absorb`、`census`、`duplicateAgenda`、`DuplicateProducers`、`duplicateGraph`、`duplicateProducer`；`lib/transform/grhsim-partition/partition.cpp` · `addSource`、`sourceWeight`、`buildBoundaries`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`、`PartitionPass::run`；`include/transform/grhsim-partition/partition.hpp` · `DuplicateOptions`、`Schedule::capacityLimit`。
 
 ### P-07 将交错门和成环状态的写口剥离到 NBA
 

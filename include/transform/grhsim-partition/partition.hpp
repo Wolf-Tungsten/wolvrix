@@ -22,6 +22,7 @@ inline constexpr std::size_t defaultBoundaryCost = 4;
 inline constexpr std::size_t defaultWakeCost = 1;
 inline constexpr std::size_t defaultFixedCost = 0;
 inline constexpr std::size_t defaultSplitActivityMinMembers = 4;
+inline constexpr double defaultSplitSharedBudget = 0.01;
 inline constexpr std::size_t costPartitionBoundaryCost = 8;
 inline constexpr std::size_t costPartitionFixedCost = 40;
 inline constexpr double defaultDuplicateEpsilon = 0.0;
@@ -119,6 +120,15 @@ struct DuplicateOptions {
     std::size_t boundaryCost = defaultBoundaryCost;
     std::size_t fixedCost = 4;
     std::size_t wakeCost = defaultWakeCost;
+};
+
+struct SplitSharedMetrics {
+    std::array<std::size_t, 4> coneSizes{};
+    std::array<std::size_t, 4> effectSafeConeSizes{};
+    std::size_t graphOperations = 0;
+    std::size_t budgetOperations = 0;
+    std::size_t splitValues = 0;
+    std::size_t addedOperations = 0;
 };
 
 struct DuplicateCensus {
@@ -244,6 +254,8 @@ void coarsenGraph(const core::Graph& graph, Schedule& schedule, std::size_t thre
                   const guide::Model& model = {});
 void partitionGraph(const core::Graph& graph, Schedule& schedule, std::size_t threads,
                     std::istream* profile = nullptr, const guide::Model& model = {});
+SplitSharedMetrics splitSharedValues(core::Graph& graph, Schedule& schedule,
+                                     std::optional<double> budget);
 void duplicateGraph(core::Graph& graph, Schedule& schedule, const DuplicateOptions& options,
                     std::size_t threads, std::ostream* decisions = nullptr,
                     const guide::Model& model = {});

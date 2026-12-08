@@ -32,6 +32,7 @@
 | `annotateDecodeFamilies` | `grhsim-partition-decode` | P-01 | 按输入和常量归并，保留各位模式的最小比较 ID | 扫尽比较 | 至少 8 个不同模式 |
 | `classifyCones` | `grhsim-partition-cones` | P-02 | 从根逆向回溯，再逆拓扑补齐 Compute | 根与依赖耗尽，遇环报错 | 活动驱动输出改变输出和延迟任务的根 |
 | `coarsenGraph` | `grhsim-partition-coarsen` | P-02 | 从外部效果根发起 SSA 遍历，再扫其余操作 | 扫尽外层操作，遇环报错 | 单运算 Compute 单元 |
+| `splitSharedValues` | `grhsim-partition-merge` | P-06 | 分组前扫描恰有两个 Compute 组合读者的值，为其中一个读者复制小生产锥 | 扫尽候选，应用受预算约束 | 默认关，锥最多 4 个运算 |
 | `InitialCombinational` | `grhsim-partition-merge` | P-01，`decodeFamilyMerge`、`sameSourceMerge` | 按效果区间、唤醒源键、原单位序扫描，依次试专用族、同源合并、单置 | 扫尽组合单元 | 同源可解除容量限制，唤醒源可使用精确集合 |
 | `InitialEffects` | `grhsim-partition-merge` | P-03，`writeGroup`、`callSingleton` | 按原单位序交错处理写口共组和调用单置 | 扫尽效果单元 | 写按状态与规范门共组 |
 | `SameActivity` | `grhsim-partition-merge` | P-26，`sameActivityMerge` | 应用所有有直接数据依赖且全部成员采样 `need` 相同的合法候选 | 无可应用候选 | 默认关，使用真实采样签名 |
@@ -87,6 +88,7 @@
 | `-inline-capacity` | 关，`GRHSIM_PARTITION_INLINE_CAPACITY=1` 开启 | 容量中免计合格的已内化生产者，P-04、P-05 | `grhsim-partition-merge` |
 | `-boundary-cost`、`-fixed-cost`、`-wake-cost` | 依分图模式和 pass 取值 | 发布、进入和陪跑代价，P-05、P-06 | `grhsim-partition-merge`、`grhsim-partition-duplicate` |
 | `-epsilon`、`-max-members`、`-decisions-output`／`--duplicate-decisions` | 0、4、空，驱动可读 `GRHSIM_PARTITION_DUPLICATE_EPSILON`、`GRHSIM_PARTITION_DUPLICATE_MAX_MEMBERS`、`GRHSIM_PARTITION_DUPLICATE_DECISIONS` | 复制预算占图内运算总数的比例、生产者成员上限和决定表，P-06 | `grhsim-partition-duplicate` |
+| `GRHSIM_PARTITION_SPLIT_SHARED`、`GRHSIM_PARTITION_SPLIT_SHARED_BUDGET`、`GRHSIM_PARTITION_SPLIT_SHARED_CENSUS` | 0、0.01、0 | 分组前拆开共享值、限制新增运算比例、统计候选锥大小，P-06 | — |
 | `-widths`、`-cse`、`-dead`、`-selects`、`-loads`、`-known-bits`、`-wide-slices`、`-aggregates`、`-effect-nodes` | 均开 | 节点内改写和读写计划，P-13、S-11、S-13、S-14、S-16、S-23、S-24 | `grhsim-partition-local` |
 | `-max-function-ops` | 64 | 批次、分段和活动表分片的函数预算，P-20、P-23、P-24、E-06 | `grhsim-partition-shape`、`grhsim-partition-skeleton` |
 | `-max-tu-functions` | 32 | 活动表分片和翻译单元预算，P-24 | `grhsim-partition-skeleton` |

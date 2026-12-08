@@ -10,8 +10,11 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
+#include <string>
 
 namespace {
 using namespace wolvrix::lib::core;
@@ -26,6 +29,31 @@ void require(bool condition, std::string_view message)
     if (!condition)
         throw std::runtime_error(std::string(message));
 }
+
+class ScopedEnvironment {
+public:
+    ScopedEnvironment(const char* name, const char* value) : name_(name)
+    {
+        if (const auto* previous = std::getenv(name))
+            previous_ = previous;
+        require(setenv(name, value, 1) == 0, "Cannot set test environment");
+    }
+
+    ScopedEnvironment(const ScopedEnvironment&) = delete;
+    ScopedEnvironment& operator=(const ScopedEnvironment&) = delete;
+
+    ~ScopedEnvironment()
+    {
+        if (previous_)
+            setenv(name_, previous_->c_str(), 1);
+        else
+            unsetenv(name_);
+    }
+
+private:
+    const char* name_;
+    std::optional<std::string> previous_;
+};
 
 struct Fixture {
     Design design;
@@ -325,6 +353,8 @@ partition::NodeId ownerOf(const partition::Schedule& schedule, OperationId opera
 
 void testTopoMinCut()
 {
+    // Exercise packing on the same shared input in both topology modes.
+    const ScopedEnvironment split("GRHSIM_PARTITION_SPLIT_SHARED", "0");
     Fixture f;
     auto& graph = f.graph;
     const auto a = f.input("a");
@@ -412,6 +442,49 @@ void testTopoMinCut()
     for (partition::NodeId i = 0; i < serial.nodes.size(); ++i)
         require(serial.nodes[i].members == parallel.nodes[i].members,
                 "mincut membership changed with thread count");
+}
+
+void testSplitSharedValues()
+{
+    const ScopedEnvironment split("GRHSIM_PARTITION_SPLIT_SHARED", "1");
+    Fixture f;
+    auto& graph = f.graph;
+    const auto a = f.input("a");
+    const auto b = f.input("b");
+    const auto c = f.input("c");
+    const auto d = f.input("d");
+    const auto upstream = f.add(grh::op::bitNot, "upstream", {a});
+    const auto producer = f.add(grh::op::bitAnd, "producer", {f.value(upstream), b});
+    const auto first = f.add(grh::op::bitOr, "first", {f.value(producer), c});
+    const auto second = f.add(grh::op::bitXor, "second", {f.value(producer), d});
+    const auto run = [&](const char* ratio) {
+        const ScopedEnvironment budget("GRHSIM_PARTITION_SPLIT_SHARED_BUDGET", ratio);
+        for (const auto name : {"grhsim-partition-cones", "grhsim-partition-coarsen", "grhsim-partition-merge",
+                                "grhsim-partition-duplicate", "grhsim-partition-order", "grhsim-partition-verify"})
+            f.pass(name, "-threads=4", "-capacity=3");
+        return partition::readSchedule(graph);
+    };
+
+    run("0.25");
+    require(graph.operations().size() == 4 && graph.valueUsers(f.value(producer)).size() == 2,
+            "One-operation budget must leave the two-operation cone shared");
+    const auto schedule = run("0.50");
+    const auto replicaValue = graph.opOperands(second).front();
+    const auto replica = graph.valueDef(replicaValue);
+    require(graph.operations().size() == 6 && replica && replica != producer &&
+            graph.opKind(replica) == graph.opKind(producer) && graph.opOperands(replica)[1] == b &&
+            graph.opOperands(first).front() == f.value(producer),
+            "Two-operation budget must give each reader a separate producer");
+    const auto copiedUpstream = graph.valueDef(graph.opOperands(replica).front());
+    require(copiedUpstream && copiedUpstream != upstream &&
+            graph.opKind(copiedUpstream) == graph.opKind(upstream) && graph.opOperands(copiedUpstream).front() == a,
+            "Replica must include the private upstream calculation");
+    require(ownerOf(schedule, upstream) == ownerOf(schedule, first) &&
+            ownerOf(schedule, producer) == ownerOf(schedule, first) &&
+            ownerOf(schedule, copiedUpstream) == ownerOf(schedule, second) &&
+            ownerOf(schedule, replica) == ownerOf(schedule, second) &&
+            ownerOf(schedule, first) != ownerOf(schedule, second),
+            "Private-producer merging must place each cone with its reader");
 }
 
 void testInlineCapacity()
@@ -685,6 +758,7 @@ int main()
         testExactWakeSources();
         testFixedWakeCost();
         testTopoMinCut();
+        testSplitSharedValues();
         testInlineCapacity();
         testUnlimitedSameSources();
         testIndependentWriteCapacity();

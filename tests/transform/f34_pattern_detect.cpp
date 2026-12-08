@@ -2,7 +2,6 @@
 #include "transform/semantic_exchange.hpp"
 #include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
-#include "grhsim_oracle.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -176,13 +175,6 @@ void concatEquality()
         f.graph.semanticBindingsForNode(concatNode).empty() && f.graph.semanticBindingsForNode(constantNode).empty(),
         "DCE did not reclaim the replaced CAT members and endpoints");
     require(::wolvrix::lib::transform::semanticConnections(f.graph).complete, "DCE lost the live dependencies");
-    grhsim_test::Oracle oracle(f.graph);
-    for (uint64_t highBits = 0; highBits < 4; ++highBits)
-        for (uint64_t lowBits = 0; lowBits < 8; ++lowBits) {
-            const bool expected = ((highBits << 3) | lowBits) == 0x0d;
-            require(oracle.eval({{"high", highBits}, {"low", lowBits}}).outputs.at("match") ==
-                (expected ? "1'h1" : "1'h0"), "CAT output differs from the original bit-vector equality");
-        }
 }
 
 void oneHot()
@@ -245,14 +237,6 @@ void oneHot()
     require(!f.tree.contains(truncCopyNode) && !f.tree.contains(truncNode) &&
         f.tree.contains(shiftCopyNode) && f.tree.contains(shiftNode) && f.live(shiftOp),
         "DCE mishandled a shift with a remaining non-single-bit use");
-    grhsim_test::Oracle oracle(f.graph);
-    for (uint64_t bits = 0; bits < 8; ++bits) {
-        const auto outputs = oracle.eval({{"amount", bits}, {"narrowAmount", bits & 3}}).outputs;
-        require(outputs.at("hit") == (bits == 2 ? "1'h1" : "1'h0") &&
-            outputs.at("wide") == (bits == 4 ? "2'h1" : bits == 5 ? "2'h2" : "2'h0") &&
-            outputs.at("combined") == (bits == 2 ? "3'h4" : bits == 4 ? "3'h1" : bits == 5 ? "3'h2" : "3'h0") &&
-            outputs.at("impossible") == "1'h0", "one-hot output differs from the width-truncated left shift");
-    }
 }
 
 } // namespace

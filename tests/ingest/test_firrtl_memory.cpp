@@ -1,14 +1,12 @@
-#include "firrtl_emit_fixture.hpp"
+#include "firrtl_test_fixture.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
-#include "../transform/grhsim_oracle.hpp"
-#include "data/firrtl/memory/workload.hpp"
 
 #include <array>
+#include "slang/numeric/SVInt.h"
 
 namespace {
 using namespace firrtl_test;
-std::vector<std::string> models;
 void requireNoAddressCompare(const ::wolvrix::lib::core::Design& design, const std::string& name) {
     const auto graph = design.findGraph("top");
     for (const auto op : graph->operations()) {
@@ -21,33 +19,6 @@ void aggregateAndClocks(const std::string& name) {
     require(result.success(), diagnostics(result));
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
-    grhsim_test::Oracle oracle(*restored.findGraph("top"));
-    const auto check = [&](const firrtl_memory_test::Values& inputs, const firrtl_memory_test::Values& expected) {
-        const auto observation = oracle.eval(inputs);
-        for (const auto& [port, value] : expected) {
-            const auto bits = slang::SVInt::fromString(observation.outputs.at(port));
-            require((bits.getRawPtr()[0] & ((uint64_t{1} << bits.getBitWidth()) - 1)) == value, name + " scoreboard mismatch " + port);
-        }
-    };
-    if (name == "masked") firrtl_memory_test::maskTrace(check);
-    else if (name == "chirrtl") firrtl_memory_test::chirrtlTrace(check);
-    else firrtl_memory_test::multiClockTrace(check);
-    const auto workload = std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "memory/workload.hpp";
-    const std::string trace = name == "masked" ? "maskTrace" : name == "chirrtl" ? "chirrtlTrace" : "multiClockTrace";
-    std::string driver = "#include \"model/grhsim_top.hpp\"\n#include \"" + workload.string() + "\"\nint main(){for(int epoch=0;epoch<3;++epoch){GrhSIM_top m;m.init();firrtl_memory_test::" + trace + "([&](const auto& inputs,const auto& expected){\n";
-    for (const auto& port : restored.findGraph("top")->inputPorts()) {
-        driver += "if(const auto v=inputs.find(\"" + port.name + "\");v!=inputs.end()) {";
-        if (port.name == "data__DOT__a" || port.name == "mask__DOT__a") {
-            const auto width = port.name == "data__DOT__a" ? 4 : 1;
-            driver += "m." + port.name + "[0]=v->second&" + std::to_string((1 << width) - 1) + ";m." + port.name + "[1]=v->second>>" + std::to_string(width) + ";";
-        } else driver += "m." + port.name + "=v->second;";
-        driver += "}\n";
-    }
-    driver += "m.eval();\n";
-    if (name == "masked") driver += "if(!expected.empty()&&(uint64_t(m.y__DOT__a[0])|(uint64_t(m.y__DOT__a[1])<<4))!=expected.at(\"y__DOT__a\"))throw std::runtime_error(\"compiled aggregate mask\");if(!expected.empty()&&(uint64_t(m.y__DOT__b)&31)!=expected.at(\"y__DOT__b\"))throw std::runtime_error(\"compiled signed mask\");";
-    else driver += "if(!expected.empty()&&m.y!=expected.at(\"y\"))throw std::runtime_error(\"compiled memory " + name + "\");";
-    driver += "});}}\n";
-    generate(restored, artifact("firrtl-memory") / name, driver); models.push_back(name);
 }
 void matrix(int readLatency, int writeLatency, const std::string& policy, bool independent = false, bool aliases = false) {
     const auto name = std::string(aliases ? "alias-" : independent ? "independent-" : "matrix-") + policy + "-r" + std::to_string(readLatency) + "-w" + std::to_string(writeLatency);
@@ -76,22 +47,6 @@ void matrix(int readLatency, int writeLatency, const std::string& policy, bool i
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
     requireNoAddressCompare(restored, name);
-    grhsim_test::Oracle oracle(*restored.findGraph("top"));
-    const auto check = [&](const firrtl_memory_test::Values& inputs, const firrtl_memory_test::Values& expected) {
-        const auto observation = oracle.eval(inputs);
-        for (const auto& [port, value] : expected) {
-            const auto actual = slang::SVInt::fromString(observation.outputs.at(port)).as<uint64_t>();
-            require(actual && *actual == value, name + ": " + port + " got " + observation.outputs.at(port) + " expected " + std::to_string(value));
-        }
-    };
-    if (independent) firrtl_memory_test::independentTrace(readLatency, writeLatency, policy, check);
-    else firrtl_memory_test::standardTrace(readLatency, writeLatency, policy, check);
-    const auto workload = std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "memory/workload.hpp";
-    std::string driver = "#include \"model/grhsim_top.hpp\"\n#include \"" + workload.string() + "\"\nint main(){for(int epoch=0;epoch<3;++epoch){GrhSIM_top m;m.init();firrtl_memory_test::" + std::string(independent ? "independentTrace" : "standardTrace") + "(" + std::to_string(readLatency) + "," + std::to_string(writeLatency) + ",\"" + policy + "\",[&](const auto& inputs,const auto& expected){\n";
-    for (const auto& port : restored.findGraph("top")->inputPorts())
-        driver += "if(const auto v=inputs.find(\"" + port.name + "\");v!=inputs.end()) m." + port.name + "=v->second;\n";
-    driver += "m.eval();for(const auto& [port,value]:expected)if(m.y!=value)throw std::runtime_error(\"" + name + " compiled mismatch got \"+std::to_string(m.y)+\" expected \"+std::to_string(value));});}}\n";
-    generate(restored, artifact("firrtl-memory") / name, driver); models.push_back(name);
 }
 void standard() {
     auto result = unannotatedText("memory-standard", R"FIR(    input clk : Clock
@@ -122,15 +77,6 @@ void standard() {
     require(result.success(), diagnostics(result));
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
-    grhsim_test::Oracle oracle(*restored.findGraph("top"));
-    oracle.eval({{"clk", 0}, {"wen", 1}, {"ren", 1}, {"addr", 2}, {"data", 53}, {"mask", 1}});
-    oracle.eval({{"clk", 1}}); oracle.eval({{"clk", 0}, {"wen", 0}}); oracle.eval({{"clk", 1}});
-    oracle.eval({{"clk", 0}});
-    require(slang::SVInt::fromString(oracle.eval({{"clk", 1}}).outputs.at("y")).as<uint64_t>() == 53, "standard memory delayed write/read mismatch");
-    generate(restored, artifact("firrtl-memory") / "standard", R"CPP(#include "model/grhsim_top.hpp"
-#include <stdexcept>
-int main(){for(int epoch=0;epoch<3;++epoch){GrhSIM_top m;m.init();m.clk=0;m.wen=1;m.ren=1;m.addr=2;m.data=53;m.mask=1;m.eval();m.clk=1;m.eval();m.clk=0;m.wen=0;m.eval();m.clk=1;m.eval();m.clk=0;m.eval();m.clk=1;m.eval();if(m.y!=53)throw std::runtime_error("standard compiled mismatch");}}
-)CPP");
 }
 void fourState() {
     const auto path = artifact("firrtl-fixtures") / "memory-four-state.fir";
@@ -180,20 +126,6 @@ circuit top :
         }
     }
     require(addressPipelines == 2, "undefined two-stage read must only delay the address");
-    grhsim_test::Oracle oracle(graph, {}, nullptr, true);
-    const auto cycle = [&](uint64_t ren, uint64_t wen, uint64_t data) {
-        oracle.eval({{"clk", 0}, {"ren", ren}, {"wen", wen}, {"addr", 1}, {"data", data}});
-        return slang::SVInt::fromString(oracle.eval({{"clk", 1}}).outputs.at("y"));
-    };
-    cycle(0, 1, 91);
-    cycle(1, 0, 0);
-    require(cycle(1, 0, 0).as<uint64_t>() == 91, "defined read did not survive FourState GRH");
-    cycle(1, 0, 0);
-    require(cycle(1, 1, 37).as<uint64_t>() == 37, "undefined read-under-write must use new-value collision behavior");
-    require(cycle(1, 0, 0).as<uint64_t>() == 37, "address-delayed read did not observe the committed write");
-    require(cycle(1, 0, 0).as<uint64_t>() == 37, "later read changed the committed value");
-    cycle(0, 0, 0);
-    require(cycle(0, 0, 0).as<uint64_t>() == 37, "undefined disabled read must remain ungated");
 }
 void depthOne() {
     auto result = unannotatedText("memory-depth-one", R"FIR(    input clk : Clock
@@ -219,17 +151,6 @@ void depthOne() {
 )FIR");
     require(result.success(), diagnostics(result)); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
-    grhsim_test::Oracle oracle(*restored.findGraph("top"));
-    oracle.eval({{"clk", 0}, {"mode", 1}, {"en", 1}, {"mask", 1}, {"data", 93}});
-    oracle.eval({{"clk", 1}});
-    require(slang::SVInt::fromString(oracle.eval({{"mode", 0}}).outputs.at("y")).as<uint64_t>() == 93, "depth-one zero-address readwriter failed");
-    oracle.eval({{"clk", 0}, {"mode", 1}, {"mask", 0}, {"data", 17}}); oracle.eval({{"clk", 1}});
-    require(slang::SVInt::fromString(oracle.eval({{"mode", 0}}).outputs.at("y")).as<uint64_t>() == 93, "readwriter mask-zero wrote memory");
-    generate(restored, artifact("firrtl-memory") / "depth-one", R"CPP(#include "model/grhsim_top.hpp"
-#include <stdexcept>
-int main(){GrhSIM_top m;m.init();m.clk=0;m.mode=1;m.en=1;m.mask=1;m.data=93;m.eval();m.clk=1;m.eval();m.mode=0;m.eval();if(m.y!=93)throw std::runtime_error("depth-one readwriter");m.clk=0;m.mode=1;m.mask=0;m.data=17;m.eval();m.clk=1;m.eval();m.mode=0;m.eval();if(m.y!=93)throw std::runtime_error("mask-zero readwriter");}
-)CPP");
-    models.push_back("depth-one");
 }
 void chirrtlDepthOne() {
     for (const bool indexed : {false, true}) {
@@ -259,13 +180,6 @@ void chirrtlDepthOne() {
         const auto reader = indexed ? ::wolvrix::lib::dialect::grh::op::registerReadArrayPort : ::wolvrix::lib::dialect::grh::op::registerReadPort;
         const auto writer = indexed ? ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort : ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort;
         require(count(graph, reader) == 1 && count(graph, writer) == 1, "depth-one CHIRRTL memory port geometry changed");
-        grhsim_test::Oracle oracle(graph);
-        const auto cycle = [&](uint64_t en, uint64_t data) {
-            oracle.eval({{"clk", 0}, {"wen", en}, {"addr", 0}, {"data", data}});
-            return slang::SVInt::fromString(oracle.eval({{"clk", 1}}).outputs.at("y")).as<uint64_t>();
-        };
-        require(cycle(1, 93) == 93 && cycle(0, 17) == 93 && cycle(1, 17) == 17,
-                "depth-one CHIRRTL memory failed to read or hold the written data");
     }
 }
 void bundleRdwr() {
@@ -293,19 +207,6 @@ void bundleRdwr() {
 )FIR");
     require(result.success(), diagnostics(result)); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
-    grhsim_test::Oracle oracle(*restored.findGraph("top"));
-    firrtl_memory_test::bundleRdwrTrace([&](const firrtl_memory_test::Values& inputs, const firrtl_memory_test::Values& expected) {
-        const auto observation = oracle.eval(inputs);
-        for (const auto& [port, value] : expected)
-            require(slang::SVInt::fromString(observation.outputs.at(port)).as<uint64_t>() == value, "bundle rdwr mode mismatch: " + port);
-    });
-    const auto workload = std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "memory/workload.hpp";
-    generate(restored, artifact("firrtl-memory") / "bundle-rdwr",
-        "#include \"model/grhsim_top.hpp\"\n#include \"" + workload.string() + "\"\n"
-        "int main(){for(int epoch=0;epoch<3;++epoch){GrhSIM_top m;m.init();firrtl_memory_test::bundleRdwrTrace([&](const auto& inputs,const auto& expected){"
-        "for(const auto& [port,value]:inputs){if(port==\"clk\")m.clk=value;else if(port==\"addr\")m.addr=value;else if(port==\"wa\")m.wa=value;else if(port==\"wb\")m.wb=value;else if(port==\"a\")m.a=value;else if(port==\"b\")m.b=value;}m.eval();"
-        "if(m.pa!=expected.at(\"pa\")||m.pb!=expected.at(\"pb\")||m.qa!=expected.at(\"qa\")||m.qb!=expected.at(\"qb\"))throw std::runtime_error(\"compiled bundle rdwr mode\");});}}\n");
-    models.push_back("bundle-rdwr");
 }
 void partialArrayPort() {
     auto result = unannotatedText("memory-partial-array-port", R"FIR(    input clk : Clock
@@ -348,24 +249,6 @@ void partialArrayPort() {
         writtenLanes[lane] = true;
     }
     require(writtenLanes[0] && writtenLanes[1], "partial mport lost one of its static lanes");
-    grhsim_test::Oracle oracle(graph);
-    const auto cycle = [&](unsigned wen, unsigned second, unsigned a, unsigned b) {
-        oracle.eval({{"clk", 0}, {"wen", wen}, {"second", second}, {"a", a}, {"b", b}});
-        return slang::SVInt::fromString(oracle.eval({{"clk", 1}}).outputs.at("y")).as<uint64_t>();
-    };
-    require(cycle(1, 1, 3, 12) == 0xc3 && cycle(1, 0, 5, 9) == 0xc5 && cycle(0, 1, 15, 15) == 0xc5,
-        "partial array mport lost its shape, mask or untouched element");
-    generate(restored, artifact("firrtl-memory") / "partial-array-port", R"CPP(#include "model/grhsim_top.hpp"
-#include <stdexcept>
-int main(){GrhSIM_top m;m.init();
-    const auto cycle=[&](unsigned wen,unsigned second,unsigned a,unsigned b,unsigned expected){
-        m.clk=0;m.wen=wen;m.second=second;m.a=a;m.b=b;m.eval();m.clk=1;m.eval();
-        if((unsigned(m.y[0])|(unsigned(m.y[1])<<4))!=expected)throw std::runtime_error("partial array mport");
-    };
-    cycle(1,1,3,12,0xc3);cycle(1,0,5,9,0xc5);cycle(0,1,15,15,0xc5);
-}
-)CPP");
-    models.push_back("partial-array-port");
 }
 void synchronousLaneRdwr() {
     auto result = unannotatedText("memory-synchronous-lane-rdwr", R"FIR(    input clk : Clock
@@ -385,21 +268,6 @@ void synchronousLaneRdwr() {
     require(result.success(), diagnostics(result));
     run(*result.design, std::make_unique<tx::GrhVerifyPass>());
     auto restored = roundTrip(*result.design);
-    grhsim_test::Oracle oracle(*restored.findGraph("top"));
-    const auto cycle = [&](unsigned addr, unsigned we, unsigned lane, unsigned data,
-                           unsigned shared, unsigned observed) {
-        oracle.eval({{"clk", 0}, {"addr", addr}, {"we", we}, {"lane", lane}, {"data", data}});
-        const auto outputs = oracle.eval({{"clk", 1}}).outputs;
-        require(slang::SVInt::fromString(outputs.at("shared")).as<unsigned>() == shared &&
-                slang::SVInt::fromString(outputs.at("observed")).as<unsigned>() == observed,
-                "synchronous mport read/write mode or lane contents differ");
-    };
-    cycle(1, 1, 0, 3, 0x00, 0x03);
-    cycle(1, 0, 0, 0, 0x03, 0x03);
-    cycle(1, 1, 1, 12, 0x00, 0xc3);
-    cycle(1, 1, 2, 15, 0xc3, 0xc3);
-    cycle(2, 0, 0, 0, 0x00, 0x00);
-    cycle(1, 0, 1, 0, 0xc3, 0xc3);
 }
 void test() {
     partialArrayPort();
@@ -431,23 +299,7 @@ void test() {
 )FIR");
     require(result.success(), diagnostics(result));
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
-    grhsim_test::Oracle oracle(*result.design->findGraph("top"));
-    oracle.eval({{"clk", 0}, {"wen", 1}, {"addr", 2}, {"data", 53}});
-    require(slang::SVInt::fromString(oracle.eval({{"clk", 1}}).outputs.at("y")).as<uint64_t>() == 53, "cmem indexed write/read mismatch");
     auto restored = roundTrip(*result.design); valid(restored);
-    const auto output = artifact("firrtl-memory");
-    generate(restored, output / "cmem", R"CPP(#include "model/grhsim_top.hpp"
-#include <stdexcept>
-int main(){for(int epoch=0;epoch<3;++epoch){GrhSIM_top m;m.init();m.clk=0;m.wen=1;m.addr=2;m.data=53;m.eval();m.clk=1;m.eval();if(m.y!=53)throw std::runtime_error("cmem compiled mismatch");}}
-)CPP");
-    std::ofstream make(output / "run.mk");
-    make << ".PHONY: run cmem standard";
-    for (const auto& name : models) make << ' ' << name;
-    make << "\nrun: cmem standard";
-    for (const auto& name : models) make << ' ' << name;
-    make << "\ncmem standard";
-    for (const auto& name : models) make << ' ' << name;
-    make << ":\n\t$(MAKE) -C $@ -f run.mk run\n";
 }
 }
 int main() { try { test(); return 0; } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; } }

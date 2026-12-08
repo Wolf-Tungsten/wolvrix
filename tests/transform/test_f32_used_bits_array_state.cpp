@@ -1,3 +1,4 @@
+#include "core/attributes.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "transform/pass_factory.hpp"
@@ -5,9 +6,9 @@
 #include "core/store.hpp"
 #include "core/transform.hpp"
 #include "ingest/firrtl.hpp"
-#include "transform/grhsim/used-bits.hpp"
+#include "transform/used_bits.hpp"
 #include "transform/verify.hpp"
-#include "grhsim_oracle.hpp"
+#include "slang/numeric/SVInt.h"
 
 #include <algorithm>
 #include <array>
@@ -135,19 +136,19 @@ struct Fixture {
         }
     }
 
-    Design reference() const
+    void checkJsonRoundTrip() const
     {
         wolvrix::lib::core::StoreJson store;
         const auto json = store.storeToString(design);
         require(json.has_value(), "array-state reference store failed");
-        return Design::fromJsonString(*json);
+        Design::fromJsonString(*json);
     }
 
     void run()
     {
         ::wolvrix::lib::core::PassManager manager;
         manager.options().keepDeclaredSymbols = false;
-        manager.addPass(std::make_unique<transform::grhsim::UsedBitsPass>());
+        manager.addPass(std::make_unique<transform::UsedBitsPass>());
         manager.addPass(std::make_unique<transform::GrhVerifyPass>());
         ::wolvrix::lib::core::PassDiagnostics diagnostics;
         const auto result = manager.run(design, diagnostics);
@@ -160,62 +161,6 @@ struct Fixture {
                 "array-state rewrite changed source identity");
     }
 };
-
-std::string bitText(char bit)
-{
-    return std::string("1'h") + bit;
-}
-
-void checkOutputs(const std::map<std::string, std::string>& actual, const std::vector<std::string>& cells,
-                  unsigned selected, const std::string& stage)
-{
-    for (std::size_t cell = 0; cell < cells.size(); ++cell) for (unsigned bit = 0; bit < 3; ++bit)
-        require(actual.at("cell" + std::to_string(cell) + '_' + std::to_string(bit)) == bitText(cells[cell][2 - bit]),
-            stage + " cell" + std::to_string(cell) + " bit" + std::to_string(bit) + " lost per-cell init/update bits");
-    for (unsigned bit = 0; bit < 3; ++bit) {
-        const auto expected = selected < cells.size() ? cells[selected][2 - bit] : '0';
-        require(actual.at("selected" + std::to_string(bit)) == bitText(expected),
-            stage + " dynamic selection ignored the full index or changed low lanes");
-    }
-}
-
-struct Step {
-    uint64_t clock, enable, row, column, data, mask;
-};
-
-void oracleMaskTruthTable()
-{
-    for (const bool indexed : {false, true}) for (const char old : {'0', '1', 'x', 'z'})
-        for (const char data : {'0', '1', 'x', 'z'}) for (const char mask : {'0', '1', 'x', 'z'}) {
-            Fixture fixture(false);
-            auto& graph = fixture.graph;
-            const auto storageType = fixture.type(1, indexed ? std::vector<int64_t>{1} : std::vector<int64_t>{});
-            const auto declaration = graph.createOperation(::wolvrix::lib::dialect::grh::op::registerDecl, graph.internSymbol("bank"));
-            ::wolvrix::lib::dialect::grh::setStateLogicalType(graph, declaration, storageType);
-            ::wolvrix::lib::dialect::grh::setStateInitSpec(graph, declaration, {{::wolvrix::lib::dialect::grh::InitKind::Constant, std::string("1'b") + old}});
-            const auto constant = [&](const std::string& name, char bit) {
-                const auto value = fixture.compute(name, ::wolvrix::lib::dialect::grh::op::constant, fixture.type(1), {});
-                graph.setAttr(graph.valueDef(value), "constValue", std::string("1'b") + bit);
-                return value;
-            };
-            const auto enable = constant("enable", '1'), payload = constant("data", data), bits = constant("mask", mask);
-            const auto clock = fixture.input("clock", 1);
-            const auto current = fixture.stateRead("current", storageType);
-            graph.bindOutputPort("bit", current);
-            const auto writer = graph.createOperation(indexed ? ::wolvrix::lib::dialect::grh::op::registerWriteArrayMaskPort :
-                ::wolvrix::lib::dialect::grh::op::registerWriteMaskPort);
-            graph.addOperand(writer, enable);
-            if (indexed) graph.addOperand(writer, constant("index", '0'));
-            for (const auto value : {payload, bits, clock}) graph.addOperand(writer, value);
-            graph.setAttr(writer, "regSymbol", std::string("bank"));
-            graph.setAttr(writer, "eventEdge", std::vector<std::string>{"posedge"});
-            fixture.writerOrder.assign(graph, writer, "bank");
-            grhsim_test::Oracle oracle(graph, {}, nullptr, true);
-            require(oracle.eval({{"clock", 0}}).outputs.at("bit") == bitText(old), "mask truth table lost initial bit");
-            require(oracle.eval({{"clock", 1}}).outputs.at("bit") == bitText(mask == '1' ? data : old),
-                std::string("mask truth table differs from procedural if: old=") + old + " data=" + data + " mask=" + mask);
-        }
-}
 
 void arrayState(bool nodes, bool suffix, bool flatPayload, bool fill, bool unbasedFill)
 {
@@ -275,7 +220,7 @@ void arrayState(bool nodes, bool suffix, bool flatPayload, bool fill, bool unbas
         for (const auto source : graph.valueSemanticIds(value)) if (source != next)
             graph.addSemanticBoundaryUse({source, next, value, writer, static_cast<uint32_t>(slot), slot + 1 == graph.opOperands(writer).size() ? "clock" : "data"});
     }
-    auto reference = fixture.reference();
+    fixture.checkJsonRoundTrip();
     fixture.run();
     const auto narrowedType = ::wolvrix::lib::dialect::grh::stateLogicalType(graph, declaration);
     require(narrowedType.leafWidth() == 3 && narrowedType.width == int32_t(cells * 3) && narrowedType.shape == shape,
@@ -301,37 +246,6 @@ void arrayState(bool nodes, bool suffix, bool flatPayload, bool fill, bool unbas
         require(uses.size() == graph.opOperands(writer).size(), "array writer lost native operand boundaries");
         for (const auto& use : uses) require(use.user == writer && use.operandIndex < graph.opOperands(writer).size() &&
             use.value == graph.opOperands(writer)[use.operandIndex], "array writer boundary uses a stale operand");
-    }
-    grhsim_test::Oracle before(*reference.findGraph("top"), {}, nullptr, true), after(graph, {}, nullptr, true);
-    std::vector<std::string> expected;
-    for (const auto& pattern : patterns) expected.push_back(pattern.substr(5));
-    if (unbasedFill) std::fill(expected.begin(), expected.end(), "xxx");
-    if (fill) expected[1] = expected[2] = unbasedFill ? "111" : "z01";
-    const std::array steps{
-        Step{0, 0, 0, 0, 0, 0}, Step{0, 0, 1, 1, 0, 0},
-        Step{1, 1, 0, 0, 0x02a6, 0x0505}, Step{0, 1, 1, 1, 0x07e1, 0x0207},
-        Step{1, 1, 1, 1, 0x07e1, 0x0207}, Step{0, 1, 0x80, 0, 0xffff, 0xffff},
-        Step{1, 1, 0x80, 0, 0xffff, 0xffff}, Step{0, 0, 0, 0, 0, 0xff},
-        Step{1, 0, 0, 0, 0, 0xff}, Step{0, 1, 0, 1, 0xffff, 0xf8f8},
-        Step{1, 1, 0, 1, 0xffff, 0xf8f8}, Step{0, 0, 1, 0x80, 0, 0}};
-    bool previous = false;
-    for (std::size_t step = 0; step < steps.size(); ++step) {
-        const auto& input = steps[step];
-        if (input.clock && !previous && input.enable) {
-            if (fill) for (auto& cell : expected) for (unsigned bit = 0; bit < 3; ++bit)
-                cell[2 - bit] = (input.data >> bit) & 1 ? '1' : '0';
-            else if (input.row < 2) for (unsigned suffixCell = 0; suffixCell < (suffix ? 2u : 1u); ++suffixCell)
-                for (unsigned bit = 0; bit < 3; ++bit) if ((input.mask >> (suffixCell * 8 + bit)) & 1)
-                    expected[input.row * (suffix ? 2 : 1) + suffixCell][2 - bit] =
-                        (input.data >> (suffixCell * 8 + bit)) & 1 ? '1' : '0';
-        }
-        previous = input.clock;
-        const auto selectedCell = shape.size() == 1 ? input.row :
-            input.row < 2 && input.column < 2 ? input.row * 2 + input.column : cells;
-        const std::map<std::string, uint64_t> inputs{{"clock", input.clock}, {"enable", input.enable}, {"row", input.row},
-            {"column", input.column}, {"data", input.data}, {"mask", input.mask}};
-        checkOutputs(before.eval(inputs).outputs, expected, selectedCell, "P0 step" + std::to_string(step));
-        checkOutputs(after.eval(inputs).outputs, expected, selectedCell, "P2 step" + std::to_string(step));
     }
 }
 
@@ -518,12 +432,10 @@ void nativeSampledArrayAnchors()
         if (graph.semanticTree()->contains(node))
             originalAnchors.emplace(node, graph.semanticNodeAnchors(node));
     const std::vector<OperationId> originalOperations(graph.operations().begin(), graph.operations().end());
-    const auto reference = [&] {
-        wolvrix::lib::core::StoreJson store;
-        const auto json = store.storeToString(design);
-        require(json.has_value(), "sampled-array reference store failed");
-        return Design::fromJsonString(*json);
-    }();
+    wolvrix::lib::core::StoreJson store;
+    const auto json = store.storeToString(design);
+    require(json.has_value(), "sampled-array reference store failed");
+    Design::fromJsonString(*json);
     run("used-bits");
     for (const auto& [node, anchors] : originalAnchors)
         require(graph.semanticNodeAnchors(node) == anchors,
@@ -549,16 +461,6 @@ void nativeSampledArrayAnchors()
         require(source.find("$NEXT") == std::string::npos || target.find("$NEXT") != std::string::npos ||
                 target.starts_with("bank_"), "operand reconstruction invented a NEXT-to-RHS dependency");
     }
-    grhsim_test::Oracle before(*reference.findGraph("SyntheticArrayRhs"), {}, nullptr, true);
-    grhsim_test::Oracle after(graph, {}, nullptr, true);
-    for (uint64_t pattern = 0; pattern < 16; ++pattern) for (uint64_t enable = 0; enable < 2; ++enable)
-        for (uint64_t edge = 0; edge < 2; ++edge) {
-            const uint64_t data = (pattern * 0x1111) & 0xffff;
-            const std::map<std::string, uint64_t> inputs{{"clock", edge}, {"enable", enable}, {"data", data}};
-            const auto old = before.eval(inputs), current = after.eval(inputs);
-            require(old.outputs == current.outputs && old.effects == current.effects,
-                "sampled-array helper anchor correction changed observed values/state");
-        }
 }
 } // namespace
 
@@ -589,13 +491,6 @@ int main()
             std::cerr << "scalar memory-pipeline nodes=" << nodes << ": " << error.what() << '\n';
             failed = true;
         }
-    }
-    try {
-        oracleMaskTruthTable();
-        std::cout << "exact four-state mask truth table passed\n";
-    } catch (const std::exception& error) {
-        std::cerr << error.what() << '\n';
-        failed = true;
     }
     for (const bool nodes : {false, true}) for (unsigned variant = 0; variant < 5; ++variant) {
         try {

@@ -1,12 +1,9 @@
 #include "firrtl_test_fixture.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
-#include "../transform/grhsim_oracle.hpp"
 #include "transform/pass_factory.hpp"
 #include "transform/semantic_exchange.hpp"
 #include "emit/system_verilog.hpp"
-
-#include <array>
 
 namespace {
 using namespace firrtl_test;
@@ -56,36 +53,7 @@ void mixedRanksAndFinalConnectivity() {
             std::vector<std::string>({"top", "w"}), "batched update has the wrong Node owner");
     require(graph.validateSemanticTree().empty(), "batched update invalidated Node membership");
     run(*result.design, std::make_unique<tx::GrhVerifyPass>());
-    auto restored = roundTrip(*result.design);
-    for (const auto* candidate : {&graph, restored.findGraph("top")}) {
-        Oracle oracle(*candidate);
-        grhsim_test::Oracle sharedOracle(*candidate);
-        for (unsigned i = 0; i < 4; ++i) for (unsigned j = 0; j < 5; ++j)
-            for (unsigned en = 0; en < 2; ++en) for (unsigned whole = 0; whole < 2; ++whole) {
-                constexpr uint64_t base = 0x654321, other = 0x987654, row = 0xfed;
-                std::array<unsigned, 6> elements;
-                for (unsigned cell = 0; cell < elements.size(); ++cell)
-                    elements[cell] = (base >> (4 * cell)) & 15;
-                if (i < 2 && j < 3) elements[3 * i + j] = 11;
-                if (en && i < 2) for (unsigned cell = 0; cell < 3; ++cell)
-                    elements[3 * i + cell] = (row >> (4 * cell)) & 15;
-                if (whole) for (unsigned cell = 0; cell < elements.size(); ++cell)
-                    elements[cell] = (other >> (4 * cell)) & 15;
-                elements[5] = 9;
-                uint64_t expected = 0;
-                for (unsigned cell = 0; cell < elements.size(); ++cell)
-                    expected |= uint64_t(elements[cell]) << (4 * cell);
-                const std::map<std::string, uint64_t> inputs{{"base", base}, {"other", other},
-                    {"rowData", row}, {"i", i}, {"j", j}, {"en", en}, {"whole", whole}, {"data", 11}};
-                require(oracle.output("out", inputs) == expected, "ordered multidimensional updates differ");
-                require(oracle.output("first", inputs) == elements[0],
-                        "a textual early wire read observed an intermediate update snapshot");
-                const auto shared = sharedOracle.eval(inputs);
-                require(slang::SVInt::fromString(shared.outputs.at("out")).as<uint64_t>() == expected &&
-                        slang::SVInt::fromString(shared.outputs.at("first")).as<uint64_t>() == elements[0],
-                        "independent shared oracle disagrees on ordered multidimensional updates");
-            }
-    }
+    roundTrip(*result.design);
 }
 
 void wideIndexAndSingleBatch() {
@@ -129,9 +97,6 @@ void wideIndexAndSingleBatch() {
     require(overwritten.success(), diagnostics(overwritten));
     const auto& replaced = *overwritten.design->findGraph("top");
     require(updates(replaced).empty(), "whole overwrite retained an obsolete dynamic-write boundary");
-    Oracle replacement(replaced);
-    require(replacement.output("y", {{"a", 0x21}, {"b", 0x43}, {"i", 0}, {"d", 15}}) == 0x43,
-            "whole overwrite failed to retire earlier pending updates");
 }
 
 void chirrtlLaneWriters() {
@@ -167,22 +132,9 @@ void chirrtlLaneWriters() {
         hasDynamicLane |= operands[2] == graph.inputPortValue("lane");
     }
     require(writerCount == 2 && hasDynamicLane, "mport lost its dynamic or static lane writer");
-    grhsim_test::Oracle oracle(graph);
-    const auto cycle = [&](unsigned row, unsigned lane, unsigned en, unsigned fixed, unsigned data) {
-        oracle.eval({{"clk", 0}, {"addr", row}, {"lane", lane}, {"en", en}, {"fixed", fixed}, {"data", data}});
-        const auto bits = oracle.eval({{"clk", 1}}).outputs.at("y");
-        return slang::SVInt::fromString(bits).as<uint64_t>();
-    };
-    require(cycle(0, 0, 1, 1, 11) == 0x07b, "mport lost one of two distinct lane writes");
-    require(cycle(0, 1, 1, 1, 15) == 0x07b, "mport did not give the later write priority");
-    require(cycle(0, 2, 1, 0, 6) == 0x67b, "mport dynamic lane selected the wrong element");
-    require(cycle(0, 3, 1, 0, 15) == 0x67b, "mport accepted an out-of-range lane");
-    require(cycle(1, 5, 1, 0, 15) == 0x000, "mport truncated a wide out-of-range lane");
-    require(cycle(1, 1, 1, 0, 12) == 0x0c0, "mport dynamic write selected the wrong row");
-    require(cycle(0, 0, 0, 0, 15) == 0x67b, "mport modified an inactive row");
 }
 
-void simulationConversionPreservesArrayUpdate() {
+void systemVerilogRejectsArrayUpdate() {
     for (const bool annotations : {false, true}) {
         const auto name = std::string("array-update-conversion-") + (annotations ? "tree" : "plain");
         auto result = text(name, R"FIR(    input a : UInt<4>[2]
@@ -216,16 +168,10 @@ void simulationConversionPreservesArrayUpdate() {
             require(wolvrix::lib::core::StoreJson{}.storeToString(design) == before,
                     "unsupported emitter changed the source graph");
         }
-        const auto operations = updates(graph);
-        std::string error;
-        auto conversion = tx::makePass("grh-to-grhsim", {}, error);
-        require(bool(conversion), error);
-        run(design, std::move(conversion));
-        require(updates(graph) == operations, "GRHSIM conversion changed the ordinary array update identity");
     }
 }
 
-void sharedOraclePreservesKnownLanesWithUnknownWrites() {
+void unknownWritePayload() {
     auto result = text("array-update-unknown-neighbors", R"FIR(    input i : UInt<2>
     output y : UInt<24>[3]
     connect y[0], UInt<24>(1193046)
@@ -236,28 +182,11 @@ void sharedOraclePreservesKnownLanesWithUnknownWrites() {
     require(result.success(), diagnostics(result));
     run(*result.design, std::make_unique<tx::GrhVerifyPass>());
     auto restored = roundTrip(*result.design);
-    const auto base = slang::SVInt::fromString("72'h654321abcdef123456");
     for (auto* graph : {result.design->findGraph("top"), restored.findGraph("top")}) {
-        require(updates(*graph).size() == 1, "unknown-write oracle fixture lost its update operation");
+        require(updates(*graph).size() == 1, "unknown-write fixture lost its update operation");
         const auto operation = updates(*graph)[0];
         const auto payload = graph->valueDef(graph->opOperands(operation).back());
         require(graph->opKind(payload) == ::wolvrix::lib::dialect::grh::op::constant, "invalid write payload is not an explicit constant");
-        for (const bool highImpedance : {false, true}) {
-            // FIRRTL invalidate supplies X; an exact Z literal exercises the
-            // same public GRH operation independently of frontend policy.
-            graph->setAttr(payload, "constValue", std::string(highImpedance ? "24'bz" : "24'bx"));
-            grhsim_test::Oracle oracle(*graph, {}, nullptr, true);
-            for (unsigned lane = 0; lane < 4; ++lane) {
-                const auto observation = oracle.eval({{"i", lane}});
-                const auto actual = slang::SVInt::fromString(observation.outputs.at("y"));
-                for (unsigned cell = 0; cell < 3; ++cell) {
-                    const auto expected = lane == cell ? (highImpedance ? slang::SVInt::createFillZ(24, false) :
-                        slang::SVInt::createFillX(24, false)) : base.slice(24 * cell + 23, 24 * cell);
-                    require(exactlyEqual(actual.slice(24 * cell + 23, 24 * cell), expected),
-                            "independent oracle damaged known neighbors when a write introduced X/Z");
-                }
-            }
-        }
     }
 }
 
@@ -298,7 +227,6 @@ void rawIngestStaticProjectionsAndStateRanges() {
         runPrefixPass(design, "xmr-resolve", true);
         runPrefixPass(design, "hier-flatten", true);
         runPrefixPass(design, "comb-loop-elim");
-        auto before = roundTrip(design);
         auto& graph = *design.findGraph("F30SplitProjections");
         const auto source = semanticNode(graph, "source");
         const auto alias = semanticNode(graph, "alias");
@@ -332,37 +260,6 @@ void rawIngestStaticProjectionsAndStateRanges() {
         }
         for (unsigned column = 0; column < 3; ++column)
             require(semanticNode(graph, "alias_" + std::to_string(column)), "static row view did not split");
-        grhsim_test::Oracle reference(*before.findGraph("F30SplitProjections"));
-        grhsim_test::Oracle projected(graph);
-        for (unsigned cycle = 0; cycle < 16; ++cycle) {
-            const uint64_t row = (0x123 + 0x135 * cycle) & 0xfff;
-            const uint64_t whole = (0x123456 + 0x13579 * cycle) & 0xffffff;
-            const uint64_t data = cycle & 15;
-            const uint64_t index = cycle % 4;
-            const uint64_t patch = (cycle / 4) % 2;
-            for (const uint64_t clock : {0, 1}) {
-                const std::map<std::string, uint64_t> inputs{{"clk", clock}, {"rowData", row},
-                    {"wholeData", whole}, {"data", data}, {"index", index}, {"patch", patch}};
-                const auto expected = reference.eval(inputs);
-                const auto actual = projected.eval(inputs);
-                require(actual.outputs == expected.outputs, "raw prefix split changed observable simulation results");
-                if (clock) {
-                    const auto expectedRow = patch ? ((row & 0xff) | (data << 8)) : row;
-                    require(slang::SVInt::fromString(actual.outputs.at("stateRow")).as<uint64_t>() == expectedRow &&
-                            slang::SVInt::fromString(actual.outputs.at("state")).as<uint64_t>() == (0x876000 | expectedRow),
-                            "static prefix/scalar writer priority or row assembly changed");
-                    const auto highRow = (row & 0xf0f) | (data << 4);
-                    const auto expectedWhole = patch ? ((whole & 0xfff) | (highRow << 12)) : whole;
-                    require(slang::SVInt::fromString(actual.outputs.at("wholeState")).as<uint64_t>() == expectedWhole,
-                            "aggregate input snapshot or whole/prefix/scalar write priority changed");
-                }
-                uint64_t updated = 0x654;
-                if (index < 3) updated = (updated & ~(uint64_t{15} << (index * 4))) | (data << (index * 4));
-                require(slang::SVInt::fromString(actual.outputs.at("updated")).as<uint64_t>() == updated &&
-                        slang::SVInt::fromString(actual.outputs.at("fixed")).as<uint64_t>() == 5,
-                        "static source snapshot or dynamic target update changed");
-            }
-        }
         const auto stored = wolvrix::lib::core::StoreJson{}.storeToString(design);
         require(stored.has_value(), "raw split projection serialization failed");
         if (plain) require(stored == plain, "semantic trace changed the raw split projection IR");
@@ -376,8 +273,8 @@ int main() {
         mixedRanksAndFinalConnectivity();
         wideIndexAndSingleBatch();
         chirrtlLaneWriters();
-        simulationConversionPreservesArrayUpdate();
-        sharedOraclePreservesKnownLanesWithUnknownWrites();
+        systemVerilogRejectsArrayUpdate();
+        unknownWritePayload();
         rawIngestStaticProjectionsAndStateRanges();
         return 0;
     } catch (const std::exception& error) {

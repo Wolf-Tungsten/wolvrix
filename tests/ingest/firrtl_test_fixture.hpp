@@ -5,6 +5,7 @@
 #include "dialect/grh/ops.hpp"
 #include "ingest/firrtl.hpp"
 #include "ingest/firrtl_syntax.hpp"
+#include "transform/pass_factory.hpp"
 #include "transform/simplify.hpp"
 
 #include <bit>
@@ -14,6 +15,19 @@
 namespace firrtl_test {
 using namespace node_test;
 namespace ingest = wolvrix::lib::ingest;
+
+inline void pass(::wolvrix::lib::core::Design& design, ::wolvrix::lib::core::SessionStore& session, std::string_view name,
+                 std::initializer_list<std::string_view> arguments = {}) {
+    ::wolvrix::lib::core::PassManagerOptions options; options.session = &session;
+    ::wolvrix::lib::core::PassManager manager(options); std::string error;
+    auto implementation = tx::makePass(name, std::span(arguments.begin(), arguments.size()), error); require(bool(implementation), error);
+    manager.addPass(std::move(implementation)); manager.addPass(std::make_unique<tx::GrhVerifyPass>());
+    ::wolvrix::lib::core::PassDiagnostics diagnostics;
+    if (!manager.run(design, diagnostics).success) {
+        std::string text; for (const auto& entry : diagnostics.messages()) text += entry.message + '\n';
+        throw std::runtime_error(std::string(name) + ": " + text);
+    }
+}
 
 inline std::filesystem::path artifact(std::string_view name) {
     auto path = std::filesystem::path(WOLVRIX_FIRRTL_TEST_ARTIFACT_DIR) / name;

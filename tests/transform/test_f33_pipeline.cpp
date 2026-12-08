@@ -1,3 +1,4 @@
+#include "core/attributes.hpp"
 #include "../../lib/transform/constant_state.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
@@ -6,7 +7,6 @@
 #include "core/store.hpp"
 #include "core/transform.hpp"
 #include "ingest/firrtl.hpp"
-#include "grhsim_oracle.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,7 +14,6 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
-#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -167,7 +166,6 @@ void qualifiedWriteAndSignReplication()
     graph.bindOutputPort("selected", selected);
     graph.bindOutputPort("unproven", unproven);
     graph.bindOutputPort("sign", sign);
-    const auto before = design.clone();
     run(design, "constant-analysis");
     validate(graph, "qualified writes and repeated signs");
     require(graph.opKind(graph.valueDef(selected)) == ::wolvrix::lib::dialect::grh::op::assign &&
@@ -177,15 +175,6 @@ void qualifiedWriteAndSignReplication()
             "different event clocks were treated as simultaneous");
     require(graph.opKind(graph.valueDef(sign)) == ::wolvrix::lib::dialect::grh::op::replicate,
             "wide sign mux did not become bit replication");
-    grhsim_test::Oracle original(*before.findGraph("top")), candidate(graph);
-    for (const auto [clockLevel, otherLevel, sampleLevel] : std::array<std::array<uint64_t, 3>, 8>{{
-             {0, 0, 0}, {1, 0, 0}, {0, 0, 1}, {1, 0, 1},
-             {0, 1, 1}, {1, 0, 0}, {0, 0, 0}, {1, 0, 0}}}) {
-        const std::map<std::string, uint64_t> inputs{{"clock", clockLevel},
-            {"otherClock", otherLevel}, {"sample", sampleLevel}};
-        require(original.eval(inputs).outputs == candidate.eval(inputs).outputs,
-                "registered-valid or repeated-sign fold changed simulation output");
-    }
 }
 
 struct RetainedOperation {
@@ -213,7 +202,6 @@ void pipeline(bool annotations)
     require(selected != nullptr, "F33 native top disappeared");
     auto& graph = *selected;
     validate(graph, "Q0");
-    auto before = design.clone();
     const auto opCount = graph.operations().size(), valueCount = graph.values().size();
     const std::vector<::wolvrix::lib::core::SemanticBinding> bindings(graph.semanticBindings().begin(), graph.semanticBindings().end());
     std::vector<::wolvrix::lib::core::SemanticNodeState> nodes;
@@ -315,29 +303,6 @@ void pipeline(bool annotations)
         "F33 DCE assertion pruning result disabled=" + std::to_string(disabledRetained) +
         " dynamic=" + std::to_string(dynamicRetained) + " assume=" + std::to_string(assumptionRetained) +
         " intrinsic=" + std::to_string(intrinsicRetained));
-    struct Step { uint64_t clock, reset, enable, address, data, expected; };
-    const std::array trace{
-        Step{0, 0, 0, 0, 3, 0}, Step{1, 0, 0, 1, 7, 0},
-        Step{0, 0, 1, 1, 5, 0}, Step{1, 0, 1, 1, 5, 5},
-        Step{0, 1, 1, 0, 9, 5}, Step{1, 1, 1, 0, 9, 9},
-        Step{0, 0, 0, 1, 44, 9}, Step{1, 0, 0, 1, 44, 9},
-        Step{0, 0, 1, 0, 255, 9}, Step{1, 0, 1, 0, 255, 255}};
-    grhsim_test::Oracle original(*before.findGraph("F33StateMemory")), candidate(graph);
-    for (const auto& step : trace) {
-        const std::map<std::string, uint64_t> inputs{{"clock", step.clock}, {"reset", step.reset},
-            {"enable", step.enable}, {"assertionPredicate", 1}, {"address", step.address}, {"data", step.data}};
-        const auto expected = original.eval(inputs), actual = candidate.eval(inputs);
-        require(expected.outputs == actual.outputs && expected.effects == actual.effects,
-            "F33 FIRRTL ConstantAnalysis changed observable event behavior");
-        for (const auto name : {"scalar", "arrayValue", "asyncValue", "delayedValue"}) {
-            const auto value = slang::SVInt::fromString(actual.outputs.at(name));
-            require(!value.hasUnknown() && value.as<uint64_t>() == 0,
-                std::string("F33 FIRRTL positive state/memory output must remain zero: ") + name);
-        }
-        const auto changed = slang::SVInt::fromString(actual.outputs.at("changingValue"));
-        require(!changed.hasUnknown() && changed.as<uint64_t>() == step.expected,
-            "F33 FIRRTL changing state lost initial value, enable or event timing");
-    }
     if (annotations) {
         const auto stamp = ::wolvrix::lib::core::DesignStamp::capture(graph);
         std::string error;

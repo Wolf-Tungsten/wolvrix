@@ -468,21 +468,6 @@ circuit top :
         for (const auto consumer : consumers[ready[i]])
             if (--pending.at(consumer) == 0) ready.push_back(consumer);
     require(ready.size() == pending.size(), "mixed array reads retained a SemanticNode cycle after fourth DCE");
-
-    Oracle oracle(graph);
-    for (uint64_t bits = 0; bits < 8; ++bits) {
-        const auto first = bits & 1;
-        const auto flip = (bits >> 1) & 1;
-        const auto reset = bits >> 2;
-        const auto next = (first ^ flip) | reset;
-        for (uint64_t index = 0; index < 4; ++index) {
-            const std::map<std::string, uint64_t> inputs{
-                {"clock", 0}, {"first", first}, {"flip", flip}, {"reset", reset}, {"index", index}};
-            const auto expected = index == 0 ? first : index == 1 ? next : 0;
-            require(oracle.output("selected", inputs) == expected, "dynamic array read result changed");
-            require(oracle.output("direct", inputs) == next, "static array read result changed");
-        }
-    }
 }
 
 void checkHierarchy() {

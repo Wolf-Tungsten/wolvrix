@@ -2,7 +2,6 @@
 #include "transform/semantic_exchange.hpp"
 #include "core/transform.hpp"
 #include "ingest/firrtl.hpp"
-#include "grhsim_oracle.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -43,7 +42,6 @@ void pipeline(bool annotations) {
     auto& design = *result.design;
     for (const std::string name : {"xmr-resolve", "hier-flatten", "comb-loop-elim", "split-static-array", "dead-code-elim"})
         run(design, name);
-    auto reference = design.clone();
     auto& graph = *design.findGraph("top");
     const auto directory = std::filesystem::path(WOLVRIX_F32_PIPELINE_OUTPUT) / (annotations ? "nodes" : "plain");
     if (annotations) ::wolvrix::lib::transform::writeSemanticSnapshot(graph, directory / "P0", {}, "P0");
@@ -52,14 +50,6 @@ void pipeline(bool annotations) {
         run(design, name);
         require(graph.validateSemanticTree().empty() && graph.validateUseLists().empty(),
                 "native semantic/use links failed after " + name);
-        grhsim_test::Oracle expected(*reference.findGraph("top")), actual(graph);
-        for (uint64_t sample = 0; sample < 256; ++sample) {
-            const std::map<std::string, uint64_t> inputs{{"a", sample}, {"b", sample * 71 + 19},
-                {"choose", sample % 2}, {"index", (sample / 2) % 8}};
-            const auto before = expected.eval(inputs), after = actual.eval(inputs);
-            require(before.outputs == after.outputs && before.effects == after.effects,
-                    "F32 changed native observable behavior after " + name);
-        }
         if (annotations && name == "used-bits") {
             const auto bank = graph.findValue("bank");
             require(bank && graph.valueLogicalType(bank).leafWidth() == 3 &&

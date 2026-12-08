@@ -3,11 +3,10 @@
 #include "core/transform.hpp"
 #include "transform/dead_code_elim.hpp"
 #include "transform/verify.hpp"
-#include "grhsim_oracle.hpp"
+#include "slang/numeric/SVInt.h"
 
 #include <algorithm>
 #include <iostream>
-#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -84,19 +83,6 @@ struct Fixture {
     }
 };
 
-std::vector<grhsim_test::Observation> observe(const Graph &graph) {
-    grhsim_test::Oracle oracle(graph, {}, nullptr, true);
-    std::vector<grhsim_test::Observation> result;
-    for (const auto sample : {std::map<std::string, uint64_t>{{"clock", 0}, {"data", 0x53}, {"index", 0}},
-                             std::map<std::string, uint64_t>{{"clock", 1}, {"data", 0x53}, {"index", 0}},
-                             std::map<std::string, uint64_t>{{"clock", 0}, {"data", 0xa6}, {"index", 1}},
-                             std::map<std::string, uint64_t>{{"clock", 1}, {"data", 0xa6}, {"index", 1}},
-                             std::map<std::string, uint64_t>{{"clock", 0}, {"data", 0x17}, {"index", 0}},
-                             std::map<std::string, uint64_t>{{"clock", 1}, {"data", 0x17}, {"index", 0}}})
-        result.push_back(oracle.eval(sample));
-    return result;
-}
-
 enum class Access { Read, Write, MaskedWrite, Slice };
 
 void check(Access access, std::vector<int64_t> shape, const char *literal,
@@ -159,13 +145,10 @@ void check(Access access, std::vector<int64_t> shape, const char *literal,
     }
     const auto nextNode = graph.semanticTree()->nextNodeId();
     const auto operands = graph.opOperands(indexed).size();
-    // The legacy SliceArray oracle requires a known integer selector. For
-    // X/Z selectors verify the stronger property that this graph is unchanged.
-    const bool canObserve = access != Access::Slice || !slang::SVInt::fromString(literal).hasUnknown();
-    const auto expected = canObserve ? observe(graph) : std::vector<grhsim_test::Observation>{};
+    const bool unknownSlice = access == Access::Slice && slang::SVInt::fromString(literal).hasUnknown();
     if (freeze) graph.freeze();
     const auto changed = f.optimize();
-    if (!canObserve) require(!changed, "unknown SliceArray selector changed the graph");
+    if (unknownSlice) require(!changed, "unknown SliceArray selector changed the graph");
     const auto repaired = graph.opOperands(indexed)[indexSlot];
     require((repaired != index) == replace, "index rewrite decision differs");
     require(graph.semanticTree()->contains(indexNode) != replace, "named index retirement differs");
@@ -178,7 +161,6 @@ void check(Access access, std::vector<int64_t> shape, const char *literal,
         const auto text = *graph.opAttrRange(graph.valueDef(repaired)).find("constValue")->value().get<std::string>();
         require(slang::SVInt::fromString(text).as<uint64_t>() == 0, "replacement index is not known zero");
     }
-    if (canObserve) require(observe(graph) == expected, "indexed read/write four-state observations changed");
     require(!f.optimize(), "singleton index rewrite is not idempotent");
 }
 } // namespace

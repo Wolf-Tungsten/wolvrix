@@ -7,7 +7,6 @@
 #include "core/transform.hpp"
 #include "emit/system_verilog.hpp"
 #include "transform/verify.hpp"
-#include "transform/grhsim/grh-to-grhsim.hpp"
 #include "transform/const_fold.hpp"
 #include "transform/redundant_elim.hpp"
 #include "slang/analysis/AnalysisManager.h"
@@ -25,7 +24,6 @@
 
 namespace {
 using namespace wolvrix::lib;
-namespace sim = transform::grhsim;
 
 void require(bool ok, const char *message) {
     if (!ok) throw std::runtime_error(message);
@@ -36,13 +34,6 @@ bool verifyGrh(::wolvrix::lib::core::Design &design) {
     manager.addPass(std::make_unique<transform::GrhVerifyPass>());
     ::wolvrix::lib::core::PassDiagnostics diagnostics;
     return manager.run(design, diagnostics).success && !diagnostics.hasError();
-}
-
-void runPass(::wolvrix::lib::core::Design &design, std::unique_ptr<::wolvrix::lib::core::Pass> pass) {
-    ::wolvrix::lib::core::PassManager manager;
-    manager.addPass(std::move(pass));
-    ::wolvrix::lib::core::PassDiagnostics diagnostics;
-    require(manager.run(design, diagnostics).success && !diagnostics.hasError(), "native pass failed");
 }
 
 void contractsAndRoundTrips() {
@@ -76,28 +67,6 @@ void contractsAndRoundTrips() {
             auto loaded = reader.load(*text);
             require(verifyGrh(loaded), "GRH loaded contract rejected");
             require(writer.storeToString(loaded) == text, "GRH roundtrip changed array construction");
-            for (auto domain : {::wolvrix::lib::core::LogicDomain::TwoState, ::wolvrix::lib::core::LogicDomain::FourState}) {
-                auto converted = loaded.clone();
-                runPass(converted, std::make_unique<sim::GrhToGrhsimPass>(
-                    sim::GrhToGrhsimOptions{"array_create", domain}));
-                require(verifyGrh(converted), "converted arrayCreate rejected");
-                auto &native = *converted.findGraph("array_create");
-                unsigned count = 0;
-                for (const auto id : native.operations()) {
-                    const auto op = native.getOperation(id);
-                    if (op.kind() != ::wolvrix::lib::dialect::grh::op::arrayCreate) continue;
-                    ++count;
-                    const auto type = native.valueLogicalType(op.results()[0]);
-                    require(type.domain == domain && type.isSigned == isSigned, "conversion lost element type");
-                    require(type.shape[0] == static_cast<int64_t>(op.operands().size()), "conversion lost outer shape");
-                }
-                require(count == 3, "conversion flattened arrayCreate");
-                const auto json = writer.storeToString(converted);
-                require(json.has_value(), "converted GRH store failed");
-                auto roundTrip = reader.load(*json);
-                require(verifyGrh(roundTrip), "converted GRH roundtrip failed");
-                require(writer.storeToString(roundTrip) == json, "roundtrip changed geometry or operand order");
-            }
         }
     }
     require(::wolvrix::lib::core::parseOperationKind("grh.arrayCreate") == ::wolvrix::lib::dialect::grh::op::arrayCreate,
@@ -256,34 +225,6 @@ void grhRecovery() {
         concats += op.kind() == ::wolvrix::lib::dialect::grh::op::concat;
     }
     require(arrays == 1 && concats == 1, "GRH CSE lost shape or a real flat consumer");
-}
-
-void foldingAndRecovery() {
-    for (auto domain : {::wolvrix::lib::core::LogicDomain::TwoState, ::wolvrix::lib::core::LogicDomain::FourState}) {
-        ::wolvrix::lib::core::Design design;
-        auto &graph = design.createGraph("fold_array");
-        design.markAsTop("fold_array");
-        const auto a = grhConstant(graph, 8, domain == ::wolvrix::lib::core::LogicDomain::TwoState ? "8'h11" : "8'hxz");
-        const auto b = grhConstant(graph, 8, "8'h22");
-        const auto array = ::wolvrix::lib::dialect::grh::createArray(graph, std::array{a, b});
-        graph.bindOutputPort("array", array);
-        graph.bindOutputPort("nested", ::wolvrix::lib::dialect::grh::createArray(graph, std::array{array, array}));
-        runPass(design, std::make_unique<sim::GrhToGrhsimPass>(
-            sim::GrhToGrhsimOptions{"fold_array", domain}));
-        require(verifyGrh(design), "folded array lost full type");
-        const auto type = graph.valueLogicalType(graph.outputPortValue("array"));
-        require(type.width == 16 && type.shape == std::vector<int64_t>{2} && type.domain == domain,
-                "folded array lost geometry or domain");
-        const auto bits = outputConstant(graph, "array");
-        const auto nested = outputConstant(graph, "nested");
-        if (domain == ::wolvrix::lib::core::LogicDomain::FourState) {
-            require(exactlyEqual(bits, slang::SVInt::fromString("16'h22xz")), "array fold changed X/Z positions");
-            require(exactlyEqual(nested, slang::SVInt::fromString("32'h22xz22xz")), "nested array fold lost X/Z");
-        } else {
-            require(bits.as<uint64_t>() == 0x2211 && nested.as<uint64_t>() == 0x22112211,
-                    "array fold reversed element order");
-        }
-    }
 }
 } // namespace
 

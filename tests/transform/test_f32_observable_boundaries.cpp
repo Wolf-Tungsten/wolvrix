@@ -4,75 +4,24 @@
 #include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
 #include "transform/verify.hpp"
-#include "grhsim_oracle.hpp"
+#include "slang/numeric/SVInt.h"
 
 #include <algorithm>
 #include <array>
-#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <tuple>
 
 namespace {
 using namespace wolvrix::lib::core;
 namespace transform = wolvrix::lib::transform;
-namespace sim = transform::grhsim;
 
 void require(bool condition, const std::string& message)
 {
     if (!condition) throw std::runtime_error(message);
-}
-
-// The behavioral model uses two ordinary words. SVInt only formats these
-// independently computed words in the oracle's public observation format.
-std::string text(int32_t width, uint64_t low, uint64_t high = 0)
-{
-    if (width <= 64)
-        return slang::SVInt(width, low, false).toString(slang::LiteralBase::Hex, true, width);
-    std::ostringstream literal;
-    literal << "128'h" << std::hex << high << std::setfill('0') << std::setw(16) << low;
-    return slang::SVInt::fromString(literal.str()).toString(slang::LiteralBase::Hex, true, width);
-}
-
-struct Sample {
-    uint64_t high, low, clock, reset, enable, callEnable, taskEnable, tag;
-    std::map<std::string, uint64_t> inputs() const
-    {
-        return {{"high", high}, {"low", low}, {"clock_bus", clock}, {"reset_bus", reset},
-            {"enable_bus", enable}, {"call_enable_bus", callEnable},
-            {"task_enable_bus", taskEnable}, {"tag", tag}};
-    }
-};
-
-std::vector<Sample> samples()
-{
-    std::vector<Sample> result{
-        {0x8000000000000000ULL, 0x10, 0, 0x80, 0x80, 0x80, 0x80, 0x81},
-        {0x8000000000000001ULL, 0x11, 0x80, 0x80, 0x80, 0x80, 0x80, 0x82},
-        {0xffff000000000001ULL, 0x22, 0x80, 0x80, 0x80, 0, 0x80, 0x83},
-        {0x1111000000000001ULL, 0x33, 0, 0x80, 0x80, 0, 0x80, 0x84},
-        {0x2222000000000001ULL, 0x44, 0, 0, 0, 0x80, 0x80, 0x85},
-        {0x3333000000000001ULL, 0x55, 0x80, 0, 0, 0x80, 0, 0x86},
-        {0x4444000000000001ULL, 0x66, 0x80, 0x80, 0x80, 0x80, 0x80, 0x87},
-        {0x5555000000000001ULL, 0x77, 0, 0x80, 0x80, 0x80, 0x80, 0x88},
-        // Both events fire together; each observer must execute once.
-        {0x6666000000000001ULL, 0x88, 0x80, 0, 0, 0x80, 0x80, 0x89},
-        {0x7777000000000001ULL, 0x99, 0, 0x80, 0, 0, 0, 0x8a},
-        {0x8888000000000001ULL, 0xaa, 0x80, 0x80, 0, 0x80, 0x80, 0x8b},
-        {0x9999000000000001ULL, 0xbb, 0, 0x80, 0x80, 0x80, 0x80, 0x8c},
-        {0xaaaa000000000001ULL, 0xcc, 0x80, 0x80, 0x80, 0x80, 0x80, 0x8d},
-    };
-    for (uint64_t step = 0; step < 128; ++step)
-        result.push_back({0x8000000000000000ULL ^ (step * 0x102030405ULL),
-            0xf000000000000000ULL ^ (step * 137 + 19),
-            step % 2 ? 0x80u : 0u, step % 7 ? 0x80u : 0u,
-            step % 3 ? 0x80u : 0u, step % 5 ? 0x80u : 0u,
-            step % 11 ? 0x80u : 0u, (step * 29 + 0x80) & 0xff});
-    return result;
 }
 
 struct Fixture {
@@ -315,48 +264,6 @@ void checkNativeBoundaries(const Fixture& f, uint32_t stage)
     }
 }
 
-void checkBehavior(const Fixture& f)
-{
-    grhsim_test::Oracle oracle(f.graph, {"state_low"});
-    bool previousClock = false, previousReset = false;
-    uint64_t state = 5, returned = 0;
-    std::size_t sampleIndex = 0;
-    for (const auto& sample : samples()) {
-        const bool clock = sample.clock != 0, reset = sample.reset != 0;
-        const bool rising = !previousClock && clock, fallingReset = previousReset && !reset;
-        const auto effectLow = sample.low ^ 0x0123456789abcdefULL;
-        const auto effectHigh = sample.high ^ 0x9abcdef012345678ULL;
-        std::vector<std::string> effects;
-        if (rising && sample.callEnable) {
-            effects.push_back("dpi_result_op:" + text(128, effectLow, effectHigh) + "," + text(8, sample.tag) + ",");
-            returned = ((uint64_t{17} * 131 + effectLow) * 131 + sample.tag) & 0xff;
-        }
-        if (fallingReset && sample.taskEnable)
-            effects.push_back("display:" +
-                text(128, sample.low | 0x0123456789abcdefULL, sample.high | 0x9abcdef012345678ULL) + "," +
-                text(128, sample.low & 0x0123456789abcdefULL, sample.high & 0x9abcdef012345678ULL) + ",");
-        if ((rising || fallingReset) && (sample.enable || !reset))
-            state = reset ? (sample.low ^ 5) & 7 : 0;
-        const std::map<std::string, std::string> outputs{
-            {"narrow_low", text(3, (sample.low ^ 5) & 7)}, {"effect_low", text(3, effectLow & 7)},
-            {"task_low", text(3, (sample.low | 0x0123456789abcdefULL) & 7)},
-            {"task_other_low", text(3, (sample.low & 0x0123456789abcdefULL) & 7)},
-            {"formal_low", text(3, ~sample.low & 7)}, {"formal", text(128, ~sample.low, ~sample.high)},
-            {"state_low", text(3, state)}, {"dpi_result", text(8, returned)}};
-        const auto observed = oracle.eval(sample.inputs());
-        const auto context = " at sample " + std::to_string(sampleIndex++);
-        require(observed.outputs == outputs, "independent output/event model disagrees" + context);
-        require(observed.effects == effects, "independent call order/count/full arguments disagree" + context);
-        require(observed.states == std::map<std::string, std::string>{{"state_low", text(3, state)}},
-            "independent state model disagrees" + context);
-        require(!observed.rounds.empty(), "missing state convergence observations" + context);
-        for (const auto& round : observed.rounds)
-            require(round == observed.states, "projected convergence changed a logical event result" + context);
-        previousClock = clock;
-        previousReset = reset;
-    }
-}
-
 void pipeline(bool annotated)
 {
     Fixture fixture(annotated);
@@ -365,7 +272,6 @@ void pipeline(bool annotated)
         fixture.run(pass);
         try {
             checkNativeBoundaries(fixture, stage);
-            checkBehavior(fixture);
         } catch (const std::exception& error) {
             throw std::runtime_error(std::string(annotated ? "tree" : "plain") + " P" +
                 std::to_string(stage) + ": " + error.what());

@@ -1117,7 +1117,6 @@ foreach(test_name firrtl-node-attributes firrtl-parser firrtl-comb firrtl-aggreg
     target_compile_definitions(${test_name} PRIVATE
         WOLVRIX_FIRRTL_TEST_DATA_DIR="${WOLF_SV_INGEST_TEST_DATA_DIR}/firrtl"
         WOLVRIX_FIRRTL_TEST_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts"
-        WOLVRIX_FIRRTL_FST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/external/libfst/src"
     )
     register_test_exe(${test_name})
 endforeach()

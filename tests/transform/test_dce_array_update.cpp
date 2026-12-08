@@ -5,14 +5,13 @@
 #include "core/transform.hpp"
 #include "transform/dead_code_elim.hpp"
 #include "transform/verify.hpp"
-#include "grhsim_oracle.hpp"
+#include "slang/numeric/SVInt.h"
 
 #include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -21,8 +20,6 @@
 namespace {
 using namespace wolvrix::lib::core;
 using namespace wolvrix::lib::transform;
-using Inputs = std::map<std::string, uint64_t>;
-using Outputs = std::map<std::string, std::string>;
 const char *activeCase = "initialization";
 bool activeNodes = false;
 
@@ -125,7 +122,7 @@ bool dce(Fixture &fixture) {
         require(!alive(fixture.graph, operation) || !fixture.graph.opSemanticIds(operation).empty(),
                 "DCE left a surviving originally owned operation without any semantic owner");
     // Every retained AU operand is structurally defined. In particular a
-    // fully overwritten base may not hide an erased producer from the oracle.
+    // fully overwritten base still needs a producer until it is replaced.
     for (const auto operation : fixture.graph.operations()) {
         if (fixture.graph.opKind(operation) != ::wolvrix::lib::dialect::grh::op::combArrayUpdate) continue;
         require(::wolvrix::lib::dialect::grh::verifyCombArrayUpdate(fixture.graph, operation).empty(), "DCE left malformed CombArrayUpdate");
@@ -136,20 +133,8 @@ bool dce(Fixture &fixture) {
     return result.changed;
 }
 
-// Oracle interprets leaf-wise four-state muxes independently of CombArrayUpdateView,
-// the production evaluator, and the optimizer's demand/coverage computation.
-std::vector<Outputs> observations(const Graph &graph, const std::vector<Inputs> &samples) {
-    grhsim_test::Oracle oracle(graph, {}, nullptr, true);
-    std::vector<Outputs> outputs;
-    for (const auto &sample : samples) outputs.push_back(oracle.eval(sample).outputs);
-    return outputs;
-}
-
-void compareAndIdempotent(Fixture &fixture, const std::vector<Inputs> &samples,
-                          const std::vector<Outputs> &expected) {
-    require(observations(fixture.graph, samples) == expected, "DCE changed observable values");
+void requireIdempotence(Fixture &fixture) {
     require(!dce(fixture), "second DCE changed the graph");
-    require(observations(fixture.graph, samples) == expected, "second DCE changed observable values");
 }
 
 void disabledOobDisjoint(bool nodes) {
@@ -169,8 +154,6 @@ void disabledOobDisjoint(bool nodes) {
     const auto deadDefs = std::array{f.graph.valueDef(disabled), f.graph.valueDef(outside),
                                     f.graph.valueDef(disjoint), f.graph.valueDef(huge)};
     f.slice("out", result, 0, 24);
-    const std::vector<Inputs> samples{{}};
-    const auto expected = observations(f.graph, samples);
     // Exercise the frozen-view thaw boundary before physical group rewriting.
     f.graph.freeze();
     require(dce(f), "inactive group pruning reported no change");
@@ -179,7 +162,7 @@ void disabledOobDisjoint(bool nodes) {
             !f.graph.opAttrRange(operation).find("indexCounts"),
             "all removed groups did not become a legal in-place Assign");
     for (const auto def : deadDefs) require(!alive(f.graph, def), "inactive group retained its producer");
-    compareAndIdempotent(f, samples, expected);
+    requireIdempotence(f);
 }
 
 void reverseOverlapAndLocalRegion(bool nodes, bool trace) {
@@ -209,8 +192,6 @@ void reverseOverlapAndLocalRegion(bool nodes, bool trace) {
     const auto high = f.slice("high", result, 42, 5, false);
     const auto delayed = f.assign("delayed", f.assign("delay1", high));
     f.graph.bindOutputPort("delayed", delayed);
-    const std::vector<Inputs> samples{{}};
-    const auto expected = observations(f.graph, samples);
     if (nodes) require(::wolvrix::lib::transform::semanticConnections(f.graph).complete, "reverse fixture starts with unresolved dependencies");
     std::unique_ptr<::wolvrix::lib::transform::SemanticNodeExchange> exchange;
     if (trace) {
@@ -238,7 +219,7 @@ void reverseOverlapAndLocalRegion(bool nodes, bool trace) {
         require(std::find(zeroOwners.begin(), zeroOwners.end(), owner) != zeroOwners.end(),
                 "synthetic zero lost the surviving update's ownership");
     }
-    compareAndIdempotent(f, samples, expected);
+    requireIdempotence(f);
     if (trace) {
         std::ifstream input(std::filesystem::path(WOLVRIX_DCE_ARRAY_UPDATE_ARTIFACT_DIR) /
                             "reverse-overlap" / "evolution.tsv");
@@ -263,8 +244,6 @@ void lateWholeOverwrite(bool nodes, bool conditional) {
     f.graph.bindOutputPort("out", result);
     const auto operation = f.graph.valueDef(result), baseDef = f.graph.valueDef(base);
     const auto earlyDef = f.graph.valueDef(early), indexDef = f.graph.valueDef(dynamic);
-    const std::vector<Inputs> samples{{{"inputIndex", 0}}, {{"inputIndex", 1}}, {{"inputIndex", 2}}, {{"inputIndex", 3}}};
-    const auto expected = observations(f.graph, samples);
     dce(f);
     if (conditional) {
         require(f.graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate &&
@@ -278,7 +257,7 @@ void lateWholeOverwrite(bool nodes, bool conditional) {
         require(!alive(f.graph, baseDef) && !alive(f.graph, earlyDef) && !alive(f.graph, indexDef),
                 "late definite whole write retained its old base or dynamic prefix");
     }
-    compareAndIdempotent(f, samples, expected);
+    requireIdempotence(f);
 }
 
 void dynamicAndFourState(bool nodes, const char *enableLiteral, const char *indexLiteral) {
@@ -291,16 +270,12 @@ void dynamicAndFourState(bool nodes, const char *enableLiteral, const char *inde
     const auto operation = f.graph.valueDef(result), baseDef = f.graph.valueDef(base);
     const auto dataDef = f.graph.valueDef(data);
     f.graph.bindOutputPort("out", result);
-    std::vector<Inputs> samples;
-    for (uint64_t e = 0; e != 2; ++e)
-        for (uint64_t i = 0; i != 4; ++i) samples.push_back({{"enable", e}, {"index", i}});
-    const auto expected = observations(f.graph, samples);
     dce(f);
     require(f.graph.opKind(operation) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate &&
             ::wolvrix::lib::dialect::grh::CombArrayUpdateView(f.graph, operation).size() == 1 &&
             alive(f.graph, baseDef) && alive(f.graph, dataDef),
             "dynamic or four-state controls were treated as a definite overwrite/no-op");
-    compareAndIdempotent(f, samples, expected);
+    requireIdempotence(f);
 }
 
 void fullCoverageAndSnapshot(bool nodes) {
@@ -314,13 +289,11 @@ void fullCoverageAndSnapshot(bool nodes) {
         ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{yes, std::array{zero}, high}, ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{yes, std::array{one}, low}});
     const auto operation = f.graph.valueDef(result), baseDef = f.graph.valueDef(base);
     f.graph.bindOutputPort("out", result);
-    const std::vector<Inputs> samples{{}};
-    const auto expected = observations(f.graph, samples);
     dce(f);
     require(::wolvrix::lib::dialect::grh::CombArrayUpdateView(f.graph, operation).size() == 2 &&
             ::wolvrix::lib::dialect::grh::CombArrayUpdateView(f.graph, operation).base() != base && alive(f.graph, baseDef),
             "complete coverage did not separate old RHS snapshots from the unused base operand");
-    compareAndIdempotent(f, samples, expected);
+    requireIdempotence(f);
 }
 
 void partialBaseAndRebasedSuffix(bool nodes, bool wholePrefix) {
@@ -344,15 +317,13 @@ void partialBaseAndRebasedSuffix(bool nodes, bool wholePrefix) {
     const auto operation = f.graph.valueDef(result), baseDef = f.graph.valueDef(base);
     const auto snapshotDef = f.graph.valueDef(snapshot), staleDef = f.graph.valueDef(stale);
     f.graph.bindOutputPort("out", result);
-    const std::vector<Inputs> samples{{{"index", 0}}, {{"index", 1}}, {{"index", 3}}};
-    const auto expected = observations(f.graph, samples);
     dce(f);
     const ::wolvrix::lib::dialect::grh::CombArrayUpdateView view(f.graph, operation);
     require(view.size() == 2 && view.base() == (wholePrefix ? snapshot : base),
             "partial coverage lost the uncovered base interval or retained an overwritten prefix");
     require(alive(f.graph, baseDef) == !wholePrefix && alive(f.graph, snapshotDef) == wholePrefix &&
             !alive(f.graph, staleDef), "rebase retained the wrong initial snapshot's producer");
-    compareAndIdempotent(f, samples, expected);
+    requireIdempotence(f);
 }
 
 void sizeOneAxes(bool nodes) {
@@ -364,15 +335,13 @@ void sizeOneAxes(bool nodes) {
         ::wolvrix::lib::dialect::grh::CombArrayUpdateEntry{one, std::array{zero, one}, payload}});
     const auto operation = f.graph.valueDef(result);
     f.slice("out", result, 8, 8);
-    const std::vector<Inputs> samples{{}};
-    const auto expected = observations(f.graph, samples);
     dce(f);
     const ::wolvrix::lib::dialect::grh::CombArrayUpdateView view(f.graph, operation);
     require((*view.begin()).indices.size() == 2 &&
             f.graph.valueShape((*view.begin()).data).size() == 1 &&
             f.graph.valueShape(view.base()).size() == 3,
             "DCE collapsed size-one axes or changed the retained prefix rank");
-    compareAndIdempotent(f, samples, expected);
+    requireIdempotence(f);
 }
 
 void zeroBaseOwnership(bool ownerlessUpdate) {
@@ -388,14 +357,12 @@ void zeroBaseOwnership(bool ownerlessUpdate) {
     const auto baseOwners = f.graph.valueSemanticIds(base);
     require(baseOwners.size() == 1, "fixture omitted the original base owner");
     const auto baseOwner = baseOwners.front();
-    const std::vector<Inputs> samples{{}};
-    const auto expected = observations(f.graph, samples);
     dce(f);
     require(!f.graph.semanticTree()->contains(baseOwner), "zero-demand original base owner survived");
     const auto replacement = ::wolvrix::lib::dialect::grh::CombArrayUpdateView(f.graph, operation).base();
     require(replacement != base && f.graph.opSemanticIds(f.graph.valueDef(replacement)).empty() == ownerlessUpdate,
             "zero-base reuse left a structural constant owned only by a retired Node");
-    compareAndIdempotent(f, samples, expected);
+    requireIdempotence(f);
     (void)zero;
 }
 
@@ -417,8 +384,6 @@ void partialPackedOperands(bool nodes, bool array) {
     const auto highDef = f.graph.valueDef(high), lowDef = f.graph.valueDef(low);
     const auto middleDef = f.graph.valueDef(middle);
     f.slice("out", packed, array ? 6 : 4, 3);
-    const std::vector<Inputs> samples{{}};
-    const auto expected = observations(f.graph, samples);
     if (nodes) require(::wolvrix::lib::transform::semanticConnections(f.graph).complete, "packed fixture starts unresolved");
     f.graph.freeze();
     require(dce(f), "partial packed demand did not remove unused producers");
@@ -427,7 +392,7 @@ void partialPackedOperands(bool nodes, bool array) {
     for (const auto operand : f.graph.opOperands(producer))
         require(f.graph.valueDef(operand).valid(), "partial packed op retained an undriven placeholder");
     if (nodes) require(::wolvrix::lib::transform::semanticConnections(f.graph).complete, "partial packed pruning introduced unresolved dependencies");
-    compareAndIdempotent(f, samples, expected);
+    requireIdempotence(f);
 }
 
 void sharedPlaceholderOwnership(bool ownerlessUsers) {
@@ -445,8 +410,6 @@ void sharedPlaceholderOwnership(bool ownerlessUsers) {
         const auto output = "out" + std::to_string(index);
         f.slice(output.c_str(), value, 8, 8);
     }
-    const std::vector<Inputs> samples{{}};
-    const auto expected = observations(f.graph, samples);
     dce(f);
     const auto placeholder = f.graph.opOperands(arrays.front()).front();
     for (const auto operation : arrays)
@@ -456,7 +419,7 @@ void sharedPlaceholderOwnership(bool ownerlessUsers) {
             f.graph.opSemanticIds(f.graph.valueDef(placeholder)).size() == (ownerlessUsers ? 0 : arrays.size()),
             "shared zero did not inherit every live user's ownership");
     require(::wolvrix::lib::transform::semanticConnections(f.graph).complete, "shared internal zero introduced false dependencies");
-    compareAndIdempotent(f, samples, expected);
+    requireIdempotence(f);
 }
 
 void placeholderDropsOnlyItsNativeReference() {
@@ -475,8 +438,6 @@ void placeholderDropsOnlyItsNativeReference() {
     f.graph.addSemanticBoundaryUse({source, target, discarded, operation, 0, "data"});
     f.graph.addSemanticBoundaryUse({payloadOwner, target, payload, operation, 1, "data"});
     f.slice("out", packed, 8, 8);
-    const std::vector<Inputs> samples{{}};
-    const auto expected = observations(f.graph, samples);
     dce(f);
     require(f.graph.semanticTree()->contains(source), "fixture's named source did not remain independently observable");
     const auto uses = f.graph.semanticBoundaryUsesForOperation(operation);
@@ -485,7 +446,7 @@ void placeholderDropsOnlyItsNativeReference() {
                 return use.source == payloadOwner && use.operandIndex == 1 && use.value == payload;
             }), "placeholder rewrite retained a false old source or erased an unaffected native reference");
     require(::wolvrix::lib::transform::semanticConnections(f.graph).complete, "placeholder native reference rewrite lost dependency coverage");
-    compareAndIdempotent(f, samples, expected);
+    requireIdempotence(f);
 }
 
 void arrayUpdateRemapsNativeReferences() {
@@ -505,8 +466,6 @@ void arrayUpdateRemapsNativeReferences() {
     const auto indexNode = f.graph.valueSemanticIds(index).front();
     f.graph.addSemanticBoundaryUse({indexNode, target, index, operation, 5, "data"});
     f.graph.bindOutputPort("out", result);
-    const std::vector<Inputs> samples{{{"index", 0}}, {{"index", 1}}, {{"index", 3}}};
-    const auto expected = observations(f.graph, samples);
     ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = std::filesystem::path(WOLVRIX_DCE_ARRAY_UPDATE_ARTIFACT_DIR) / "native-boundary-remap";
     options.pass = "dead-code-elim";
@@ -519,7 +478,7 @@ void arrayUpdateRemapsNativeReferences() {
                 return use.source == source && use.operandIndex == 3 && use.value == payload;
             }), "group compaction lost or misnumbered a retained native source reference");
     require(::wolvrix::lib::transform::semanticConnections(f.graph).complete, "group compaction fell back to ambiguous payload owners");
-    compareAndIdempotent(f, samples, expected);
+    requireIdempotence(f);
 }
 
 void unusedStateReadLane(bool nodes, bool array, unsigned stateKind) {
@@ -559,8 +518,6 @@ void unusedStateReadLane(bool nodes, bool array, unsigned stateKind) {
     }
     const auto packedOp = f.graph.valueDef(packed);
     f.slice("out", packed, 8, 8);
-    const std::vector<Inputs> samples(6);
-    const auto expected = observations(f.graph, samples);
     std::unique_ptr<::wolvrix::lib::transform::SemanticNodeExchange> exchange;
     if (nodes) {
         require(::wolvrix::lib::transform::semanticConnections(f.graph).complete, "state-read lane fixture starts with unresolved dependencies");
@@ -578,7 +535,7 @@ void unusedStateReadLane(bool nodes, bool array, unsigned stateKind) {
         require(f.graph.valueDef(operand).valid(), "unused state-read lane became an undriven packed operand");
     if (nodes) require(!f.graph.semanticTree()->contains(stateOwner) && ::wolvrix::lib::transform::semanticConnections(f.graph).complete,
                        "unused state-read lane retained its Node or introduced unresolved dependencies");
-    compareAndIdempotent(f, samples, expected);
+    requireIdempotence(f);
 }
 
 void stateDemandAcrossCycles(bool nodes) {
@@ -610,14 +567,10 @@ void stateDemandAcrossCycles(bool nodes) {
     }
     f.slice("out", read, 40, 8);
     const auto p0Def = f.graph.valueDef(p0), p1Def = f.graph.valueDef(p1);
-    std::vector<Inputs> samples;
-    for (uint64_t cycle = 0; cycle != 12; ++cycle)
-        samples.push_back({{"clock", cycle % 2}, {"payload", 7 + cycle * 13}});
-    const auto expected = observations(f.graph, samples);
     dce(f);
     require(!alive(f.graph, p0Def) && !alive(f.graph, p1Def) && alive(f.graph, writer),
             "state output demand was not mapped into row-local payload coordinates");
-    compareAndIdempotent(f, samples, expected);
+    requireIdempotence(f);
 }
 } // namespace
 

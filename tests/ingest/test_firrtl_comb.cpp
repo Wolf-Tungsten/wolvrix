@@ -1,82 +1,11 @@
-#include "firrtl_emit_fixture.hpp"
+#include "firrtl_test_fixture.hpp"
 #include "dialect/grh/ops.hpp"
-#include "transform/grhsim/validation.hpp"
-#include "../transform/grhsim_oracle.hpp"
 
 #include <tuple>
 
 namespace {
 using namespace firrtl_test;
 
-constexpr std::string_view basicDriver = R"CPP(#include "model/grhsim_top.hpp"
-#include <cassert>
-int main() {
-    GrhSIM_top model;
-    for (unsigned epoch=0; epoch<3; ++epoch) {
-        model.init();
-        for (unsigned a=0; a<32; ++a) for (unsigned b=0; b<8; ++b) for (unsigned s=0; s<2; ++s) {
-            model.a=a; model.b=b; model.sel=s; model.eval();
-            assert(model.y == (a&b)+(s?3:2));
-            assert(model.local == 2*(a&b));
-            assert(model.aliasOut == a && model.constantOut == 42);
-        }
-    }
-}
-)CPP";
-void checkAggregate(const ::wolvrix::lib::core::Graph& graph) {
-    for (unsigned epoch=0; epoch<3; ++epoch) {
-        Oracle oracle(graph);
-        grhsim_test::Oracle sharedOracle(graph);
-        for (unsigned n=0; n<64; ++n) for (unsigned i=0;i<4;++i) for (unsigned j=0;j<4;++j) {
-            const uint64_t data=(n*149+0x3579)&65535, small=(n*17+0x53)&255;
-            const unsigned sel=n&1, sel2=(n>>1)&1;
-            const std::map<std::string,uint64_t> inputs{{"packet__DOT__valid",n&3},{"packet__DOT__data",data},
-                {"packet__DOT__meta__DOT__flag",(n>>2)&3},{"other__DOT__valid",(n>>1)&3},
-                {"other__DOT__data",small},{"other__DOT__meta__DOT__flag",(n>>3)&3},
-                {"one",n&1},{"sel",sel},{"sel2",sel2},{"i",i},{"j",j},{"data",n&15}};
-            uint64_t table=data;
-            const auto write=[&](unsigned row,unsigned col,unsigned value) { const auto off=(row*2+col)*4; table=(table&~(UINT64_C(15)<<off))|(uint64_t(value)<<off); };
-            if(i<2 && j<2) { if(sel) write(i,j,n&15); if(sel2) write(j,i,15); }
-            uint64_t selected = 0;
-            for(unsigned row=0;row<2;++row) for(unsigned col=0;col<2;++col) {
-                const auto cell=row*2+col;
-                selected |= (sel ? (data>>(cell*4))&15 : (small>>(cell*2))&3) << (cell*5);
-            }
-            const auto shared = sharedOracle.eval(inputs);
-            const std::map<std::string,uint64_t> expected{{"packed",table},{"equal",1},{"single",n&1},
-                {"readOut",i<2 && j<2 ? (table>>((i*2+j)*4))&15 : 0},
-                {"tableOut",table},{"result__DOT__data",selected},
-                {"result__DOT__valid",sel?(n&3):((n>>1)&3)},
-                {"result__DOT__meta__DOT__flag",sel?((n>>2)&3):((n>>3)&3)},
-                {"sub",i<2 ? (table>>(i*8))&255 : 0},{"lastOut",data&255}};
-            for (const auto& [name, value] : expected) {
-                require(oracle.output(name, inputs) == value, "aggregate array-update scoreboard mismatch: " + name);
-                require(slang::SVInt::fromString(shared.outputs.at(name)).as<uint64_t>() == value,
-                        "shared aggregate array-update scoreboard mismatch: " + name);
-            }
-        }
-    }
-}
-constexpr std::string_view signedDriver = R"CPP(#include "model/grhsim_top.hpp"
-#include <cassert>
-#include <cstdint>
-int main() {
-    GrhSIM_top model; model.init();
-    for(int a=-16;a<16;++a) for(int b=-4;b<4;++b) for(unsigned sh=0;sh<4;++sh) {
-        model.a=a; model.b=b; model.sh=sh; model.eval();
-        assert((unsigned(model.sum)&63)==(unsigned(a+b)&63));
-        assert((unsigned(model.product)&255)==(unsigned(a*b)&255));
-        assert((unsigned(model.quotient)&63)==(unsigned(b?a/b:0)&63));
-        assert((unsigned(model.remainder)&7)==(unsigned(b?a%b:0)&7));
-        assert(model.less==(a<b) && model.bitxor==(unsigned(a^b)&31));
-        assert((unsigned(model.left)&255)==(unsigned(a*(1<<sh))&255));
-        const int scale=1<<sh;
-        const int right=a>=0 ? a/scale : -((-a+scale-1)/scale);
-        assert((unsigned(model.right)&31)==(unsigned(right)&31));
-        assert((unsigned(model.negative)&63)==(unsigned(-a)&63));
-    }
-}
-)CPP";
 void selection() {
     const auto path=artifact("firrtl-fixtures")/"selection.fir";
     std::ofstream(path)<<R"FIR(FIRRTL version 6.0.0
@@ -147,22 +76,6 @@ void sourceInfoOwnership() {
     require(serialized.has_value(), "source info checkpoint store failed");
     auto stored = ::wolvrix::lib::core::Design::fromJsonString(*serialized);
     check(*stored.findGraph("top"));
-}
-void symbolLookupSemantics() {
-    auto source = design(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) /
-                         "comb/parallel_symbols.fir");
-    constexpr const char* input =
-        "shared_reference_name_that_exceeds_small_string_storage_and_is_reused_across_modules";
-    Oracle first(*source.findGraph("first"));
-    Oracle second(*source.findGraph("second"));
-    for (const uint64_t value : {uint64_t{0}, uint64_t{1}, uint64_t{17},
-                                 uint64_t{255}, uint64_t{8191}}) {
-        const std::map<std::string, uint64_t> inputs{{input, value}};
-        require(first.output("y", inputs) == 255,
-                "repeated long-name lookup changed first module semantics");
-        require(second.output("y", inputs) == value,
-                "same-name declarations or drivers crossed module scope");
-    }
 }
 void interfaceSummaryFixedPoint() {
     const auto path = artifact("firrtl-fixtures") / "interface-summary.fir";
@@ -271,11 +184,12 @@ void deferredSummaryDiagnostics() {
 }
 void test() {
     sourceInfoOwnership();
-    symbolLookupSemantics();
     interfaceSummaryFixedPoint();
     deferredSummaryDiagnostics();
     selection();
-    const auto path = std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "comb/basic.fir";
+    const auto fixtures = std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "comb";
+    design(fixtures / "parallel_symbols.fir");
+    const auto path = fixtures / "basic.fir";
     auto source = design(path); auto& graph = *source.findGraph("top");
     require(graph.valueWidth(graph.findValue("selected")) == 6, "inferred wire width lost FIRRTL add carry");
     for (const auto value : graph.values()) require(graph.valueDomain(value) == ::wolvrix::lib::core::LogicDomain::FourState, "FIRRTL silently projected to TwoState");
@@ -292,51 +206,24 @@ void test() {
     bool sourceInfo = false;
     for (const auto op : graph.operations()) if (auto loc = graph.opSrcLoc(op); loc && loc->note.find("comb.scala") != std::string::npos) sourceInfo = true;
     require(sourceInfo, "source info did not reach ordinary GRH");
-    Oracle oracle(graph);
-    for (unsigned a=0; a<32; ++a) for (unsigned b=0; b<8; ++b) for (unsigned s=0; s<2; ++s) {
-        const std::map<std::string,uint64_t> inputs{{"a",a},{"b",b},{"sel",s}};
-        require(oracle.output("y", inputs) == (a&b)+(s?3:2), "last connect/node reference semantics differ");
-        require(oracle.output("local", inputs) == 2*(a&b), "node internal expression semantics differ");
-    }
     run(source, std::make_unique<tx::GrhVerifyPass>());
     auto checkpoint = roundTrip(source); valid(checkpoint);
-    // F28 covers ingest through flatten. Exercise later optimization/emission
-    // with the explicit ingest opt-out until those passes maintain Node evolution.
+    // Exercise the later optimization pass with the explicit ingest opt-out
+    // until it maintains Node evolution.
     auto unannotated = design(path, false);
     require(!unannotated.findGraph("top")->semanticTree(), "disabled node annotations still present");
     run(unannotated, std::make_unique<tx::SimplifyPass>());
     valid(unannotated); require(count(*unannotated.findGraph("top"), ::wolvrix::lib::dialect::grh::op::bitAnd) == 1,
                               "ordinary cross-source CSE changed");
     auto stored = roundTrip(unannotated); valid(stored); run(stored, std::make_unique<tx::GrhVerifyPass>());
-    const auto output = artifact("firrtl-comb");
-    generate(stored, output, basicDriver);
-    auto aggregate = design(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR)/"comb/aggregate.fir", false);
+    auto aggregate = design(fixtures / "aggregate.fir", false);
     run(aggregate, std::make_unique<tx::GrhVerifyPass>());
-    checkAggregate(*aggregate.findGraph("top"));
     auto aggregateRestored = roundTrip(aggregate);
     valid(aggregateRestored);
     const auto& aggregateGraph = *aggregateRestored.findGraph("top");
-    checkAggregate(aggregateGraph);
-    const auto arrayUpdates = [&] {
-        std::vector<::wolvrix::lib::core::OperationId> updates;
-        for (const auto op : aggregateGraph.operations()) {
-            if (aggregateGraph.opKind(op) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate) {
-                updates.push_back(op);
-            }
-        }
-        return updates;
-    };
-    const auto updates = arrayUpdates();
-    require(!updates.empty(), "aggregate fixture has no combinational array updates");
-    ::wolvrix::lib::core::SessionStore session;
-    pass(aggregateRestored, session, "grh-to-grhsim");
-    require(tx::grhsim::simulationStage(aggregateGraph) == "converted",
-            "aggregate graph did not reach the converted stage");
-    require(arrayUpdates() == updates, "GRHSIM conversion changed the aggregate array update operations");
-    checkAggregate(aggregateGraph);
-    auto signedArithmetic = design(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR)/"comb/signed.fir", false);
-    generate(signedArithmetic, output/"signed", signedDriver);
-    std::ofstream(output/"run.mk", std::ios::app) << "\n.PHONY: signed\nrun: signed\nsigned:\n\t$(MAKE) -C $@ -f run.mk run\n";
+    const auto updates = count(aggregateGraph, ::wolvrix::lib::dialect::grh::op::combArrayUpdate);
+    require(updates > 0, "aggregate fixture has no combinational array updates");
+    design(fixtures / "signed.fir", false);
 }
 }
 int main() {

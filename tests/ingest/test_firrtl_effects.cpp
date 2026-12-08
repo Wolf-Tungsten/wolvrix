@@ -1,4 +1,4 @@
-#include "firrtl_emit_fixture.hpp"
+#include "firrtl_test_fixture.hpp"
 #include "dialect/grh/ops.hpp"
 
 #include <set>
@@ -112,7 +112,7 @@ circuit top :%[[
         require(memoryGraph.findOperation(memoryGraph.symbolText(symbol)).valid(), "memory DontTouch declaration lost in simplify");
     valid(restored);
 }
-void probes(const std::filesystem::path& output) {
+void probes() {
     auto result = unannotatedText("probe-aggregate", R"FIR(    input en : UInt<1>
     input a : {x : UInt<8>, y : UInt<4>[2]}
     output exposed : Probe<{x : UInt<8>, y : UInt<4>[2]}>
@@ -138,13 +138,6 @@ void probes(const std::filesystem::path& output) {
             "lowered Probe interface lost its pending ABI distinction");
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
     auto restored = roundTrip(*result.design); valid(restored);
-    firrtl_test::Oracle oracle(*restored.findGraph("top"));
-    for (const auto en : {0, 1})
-        require(oracle.output("y", {{"en", en}, {"a__DOT__x", 65}, {"a__DOT__y", 0xba}}) == 0x41ba, "aggregate probe or unconditional define mismatch");
-    generate(restored, output / "probes", R"CPP(#include "model/grhsim_top.hpp"
-#include <stdexcept>
-int main(){for(int i=0;i<3;++i){GrhSIM_top m;m.init();m.en=0;m.a__DOT__x=65;m.a__DOT__y[0]=10;m.a__DOT__y[1]=11;m.eval();if(m.y!=0x41ba||m.indexed[0]!=65||m.indexed[1]!=65)throw std::runtime_error("compiled probe mismatch");}}
-)CPP");
     error("probe-duplicate", "    input a : UInt<8>\n    wire p : Probe<UInt<8>>\n    define p = probe(a)\n    define p = probe(a)\n", "multiple definitions");
     error("probe-undefined", "    wire p : Probe<UInt<8>>\n", "not fully initialized");
     error("probe-connect", "    input a : UInt<8>\n    wire p : Probe<UInt<8>>\n    connect p, probe(a)\n", "probes require define");
@@ -152,7 +145,7 @@ int main(){for(int i=0;i<3;++i){GrhSIM_top m;m.init();m.en=0;m.a__DOT__x=65;m.a_
     error("probe-vector-connect", "    input a : Probe<UInt<8>>[2]\n    output b : Probe<UInt<8>>[2]\n    connect b, a\n", "probes require define");
     error("probe-invalidate-undefined", "    wire p : Probe<UInt<8>>\n    invalidate p\n", "not fully initialized");
 }
-void layers(const std::filesystem::path& output) {
+void layers() {
     const auto path = artifact("firrtl-fixtures") / "effects-layers.fir";
     std::ofstream(path) << R"FIR(FIRRTL version 6.0.0
 circuit top :
@@ -181,12 +174,6 @@ circuit top :
         require(count(*result.design->findGraph("top"), ::wolvrix::lib::dialect::grh::op::systemTask) == (enabled ? 1 : 0), "layer selection changed effect count");
         auto restored = roundTrip(*result.design); valid(restored);
         require(restored.findGraph("top")->metadata("firrtl.enabledLayers") == ::wolvrix::lib::core::AttributeValue(request.firrtl.enabledLayers), "layer configuration lost");
-        if (enabled) generate(restored, output / "layers", R"CPP(#include "model/grhsim_top.hpp"
-#include <iostream>
-#include <sstream>
-#include <stdexcept>
-int main(){std::ostringstream s;auto* old=std::cout.rdbuf(s.rdbuf());GrhSIM_top m;m.init();m.clk=0;m.en=1;m.data=42;m.eval();m.clk=1;m.eval();m.eval();std::cout.rdbuf(old);if(s.str()!="layer:42\n"||m.p!=42)throw std::runtime_error("layer compiled mismatch");}
-)CPP");
     }
     const auto check = [&](std::string_view name, std::string_view body, std::vector<std::string> enabled, std::string_view message) {
         const auto path = artifact("firrtl-fixtures") / ("layer-" + std::string(name) + ".fir");
@@ -212,7 +199,7 @@ int main(){std::ostringstream s;auto* old=std::cout.rdbuf(s.rdbuf());GrhSIM_top 
     check("nested-local", "    input a : UInt<1>\n    output p : Probe<UInt<1>, A.B>\n    layerblock A :\n      wire local : Probe<UInt<1>>\n      define local = probe(a)\n      node observed = read(local)\n      layerblock B :\n        define p = probe(observed)\n", {"A.B"}, "");
     check("wrong-nesting", "    layerblock B :\n      skip\n", {"A.B"}, "incorrectly nested");
 }
-void ordered(const std::filesystem::path& output) {
+void ordered() {
     auto result = read(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "effects/ordered.fir", false);
     require(result.success(), diagnostics(result));
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
@@ -229,26 +216,6 @@ void ordered(const std::filesystem::path& output) {
     require(tasks == 6, "effects lost during JSON round trip");
     require(statementKinds == std::set<std::string>{"assert", "assume", "cover", "intrinsic"},
         "FIRRTL effect source statement kinds were not preserved");
-    generate(restored, output / "ordered", R"CPP(#include "model/grhsim_top.hpp"
-#include <iostream>
-#include <sstream>
-#include <stdexcept>
-int main() {
-    for (int epoch = 0; epoch < 3; ++epoch) {
-        std::ostringstream trace; auto* previous = std::cout.rdbuf(trace.rdbuf());
-        GrhSIM_top m; m.init(); m.clk=0; m.en=0; m.gate=0; m.data=65; m.eval();
-        m.clk=1; m.eval(); m.eval();
-        m.en=1; m.data=66; m.eval();
-        if (!trace.str().empty()) throw std::runtime_error("effect without rising edge");
-        m.clk=0; m.eval(); m.clk=1; m.eval(); m.eval();
-        m.clk=0; m.gate=1; m.data=67; m.eval(); m.clk=1; m.eval();
-        m.clk=0; m.en=0; m.eval(); m.clk=1; m.eval();
-        std::cout.rdbuf(previous);
-        const std::string expected = "A:65/41/101/A/%\nA:66/42/101/B/%\nB:66\nC%literal{{comment}}\n";
-        if (trace.str() != expected) throw std::runtime_error("effect sampling/order/count: " + trace.str());
-    }
-}
-)CPP");
 }
 void sourceLines() {
     auto result = read(std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "effects/source_lines.fir");
@@ -277,32 +244,23 @@ void sourceLines() {
     check(*restored.findGraph("top"));
     valid(restored);
 }
-void terminal(const std::filesystem::path& output, std::string_view name, std::string_view command, int code, std::string_view stderrText) {
+void terminal(std::string_view name, std::string_view command) {
     std::string body = "    input clk : Clock\n    input en : UInt<1>\n    input data : UInt<8>\n    printf(clk, en, \"before\\n\")\n    ";
     body += command; body += "\n    printf(clk, en, \"after\\n\")\n";
     auto result = unannotatedText(name, body); require(result.success(), diagnostics(result));
     run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
-    const auto path = output / name;
-    generate(*result.design, path, R"CPP(#include "model/grhsim_top.hpp"
-int main(){GrhSIM_top m;m.init();m.clk=0;m.en=0;m.data=9;m.eval();m.clk=1;m.eval();m.en=1;m.eval();m.clk=0;m.eval();m.clk=1;m.eval();return 99;}
-)CPP");
-    std::ofstream(path / "expected.out") << "before\n";
-    std::ofstream(path / "expected.err") << stderrText;
-    std::ofstream(path / "check.mk") << ".PHONY: check\ncheck:\n\t@set -eu; status=0; ./driver > actual.out 2> actual.err || status=$$?; test $$status -eq " << code
-        << "; cmp expected.out actual.out; cmp expected.err actual.err\n";
 }
 void test() {
-    const auto output = artifact("firrtl-effects");
-    ordered(output);
+    ordered();
     sourceLines();
     annotations();
-    probes(output); layers(output);
-    terminal(output, "stop", "stop(clk, en, 7) : end", 7, "");
-    terminal(output, "stop-negative", "stop(clk, en, -1)", 255, "");
-    terminal(output, "assert", "assert(clk, UInt<1>(0), en, \"bad=%d\", data)", 1, "[fatal] bad=9\n");
-    terminal(output, "assume", "assume(clk, UInt<1>(0), en, \"assumed=%d\", data)", 1, "[fatal] assumed=9\n");
-    terminal(output, "intrinsic", "intrinsic(circt_chisel_ifelsefatal<format=\"intrinsic bad\",label=\"chisel3_builtin\">,clk,UInt<1>(0),en)", 1, "[fatal] intrinsic bad\n");
-    terminal(output, "intrinsic-args", "intrinsic(circt_chisel_ifelsefatal<format=\"intrinsic bad %d 0x%x\",label=\"chisel3_builtin\">,clk,UInt<1>(0),en,UInt<8>(42),UInt<8>(42))", 1, "[fatal] intrinsic bad 42 0x2a\n");
+    probes(); layers();
+    terminal("stop", "stop(clk, en, 7) : end");
+    terminal("stop-negative", "stop(clk, en, -1)");
+    terminal("assert", "assert(clk, UInt<1>(0), en, \"bad=%d\", data)");
+    terminal("assume", "assume(clk, UInt<1>(0), en, \"assumed=%d\", data)");
+    terminal("intrinsic", R"FIR(intrinsic(circt_chisel_ifelsefatal<format="intrinsic bad",label="chisel3_builtin">,clk,UInt<1>(0),en))FIR");
+    terminal("intrinsic-args", R"FIR(intrinsic(circt_chisel_ifelsefatal<format="intrinsic bad %d 0x%x",label="chisel3_builtin">,clk,UInt<1>(0),en,UInt<8>(42),UInt<8>(42)))FIR");
     error("effect-width", "    input c : Clock\n    printf(c, UInt<2>(1), \"x\")\n", "UInt<1>");
     error("effect-format", "    input c : Clock\n    printf(c, UInt<1>(1), \"%d\")\n", "argument count");
     error("effect-unknown-intrinsic", "    intrinsic(unknown_effect)\n", "unsupported effect intrinsic");
@@ -317,7 +275,6 @@ void test() {
             "missing external implementation did not produce a binding request");
     require(external.modules.size() == 2 && external.modules.front().external && external.modules.front().implementationName == "Impl",
             "external signature was lost with the binding diagnostic");
-    std::ofstream(output / "run.mk") << ".PHONY: run ordered probes layers stop stop-negative assert assume intrinsic intrinsic-args\nrun: ordered probes layers stop stop-negative assert assume intrinsic intrinsic-args\nordered probes layers:\n\t$(MAKE) -C $@ -f run.mk run\nstop stop-negative assert assume intrinsic intrinsic-args:\n\t$(MAKE) -C $@ -f run.mk driver\n\t$(MAKE) -C $@ -f check.mk check\n";
 }
 }
 int main() { try { test(); return 0; } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; } }

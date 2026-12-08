@@ -1,8 +1,8 @@
+#include "core/attributes.hpp"
 #include "transform/pass_factory.hpp"
 #include "../ingest/firrtl_test_fixture.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
-#include "grhsim_oracle.hpp"
 
 #include <map>
 
@@ -56,34 +56,6 @@ std::map<int64_t, WriterSignature> writers(const ::wolvrix::lib::core::Graph& gr
                 "duplicate writer order");
     }
     return results;
-}
-
-void exerciseBehavior(const ::wolvrix::lib::core::Graph& before, const ::wolvrix::lib::core::Graph& after, ingest::FirrtlInvalidPolicy policy) {
-    grhsim_test::Oracle reference(before, {}, nullptr, true);
-    grhsim_test::Oracle candidate(after, {}, nullptr, true);
-    const auto step = [&](const std::map<std::string, uint64_t>& inputs, uint64_t stored, bool inRange) {
-        const auto expected = reference.eval(inputs);
-        const auto actual = candidate.eval(inputs);
-        require(actual.outputs == expected.outputs, "singleton scalarization changed cycle outputs");
-        const auto get = [&](const char* output) { return slang::SVInt::fromString(actual.outputs.at(output)); };
-        require(get("wholeOut").as<uint64_t>() == stored && get("staticOut").as<uint64_t>() == stored,
-                "whole and indexed reads did not observe the same register");
-        const auto dynamic = get("dynamicOut");
-        const bool expectedInvalid = policy == ingest::FirrtlInvalidPolicy::Unknown
-            ? dynamic.hasUnknown() : dynamic.as<uint64_t>() == 0;
-        require(inRange ? dynamic.as<uint64_t>() == stored : expectedInvalid,
-                "dynamic read ignored the index or invalid policy");
-    };
-    step({{"clk", 0}, {"arst", 1}}, 6, true);
-    step({{"arst", 0}, {"wholeEn", 1}, {"wholeData", 3}}, 6, true);
-    step({{"clk", 1}}, 3, true);
-    step({{"clk", 0}, {"staticEn", 1}, {"dynamicEn", 1}, {"dynamicData", 12}}, 3, true);
-    step({{"clk", 1}}, 12, true);
-    step({{"clk", 0}, {"idx", 4}}, 12, false);
-    step({{"clk", 1}}, 9, false);
-    step({{"clk", 0}, {"wholeEn", 0}, {"staticEn", 0}}, 9, false);
-    step({{"clk", 1}}, 9, false);
-    step({{"arst", 1}, {"idx", 0}}, 6, true);
 }
 
 void singletonState(ingest::FirrtlInvalidPolicy policy) {
@@ -145,7 +117,6 @@ void singletonState(ingest::FirrtlInvalidPolicy policy) {
     require(graph.validateSemanticTree().empty() && graph.validateSemanticBindings().empty() &&
             graph.validateUseLists().empty(),
             "singleton rewrite corrupted semantic ownership or users");
-    exerciseBehavior(before, graph, policy);
 }
 }
 

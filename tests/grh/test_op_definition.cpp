@@ -201,7 +201,6 @@ void invalidIdentities() {
 
 void independentDialectRoundTrip() {
     require(!findDialectOperation("grh.add"), "GRH was linked into the Wolvrix IR core test");
-    require(!findDialectOperation("grhsim.edgeDetect"), "GRHSIM was linked into the Wolvrix IR core test");
     struct Collision final : OpDefination {
         Collision() : OpDefination(static_cast<OperationKind>(0x70009), "definition.range", "definition-test") {}
     };

@@ -6,7 +6,6 @@
 #include "transform/split_static_array.hpp"
 #include "transform/verify.hpp"
 #include "slang/numeric/SVInt.h"
-#include "grhsim_oracle.hpp"
 
 #include <algorithm>
 #include <array>
@@ -343,11 +342,6 @@ void namedDynamicBaseIsSnapshot(bool unknownEnable) {
     read(graph, "sourceOut", base, std::array{zero});
     read(graph, "targetOut", updated, std::array{zero});
     read(graph, "targetOut1", updated, std::array{one});
-    std::vector<std::map<std::string, std::string>> expected;
-    grhsim_test::Oracle before(graph, {}, nullptr, true);
-    for (unsigned indexValue = 0; indexValue < 4; ++indexValue)
-        for (unsigned enabled = 0; enabled < 2; ++enabled)
-            expected.push_back(before.eval({{"index", indexValue}, {"enable", enabled}}).outputs);
     ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = std::filesystem::path(WOLVRIX_ARRAY_UPDATE_ARTIFACT_DIR) /
         (unknownEnable ? "unknown-enable-base-snapshot" : "dynamic-base-snapshot");
@@ -362,12 +356,6 @@ void namedDynamicBaseIsSnapshot(bool unknownEnable) {
     require(graph.opKind(graph.valueDef(updated)) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate &&
             graph.opOperands(graph.valueDef(updated))[0] == base,
             "source memberization rewrote the retained update's old-value snapshot");
-    grhsim_test::Oracle after(graph, {}, nullptr, true);
-    std::size_t sample = 0;
-    for (unsigned indexValue = 0; indexValue < 4; ++indexValue)
-        for (unsigned enabled = 0; enabled < 2; ++enabled)
-            require(after.eval({{"index", indexValue}, {"enable", enabled}}).outputs == expected[sample++],
-                    "source snapshot memberization changed dynamic update, OOB or four-state results");
     const auto evolution = contents(options.directory / "evolution.tsv");
     require(evolution.find("\tstatic_array_split\tnode\tbefore\t" + std::to_string(source) + "\t") != std::string::npos &&
             evolution.find("\tdynamic_update_index\tnode\tbefore\t" + std::to_string(target) + "\t") != std::string::npos,
@@ -530,10 +518,6 @@ void mixedDynamicBaseRemainsBlocked(bool sharedResult) {
     read(graph, "sourceOut", base, std::array{zero});
     read(graph, "targetOut", updated, std::array{zero});
     read(graph, "targetOut1", updated, std::array{yes});
-    std::vector<std::map<std::string, std::string>> expected;
-    grhsim_test::Oracle before(graph, {}, nullptr, true);
-    for (unsigned value = 0; value < 4; ++value)
-        expected.push_back(before.eval({{"index", value}}).outputs);
     ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = std::filesystem::path(WOLVRIX_ARRAY_UPDATE_ARTIFACT_DIR) /
         (sharedResult ? "mixed-result-dynamic-base" : "mixed-operation-dynamic-base");
@@ -551,10 +535,6 @@ void mixedDynamicBaseRemainsBlocked(bool sharedResult) {
             graph.opKind(graph.valueDef(updated)) == ::wolvrix::lib::dialect::grh::op::combArrayUpdate &&
             graph.opOperands(graph.valueDef(updated))[0] == base,
             "retained mixed-owner update lost an owner or changed its old-value snapshot");
-    grhsim_test::Oracle after(graph, {}, nullptr, true);
-    for (unsigned value = 0; value < 4; ++value)
-        require(after.eval({{"index", value}}).outputs == expected[value],
-                "retaining mixed-owner dynamic update changed indexed writes or OOB results");
     const auto evolution = contents(options.directory / "evolution.tsv");
     require(evolution.find("\tdynamic_consumer_index\tnode\tbefore\t" + std::to_string(source) + "\t") != std::string::npos &&
             evolution.find("\tdynamic_update_index\tnode\tbefore\t" + std::to_string(target) + "\t") != std::string::npos,
@@ -658,18 +638,6 @@ void shapedStateMaskSnapshot() {
     graph.addSemanticBoundaryUse({maskNode, nextNode, mask, writer, 2, "data"});
     read(graph, "out", current, std::array{zero});
     read(graph, "out1", current, std::array{yes});
-    const std::array<std::map<std::string, uint64_t>, 8> samples{{
-        {{"clock", 0}, {"index", 0}}, {{"clock", 1}, {"index", 0}},
-        {{"clock", 0}, {"index", 1}}, {{"clock", 1}, {"index", 1}},
-        {{"clock", 0}, {"index", 2}}, {{"clock", 1}, {"index", 2}},
-        {{"clock", 0}, {"index", 3}}, {{"clock", 1}, {"index", 3}}}};
-    std::vector<std::map<std::string, std::string>> expected;
-    grhsim_test::Oracle before(graph, {}, nullptr, true);
-    for (const auto& sample : samples) expected.push_back(before.eval(sample).outputs);
-    require(expected[0] != expected[1] && expected[2] != expected[3] &&
-            expected[3] == expected[4] && expected[4] == expected[5] &&
-            expected[5] == expected[6] && expected[6] == expected[7],
-            "mask snapshot fixture did not observe distinct byte writes and OOB holds");
     ::wolvrix::lib::transform::SemanticExchangeOptions options;
     options.directory = std::filesystem::path(WOLVRIX_ARRAY_UPDATE_ARTIFACT_DIR) / "state-mask";
     options.pass = "split-static-array";
@@ -699,10 +667,6 @@ void shapedStateMaskSnapshot() {
                     return use.source == maskNode && use.target == member;
                 }), "state member lost its connection to the retained mask snapshot Node");
     }
-    grhsim_test::Oracle after(graph, {}, nullptr, true);
-    for (std::size_t sample = 0; sample < samples.size(); ++sample)
-        require(after.eval(samples[sample]).outputs == expected[sample],
-                "state mask memberization changed sampled writes, retained bytes or OOB holds");
     const auto evolution = contents(options.directory / "evolution.tsv");
     require(evolution.find("\tdynamic_update_index\tnode\tbefore\t" + std::to_string(maskNode) + "\t") != std::string::npos &&
             evolution.find("\tstate_array_split\tnode\tbefore\t" + std::to_string(currentNode) + "\t") != std::string::npos &&

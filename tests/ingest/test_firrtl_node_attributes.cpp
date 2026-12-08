@@ -472,21 +472,15 @@ void retentionEquivalence() {
     }
 }
 
-void executionClones() {
+void duplicateRoots() {
     Fixture f;
     const auto a = f.input("a");
-    const auto original = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, {a}, key("phase"), true);
+    f.compute(::wolvrix::lib::dialect::grh::op::bitNot, {a}, key("phase"), true);
     const auto clone = f.compute(::wolvrix::lib::dialect::grh::op::bitNot, {a}, key("phase"), true);
-    const auto op = f.graph.valueDef(original), copy = f.graph.valueDef(clone);
-    f.graph.setAttr(op, "grhsim.partition", std::vector<std::string>{"general"});
-    f.graph.setAttr(copy, "grhsim.partition", std::vector<std::string>{"output"});
-    require(node::inspect(f.graph).errors.empty(), "optional phase roots were rejected");
-    f.graph.setAttr(copy, "grhsim.nodeClone", true);
+    require(node::inspect(f.graph).errors.empty(), "optional duplicate source roots were rejected");
     f.output("y", clone); valid(f.design);
     auto loaded = roundTrip(f.design); valid(loaded);
-    require(node::inspect(*loaded.findGraph("top")).nodes.at(0).roots.size() == 2, "phase clone root lost across JSON");
-    f.graph.setAttr(copy, "grhsim.partition", std::vector<std::string>{"general"});
-    require(node::inspect(f.graph).errors.empty(), "optional duplicate source roots were rejected");
+    require(node::inspect(*loaded.findGraph("top")).nodes.at(0).roots.size() == 2, "duplicate root lost across JSON");
 }
 
 void orphanLiteralProvenance() {
@@ -891,7 +885,7 @@ void inventoryImportBoundaries() {
 }
 
 int main() {
-    try { canonicalValidationEquivalence(); identityAndPersistence(); mergeAndRemap(); invalidMetadata(); retentionEquivalence(); executionClones(); orphanLiteralProvenance(); multipleResults(); boundedHints(); deadInventory(); qualificationContext(); keyInterner(); copyQualifiedAcrossGraphs(); inventoryImportBatch(); inventoryImportBoundaries(); }
+    try { canonicalValidationEquivalence(); identityAndPersistence(); mergeAndRemap(); invalidMetadata(); retentionEquivalence(); duplicateRoots(); orphanLiteralProvenance(); multipleResults(); boundedHints(); deadInventory(); qualificationContext(); keyInterner(); copyQualifiedAcrossGraphs(); inventoryImportBatch(); inventoryImportBoundaries(); }
     catch (const std::exception& error) { std::cerr << "[firrtl-node-attributes] " << error.what() << '\n'; return 1; }
     return 0;
 }

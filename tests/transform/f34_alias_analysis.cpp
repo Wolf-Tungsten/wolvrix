@@ -8,7 +8,6 @@
 #include "ingest/firrtl.hpp"
 #include "ingest/node_attributes.hpp"
 
-#include "grhsim_oracle.hpp"
 
 #include <algorithm>
 #include <array>
@@ -114,13 +113,6 @@ struct Fixture {
     }
 };
 
-uint64_t output(const grhsim_test::Observation& observation, const char* name)
-{
-    auto bits = slang::SVInt::fromString(observation.outputs.at(name));
-    bits.setSigned(false);
-    return bits.as<uint64_t>().value();
-}
-
 void aliasChain()
 {
     Fixture f;
@@ -166,16 +158,6 @@ void aliasChain()
     graph.bindOutputPort("partial", f.compute(::wolvrix::lib::dialect::grh::op::assign, logic(4), {partial}));
     graph.bindOutputPort("signed", signedView);
     f.run("grh.verify");
-    const auto checkOutputs = [&] {
-        grhsim_test::Oracle oracle(graph);
-        const auto actual = oracle.eval({{"data", 0xa5}});
-        require(output(actual, "sum") == 0x4a && output(actual, "copy") == 0x5a &&
-                output(actual, "port") == 0xa5 && output(actual, "port_consumer") == 0x5a &&
-                output(actual, "full") == 0xa5 && output(actual, "partial") == 0x5 &&
-                output(actual, "signed") == 0xa5,
-                "scalar alias output differs from expected bits");
-    };
-    checkOutputs();
     f.run("alias-analysis");
     require(f.hasOp(aliasOp) && f.hasOp(tailOp), "alias pass reclaimed assignment operations before DCE");
     require(!graph.semanticTree()->contains(aliasNode) && !graph.semanticTree()->contains(tailNode) &&
@@ -200,10 +182,8 @@ void aliasChain()
             graph.opKind(fullOp) == ::wolvrix::lib::dialect::grh::op::sliceStatic &&
             graph.opKind(graph.valueDef(partial)) == ::wolvrix::lib::dialect::grh::op::sliceStatic,
             "a static bit slice was treated as a node reference");
-    checkOutputs();
     f.run("dead-code-elim");
     require(!f.hasOp(aliasOp) && !f.hasOp(tailOp), "DCE left obsolete assignment operations");
-    checkOutputs();
 }
 
 void multiResultSource()
@@ -238,13 +218,6 @@ void multiResultSource()
     graph.bindOutputPort("first", first);
     graph.bindOutputPort("out", outputView);
     f.run("grh.verify");
-    const auto checkOutputs = [&] {
-        grhsim_test::Oracle oracle(graph);
-        const auto actual = oracle.eval({});
-        require(output(actual, "first") == 17 && output(actual, "out") == 237 &&
-                actual.effects == std::vector<std::string>{"call:"}, "external effects or result bits changed");
-    };
-    checkOutputs();
     f.run("alias-analysis");
     require(graph.opOperands(consumer)[0] == second, "alias lost the selected result");
     const auto firstOwners = graph.valueSemanticIds(first);
@@ -258,7 +231,6 @@ void multiResultSource()
             "alias lost its legacy origin or transferred the root to a different result");
     f.run("dead-code-elim");
     require(f.hasOp(call) && !f.hasOp(aliasOp), "DCE mishandled the alias or its effectful source");
-    checkOutputs();
 }
 
 void stateAndOrderedUpdates()
@@ -317,15 +289,6 @@ void stateAndOrderedUpdates()
     graph.addSemanticBinding(next);
     graph.bindOutputPort("state", read);
     f.run("grh.verify");
-    const auto checkOutputs = [&] {
-        grhsim_test::Oracle oracle(graph);
-        const auto disabled = oracle.eval({{"enable", 0}, {"data", 0xb4}, {"clock", 0}});
-        const auto enabled = oracle.eval({{"enable", 1}, {"data", 0xb4}, {"clock", 1}});
-        require(output(disabled, "row") == 0x23 && output(enabled, "row") == 0xb4 &&
-                output(disabled, "state") == 0x12 && output(enabled, "state") == 0xb4,
-                "ordered update or register event differs from expected values");
-    };
-    checkOutputs();
     f.run("alias-analysis");
     require(f.hasOp(clockViewOp) && f.hasOp(dataViewOp) &&
             !graph.semanticTree()->contains(clockNode) && !graph.semanticTree()->contains(dataNode),
@@ -345,9 +308,7 @@ void stateAndOrderedUpdates()
             graph.opOperands(updateOp)[6] == data &&
             ::wolvrix::lib::dialect::grh::CombArrayUpdateView(graph, updateOp).size() == 2,
             "scalar alias rewriting changed the array access or ordered update");
-    checkOutputs();
     f.run("dead-code-elim");
-    checkOutputs();
 }
 
 void sharedStateReadMembership()
@@ -403,12 +364,6 @@ void multipleNamedSources()
     graph.addSemanticBoundaryUse({secondSource, aliasNode, data, aliasOp, 0, "data"});
     graph.addSemanticBoundaryUse({aliasNode, outputNode, alias, consumer, 0, "data"});
     graph.bindOutputPort("out", outputValue);
-    const auto checkOutput = [&] {
-        grhsim_test::Oracle oracle(graph);
-        require(output(oracle.eval({{"data", 0x5a}}), "out") == 0xa5,
-                "multiple-source alias changed output bits");
-    };
-    checkOutput();
     f.run("alias-analysis");
     const auto incoming = graph.semanticBoundaryUsesForNode(aliasNode);
     require(f.hasOp(aliasOp) && graph.semanticTree()->contains(aliasNode) && incoming.size() == 2,
@@ -416,7 +371,6 @@ void multipleNamedSources()
     require(graph.semanticBoundaryUsesForNode(outputNode) ==
                 std::vector<SemanticBoundaryUse>{{aliasNode, outputNode, alias, consumer, 0, "data"}},
             "retained assignment lost its downstream source reference");
-    checkOutput();
 }
 
 void solePredecessorWithDistinctRhsSource()
@@ -610,25 +564,8 @@ void decoderArrayAliases()
         const auto& tree = *graph.semanticTree();
         return tree.findNode(tree.root(), name);
     };
-    const auto checkOutputs = [&] {
-        grhsim_test::Oracle oracle(graph);
-        for (const uint64_t data : {3, 8, 14}) {
-            oracle.eval({{"clock", 0}});
-            oracle.eval({{"clock", 1}, {"update", 1}, {"inputVec", data}});
-            for (const uint64_t index : {0, 1}) {
-                for (const uint64_t illegal : {0, 1}) {
-                    const auto actual = oracle.eval({{"clock", 1}, {"update", 0}, {"inputVec", 0},
-                                                      {"index", index}, {"illegal", illegal}});
-                    const uint64_t expected = data | ((index == 0 ? illegal : 0) << 2);
-                    require(output(actual, "selected") == expected,
-                            "decoder-alias rewrite changed an untouched or overridden exception bit");
-                }
-            }
-        }
-    };
     require(find("latchedInst.exceptionVec_0") && !find("csBundle.exceptionVec_0_0") && find("overridden"),
             "array splitting did not retire the copied bit while preserving state and the override");
-    checkOutputs();
     run("dead-code-elim");
     run("alias-analysis");
     run("dead-code-elim");
@@ -636,7 +573,6 @@ void decoderArrayAliases()
             "decoder-alias rewrite did not retire the untouched copy while preserving the overridden bit");
     require(graph.validateSemanticTree().empty() && graph.validateSemanticBindings().empty() &&
                 graph.validateUseLists().empty(), "decoder-alias rewrite left an inconsistent graph");
-    checkOutputs();
 }
 
 void sharedAliasChain()
@@ -673,9 +609,6 @@ void sharedAliasChain()
     require(graph.semanticBoundaryUsesForNode(inverseNode) ==
                 std::vector<SemanticBoundaryUse>{{copyNode, inverseNode, copy, inverseOp, 0, "data"}},
             "alias chain lost the explicit source with multiple anchors");
-    grhsim_test::Oracle oracle(graph);
-    require(output(oracle.eval({{"input", 0x5a}}), "out") == 0xa4,
-            "alias chain changed the computed result");
 }
 
 void portOwnerWithAlias()
@@ -735,15 +668,6 @@ void indexedAliasChain()
     graph.bindOutputPort("dynamic_out", dynamicOut);
 
     f.run("grh.verify");
-    const auto check = [&] {
-        grhsim_test::Oracle oracle(graph);
-        const auto first = oracle.eval({{"bits", 0x12345678}, {"index", 0}});
-        const auto second = oracle.eval({{"bits", 0x12345678}, {"index", 1}});
-        require(output(first, "inverse") == 0xed && output(first, "dynamic_out") == 0xcb &&
-                output(second, "inverse") == 0xed && output(second, "dynamic_out") == 0xed,
-                "array alias changed indexed output bits");
-    };
-    check();
     f.run("alias-analysis");
     require(!graph.semanticTree()->contains(rowNode) && !graph.semanticTree()->contains(elementNode) &&
                 graph.semanticTree()->contains(dynamicNode),
@@ -756,10 +680,8 @@ void indexedAliasChain()
             "composed array reference lost the bank boundary or exact operand slot");
     require(graph.valueWidth(graph.opOperands(inverseOp)[0]) == 8,
             "consumer lost the original selected element width");
-    check();
     f.run("grh.verify");
     f.run("dead-code-elim");
-    check();
 }
 
 void stateArraySource()
@@ -809,17 +731,7 @@ void stateArraySource()
                 graph.semanticBoundaryUsesForNode(wholeOutNode) ==
                     std::vector<SemanticBoundaryUse>{{stateNode, wholeOutNode, read, wholeOutOp, 0, "data"}},
             "whole-array alias lost the named register dependency");
-    const auto checkOutputs = [&] {
-        grhsim_test::Oracle oracle(graph);
-        const auto before = oracle.eval({{"clock", 0}, {"data", 0xfefe}});
-        const auto after = oracle.eval({{"clock", 1}, {"data", 0xfefe}});
-        require(output(before, "whole_out") == 0x12 && output(before, "scalar_out") == 0xed &&
-                    output(after, "whole_out") == 0xfe && output(after, "scalar_out") == 1,
-                "state reference substitution changed initialized or latched values");
-    };
-    checkOutputs();
     f.run("dead-code-elim");
-    checkOutputs();
 }
 
 void directRegisterReadAliases()
@@ -884,10 +796,6 @@ void directRegisterReadAliases()
                     std::vector<SemanticBoundaryUse>{{stateNode, scalarOutNode, scalar, scalarOutOp, 0, "data"}},
             "shared scalar register read lost the original state or consumer slot");
     f.run("dead-code-elim");
-    grhsim_test::Oracle oracle(graph);
-    const auto actual = oracle.eval({{"index", 0}});
-    require(output(actual, "out") == 0xed && output(actual, "scalar_out") == 0xa5,
-            "direct register read alias changed initialized values");
 }
 
 void assignmentFromSharedRegisterRead()
@@ -930,9 +838,6 @@ void assignmentFromSharedRegisterRead()
                     "alias of a read with a retained co-owner was retired");
         }
         f.run("dead-code-elim");
-        grhsim_test::Oracle oracle(graph);
-        require(output(oracle.eval({}), "out") == 0xa5,
-                "alias of a shared read changed its output");
     }
 }
 
@@ -974,9 +879,6 @@ void assignmentOwningRegisterRead()
                     "retired an assignment whose RHS source does not own the register declaration");
         }
         f.run("dead-code-elim");
-        grhsim_test::Oracle oracle(graph);
-        require(output(oracle.eval({}), "out") == 0xa5,
-                "transferring register read ownership changed its output");
     }
 }
 
@@ -1022,15 +924,6 @@ void packedMuxElementAliases()
     const auto unproven = tree->findNode(f.root, "unproven");
     const auto inverse = tree->findNode(f.root, "out_hi");
     const auto slice = graph.semanticNodeOperations(proven).front();
-    const auto checkOutputs = [&] {
-        grhsim_test::Oracle oracle(graph);
-        const auto first = oracle.eval({{"select", 1}, {"left", 0x8106}, {"right", 0xa549}});
-        const auto second = oracle.eval({{"select", 0}, {"left", 0x8106}, {"right", 0xa549}});
-        require(output(first, "hi") == 0x7e && output(first, "lo") == 0xf9 &&
-                    output(second, "hi") == 0x5a && output(second, "lo") == 0xb6,
-                "packed mux element alias changed its output");
-    };
-    checkOutputs();
     f.run("alias-analysis");
     require(!tree->contains(proven) && tree->contains(unproven) && tree->contains(laneNode) &&
                 graph.opOperands(slice).front() == lane &&
@@ -1038,7 +931,6 @@ void packedMuxElementAliases()
                     std::vector<SemanticBoundaryUse>{{laneNode, inverse, lane, slice, 0, "data"}},
             "packed mux element alias did not preserve the indexed source and consumer");
     f.run("dead-code-elim");
-    checkOutputs();
 }
 
 void wrappedRegisterArrayReadAliases()
@@ -1095,12 +987,6 @@ void wrappedRegisterArrayReadAliases()
             "wrapped register read lost its index, source or consumer");
     f.run("dead-code-elim");
     f.run("grh.verify");
-    grhsim_test::Oracle oracle(graph);
-    const auto low = oracle.eval({{"index", 0}});
-    const auto high = oracle.eval({{"index", 1}});
-    require(output(low, "fixed_out") == 0xed && output(high, "fixed_out") == 0xed &&
-                output(low, "variable_out") == 0xcb && output(high, "variable_out") == 0xed,
-            "wrapped register read changed the selected register value");
 }
 
 void packedRegisterArrayElementAlias()
@@ -1151,10 +1037,6 @@ void packedRegisterArrayElementAlias()
             "register array element alias lost its packed selection or state dependency");
     f.run("dead-code-elim");
     f.run("grh.verify");
-    grhsim_test::Oracle oracle(graph);
-    const auto actual = oracle.eval({});
-    require(output(actual, "member_out") == 0xed && output(actual, "crossing_out") == 0xdc,
-            "register array element alias changed the selected bits");
 }
 
 void combinationalArrayWithRegisterRead()
@@ -1192,16 +1074,7 @@ void combinationalArrayWithRegisterRead()
     const auto elementOp = graph.valueDef(element);
     graph.addSemanticBoundaryUse({copyNode, elementNode, copy, elementOp, 0, "data"});
     graph.bindOutputPort("element", element);
-
-    const auto checkOutputs = [&] {
-        grhsim_test::Oracle oracle(graph);
-        const auto before = oracle.eval({{"clock", 0}, {"data", 0x3c}});
-        const auto after = oracle.eval({{"clock", 1}, {"data", 0x3c}});
-        require(output(before, "element") == 0x12 && output(after, "element") == 0x3c,
-                "whole-array alias changed the observed register values");
-    };
     f.run("grh.verify");
-    checkOutputs();
     f.run("alias-analysis");
     require(!graph.semanticTree()->contains(copyNode) &&
                 graph.semanticTree()->contains(baseNode) &&
@@ -1212,9 +1085,7 @@ void combinationalArrayWithRegisterRead()
                 graph.semanticBoundaryUsesForNode(elementNode) ==
                     std::vector<SemanticBoundaryUse>{{baseNode, elementNode, base, elementOp, 0, "data"}},
             "whole-array alias lost the source read or consumer dependency");
-    checkOutputs();
     f.run("dead-code-elim");
-    checkOutputs();
 }
 
 void signedConsumerType()
@@ -1242,16 +1113,7 @@ void signedConsumerType()
     graph.addSemanticBoundaryUse({scalarNode, signViewNode, scalar, graph.valueDef(signView), 0, "data"});
     const auto signViewOut = f.compute(::wolvrix::lib::dialect::grh::op::aShr, logic(8, true), {signView, index});
     graph.bindOutputPort("sign_view_out", signViewOut);
-    const auto check = [&] {
-        grhsim_test::Oracle oracle(graph);
-        const auto negative = oracle.eval({{"data", 0x805a}, {"scalar", 0x80}});
-        const auto positive = oracle.eval({{"data", 0x705a}, {"scalar", 0x70}});
-        require(output(negative, "shift") == 0xc0 && output(negative, "sign_view_out") == 0xc0 &&
-                    output(positive, "shift") == 0x38 && output(positive, "sign_view_out") == 0x38,
-                "alias substitution changed the signed consumer result");
-    };
     f.run("grh.verify");
-    check();
     f.run("alias-analysis");
     require(!graph.semanticTree()->contains(elementNode) && graph.valueSigned(graph.opOperands(shiftOp)[0]),
             "indexed alias rejected a signed result or lost the consumer's signed interpretation");
@@ -1263,7 +1125,6 @@ void signedConsumerType()
                 graph.opOperands(uses.front().user)[0] == uses.front().value,
             "typed consumer view lost the original source or exact operand slot");
     f.run("grh.verify");
-    check();
 }
 
 } // namespace

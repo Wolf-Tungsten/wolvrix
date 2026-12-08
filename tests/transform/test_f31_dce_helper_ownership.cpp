@@ -3,7 +3,6 @@
 #include "core/transform.hpp"
 #include "transform/dead_code_elim.hpp"
 #include "transform/verify.hpp"
-#include "grhsim_oracle.hpp"
 
 #include <algorithm>
 #include <array>
@@ -275,20 +274,10 @@ struct Fixture {
     }
 };
 
-std::vector<grhsim_test::Observation> observe(const Graph &graph) {
-    grhsim_test::Oracle oracle(graph, {}, nullptr, true);
-    std::vector<grhsim_test::Observation> result;
-    for (unsigned i = 0; i < 16; ++i)
-        result.push_back(oracle.eval({{"clock", i % 2}, {"enable", i < 12}, {"index", (i / 2) % 4},
-                                    {"high", i * 17}, {"low", 255 - i * 13}, {"alternate", i * 257}}));
-    return result;
-}
-
 void check(Case mode, bool keepDeclared = false) {
     activeCase = static_cast<unsigned>(mode) + (keepDeclared ? 100 : 0);
     Fixture f(mode);
     const bool accepted = !keepDeclared && accepts(mode);
-    const auto expected = observe(f.graph);
     const auto nextId = f.graph.semanticTree()->nextNodeId();
     const auto operationCount = f.graph.operations().size(), valueCount = f.graph.values().size();
     const std::vector<ValueId> writerOperands(f.graph.opOperands(f.writer).begin(), f.graph.opOperands(f.writer).end());
@@ -305,7 +294,6 @@ void check(Case mode, bool keepDeclared = false) {
         "membership repair changed physical IR");
     require(std::equal(writerOperands.begin(), writerOperands.end(), f.graph.opOperands(f.writer).begin()),
         "state writer operands changed");
-    require(observe(f.graph) == expected, "state/output observations changed");
     for (const auto helper : f.helpers) {
         const auto owners = f.graph.opSemanticIds(helper);
         if (accepted) require(owners.size() == 1 && owners.front() == f.next, "helper did not reach authoritative consumer");

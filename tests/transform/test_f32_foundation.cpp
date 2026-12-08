@@ -3,9 +3,8 @@
 #include "transform/pass_factory.hpp"
 #include "transform/semantic_exchange.hpp"
 #include "core/transform.hpp"
-#include "transform/grhsim/expr-opt.hpp"
+#include "transform/expr_opt.hpp"
 #include "transform/verify.hpp"
-#include "grhsim_oracle.hpp"
 
 #include <algorithm>
 #include <array>
@@ -70,8 +69,8 @@ struct Fixture {
             require(pass != nullptr && error.empty(), "ExprOpt semantics factory rejected a valid mode");
             manager.addPass(std::move(pass));
         } else {
-            manager.addPass(std::make_unique<transform::grhsim::ExprOptPass>(
-                transform::grhsim::ExprOptOptions{"", twoState}));
+            manager.addPass(std::make_unique<transform::ExprOptPass>(
+                transform::ExprOptOptions{"", twoState}));
         }
         manager.addPass(std::make_unique<transform::GrhVerifyPass>());
         ::wolvrix::lib::core::PassDiagnostics diagnostics;
@@ -145,7 +144,6 @@ void constantLiteralSpelling() {
         f.graph.bindOutputPort("out", mux);
         f.node("out", mux);
         const auto operation = f.graph.valueDef(mux);
-        const auto reference = f.design.clone();
         f.run(twoState, factory);
         const bool effectiveTwoState = twoState || domain == LogicDomain::TwoState;
         const bool equivalent = effectiveTwoState ? item.twoStateEqual : item.fourStateEqual;
@@ -153,13 +151,6 @@ void constantLiteralSpelling() {
                 "constant equality ignored the selected simulation semantics");
         require(f.graph.valueLogicalType(mux) == type,
                 "explicit simulation semantics relabeled the source type");
-        grhsim_test::Oracle before(*reference.findGraph("top"), {}, nullptr, !effectiveTwoState);
-        grhsim_test::Oracle after(f.graph, {}, nullptr, !effectiveTwoState);
-        for (const uint64_t conditionValue : {0, 1}) {
-            const std::map<std::string, uint64_t> sample{{"condition", conditionValue}};
-            const auto expected = before.eval(sample), actual = after.eval(sample);
-            require(expected.outputs == actual.outputs, "ExprOpt changed selected constant payload bits");
-        }
     }
 }
 

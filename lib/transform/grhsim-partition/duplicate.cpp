@@ -213,11 +213,11 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
         throw std::invalid_argument("Stage-two duplication requires epsilon in [0, 1] and positive max-members");
     if (!schedule.compute.empty() || !schedule.copies.empty() || schedule.duplicateMetrics)
         throw std::invalid_argument("Stage-two duplication requires a fresh, unordered partition");
-    schedule.epsilon = options.epsilon;
+    schedule.epsilon = schedule.partitionMode == PartitionMode::Pack ? 0.0 : options.epsilon;
     if (decisions)
         *decisions << "producer_members,removed,destination_members,new_wake_sources,copied_members\n";
     // The default path preserves the previous partition and checkpoint format.
-    if (!options.epsilon && !decisions)
+    if (!schedule.epsilon && !decisions)
         return;
 
     {
@@ -228,7 +228,7 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
         buildBoundaries(graph, boundaries, threads);
         schedule.duplicateMetrics.emplace().before = census(boundaries);
         schedule.nodes.swap(boundaries.nodes);
-        if (!options.epsilon) {
+        if (!schedule.epsilon) {
             schedule.duplicateMetrics->after = schedule.duplicateMetrics->before;
             return;
         }
@@ -237,7 +237,7 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
     auto& metrics = *schedule.duplicateMetrics;
     const auto capacity = schedule.capacityLimit();
     const auto operations = graph.operations();
-    const long double budget = static_cast<long double>(options.epsilon) * operations.size();
+    const long double budget = static_cast<long double>(schedule.epsilon) * operations.size();
     const auto maxIndex = operations.empty() ? 0 :
         std::ranges::max(operations, {}, &OperationId::index).index;
     std::vector<NodeId> owners(static_cast<std::size_t>(maxIndex) + 1, noNode);

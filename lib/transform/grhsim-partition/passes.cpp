@@ -310,6 +310,8 @@ public:
                                 " capacity_splits=" + std::to_string(grouping.capacitySplits) +
                                 " dependency_splits=" + std::to_string(grouping.dependencySplits) +
                                 " terminal_splits=" + std::to_string(grouping.terminalSplits));
+                    if (schedule.partitionMode == PartitionMode::Pack)
+                        break;
                     const auto improvement = optimizeOrderedGraph(graph, schedule, options_.threads, guideModel);
                     info(graph, "partition private cones: moved=" + std::to_string(improvement.privateMembers) +
                                 " nodes=" + std::to_string(improvement.initialNodes) + "->" +
@@ -683,6 +685,7 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                 constexpr std::pair<std::string_view, PartitionMode> modes[] = {
                     {"legacy", PartitionMode::Legacy}, {"equal", PartitionMode::Equal},
                     {"adjacent", PartitionMode::Adjacent}, {"graph", PartitionMode::Graph},
+                    {"pack", PartitionMode::Pack},
                 };
                 const auto mode = std::ranges::find_if(modes, [&](const auto& entry) { return entry.first == value; });
                 if (mode != std::end(modes)) {

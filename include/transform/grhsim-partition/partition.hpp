@@ -29,7 +29,7 @@ inline constexpr std::string_view statsVersion = "grhsim-partition-stats-v1";
 
 enum class Cone { Declaration, Event, Output, Compute };
 enum class NodeKind { Combinational, Write, Call };
-enum class PartitionMode { Legacy, Equal, Adjacent, Graph };
+enum class PartitionMode { Legacy, Equal, Adjacent, Graph, Pack };
 
 struct Node {
     NodeKind kind = NodeKind::Combinational;

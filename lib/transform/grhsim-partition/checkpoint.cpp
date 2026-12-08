@@ -16,6 +16,7 @@ constexpr std::string_view duplicateCountsKey = "grhsim.partition.duplicate-coun
 constexpr std::string_view decodeKey = "grhsim.partition.decode-families";
 constexpr std::string_view activityDrivenOutputsKey = "grhsim.partition.activity-driven-outputs";
 constexpr std::string_view unboundedWritesKey = "grhsim.partition.unbounded-writes";
+constexpr std::string_view packKey = "grhsim.partition.pack";
 
 struct LocalIds {
     explicit LocalIds(const Graph& graph)
@@ -235,6 +236,10 @@ void publishSchedule(Graph& graph, const Schedule& schedule)
         graph.setMetadata(unboundedWritesKey, true);
     else
         graph.eraseMetadata(unboundedWritesKey);
+    if (schedule.partitionMode == PartitionMode::Pack)
+        graph.setMetadata(packKey, true);
+    else
+        graph.eraseMetadata(packKey);
     graph.setMetadata(checkpointMetadata, std::move(rows));
 }
 
@@ -261,6 +266,12 @@ Schedule readSchedule(const Graph& graph)
         if (!enabled)
             throw std::invalid_argument("Invalid stage-two unbounded writes setting");
         result.unboundedWrites = *enabled;
+    }
+    if (const auto setting = graph.metadata(packKey)) {
+        const auto* enabled = std::get_if<bool>(&*setting);
+        if (!enabled || !*enabled)
+            throw std::invalid_argument("Invalid stage-two pack setting");
+        result.partitionMode = PartitionMode::Pack;
     }
     const auto epsilon = graph.metadata(epsilonKey);
     const auto* budget = epsilon ? std::get_if<double>(&*epsilon) : nullptr;

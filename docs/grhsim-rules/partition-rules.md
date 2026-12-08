@@ -4,7 +4,7 @@
 
 | 编号 | 名称 | 一句话 |
 | --- | --- | --- |
-| P-01 | 准备解码候选并建立初始组合节点 | 先标注等值解码候选，再按效果区间和唤醒源指纹建立原子解码节点、同源节点或单置节点。 |
+| P-01 | 准备解码候选并建立初始组合节点 | 标注等值解码候选，按效果区间和唤醒源分组，或在 `pack` 下沿拓扑序按容量装箱。 |
 | P-02 | 划定执行锥并建立 Compute 单元 | 分配操作的执行域，登记可见值，再把 Compute 主归属的操作排成候选扫描使用的单运算单位。 |
 | P-03 | 按状态和门分配写节点与调用节点 | 按状态和规范门归并写口，各调用单独成节点。 |
 | P-04 | 将私有生产者并入唯一组合读者 | 将只有一个组合节点读取的私有生产者移到该节点，重新建立组合拓扑和候选指纹。 |
@@ -52,7 +52,7 @@
 
 ## 动作与日程
 
-[分图日程](README.md#分图日程)逐步对应这些规则。完整驱动在化简循环结束后标注解码候选，随后执行 `grhsim-simplify-verify` 并按入口设置保存检查点。`grhsim-guide` 在定锥前发布分图指导模型。调度通过校验后，驱动可在同一会话消费调度，也可读入阶段二检查点，再依次局部规划、形态规划、计划校验、统计、骨架规划及发射。
+[分图日程](README.md#分图日程)逐步对应这些规则。完整驱动在化简循环结束后标注解码候选，随后执行 `grhsim-simplify-verify` 并按入口设置保存检查点。除 `pack` 外，驱动在定锥前运行 `grhsim-guide` 发布分图指导模型。调度通过校验后，驱动可在同一会话消费调度，也可读入阶段二检查点，再依次局部规划、形态规划、计划校验、统计、骨架规划及发射。
 
 `partitionAgenda`、`duplicateAgenda`、`orderAgenda`、`orderedGraphAgenda`、`localAgenda`、`shapeAgenda` 和 `skeletonAgenda` 交给 `runAgenda`。v0 的有序单趟动作用 `CandidateSelection::All` 和 `AgendaStop::AfterScan`，组合与效果各自在同一步交错使用其适用动作。成环剥离用 `CandidateSelection::Best` 和 `AgendaStop::NoApplicableCandidate`，每次用状态优先键选择。分图与发射共同使用[调度模型](scheduling-model.md)的相位和正确性条款。
 
@@ -82,8 +82,8 @@
 
 ### P-01 准备解码候选并建立初始组合节点
 
-- **做什么** `grhsim-partition-decode` 在化简结束后标注等值解码候选。`InitialCombinational` 按效果区间和唤醒源指纹建立初始组合节点，优先接收合法的原子解码族，其余尝试同源合并或单置。
-- **何时适用** 两步均固定运行，组合单位表为空时直接返回。
+- **做什么** `grhsim-partition-decode` 在化简结束后标注等值解码候选。`InitialCombinational` 按效果区间和唤醒源指纹建立初始组合节点，优先接收合法的原子解码族，其余尝试同源合并或单置。`pack` 则沿 Compute 单位拓扑序按成员数装箱。
+- **何时适用** 初始组合单位表为空时直接返回。`pack` 与其他模式使用同一份解码候选和 Compute 单位表。
 - **解码候选准备** 已导入的图，且 `grhsim.simplify.fixed-point-body` 不为 `true`。`grh.eq` 须恰有两个操作数、一个一位无形状二态 `Logic` 结果。两个操作数均为 1～64 位无形状二态 `Logic`，恰有一项由 `grh.constant` 直接定义。常量 `constValue` 须可解析且非空，略过以 `"` 或 `$` 开头的字面量。 原比较和 SSA 边保留。
 
   | 条件 | 结果 |
@@ -99,6 +99,7 @@
   | 当前单元非外部且未入族，同区间、与最后新建节点的四通道指纹全相等且各通道置位至多 20，目标可移动且容量允许 | 追加到最后创建的组合节点。默认按 `WL≤K && WR≤K−WL` 检查，两侧权重分别为 `WL,WR`。不限容量时，已可移动的目标也能接收权重本身超过 `K` 的同源单元。 |
   | 组合单元未被接收 | 新建无门组合节点。仅当首成员非外部且权重 `≤K` 才可移动。`sample` 或 `external` 系统函数属 `External`，所建节点空指纹且不可移动，读其结果的普通组合节点按该值身份计源。 |
 
+- **拓扑装箱** `pack` 顺序扫描 P-02 的 Compute 单位，每个普通组合运算计一个成员，添入下一项会超容量时开新箱。写口及调用结束当前箱并按 P-03 成节点，其他 `External` 运算各自成节点。同一效果区间且全在 Compute 的解码族以首个比较为锚，把后置的字面常量定义提前至锚点，再将比较族单独成节点并结束当前箱。其他解码候选按普通组合运算处理。装箱后直接进入效果建组，随后进行依赖定序、写序合法化和调度校验。
 - **参数** `WakeSources` 为四个 64 位通道，初值为零。来源 `(id,isState)` 从 `x=2*id+isState+0x9e3779b97f4a7c15` 起，经 `x=(x^(x>>30))*0xbf58476d1ce4e5b9`、`x=(x^(x>>27))*0x94d049bb133111eb` 得 `h=x^(x>>31)`，计算按无符号 64 位回绕。通道 `j=0…3` 置位 `(h>>(8*j))&63`，逐通道按位或合并。普通成员权重 1，`fixedPoint` 要求 `bodyGraph` 指向同设计主体，取 `max(1,主体操作数)`。
 
   | 控制 | 入口与默认 |
@@ -107,8 +108,8 @@
   | 同源容量豁免 | `-unbounded-same-source`、`--unbounded-same-source`、整机 `--event-staged-unbounded-same-source` 默认关。`GRHSIM_PARTITION_UNBOUNDED_SAME_SOURCE` 默认 `0`，取 `1` 转发。只放宽初始同源合并。 |
 
   `minDecodeRows=8`，恰满 8 行即够。直接解码 pass 支持 `-top=NAME`、正整数 `-threads=N`，扫描串行。选图依次取显式名称、图模式已选图、设计的全部顶层，仅有一图时回退到该图。GRHSIM Python 驱动在化简循环后调用一次，早于化简校验、检查点、`grhsim-guide` 和定锥。无专用 Make 变量。
-- **例子** `i:u3` 的 `eq(i,0)` 到 `eq(i,7)` 标为族 0，重复比较保留原运算。八个入族比较同属一个效果区间且族的操作数生产者都先于最早成员时，同入一个权重为 1 的解码节点。原子性检查失败时逐个按普通组合单元分图。
-- **代码位置** `lib/transform/grhsim-partition/decode.cpp` · `decodeCandidate`、`decodeOrder`、`annotateDecodeFamilies`、`readDecodeFamilies`；`lib/transform/grhsim-partition/passes.cpp` · `PartitionPass::annotateDecoders`、`makePartitionPass`；`include/transform/grhsim-partition/decode.hpp` · `minDecodeRows`；`lib/transform/grhsim-partition/partition.cpp` · `partitionGraph`、`InitialCombinational`、`hashSource`、`addSource`、`includeSources`、`sameSources`、`fitsCapacity`、`registerNode`、`decodeFamilyMerge`、`sameSourceMerge`；`lib/transform/grhsim-partition/cones.cpp` · `isCall`、`isRead`、`isWrite`、`stateDeclaration`；`include/transform/grhsim-partition/partition.hpp` · `WakeSources`、`Schedule::capacityLimit`。
+- **例子** `i:u3` 的 `eq(i,0)` 到 `eq(i,7)` 标为族 0，重复比较保留原运算。八个入族比较同属一个效果区间且族的操作数生产者都先于最早成员时，同入一个权重为 1 的解码节点。原子性检查失败时逐个按普通组合单元分图。`pack` 容量为 2，Compute 拓扑序为 `[a,b,c,call,d,e]` 时，三个组合箱分别为 `[a,b]`、`[c]`、`[d,e]`，另建调用节点。
+- **代码位置** `lib/transform/grhsim-partition/decode.cpp` · `decodeCandidate`、`decodeOrder`、`annotateDecodeFamilies`、`readDecodeFamilies`；`lib/transform/grhsim-partition/passes.cpp` · `PartitionPass::annotateDecoders`、`makePartitionPass`；`include/transform/grhsim-partition/decode.hpp` · `minDecodeRows`；`lib/transform/grhsim-partition/partition.cpp` · `partitionGraph`、`InitialCombinational`、`packCombinational`、`hashSource`、`addSource`、`includeSources`、`sameSources`、`fitsCapacity`、`registerNode`、`decodeFamilyMerge`、`sameSourceMerge`；`lib/transform/grhsim-partition/cones.cpp` · `isCall`、`isRead`、`isWrite`、`stateDeclaration`；`include/transform/grhsim-partition/partition.hpp` · `WakeSources`、`Schedule::capacityLimit`。
 - **相关代码** `lib/transform/scalar-logic.hpp` · `scalarIndex`、`scalarLogicLiteral`；`lib/transform/grhsim-simplify/verify.cpp` · `verifyGraph`；`lib/dialect/grhsim/ops.cpp` · `functionEffect`、`SystemFunctionDefinition::effectFor`。
 
 ### P-02 划定执行锥并建立 Compute 单元
@@ -133,7 +134,7 @@
 ### P-03 按状态和门分配写节点与调用节点
 
 - **做什么** 沿原 Compute 单位顺序确定效果节点。写口按状态和规范门共组，调用各自成节点。
-- **何时适用** 四种模式均固定运行，初始成组无容量、画像或 `-unbounded-writes` 条件。规范门为按操作 ID 升序去重的检测器列表，空门恒真。
+- **何时适用** 各模式均固定运行，初始成组无容量、画像或 `-unbounded-writes` 条件。规范门为按操作 ID 升序去重的检测器列表，空门恒真。
 - **变体**
 
   | 条件 | 结果 |
@@ -148,7 +149,7 @@
 ### P-04 将私有生产者并入唯一组合读者
 
 - **做什么** 将只有一个组合节点读取的私有生产者移到该节点，重新建立组合拓扑和候选指纹。
-- **何时适用** 四种模式均按初始组合扫描顺序反向处理。生产者须非 `fixedPoint`，至少一次 SSA 使用，所有结果均非阶段可见，所有使用均有 Compute 单位位置并按当前 owner 落在同一个不同的可移动组合节点。延迟显示实参仍按 SSA 使用计。源和目标都可移动且同效果区间，要求 `Wtarget+weight(op)≤K`。
+- **何时适用** `legacy`、`equal`、`adjacent`、`graph` 均按初始组合扫描顺序反向处理。生产者须非 `fixedPoint`，至少一次 SSA 使用，所有结果均非阶段可见，所有使用均有 Compute 单位位置并按当前 owner 落在同一个不同的可移动组合节点。延迟显示实参仍按 SSA 使用计。源和目标都可移动且同效果区间，要求 `Wtarget+weight(op)≤K`。
 - **变体**
 
   | 条件 | 结果 |
@@ -173,7 +174,7 @@
   | 左侧所有外部后继晚于右秩 | 收缩到右秩，保留较早秩的节点为代表。 |
   | 上一项不适用，右侧所有外部前驱早于左秩 | 收缩到左秩，保留较早秩的节点为代表。 |
   | 仍需查替代路径 | 在两秩间沿左侧后继、右侧前驱搜索。两侧相交或达到上限后还须访问一条邻接记录时拒绝该对，否则前驱、合并节点、后继按序重占原秩槽。 |
-  | `CompactPartition` | 图模式按更新后的秩排列组合节点，并按原单位位置重排各节点成员。各模式最后按组合拓扑压实非空节点，再按原编号追加效果节点。 |
+  | `CompactPartition` | 图模式按更新后的秩排列组合节点，并按原单位位置重排各节点成员。使用本日程的模式最后按组合拓扑压实非空节点，再按原编号追加效果节点。 |
 
   双向搜索合计处理至多 256 条邻接记录，包含随后跳过的项。检查第 257 条前拒绝该对。
 - **变体**
@@ -184,6 +185,7 @@
   | `adjacent` 或 `graph`，任一侧没有画像命中或未指定画像 | 任一侧某通道占位 `>56` 则拒绝。令 `l=U(L,R)`、`r=U(R,L)`，相同指纹时 `l=r=0`。共同频次 `b=min(max(U(L,∅)−l,0),max(U(R,∅)−r,0))`。这些量只由唤醒源指纹估算。用 `l,r,b` 计算下述共同判据。 |
   | `adjacent` 或 `graph`，两侧均有画像命中，零执行也算命中 | 每侧取私有搬移后成员命中的旧节点 ID 去重，合并后取并集。画像给出每旧节点执行率 `p=executions/N`。两侧共有、左独有、右独有 ID 的未命中率为 `mC,mL,mR`，各为组内 `∏(1−p)`，空组取 1。同一旧 ID 同时命中两侧，不同旧 ID 的边际执行事件按独立估算，输入计数不包含它们的共现次数。令 `b=1−mC+mC*(1−mL)*(1−mR)`、`l=mC*(1−mL)*mR`、`r=mC*mL*(1−mR)`，用下述共同判据。此分支允许某通道超过 56 位。 |
   | `equal` | 跳过相邻及图邻居代价收缩，保留初始分组、私有并入和拓扑重建的结果。拒绝画像，仍解析代价参数。 |
+  | `pack` | 使用 P-01 的拓扑装箱和 P-03 的效果建组，跳过 `SameActivity`、`PrivateProducers`、`RebuildCombinational`、`AdjacentCost`、`GraphCost`、`CompactPartition` 和 `SplitActivity`。分图驱动跳过指导模型及签名加载。复制预算按 0 处理，定序后跳过 P-11、P-12。 |
 
   `adjacent`、`graph` 共用的判据为 `extra=WL*r+WR*l`。若 `F*b>W*extra` 则直接收缩，否则统计右节点引用且当前归左侧代表的不同值数 `saved`，要求 `F*b+B*saved*(l+b)>W*extra`。
 - **参数**
@@ -275,7 +277,7 @@
 
   `Schedule::boundaries` 保留以上任一条件成立的值。Event、Output、NBA 标志可并存，内部位值依次为 1、2、4。按图值枚举顺序分批收集，每批至多 65536 个值。复制预算正值时前后均构造边界供统计，复制后清空临时记录。`epsilon=0` 时无复制，设置 `-decisions-output` 则仍取同样的前后计数且 CSV 仅有表头。
 
-  后处理完成后按最终 Compute 顺序压实编号，使 `schedule.compute=[0,1,…]`。由副本的当前 owner 重映射目标，写节点内稳定地前置非写成员。按实际位置重建去重的状态读者，映射并去重写者，NBA 仍按运算身份保留。最后重建边界。
+  P-11、P-12 后处理完成后按最终 Compute 顺序压实编号，使 `schedule.compute=[0,1,…]`。由副本的当前 owner 重映射目标，写节点内稳定地前置非写成员。按实际位置重建去重的状态读者，映射并去重写者，NBA 仍按运算身份保留。最后重建边界。`pack` 保留 `LegalizeAndOrder` 给出的节点编号和 Compute 访问序。
 
 - **例子** 活动驱动输出下 `N0:[u=xor(a,b)]`、`N1:[v=concat(u,u,c)]`，`u,v` 都接输出 → `u` 的边界为 `producer=N0, consumers=[N1], event=false, output=true, nba=false`，两次读取只记一个读者。
 - **代码位置** `lib/transform/grhsim-partition/order.cpp` · `operationOrder`、`orderGraph`、`LegalizeAndOrder`、`optimizeOrderedGraph`、`RefreshOrderedGraph`、`Owners::at`；`lib/transform/grhsim-partition/partition.cpp` · `buildBoundaries`、`readsInCompute`；`lib/transform/grhsim-partition/cones.cpp` · `isDelayedDisplay`；`lib/transform/grhsim-partition/duplicate.cpp` · `duplicateGraph`。

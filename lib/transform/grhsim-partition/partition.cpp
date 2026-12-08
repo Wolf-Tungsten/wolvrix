@@ -753,10 +753,147 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     const auto operations = graph.operations();
     const auto maxOp = std::ranges::max(operations, {}, &OperationId::index).index;
     std::vector<uint32_t> positions(static_cast<std::size_t>(maxOp) + 1, noUnit);
-    std::vector<Unit> rows(units.size());
     for (uint32_t i = 0; i < units.size(); ++i)
         positions[units[i].index] = i;
 
+    const auto fits = [&](std::size_t left, std::size_t right) {
+        return fitsCapacity(capacity, left, right);
+    };
+    const auto unitKind = [](OperationKind kind) {
+        if (isWrite(kind))
+            return NodeKind::Write;
+        if (isCall(kind))
+            return NodeKind::Call;
+        return NodeKind::Combinational;
+    };
+    const ActionContext context{schedule, model};
+    using Step = AgendaStep<PartitionStep>;
+    // Node IDs break ties between independent effects in the order pass.
+    const auto initialEffects = [&](const Step& step) {
+        std::map<uint32_t, std::map<Gate, NodeId, GateLess>> writers;
+        const Action writeGroup{
+            writeGroupAction,
+            [&](const ActionContext&, OperationId operation) { return isWrite(graph.opKind(operation)); },
+            alwaysWorthwhile,
+            [&](OperationId operation) {
+                auto gate = eventGate(graph, operation);
+                const auto state = stateDeclaration(graph, operation);
+                const auto [entry, inserted] = writers[state.index].try_emplace(gate, schedule.nodes.size());
+                if (inserted)
+                    schedule.nodes.push_back({NodeKind::Write, std::move(gate), {}});
+                schedule.nodes[entry->second].members.push_back(operation);
+            },
+        };
+        const Action callSingleton{
+            callSingletonAction,
+            [&](const ActionContext&, OperationId operation) { return isCall(graph.opKind(operation)); },
+            alwaysWorthwhile,
+            [&](OperationId operation) {
+                schedule.nodes.push_back({NodeKind::Call, eventGate(graph, operation), {operation}});
+            },
+        };
+        const bool groupWrites = step.enables(writeGroup.name);
+        const bool createCalls = step.enables(callSingleton.name);
+        for (const auto operation : units) {
+            if (groupWrites && tryAction(context, writeGroup, operation))
+                continue;
+            if (createCalls)
+                tryAction(context, callSingleton, operation);
+        }
+    };
+
+    const auto packCombinational = [&] {
+        std::vector<NodeKind> kinds(units.size());
+        std::vector<uint8_t> external(units.size());
+        std::vector<uint32_t> intervals(units.size());
+        uint32_t interval = 0;
+        for (std::size_t i = 0; i < units.size(); ++i) {
+            const auto operation = units[i];
+            kinds[i] = unitKind(graph.opKind(operation));
+            external[i] = operationEffect(graph, operation) == OpEffect::External;
+            intervals[i] = interval;
+            if (kinds[i] != NodeKind::Combinational || external[i])
+                ++interval;
+        }
+
+        // The shared input is available at the first comparison. Bring its
+        // family's later literal definitions forward before placing the atom.
+        std::vector<NodeId> familyOf(units.size(), noNode);
+        std::vector<uint32_t> firstMember;
+        std::vector<uint32_t> literalAnchor(units.size(), noUnit);
+        for (auto& family : readDecodeFamilies(graph)) {
+            auto first = noUnit;
+            uint32_t last = 0;
+            for (const auto& entry : family.rows) {
+                const auto position = positions[entry.operation.index];
+                if (position == noUnit) {
+                    last = noUnit;
+                    break;
+                }
+                first = std::min(first, position);
+                last = std::max(last, position);
+            }
+            if (last == noUnit || intervals[first] != intervals[last])
+                continue;
+            const auto id = schedule.decodeFamilies.size();
+            for (const auto& entry : family.rows) {
+                familyOf[positions[entry.operation.index]] = id;
+                for (const auto value : graph.opOperands(entry.operation)) {
+                    if (value == family.input)
+                        continue;
+                    const auto position = positions[graph.valueDef(value).index];
+                    if (position != noUnit && position > first)
+                        literalAnchor[position] = std::min(literalAnchor[position], first);
+                }
+            }
+            firstMember.push_back(first);
+            metrics.units -= family.rows.size() - 1;
+            schedule.decodeFamilies.push_back(std::move(family));
+        }
+        std::vector<std::vector<OperationId>> literals(schedule.decodeFamilies.size());
+        std::vector<std::vector<OperationId>> comparisons(schedule.decodeFamilies.size());
+        for (std::size_t i = 0; i < units.size(); ++i) {
+            if (literalAnchor[i] != noUnit)
+                literals[familyOf[literalAnchor[i]]].push_back(units[i]);
+            if (familyOf[i] != noNode)
+                comparisons[familyOf[i]].push_back(units[i]);
+        }
+
+        std::size_t packed = 0;
+        const auto append = [&](OperationId operation) {
+            if (!packed || !fits(packed, 1)) {
+                schedule.nodes.push_back({NodeKind::Combinational, {}, {}});
+                packed = 0;
+            }
+            schedule.nodes.back().members.push_back(operation);
+            ++packed;
+        };
+        for (std::size_t i = 0; i < units.size(); ++i) {
+            if (const auto id = familyOf[i]; id != noNode) {
+                if (firstMember[id] == i) {
+                    for (const auto literal : literals[id])
+                        append(literal);
+                    schedule.nodes.push_back({NodeKind::Combinational, {}, std::move(comparisons[id]), id});
+                    packed = 0;
+                }
+            } else if (kinds[i] != NodeKind::Combinational) {
+                packed = 0;
+            } else if (external[i]) {
+                schedule.nodes.push_back({NodeKind::Combinational, {}, {units[i]}});
+                packed = 0;
+            } else if (literalAnchor[i] == noUnit) {
+                append(units[i]);
+            }
+        }
+    };
+    if (schedule.partitionMode == PartitionMode::Pack) {
+        packCombinational();
+        const Step effects{PartitionStep::InitialEffects, effectActions, CandidateSelection::All, AgendaStop::AfterScan};
+        initialEffects(effects);
+        return;
+    }
+
+    std::vector<Unit> rows(units.size());
     // Count dependencies first, then allocate their packed CSR rows once.
     // State read contributions use declaration identity. Other sources use
     // value identity, which distinguishes individually published held results.
@@ -766,10 +903,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         const auto operation = units[i];
         const auto kind = graph.opKind(operation);
         row.external = operationEffect(graph, operation) == OpEffect::External;
-        if (isWrite(kind))
-            row.kind = NodeKind::Write;
-        else if (isCall(kind))
-            row.kind = NodeKind::Call;
+        row.kind = unitKind(kind);
         if (kind == simplify::fixedPoint) {
             const auto name = readAttribute<std::string>(graph, operation, "bodyGraph").value();
             const auto* body = graph.owner().findGraph(name);
@@ -830,7 +964,6 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         return std::tuple{rows[i].component, sources[i], i};
     };
     std::ranges::sort(ordered, [&](uint32_t left, uint32_t right) { return key(left) < key(right); });
-    std::map<uint32_t, std::map<Gate, NodeId, GateLess>> writers;
     std::vector<std::size_t> weights;
     std::vector<WakeSources> nodeSources;
     std::vector<uint32_t> nodeComponents;
@@ -843,9 +976,6 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         nodeComponents.push_back(row.component);
         movable.push_back(!row.external && row.weight <= capacity);
     };
-    const auto fits = [&](std::size_t left, std::size_t right) {
-        return fitsCapacity(capacity, left, right);
-    };
     using MergePair = std::pair<uint32_t, uint32_t>;
     const auto mergeCombinationalNodes = [&](uint32_t left, uint32_t right) {
         auto& destination = schedule.nodes[left].members;
@@ -855,8 +985,6 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         weights[left] += weights[right];
         includeSources(nodeSources[left], nodeSources[right]);
     };
-    const ActionContext context{schedule, model};
-    using Step = AgendaStep<PartitionStep>;
     const auto initialCombinational = [&](const Step& step) {
         std::vector<uint32_t> decoder;
         if (step.enables(decodeFamilyAction)) {
@@ -944,42 +1072,6 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             }
         }
     };
-    // Assign effect nodes by the original topological order. Node IDs still
-    // break ties between independent effects in the existing order pass.
-    const auto initialEffects = [&](const Step& step) {
-        const Action writeGroup{
-            writeGroupAction,
-            [&](const ActionContext&, uint32_t i) { return rows[i].kind == NodeKind::Write; },
-            alwaysWorthwhile,
-            [&](uint32_t i) {
-                auto destination = schedule.nodes.size();
-                auto gate = eventGate(graph, units[i]);
-                const auto state = stateDeclaration(graph, units[i]);
-                destination = writers[state.index].try_emplace(gate, destination).first->second;
-                if (destination == schedule.nodes.size())
-                    registerNode(rows[i].kind, std::move(gate), i);
-                schedule.nodes[destination].members.push_back(units[i]);
-            },
-        };
-        const Action callSingleton{
-            callSingletonAction,
-            [&](const ActionContext&, uint32_t i) { return rows[i].kind == NodeKind::Call; },
-            alwaysWorthwhile,
-            [&](uint32_t i) {
-                registerNode(rows[i].kind, eventGate(graph, units[i]), i);
-                schedule.nodes.back().members.push_back(units[i]);
-            },
-        };
-        const bool groupWrites = step.enables(writeGroup.name);
-        const bool createCalls = step.enables(callSingleton.name);
-        for (uint32_t i = 0; i < units.size(); ++i) {
-            if (groupWrites && tryAction(context, writeGroup, i))
-                continue;
-            if (createCalls)
-                tryAction(context, callSingleton, i);
-        }
-    };
-
     const auto sameActivity = [&](const Step& step) {
         if (!schedule.sameActivity || !model.sampleCount())
             return;
@@ -1167,15 +1259,17 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     std::vector<std::vector<uint32_t>> successors;
     std::vector<uint32_t> topological;
     const auto rebuildCombinational = [&] {
-        for (auto& node : schedule.nodes)
-            node.members.clear();
+        for (uint32_t node = 0; node < weights.size(); ++node)
+            schedule.nodes[node].members.clear();
         const bool rebuildSources = !legacy || schedule.fixedCost;
         if (rebuildSources)
             std::ranges::fill(nodeSources, WakeSources{});
         for (uint32_t i = 0; i < units.size(); ++i) {
             const auto owner = owners[i];
+            if (rows[i].kind != NodeKind::Combinational)
+                continue;
             schedule.nodes[owner].members.push_back(units[i]);
-            if (rebuildSources && rows[i].kind == NodeKind::Combinational)
+            if (rebuildSources)
                 includeSources(nodeSources[owner], sources[i]);
         }
 

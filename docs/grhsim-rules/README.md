@@ -21,11 +21,11 @@
 | 发射 | 1 | `grhsim-emit` |
 | 结构统计 | 1 | `grhsim-stats`，以 `-part` 选择 `simplify`、`partition` 或 `emit` |
 
-完整驱动在化简迭代后先标注解码候选，再校验化简并记化简统计，随后启动指导模型和定锥。分图定序后依次执行调度校验、分图统计、局部规划、形态规划、计划校验、发射统计和骨架规划，然后发射。
+完整驱动在化简迭代后先标注解码候选，再校验化简并记化简统计，随后启动指导模型和定锥。`pack` 跳过指导模型。分图定序后依次执行调度校验、分图统计、局部规划、形态规划、计划校验、发射统计和骨架规划，然后发射。
 
 ## 分图日程
 
-日程按执行次序列出，同一规则可对应多个步骤。`grhsim-partition-merge` 的 `equal` 模式跳过两趟代价合并，`adjacent` 和 `graph` 可用画像。候选扫描的细节见[分图表](partition-rules.md#规则条目)。
+日程按执行次序列出，同一规则可对应多个步骤。`grhsim-partition-merge` 的 `equal` 模式跳过两趟代价合并，`adjacent` 和 `graph` 可用画像。`pack` 沿 Compute 拓扑序装箱，再建效果节点。候选扫描的细节见[分图表](partition-rules.md#规则条目)。
 
 | 步 | 所在 pass | 规则与动作 | 挑选方式 | 停止条件 | 变体 |
 | --- | --- | --- | --- | --- | --- |
@@ -39,7 +39,7 @@
 | `RebuildCombinational` | `grhsim-partition-merge` | P-04 | 按原单位序重填，拓扑同次就绪时取小节点号 | 排完存活组合节点，遇环报错 | `legacy` 且固定代价为 0 时沿用原指纹 |
 | `AdjacentCost` | `grhsim-partition-merge` | P-05，`adjacentCostMerge` | 按组合拓扑序试相邻项，保留合并前项 | 单趟扫描结束 | `legacy`、`adjacent`、`graph` |
 | `GraphCost` | `grhsim-partition-merge` | P-05，`graphCostMerge` | 试数据邻居及共用值的连续读者，按当前代表和秩限额查环 | 候选耗尽 | 仅 `graph` |
-| `CompactPartition` | `grhsim-partition-merge` | P-05 | 按组合拓扑序压实，按原编号附加效果节点 | 扫尽节点 | 各种分图模式 |
+| `CompactPartition` | `grhsim-partition-merge` | P-05 | 按组合拓扑序压实，按原编号附加效果节点 | 扫尽节点 | `legacy`、`equal`、`adjacent`、`graph` |
 | `SplitActivity` | `grhsim-partition-merge` | P-27，`splitActivity` | 按节点顺序对采样 `need` 精确分组，应用合法且判据为正的候选 | 扫尽本步入口节点 | 默认关，使用真实采样签名 |
 | `DuplicateProducers` | `grhsim-partition-duplicate` | P-06，`duplicateProducer` | 先按收益／成本和编号排序，再按当前归属重算 | 扫完正分候选，每个节点至多参与一次接受变更 | 预算按运算个数计，零预算可只输出统计 |
 | `PrepareStateAccess` | `grhsim-partition-order` | P-07 | 按图序登记状态与端口，按 `writerOrder` 找交错门 | 扫尽状态和操作 | — |

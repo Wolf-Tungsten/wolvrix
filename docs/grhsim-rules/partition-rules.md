@@ -30,6 +30,7 @@
 | P-24 | 按资源预算分片活动表及划分翻译单元 | 用共同的表项预算决定活动表片界，再按函数或表的资源预算连续装箱。 |
 | P-25 | 规划 Compute 活动字的扫描与调用 | 为每个 Compute 活动字选择扫描方式，并决定节点内联、独立调用以及局部活动字何时与成员数组同步。 |
 | P-26 | 合并相邻的同活动单元 | 由真实采样的 `need` 匹配直接相连的组合单元，收缩合法的候选直至稳定。 |
+| P-27 | 按活动拆分组合单元 | 按采样 `need` 分组，拆出能节省加权陪跑且依赖无环的组合单元。 |
 
 ## Pass 清单
 
@@ -38,7 +39,7 @@
 | `grhsim-partition-decode` | `lib/transform/grhsim-partition/decode.cpp`、`passes.cpp` | 标注解码候选，供化简校验及初始组合分图读取 | P-01 |
 | `grhsim-partition-cones` | `lib/transform/grhsim-partition/cones.cpp` | 划定执行锥及可见值 | P-02 |
 | `grhsim-partition-coarsen` | `lib/transform/grhsim-partition/partition.cpp`、`order.cpp` | 建立 Compute 单运算单位 | P-02 |
-| `grhsim-partition-merge` | `lib/transform/grhsim-partition/partition.cpp` | 建初始节点并合并组合节点 | P-01、P-03～P-05、P-26 |
+| `grhsim-partition-merge` | `lib/transform/grhsim-partition/partition.cpp` | 建初始节点，合并并拆分组合节点 | P-01、P-03～P-05、P-26、P-27 |
 | `grhsim-partition-duplicate` | `lib/transform/grhsim-partition/duplicate.cpp` | 复制或吸收小生产者并统计边界 | P-06 |
 | `grhsim-partition-order` | `lib/transform/grhsim-partition/order.cpp`、`partition.cpp` | 剥离 NBA，定序、优化写组并物化边界 | P-07～P-12 |
 | `grhsim-partition-verify` | `lib/transform/grhsim-partition/verify.cpp`、`passes.cpp`、`checkpoint.cpp` | 独立核对调度，通过后可保存检查点 | [校验清单](#校验清单) |
@@ -58,10 +59,11 @@
 | 采样指导日程 | 启用动作 | 挑选方式 | 停止条件 |
 | --- | --- | --- | --- |
 | 1 · `SameActivity` | P-26，`sameActivityMerge`，位于初始节点建立和私有生产者并入之间 | 按生产者、使用者的原单位序扫描直接边，按当前节点归属判断并应用所有合法候选 | 一趟扫描未发生收缩 |
+| 5 · `SplitActivity` | P-27，`splitActivity`，位于代价合并和压实之后 | 对当前节点依次精确分组并应用全部合法正收益候选 | 扫尽本步入口节点 |
 
 ## 分图指导模型
 
-`grhsim-guide` 将只读模型交给分图会话。接口以图内值 ID 查询 `chg(v)`、`tru(c)`，以运算 ID 查询 `need(o)`，另提供静态发射分量 `size(o)`。P-26 用完整的采样 `need` 判断同活动。
+`grhsim-guide` 将只读模型交给分图会话。接口以图内值 ID 查询 `chg(v)`、`tru(c)`，以运算 ID 查询 `need(o)`，另提供静态发射分量 `size(o)`。P-26、P-27 以完整的采样 `need` 判断同活动。
 
 | 查询 | 定义 |
 | --- | --- |
@@ -566,6 +568,16 @@
 - **例子** A 产出 `v`，B 读取 `v`，两者的采样 `need` 都是 `00101100`，合法时同处一个单元。若 A 至 B 还经过 C，则须保留能使 C 正确定序的边界。
 - **代码位置** `lib/transform/grhsim-partition/partition.cpp` · `partitionAgenda`、`sameActivityMerge`、`CandidateGraph::prepare`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`。
 
+### P-27 按活动拆分组合单元
+
+- **改什么** 对每个现有组合单元按采样 `need` 逐位相等分组。把成员少于下限的组并入成员数最大的组，并列时取原成员序最先出现的组。至少保留两个组才可拆分，每个运算及其 SSA 定义和使用沿用原身份。
+- **是否合法** 仅拆分由纯运算或状态读构成的普通组合单元。原子解码族与效果节点受保护，子组保留父单元的效果区间。同一父单元的子组按 SSA 跨组依赖构图，遇环拒绝拆分。完整调度由 `grhsim-partition-verify` 检查。
+- **值不值** 以各组成员 `need` 的逐位或为组的预计活动。对每个成员，累计拆分前后少掉的预计活动相位数乘 `size(o)`，得到加权陪跑节省。额外进入按各子组活动相位数之和减父单元活动相位数计，系数 `w_entry=40`。传递按不同 `(值, 目标子组)` 对计数，乘 `popcount(chg(v))`，系数 `w_value=8`。父单元内生产的值计所有新增跨组对，其他 Compute 单元生产的值只计第二个及后续目标子组。`w_guard=1`，此动作增加的守卫数为零。节省严格大于代价时应用。
+- **参数** `grhsim-partition-merge -split-activity` 默认关，`-split-activity-min-members=N` 默认 4，取正整数。`partition.py`、`emit.py` 用 `--split-activity` 和 `--split-activity-min-members`，整机 staged 入口用 `--event-staged-split-activity` 和 `--event-staged-split-activity-min-members`。Make／环境用 `GRHSIM_PARTITION_SPLIT_ACTIVITY=1` 与 `GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS`。零样本模型下跳过。
+- **统计** 同活动合并开启时，在 P-26 完成后汇总内部签名数分布和拆分候选，P-27 执行时另记判据为正的候选及实际拆分的单元与成员数。
+- **例子** 在下限为 4 时，成员数为 10、7、2 的三个签名组先折成 12、7 两组，再按依赖和判据决定是否落地。
+- **代码位置** `lib/transform/grhsim-partition/partition.cpp` · `partitionAgenda`、`splitActivity`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`。
+
 ## 分图结构统计
 
 `collectStats` 对定序后每个有超节点生产者的边界值累计其不同 Compute 消费节点数，得到边数 `e`。例如节点 A 产出 `v`，B 和 C 读取它，输出端口也接 `v`，则 `v` 贡献两条边。
@@ -605,6 +617,8 @@
 | `GRHSIM_TRACK_PROVENANCE` | 环境值为 `1` 时启用 FIRRTL 来源，未设则关。LogPerf 包装的 `LOGPERF_PROVENANCE` 默认传 1。完整流程收集分图各 pass 的来源覆盖，按注册名标记 pass，指导模型用 `grhsim-guide`，统计用 `grhsim-stats/partition`。复制克隆保留来源，实现见 `lib/core/wolvrix.cpp` 的 `detail::firrtlProvenanceEnabled`。 |
 | `-sample-signatures=PREFIX`、`GRHSIM_GUIDE_SAMPLE_PREFIX` | 默认空。驱动将绝对文件前缀传给 `grhsim-guide`。采样前缀应与当前化简图对应。 |
 | `-same-activity`、`GRHSIM_PARTITION_SAME_ACTIVITY` | 默认关，环境或 Make 取 `1` 时开启 P-26。另需采样前缀。 |
+| `-split-activity`、`GRHSIM_PARTITION_SPLIT_ACTIVITY` | 默认关，环境或 Make 取 `1` 时开启 P-27。另需采样前缀。 |
+| `-split-activity-min-members=N`、`GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS` | 默认 4，设置 P-27 的最小签名组成员数。 |
 
 ## 校验清单
 

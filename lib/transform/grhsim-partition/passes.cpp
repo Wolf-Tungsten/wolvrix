@@ -50,6 +50,8 @@ struct Options {
     bool unboundedSameSource = false;
     bool unboundedWrites = false;
     bool sameActivity = false;
+    bool splitActivity = false;
+    std::size_t splitActivityMinMembers = defaultSplitActivityMinMembers;
     std::size_t boundaryCost = 0;
     std::size_t wakeCost = defaultWakeCost;
     std::size_t fixedCost = 0;
@@ -216,6 +218,8 @@ public:
                     schedule.unboundedSameSource = options_.unboundedSameSource;
                     schedule.unboundedWrites = options_.unboundedWrites;
                     schedule.sameActivity = options_.sameActivity;
+                    schedule.splitActivity = options_.splitActivity;
+                    schedule.splitActivityMinMembers = options_.splitActivityMinMembers;
                     schedule.boundaryCost = options_.boundaryCost;
                     schedule.wakeCost = options_.wakeCost;
                     schedule.fixedCost = options_.fixedCost;
@@ -248,6 +252,29 @@ public:
                                     " capacity=" + std::to_string(activity->capacity) +
                                     " alternate_path=" + std::to_string(activity->alternatePath));
                     }
+                    const auto logSplitActivity = [&](std::string label, const SplitActivityMetrics& split) {
+                        info(graph, label + ": nodes=" + std::to_string(split.nodes) +
+                                    " positive=" + std::to_string(split.positive) +
+                                    " positive_members=" + std::to_string(split.positiveMembers) +
+                                    " rejected_cycles=" + std::to_string(split.rejectedCycles) +
+                                    " accepted=" + std::to_string(split.accepted) +
+                                    " accepted_members=" + std::to_string(split.acceptedMembers) +
+                                    " added_nodes=" + std::to_string(split.addedNodes) +
+                                    " companion_work_saved=" + std::to_string(split.companionWorkSaved) +
+                                    " extra_entries=" + std::to_string(split.extraEntries) +
+                                    " extra_transfers=" + std::to_string(split.extraTransfers));
+                        std::string histogram;
+                        for (const auto [signatures, nodes] : split.signatures) {
+                            if (!histogram.empty())
+                                histogram += ',';
+                            histogram += std::to_string(signatures) + ':' + std::to_string(nodes);
+                        }
+                        info(graph, label + " signatures: " + histogram);
+                    };
+                    if (metrics.splitActivityCensus)
+                        logSplitActivity("partition activity split after same activity", *metrics.splitActivityCensus);
+                    if (metrics.splitActivity)
+                        logSplitActivity("partition activity split", *metrics.splitActivity);
                     std::size_t comparisons = 0;
                     for (const auto& family : schedule.decodeFamilies)
                         comparisons += family.rows.size();
@@ -620,6 +647,10 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             options.sameActivity = true;
             continue;
         }
+        if (argument == "-split-activity" && options.step == Step::Partition && seen.insert(key).second) {
+            options.splitActivity = true;
+            continue;
+        }
         const auto value = separator == std::string_view::npos ? std::string_view{} : argument.substr(separator + 1);
         if (!value.empty() && seen.insert(key).second) {
             if (key == "-top") {
@@ -644,6 +675,9 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
                 continue;
             }
             if (key == "-capacity" && options.step == Step::Partition && parsePositive(value, options.capacity))
+                continue;
+            if (key == "-split-activity-min-members" && options.step == Step::Partition &&
+                parsePositive(value, options.splitActivityMinMembers))
                 continue;
             if (key == "-partition-mode" && options.step == Step::Partition) {
                 constexpr std::pair<std::string_view, PartitionMode> modes[] = {

@@ -307,6 +307,76 @@ void testSameActivityPartition()
             "Same-activity merging must respect exact signatures, direct edges and alternate paths");
 }
 
+void testSplitActivityPartition(bool cyclicGroups)
+{
+    core::Design design;
+    auto& graph = design.createGraph("top");
+    design.markAsTop("top");
+    const core::LogicalType bit{core::ValueType::Logic, 1, false, core::LogicDomain::TwoState, {}};
+    const auto input = graph.createValue(graph.internSymbol("in"), bit);
+    graph.bindInputPort("in", input);
+    auto previous = input;
+    for (int i = 0; i < 8; ++i) {
+        const auto operation = graph.createTemporaryOperation(grh::op::bitNot);
+        graph.addOperand(operation, cyclicGroups ? previous : input);
+        previous = graph.createTemporaryValue(bit);
+        graph.addResult(operation, previous);
+        graph.bindOutputPort("out" + std::to_string(i), previous);
+    }
+
+    const SampleFixture fixture;
+    fixture.writeRows(".signatures.bin", {255, 0, 0, 0, 0, 0, 0, 0, 0});
+    fixture.writeRows(".need.signatures.bin", {0, 255, 0, 255, 0, 255, 0, 255});
+    fixture.writeRows(".tru.signatures.bin", {-1, -1, -1, -1, -1, -1, -1, -1, -1});
+    fixture.writeSizes();
+    const auto model = guide::Model::load(graph, fixture.prefix());
+
+    const auto run = [&](bool enabled, const guide::Model& guideModel,
+                         std::size_t minimum = partition::defaultSplitActivityMinMembers) {
+        partition::Schedule schedule;
+        schedule.sameActivity = true;
+        schedule.splitActivity = enabled;
+        schedule.splitActivityMinMembers = minimum;
+        schedule.cones = partition::classifyCones(graph, 1, true);
+        partition::coarsenGraph(graph, schedule, 1);
+        partition::partitionGraph(graph, schedule, 1, nullptr, guideModel);
+        partition::orderGraph(graph, schedule, 1);
+        const auto errors = partition::verifySchedule(graph, schedule, 1);
+        require(errors.empty(), errors.empty() ? "" : errors.front());
+        return schedule;
+    };
+
+    const auto disabled = run(false, model);
+    const auto unsampled = run(true, guide::Model{});
+    require(disabled.nodes.size() == 1 && unsampled.nodes.size() == 1 &&
+                !disabled.partitionMetrics.splitActivity && !unsampled.partitionMetrics.splitActivity,
+            "Activity splitting requires both the option and samples");
+    const auto folded = run(true, model, 5);
+    require(folded.nodes.size() == 1 && folded.partitionMetrics.splitActivity->accepted == 0,
+            "The minimum size must fold undersized signature groups together");
+
+    const auto enabled = run(true, model);
+    const auto& metrics = enabled.partitionMetrics.splitActivity.value();
+    require(metrics.positive == 1 && metrics.positiveMembers == 8, "Expected one profitable split");
+    if (cyclicGroups) {
+        require(metrics.rejectedCycles == 1 && metrics.accepted == 0 && enabled.nodes.size() == 1,
+                "Alternating signatures along a dependency chain produce a cyclic split");
+    } else {
+        require(metrics.accepted == 1 && enabled.nodes.size() == 2, "Expected two signature groups");
+        for (const auto& node : enabled.nodes) {
+            require(node.members.size() == 4, "Expected four members in each split unit");
+            const auto signature = model.need(node.members.front()).words;
+            require(std::ranges::all_of(node.members, [&](core::OperationId operation) {
+                return std::ranges::equal(model.need(operation).words, signature);
+            }), "Expected identical signatures within each split unit");
+        }
+        fixture.writeRows(".need.signatures.bin", {127, 255, 127, 255, 127, 255, 127, 255});
+        const auto overlapping = run(true, guide::Model::load(graph, fixture.prefix()));
+        require(overlapping.nodes.size() == 1 && overlapping.partitionMetrics.splitActivity->positive == 0,
+                "Extra unit entries must outweigh the small saving for overlapping signatures");
+    }
+}
+
 } // namespace
 
 int main()
@@ -318,6 +388,8 @@ int main()
         testGuidePass();
         testSampledGuidePass();
         testSameActivityPartition();
+        testSplitActivityPartition(false);
+        testSplitActivityPartition(true);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

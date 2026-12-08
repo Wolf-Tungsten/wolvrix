@@ -20,6 +20,7 @@ inline constexpr std::size_t defaultCapacity = 64;
 inline constexpr std::size_t defaultBoundaryCost = 4;
 inline constexpr std::size_t defaultWakeCost = 1;
 inline constexpr std::size_t defaultFixedCost = 0;
+inline constexpr std::size_t defaultSplitActivityMinMembers = 4;
 inline constexpr std::size_t costPartitionBoundaryCost = 8;
 inline constexpr std::size_t costPartitionFixedCost = 40;
 inline constexpr double defaultDuplicateEpsilon = 0.0;
@@ -85,6 +86,20 @@ struct SameActivityMetrics {
     std::size_t alternatePath = 0;
 };
 
+struct SplitActivityMetrics {
+    std::map<std::size_t, std::size_t> signatures;
+    std::size_t nodes = 0;
+    std::size_t positive = 0;
+    std::size_t positiveMembers = 0;
+    std::size_t rejectedCycles = 0;
+    std::size_t accepted = 0;
+    std::size_t acceptedMembers = 0;
+    std::size_t addedNodes = 0;
+    long double companionWorkSaved = 0;
+    long double extraEntries = 0;
+    long double extraTransfers = 0;
+};
+
 struct PartitionMetrics {
     std::size_t sourceMerges = 0;
     std::size_t privateMerges = 0;
@@ -93,6 +108,8 @@ struct PartitionMetrics {
     std::size_t dependencyOperands = 0;
     std::size_t sourceBytes = 0;
     std::optional<SameActivityMetrics> sameActivity;
+    std::optional<SplitActivityMetrics> splitActivityCensus;
+    std::optional<SplitActivityMetrics> splitActivity;
 };
 
 struct DuplicateOptions {
@@ -131,6 +148,8 @@ struct Schedule {
     PartitionMode partitionMode = PartitionMode::Legacy;
     bool unboundedSameSource = false;
     bool sameActivity = false;
+    bool splitActivity = false;
+    std::size_t splitActivityMinMembers = defaultSplitActivityMinMembers;
     double epsilon = 0.0;
     std::size_t boundaryCost = defaultBoundaryCost;
     std::size_t wakeCost = defaultWakeCost;

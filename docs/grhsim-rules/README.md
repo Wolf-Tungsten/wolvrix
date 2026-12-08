@@ -3,9 +3,9 @@
 | 规则表 | 范围 | 条数 | 含待迁移内容 |
 | --- | --- | ---: | ---: |
 | [化简表](simplify-rules.md) | 导入、规范化、全图和节点内的等价改写 | 25 | 3 |
-| [分图表](partition-rules.md) | 定锥、合并、复制、定序及发射前的结构规划 | 26 | 0 |
+| [分图表](partition-rules.md) | 定锥、合并、拆分、复制、定序及发射前的结构规划 | 27 | 0 |
 | [发射表](emit-rules.md) | 将计划映射为 C++ 模型、清单和辅助文件 | 25 | 0 |
-| 跨表去重合计 | | 76 | 3 |
+| 跨表去重合计 | | 77 | 3 |
 
 [调度模型](scheduling-model.md) 定义求值相序、活动位、就地写与 NBA 的正确性条款。[编号对应表](rule-id-map.md) 提供历次报告和提交中旧编号的去向。各表末尾单列校验。
 
@@ -40,6 +40,7 @@
 | `AdjacentCost` | `grhsim-partition-merge` | P-05，`adjacentCostMerge` | 按组合拓扑序试相邻项，保留合并前项 | 单趟扫描结束 | `legacy`、`adjacent`、`graph` |
 | `GraphCost` | `grhsim-partition-merge` | P-05，`graphCostMerge` | 试数据邻居及共用值的连续读者，按当前代表和秩限额查环 | 候选耗尽 | 仅 `graph` |
 | `CompactPartition` | `grhsim-partition-merge` | P-05 | 按组合拓扑序压实，按原编号附加效果节点 | 扫尽节点 | 各种分图模式 |
+| `SplitActivity` | `grhsim-partition-merge` | P-27，`splitActivity` | 按节点顺序对采样 `need` 精确分组，应用合法且判据为正的候选 | 扫尽本步入口节点 | 默认关，使用真实采样签名 |
 | `DuplicateProducers` | `grhsim-partition-duplicate` | P-06，`duplicateProducer` | 先按收益／成本和编号排序，再按当前归属重算 | 扫完正分候选，每个节点至多参与一次接受变更 | 预算按运算个数计，零预算可只输出统计 |
 | `PrepareStateAccess` | `grhsim-partition-order` | P-07 | 按图序登记状态与端口，按 `writerOrder` 找交错门 | 扫尽状态和操作 | — |
 | `PeelInterleavedWriters` | `grhsim-partition-order` | P-07 | 按状态序及写口序收集交错门状态的全部写口 | 一次整批剥离 | — |
@@ -71,6 +72,7 @@
 | `-top` | 省略时按各 pass 的选图顺序推导 | 选图 | `grhsim-simplify-*`、`grhsim-guide`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
 | `-sample-signatures` | 空，GRHSIM 驱动读取 `GRHSIM_GUIDE_SAMPLE_PREFIX` | 加载分图指导模型的旁表 | `grhsim-guide` |
 | `-same-activity` | 关，GRHSIM 驱动读取 `GRHSIM_PARTITION_SAME_ACTIVITY` | 启用采样指导日程第 1 步，P-26 | `grhsim-partition-merge` |
+| `-split-activity`、`-split-activity-min-members` | 关、4，GRHSIM 驱动读取 `GRHSIM_PARTITION_SPLIT_ACTIVITY` 与 `GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS` | 启用采样指导日程第 5 步并设置拆分分组下限，P-27 | `grhsim-partition-merge` |
 | `-threads` | 直接 pass 默认 1，GRHSIM 驱动默认 4 | 工作线程数 | `grhsim-simplify-*`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
 | `-require-dead-operation` | 关，GRHSIM 驱动显式开 | 只在存在死运算时运行删死，S-11 | `grhsim-simplify-fold` |
 | `-coalesce`、`-self-hold`、`-identity`、`-invariant`、`-unread`、`-duplicate`、`-groups` | 均开 | 写口、声明及写组，S-18～S-22 | `grhsim-simplify-state` |

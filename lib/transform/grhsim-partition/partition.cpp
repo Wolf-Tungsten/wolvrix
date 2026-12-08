@@ -451,6 +451,7 @@ enum class PartitionStep {
     AdjacentCost,
     GraphCost,
     CompactPartition,
+    SplitActivity,
 };
 
 constexpr std::string_view decodeFamilyAction = "decodeFamilyMerge";
@@ -459,6 +460,7 @@ constexpr std::string_view sameActivityAction = "sameActivityMerge";
 constexpr std::string_view privateProducerAction = "privateProducerMerge";
 constexpr std::string_view adjacentCostAction = "adjacentCostMerge";
 constexpr std::string_view graphCostAction = "graphCostMerge";
+constexpr std::string_view splitActivityAction = "splitActivity";
 constexpr std::string_view writeGroupAction = "writeGroup";
 constexpr std::string_view callSingletonAction = "callSingleton";
 constexpr std::string_view initialActions[] = {decodeFamilyAction, sameSourceAction};
@@ -467,6 +469,7 @@ constexpr std::string_view sameActivityActions[] = {sameActivityAction};
 constexpr std::string_view privateActions[] = {privateProducerAction};
 constexpr std::string_view adjacentActions[] = {adjacentCostAction};
 constexpr std::string_view graphActions[] = {graphCostAction};
+constexpr std::string_view splitActivityActions[] = {splitActivityAction};
 
 constexpr AgendaStep<PartitionStep> partitionAgenda[] = {
     {PartitionStep::InitialCombinational, initialActions, CandidateSelection::All, AgendaStop::AfterScan},
@@ -477,7 +480,253 @@ constexpr AgendaStep<PartitionStep> partitionAgenda[] = {
     {PartitionStep::AdjacentCost, adjacentActions, CandidateSelection::All, AgendaStop::AfterScan},
     {PartitionStep::GraphCost, graphActions, CandidateSelection::All, AgendaStop::AfterScan},
     {PartitionStep::CompactPartition, {}, CandidateSelection::All, AgendaStop::AfterScan},
+    {PartitionStep::SplitActivity, splitActivityActions, CandidateSelection::All, AgendaStop::AfterScan},
 };
+
+uint64_t lastSampleWord(guide::BitView bits)
+{
+    const auto tail = bits.samples % 64;
+    const auto mask = tail ? (UINT64_C(1) << tail) - 1 : UINT64_MAX;
+    return bits.words.back() & mask;
+}
+
+struct NeedHash {
+    std::size_t operator()(guide::BitView bits) const
+    {
+        uint64_t hash = 0;
+        for (const auto word : bits.words.first(bits.words.size() - 1))
+            hash = hashSource(hash ^ word);
+        return hashSource(hash ^ lastSampleWord(bits));
+    }
+};
+
+struct NeedEqual {
+    bool operator()(guide::BitView left, guide::BitView right) const
+    {
+        return lastSampleWord(left) == lastSampleWord(right) &&
+               std::ranges::equal(left.words.first(left.words.size() - 1),
+                                  right.words.first(right.words.size() - 1));
+    }
+};
+
+struct ActivityTransfer {
+    ValueId value;
+    uint32_t producer;
+    uint32_t consumer;
+};
+
+struct ActivitySplitCandidate {
+    NodeId node;
+    std::vector<uint32_t> memberGroups;
+    uint32_t groups = 0;
+    std::vector<ActivityTransfer> transfers;
+    long double companionWorkSaved = 0;
+    long double extraEntries = 0;
+    long double extraTransfers = 0;
+};
+
+std::vector<uint32_t> orderSplitGroups(const ActivitySplitCandidate& candidate)
+{
+    std::vector<std::vector<uint32_t>> successors(candidate.groups);
+    std::vector<std::size_t> indegree(candidate.groups);
+    for (const auto& transfer : candidate.transfers) {
+        if (transfer.producer == noUnit)
+            continue;
+        successors[transfer.producer].push_back(transfer.consumer);
+        ++indegree[transfer.consumer];
+    }
+    std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<>> ready;
+    for (uint32_t group = 0; group < candidate.groups; ++group)
+        if (!indegree[group])
+            ready.push(group);
+    std::vector<uint32_t> order;
+    order.reserve(candidate.groups);
+    while (!ready.empty()) {
+        const auto group = ready.top();
+        ready.pop();
+        order.push_back(group);
+        for (const auto next : successors[group])
+            if (!--indegree[next])
+                ready.push(next);
+    }
+    return order;
+}
+
+SplitActivityMetrics splitActivity(const Graph& graph, Schedule& schedule, const ActionContext& context,
+                                    const AgendaStep<PartitionStep>& step, std::span<const uint32_t> positions,
+                                    std::span<const Unit> rows, bool apply)
+{
+    constexpr long double entryCost = 40;
+    constexpr long double transferCost = 8;
+    // No guard is introduced, so the w_guard=1 term is zero.
+    const auto& model = context.model;
+    const auto samples = model.sampleCount();
+    const auto words = samples / 64 + (samples % 64 != 0);
+    SplitActivityMetrics metrics;
+    std::vector<uint32_t> groupOfUnit(rows.size(), noUnit);
+    std::vector<Node> refined;
+    if (apply)
+        refined.reserve(schedule.nodes.size());
+    std::vector<uint32_t> groupOrder;
+
+    const auto considerNode = [&](NodeId index) -> std::optional<ActivitySplitCandidate> {
+        const auto& node = schedule.nodes[index];
+        if (node.members.empty())
+            return std::nullopt;
+        ++metrics.nodes;
+        if (node.members.size() == 1) {
+            ++metrics.signatures[1];
+            return std::nullopt;
+        }
+
+        struct NeedClass {
+            guide::BitView need;
+            std::size_t members = 0;
+            long double size = 0;
+        };
+        std::vector<NeedClass> classes;
+        std::unordered_map<guide::BitView, uint32_t, NeedHash, NeedEqual> byNeed;
+        ActivitySplitCandidate candidate{.node = index};
+        candidate.memberGroups.reserve(node.members.size());
+        for (const auto member : node.members) {
+            const auto need = model.need(member);
+            const auto [entry, inserted] = byNeed.try_emplace(need, classes.size());
+            if (inserted)
+                classes.push_back({need});
+            auto& group = classes[entry->second];
+            ++group.members;
+            group.size += model.size(member);
+            candidate.memberGroups.push_back(entry->second);
+        }
+        ++metrics.signatures[classes.size()];
+        const auto component = rows[positions[node.members.front().index]].component;
+        if (classes.size() < 2 || node.kind != NodeKind::Combinational || node.decodeFamily || !node.gate.empty() ||
+            !std::ranges::all_of(node.members, [&](const OperationId member) {
+                const auto effect = operationEffect(graph, member);
+                return (effect == OpEffect::Pure || effect == OpEffect::ReadState) &&
+                       rows[positions[member.index]].component == component;
+            }))
+            return std::nullopt;
+
+        // Class IDs follow first appearance in the parent. Collapse small
+        // classes into the first largest class; preserve member order.
+        const auto largest = static_cast<std::size_t>(std::ranges::max_element(classes, {}, &NeedClass::members) -
+                                                     classes.begin());
+        std::vector<uint32_t> childForClass(classes.size(), noUnit);
+        for (std::size_t group = 0; group < classes.size(); ++group)
+            if (group == largest || classes[group].members >= schedule.splitActivityMinMembers)
+                childForClass[group] = candidate.groups++;
+        if (candidate.groups < 2)
+            return std::nullopt;
+        for (auto& child : childForClass)
+            if (child == noUnit)
+                child = childForClass[largest];
+
+        std::vector<uint64_t> parentWake(words);
+        std::vector<uint64_t> childWake(candidate.groups * words);
+        std::vector<long double> childSize(candidate.groups);
+        for (std::size_t group = 0; group < classes.size(); ++group) {
+            const auto child = childForClass[group];
+            childSize[child] += classes[group].size;
+            for (std::size_t word = 0; word < words; ++word) {
+                const auto bits = classes[group].need.words[word];
+                parentWake[word] |= bits;
+                childWake[child * words + word] |= bits;
+            }
+        }
+        const auto parentEntries = guide::count({parentWake, samples});
+        candidate.extraEntries = -static_cast<long double>(parentEntries);
+        for (uint32_t child = 0; child < candidate.groups; ++child) {
+            const auto wake = std::span<const uint64_t>(childWake).subspan(child * words, words);
+            const auto childEntries = guide::count({wake, samples});
+            // Every member's need is a subset of both wake sets and cancels
+            // when subtracting the two weighted companion counts.
+            candidate.companionWorkSaved += childSize[child] * (parentEntries - childEntries);
+            candidate.extraEntries += childEntries;
+        }
+        for (std::size_t i = 0; i < node.members.size(); ++i) {
+            auto& child = candidate.memberGroups[i];
+            child = childForClass[child];
+            groupOfUnit[positions[node.members[i].index]] = child;
+        }
+        for (std::size_t i = 0; i < node.members.size(); ++i) {
+            const auto child = candidate.memberGroups[i];
+            for (const auto value : graph.opOperands(node.members[i])) {
+                const auto producer = positions[graph.valueDef(value).index];
+                if (producer != noUnit && groupOfUnit[producer] != child)
+                    candidate.transfers.push_back({value, groupOfUnit[producer], child});
+            }
+        }
+        for (const auto member : node.members)
+            groupOfUnit[positions[member.index]] = noUnit;
+        const auto transferKey = [](const ActivityTransfer& transfer) {
+            return std::pair{transfer.value.index, transfer.consumer};
+        };
+        std::ranges::sort(candidate.transfers, {}, transferKey);
+        const auto repeated = std::ranges::unique(candidate.transfers, {}, transferKey);
+        candidate.transfers.erase(repeated.begin(), repeated.end());
+        ValueId previousExternal;
+        for (const auto& transfer : candidate.transfers) {
+            // An outside Compute producer already sent the value to the old
+            // parent, so only its second and subsequent children are new.
+            if (transfer.producer == noUnit && previousExternal != transfer.value) {
+                previousExternal = transfer.value;
+                continue;
+            }
+            candidate.extraTransfers += guide::count(model.chg(transfer.value));
+        }
+        return candidate;
+    };
+
+    const Action split{
+        splitActivityAction,
+        [&](const ActionContext&, const ActivitySplitCandidate& candidate) {
+            ++metrics.positive;
+            metrics.positiveMembers += candidate.memberGroups.size();
+            // A split can only add a cycle entirely inside the old owner:
+            // a path through other owners already crossed the old boundary.
+            groupOrder = orderSplitGroups(candidate);
+            if (groupOrder.size() != candidate.groups) {
+                ++metrics.rejectedCycles;
+                return false;
+            }
+            return true;
+        },
+        [&](const ActionContext&, const ActivitySplitCandidate& candidate) {
+            return candidate.companionWorkSaved - entryCost * candidate.extraEntries -
+                   transferCost * candidate.extraTransfers;
+        },
+        [&](const ActivitySplitCandidate& candidate) {
+            ++metrics.accepted;
+            metrics.acceptedMembers += candidate.memberGroups.size();
+            metrics.addedNodes += candidate.groups - 1;
+            metrics.companionWorkSaved += candidate.companionWorkSaved;
+            metrics.extraEntries += candidate.extraEntries;
+            metrics.extraTransfers += candidate.extraTransfers;
+            if (apply) {
+                const auto& members = schedule.nodes[candidate.node].members;
+                std::vector<Node> children(candidate.groups);
+                for (std::size_t i = 0; i < members.size(); ++i)
+                    children[candidate.memberGroups[i]].members.push_back(members[i]);
+                for (const auto group : groupOrder)
+                    refined.push_back(std::move(children[group]));
+            }
+        },
+    };
+    // All retained groups are single classes except the largest. Its folded
+    // classes remain below the threshold, so a second scan has no new split.
+    runCandidates<ActivitySplitCandidate>(step, context, split, [&](auto consider) {
+        for (NodeId node = 0; node < schedule.nodes.size(); ++node) {
+            const auto candidate = considerNode(node);
+            const bool accepted = candidate && consider(*candidate);
+            if (apply && !accepted)
+                refined.push_back(std::move(schedule.nodes[node]));
+        }
+    });
+    if (apply)
+        schedule.nodes = std::move(refined);
+    return metrics;
+}
 
 } // namespace
 
@@ -1133,12 +1382,23 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         switch (step.work) {
         case PartitionStep::InitialCombinational: initialCombinational(step); break;
         case PartitionStep::InitialEffects: initialEffects(step); break;
-        case PartitionStep::SameActivity: sameActivity(step); break;
+        case PartitionStep::SameActivity:
+            sameActivity(step);
+            if (schedule.splitActivity && metrics.sameActivity) {
+                const Step census{PartitionStep::SplitActivity, splitActivityActions,
+                                  CandidateSelection::All, AgendaStop::AfterScan};
+                metrics.splitActivityCensus = splitActivity(graph, schedule, context, census, positions, rows, false);
+            }
+            break;
         case PartitionStep::PrivateProducers: privateProducers(step); break;
         case PartitionStep::RebuildCombinational: rebuildCombinational(); break;
         case PartitionStep::AdjacentCost: adjacentCost(step); break;
         case PartitionStep::GraphCost: graphCost(step); break;
         case PartitionStep::CompactPartition: compactPartition(); break;
+        case PartitionStep::SplitActivity:
+            if (schedule.splitActivity && model.sampleCount())
+                metrics.splitActivity = splitActivity(graph, schedule, context, step, positions, rows, true);
+            break;
         }
     });
 }

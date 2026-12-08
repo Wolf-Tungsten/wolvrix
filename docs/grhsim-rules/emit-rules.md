@@ -508,7 +508,8 @@
   | 包装和嵌套 | 批和锥体包装取首条有主来源或内部标记的语句，优先取其主来源，否则取其首个内部标记的来源。包装的操作来源标为合成。一般保留内部 `valueSites`，`straight` 嵌入正文时按嵌入位置平移行偏移。 |
   | writer 查来源集 | 依次查供值、原操作、代表节点，均缺则取空集。仅供值或原操作分支会合入附加操作来源，有附加操作时累计截断数，并按文件、行、实例、模块、Scala 位置排序、去重。找不到来源所属图报 `Missing C++ provenance source graph`。输出合成标志为传入标志与来源集标志的逻辑或，空来源指针记合成。 |
   | writer 标虚拟行与用途 | `entryOrigin` 标注函数签名和两侧花括号，语句来源标注正文每个非空行，内部 `sites` 从其行偏移起切换来源。空行只增加物理行号。正文同时含 `case `、`: compute_node_` 且以 `); break;` 结尾，直接标 `dispatch`。其余按活动特例及更新、调用、边界、输入与特定分派、持久装载、写口守卫／写入／数组、其他调用与数组、读取、边界、调度、普通运算及其他的顺序分类。纯空格或制表行归 `other`，非空且非合成的来源提供原操作标记。 |
-  | 编号与旁表 | 虚拟行从 1 起，每函数预留 3 个加上各语句的 `1 + 换行数`。分派旁表从所有函数预留范围之后的首号开始，该起号加 Compute 槽数须至多 `INT32_MAX`，ID 转换须至多 `UINT32_MAX`。同组按来源集、用途和合成位去重，Call/Dispatch 额外区分节点。每次标注写 `#line ID "grhsim_provenance.fir"`，`.sites.bin` 同时记录虚拟行、指令下一行的物理行、节点 ID 加 1（无节点用 0），共 3 个小端 32 位整数、12 字节。`.functions.tsv` 记录函数名、签名的物理行和虚拟行，`.lines.tsv` 记每个 ID 的首个物理行。`provenance-dispatch.tsv` 逐槽记录 `compute_word_<slot/64>`、节点 ID、虚拟行，对应的 `.lines.tsv` 行以物理行 0 表示合成分派。 |
+  | 编号与旁表 | 虚拟行从 1 起，每函数预留 3 个加上各语句的 `1 + 换行数`。分派旁表从所有函数预留范围之后的首号开始，该起号加 Compute 槽数须至多 `INT32_MAX`，ID 转换须至多 `UINT32_MAX`。每处标注分配一个虚拟 ID 并写 `#line ID "grhsim_provenance.fir"`。`.sites.bin` 同时记录虚拟行、指令下一行的物理行、节点 ID 加 1（无节点用 0），共 3 个小端 32 位整数、12 字节。`.functions.tsv` 记录函数名、签名的物理行和虚拟行，`.lines.tsv` 记每个 ID 对应的物理行。`provenance-dispatch.tsv` 逐槽记录 `compute_word_<slot/64>`、节点 ID、虚拟行，对应的 `.lines.tsv` 行以物理行 0 表示合成分派。 |
+  | 运算旁表 | 每个函数 TU 的 `.operations.tsv` 用虚拟行 ID 对应主运算、贡献运算或供值的生产者。每条运算记录图编号及代数、运算编号及代数、运算类型、`size(o)` 采用的位宽和该运算自己的 FIRRTL 来源集编号。 |
   | 来源字典 | 各 TU 按首次出现记录局部字典，再按 TU 顺序合并为从 1 起的全局编号。来源集记录截断数和有序来源 ID，字段转义反斜杠、制表、换行及回车。`provenance.tsv` 的格式标记为 `grhsim-emit-compact-v1`；`provenance/` 内含 `sources.tsv`、`sets.tsv`、`units.tsv` 和分组位置记录。 |
 
 - **参数** pass 与 GRHSIM Python 驱动都读取 `GRHSIM_TRACK_PROVENANCE`，未设置时关，精确值 `1` 开。GRHSIM 通用 Make 目标继承环境，LogPerf 包装的 `LOGPERF_PROVENANCE` 默认 1。分派选项见 E-08。

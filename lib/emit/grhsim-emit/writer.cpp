@@ -5,6 +5,7 @@
 #include "core/detail/firrtl_provenance.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim-guide/size.hpp"
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include <algorithm>
@@ -201,29 +202,25 @@ private:
     std::vector<const Key*> entries_;
 };
 
-struct LineKey {
+struct LineEntry {
     ProvenanceId set;
-    ProvenanceId dispatchNode;
     CppPurpose purpose;
     bool synthetic;
-    bool operator==(const LineKey&) const = default;
-};
-
-struct LineHash {
-    std::size_t operator()(const LineKey& line) const
-    {
-        std::size_t hash = line.set;
-        hashField(hash, line.dispatchNode);
-        hashField(hash, line.purpose);
-        hashField(hash, line.synthetic);
-        return hash;
-    }
-};
-
-struct LineEntry {
-    LineKey key;
     ProvenanceId cppLine;
     ProvenanceId node; // Node + 1, or zero when absent.
+};
+
+struct OperationEntry {
+    core::OperationId operation;
+    core::OperationKind kind;
+    std::size_t width;
+    ProvenanceId set;
+};
+
+struct OperationSite {
+    ProvenanceId line;
+    std::size_t operation;
+    std::string_view role;
 };
 
 struct UnitProvenance {
@@ -231,6 +228,8 @@ struct UnitProvenance {
     Dictionary<FirrtlSource, SourceHash> sources;
     Dictionary<SourceSet, SetHash> sets;
     std::vector<LineEntry> lines;
+    std::vector<OperationEntry> operations;
+    std::vector<OperationSite> operationSites;
 };
 
 ProvenanceId nodeId(partition::NodeId node)
@@ -256,6 +255,15 @@ public:
         const auto id = lineId(purpose, attribution, node, physicalLine);
         out << "#line " << id << " \"" << provenanceFile << "\"\n";
         writeSite(*sites, id, physicalLine, node);
+        if (origin) {
+            if (origin->operation) recordOperation(id, origin->operation, "primary");
+            for (const auto operation : origin->additionalOperations)
+                recordOperation(id, operation, "contributor");
+            if (origin->servedValue) {
+                const auto producer = owningGraph(origin->servedValue.graph).valueDef(origin->servedValue);
+                if (producer) recordOperation(id, producer, "value_producer");
+            }
+        }
         return id;
     }
 
@@ -290,12 +298,23 @@ private:
     ProvenanceId lineId(CppPurpose purpose, Attribution attribution, ProvenanceId node,
                         ProvenanceId cppLine)
     {
-        const auto keyNode = purpose == CppPurpose::Dispatch || purpose == CppPurpose::Call ? node : 0;
-        const LineKey key{attribution.set, keyNode, purpose, attribution.synthetic};
+        // A virtual ID names a generated site. Different sites can share sources
+        // while representing different operations or different branch purposes.
         const auto id = provenanceId(unit_.firstLine + unit_.lines.size());
-        const auto [entry, inserted] = lines_.try_emplace(key, id);
-        if (inserted) unit_.lines.push_back({key, cppLine, node});
-        return entry->second;
+        unit_.lines.push_back({attribution.set, purpose, attribution.synthetic, cppLine, node});
+        return id;
+    }
+
+    void recordOperation(ProvenanceId line, core::OperationId operation, std::string_view role)
+    {
+        const auto [entry, inserted] = operationIds_.try_emplace(operation, unit_.operations.size());
+        if (inserted) {
+            const auto& graph = owningGraph(operation.graph);
+            const auto attribution = intern(core::detail::firrtlProvenance(graph, operation), false);
+            unit_.operations.push_back({operation, graph.opKind(operation),
+                                        guide::emissionSizeWidth(graph, operation), attribution.set});
+        }
+        unit_.operationSites.push_back({line, entry->second, role});
     }
 
     const core::Graph& owningGraph(core::GraphId id) const
@@ -349,7 +368,7 @@ private:
     std::span<const FirrtlProvenance> nodes_;
     UnitProvenance& unit_;
     std::unordered_map<std::uint32_t, const core::Graph*> graphs_;
-    std::unordered_map<LineKey, ProvenanceId, LineHash> lines_;
+    std::unordered_map<core::OperationId, std::size_t, core::OperationIdHash> operationIds_;
     std::unordered_map<const CppOrigin*, Attribution> cache_;
 };
 void writeSignature(std::ostream& out, const ModelFunction& function, std::string_view prefix = {},
@@ -746,7 +765,8 @@ void writeDictionaries(const std::filesystem::path& directory, std::span<UnitPro
             setIds.push_back(sets.intern(std::move(global)));
         }
         unit.sets = {};
-        for (auto& line : unit.lines) line.key.set = setIds[line.key.set];
+        for (auto& line : unit.lines) line.set = setIds[line.set];
+        for (auto& operation : unit.operations) operation.set = setIds[operation.set];
     }
     writeProvenanceFile(directory, "sources.tsv", [&](auto& out) {
         out << "source\tmodule\tinstance\tfir_file\tfir_line\tscala\n";
@@ -890,12 +910,25 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
                 out << "line\tset\tpurpose\tsynthetic\tnode\tcpp_line\n";
                 auto id = unit.firstLine;
                 for (const auto& line : unit.lines) {
-                    out << id++ << '\t' << line.key.set << '\t' << purposeName(line.key.purpose)
-                        << '\t' << line.key.synthetic << '\t';
+                    out << id++ << '\t' << line.set << '\t' << purposeName(line.purpose)
+                        << '\t' << line.synthetic << '\t';
                     if (line.node) out << line.node - 1;
                     out << '\t' << line.cppLine << '\n';
                 }
             });
+            if (i < functionBatches) {
+                writeProvenanceFile(directory, std::to_string(i) + ".operations.tsv", [&](auto& out) {
+                    out << "line\trole\toperation\tkind\twidth\tset\n";
+                    for (const auto& site : unit.operationSites) {
+                        const auto& entry = unit.operations[site.operation];
+                        const auto operation = entry.operation;
+                        out << site.line << '\t' << site.role << '\t'
+                            << operation.graph.index << ':' << operation.graph.generation << ':'
+                            << operation.index << ':' << operation.generation << '\t'
+                            << core::toString(entry.kind) << '\t' << entry.width << '\t' << entry.set << '\n';
+                    }
+                });
+            }
         });
         writeProvenanceFile(directory, "units.tsv", [&](auto& out) {
             out << "unit\tcpp_file\n";

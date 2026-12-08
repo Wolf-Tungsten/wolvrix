@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <set>
 #include <string>
 
 #include "slang/analysis/AnalysisManager.h"
@@ -13,6 +14,7 @@
 namespace {
 
 using wolvrix::lib::core::OperationKind;
+namespace op = wolvrix::lib::dialect::grh::op;
 
 int fail(const std::string& message) {
     std::cerr << "[ingest-expression-width] " << message << '\n';
@@ -24,12 +26,13 @@ struct CompilationBundle {
     std::unique_ptr<slang::ast::Compilation> compilation;
 };
 
-std::unique_ptr<CompilationBundle> compileInput(const std::filesystem::path& sourcePath) {
+std::unique_ptr<CompilationBundle> compileInput(const std::filesystem::path& sourcePath,
+                                                std::string_view top = "expression_width") {
     auto bundle = std::make_unique<CompilationBundle>();
     auto& driver = bundle->driver;
     driver.addStandardArgs();
     driver.languageVersion = slang::LanguageVersion::v1800_2023;
-    driver.options.topModules.emplace_back("expression_width");
+    driver.options.topModules.emplace_back(top);
     const std::string path = sourcePath.string();
     const char* argv[] = {"ingest-expression-width", path.c_str()};
     if (!driver.parseCommandLine(2, argv) || !driver.processOptions() ||
@@ -140,8 +143,77 @@ int testExpressionWidths(const std::filesystem::path& sourcePath) {
     return 0;
 }
 
+int testMultiplyWidths(const std::filesystem::path& sourcePath) {
+    constexpr std::string_view top = "stmt_lowerer_mul_widths";
+    auto bundle = compileInput(sourcePath, top);
+    if (!bundle) {
+        return fail("Failed to compile multiplication fixture");
+    }
+    wolvrix::lib::ingest::ConvertDriver driver;
+    const auto design = driver.convert(bundle->compilation->getRoot());
+    const auto* graph = design.findGraph(top);
+    if (!graph || driver.diagnostics().hasError()) {
+        return fail("Failed to ingest multiplication fixture");
+    }
+    std::multiset<int32_t> widths;
+    for (const auto id : graph->operations()) {
+        if (graph->opKind(id) != op::mul) {
+            continue;
+        }
+        const auto width = graph->valueWidth(graph->opResults(id)[0]);
+        widths.insert(width);
+        for (const auto operand : graph->opOperands(id)) {
+            if (graph->valueWidth(operand) != width) {
+                return fail("Multiply operands must use the elaborated product width");
+            }
+        }
+    }
+    if (widths != std::multiset<int32_t>{53, 106, 128}) {
+        return fail("Multiplication must respect the 53-/106-bit concat and 128-bit assignment widths");
+    }
+    return 0;
+}
+
+int testBooleanOperandWidths(const std::filesystem::path& sourcePath) {
+    constexpr std::string_view top = "stmt_lowerer_boolean_operand_widths";
+    auto bundle = compileInput(sourcePath, top);
+    if (!bundle) {
+        return fail("Failed to compile comparison fixture");
+    }
+    wolvrix::lib::ingest::ConvertDriver driver;
+    const auto design = driver.convert(bundle->compilation->getRoot());
+    const auto* graph = design.findGraph(top);
+    if (!graph || driver.diagnostics().hasError()) {
+        return fail("Failed to ingest comparison fixture");
+    }
+    const std::set kinds{op::eq, op::ne, op::caseEq, op::caseNe, op::wildcardEq, op::wildcardNe,
+                         op::lt, op::le, op::gt, op::ge, op::logicAnd, op::logicOr};
+    std::set<OperationKind> seen;
+    for (const auto id : graph->operations()) {
+        const auto kind = graph->opKind(id);
+        if (!kinds.contains(kind)) {
+            continue;
+        }
+        const auto operands = graph->opOperands(id);
+        if (operands.size() != 2 || graph->valueWidth(operands[0]) != 64 ||
+            graph->valueWidth(operands[1]) != 64 ||
+            graph->valueWidth(graph->opResults(id)[0]) != 1) {
+            return fail("Boolean result width leaked into a 64-bit predicate operand");
+        }
+        seen.insert(kind);
+    }
+    if (seen != kinds) {
+        return fail("Missing comparison/logical width cases");
+    }
+    return 0;
+}
+
 } // namespace
 
 int main() {
-    return testExpressionWidths(WOLVRIX_INGEST_EXPRESSION_WIDTH_DATA_PATH);
+    const std::filesystem::path sourcePath = WOLVRIX_INGEST_EXPRESSION_WIDTH_DATA_PATH;
+    int status = testExpressionWidths(sourcePath);
+    status |= testMultiplyWidths(sourcePath);
+    status |= testBooleanOperandWidths(sourcePath);
+    return status;
 }

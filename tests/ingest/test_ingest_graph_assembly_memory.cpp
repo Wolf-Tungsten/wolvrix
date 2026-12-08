@@ -2,6 +2,7 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 
+#include <array>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -16,6 +17,8 @@
 #include "slang/driver/Driver.h"
 
 namespace {
+
+namespace op = wolvrix::lib::dialect::grh::op;
 
 int fail(const std::string& message) {
     std::cerr << "[ingest-graph-assembly-memory] " << message << '\n';
@@ -419,6 +422,84 @@ int testGraphAssemblyPackedAggregateInstanceSink(const std::filesystem::path& so
     return 0;
 }
 
+int testPackedAndUnpackedRows(const std::filesystem::path& sourcePath) {
+    constexpr std::string_view top = "graph_assembly_packed_and_unpacked_rows";
+    auto bundle = compileInput(sourcePath, top);
+    if (!bundle || !bundle->compilation) {
+        return fail("Failed to compile packed/unpacked row fixture");
+    }
+    wolvrix::lib::ingest::ConvertDriver driver;
+    wolvrix::lib::core::Design design;
+    try {
+        design = driver.convert(bundle->compilation->getRoot());
+    } catch (const wolvrix::lib::ingest::ConvertAbort&) {
+        for (const auto& message : driver.diagnostics().messages()) {
+            std::cerr << message.message << '\n';
+        }
+        return fail("Failed to ingest packed/unpacked row fixture");
+    }
+    const auto* graph = design.findGraph(top);
+    if (!graph || driver.diagnostics().hasError()) {
+        return fail("Missing packed/unpacked row graph");
+    }
+    constexpr std::array memories{"packed_rows", "unpacked_rows"};
+    constexpr std::array sinks{"packed_sink", "unpacked_sink"};
+    for (std::size_t i = 0; i < memories.size(); ++i) {
+        const auto memory = memories[i];
+        bool shaped = false;
+        std::array<bool, 2> orders{};
+        bool sinkUsesBitFromRow = false;
+        for (const auto id : graph->operations()) {
+            const auto op = graph->getOperation(id);
+            if (op.kind() == op::registerDecl && op.symbolText() == memory) {
+                shaped = getAttrInts(op, "shape") == std::vector<int64_t>{4} &&
+                         getAttrInt(op, "width") == 32;
+            }
+            if (op.kind() == op::registerWriteArrayPort && getAttrString(op, "regSymbol") == memory) {
+                const auto order = getAttrInt(op, "writerOrder");
+                if (!order || *order < 0 || *order >= 2 || orders[*order] ||
+                    op.operands().size() != 4 || graph->valueWidth(op.operands()[2]) != 8) {
+                    return fail("Expected two uniquely ordered 8-bit row writers for " + std::string(memory));
+                }
+                orders[*order] = true;
+            }
+            if (op.kind() == op::instance && getAttrString(op, "instanceName") == sinks[i]) {
+                const auto bit = graph->valueDef(op.operands()[0]);
+                if (!bit.valid() || graph->opKind(bit) != op::sliceDynamic ||
+                    graph->valueWidth(op.operands()[0]) != 1) {
+                    return fail("Expected instance bit select after a row read");
+                }
+                const auto rowValue = graph->opOperands(bit)[0];
+                const auto row = graph->valueDef(rowValue);
+                if (!row.valid() || graph->valueWidth(rowValue) != 8) {
+                    return fail("Expected an 8-bit row before the bit select");
+                }
+                if (memory == std::string_view("packed_rows")) {
+                    // The connection keeps its packed value and selects the
+                    // lane before the bit. A single whole read supplies it.
+                    if (graph->opKind(row) != op::sliceArray || graph->opOperands(row).size() != 2) {
+                        return fail("Expected a packed lane selection");
+                    }
+                    const auto packed = graph->opOperands(row)[0];
+                    const auto read = graph->valueDef(packed);
+                    sinkUsesBitFromRow = read.valid() && graph->opKind(read) == op::registerReadPort &&
+                                        getAttrString(graph->getOperation(read), "regSymbol") == memory &&
+                                        graph->valueLogicalType(packed).shape == std::vector<int64_t>{4};
+                } else {
+                    sinkUsesBitFromRow = graph->opKind(row) == op::registerReadArrayPort &&
+                                        getAttrString(graph->getOperation(row), "regSymbol") == memory &&
+                                        graph->opOperands(row).size() == 1;
+                }
+            }
+        }
+        if (!shaped || !orders[0] || !orders[1] || !sinkUsesBitFromRow) {
+            return fail("Expected shaped state and an indexed row before the bit select for " +
+                        std::string(memory));
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -432,5 +513,7 @@ int main() {
     if (int result = testGraphAssemblyMemoryReadCoalesce(sourcePath); result != 0) {
         return result;
     }
-    return testGraphAssemblyPackedAggregateInstanceSink(sourcePath);
+    int status = testGraphAssemblyPackedAggregateInstanceSink(sourcePath);
+    status |= testPackedAndUnpackedRows(sourcePath);
+    return status;
 }

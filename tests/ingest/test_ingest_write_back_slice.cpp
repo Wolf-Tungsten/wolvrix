@@ -3,6 +3,7 @@
 #include "dialect/grh/ops.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -580,6 +581,57 @@ int testWriteBackIndirectMutualSelfSliceAcyclic(const std::filesystem::path& sou
     return 0;
 }
 
+int testRecursiveWriteBackGraph(const std::filesystem::path& sourcePath) {
+    using wolvrix::lib::core::ValueId;
+    using wolvrix::lib::core::ValueIdHash;
+    for (const std::string_view top : {"write_back_whole_self_slice_acyclic",
+                                       "write_back_packed_array_self_slice_acyclic",
+                                       "write_back_indirect_mutual_self_slice_acyclic"}) {
+        auto bundle = compileInput(sourcePath, top);
+        if (!bundle || !bundle->compilation) {
+            return fail("Failed to compile recursive write-back fixture " + std::string(top));
+        }
+        wolvrix::lib::ingest::ConvertDriver driver;
+        const auto design = driver.convert(bundle->compilation->getRoot());
+        const auto* graph = design.findGraph(top);
+        if (!graph || driver.diagnostics().hasError() || graph->outputPorts().size() != 1) {
+            return fail("Failed to assemble recursive write-back graph " + std::string(top));
+        }
+        const auto* data = findInputPort(*graph, "data");
+        if (!data) {
+            return fail("Missing data input in " + std::string(top));
+        }
+        std::unordered_set<ValueId, ValueIdHash> active;
+        std::unordered_set<ValueId, ValueIdHash> done;
+        std::function<bool(ValueId)> checkCone = [&](ValueId value) {
+            if (done.contains(value)) {
+                return true;
+            }
+            if (value == data->value) {
+                done.insert(value);
+                return true;
+            }
+            const auto def = graph->valueDef(value);
+            if (!def.valid() || !active.insert(value).second) {
+                return false;
+            }
+            for (const auto operand : graph->opOperands(def)) {
+                if (!checkCone(operand)) {
+                    return false;
+                }
+            }
+            active.erase(value);
+            done.insert(value);
+            return true;
+        };
+        const auto output = graph->outputPorts().front().value;
+        if (!checkCone(output) || !done.contains(data->value)) {
+            return fail("Expected a driven and acyclic recursive write-back cone in " + std::string(top));
+        }
+    }
+    return 0;
+}
+
 int testOldestArbiterResetPackedArray(const std::filesystem::path& sourcePath,
                                       std::string_view moduleName,
                                       int32_t priorityWidth) {
@@ -838,6 +890,9 @@ int main() {
         return status;
     }
     if (int status = testWriteBackIndirectMutualSelfSliceAcyclic(sourcePath); status != 0) {
+        return status;
+    }
+    if (int status = testRecursiveWriteBackGraph(sourcePath); status != 0) {
         return status;
     }
     const std::filesystem::path oldestArbiterResetPath = WOLF_SV_XS_BUGCASE_CASE009_DATA_PATH;

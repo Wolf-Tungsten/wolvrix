@@ -96,3 +96,31 @@ module graph_assembly_packed_aggregate_instance_sink(
         .out(out1)
     );
 endmodule
+
+module memory_row_bit_sink(input logic bit_in, output logic bit_out);
+    assign bit_out = bit_in;
+endmodule
+
+module graph_assembly_packed_and_unpacked_rows(
+    input logic clk, override_write,
+    input logic [1:0] row,
+    input logic [2:0] bit_index,
+    input logic [7:0] data, override_data,
+    output wire packed_bit, unpacked_bit
+);
+    logic [3:0][7:0] packed_rows;
+    logic [7:0] unpacked_rows [0:3];
+    always @(posedge clk) begin
+        packed_rows[row] <= data;
+        unpacked_rows[row] <= data;
+    end
+    always @(negedge clk) begin
+        if (override_write) begin
+            packed_rows[row] <= override_data;
+            unpacked_rows[row] <= override_data;
+        end
+    end
+
+    memory_row_bit_sink packed_sink(packed_rows[row][bit_index], packed_bit);
+    memory_row_bit_sink unpacked_sink(unpacked_rows[row][bit_index], unpacked_bit);
+endmodule

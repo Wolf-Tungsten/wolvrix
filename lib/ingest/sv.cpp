@@ -4915,6 +4915,7 @@ private:
 
         DpiCallStmt dpi;
         dpi.targetImportSymbol = std::string(subroutine.name);
+        std::vector<WriteIntent> copyOut;
 
         for (std::size_t i = 0; i < formals.size(); ++i)
         {
@@ -4955,12 +4956,13 @@ private:
                 dpi.results.push_back(resultSymbol);
                 WriteIntent intent;
                 intent.target = targetSymbol;
-                intent.value = makeSymbolExpr(resultSymbol, call.sourceRange.start());
+                intent.value = dpiCopyOutValue(resultSymbol, *formal, actualExpr,
+                                               call.sourceRange.start());
                 intent.guard = currentGuard(call.sourceRange.start());
                 intent.domain = domain;
                 intent.isNonBlocking = false;
                 intent.location = call.sourceRange.start();
-                recordWriteIntent(std::move(intent));
+                copyOut.push_back(std::move(intent));
                 break;
             }
             default:
@@ -4981,6 +4983,7 @@ private:
         {
             return true;
         }
+        applyDpiCopyOut(copyOut);
 
         LoweredStmt stmt;
         stmt.kind = LoweredStmtKind::DpiCall;
@@ -5024,6 +5027,7 @@ private:
 
         DpiCallStmt dpi;
         dpi.targetImportSymbol = std::string(subroutine.name);
+        std::vector<WriteIntent> copyOut;
 
         for (std::size_t i = 0; i < formals.size(); ++i)
         {
@@ -5064,12 +5068,13 @@ private:
                 dpi.results.push_back(resultSymbol);
                 WriteIntent intent;
                 intent.target = targetSymbol;
-                intent.value = makeSymbolExpr(resultSymbol, call.sourceRange.start());
+                intent.value = dpiCopyOutValue(resultSymbol, *formal, actualExpr,
+                                               call.sourceRange.start());
                 intent.guard = currentGuard(call.sourceRange.start());
                 intent.domain = domain;
                 intent.isNonBlocking = false;
                 intent.location = call.sourceRange.start();
-                recordWriteIntent(std::move(intent));
+                copyOut.push_back(std::move(intent));
                 break;
             }
             default:
@@ -5086,6 +5091,7 @@ private:
         {
             return kInvalidPlanIndex;
         }
+        applyDpiCopyOut(copyOut);
 
         LoweredStmt stmt;
         stmt.kind = LoweredStmtKind::DpiCall;
@@ -5313,6 +5319,20 @@ private:
         if (!intent.isXmr)
         {
             lowering.writes.push_back(std::move(intent));
+        }
+    }
+
+    void applyDpiCopyOut(std::vector<WriteIntent>& copyOut)
+    {
+        // Copy-out is a blocking assignment on return. All inputs have
+        // already been evaluated, including inputs that alias outputs.
+        for (auto& intent : copyOut)
+        {
+            updateProceduralValue(intent.target, intent.value);
+            if (!isProceduralLocalSymbol(intent.target))
+            {
+                recordWriteIntent(std::move(intent));
+            }
         }
     }
 
@@ -7917,6 +7937,41 @@ private:
         node.symbol = symbol;
         node.location = location;
         return addNode(nullptr, std::move(node));
+    }
+
+    ExprNodeId dpiCopyOutValue(PlanSymbolId result, const slang::ast::FormalArgumentSymbol& formal,
+                               const slang::ast::Expression& actual, slang::SourceLocation location)
+    {
+        const ExprNodeId formalValue = makeSymbolExpr(result, location);
+        const auto& formalType = formal.getType();
+        if (!formalType.isIntegral() || !actual.type || !actual.type->isIntegral())
+        {
+            return formalValue;
+        }
+        const auto formalWidth =
+            clampWidth(formalType.getBitWidth(), formal, diagnostics, "DPI output argument");
+        const auto actualWidth =
+            clampWidth(actual.type->getBitWidth(), formal, diagnostics, "DPI output target");
+        lowering.values[formalValue].widthHint = formalWidth;
+        lowering.values[formalValue].isSigned = formalType.isSigned();
+        const ExprNodeId value =
+            resizeValueToWidth(formalValue, actualWidth, formalType.isSigned(), location);
+        // Resizing uses an unsigned slice or concat. An equal-width
+        // assignment restores the destination's type for later expressions.
+        const bool resizedSigned = value == formalValue && formalType.isSigned();
+        if (resizedSigned == actual.type->isSigned())
+        {
+            return value;
+        }
+        ExprNode cast;
+        cast.kind = ExprNodeKind::Operation;
+        cast.op = ::wolvrix::lib::dialect::grh::op::assign;
+        cast.operands = {value};
+        cast.location = location;
+        cast.tempSymbol = makeTempSymbol();
+        cast.widthHint = actualWidth;
+        cast.isSigned = actual.type->isSigned();
+        return addNode(nullptr, std::move(cast));
     }
 
     PlanSymbolId makeTempSymbol()
@@ -11371,13 +11426,10 @@ private:
                 {
                     if (*opKind == ::wolvrix::lib::dialect::grh::op::mul)
                     {
-                        const int64_t combined =
-                            static_cast<int64_t>(lhsWidth) + static_cast<int64_t>(rhsWidth);
-                        const int64_t maxValue =
-                            static_cast<int64_t>(std::numeric_limits<int32_t>::max());
-                        targetWidth = combined > maxValue
-                                          ? std::numeric_limits<int32_t>::max()
-                                          : static_cast<int32_t>(combined);
+                        // A concat operand uses its own elaborated width.
+                        applyExprWidthHint(node);
+                        targetWidth = node.widthHint > 0 ? node.widthHint
+                                                        : std::max(lhsWidth, rhsWidth);
                     }
                     else
                     {
@@ -19005,6 +19057,26 @@ void MemoryPortLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
 
     for (const auto& stmt : lowering.loweredStmts)
     {
+        if (stmt.kind == LoweredStmtKind::DpiCall)
+        {
+            // An input, guard or event expression observes the current row
+            // when the call executes, without a separately clocked read.
+            std::unordered_set<ExprNodeId> visited;
+            auto visitInput = [&](ExprNodeId id) {
+                visitExpr(visitExpr, id, ControlDomain::Combinational, {}, {},
+                          kInvalidPlanIndex, stmt.location, visited);
+            };
+            visitInput(stmt.updateCond);
+            for (ExprNodeId arg : stmt.dpiCall.inArgs)
+            {
+                visitInput(arg);
+            }
+            for (ExprNodeId event : stmt.eventOperands)
+            {
+                visitInput(event);
+            }
+            continue;
+        }
         if (stmt.kind != LoweredStmtKind::Write)
         {
             continue;
@@ -19720,8 +19792,10 @@ public:
         createInoutSignalValues();
         emitGenerateGroups();
         createMemoryOps();
-        emitMemoryPorts();
+        // DPI arguments can materialize their reads on demand. Indexed
+        // writers need the call's data, address and enable results first.
         emitSideEffects();
+        emitMemoryPorts();
         emitInstances();
         emitInstanceSliceWrites();
         emitXmrWrites();

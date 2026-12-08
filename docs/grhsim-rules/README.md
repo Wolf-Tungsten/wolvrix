@@ -32,7 +32,7 @@
 | `annotateDecodeFamilies` | `grhsim-partition-decode` | P-01 | 按输入和常量归并，保留各位模式的最小比较 ID | 扫尽比较 | 至少 8 个不同模式 |
 | `classifyCones` | `grhsim-partition-cones` | P-02 | 从根逆向回溯，再逆拓扑补齐 Compute | 根与依赖耗尽，遇环报错 | 活动驱动输出改变输出和延迟任务的根 |
 | `coarsenGraph` | `grhsim-partition-coarsen` | P-02 | 从外部效果根发起 SSA 遍历，再扫其余操作 | 扫尽外层操作，遇环报错 | 单运算 Compute 单元 |
-| `InitialCombinational` | `grhsim-partition-merge` | P-01，`decodeFamilyMerge`、`sameSourceMerge` | 按效果区间、指纹、原单位序扫描，依次试专用族、同源合并、单置 | 扫尽组合单元 | 同源可解除容量限制 |
+| `InitialCombinational` | `grhsim-partition-merge` | P-01，`decodeFamilyMerge`、`sameSourceMerge` | 按效果区间、唤醒源键、原单位序扫描，依次试专用族、同源合并、单置 | 扫尽组合单元 | 同源可解除容量限制，唤醒源可使用精确集合 |
 | `InitialEffects` | `grhsim-partition-merge` | P-03，`writeGroup`、`callSingleton` | 按原单位序交错处理写口共组和调用单置 | 扫尽效果单元 | 写按状态与规范门共组 |
 | `SameActivity` | `grhsim-partition-merge` | P-26，`sameActivityMerge` | 应用所有有直接数据依赖且全部成员采样 `need` 相同的合法候选 | 无可应用候选 | 默认关，使用真实采样签名 |
 | `PrivateProducers` | `grhsim-partition-merge` | P-04，`privateProducerMerge` | 逆组合单位序，按当前 owner 找唯一合法读者 | 单趟扫描结束 | — |
@@ -80,6 +80,7 @@
 | `-activity-driven-outputs` | 直接 pass 关，GRHSIM Python 驱动默认开 | 输出与延迟实参的根、边界和发布，P-02、P-10、P-15、P-17、E-22 | `grhsim-partition-cones` |
 | `-partition-mode`、`-partition-profile` | `legacy`，画像默认空 | 组合合并及画像，P-01、P-04、P-05 | `grhsim-partition-merge` |
 | `-capacity`／`--capacity`、`-unbounded-same-source`、`-unbounded-writes` | pass 64，staged 驱动 192，两项放宽均关 | 合并、复制和写组容量，P-01、P-04、P-05、P-06、P-09、P-11、P-12 | `grhsim-partition-merge` |
+| `-exact-wake-sources` | 关，`GRHSIM_PARTITION_EXACT_WAKE_SOURCES=1` 开启 | 用精确集合判定唤醒源相同，P-01 | `grhsim-partition-merge` |
 | `-boundary-cost`、`-fixed-cost`、`-wake-cost` | 依分图模式和 pass 取值 | 发布、进入和陪跑代价，P-05、P-06 | `grhsim-partition-merge`、`grhsim-partition-duplicate` |
 | `-epsilon`、`-max-members`、`-decisions-output`／`--duplicate-decisions` | 0、4、空，驱动默认关闭决定表 | 复制预算占图内运算总数的比例、生产者成员上限和决定表，P-06 | `grhsim-partition-duplicate` |
 | `-widths`、`-cse`、`-dead`、`-selects`、`-loads`、`-known-bits`、`-wide-slices`、`-aggregates`、`-effect-nodes` | 均开 | 节点内改写和读写计划，P-13、S-11、S-13、S-14、S-16、S-23、S-24 | `grhsim-partition-local` |

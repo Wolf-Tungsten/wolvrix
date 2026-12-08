@@ -147,6 +147,7 @@ struct Schedule {
     std::size_t capacity = defaultCapacity;
     PartitionMode partitionMode = PartitionMode::Legacy;
     bool unboundedSameSource = false;
+    bool exactWakeSources = false;
     bool sameActivity = false;
     bool splitActivity = false;
     std::size_t splitActivityMinMembers = defaultSplitActivityMinMembers;

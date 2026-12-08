@@ -17,6 +17,13 @@ public:
         WakeSources fingerprint;
     };
 
+    struct InitialUnit {
+        uint32_t interval;
+        uint32_t source;
+        uint32_t weight;
+        bool external;
+    };
+
     explicit StructurePhases(const core::Graph& graph);
     ~StructurePhases();
 
@@ -27,6 +34,11 @@ public:
     void recordOwned(std::string_view phase, const Schedule& schedule, std::span<const uint32_t> owners);
     void recordInitialExamples(const Schedule& schedule,
                                const std::function<InitialSource(core::OperationId)>& source = {});
+    bool hasInitialSingletonCensus() const;
+    void recordInitialSingletons(const Schedule& schedule, std::span<const uint32_t> ordered,
+                                 std::span<const std::size_t> weights, std::size_t sourceCount,
+                                 const std::function<InitialUnit(uint32_t)>& describe,
+                                 const std::function<uint32_t(core::OperationId)>& position);
     void recordFinal(const Schedule& schedule);
     bool hasExamples() const;
 

@@ -502,6 +502,89 @@ void StructurePhases::recordInitialExamples(const Schedule& schedule,
         }, true, source);
 }
 
+bool StructurePhases::hasInitialSingletonCensus() const
+{
+    return output_.is_open();
+}
+
+void StructurePhases::recordInitialSingletons(const Schedule& schedule, std::span<const uint32_t> ordered,
+                                              std::span<const std::size_t> weights, std::size_t sourceCount,
+                                              const std::function<InitialUnit(uint32_t)>& describe,
+                                              const std::function<uint32_t(OperationId)>& position)
+{
+    enum class Reason { DifferentSources, EffectInterval, Capacity, External, Decoder, ProtectedNeighbor, Count };
+    constexpr std::array labels{
+        "different_sources", "effect_interval", "capacity", "external", "decoder", "protected_neighbor"
+    };
+    constexpr auto reasonCount = static_cast<std::size_t>(Reason::Count);
+    static_assert(labels.size() == reasonCount);
+    std::array<std::size_t, reasonCount> counts{};
+
+    const auto sameKey = [](const auto& left, const auto& right) {
+        return left.interval == right.interval && left.source == right.source;
+    };
+    std::vector<uint8_t> occurrences(sourceCount);
+    std::vector<bool> sameIntervalPeer(schedule.units.size());
+    for (std::size_t first = 0; first < ordered.size();) {
+        const auto unit = describe(ordered[first]);
+        auto end = first + 1;
+        while (end < ordered.size() && sameKey(unit, describe(ordered[end])))
+            ++end;
+        // Only distinguish unique sources from sets shared by multiple operations.
+        auto& count = occurrences[unit.source];
+        count = std::min<std::size_t>(2, count + end - first);
+        if (end - first > 1)
+            for (const auto index : ordered.subspan(first, end - first))
+                sameIntervalPeer[index] = true;
+        first = end;
+    }
+
+    const auto& nodes = schedule.nodes;
+    const auto capacity = schedule.capacityLimit();
+    const auto blockedByCapacity = [&](NodeId left, NodeId right) {
+        if (nodes[left].decodeFamily || nodes[right].decodeFamily)
+            return false;
+        const auto previous = describe(position(nodes[left].members.front()));
+        const auto next = describe(position(nodes[right].members.front()));
+        if (previous.external || next.external || !sameKey(previous, next))
+            return false;
+        return previous.weight > capacity || (!schedule.unboundedSameSource &&
+               (weights[left] > capacity || next.weight > capacity - weights[left]));
+    };
+
+    const auto classify = [&](NodeId node) {
+        const auto index = position(nodes[node].members.front());
+        const auto unit = describe(index);
+        if (unit.external)
+            return Reason::External;
+        if (nodes[node].decodeFamily)
+            return Reason::Decoder;
+        if (occurrences[unit.source] == 1)
+            return Reason::DifferentSources;
+        if (!sameIntervalPeer[index])
+            return Reason::EffectInterval;
+        if ((node > 0 && blockedByCapacity(node - 1, node)) ||
+            (node + 1 < nodes.size() && blockedByCapacity(node, node + 1)))
+            return Reason::Capacity;
+        // A same-key peer exists, yet no neighboring ordinary node was stopped by capacity.
+        return Reason::ProtectedNeighbor;
+    };
+    for (NodeId node = 0; node < nodes.size(); ++node)
+        if (nodes[node].members.size() == 1)
+            ++counts[static_cast<std::size_t>(classify(node))];
+
+    const auto path = std::filesystem::path(std::getenv("WOLVRIX_GRHSIM_STRUCTURE_PHASES")).parent_path() /
+                      "initial-singletons.tsv";
+    std::ofstream output(path);
+    requireOutput(output, path);
+    output << "reason\tsupernodes\n";
+    for (std::size_t i = 0; i < labels.size(); ++i)
+        output << labels[i] << '\t' << counts[i] << '\n';
+    output << "total\t" << std::accumulate(counts.begin(), counts.end(), std::size_t{0}) << '\n';
+    output.flush();
+    requireOutput(output, path);
+}
+
 void StructurePhases::recordFinal(const Schedule& schedule)
 {
     if (!instances_) return;

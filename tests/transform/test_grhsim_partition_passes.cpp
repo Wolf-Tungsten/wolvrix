@@ -7,6 +7,7 @@
 #include "transform/grhsim-partition/partition.hpp"
 #include "transform/pass_factory.hpp"
 
+#include <bit>
 #include <iostream>
 #include <stdexcept>
 
@@ -320,6 +321,52 @@ partition::NodeId ownerOf(const partition::Schedule& schedule, OperationId opera
     throw std::runtime_error("Operation has no partition owner");
 }
 
+void testExactWakeSources()
+{
+    Fixture f;
+    std::vector<ValueId> inputs;
+    partition::WakeSources legacySources{};
+    for (int i = 0; i < 64; ++i) {
+        const auto value = f.input("in_" + std::to_string(i));
+        inputs.push_back(value);
+        partition::addSource(legacySources, value.index, false);
+    }
+    require(std::ranges::any_of(legacySources, [](uint64_t lane) { return std::popcount(lane) > 20; }),
+            "wake-source regression must exceed the legacy equality limit");
+
+    const auto combine = [&](std::string_view name, std::span<const ValueId> operands) {
+        const auto op = f.add(grh::op::bitOr, name, {});
+        for (const auto operand : operands)
+            f.graph.addOperand(op, operand);
+        f.graph.bindOutputPort(name, f.value(op));
+        return op;
+    };
+    const auto first = combine("first", inputs);
+    const auto half = combine("half", std::span(inputs).first(32));
+    std::vector<ValueId> rest(inputs.rbegin(), inputs.rbegin() + 32);
+    rest.push_back(f.value(half));
+    rest.push_back(inputs.front());
+    const auto equivalent = combine("equivalent", rest);
+    inputs.back() = f.input("different_input");
+    const auto different = combine("different", inputs);
+
+    const auto run = [&](bool exact) {
+        constexpr std::string_view cones[] = {"-activity-driven-outputs=1"};
+        constexpr std::string_view merge[] = {"-partition-mode=equal", "-exact-wake-sources"};
+        f.runPass("grhsim-partition-cones", cones);
+        f.pass("grhsim-partition-coarsen");
+        f.runPass("grhsim-partition-merge", std::span(merge).first(exact ? 2 : 1));
+        f.pass("grhsim-partition-order");
+        f.pass("grhsim-partition-verify");
+        return partition::readSchedule(f.graph);
+    };
+    const auto legacy = run(false);
+    require(ownerOf(legacy, first) != ownerOf(legacy, equivalent), "legacy source limit must stay in force");
+    const auto exact = run(true);
+    require(ownerOf(exact, first) == ownerOf(exact, equivalent), "equal broad source sets must share a node");
+    require(ownerOf(exact, first) != ownerOf(exact, different), "distinct broad source sets must remain separate");
+}
+
 partition::Schedule buildPartition(Fixture& fixture, partition::PartitionMode mode, std::size_t threads,
                                    bool unboundedSameSource = false, bool unboundedWrites = false)
 {
@@ -491,6 +538,7 @@ int main()
         testPartitionStatsAndRegistration();
         testFixedPointCapacity();
         testWakeSources();
+        testExactWakeSources();
         testFixedWakeCost();
         testUnlimitedSameSources();
         testIndependentWriteCapacity();

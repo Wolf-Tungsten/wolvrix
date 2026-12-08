@@ -51,6 +51,7 @@ struct Options {
     PartitionMode partitionMode = PartitionMode::Legacy;
     std::size_t capacity = defaultCapacity;
     bool unboundedSameSource = false;
+    bool exactWakeSources = false;
     bool unboundedWrites = false;
     bool sameActivity = false;
     bool splitActivity = false;
@@ -222,6 +223,7 @@ public:
                     schedule.partitionMode = options_.partitionMode;
                     schedule.capacity = options_.capacity;
                     schedule.unboundedSameSource = options_.unboundedSameSource;
+                    schedule.exactWakeSources = options_.exactWakeSources;
                     schedule.unboundedWrites = options_.unboundedWrites;
                     schedule.sameActivity = options_.sameActivity;
                     schedule.splitActivity = options_.splitActivity;
@@ -667,6 +669,10 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             seen.insert(key).second) {
             if (argument == "-unbounded-same-source") options.unboundedSameSource = true;
             else options.unboundedWrites = true;
+            continue;
+        }
+        if (argument == "-exact-wake-sources" && options.step == Step::Partition && seen.insert(key).second) {
+            options.exactWakeSources = true;
             continue;
         }
         if (argument == "-same-activity" && options.step == Step::Partition && seen.insert(key).second) {

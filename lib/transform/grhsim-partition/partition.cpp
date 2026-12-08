@@ -10,6 +10,7 @@
 #include <bit>
 #include <cmath>
 #include <istream>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <queue>
@@ -126,13 +127,11 @@ struct Operand {
     uint32_t value;
 };
 
+template <typename SourceCost>
 bool profitableLegacyMerge(const Graph& graph, const Schedule& schedule, const Node& left, const Node& right,
-                           const WakeSources& leftSources, const WakeSources& rightSources,
+                           SourceCost sourceCost,
                            std::size_t leftWeight, std::size_t rightWeight)
 {
-    if (std::ranges::any_of(leftSources, [](uint64_t lane) { return std::popcount(lane) > 56; }) ||
-        std::ranges::any_of(rightSources, [](uint64_t lane) { return std::popcount(lane) > 56; }))
-        return false;
     // Each matching value loses one cross-node publication edge to the right
     // node, even when another node still consumes it.
     std::vector<uint32_t> operands;
@@ -144,12 +143,12 @@ bool profitableLegacyMerge(const Graph& graph, const Schedule& schedule, const N
     for (const auto member : left.members)
         for (const auto result : graph.opResults(member))
             saved += std::ranges::binary_search(operands, result.index);
-    const auto overlap = schedule.fixedCost ? sourceOverlap(leftSources, rightSources) : 0.0L;
     // With no publication savings, only the entry credit can pay for extra wakes.
     if (!saved && !schedule.fixedCost)
         return false;
-    const auto extra = static_cast<long double>(leftWeight) * sourceWeight(rightSources, leftSources) +
-                       static_cast<long double>(rightWeight) * sourceWeight(leftSources, rightSources);
+    const auto [overlap, leftOnly, rightOnly] = sourceCost();
+    const auto extra = static_cast<long double>(leftWeight) * rightOnly +
+                       static_cast<long double>(rightWeight) * leftOnly;
     const auto benefit = static_cast<long double>(schedule.boundaryCost) * saved + schedule.fixedCost * overlap;
     return benefit > schedule.wakeCost * extra;
 }
@@ -185,6 +184,135 @@ bool saturatedSources(const WakeSources& sources)
 {
     return std::ranges::any_of(sources, [](uint64_t lane) { return std::popcount(lane) > 56; });
 }
+
+using WakeSourceId = uint64_t;
+using WakeSourceSetId = uint32_t;
+
+class ExactWakeSources {
+public:
+    std::size_t size() const { return sets_.size(); }
+
+    std::span<const WakeSourceId> get(WakeSourceSetId id) const
+    {
+        const auto& set = sets_[id];
+        return std::span(values_).subspan(set.offset, set.size);
+    }
+
+    const WakeSources& orderingFingerprint(WakeSourceSetId id) const { return sets_[id].orderingFingerprint; }
+
+    std::size_t bytes() const
+    {
+        return sets_.capacity() * sizeof(Set) + values_.capacity() * sizeof(WakeSourceId) +
+               ids_.capacity() * sizeof(WakeSourceSetId) + scratch_.capacity() * sizeof(WakeSourceId);
+    }
+
+    void add(WakeSourceSetId& into, uint32_t index, bool state)
+    {
+        const WakeSourceId source = static_cast<WakeSourceId>(index) * 2 + state;
+        const auto current = get(into);
+        const auto position = std::ranges::lower_bound(current, source);
+        if (position != current.end() && *position == source)
+            return;
+        scratch_.assign(current.begin(), position);
+        scratch_.push_back(source);
+        scratch_.insert(scratch_.end(), position, current.end());
+        auto fingerprint = orderingFingerprint(into);
+        addSource(fingerprint, index, state);
+        into = intern(scratch_, fingerprint);
+    }
+
+    void include(WakeSourceSetId& into, WakeSourceSetId from)
+    {
+        if (into == from || !from)
+            return;
+        if (!into) {
+            into = from;
+            return;
+        }
+        const auto left = get(into);
+        const auto right = get(from);
+        scratch_.clear();
+        std::ranges::set_union(left, right, std::back_inserter(scratch_));
+        if (scratch_.size() == left.size())
+            return;
+        if (scratch_.size() == right.size()) {
+            into = from;
+            return;
+        }
+        auto fingerprint = orderingFingerprint(into);
+        includeSources(fingerprint, orderingFingerprint(from));
+        into = intern(scratch_, fingerprint);
+    }
+
+    MergeFrequency frequency(WakeSourceSetId left, WakeSourceSetId right) const
+    {
+        const auto leftSources = get(left);
+        const auto rightSources = get(right);
+        auto l = leftSources.begin();
+        auto r = rightSources.begin();
+        std::size_t common = 0;
+        if (left == right)
+            common = leftSources.size();
+        else {
+            while (l != leftSources.end() && r != rightSources.end()) {
+                if (*l < *r) {
+                    ++l;
+                } else if (*r < *l) {
+                    ++r;
+                } else {
+                    ++l;
+                    ++r;
+                    ++common;
+                }
+            }
+        }
+        return {static_cast<long double>(common), static_cast<long double>(leftSources.size() - common),
+                static_cast<long double>(rightSources.size() - common)};
+    }
+
+private:
+    struct Set {
+        std::size_t offset;
+        std::size_t size;
+        uint64_t hash;
+        WakeSources orderingFingerprint;
+    };
+
+    WakeSourceSetId intern(std::span<const WakeSourceId> sources, const WakeSources& fingerprint)
+    {
+        uint64_t hash = sources.size();
+        for (const auto source : sources)
+            hash = (hash ^ source) * UINT64_C(0x100000001b3);
+        hash = hashSource(hash);
+        if (sets_.size() > ids_.size() / 2) {
+            ids_.assign(ids_.size() * 2, 0);
+            for (WakeSourceSetId id = 1; id < sets_.size(); ++id) {
+                auto index = sets_[id].hash & (ids_.size() - 1);
+                while (ids_[index])
+                    index = (index + 1) & (ids_.size() - 1);
+                ids_[index] = id;
+            }
+        }
+        auto index = hash & (ids_.size() - 1);
+        while (const auto id = ids_[index]) {
+            if (sets_[id].hash == hash && std::ranges::equal(sources, get(id)))
+                return id;
+            index = (index + 1) & (ids_.size() - 1);
+        }
+        if (sets_.size() >= noUnit)
+            throw std::length_error("Too many distinct partition wake-source sets");
+        const auto id = static_cast<WakeSourceSetId>(sets_.size());
+        sets_.push_back({values_.size(), sources.size(), hash, fingerprint});
+        values_.insert(values_.end(), sources.begin(), sources.end());
+        ids_[index] = id;
+        return id;
+    }
+
+    std::vector<Set> sets_{{0, 0, 0, {}}};
+    std::vector<WakeSourceId> values_;
+    std::vector<WakeSourceSetId> ids_ = std::vector<WakeSourceSetId>(16);
+    std::vector<WakeSourceId> scratch_;
+};
 
 template <typename T>
 void sortUnique(std::vector<T>& values)
@@ -740,6 +868,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
 {
     const auto capacity = schedule.capacityLimit();
     const bool legacy = schedule.partitionMode == PartitionMode::Legacy;
+    const bool exact = schedule.exactWakeSources;
     const auto& units = schedule.units;
     schedule.nodes.clear();
     schedule.compute.clear();
@@ -925,7 +1054,15 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     });
     std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
     std::vector<Operand> inputs(offsets.back());
-    std::vector<WakeSources> sources(units.size());
+    std::optional<ExactWakeSources> sourceSets;
+    std::vector<WakeSourceSetId> exactSources;
+    std::vector<WakeSources> sources;
+    if (exact) {
+        sourceSets.emplace();
+        exactSources.resize(units.size());
+    } else {
+        sources.resize(units.size());
+    }
     simplify::parallelFor(units.size(), threads, [&](std::size_t i) {
         const auto operation = units[i];
         const auto& row = rows[i];
@@ -934,7 +1071,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         const auto operands = graph.opOperands(operation);
         for (std::size_t j = 0; j < operands.size(); ++j)
             inputs[offsets[i] + j] = {positions[graph.valueDef(operands[j]).index], operands[j].index};
-        if (isRead(graph.opKind(operation)))
+        if (!exact && isRead(graph.opKind(operation)))
             addSource(sources[i], stateDeclaration(graph, operation).index, true);
     });
     metrics.dependencyOperands = inputs.size();
@@ -950,16 +1087,24 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             continue;
         }
         row.component = component;
+        if (exact && row.kind == NodeKind::Combinational && isRead(graph.opKind(units[i])))
+            sourceSets->add(exactSources[i], stateDeclaration(graph, units[i]).index, true);
         for (auto j = offsets[i]; j < offsets[i + 1]; ++j) {
             const auto [producer, value] = inputs[j];
-            if (producer != noUnit && rows[producer].kind == NodeKind::Combinational &&
-                !rows[producer].external)
-                includeSources(sources[i], sources[producer]);
-            else
-                addSource(sources[i], value, false);
+            const bool pure = producer != noUnit && rows[producer].kind == NodeKind::Combinational &&
+                              !rows[producer].external;
+            if (exact) {
+                if (pure)
+                    sourceSets->include(exactSources[i], exactSources[producer]);
+                else
+                    sourceSets->add(exactSources[i], value, false);
+            } else {
+                if (pure)
+                    includeSources(sources[i], sources[producer]);
+                else
+                    addSource(sources[i], value, false);
+            }
         }
-        // Within an effect interval source sets grow along every pure edge.
-        // Equal source hashes can therefore be made adjacent in a valid order.
     }
 
     std::vector<uint32_t> ordered;
@@ -967,21 +1112,39 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     for (uint32_t i = 0; i < units.size(); ++i)
         if (rows[i].kind == NodeKind::Combinational)
             ordered.push_back(i);
-    const auto key = [&](uint32_t i) {
-        // Bitwise inclusion implies lexicographic ordering. Dependencies with
-        // equal fingerprints retain their original topological positions.
-        return std::tuple{rows[i].component, sources[i], i};
+    const auto before = [&](uint32_t left, uint32_t right) {
+        // Preserve the order of different fingerprints. A pure dependency
+        // with matching fingerprints goes from a subset to a superset, so
+        // cardinality orders strict inclusion within each fingerprint group.
+        if (exact) {
+            if (rows[left].component != rows[right].component)
+                return rows[left].component < rows[right].component;
+            const auto l = exactSources[left];
+            const auto r = exactSources[right];
+            if (l == r)
+                return left < right;
+            const auto order = sourceSets->orderingFingerprint(l) <=> sourceSets->orderingFingerprint(r);
+            if (order != 0)
+                return order < 0;
+            return std::pair{sourceSets->get(l).size(), l} < std::pair{sourceSets->get(r).size(), r};
+        }
+        return std::tie(rows[left].component, sources[left], left) <
+               std::tie(rows[right].component, sources[right], right);
     };
-    std::ranges::sort(ordered, [&](uint32_t left, uint32_t right) { return key(left) < key(right); });
+    std::ranges::sort(ordered, before);
     std::vector<std::size_t> weights;
     std::vector<WakeSources> nodeSources;
+    std::vector<WakeSourceSetId> exactNodeSources;
     std::vector<uint32_t> nodeComponents;
     std::vector<uint8_t> movable;
     const auto registerNode = [&](NodeKind kind, Gate gate, uint32_t i) {
         const auto& row = rows[i];
         schedule.nodes.push_back({kind, std::move(gate), {}});
         weights.push_back(0);
-        nodeSources.push_back(sources[i]);
+        if (exact)
+            exactNodeSources.push_back(exactSources[i]);
+        else
+            nodeSources.push_back(sources[i]);
         nodeComponents.push_back(row.component);
         movable.push_back(!row.external && row.weight <= capacity);
     };
@@ -992,7 +1155,10 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         destination.insert(destination.end(), current.begin(), current.end());
         std::vector<OperationId>{}.swap(current);
         weights[left] += weights[right];
-        includeSources(nodeSources[left], nodeSources[right]);
+        if (exact)
+            sourceSets->include(exactNodeSources[left], exactNodeSources[right]);
+        else
+            includeSources(nodeSources[left], nodeSources[right]);
     };
     const auto initialCombinational = [&](const Step& step) {
         std::vector<uint32_t> decoder;
@@ -1008,7 +1174,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
                         first = noUnit;
                         break;
                     }
-                    if (first == noUnit || key(i) < key(first))
+                    if (first == noUnit || before(i, first))
                         first = i;
                 }
                 if (first == noUnit)
@@ -1023,7 +1189,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
                         [&](const Operand& operand) {
                             const auto producer = operand.producer;
                             return producer == noUnit || rows[producer].kind != NodeKind::Combinational ||
-                                   rows[producer].external || key(producer) < key(first);
+                                   rows[producer].external || before(producer, first);
                         });
                 });
                 if (!atomic)
@@ -1059,7 +1225,8 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
                 return !current.partition.nodes.empty() && movable.back() && !row.external &&
                        nodeComponents.back() == row.component &&
                        (current.partition.unboundedSameSource || fits(weights.back(), row.weight)) &&
-                       sameSources(nodeSources.back(), sources[i]);
+                       (exact ? exactNodeSources.back() == exactSources[i]
+                              : sameSources(nodeSources.back(), sources[i]));
             },
             alwaysWorthwhile,
             [&](uint32_t i) {
@@ -1271,15 +1438,23 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         for (uint32_t node = 0; node < weights.size(); ++node)
             schedule.nodes[node].members.clear();
         const bool rebuildSources = !legacy || schedule.fixedCost;
-        if (rebuildSources)
-            std::ranges::fill(nodeSources, WakeSources{});
+        if (rebuildSources) {
+            if (exact)
+                std::ranges::fill(exactNodeSources, WakeSourceSetId{0});
+            else
+                std::ranges::fill(nodeSources, WakeSources{});
+        }
         for (uint32_t i = 0; i < units.size(); ++i) {
             const auto owner = owners[i];
             if (rows[i].kind != NodeKind::Combinational)
                 continue;
             schedule.nodes[owner].members.push_back(units[i]);
-            if (rebuildSources)
-                includeSources(nodeSources[owner], sources[i]);
+            if (rebuildSources) {
+                if (exact)
+                    sourceSets->include(exactNodeSources[owner], exactSources[i]);
+                else
+                    includeSources(nodeSources[owner], sources[i]);
+            }
         }
 
         // Moving a producer can require reordering its new node against its old
@@ -1334,13 +1509,29 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     };
     const auto profitable = [&](const ActionContext& current, const MergePair& candidate) {
         const auto [left, right] = candidate;
-        if (legacy)
+        if (legacy) {
+            if (!exact && (saturatedSources(nodeSources[left]) || saturatedSources(nodeSources[right])))
+                return false;
             return profitableLegacyMerge(graph, current.partition, schedule.nodes[left], schedule.nodes[right],
-                                         nodeSources[left], nodeSources[right], weights[left], weights[right]);
+                [&]() -> std::tuple<long double, std::size_t, std::size_t> {
+                    if (exact) {
+                        const auto frequency = sourceSets->frequency(exactNodeSources[left], exactNodeSources[right]);
+                        const auto combined = frequency.both + frequency.leftOnly + frequency.rightOnly;
+                        const auto overlap = combined ? frequency.both / combined : 1.0L;
+                        return {overlap, static_cast<std::size_t>(frequency.leftOnly),
+                                static_cast<std::size_t>(frequency.rightOnly)};
+                    }
+                    const auto& leftSources = nodeSources[left];
+                    const auto& rightSources = nodeSources[right];
+                    return {schedule.fixedCost ? sourceOverlap(leftSources, rightSources) : 0.0L,
+                            sourceWeight(leftSources, rightSources), sourceWeight(rightSources, leftSources)};
+                }, weights[left], weights[right]);
+        }
         const bool measured = profile && !profileNodes[left].empty() && !profileNodes[right].empty();
-        if (!measured && (saturatedSources(nodeSources[left]) || saturatedSources(nodeSources[right])))
+        if (!measured && !exact && (saturatedSources(nodeSources[left]) || saturatedSources(nodeSources[right])))
             return false;
         const auto frequency = measured ? profile->frequency(profileNodes[left], profileNodes[right])
+                               : exact ? sourceSets->frequency(exactNodeSources[left], exactNodeSources[right])
                                         : staticFrequency(nodeSources[left], nodeSources[right]);
         const auto extra = weights[left] * frequency.rightOnly + weights[right] * frequency.leftOnly;
         if (schedule.fixedCost * frequency.both > schedule.wakeCost * extra)
@@ -1512,10 +1703,21 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         if (step.work == PartitionStep::InitialCombinational && phases.hasExamples()) {
             phases.recordInitialExamples(schedule, [&](OperationId operation) {
                 const auto position = positions[operation.index];
-                return StructurePhases::InitialSource{rows[position].component, sources[position]};
+                const auto& fingerprint = exact ? sourceSets->orderingFingerprint(exactSources[position])
+                                                : sources[position];
+                return StructurePhases::InitialSource{rows[position].component, fingerprint};
             });
         }
+        if (step.work == PartitionStep::InitialCombinational && exact && phases.hasInitialSingletonCensus()) {
+            phases.recordInitialSingletons(schedule, ordered, weights, sourceSets->size(), [&](uint32_t i) {
+                return StructurePhases::InitialUnit{rows[i].component, exactSources[i], rows[i].weight,
+                                                    rows[i].external};
+            }, [&](OperationId op) { return positions[op.index]; });
+        }
     });
+    if (exact)
+        metrics.sourceBytes += exactSources.capacity() * sizeof(WakeSourceSetId) +
+                               exactNodeSources.capacity() * sizeof(WakeSourceSetId) + sourceSets->bytes();
 }
 
 void buildBoundaries(const Graph& graph, Schedule& schedule, std::size_t threads)

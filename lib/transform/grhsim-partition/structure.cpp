@@ -3,6 +3,7 @@
 
 #include "core/detail/firrtl_provenance.hpp"
 #include "core/detail/rewrite_provenance.hpp"
+#include "core/op_definition.hpp"
 #include "dialect/grhsim/ops.hpp"
 
 #include <algorithm>
@@ -211,7 +212,274 @@ std::size_t histogramIndex(std::size_t size)
     return 20;
 }
 
+class PackingBlockers {
+public:
+    PackingBlockers(const StructureCrossValuePacking* packing, std::size_t capacity)
+        : packing_(packing), capacity_(capacity), visited_(packing ? packing->nodes.size() : 0) {}
+
+    std::string_view classify(OperationId producer, OperationId reader)
+    {
+        constexpr auto missing = StructureCrossValuePacking::missing;
+        const auto left = ownerOf(producer);
+        const auto right = ownerOf(reader);
+        if (left == missing || right == missing || left > right)
+            return "unmapped";
+        const auto& nodes = packing_->nodes;
+        const auto& first = nodes[left];
+        const auto& last = nodes[right];
+        if (first.box == last.box)
+            return "post_pack_split";
+        if (first.interval == missing || first.interval != last.interval)
+            return "effect_interval";
+        using Protection = StructureCrossValuePacking::Protection;
+        if (first.protection != Protection::None || last.protection != Protection::None)
+            return "protected";
+        const auto before = [&](uint32_t node) { return node ? nodes[node - 1].membersThrough : 0; };
+        const auto endpointMembers = first.membersThrough - before(left) + last.membersThrough - before(right);
+        if (endpointMembers > capacity_)
+            return "capacity";
+        if (first.run == last.run && last.membersThrough - before(left) <= capacity_)
+            return "pack_cut";
+        const auto pair = (static_cast<uint64_t>(left) << 32) | right;
+        auto [entry, inserted] = searched_.try_emplace(pair);
+        if (inserted)
+            entry->second = nonconsecutiveBlocker(left, right);
+        return entry->second;
+    }
+
+    std::string_view privateProducerDecision(OperationId producer) const
+    {
+        if (ownerOf(producer) == StructureCrossValuePacking::missing)
+            return "unknown";
+        using Decision = StructureCrossValuePacking::PrivateProducerDecision;
+        switch (packing_->operations[producer.index].privateDecision) {
+            case Decision::Unknown: return "unknown";
+            case Decision::SourceProtected: return "source_protected";
+            case Decision::OtherUse: return "other_use";
+            case Decision::SameOwner: return "same_owner";
+            case Decision::DestinationProtected: return "destination_protected";
+            case Decision::EffectInterval: return "effect_interval";
+            case Decision::Capacity: return "capacity";
+            case Decision::Moved: return "moved";
+        }
+        throw std::logic_error("Unknown private producer decision");
+    }
+
+    std::string_view protection(OperationId operation) const
+    {
+        const auto owner = ownerOf(operation);
+        if (owner == StructureCrossValuePacking::missing)
+            return "unmapped";
+        using Protection = StructureCrossValuePacking::Protection;
+        switch (packing_->nodes[owner].protection) {
+            case Protection::None: return "none";
+            case Protection::Decoder: return "decoder";
+            case Protection::External: return "external";
+            case Protection::Weight: return "weight";
+            case Protection::Other: return "other";
+        }
+        throw std::logic_error("Unknown packing protection");
+    }
+
+private:
+    uint32_t ownerOf(OperationId operation) const
+    {
+        if (packing_ && operation.index < packing_->operations.size()) {
+            const auto& row = packing_->operations[operation.index];
+            if (row.generation == operation.generation)
+                return row.owner;
+        }
+        return StructureCrossValuePacking::missing;
+    }
+
+    std::string_view nonconsecutiveBlocker(uint32_t left, uint32_t right)
+    {
+        // A direct contraction creates a cycle only if there is also a
+        // path through another owner. The compact order bounds the search.
+        constexpr std::size_t edgeBudget = 1024;
+        auto remaining = edgeBudget;
+        ++query_;
+        pending_.clear();
+        pending_.push_back(left);
+        while (!pending_.empty()) {
+            const auto from = pending_.back();
+            pending_.pop_back();
+            for (const auto next : packing_->nodes[from].successors) {
+                if (next > right)
+                    break;
+                if (!remaining--)
+                    return "cycle_search_limit";
+                if (next == right) {
+                    if (from != left)
+                        return "cycle";
+                } else if (visited_[next] != query_) {
+                    visited_[next] = query_;
+                    pending_.push_back(next);
+                }
+            }
+        }
+        return packing_->nodes[left].run == packing_->nodes[right].run
+            ? "pack_span_capacity" : "pack_disjoint_run";
+    }
+
+    const StructureCrossValuePacking* packing_;
+    std::size_t capacity_;
+    uint64_t query_ = 0;
+    std::vector<uint64_t> visited_;
+    std::vector<uint32_t> pending_;
+    std::unordered_map<uint64_t, std::string_view> searched_;
+};
+
+void writeCrossValueStructure(const std::filesystem::path& directory, const Graph& graph,
+                              const Schedule& schedule, uint32_t maxOperation)
+{
+    std::vector<NodeId> owners(static_cast<std::size_t>(maxOperation) + 1, noNode);
+    for (NodeId node = 0; node < schedule.nodes.size(); ++node)
+        for (const auto operation : schedule.nodes[node].members)
+            owners[operation.index] = node;
+
+    const auto values = graph.values();
+    const auto maxValue = values.empty() ? 0 : std::ranges::max(values, {}, &ValueId::index).index;
+    constexpr uint8_t phaseOrPort = 1, outputPort = 2, outputPhase = 4;
+    std::vector<uint8_t> uses(static_cast<std::size_t>(maxValue) + 1);
+    for (const auto& boundary : schedule.boundaries)
+        if (boundary.event || boundary.output || boundary.nba)
+            uses[boundary.value.index] |= phaseOrPort;
+    for (const auto& port : graph.outputPorts())
+        uses[port.value.index] |= outputPort;
+    for (const auto& port : graph.inoutPorts()) {
+        uses[port.out.index] |= outputPort;
+        uses[port.oe.index] |= outputPort;
+    }
+    for (const auto operation : schedule.cones.output)
+        for (const auto value : graph.opOperands(operation))
+            uses[value.index] |= outputPhase;
+    for (const auto operation : graph.operations())
+        if (isDelayedDisplay(graph, operation))
+            for (const auto value : graph.opOperands(operation).subspan(2))
+                uses[value.index] |= outputPhase;
+
+    // Inspect all results together and deduplicate by reader operation, so
+    // reading one result twice or two results of one producer is still one use.
+    const auto soleConsumer = [&](OperationId producer) -> OperationId {
+        OperationId consumer;
+        for (const auto result : graph.opResults(producer)) {
+            if (uses[result.index] & phaseOrPort)
+                return {};
+            for (const auto& use : graph.valueUsers(result)) {
+                if (owners[use.operation.index] == noNode || (consumer && consumer != use.operation))
+                    return {};
+                consumer = use.operation;
+            }
+        }
+        return consumer;
+    };
+    constexpr uint8_t eligible = 1, pure = 2;
+    std::vector<uint8_t> eligibility(owners.size());
+    std::size_t producerOps = 0, crossProducerOps = 0, crossValues = 0;
+    std::size_t pureProducerOps = 0, pureCrossProducerOps = 0, pureCrossValues = 0;
+    for (NodeId node = 0; node < schedule.nodes.size(); ++node) {
+        for (const auto operation : schedule.nodes[node].members) {
+            const auto reader = soleConsumer(operation);
+            if (!reader)
+                continue;
+            const bool crossing = owners[reader.index] != node;
+            const bool pureProducer = operationEffect(graph, operation) == OpEffect::Pure;
+            eligibility[operation.index] = eligible | (pureProducer ? pure : 0);
+            ++producerOps;
+            crossProducerOps += crossing;
+            pureProducerOps += pureProducer;
+            pureCrossProducerOps += pureProducer && crossing;
+        }
+    }
+
+    const auto valuesPath = directory / "cross-values.tsv";
+    std::ofstream output(valuesPath);
+    requireOutput(output, valuesPath);
+    output << "value_id\tproducer_op\tproducer_node\tcross_compute_nodes\tlocal_compute_reader"
+              "\tcompute_reader_ops\tcross_write\tcross_call\tevent\toutput\tnba\tother_producer_use"
+              "\tsole_compute_reader_op\tblocker\tcross_reader_nodes\tcompute_reader_op_ids"
+              "\tsingle_reader_candidate\tproducer_node_members\tsole_reader_node_members"
+              "\tpure_compute_endpoints\tprivate_producer_decision\toutput_port\toutput_phase"
+              "\tsource_packing_protection\treader_packing_protection\n";
+    PackingBlockers blockers(schedule.structureCrossValuePacking.get(), schedule.capacityLimit());
+    std::vector<OperationId> readers;
+    for (const auto& boundary : schedule.boundaries) {
+        if (boundary.producer == noNode || boundary.consumers.empty())
+            continue;
+        const auto producer = graph.valueDef(boundary.value);
+        const auto producerEligibility = eligibility[producer.index];
+        const bool candidate = producerEligibility & eligible;
+        crossValues += candidate;
+        pureCrossValues += (producerEligibility & pure) != 0;
+        readers.clear();
+        bool localReader = false, crossWrite = false, crossCall = false;
+        for (const auto& use : graph.valueUsers(boundary.value)) {
+            const auto node = owners[use.operation.index];
+            if (node == noNode || (use.operandIndex >= 2 && isDelayedDisplay(graph, use.operation)))
+                continue;
+            readers.push_back(use.operation);
+            if (node == boundary.producer) {
+                localReader = true;
+            } else {
+                const auto kind = graph.opKind(use.operation);
+                crossWrite |= isWrite(kind);
+                crossCall |= isCall(kind);
+            }
+        }
+        std::ranges::sort(readers, {}, &OperationId::index);
+        readers.erase(std::unique(readers.begin(), readers.end()), readers.end());
+        const bool single = readers.size() == 1;
+        const auto reader = single ? readers.front() : OperationId{};
+        const auto& producerNode = schedule.nodes[boundary.producer];
+        const auto* readerNode = single ? &schedule.nodes[owners[reader.index]] : nullptr;
+        const bool pureEndpoints = single && producerNode.kind == NodeKind::Combinational &&
+            readerNode->kind == NodeKind::Combinational && operationEffect(graph, producer) == OpEffect::Pure &&
+            operationEffect(graph, reader) == OpEffect::Pure;
+        const bool otherProducerUse = single && !candidate;
+        std::string_view blocker = "-";
+        if (single && !crossWrite && !crossCall && !boundary.event && !boundary.output && !boundary.nba)
+            blocker = otherProducerUse ? "other_producer_use" : blockers.classify(producer, reader);
+        output << boundary.value.index << '\t' << producer.index << '\t' << boundary.producer << '\t'
+               << boundary.consumers.size() << '\t' << localReader << '\t' << readers.size() << '\t'
+               << crossWrite << '\t' << crossCall << '\t' << boundary.event << '\t' << boundary.output << '\t'
+               << boundary.nba << '\t' << otherProducerUse << '\t' << reader.index << '\t' << blocker << '\t';
+        for (std::size_t i = 0; i < boundary.consumers.size(); ++i)
+            output << (i ? "," : "") << boundary.consumers[i];
+        output << '\t';
+        for (std::size_t i = 0; i < readers.size(); ++i)
+            output << (i ? "," : "") << readers[i].index;
+        output << '\t' << candidate << '\t' << producerNode.members.size() << '\t'
+               << (readerNode ? readerNode->members.size() : 0) << '\t' << pureEndpoints << '\t'
+               << blockers.privateProducerDecision(producer) << '\t'
+               << ((uses[boundary.value.index] & outputPort) != 0) << '\t'
+               << ((uses[boundary.value.index] & outputPhase) != 0) << '\t'
+               << blockers.protection(producer) << '\t' << (single ? blockers.protection(reader) : "-") << '\n';
+    }
+    output.close();
+    requireOutput(output, valuesPath);
+
+    const auto candidatesPath = directory / "single-reader-operations.tsv";
+    std::ofstream candidates(candidatesPath);
+    requireOutput(candidates, candidatesPath);
+    candidates << "metric\tcount\n"
+               << "eligible_producer_ops\t" << producerOps << '\n'
+               << "eligible_cross_producer_ops\t" << crossProducerOps << '\n'
+               << "eligible_cross_values\t" << crossValues << '\n'
+               << "pure_eligible_producer_ops\t" << pureProducerOps << '\n'
+               << "pure_eligible_cross_producer_ops\t" << pureCrossProducerOps << '\n'
+               << "pure_eligible_cross_values\t" << pureCrossValues << '\n';
+    candidates.close();
+    requireOutput(candidates, candidatesPath);
+}
+
 } // namespace
+
+bool crossValueStructureEnabled()
+{
+    const char* enabled = std::getenv("WOLVRIX_GRHSIM_STRUCTURE_CROSS_VALUES");
+    return enabled && std::string_view(enabled) == "1";
+}
 
 struct StructurePhases::Instances {
     struct Scope {
@@ -764,6 +1032,8 @@ void writeStructureStats(const std::filesystem::path& directory, const Graph& gr
            << ", \"unattributed_members\": " << scopes[missingScope].members << "}\n}\n";
     output.close();
     requireOutput(output, structurePath);
+    if (crossValueStructureEnabled())
+        writeCrossValueStructure(directory, graph, schedule, maxOperation);
 }
 
 } // namespace wolvrix::lib::transform::partition

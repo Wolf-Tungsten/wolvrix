@@ -10,6 +10,7 @@
 #include <iosfwd>
 #include <limits>
 #include <map>
+#include <memory>
 
 namespace wolvrix::lib::transform::partition {
 
@@ -135,6 +136,8 @@ struct DuplicateMetrics {
     std::size_t scratchBytes = 0;
 };
 
+struct StructureCrossValuePacking;
+
 struct Schedule {
     Cones cones;
     std::vector<core::OperationId> units;
@@ -160,6 +163,7 @@ struct Schedule {
     PartitionMetrics partitionMetrics;
     std::optional<DuplicateMetrics> duplicateMetrics;
     bool unboundedWrites = false;
+    std::shared_ptr<const StructureCrossValuePacking> structureCrossValuePacking;
 
     std::size_t capacityLimit() const
     {

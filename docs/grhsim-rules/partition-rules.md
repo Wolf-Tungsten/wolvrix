@@ -605,6 +605,10 @@
 
 设置 `WOLVRIX_GRHSIM_STRUCTURE_EXAMPLES` 可另存所选子树的成员明细，含初始组合节点、私用生产者移入后的节点及最终节点。初始记录附来源名称、运算类型和位宽、效果区间、唤醒源指纹和原子解码族。Pack 模式无效果区间及唤醒源指纹记录。定序后由 `grhsim-stats -part=partition` 记录最终节点。两份 TSV 默认关闭，启用时追加到指定文件，独立于原有结构输出。
 
+`WOLVRIX_GRHSIM_STRUCTURE_CROSS_VALUES=1` 与 `-structure-output=DIR` 一起启用逐值诊断，默认关闭。`cross-values.tsv` 每个普通 XV 一行，记录生产运算及节点、同节点和跨节点的 Compute 读者、写及调用读者、Event／Output／NBA 阶段用途和直接端口用途。延迟显示的延迟实参计入 Output 阶段。读者以运算为单位去重，同一运算的多个操作数槽引用同一值只计一个读者。`single-reader-operations.tsv` 对所有结果只供同一个 Compute 运算且无阶段或端口用途的生产运算计数，另列其跨节点生产运算、跨节点值及纯生产运算子集。
+
+同一内存调度中执行 `TopoMinCut` 时，逐值诊断还记录 `PrivateProducers` 的生产者判断，并用实际装箱前的拓扑序检查单读者边。检查区分效果区间、端点保护、两端合并容量、连续跨度容量、装箱分段、动态规划切口和装箱后再跨界。对需要非连续收缩的组合节点检查是否存在经过第三节点的替代数据路径，达到搜索上限时单列未决。装箱证据不进入检查点。实现见同目录 `partition.cpp`、`structure.cpp` 和 `passes.cpp`。
+
 ## 调度在 pass 之间的保存
 
 从定锥开始，pass 要求化简导入标记 `grhsim.simplify.imported=true` 与 `grhsim.model=event-staged`。选图依次尝试显式 `-top`、图核的唯一图、设计的唯一顶层或唯一图。内存模式下，cones 清除旧会话条目及图元数据后建立 `SessionSchedule`，后续分图 pass 按设计实例、图 ID 和修订匹配会话，除 stats 外处理前清除已验证标记，verify 成功后重新设置。元数据模式读图上已发布的调度。

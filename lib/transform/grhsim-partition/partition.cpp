@@ -1,6 +1,7 @@
 #include "transform/grhsim-partition/partition.hpp"
 
 #include "structure-phases.hpp"
+#include "structure.hpp"
 
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
@@ -972,6 +973,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     schedule.copies.clear();
     schedule.decodeFamilies.clear();
     schedule.duplicateMetrics.reset();
+    schedule.structureCrossValuePacking.reset();
     schedule.epsilon = 0.0;
     auto& metrics = schedule.partitionMetrics;
     metrics = {.units = units.size()};
@@ -985,6 +987,11 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     std::vector<uint32_t> positions(static_cast<std::size_t>(maxOp) + 1, noUnit);
     for (uint32_t i = 0; i < units.size(); ++i)
         positions[units[i].index] = i;
+    std::shared_ptr<StructureCrossValuePacking> structurePacking;
+    if (schedule.topoMinCut && crossValueStructureEnabled()) {
+        structurePacking = std::make_shared<StructureCrossValuePacking>();
+        structurePacking->operations.resize(positions.size());
+    }
 
     const auto fits = [&](std::size_t left, std::size_t right) {
         return fitsCapacity(capacity, left, right);
@@ -1510,14 +1517,28 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             }
             return destination;
         };
+        using PrivateDecision = StructureCrossValuePacking::PrivateProducerDecision;
+        const auto checkPrivateMove = [&](const ActionContext& current, const PrivateProducer& candidate) {
+            const auto [i, source, destination] = candidate;
+            if (destination == noUnit)
+                return PrivateDecision::OtherUse;
+            if (source == destination)
+                return PrivateDecision::SameOwner;
+            if (!movable[destination] || current.partition.nodes[destination].kind != NodeKind::Combinational)
+                return PrivateDecision::DestinationProtected;
+            if (nodeComponents[destination] != nodeComponents[source])
+                return PrivateDecision::EffectInterval;
+            if (!fits(weights[destination], rows[i].weight))
+                return PrivateDecision::Capacity;
+            return PrivateDecision::Moved;
+        };
         const Action privateProducerMerge{
             privateProducerAction,
             [&](const ActionContext& current, const PrivateProducer& candidate) {
-                const auto [i, source, destination] = candidate;
-                return destination != noUnit && source != destination && movable[destination] &&
-                       current.partition.nodes[destination].kind == NodeKind::Combinational &&
-                       nodeComponents[destination] == nodeComponents[source] &&
-                       fits(weights[destination], rows[i].weight);
+                const auto decision = checkPrivateMove(current, candidate);
+                if (structurePacking)
+                    structurePacking->operations[units[candidate.unit].index].privateDecision = decision;
+                return decision == PrivateDecision::Moved;
             },
             alwaysWorthwhile,
             [&](const PrivateProducer& candidate) {
@@ -1533,8 +1554,11 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
                 const auto i = *it;
                 const auto operation = units[i];
                 const auto source = owners[i];
-                if (movable[source] && graph.opKind(operation) != simplify::fixedPoint)
+                if (movable[source] && graph.opKind(operation) != simplify::fixedPoint) {
                     consider({i, source, uniqueConsumer(operation)});
+                } else if (structurePacking) {
+                    structurePacking->operations[operation.index].privateDecision = PrivateDecision::SourceProtected;
+                }
             }
         });
     };
@@ -1810,15 +1834,64 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             }) ? first : noUnit;
         };
         std::vector<TopoBox> boxes;
+        if (structurePacking) {
+            structurePacking->nodes.resize(topoMovable.size());
+            std::size_t membersThrough = 0;
+            for (uint32_t node = 0; node < topoMovable.size(); ++node) {
+                const auto& members = schedule.nodes[node].members;
+                const auto& firstRow = rows[positions[members.front().index]];
+                membersThrough += members.size();
+                auto& evidence = structurePacking->nodes[node];
+                evidence.membersThrough = membersThrough;
+                evidence.interval = intervals[positions[members.front().index]];
+                using Protection = StructureCrossValuePacking::Protection;
+                evidence.protection = Protection::None;
+                if (!topoMovable[node]) {
+                    if (schedule.nodes[node].decodeFamily)
+                        evidence.protection = Protection::Decoder;
+                    else if (firstRow.external)
+                        evidence.protection = Protection::External;
+                    else if (firstRow.weight > capacity)
+                        evidence.protection = Protection::Weight;
+                    else
+                        evidence.protection = Protection::Other;
+                }
+                for (const auto member : members) {
+                    const auto i = positions[member.index];
+                    if (evidence.interval != intervals[i])
+                        evidence.interval = StructureCrossValuePacking::missing;
+                    auto& operation = structurePacking->operations[member.index];
+                    operation.owner = node;
+                    operation.generation = member.generation;
+                    for (auto j = offsets[i]; j < offsets[i + 1]; ++j) {
+                        const auto producer = inputs[j].producer;
+                        if (producer == noUnit || owners[producer] >= node)
+                            continue;
+                        auto& next = structurePacking->nodes[owners[producer]].successors;
+                        if (next.empty() || next.back() != node)
+                            next.push_back(node);
+                    }
+                }
+            }
+        }
         for (uint32_t first = 0; first < topoMovable.size();) {
             const auto id = runInterval(first);
             auto end = first + 1;
             if (id != noUnit)
                 while (end < topoMovable.size() && runInterval(end) == id)
                     ++end;
+            if (structurePacking)
+                for (auto node = first; node < end; ++node)
+                    structurePacking->nodes[node].run = first;
             chooseTopoBoxes(graph, std::span(schedule.nodes).subspan(first, end - first), first,
                             positions, owners, capacity, boxes);
             first = end;
+        }
+        if (structurePacking) {
+            for (const auto& box : boxes)
+                for (auto node = box.first; node < box.end; ++node)
+                    structurePacking->nodes[node].box = box.first;
+            schedule.structureCrossValuePacking = std::move(structurePacking);
         }
         // Concatenating consecutive DAG nodes preserves producer-before-user
         // order within each box. Keep protected and effect nodes in place.

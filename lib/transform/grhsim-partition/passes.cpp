@@ -371,6 +371,9 @@ public:
                                             options_.structureDepth, options_.structureRetainedInstance);
                         for (const auto file : {"structure.json", "modules.tsv", "members.tsv"})
                             result.artifacts.push_back((options_.structureOutput / file).string());
+                        if (crossValueStructureEnabled())
+                            for (const auto file : {"cross-values.tsv", "single-reader-operations.tsv"})
+                                result.artifacts.push_back((options_.structureOutput / file).string());
                     }
                     return result;
                 }

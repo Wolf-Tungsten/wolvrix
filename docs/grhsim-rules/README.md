@@ -40,6 +40,7 @@
 | `AdjacentCost` | `grhsim-partition-merge` | P-05，`adjacentCostMerge` | 按组合拓扑序试相邻项，保留合并前项 | 单趟扫描结束 | `legacy`、`adjacent`、`graph` |
 | `GraphCost` | `grhsim-partition-merge` | P-05，`graphCostMerge` | 试数据邻居及共用值的连续读者，按当前代表和秩限额查环 | 候选耗尽 | 仅 `graph` |
 | `CompactPartition` | `grhsim-partition-merge` | P-05 | 按组合拓扑序压实，按原编号附加效果节点 | 扫尽节点 | `legacy`、`equal`、`adjacent`、`graph` |
+| `TopoMinCut` | `grhsim-partition-merge` | P-05，`topoMinCutMerge` | 以去重跨箱值数为代价，按拓扑序和成员容量求最优连续分段 | 扫尽可合并区间并回溯 | 默认关，适用于执行 `CompactPartition` 的模式 |
 | `SplitActivity` | `grhsim-partition-merge` | P-27，`splitActivity` | 按节点顺序对采样 `need` 精确分组，应用合法且判据为正的候选 | 扫尽本步入口节点 | 默认关，使用真实采样签名 |
 | `DuplicateProducers` | `grhsim-partition-duplicate` | P-06，`duplicateProducer` | 先按收益／成本和编号排序，再按当前归属重算 | 扫完正分候选，每个节点至多参与一次接受变更 | 预算按运算个数计，零预算可只输出统计 |
 | `PrepareStateAccess` | `grhsim-partition-order` | P-07 | 按图序登记状态与端口，按 `writerOrder` 找交错门 | 扫尽状态和操作 | — |
@@ -82,6 +83,7 @@
 | `-capacity`／`--capacity`、`-unbounded-same-source`、`-unbounded-writes` | pass 64，staged 驱动 192，两项放宽均关 | 合并、复制和写组容量，P-01、P-04、P-05、P-06、P-09、P-11、P-12 | `grhsim-partition-merge` |
 | `-exact-wake-sources` | 关，`GRHSIM_PARTITION_EXACT_WAKE_SOURCES=1` 开启 | 用精确集合判定唤醒源相同，P-01 | `grhsim-partition-merge` |
 | `-same-source-adjacent` | 关，`GRHSIM_PARTITION_SAME_SOURCE_ADJACENT=1` 开启 | 精确模式下要求初始同源合并双方有直接数据依赖，P-01 | `grhsim-partition-merge` |
+| `-topo-mincut` | 关，`GRHSIM_PARTITION_TOPO_MINCUT=1` 开启 | 容量内按拓扑序做最小割装箱，P-05 | `grhsim-partition-merge` |
 | `-boundary-cost`、`-fixed-cost`、`-wake-cost` | 依分图模式和 pass 取值 | 发布、进入和陪跑代价，P-05、P-06 | `grhsim-partition-merge`、`grhsim-partition-duplicate` |
 | `-epsilon`、`-max-members`、`-decisions-output`／`--duplicate-decisions` | 0、4、空，驱动默认关闭决定表 | 复制预算占图内运算总数的比例、生产者成员上限和决定表，P-06 | `grhsim-partition-duplicate` |
 | `-widths`、`-cse`、`-dead`、`-selects`、`-loads`、`-known-bits`、`-wide-slices`、`-aggregates`、`-effect-nodes` | 均开 | 节点内改写和读写计划，P-13、S-11、S-13、S-14、S-16、S-23、S-24 | `grhsim-partition-local` |

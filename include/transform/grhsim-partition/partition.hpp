@@ -149,6 +149,7 @@ struct Schedule {
     bool unboundedSameSource = false;
     bool exactWakeSources = false;
     bool sameSourceAdjacent = false;
+    bool topoMinCut = false;
     bool sameActivity = false;
     bool splitActivity = false;
     std::size_t splitActivityMinMembers = defaultSplitActivityMinMembers;

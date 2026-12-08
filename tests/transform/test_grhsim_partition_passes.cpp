@@ -7,6 +7,7 @@
 #include "transform/grhsim-partition/partition.hpp"
 #include "transform/pass_factory.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <iostream>
 #include <stdexcept>
@@ -321,6 +322,97 @@ partition::NodeId ownerOf(const partition::Schedule& schedule, OperationId opera
     throw std::runtime_error("Operation has no partition owner");
 }
 
+void testTopoMinCut()
+{
+    Fixture f;
+    auto& graph = f.graph;
+    const auto a = f.input("a");
+    const auto b = f.input("b");
+    const auto c = f.input("c");
+    const auto d = f.input("d");
+    const auto e = f.input("e");
+    const auto tail = f.input("tail");
+    const auto edge = f.add(sim::op::edgeDetect, "edge", {f.input("clock")});
+    graph.setAttr(edge, "edge", std::string("posedge"));
+    graph.setAttr(edge, "prevInit", std::string("1'h0"));
+    graph.setAttr(edge, "sampleScope", std::string("event-round"));
+    graph.setAttr(edge, "historyUpdate", std::string("unconditional"));
+
+    // Strictly growing wake-source sets keep the combination nodes in this order.
+    const auto concatenate = [&](std::string_view name, std::initializer_list<ValueId> bits) {
+        const auto operation = f.add(grh::op::concat, name, bits);
+        auto type = f.bit;
+        type.width = static_cast<int32_t>(bits.size());
+        graph.setValueLogicalType(f.value(operation), type);
+        return operation;
+    };
+    const auto first = f.add(grh::op::bitNot, "first", {a});
+    const auto producer = f.add(grh::op::bitOr, "producer", {a, b});
+    const auto shared = f.value(producer);
+    const auto spacer = concatenate("spacer", {a, b, c});
+    const auto use1 = concatenate("use1", {shared, shared, c, d});
+    const auto use2 = concatenate("use2", {shared, c, d, e});
+    const auto last = concatenate("last", {a, b, c, d, e, tail});
+    const auto call = f.add(sim::op::systemTask, "call",
+                           {f.value(edge), a, f.value(first), f.value(spacer), f.value(use1),
+                            f.value(use2), f.value(last)}, false);
+    graph.setAttr(call, "name", std::string("$display"));
+    graph.setAttr(call, "procKind", std::string("always"));
+    graph.setAttr(call, "hasTiming", true);
+    graph.setAttr(call, "eventDriven", true);
+    const auto after = f.add(grh::op::bitNot, "after", {a});
+    const std::vector tailMembers{
+        concatenate("after2", {a, b}),
+        concatenate("after3", {a, b, c}),
+        concatenate("after4", {a, b, c, d}),
+        concatenate("after5", {a, b, c, d, e}),
+    };
+    const auto state = f.add(grh::op::registerDecl, "state", {}, false);
+    grh::setStateLogicalType(graph, state, f.bit);
+    const auto write = f.add(sim::op::registerWritePort, "write", {f.value(edge), a, b}, false);
+    graph.setAttr(write, "regSymbol", std::string("state"));
+    graph.setAttr(write, "writerOrder", int64_t{0});
+    const auto afterWrite = concatenate("after_write", {a, b, c, d, e, tail});
+
+    const auto run = [&](std::string_view threads, bool enabled) {
+        f.pass("grhsim-partition-cones", threads);
+        f.pass("grhsim-partition-coarsen", threads);
+        const std::string_view options[]{threads, "-capacity=4", "-partition-mode=equal", "-topo-mincut"};
+        f.runPass("grhsim-partition-merge", std::span(options).first(enabled ? 4 : 3));
+        f.pass("grhsim-partition-order", threads);
+        f.pass("grhsim-partition-verify", threads);
+        return partition::readSchedule(graph);
+    };
+    const auto publishesShared = [&](const partition::Schedule& schedule) {
+        return std::ranges::any_of(schedule.boundaries, [&](const auto& boundary) {
+            return boundary.value == shared && !boundary.consumers.empty();
+        });
+    };
+    const auto baseline = run("-threads=1", false);
+    require(baseline.nodes.size() == 14 && publishesShared(baseline),
+            "fixture must start with separate nodes and a shared publication");
+    const auto serial = run("-threads=1", true);
+    const std::vector middle{producer, spacer, use1, use2};
+    require(serial.nodes.size() == 8 && !publishesShared(serial) &&
+            std::ranges::is_permutation(serial.nodes[ownerOf(serial, producer)].members, middle),
+            "mincut must keep all users of the shared value together within capacity");
+    require(serial.nodes[ownerOf(serial, call)].members == std::vector{call} &&
+            ownerOf(serial, last) != ownerOf(serial, after),
+            "mincut must respect the call boundary");
+    require(serial.nodes[ownerOf(serial, after)].members == std::vector{after} &&
+            std::ranges::is_permutation(serial.nodes[ownerOf(serial, tailMembers.front())].members, tailMembers),
+            "equivalent cuts must use the earlier predecessor");
+    require(serial.nodes[ownerOf(serial, write)].members == std::vector{write} &&
+            serial.nodes[ownerOf(serial, afterWrite)].members == std::vector{afterWrite},
+            "mincut must respect the write boundary");
+    const auto parallel = run("-threads=4", true);
+    require(serial.compute == parallel.compute && serial.nodes.size() == parallel.nodes.size(),
+            "mincut compute order changed with thread count");
+    for (partition::NodeId i = 0; i < serial.nodes.size(); ++i)
+        require(serial.nodes[i].members == parallel.nodes[i].members,
+                "mincut membership changed with thread count");
+}
+
 void testExactWakeSources()
 {
     Fixture f;
@@ -540,6 +632,7 @@ int main()
         testWakeSources();
         testExactWakeSources();
         testFixedWakeCost();
+        testTopoMinCut();
         testUnlimitedSameSources();
         testIndependentWriteCapacity();
         testCostAbsorbsSmallNode();

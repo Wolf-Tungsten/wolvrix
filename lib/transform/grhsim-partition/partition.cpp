@@ -579,8 +579,100 @@ enum class PartitionStep {
     AdjacentCost,
     GraphCost,
     CompactPartition,
+    TopoMinCut,
     SplitActivity,
 };
+
+struct TopoBox {
+    uint32_t first;
+    uint32_t end;
+    std::size_t members;
+};
+
+void chooseTopoBoxes(const Graph& graph, std::span<const Node> run, uint32_t first,
+                     std::span<const uint32_t> positions, std::span<const uint32_t> owners,
+                     std::size_t capacity, std::vector<TopoBox>& boxes)
+{
+    if (run.size() == 1) {
+        boxes.push_back({first, first + 1, run.front().members.size()});
+        return;
+    }
+    const auto end = first + static_cast<uint32_t>(run.size());
+    std::size_t totalMembers = 0;
+    for (const auto& node : run)
+        totalMembers += node.members.size();
+    if (totalMembers <= capacity) {
+        boxes.push_back({first, end, totalMembers});
+        return;
+    }
+
+    // A value stops crossing nodes exactly when its producer and every
+    // Compute reader share a box. By topological order, only the last reader
+    // matters. Values with readers beyond this run always cross a box.
+    std::vector<std::vector<uint32_t>> lastReaders(run.size());
+    for (uint32_t i = 0; i < run.size(); ++i) {
+        auto& readers = lastReaders[i];
+        for (const auto member : run[i].members) {
+            for (const auto value : graph.opResults(member)) {
+                auto last = first + i;
+                for (const auto& use : graph.valueUsers(value)) {
+                    const auto position = positions[use.operation.index];
+                    if (position == noUnit || owners[position] == last ||
+                        (use.operandIndex >= 2 && isDelayedDisplay(graph, use.operation)))
+                        continue;
+                    last = std::max(last, owners[position]);
+                    if (last >= end)
+                        break;
+                }
+                if (last > first + i && last < end)
+                    readers.push_back(last - first);
+            }
+        }
+        std::ranges::sort(readers);
+    }
+
+    struct Prefix {
+        std::size_t saved;
+        uint32_t boxCount;
+        uint32_t previous;
+        std::size_t members;
+    };
+    // For a box ending at j, count the values internalized by each extra
+    // producer brought into the window. Charge each value at its producer.
+    std::vector<Prefix> best(run.size() + 1);
+    std::size_t windowBegin = 0;
+    std::size_t windowMembers = 0;
+    std::vector<std::size_t> internal(run.size());
+    for (uint32_t j = 1; j <= run.size(); ++j) {
+        const auto added = run[j - 1].members.size();
+        while (!fitsCapacity(capacity, windowMembers, added))
+            windowMembers -= run[windowBegin++].members.size();
+        windowMembers += added;
+        auto& current = best[j];
+        current.boxCount = noUnit;
+        std::size_t members = 0;
+        std::size_t saved = 0;
+        for (uint32_t i = j; i-- > windowBegin;) {
+            members += run[i].members.size();
+            const auto& readers = lastReaders[i];
+            auto& count = internal[i];
+            while (count < readers.size() && readers[count] < j)
+                ++count;
+            saved += count;
+            const auto candidate = best[i].saved + saved;
+            const auto boxCount = best[i].boxCount + 1;
+            if (candidate > current.saved ||
+                (candidate == current.saved && boxCount <= current.boxCount)) {
+                // The scan visits smaller predecessors last.
+                current = {candidate, boxCount, i, members};
+            }
+        }
+    }
+    const auto boxStart = boxes.size();
+    for (uint32_t j = run.size(); j > 0; j = best[j].previous)
+        boxes.push_back({first + best[j].previous, first + j, best[j].members});
+    std::ranges::reverse(std::span(boxes).subspan(boxStart));
+}
 
 constexpr std::string_view decodeFamilyAction = "decodeFamilyMerge";
 constexpr std::string_view sameSourceAction = "sameSourceMerge";
@@ -588,6 +680,7 @@ constexpr std::string_view sameActivityAction = "sameActivityMerge";
 constexpr std::string_view privateProducerAction = "privateProducerMerge";
 constexpr std::string_view adjacentCostAction = "adjacentCostMerge";
 constexpr std::string_view graphCostAction = "graphCostMerge";
+constexpr std::string_view topoMinCutAction = "topoMinCutMerge";
 constexpr std::string_view splitActivityAction = "splitActivity";
 constexpr std::string_view writeGroupAction = "writeGroup";
 constexpr std::string_view callSingletonAction = "callSingleton";
@@ -597,6 +690,7 @@ constexpr std::string_view sameActivityActions[] = {sameActivityAction};
 constexpr std::string_view privateActions[] = {privateProducerAction};
 constexpr std::string_view adjacentActions[] = {adjacentCostAction};
 constexpr std::string_view graphActions[] = {graphCostAction};
+constexpr std::string_view topoMinCutActions[] = {topoMinCutAction};
 constexpr std::string_view splitActivityActions[] = {splitActivityAction};
 
 constexpr AgendaStep<PartitionStep> partitionAgenda[] = {
@@ -608,12 +702,13 @@ constexpr AgendaStep<PartitionStep> partitionAgenda[] = {
     {PartitionStep::AdjacentCost, adjacentActions, CandidateSelection::All, AgendaStop::AfterScan},
     {PartitionStep::GraphCost, graphActions, CandidateSelection::All, AgendaStop::AfterScan},
     {PartitionStep::CompactPartition, {}, CandidateSelection::All, AgendaStop::AfterScan},
+    {PartitionStep::TopoMinCut, topoMinCutActions, CandidateSelection::All, AgendaStop::AfterScan},
     {PartitionStep::SplitActivity, splitActivityActions, CandidateSelection::All, AgendaStop::AfterScan},
 };
 
 constexpr std::string_view partitionPhaseNames[] = {
     "InitialCombinational", "InitialEffects", "SameActivity", "PrivateProducers",
-    "RebuildCombinational", "AdjacentCost", "GraphCost", "CompactPartition", "SplitActivity",
+    "RebuildCombinational", "AdjacentCost", "GraphCost", "CompactPartition", "TopoMinCut", "SplitActivity",
 };
 
 uint64_t lastSampleWord(guide::BitView bits)
@@ -1674,15 +1769,75 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
                 return positions[operation.index];
             });
     };
+    std::vector<uint8_t> topoMovable;
     const auto compactPartition = [&] {
         std::vector<Node> compacted;
         compacted.reserve(schedule.nodes.size());
-        for (const auto node : topological)
-            if (!schedule.nodes[node].members.empty())
+        if (schedule.topoMinCut)
+            topoMovable.reserve(topological.size());
+        for (const auto node : topological) {
+            if (!schedule.nodes[node].members.empty()) {
+                if (schedule.topoMinCut)
+                    topoMovable.push_back(movable[node]);
                 compacted.push_back(std::move(schedule.nodes[node]));
+            }
+        }
         for (std::size_t i = combCount; i < schedule.nodes.size(); ++i)
             compacted.push_back(std::move(schedule.nodes[i]));
         schedule.nodes = std::move(compacted);
+    };
+    const auto topoMinCut = [&] {
+        // The compact order contains the combinational DAG, followed by the
+        // write and call nodes. Recover their boundaries from the unit order.
+        std::vector<uint32_t> intervals(units.size());
+        uint32_t interval = 0;
+        for (uint32_t i = 0; i < units.size(); ++i) {
+            intervals[i] = interval;
+            if (rows[i].kind != NodeKind::Combinational || rows[i].external)
+                ++interval;
+        }
+        for (uint32_t node = 0; node < schedule.nodes.size(); ++node)
+            for (const auto member : schedule.nodes[node].members)
+                owners[positions[member.index]] = node;
+
+        const auto runInterval = [&](uint32_t node) {
+            const auto& members = schedule.nodes[node].members;
+            if (!topoMovable[node] || members.size() > capacity)
+                return noUnit;
+            const auto first = intervals[positions[members.front().index]];
+            return std::ranges::all_of(members, [&](OperationId op) {
+                return intervals[positions[op.index]] == first;
+            }) ? first : noUnit;
+        };
+        std::vector<TopoBox> boxes;
+        for (uint32_t first = 0; first < topoMovable.size();) {
+            const auto id = runInterval(first);
+            auto end = first + 1;
+            if (id != noUnit)
+                while (end < topoMovable.size() && runInterval(end) == id)
+                    ++end;
+            chooseTopoBoxes(graph, std::span(schedule.nodes).subspan(first, end - first), first,
+                            positions, owners, capacity, boxes);
+            first = end;
+        }
+        // Concatenating consecutive DAG nodes preserves producer-before-user
+        // order within each box. Keep protected and effect nodes in place.
+        std::vector<Node> packed;
+        packed.reserve(boxes.size() + schedule.nodes.size() - topoMovable.size());
+        for (const auto& box : boxes) {
+            auto& node = schedule.nodes[box.first];
+            if (box.end > box.first + 1) {
+                node.members.reserve(box.members);
+                for (auto i = box.first + 1; i < box.end; ++i) {
+                    const auto& members = schedule.nodes[i].members;
+                    node.members.insert(node.members.end(), members.begin(), members.end());
+                }
+            }
+            packed.push_back(std::move(node));
+        }
+        for (std::size_t node = topoMovable.size(); node < schedule.nodes.size(); ++node)
+            packed.push_back(std::move(schedule.nodes[node]));
+        schedule.nodes = std::move(packed);
     };
     runAgenda(std::span<const Step>{partitionAgenda}, [&](const Step& step) {
         switch (step.work) {
@@ -1701,6 +1856,11 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         case PartitionStep::AdjacentCost: adjacentCost(step); break;
         case PartitionStep::GraphCost: graphCost(step); break;
         case PartitionStep::CompactPartition: compactPartition(); break;
+        case PartitionStep::TopoMinCut:
+            if (!schedule.topoMinCut || !step.enables(topoMinCutAction))
+                return;
+            topoMinCut();
+            break;
         case PartitionStep::SplitActivity:
             if (schedule.splitActivity && model.sampleCount())
                 metrics.splitActivity = splitActivity(graph, schedule, context, step, positions, rows, true);

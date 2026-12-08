@@ -8,7 +8,7 @@
 | P-02 | 划定执行锥并建立 Compute 单元 | 分配操作的执行域，登记可见值，再把 Compute 主归属的操作排成候选扫描使用的单运算单位。 |
 | P-03 | 按状态和门分配写节点与调用节点 | 按状态和规范门归并写口，各调用单独成节点。 |
 | P-04 | 将私有生产者并入唯一组合读者 | 将只有一个组合节点读取的私有生产者移到该节点，重新建立组合拓扑和候选指纹。 |
-| P-05 | 按活动代价收缩组合节点 | 按相邻序或图边选对，用发布和节点进入收益权衡额外执行代价。 |
+| P-05 | 按活动代价收缩组合节点 | 按相邻序或图边选对，用发布和节点进入收益权衡额外执行代价。可在压实后按拓扑序和跨箱值数装箱。 |
 | P-06 | 在运算数预算内复制或吸收小生产者 | 用预算内的本地运算替代可获益的跨节点传值。 |
 | P-07 | 将交错门和成环状态的写口剥离到 NBA | 按门的交错和依赖环选出状态，将其全部写口及供数整理到 NBA 路径。 |
 | P-08 | 按就绪写优先确定 Compute 顺序 | 对合法依赖图作拓扑扫描，优先排入就绪写节点，并取出依赖图已建的状态访问表。 |
@@ -165,8 +165,8 @@
 
 ### P-05 按活动代价收缩组合节点
 
-- **做什么** 以节省值发布和节点进入的收益权衡额外执行代价。收缩后保留左侧代表，合并成员、权重、唤醒源与画像集合。
-- **何时适用** 两节点可移动、同效果区间、合计权重 `≤K`。设 `U(X,Y)=sourceWeight(X,Y)`。P-01 精确模式取 `U(X,Y)=|X∖Y|`，默认指纹则每通道令 `o=popcount(Y)`、`u=popcount(X&~Y)`。任一通道 `o+u=64` 时 `U=256`，否则取四通道 `log1p(u/(64−o−u)) / −log1p(−1/64)` 的平均再四舍五入。`B/F/W` 分别为边界发布、节点进入、唤醒的代价权重，`WL/WR` 为左右节点权重。
+- **做什么** `AdjacentCost` 和 `GraphCost` 以节省值发布和节点进入的收益权衡额外执行代价。收缩后保留左侧代表，合并成员、权重、唤醒源与画像集合。`TopoMinCut` 按压实后的组合拓扑序做容量内的最小割装箱，仅使用图结构和成员数。
+- **何时适用** `AdjacentCost` 和 `GraphCost` 要求两节点可移动、同效果区间、合计权重 `≤K`。设 `U(X,Y)=sourceWeight(X,Y)`。P-01 精确模式取 `U(X,Y)=|X∖Y|`，默认指纹则每通道令 `o=popcount(Y)`、`u=popcount(X&~Y)`。任一通道 `o+u=64` 时 `U=256`，否则取四通道 `log1p(u/(64−o−u)) / −log1p(−1/64)` 的平均再四舍五入。`B/F/W` 分别为边界发布、节点进入、唤醒的代价权重，`WL/WR` 为左右节点权重。
 - **选择候选**
 
   | 日程步 | 选对和合法化 |
@@ -177,8 +177,11 @@
   | 上一项不适用，右侧所有外部前驱早于左秩 | 收缩到左秩，保留较早秩的节点为代表。 |
   | 仍需查替代路径 | 在两秩间沿左侧后继、右侧前驱搜索。两侧相交或达到上限后还须访问一条邻接记录时拒绝该对，否则前驱、合并节点、后继按序重占原秩槽。 |
   | `CompactPartition` | 图模式按更新后的秩排列组合节点，并按原单位位置重排各节点成员。使用本日程的模式最后按组合拓扑压实非空节点，再按原编号追加效果节点。 |
+  | `TopoMinCut` | 压实后、活动拆分前，取拓扑序中连续的可移动组合节点。以 `-capacity` 限制成员运算总数。按原单位顺序的写口、调用和外部效果划分区间，保护节点、跨区间的既有节点和超容量的既有节点单置。 |
 
   双向搜索合计处理至多 256 条邻接记录，包含随后跳过的项。检查第 257 条前拒绝该对。
+
+  对连续区间用 `T[j] = min(T[i] + C(i,j))` 求最优前缀，`[i,j)` 是容量内的一个箱。`C(i,j)` 按箱内定义值计数，每个有箱外 Compute 读者的值计 1。把每个值的代价归给定义箱，多个箱读取同一个值也只计一次。对区间内的组合读者，拓扑序保证最远读者可以代表全部读者是否在箱内。区间外的 Compute 读者始终在箱外。状态读 `XV` 按状态声明去重，装箱时视为常量。实现只在容量允许的窗口内枚举切点，累加内化值数以求同一个最优解。并列时优先选总箱数较少的方案，仍并列时取较小的前缀切点 `i`。回溯后按拓扑序收缩各箱。
 - **变体**
 
   | 条件 | 结果 |
@@ -186,8 +189,8 @@
   | `legacy`（默认） | 使用指纹时，任一侧某通道占位 `>56` 则拒绝。令 `extra=WL*U(R,L)+WR*U(L,R)`，`saved` 是被右节点引用的不同左节点结果数，第三方仍读取也计。`overlap` 为交集与并集之比，指纹用四通道置位和，精确模式用集合大小，并集空取 1，`F=0` 时忽略这一项。无值边时，`F=0` 保留边界，`F>0` 允许进入同一严格正收益判据 `B*saved+F*overlap>W*extra`。 |
   | `adjacent` 或 `graph`，任一侧没有画像命中或未指定画像 | 使用指纹时，任一侧某通道占位 `>56` 则拒绝。令 `l=U(L,R)`、`r=U(R,L)`，相同唤醒源键时 `l=r=0`。共同频次 `b=min(max(U(L,∅)−l,0),max(U(R,∅)−r,0))`，精确模式等于交集大小。用 `l,r,b` 计算下述共同判据。 |
   | `adjacent` 或 `graph`，两侧均有画像命中，零执行也算命中 | 每侧取私有搬移后成员命中的旧节点 ID 去重，合并后取并集。画像给出每旧节点执行率 `p=executions/N`。两侧共有、左独有、右独有 ID 的未命中率为 `mC,mL,mR`，各为组内 `∏(1−p)`，空组取 1。同一旧 ID 同时命中两侧，不同旧 ID 的边际执行事件按独立估算，输入计数不包含它们的共现次数。令 `b=1−mC+mC*(1−mL)*(1−mR)`、`l=mC*(1−mL)*mR`、`r=mC*mL*(1−mR)`，用下述共同判据。此分支允许某通道超过 56 位。 |
-  | `equal` | 跳过相邻及图邻居代价收缩，保留初始分组、私有并入和拓扑重建的结果。拒绝画像，仍解析代价参数。 |
-  | `pack` | 使用 P-01 的拓扑装箱和 P-03 的效果建组，跳过 `SameActivity`、`PrivateProducers`、`RebuildCombinational`、`AdjacentCost`、`GraphCost`、`CompactPartition` 和 `SplitActivity`。分图驱动跳过指导模型及签名加载。复制预算按 0 处理，定序后跳过 P-11、P-12。 |
+  | `equal` | 跳过相邻及图邻居代价收缩，压实初始分组、私有并入和拓扑重建的结果，按开关执行 `TopoMinCut`。拒绝画像，仍解析代价参数。 |
+  | `pack` | 使用 P-01 的拓扑装箱和 P-03 的效果建组，跳过 `SameActivity`、`PrivateProducers`、`RebuildCombinational`、`AdjacentCost`、`GraphCost`、`CompactPartition`、`TopoMinCut` 和 `SplitActivity`。分图驱动跳过指导模型及签名加载。复制预算按 0 处理，定序后跳过 P-11、P-12。 |
 
   `adjacent`、`graph` 共用的判据为 `extra=WL*r+WR*l`。若 `F*b>W*extra` 则直接收缩，否则统计右节点引用且当前归左侧代表的不同值数 `saved`，要求 `F*b+B*saved*(l+b)>W*extra`。
 - **参数**
@@ -195,10 +198,12 @@
   | 控制 | 入口与默认 |
   | --- | --- |
   | 模式 | `-partition-mode=MODE` 默认 `legacy`。独立驱动 `--partition-mode`、整机 `--event-staged-partition-mode` 默认 `None`，`GRHSIM_PARTITION_MODE` 默认空，缺省省略转发。 |
+  | 拓扑最小割 | `-topo-mincut` 默认关。GRHSIM 驱动读取 `GRHSIM_PARTITION_TOPO_MINCUT`，设为 `1` 时启用。 |
   | 画像 | `-partition-profile=PATH` 默认空，独立驱动 `--partition-profile`、整机 `--event-staged-partition-profile` 默认 `None`，`GRHSIM_PARTITION_FREQUENCY_PROFILE` 默认空。只允许 `adjacent`、`graph`。文件为空白分隔的头 `evals N` 与 `opOrdinal nodeId executions` 行，`N>0`，序号 `opOrdinal` 按 `graph.operations()` 从 1 起，不超过图内运算总数且不得重复，`nodeId` 是 32 位无符号旧节点 ID，`0≤executions≤N`，同一 ID 的执行率须相同。 |
   | 容量及代价 | `K` 见 P-01。`legacy` 的 `B/F/W` 默认 `4/0/1`，其余模式解析为 `8/40/1`。`-boundary-cost=N`、`-wake-cost=N` 为正整数，`-fixed-cost=N` 为非负整数，三者上限 `INT64_MAX`。`--boundary-cost` 和整机 `--event-staged-boundary-cost` 默认 `None`，`GRHSIM_PARTITION_BOUNDARY_COST` 默认空。`--fixed-cost` 与整机 `--event-staged-fixed-cost` 默认 0，只有非零值转发。香山专用及 ROB 包装读取 `GRHSIM_PARTITION_FIXED_COST`，默认为 0。`legacy` 分图 pass 缺省 `-fixed-cost` 时也读取该环境变量，`0` 或未设时关闭无值边收缩，`1` 用最小正进入代价启用，显式 pass 参数优先。无外围 `wake-cost` 入口。 |
 - **例子** 两个已进入 `AdjacentCost` 的相邻组合节点各有 17 个成员，唤醒指纹相同且未超过饱和限制，没有跨节点值边，此时 `overlap=1`、`extra=0`、`saved=0`。`F=0` 保留两节点，`F=1` 在其他合法条件通过时收缩为一节点。相邻 `[and(a,b)]` 和 `[mux(a,b,c)]` 的三源互异且指纹无碰撞时，`overlap=2/3`、`extra=1`、`saved=0`，`F=1` 仍保留两节点。
-- **代码位置** `lib/transform/grhsim-partition/partition.cpp` · `partitionAgenda`、`partitionGraph`、`AdjacentCost`、`adjacentCostMerge`、`validCostPair`、`profitable`、`profitableLegacyMerge`、`sourceOverlap`、`sourceWeight`、`staticFrequency`、`saturatedSources`、`localValueEdges`、`PartitionProfile::PartitionProfile`、`PartitionProfile::owner`、`PartitionProfile::frequency`、`mergeProfiles`、`profitableCostMerge`、`fitsCapacity`、`GraphCost`、`CompactPartition`、`graphCostMerge`、`CandidateGraph::CandidateGraph`、`CandidateGraph::rank`、`CandidateGraph::prepare`、`CandidateGraph::contract`、`Owners::find`、`Owners::join`、`sortUnique`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`、`PartitionPass::run`；`include/transform/grhsim-partition/partition.hpp` · `defaultFixedCost`、`costPartitionFixedCost`。
+  `TopoMinCut` 输入为三个相邻单运算节点 `A、B、C`，`A` 的同一结果被 `B、C` 读取，`B` 的结果只被 `C` 读取。容量为 2 时，`[A] [B,C]` 的跨箱值数为 1，`[A,B] [C]` 为 2，所以输出 `[A] [B,C]`。容量为 1 时，输出 `[A] [B] [C]`，`A` 的结果只计 1 次，合计为 2。
+- **代码位置** `lib/transform/grhsim-partition/partition.cpp` · `partitionAgenda`、`partitionGraph`、`AdjacentCost`、`adjacentCostMerge`、`validCostPair`、`profitable`、`profitableLegacyMerge`、`sourceOverlap`、`sourceWeight`、`staticFrequency`、`saturatedSources`、`localValueEdges`、`PartitionProfile::PartitionProfile`、`PartitionProfile::owner`、`PartitionProfile::frequency`、`mergeProfiles`、`profitableCostMerge`、`fitsCapacity`、`GraphCost`、`CompactPartition`、`TopoMinCut`、`topoMinCutMerge`、`graphCostMerge`、`CandidateGraph::CandidateGraph`、`CandidateGraph::rank`、`CandidateGraph::prepare`、`CandidateGraph::contract`、`Owners::find`、`Owners::join`、`sortUnique`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`、`PartitionPass::run`；`include/transform/grhsim-partition/partition.hpp` · `defaultFixedCost`、`costPartitionFixedCost`。
 
 ### P-06 在运算数预算内复制或吸收小生产者
 
@@ -629,6 +634,7 @@
 | `GRHSIM_TRACK_PROVENANCE` | 环境值为 `1` 时启用 FIRRTL 来源，未设则关。LogPerf 包装的 `LOGPERF_PROVENANCE` 默认传 1。完整流程收集分图各 pass 的来源覆盖，按注册名标记 pass，指导模型用 `grhsim-guide`，统计用 `grhsim-stats/partition`。复制克隆保留来源，实现见 `lib/core/wolvrix.cpp` 的 `detail::firrtlProvenanceEnabled`。 |
 | `-sample-signatures=PREFIX`、`GRHSIM_GUIDE_SAMPLE_PREFIX` | 默认空。驱动将绝对文件前缀传给 `grhsim-guide`。采样前缀应与当前化简图对应。 |
 | `-same-activity`、`GRHSIM_PARTITION_SAME_ACTIVITY` | 直接调用 pass 时默认关，staged 脚本与 Make 默认开，可设为 `0` 关闭。执行 P-26 需要采样签名前缀。 |
+| `-topo-mincut`、`GRHSIM_PARTITION_TOPO_MINCUT` | 默认关，环境或 Make 取 `1` 时开启 P-05 的拓扑最小割装箱。 |
 | `-split-activity`、`GRHSIM_PARTITION_SPLIT_ACTIVITY` | 默认关，环境或 Make 取 `1` 时开启 P-27。另需采样前缀。 |
 | `-split-activity-min-members=N`、`GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS` | 默认 4，设置 P-27 的最小签名组成员数。 |
 

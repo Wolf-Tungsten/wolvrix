@@ -52,6 +52,7 @@ struct Options {
     std::size_t capacity = defaultCapacity;
     bool unboundedSameSource = false;
     bool exactWakeSources = false;
+    bool sameSourceAdjacent = false;
     bool unboundedWrites = false;
     bool sameActivity = false;
     bool splitActivity = false;
@@ -224,6 +225,7 @@ public:
                     schedule.capacity = options_.capacity;
                     schedule.unboundedSameSource = options_.unboundedSameSource;
                     schedule.exactWakeSources = options_.exactWakeSources;
+                    schedule.sameSourceAdjacent = options_.sameSourceAdjacent;
                     schedule.unboundedWrites = options_.unboundedWrites;
                     schedule.sameActivity = options_.sameActivity;
                     schedule.splitActivity = options_.splitActivity;
@@ -673,6 +675,10 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         }
         if (argument == "-exact-wake-sources" && options.step == Step::Partition && seen.insert(key).second) {
             options.exactWakeSources = true;
+            continue;
+        }
+        if (argument == "-same-source-adjacent" && options.step == Step::Partition && seen.insert(key).second) {
+            options.sameSourceAdjacent = true;
             continue;
         }
         if (argument == "-same-activity" && options.step == Step::Partition && seen.insert(key).second) {

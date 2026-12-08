@@ -96,7 +96,7 @@
   | 条件 | 结果 |
   | --- | --- |
   | 已标注的等值解码族，所有行都在 Compute 且同区间。每个有 Compute 位置的非外部组合操作数生产者，其排序键须严格小于族内最早成员的键 | 以最早成员为锚，把全族放入一个无门组合节点，登记 `Node::decodeFamily`。权重 1、不可移动，接收时不限容量，初分区单位数扣掉 `族大小−1`。族表按常量排序，节点成员在私有并入后按原单位序重填。缺 Compute 行或原子性检查失败时整族回到普通分图。 |
-  | 当前单元非外部且未入族，同区间、与最后新建节点同源，目标可移动且容量允许 | 追加到最后创建的组合节点。默认要求四通道指纹全相等且各通道置位至多 20。精确模式比较集合身份，集合大小无限制。容量默认按 `WL≤K && WR≤K−WL` 检查，两侧权重分别为 `WL,WR`。不限容量时，已可移动的目标也能接收权重本身超过 `K` 的同源单元。 |
+  | 当前单元非外部且未入族，同区间、与最后新建节点同源，目标可移动且容量允许 | 追加到最后创建的组合节点。默认要求四通道指纹全相等且各通道置位至多 20。精确模式比较集合身份，集合大小无限制。开启同源数据相邻限制时，当前单元还须直接依赖目标节点中的成员。同一精确来源集合按拓扑顺序处理，因此直接依赖只能由目标节点成员指向当前单元。容量默认按 `WL≤K && WR≤K−WL` 检查，两侧权重分别为 `WL,WR`。不限容量时，已可移动的目标也能接收权重本身超过 `K` 的同源单元。 |
   | 组合单元未被接收 | 新建无门组合节点。仅当首成员非外部且权重 `≤K` 才可移动。`sample` 或 `external` 系统函数属 `External`，所建节点无唤醒源且不可移动，读其结果的普通组合节点按该值身份计源。 |
 
 - **拓扑装箱** `pack` 顺序扫描 P-02 的 Compute 单位，每个普通组合运算计一个成员，添入下一项会超容量时开新箱。写口及调用结束当前箱并按 P-03 成节点，其他 `External` 运算各自成节点。同一效果区间且全在 Compute 的解码族以首个比较为锚，把后置的字面常量定义提前至锚点，再将比较族单独成节点并结束当前箱。其他解码候选按普通组合运算处理。装箱后直接进入效果建组，随后进行依赖定序、写序合法化和调度校验。
@@ -107,6 +107,7 @@
   | 容量 | `-capacity=N` 取 `1…INT64_MAX`，`partition.py`、`emit.py`、`reference.py --capacity`、`GRHSIM_EVENT_PARTITION_CAPACITY` 缺省均为 192，直接调用 pass 的默认容量为 64。整机 staged 入口的 `--max-supernode-nodes` 省略时用 192，显式值为 `1…2147483647`。根 Make 的 `xs_firrtl_grhsim` staged 路径优先用 `GRHSIM_EVENT_PARTITION_CAPACITY`，空时用 `XS_GRHSIM_MAX_SUPERNODE_NODES`（默认 35）。检查点容量 0 在 `Schedule::capacityLimit()` 解释为 `size_t` 上限。 |
   | 同源容量豁免 | `-unbounded-same-source`、`--unbounded-same-source`、整机 `--event-staged-unbounded-same-source` 默认关。`GRHSIM_PARTITION_UNBOUNDED_SAME_SOURCE` 默认 `0`，取 `1` 转发。只放宽初始同源合并。 |
   | 精确唤醒源 | `-exact-wake-sources`、`--exact-wake-sources`、整机 `--event-staged-exact-wake-sources` 默认关。`GRHSIM_PARTITION_EXACT_WAKE_SOURCES` 默认 `0`，取 `1` 开启。 |
+  | 同源数据相邻 | `-same-source-adjacent` 默认关，GRHSIM 驱动读取 `GRHSIM_PARTITION_SAME_SOURCE_ADJACENT`（默认 `0`，取 `1` 开启）。只在精确唤醒源模式下为初始同源合并增加直接数据依赖条件。 |
 
   `minDecodeRows=8`，恰满 8 行即够。直接解码 pass 支持 `-top=NAME`、正整数 `-threads=N`，扫描串行。选图依次取显式名称、图模式已选图、设计的全部顶层，仅有一图时回退到该图。GRHSIM Python 驱动在化简循环后调用一次，早于化简校验、检查点、`grhsim-guide` 和定锥。无专用 Make 变量。
 - **例子** `i:u3` 的 `eq(i,0)` 到 `eq(i,7)` 标为族 0，重复比较保留原运算。八个入族比较同属一个效果区间且族的操作数生产者都先于最早成员时，同入一个权重为 1 的解码节点。原子性检查失败时逐个按普通组合单元分图。`pack` 容量为 2，Compute 拓扑序为 `[a,b,c,call,d,e]` 时，三个组合箱分别为 `[a,b]`、`[c]`、`[d,e]`，另建调用节点。

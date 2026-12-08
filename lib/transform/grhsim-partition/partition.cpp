@@ -1218,6 +1218,17 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
                 schedule.nodes[node].members.push_back(units[i]);
             },
         };
+        const auto readsLastNode = [&](uint32_t i) {
+            // An eligible target contains only exact-source peers appended in
+            // topological order. A dependency can only point into this unit.
+            const auto& members = schedule.nodes.back().members;
+            const auto operands = std::span(inputs).subspan(offsets[i], offsets[i + 1] - offsets[i]);
+            return std::ranges::any_of(operands, [&](const Operand& operand) {
+                return std::ranges::binary_search(members, operand.producer, {}, [&](OperationId member) {
+                    return positions[member.index];
+                });
+            });
+        };
         const Action sameSourceMerge{
             sameSourceAction,
             [&](const ActionContext& current, uint32_t i) {
@@ -1226,6 +1237,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
                        nodeComponents.back() == row.component &&
                        (current.partition.unboundedSameSource || fits(weights.back(), row.weight)) &&
                        (exact ? exactNodeSources.back() == exactSources[i]
+                                    && (!current.partition.sameSourceAdjacent || readsLastNode(i))
                               : sameSources(nodeSources.back(), sources[i]));
             },
             alwaysWorthwhile,

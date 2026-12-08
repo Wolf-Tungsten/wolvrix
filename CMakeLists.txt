@@ -142,6 +142,8 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/memory_read_retime.cpp
     lib/transform/multidriven_guard.cpp
     lib/transform/blackbox_guard.cpp
+    lib/transform/comb_lane_pack.cpp
+    lib/transform/comb_lane_pack_accumulate.cpp
     lib/transform/comb_loop_elim.cpp
     lib/transform/alias_analysis.cpp
     lib/transform/common_expr.cpp
@@ -465,6 +467,10 @@ target_link_libraries(transform-f32-split-nodes PRIVATE wolvrix-lib)
 target_compile_definitions(transform-f32-split-nodes PRIVATE
     WOLVRIX_F32_SPLIT_OUTPUT="${WOLF_SV_TEST_ARTIFACT_DIR}/f32-split-nodes")
 register_test_exe(transform-f32-split-nodes)
+
+add_executable(transform-comb-lane-pack tests/transform/test_comb_lane_pack_pass.cpp)
+target_link_libraries(transform-comb-lane-pack PRIVATE wolvrix-lib)
+register_test_exe(transform-comb-lane-pack)
 
 add_executable(transform-mem-to-reg-selection tests/transform/test_mem_to_reg_selection.cpp)
 target_link_libraries(transform-mem-to-reg-selection PRIVATE wolvrix-lib)

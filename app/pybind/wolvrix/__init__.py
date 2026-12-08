@@ -539,7 +539,8 @@ def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tupl
             value = local.pop(key, None)
             if value is not None:
                 text = str(int(value)) if isinstance(value, bool) else str(value)
-                compiled.append(f"-{key.replace('_', '-')}={text}")
+                option = "output-key" if key == "out_comb_lane_pack_report" else key.replace("_", "-")
+                compiled.append(f"-{option}={text}")
         _ensure_no_extra_named(canonical_name, local)
     elif canonical_name == "comb-loop-elim":
         compiled.extend(_compile_comb_loop_elim_kwargs(named))
@@ -598,6 +599,12 @@ def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tupl
 
 
 _GRH_PASS_OPTIONS = {
+    "comb-lane-pack": (
+        "min_group_size", "max_group_size", "min_packed_width", "max_packed_width",
+        "max_tree_nodes", "max_root_gap", "require_declared_roots", "enable_declared_roots",
+        "enable_storage_data_roots", "enable_mux", "skip_accumulate_sinks", "run_dce",
+        "semantics", "out_comb_lane_pack_report",
+    ),
     "expr-opt": ("top", "semantics"),
     "used-bits": ("top", "semantics"),
     "split-nodes": ("top", "semantics"),

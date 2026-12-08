@@ -3,6 +3,7 @@
 #include "transform/activity_schedule.hpp"
 #include "transform/alias_analysis.hpp"
 #include "transform/blackbox_guard.hpp"
+#include "transform/comb_lane_pack.hpp"
 #include "transform/comb_loop_elim.hpp"
 #include "transform/common_expr.hpp"
 #include "transform/constant_analysis.hpp"
@@ -30,6 +31,7 @@
 #include "transform/verify.hpp"
 #include "transform/xmr_resolve.hpp"
 
+#include <array>
 #include <charconv>
 #include <stdexcept>
 #include <utility>
@@ -54,6 +56,7 @@ namespace wolvrix::lib::transform
     {
         return {
             "blackbox-guard",
+            "comb-lane-pack",
             "comb-loop-elim",
             "dead-code-elim",
             "activity-schedule",
@@ -90,6 +93,81 @@ namespace wolvrix::lib::transform
                                    std::string &error)
     {
         std::string normalized = normalizePassName(name);
+        if (normalized == "comb-lane-pack")
+        {
+            CombLanePackOptions options;
+            using SizeOption = std::pair<std::string_view, std::size_t CombLanePackOptions::*>;
+            using BoolOption = std::pair<std::string_view, bool CombLanePackOptions::*>;
+            static constexpr std::array sizes{
+                SizeOption{"-min-group-size", &CombLanePackOptions::minGroupSize},
+                SizeOption{"-max-group-size", &CombLanePackOptions::maxGroupSize},
+                SizeOption{"-min-packed-width", &CombLanePackOptions::minPackedWidth},
+                SizeOption{"-max-packed-width", &CombLanePackOptions::maxPackedWidth},
+                SizeOption{"-max-tree-nodes", &CombLanePackOptions::maxTreeNodes},
+                SizeOption{"-max-root-gap", &CombLanePackOptions::maxRootGap},
+            };
+            static constexpr std::array flags{
+                BoolOption{"-require-declared-roots", &CombLanePackOptions::requireDeclaredRoots},
+                BoolOption{"-enable-declared-roots", &CombLanePackOptions::enableDeclaredRoots},
+                BoolOption{"-enable-storage-data-roots", &CombLanePackOptions::enableStorageDataRoots},
+                BoolOption{"-enable-mux", &CombLanePackOptions::enableMux},
+                BoolOption{"-skip-accumulate-sinks", &CombLanePackOptions::skipAccumulateSinks},
+                BoolOption{"-run-dce", &CombLanePackOptions::runDce},
+            };
+            for (std::size_t i = 0; i < args.size(); ++i)
+            {
+                const auto argument = args[i];
+                const auto equals = argument.find('=');
+                const auto name = argument.substr(0, equals);
+                const auto size = std::ranges::find(sizes, name, &SizeOption::first);
+                const auto flag = std::ranges::find(flags, name, &BoolOption::first);
+                if (size == sizes.end() && flag == flags.end() &&
+                    name != "-output-key" && name != "-semantics")
+                {
+                    error = "Unknown comb-lane-pack option: " + std::string(argument);
+                    return nullptr;
+                }
+                if (equals == std::string_view::npos && i + 1 == args.size())
+                {
+                    error = std::string(name) + " expects a value";
+                    return nullptr;
+                }
+                const auto value = equals == std::string_view::npos ? args[++i] : argument.substr(equals + 1);
+                if (size != sizes.end())
+                {
+                    auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(),
+                                                     options.*(size->second));
+                    if (ec == std::errc{} && end == value.data() + value.size())
+                        continue;
+                }
+                else if (flag != flags.end())
+                {
+                    if (value == "true" || value == "1" || value == "on")
+                    {
+                        options.*(flag->second) = true;
+                        continue;
+                    }
+                    if (value == "false" || value == "0" || value == "off")
+                    {
+                        options.*(flag->second) = false;
+                        continue;
+                    }
+                }
+                else if (name == "-output-key")
+                {
+                    options.outputKey = value;
+                    continue;
+                }
+                else if (value == "2state" || value == "4state")
+                {
+                    options.twoState = value == "2state";
+                    continue;
+                }
+                error = "Invalid " + std::string(name) + " value: " + std::string(value);
+                return nullptr;
+            }
+            return std::make_unique<CombLanePackPass>(std::move(options));
+        }
         if (normalized == "expr-opt" || normalized == "used-bits" || normalized == "split-nodes" || normalized == "constant-analysis" ||
             normalized == "alias-analysis" || normalized == "pattern-detect" || normalized == "common-expr")
         {

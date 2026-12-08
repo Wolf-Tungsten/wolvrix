@@ -1,5 +1,7 @@
 #include "transform/grhsim-partition/partition.hpp"
 
+#include "structure-phases.hpp"
+
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "transform/grhsim-partition/agenda.hpp"
@@ -44,6 +46,7 @@ void coarsenGraph(const Graph& graph, Schedule& schedule, std::size_t, const gui
         return schedule.cones.operations.at(op) != Cone::Compute;
     });
     schedule.units = std::move(units);
+    StructurePhases{}.record("coarsenGraph", schedule.units.size());
 }
 
 namespace {
@@ -480,6 +483,11 @@ constexpr AgendaStep<PartitionStep> partitionAgenda[] = {
     {PartitionStep::SplitActivity, splitActivityActions, CandidateSelection::All, AgendaStop::AfterScan},
 };
 
+constexpr std::string_view partitionPhaseNames[] = {
+    "InitialCombinational", "InitialEffects", "SameActivity", "PrivateProducers",
+    "RebuildCombinational", "AdjacentCost", "GraphCost", "CompactPartition", "SplitActivity",
+};
+
 uint64_t lastSampleWord(guide::BitView bits)
 {
     const auto tail = bits.samples % 64;
@@ -743,6 +751,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     schedule.epsilon = 0.0;
     auto& metrics = schedule.partitionMetrics;
     metrics = {.units = units.size()};
+    StructurePhases phases;
     if (units.empty())
         return;
     if (units.size() >= noUnit)
@@ -885,8 +894,10 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
     };
     if (schedule.partitionMode == PartitionMode::Pack) {
         packCombinational();
+        phases.record("InitialCombinational", schedule);
         const Step effects{PartitionStep::InitialEffects, effectActions, CandidateSelection::All, AgendaStop::AfterScan};
         initialEffects(effects);
+        phases.record("InitialEffects", schedule);
         return;
     }
 
@@ -1490,6 +1501,18 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
             if (schedule.splitActivity && model.sampleCount())
                 metrics.splitActivity = splitActivity(graph, schedule, context, step, positions, rows, true);
             break;
+        }
+        const auto phase = partitionPhaseNames[static_cast<std::size_t>(step.work)];
+        if (step.work == PartitionStep::PrivateProducers) {
+            // The owners have changed, but member lists are rebuilt in the next step.
+            if (phases.enabled()) {
+                std::vector<bool> live(schedule.nodes.size());
+                for (const auto owner : owners)
+                    live[owner] = true;
+                phases.record(phase, std::ranges::count(live, true));
+            }
+        } else {
+            phases.record(phase, schedule);
         }
     });
 }

@@ -176,6 +176,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-partition/local.cpp
     lib/transform/grhsim-partition/partition.cpp
     lib/transform/grhsim-partition/passes.cpp
+    lib/transform/grhsim-partition/structure.cpp
     lib/transform/grhsim-partition/shape.cpp
     lib/transform/grhsim-partition/skeleton.cpp
     lib/transform/grhsim-partition/verify.cpp

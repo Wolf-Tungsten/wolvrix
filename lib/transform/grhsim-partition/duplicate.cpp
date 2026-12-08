@@ -1,5 +1,7 @@
 #include "transform/grhsim-partition/partition.hpp"
 
+#include "structure-phases.hpp"
+
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/ops.hpp"
@@ -217,8 +219,10 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
     if (decisions)
         *decisions << "producer_members,removed,destination_members,new_wake_sources,copied_members\n";
     // The default path preserves the previous partition and checkpoint format.
-    if (!schedule.epsilon && !decisions)
+    if (!schedule.epsilon && !decisions) {
+        StructurePhases{}.record("DuplicateProducers", schedule);
         return;
+    }
 
     {
         Schedule boundaries;
@@ -230,6 +234,7 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
         schedule.nodes.swap(boundaries.nodes);
         if (!schedule.epsilon) {
             schedule.duplicateMetrics->after = schedule.duplicateMetrics->before;
+            StructurePhases{}.record("DuplicateProducers", schedule);
             return;
         }
     }
@@ -400,6 +405,7 @@ void duplicateGraph(Graph& graph, Schedule& schedule, const DuplicateOptions& op
     metrics.after = census(schedule);
     metrics.after.nodes -= metrics.removedNodes;
     schedule.boundaries.clear();
+    StructurePhases{}.record("DuplicateProducers", schedule);
 }
 
 } // namespace wolvrix::lib::transform::partition

@@ -1,5 +1,7 @@
 #include "transform/grhsim-partition/partition.hpp"
 
+#include "structure-phases.hpp"
+
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/ops.hpp"
@@ -286,6 +288,7 @@ Cones classifyCones(const Graph& graph, std::size_t threads, bool activityDriven
         if (producer && region[compute][producer.index] && external[value.index])
             result.visible.push_back(value);
     }
+    StructurePhases{}.record("classifyCones", result);
     return result;
 }
 

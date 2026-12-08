@@ -95,6 +95,7 @@
 | `-part` | 必填 | 选择 `simplify`、`partition` 或 `emit` 的结构统计 | `grhsim-stats` |
 | `-model-output` | 路径空 | 写出结构统计 JSON | `grhsim-stats` |
 | `-cross-node-values` | 默认关 | 附加跨节点值统计，完整驱动可用 `WOLVRIX_GRHSIM_CROSS_NODE_VALUES=1` 开启 | `grhsim-stats -part=partition` |
+| `-structure-output`、`-structure-depth`、`-structure-retained-instance` | 路径空、4、实例路径空 | 额外输出 F56 分图结构三口径及模块、成员清单 | `grhsim-stats -part=partition` |
 | `-checkpoint`、`--no-checkpoints`、`--[no-]store-grh-checkpoints` | pass 路径空，驱动按入口决定是否写 | 校验通过时保存检查点 | `grhsim-simplify-verify`、`grhsim-partition-verify`、`grhsim-partition-verify-plan` |
 | `-output`、香山 `--emit-cpp-dir` | pass 必填，香山脚本可推导 | 模型发射和发布目录，E-23 | `grhsim-emit` |
 | `GRHSIM_TRACK_PROVENANCE`、`LOGPERF_PROVENANCE` | 默认关，LogPerf 包装默认开 | FIRRTL 来源、覆盖与旁表，E-24 | — |

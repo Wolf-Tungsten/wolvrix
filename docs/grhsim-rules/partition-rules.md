@@ -590,6 +590,10 @@
 
 - **参数** `grhsim-stats -part=partition -model-output=PATH` 默认空，`run_partition` 将临时 `model.json` 在成功后移到输出目录，完整驱动写到 `partition/model.json`。该统计分支的 `-cross-node-values` 默认关，`run_partition(cross_node_values=…)` 开启后额外计至少有一个跨节点读者的已发布值。完整 GRHSIM 流程以环境 `WOLVRIX_GRHSIM_CROSS_NODE_VALUES` 恰为 `1` 开启，LogPerf staged 包装显式传 1。
 
+`writeStructureStats` 在 `-structure-output=DIR` 设置时另写 `structure.json`、`modules.tsv`、`members.tsv`。SN 取定序后 Compute 节点数及组合、写、调用分类。成员按实际运算计数，大小从 0 至 15 逐值分桶，再用 16–20、21–35、36–64、65–128、129+。普通数据 XV 取有 Compute 生产者和不同 Compute 读者的 SSA 边界值，分别对值、（值，读者节点）、（生产节点，读者节点）去重。状态 XV 使用 `Schedule::states` 的读者列表，每个状态声明作为虚拟生产者，分别对声明和（声明，读者节点）去重，数组或存储器的多个读取端口按同一声明归并。写入状态和纯定序边排除。已发布状态读取结果的跨节点 SSA 消费仍计普通数据传递。`e` 等于普通数据的（值，读者节点）对数，`published_values` 还包括 Event、Output、NBA 等外部阶段读者使用的发布值。
+
+模块实例以 FIRRTL 来源路径为先，其次取保留的模块层次符号（$ 分隔），缺失时单列 `(unattributed)`。按实际实例最多成员的归属统计节点，并列按实例路径排序。跨实例节点按完整实例路径判定。跨节点值按生产者实例归属。层次前缀使用 `-structure-depth=N`（默认 4），`-structure-retained-instance=PATH` 可保留指定实例整行。启用 `WOLVRIX_GRHSIM_STRUCTURE_PHASES` 时另记录分图日程各步骤计数到该环境变量指定的文件。实现见同目录 `structure.cpp`、`structure-phases.hpp`。
+
 ## 调度在 pass 之间的保存
 
 从定锥开始，pass 要求化简导入标记 `grhsim.simplify.imported=true` 与 `grhsim.model=event-staged`。选图依次尝试显式 `-top`、图核的唯一图、设计的唯一顶层或唯一图。内存模式下，cones 清除旧会话条目及图元数据后建立 `SessionSchedule`，后续分图 pass 按设计实例、图 ID 和修订匹配会话，除 stats 外处理前清除已验证标记，verify 成功后重新设置。元数据模式读图上已发布的调度。

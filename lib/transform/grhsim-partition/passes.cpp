@@ -2,6 +2,7 @@
 
 #include "../grhsim-event-session.hpp"
 #include "../grhsim-stats.hpp"
+#include "structure.hpp"
 #include "core/attributes.hpp"
 #include "transform/grhsim-partition/decode.hpp"
 #include "transform/grhsim-partition/shape.hpp"
@@ -66,6 +67,9 @@ struct Options {
     std::string top;
     std::filesystem::path checkpoint;
     std::filesystem::path statsOutput;
+    std::filesystem::path structureOutput;
+    std::size_t structureDepth = 4;
+    std::string structureRetainedInstance;
     std::filesystem::path decisionsOutput;
     std::filesystem::path partitionProfile;
 };
@@ -353,6 +357,12 @@ public:
                     if (!options_.statsOutput.empty()) {
                         writeStats(options_.statsOutput, schedule, stats, options_.crossNodeValues);
                         result.artifacts.push_back(options_.statsOutput.string());
+                    }
+                    if (!options_.structureOutput.empty()) {
+                        writeStructureStats(options_.structureOutput, graph, schedule, stats,
+                                            options_.structureDepth, options_.structureRetainedInstance);
+                        for (const auto file : {"structure.json", "modules.tsv", "members.tsv"})
+                            result.artifacts.push_back((options_.structureOutput / file).string());
                     }
                     return result;
                 }
@@ -744,6 +754,18 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
             if (key == "-model-output" && options.step == Step::Stats) {
                 options.statsOutput = value;
                 continue;
+            }
+            if (options.step == Step::Stats) {
+                if (key == "-structure-output") {
+                    options.structureOutput = value;
+                    continue;
+                }
+                if (key == "-structure-depth" && parsePositive(value, options.structureDepth))
+                    continue;
+                if (key == "-structure-retained-instance") {
+                    options.structureRetainedInstance = value;
+                    continue;
+                }
             }
         }
         error = "Invalid " + std::string(name) + " option: " + std::string(argument);

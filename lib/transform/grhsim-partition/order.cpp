@@ -1,5 +1,7 @@
 #include "transform/grhsim-partition/agenda.hpp"
 
+#include "structure-phases.hpp"
+
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/builders.hpp"
@@ -705,6 +707,11 @@ constexpr AgendaStep<OrderStep> orderAgenda[] = {
     {OrderStep::LegalizeAndOrder, {}, CandidateSelection::All, AgendaStop::AfterScan},
 };
 
+constexpr std::string_view orderPhaseNames[] = {
+    "PrepareStateAccess", "PeelInterleavedWriters", "BuildDependencies", "PeelCyclicWriters",
+    "ComputeTopologicalOrder", "GroupAnnotatedWrites", "LegalizeAndOrder",
+};
+
 enum class OrderedGraphStep {
     AnalyzeOrderedGraph,
     SinkPrivateComputations,
@@ -724,6 +731,11 @@ constexpr AgendaStep<OrderedGraphStep> orderedGraphAgenda[] = {
     {OrderedGraphStep::DelayCompatibleWrites, {}, CandidateSelection::All, AgendaStop::AfterScan},
     {OrderedGraphStep::ContractAdjacentWrites, mergeWritesActions, CandidateSelection::All, AgendaStop::AfterScan},
     {OrderedGraphStep::RefreshOrderedGraph, {}, CandidateSelection::All, AgendaStop::AfterScan},
+};
+
+constexpr std::string_view orderedGraphPhaseNames[] = {
+    "AnalyzeOrderedGraph", "SinkPrivateComputations", "DelayCompatibleWrites",
+    "ContractAdjacentWrites", "RefreshOrderedGraph",
 };
 
 } // namespace
@@ -893,6 +905,7 @@ WriteGrouping orderGraph(Graph& graph, Schedule& schedule, std::size_t threads, 
     };
 
     using Step = AgendaStep<OrderStep>;
+    StructurePhases phases;
     runAgenda(std::span<const Step>{orderAgenda}, [&](const Step& step) {
         switch (step.work) {
         case OrderStep::PrepareStateAccess: prepareStateAccess(); break;
@@ -903,6 +916,7 @@ WriteGrouping orderGraph(Graph& graph, Schedule& schedule, std::size_t threads, 
         case OrderStep::GroupAnnotatedWrites: groupAnnotatedWrites(); break;
         case OrderStep::LegalizeAndOrder: legalizeAndOrder(); break;
         }
+        phases.record(orderPhaseNames[static_cast<std::size_t>(step.work)], schedule);
     });
     return grouping;
 }
@@ -1236,6 +1250,7 @@ PartitionImprovement optimizeOrderedGraph(const Graph& graph, Schedule& schedule
         stats.readBeforeWriteNodes = std::ranges::count(blockedWrites, true);
     };
 
+    StructurePhases phases;
     runAgenda(std::span<const Step>{orderedGraphAgenda}, [&](const Step& step) {
         switch (step.work) {
         case OrderedGraphStep::AnalyzeOrderedGraph: analyzeOrderedGraph(); break;
@@ -1244,6 +1259,11 @@ PartitionImprovement optimizeOrderedGraph(const Graph& graph, Schedule& schedule
         case OrderedGraphStep::ContractAdjacentWrites: contractAdjacentWrites(step); break;
         case OrderedGraphStep::RefreshOrderedGraph: refreshOrderedGraph(); break;
         }
+        const auto phase = orderedGraphPhaseNames[static_cast<std::size_t>(step.work)];
+        if (step.work == OrderedGraphStep::ContractAdjacentWrites)
+            phases.record(phase, compacted.size());
+        else
+            phases.record(phase, schedule);
     });
     return stats;
 }

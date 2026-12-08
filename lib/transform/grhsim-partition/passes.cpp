@@ -10,6 +10,7 @@
 
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -757,8 +758,16 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         }
         if (!seen.contains("-boundary-cost"))
             options.boundaryCost = legacy ? defaultBoundaryCost : costPartitionBoundaryCost;
-        if (!seen.contains("-fixed-cost"))
+        if (!seen.contains("-fixed-cost")) {
             options.fixedCost = legacy ? defaultFixedCost : costPartitionFixedCost;
+            if (legacy) {
+                const auto* fixedCost = std::getenv("GRHSIM_PARTITION_FIXED_COST");
+                if (fixedCost && *fixedCost && !parseNonnegative(fixedCost, options.fixedCost)) {
+                    error = "Invalid GRHSIM_PARTITION_FIXED_COST: " + std::string(fixedCost);
+                    return nullptr;
+                }
+            }
+        }
     }
     return std::make_unique<PartitionPass>(name, std::move(options));
 }

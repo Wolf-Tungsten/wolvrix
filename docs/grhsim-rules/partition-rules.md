@@ -181,7 +181,7 @@
 
   | 条件 | 结果 |
   | --- | --- |
-  | `legacy`（默认） | 任一侧某通道占位 `>56` 则拒绝。令 `extra=WL*U(R,L)+WR*U(L,R)`，`saved` 是被右节点引用的不同左节点结果数，第三方仍读取也计。`overlap=Σpopcount(L_lane&R_lane)/Σpopcount(L_lane∪R_lane)`，并集空取 1，`F=0` 时直接取 0。无值边还要求较少的一侧成员数 `≤16` 且 `overlap≥0.5`。在所有适用条件通过时以 `B*saved+F*overlap>W*extra` 收缩。 |
+  | `legacy`（默认） | 任一侧某通道占位 `>56` 则拒绝。令 `extra=WL*U(R,L)+WR*U(L,R)`，`saved` 是被右节点引用的不同左节点结果数，第三方仍读取也计。`overlap=Σpopcount(L_lane&R_lane)/Σpopcount(L_lane∪R_lane)`，并集空取 1，`F=0` 时直接取 0。无值边时，`F=0` 保留边界，`F>0` 允许进入同一严格正收益判据 `B*saved+F*overlap>W*extra`。 |
   | `adjacent` 或 `graph`，任一侧没有画像命中或未指定画像 | 任一侧某通道占位 `>56` 则拒绝。令 `l=U(L,R)`、`r=U(R,L)`，相同指纹时 `l=r=0`。共同频次 `b=min(max(U(L,∅)−l,0),max(U(R,∅)−r,0))`。这些量只由唤醒源指纹估算。用 `l,r,b` 计算下述共同判据。 |
   | `adjacent` 或 `graph`，两侧均有画像命中，零执行也算命中 | 每侧取私有搬移后成员命中的旧节点 ID 去重，合并后取并集。画像给出每旧节点执行率 `p=executions/N`。两侧共有、左独有、右独有 ID 的未命中率为 `mC,mL,mR`，各为组内 `∏(1−p)`，空组取 1。同一旧 ID 同时命中两侧，不同旧 ID 的边际执行事件按独立估算，输入计数不包含它们的共现次数。令 `b=1−mC+mC*(1−mL)*(1−mR)`、`l=mC*(1−mL)*mR`、`r=mC*mL*(1−mR)`，用下述共同判据。此分支允许某通道超过 56 位。 |
   | `equal` | 跳过相邻及图邻居代价收缩，保留初始分组、私有并入和拓扑重建的结果。拒绝画像，仍解析代价参数。 |
@@ -194,8 +194,8 @@
   | --- | --- |
   | 模式 | `-partition-mode=MODE` 默认 `legacy`。独立驱动 `--partition-mode`、整机 `--event-staged-partition-mode` 默认 `None`，`GRHSIM_PARTITION_MODE` 默认空，缺省省略转发。 |
   | 画像 | `-partition-profile=PATH` 默认空，独立驱动 `--partition-profile`、整机 `--event-staged-partition-profile` 默认 `None`，`GRHSIM_PARTITION_FREQUENCY_PROFILE` 默认空。只允许 `adjacent`、`graph`。文件为空白分隔的头 `evals N` 与 `opOrdinal nodeId executions` 行，`N>0`，序号 `opOrdinal` 按 `graph.operations()` 从 1 起，不超过图内运算总数且不得重复，`nodeId` 是 32 位无符号旧节点 ID，`0≤executions≤N`，同一 ID 的执行率须相同。 |
-  | 容量及代价 | `K` 见 P-01。`legacy` 的 `B/F/W` 默认 `4/0/1`，其余模式解析为 `8/40/1`。`-boundary-cost=N`、`-wake-cost=N` 为正整数，`-fixed-cost=N` 为非负整数，三者上限 `INT64_MAX`。`--boundary-cost` 和整机 `--event-staged-boundary-cost` 默认 `None`，`GRHSIM_PARTITION_BOUNDARY_COST` 默认空。`--fixed-cost` 与整机 `--event-staged-fixed-cost` 默认 0，只有非零值转发，`GRHSIM_PARTITION_FIXED_COST` 由香山专用及 ROB 包装读取，默认 0。无外围 `wake-cost` 入口。 |
-- **例子** 相邻的 `[and(a,b)] [mux(a,b,c)]` 都可见且同区间，三源互异且指纹无碰撞。`legacy` 的 `overlap=2/3`、`extra=1`、`saved=0` → `F=0` 保留两节点，`F=4` 收缩为一节点。
+  | 容量及代价 | `K` 见 P-01。`legacy` 的 `B/F/W` 默认 `4/0/1`，其余模式解析为 `8/40/1`。`-boundary-cost=N`、`-wake-cost=N` 为正整数，`-fixed-cost=N` 为非负整数，三者上限 `INT64_MAX`。`--boundary-cost` 和整机 `--event-staged-boundary-cost` 默认 `None`，`GRHSIM_PARTITION_BOUNDARY_COST` 默认空。`--fixed-cost` 与整机 `--event-staged-fixed-cost` 默认 0，只有非零值转发。香山专用及 ROB 包装读取 `GRHSIM_PARTITION_FIXED_COST`，默认为 0。`legacy` 分图 pass 缺省 `-fixed-cost` 时也读取该环境变量，`0` 或未设时关闭无值边收缩，`1` 用最小正进入代价启用，显式 pass 参数优先。无外围 `wake-cost` 入口。 |
+- **例子** 两个已进入 `AdjacentCost` 的相邻组合节点各有 17 个成员，唤醒指纹相同且未超过饱和限制，没有跨节点值边，此时 `overlap=1`、`extra=0`、`saved=0`。`F=0` 保留两节点，`F=1` 在其他合法条件通过时收缩为一节点。相邻 `[and(a,b)]` 和 `[mux(a,b,c)]` 的三源互异且指纹无碰撞时，`overlap=2/3`、`extra=1`、`saved=0`，`F=1` 仍保留两节点。
 - **代码位置** `lib/transform/grhsim-partition/partition.cpp` · `partitionAgenda`、`partitionGraph`、`AdjacentCost`、`adjacentCostMerge`、`validCostPair`、`profitable`、`profitableLegacyMerge`、`sourceOverlap`、`sourceWeight`、`staticFrequency`、`saturatedSources`、`localValueEdges`、`PartitionProfile::PartitionProfile`、`PartitionProfile::owner`、`PartitionProfile::frequency`、`mergeProfiles`、`profitableCostMerge`、`fitsCapacity`、`GraphCost`、`CompactPartition`、`graphCostMerge`、`CandidateGraph::CandidateGraph`、`CandidateGraph::rank`、`CandidateGraph::prepare`、`CandidateGraph::contract`、`Owners::find`、`Owners::join`、`sortUnique`；`lib/transform/grhsim-partition/passes.cpp` · `makePartitionPass`、`PartitionPass::run`；`include/transform/grhsim-partition/partition.hpp` · `defaultFixedCost`、`costPartitionFixedCost`。
 
 ### P-06 在运算数预算内复制或吸收小生产者

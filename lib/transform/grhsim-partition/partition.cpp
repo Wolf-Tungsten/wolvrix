@@ -142,11 +142,8 @@ bool profitableLegacyMerge(const Graph& graph, const Schedule& schedule, const N
         for (const auto result : graph.opResults(member))
             saved += std::ranges::binary_search(operands, result.index);
     const auto overlap = schedule.fixedCost ? sourceOverlap(leftSources, rightSources) : 0.0L;
-    // A small neighboring node can save an invocation even with no value edge.
-    constexpr std::size_t smallNodeMembers = 16;
-    constexpr long double minNeighborOverlap = 0.5L;
-    if (!saved && (std::min(left.members.size(), right.members.size()) > smallNodeMembers ||
-                   overlap < minNeighborOverlap))
+    // With no publication savings, only the entry credit can pay for extra wakes.
+    if (!saved && !schedule.fixedCost)
         return false;
     const auto extra = static_cast<long double>(leftWeight) * sourceWeight(rightSources, leftSources) +
                        static_cast<long double>(rightWeight) * sourceWeight(leftSources, rightSources);

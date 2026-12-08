@@ -137,6 +137,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/redundant_elim.cpp
     lib/transform/dead_code_elim.cpp
     lib/transform/simplify.cpp
+    lib/transform/mem_to_reg.cpp
     lib/transform/memory_init_check.cpp
     lib/transform/memory_read_retime.cpp
     lib/transform/multidriven_guard.cpp
@@ -464,6 +465,10 @@ target_link_libraries(transform-f32-split-nodes PRIVATE wolvrix-lib)
 target_compile_definitions(transform-f32-split-nodes PRIVATE
     WOLVRIX_F32_SPLIT_OUTPUT="${WOLF_SV_TEST_ARTIFACT_DIR}/f32-split-nodes")
 register_test_exe(transform-f32-split-nodes)
+
+add_executable(transform-mem-to-reg-selection tests/transform/test_mem_to_reg_selection.cpp)
+target_link_libraries(transform-mem-to-reg-selection PRIVATE wolvrix-lib)
+register_test_exe(transform-mem-to-reg-selection)
 
 add_executable(transform-remove-singleton-state-axis tests/transform/test_remove_singleton_state_axis.cpp)
 target_link_libraries(transform-remove-singleton-state-axis PRIVATE wolvrix-lib)

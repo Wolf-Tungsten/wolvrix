@@ -43,6 +43,7 @@ with wolvrix.Session() as sess:
 | [`strip-debug`](strip-debug.md) | separate debug logic from main logic | DPI and system-task isolation |
 | [`xmr-resolve`](xmr-resolve.md) | resolve cross-module references | hierarchical cleanup |
 | [`memory-init-check`](memory-init-check.md) | validate memory initialization consistency | memory checking |
+| [`mem-to-reg`](mem-to-reg.md) | lower selected small register arrays to scalar rows | memory scalarization |
 | [`repcut`](repcut.md) | partition one graph with RepCut | large-graph partitioning |
 | [`simplify`](simplify.md) | run standard IR simplifications | general cleanup and optimization |
 | [`expr-opt`](grh-expression-passes.md#expr-opt) | GSIM-compatible expression-tree cleanup | after external DCE |

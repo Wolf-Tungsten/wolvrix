@@ -13,6 +13,7 @@
 #include "transform/used_bits.hpp"
 #include "transform/instance_inline.hpp"
 #include "transform/latch_transparent_read.hpp"
+#include "transform/mem_to_reg.hpp"
 #include "transform/memory_init_check.hpp"
 #include "transform/memory_read_retime.hpp"
 #include "transform/multidriven_guard.hpp"
@@ -76,6 +77,7 @@ namespace wolvrix::lib::transform
             "instance-inline",
             "xmr-resolve",
             "memory-init-check",
+            "mem-to-reg",
             "simplify",
             "stats",
             "strip-debug",
@@ -1109,6 +1111,50 @@ namespace wolvrix::lib::transform
                 return nullptr;
             }
             return std::make_unique<CombLoopElimPass>(options);
+        }
+        if (normalized == "mem-to-reg")
+        {
+            MemToRegOptions options;
+            for (std::size_t i = 0; i < args.size(); ++i)
+            {
+                const auto arg = args[i];
+                if (arg == "-strict-init" || arg == "-no-strict-init")
+                {
+                    options.strictInit = arg == "-strict-init";
+                    continue;
+                }
+                const auto equals = arg.find('=');
+                const auto key = arg.substr(0, equals);
+                if (key != "-row-limit" && key != "-memory-symbol")
+                {
+                    error = "Unknown mem-to-reg option: " + std::string(arg);
+                    return nullptr;
+                }
+                if (equals == std::string_view::npos && i + 1 == args.size())
+                {
+                    error = std::string(key) + " expects a value";
+                    return nullptr;
+                }
+                const auto value = equals == std::string_view::npos ? args[++i] : arg.substr(equals + 1);
+                if (value.empty())
+                {
+                    error = std::string(key) + " expects a non-empty value";
+                    return nullptr;
+                }
+                if (key == "-memory-symbol")
+                {
+                    options.memorySymbols.emplace_back(value);
+                    continue;
+                }
+                const auto end = value.data() + value.size();
+                const auto parsed = std::from_chars(value.data(), end, options.rowLimit);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || options.rowLimit <= 0)
+                {
+                    error = "-row-limit expects a positive integer";
+                    return nullptr;
+                }
+            }
+            return std::make_unique<MemToRegPass>(std::move(options));
         }
         if (normalized == "memory-init-check")
         {

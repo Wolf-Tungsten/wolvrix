@@ -562,6 +562,22 @@ def _compile_run_pass(name: str, args: list[str], named: dict[str, Any]) -> tupl
         _ensure_no_extra_named(canonical_name, local)
     elif canonical_name == "simplify":
         compiled.extend(_compile_simplify_kwargs(named))
+    elif canonical_name == "mem-to-reg":
+        local = dict(named)
+        row_limit = local.pop("row_limit", None)
+        if row_limit is not None:
+            compiled.append(f"-row-limit={row_limit}")
+        strict = local.pop("strict_init", None)
+        if strict is not None:
+            if type(strict) is not bool:
+                raise TypeError("strict_init must be bool")
+            compiled.append("-strict-init" if strict else "-no-strict-init")
+        symbols = local.pop("memory_symbols", None)
+        if isinstance(symbols, str):
+            symbols = [symbols]
+        if symbols is not None:
+            compiled.extend(f"-memory-symbol={symbol}" for symbol in symbols)
+        _ensure_no_extra_named(canonical_name, local)
     elif canonical_name in ("register-write-normalize", "mux-tree-fold"):
         local = dict(named)
         key = "semantics" if canonical_name == "register-write-normalize" else "guarded_writes"
